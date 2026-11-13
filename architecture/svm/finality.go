@@ -185,7 +185,9 @@ func GetFinality(ctx context.Context, network common.Network, req *common.Normal
 }
 
 // IsSlotProvenRooted reports whether the network has positive evidence that
-// the request's target slot has already rooted (<= majority FinalizedSlot).
+// the request's target slot has already rooted (<= SvmHighestFinalizedSlot,
+// the served finalized tip at svm.servedTip.quorum, strict majority by
+// default).
 //
 // Unlike GetFinality (which marks slot-pinned requests DataFinalityStateFinalized
 // based on the requested commitment parameter or static immutability such as
