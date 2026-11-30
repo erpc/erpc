@@ -261,7 +261,9 @@ func (c *fakeGrpcBdsClient) SetHeaders(h map[string]string) {}
 
 func (c *fakeGrpcBdsClient) QueryClient() evm.QueryServiceClient { return c.queryClient }
 
-func (c *fakeGrpcBdsClient) WithHeaders(ctx context.Context) context.Context { return ctx }
+func (c *fakeGrpcBdsClient) WithHeaders(ctx context.Context, _ *common.NormalizedRequest) context.Context {
+	return ctx
+}
 
 type fakeQueryServiceClient struct {
 	queryBlocksFn       func(ctx context.Context, in *evm.QueryBlocksRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[evm.QueryBlocksResponse], error)
