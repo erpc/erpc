@@ -332,7 +332,7 @@ var (
 	MetricHeadFetchTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_fetch_total",
-		Help:      "Head fetcher fetches of a lane's chain tracker, by kind (probe, retry, slot, vote, ahead, held, proof, catch_up, guarantee, holder, edge, cold) and outcome (new, early, same, behind, failed, joined, dropped).",
+		Help:      "Head fetcher fetches of a lane's chain tracker, by kind (rung, probe, retry, slot, vote, ahead, held, proof, catch_up, guarantee, holder, edge, cold) and outcome (new, early, same, behind, failed, joined, dropped).",
 	}, []string{"project", "network", "lane", "kind", "outcome"})
 
 	MetricHeadViewLagSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
