@@ -1074,8 +1074,9 @@ func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.Norm
 	for k, v := range c.headers {
 		md.Set(k, v)
 	}
-	if userId != "" {
-		// Prism shares its cold-read pool per caller by this key.
+	// Prism shares its cold-read pool per caller by this key. A value the
+	// operator pinned in grpc.headers wins, so one upstream sees one meaning.
+	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
 		md.Set(common.HeaderUserId, userId)
 	}
 	return metadata.NewOutgoingContext(ctx, md)
