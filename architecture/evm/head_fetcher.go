@@ -37,15 +37,12 @@ type headFetcher struct {
 	// the hold bounds taken before it were cleared then.
 	cacheFed bool
 	// phase is the newest first sight that bounds when its block came
-	// (saw): expected carries it forward a block time each. aim is where
-	// the probe goes relative to the expected arrival, the lane's: the
-	// arrival phase is the chain's, and each voter's round trip is apart.
-	phase  headSight
-	aim    time.Duration
-	aimSet bool
-	// grid: the last slot started at its header's timestamp (expected),
-	// where the aim holds the slot's arrival phase, not a margin.
-	grid bool
+	// (saw): carried forward, it is when a later block is expected
+	// (carried). aim is where the probe goes relative to the expected
+	// arrival, the lane's: the arrival phase is the chain's, and each
+	// voter's round trip is apart.
+	phase headSight
+	aim   time.Duration
 
 	// target is the block the slot loop fetches, the top sight's next;
 	// planned once its slot is laid (newSlot). slotAt is when target is
@@ -58,16 +55,21 @@ type headFetcher struct {
 	dueTo         string
 	tries, misses int
 	// out is the loop's fetch in flight; probe the slot's aimed fetch,
-	// early once it answered below target, the last such answer's
-	// evidence taken at earlyAt; aimed: the slot's first fetch is a probe
-	// whose answer moves the aim; again: the next fetch repeats one
-	// another fetch met (joined).
+	// early once it answered below target; earlyAt the evidence time of
+	// the slot's last fetch that answered below target, which bounds the
+	// block's arrival from below (saw); aimed: the slot's first fetch is
+	// a probe whose answer moves the aim; again: the next fetch repeats
+	// one another fetch met (joined).
 	out, probe          *fetchAsk
 	aimed, early, again bool
 	earlyAt             time.Time
 	lastAsk, lastDone   time.Time
+	// turns are the slot's due turns not sent yet (newSlot): a rung goes
+	// at its time, before the probe; one with no time (the probe's own, a
+	// laggard's) votes at target's sight, as does an unsent rung (vote).
+	turns []fetchTurn
 	// held are a cache-fed lane's votes not sent yet, by send time (vote).
-	held []heldVote
+	held []fetchTurn
 	// demoted is the voter whose slot fetch answered behind another
 	// channel: it yields the next slot's probe (newSlot).
 	demoted string
@@ -114,9 +116,9 @@ type fetchAsk struct {
 }
 
 // slotted reports whether f is one of the slot loop's own fetches of the
-// target, whose answer below it is early: probe, retry, slot, proof.
+// target, whose answer below it is early: rung, probe, retry, slot, proof.
 func (f *fetchAsk) slotted() bool {
-	return f.kind == "probe" || f.kind == "retry" || f.kind == "slot" || f.kind == "proof"
+	return f.kind == "rung" || f.kind == "probe" || f.kind == "retry" || f.kind == "slot" || f.kind == "proof"
 }
 
 func (c *headFetcher) reset() {
@@ -127,7 +129,7 @@ func (c *headFetcher) reset() {
 // at from, come via, timestamped ts, at block time bt. Each open fetch
 // answer below number is decided (answered). The sight is the phase
 // (spec §6.8) when it bounds its block's arrival: the first; after a
-// loop fetch of this slot answered below it (early), less half the time
+// fetch of this slot answered below it (earlyAt), less half the time
 // between that answer's evidence and this one's, within which the block
 // came; before the phase carried to it; or past that plus aim and half a
 // block (a missed slot, a halt, a late proposal). The probe's own hit at
@@ -147,11 +149,11 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts 
 	}
 	s := headSight{number: number, at: at, from: from, ts: ts, pushed: via.pushed()}
 	c.sights = appendSight(c.sights, s)
-	carried := c.phase.at.Add(time.Duration(number-c.phase.number) * bt)
+	carried := c.carried(s, bt)
 	switch {
 	case c.phase.number == 0 || at.Before(carried) || at.After(carried.Add(max(c.aim, 0)+bt/2)):
 		c.phase = s
-	case c.early:
+	case !c.earlyAt.IsZero():
 		c.phase = s
 		if from.After(c.earlyAt) {
 			c.phase.at = at.Add(-from.Sub(c.earlyAt) / 2)
@@ -282,27 +284,40 @@ func (c *headFetcher) fast(cands []fetchCandidate, bt time.Duration) bool {
 }
 
 // expected is when target is expected to reach the probe's voter
-// (spec §6.8): the top block's slot start, one block, and the lane's
-// aim. On a slot chain (bt of 2 s or more on whole seconds, the top
-// header's timestamp a slot or less from now) the slot starts at that
-// timestamp and aim starts at bt/10. Else it is the phase (saw) carried
-// forward a block time each, aim from 0.
-func (c *headFetcher) expected(bt time.Duration, now time.Time) time.Time {
+// (spec §6.8): the top block's carried sight (carried), one block (on a
+// slot chain one slot), and the lane's aim.
+func (c *headFetcher) expected(bt time.Duration) time.Time {
 	top := c.sights[len(c.sights)-1]
-	base := c.phase.at.Add(time.Duration(top.number-c.phase.number) * bt)
-	c.grid = false
-	if slot := bt.Round(time.Second); top.ts > 0 && slot >= 2*time.Second && (bt-slot).Abs() <= slot/100 {
-		if ts := time.Unix(int64(top.ts), 0); ts.Add(slot).Sub(now).Abs() <= slot {
-			base, bt, c.grid = ts, slot, true
-		}
+	if slot, ok := slotOf(bt); ok && top.ts > 0 {
+		bt = slot
 	}
-	if !c.aimSet {
-		c.aimSet = true
-		if c.grid {
-			c.aim = bt / 10
-		}
+	return c.carried(top, bt).Add(bt + c.aim)
+}
+
+// carried is when the phase (saw) says block s first reached this
+// instance: on a slot chain, the phase's sight plus the time between
+// both headers' timestamps, since a slot's timestamp says when it began
+// (a missed slot included); else plus a block time per number. The
+// chain's arrival phase, where in its slot each block comes, is a
+// mint's: it holds the whole run (a whole-second grid minted 0-1 s into
+// each second), so the aim is only a margin there too. Aimed from the
+// slot's timestamp, the aim had to learn that phase a step per early
+// probe: 0.9 s in, P20-zora-lag took 1.29 head fetches per block, 0.3 s
+// in, 1.05.
+func (c *headFetcher) carried(s headSight, bt time.Duration) time.Time {
+	p := c.phase
+	if _, ok := slotOf(bt); ok && p.ts > 0 && s.ts >= p.ts {
+		return p.at.Add(time.Duration(s.ts-p.ts) * time.Second)
 	}
-	return base.Add(bt + c.aim)
+	return p.at.Add(time.Duration(s.number-p.number) * bt)
+}
+
+// slotOf is the slot of a chain whose block time bt is 2 s or more
+// within 1% of whole seconds, ok false on another: its headers'
+// timestamps say when each slot began.
+func slotOf(bt time.Duration) (time.Duration, bool) {
+	slot := bt.Round(time.Second)
+	return slot, slot >= 2*time.Second && (bt-slot).Abs() <= slot/100
 }
 
 // wake asks the tracker to run the fetcher again by at.
@@ -406,11 +421,11 @@ func (t *ChainTracker) runFetcher() {
 	c.nextAt = time.Time{}
 	pace, demanded := t.headDemand(now)
 	if !demanded && edge == nil {
-		c.planned, c.held = false, nil
+		c.planned, c.held, c.turns = false, nil, nil
 		return
 	}
 	cands := t.fetchCandidates()
-	t.sendHeld(cands, now)
+	t.sendTurns(&c.held, cands, now, "vote")
 	if c.fix != nil && !c.fix.hedged {
 		if waiting && c.edge == nil {
 			c.edge = c.fix
@@ -453,6 +468,7 @@ func (t *ChainTracker) runFetcher() {
 	if target := c.top() + 1; target != c.target || !c.planned {
 		t.newSlot(cands, target, now, bt, pace)
 	}
+	t.sendTurns(&c.turns, cands, now, "rung")
 	if !t.trigger(cands, now) {
 		t.loop(cands, now, bt, pace)
 	}
@@ -491,17 +507,20 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 // the retries' first gap) if it answered early and the block came within
 // the slot window (a missed slot or a late proposal moves none), else
 // down a 32nd step: about one probe in 33 is early and finds the block a
-// gap later. Off the timestamp grid, where the phase holds the arrival
-// and the aim only a margin, an aim above a step falls a 16th of itself
-// instead, so one a cold block time raised falls back within seconds
-// (P21: 230 ms at the start, still 136 ms 5 minutes later); on the grid
-// that pulled the aim, the slot's arrival phase, early (P20-zora-lag:
-// 58% of probes early). The voters whose turn is due vote (vote). Its
-// first fetch goes at the expected arrival at the fastest voter
-// (expected), a round trip before, the voter that answered behind last
-// slot excepted; on a fast chain at max(2 RTT, bt) after the top sight;
-// after a pushed sight at a quarter block past the next push's due time,
-// as a hedge.
+// gap later. An aim above a step falls a 16th of itself instead, so one
+// a cold block time raised falls back within seconds (P21: 230 ms at the
+// start, still 136 ms 5 minutes later). The slot's sight sends the turns
+// it left unsent as votes (vote). Then the new slot's due turns are laid
+// (spec §6.8 turns): at most ceil(Σ min(1, bt/I)) voters due by the expected
+// arrival, longest waiting first. On an aimed slot those within bt/4 of
+// the fastest voter's score are its rungs, slowest first, a step apart,
+// the last sighting target at the expected arrival (expected): that one
+// is the probe, sent a round trip before; the rest go earlier, so an
+// early block's sight costs no fetch over the turns. The other turns vote
+// at target's sight. With no rung, the fastest voter is the probe, the
+// voter that answered behind last slot excepted. On a fast chain the
+// slot's fetch goes at max(2 RTT, bt) after the top sight; after a pushed
+// sight at a quarter block past the next push's due time, as a hedge.
 func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	top := c.sights[len(c.sights)-1]
@@ -509,7 +528,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	if moved && c.probe != nil {
 		step := max(2*c.bestRTT(cands), bt/40)
 		switch {
-		case !c.early && !c.grid && c.aim > step:
+		case !c.early && c.aim > step:
 			c.aim -= c.aim / 16
 		case !c.early:
 			c.aim = max(c.aim-step/32, -bt/4)
@@ -517,9 +536,13 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 			c.aim = min(c.aim+step, bt)
 		}
 	}
-	c.target, c.planned, c.tries, c.misses, c.dueTo = target, true, 0, 0, ""
+	if moved && pace == 0 {
+		t.vote(cands, now, bt)
+	}
+	c.target, c.planned, c.tries, c.misses, c.dueTo, c.turns = target, true, 0, 0, "", nil
 	c.out, c.probe, c.aimed, c.early, c.again, c.earlyAt = nil, nil, false, false, false, time.Time{}
 	order := c.byScore(cands)
+	free := order
 	if len(order) == 0 {
 		// Every voter has a fetch out: the slot is laid all the same, and
 		// its fetch goes to the first voter free then (loop). Laid at now,
@@ -533,23 +556,12 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 	// A voter that answered behind another channel last slot yields the
 	// probe for one slot.
-	if len(order) > 1 && order[0].id == c.demoted {
+	demoted := c.demoted
+	if len(order) > 1 && order[0].id == demoted {
 		order = order[1:]
 	}
 	c.demoted = ""
-	// The probe is a due turn where one is near the fastest: of the voters
-	// within bt/4 of its score, the one waiting longest past its
-	// statePollerInterval, so probes rotate and pay for the health polls'
-	// latest part.
-	id, waited := order[0].id, time.Duration(-1)
-	for _, cand := range order {
-		if c.score(cand.id) > c.score(order[0].id)+bt/4 {
-			break
-		}
-		if w := dueFor(cand, now); w >= 0 && w > waited {
-			id, waited = cand.id, w
-		}
-	}
+	id := order[0].id
 	switch {
 	case c.fast(cands, bt):
 		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
@@ -563,26 +575,69 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		c.slotAt = top.at.Add(bt + max(bt/4, 2*c.rttOf(id)))
 		c.dueAt = c.slotAt
 	default:
-		c.slotAt = c.expected(bt, now)
-		c.dueAt, c.dueTo, c.aimed = c.slotAt.Add(-c.rttOf(id)), id, true
+		c.slotAt = c.expected(bt)
+		c.aimed = true
 	}
-	if moved && pace == 0 {
-		probe := ""
-		if c.aimed {
-			probe = id
+	if pace > 0 {
+		if c.dueAt.Before(c.lastAsk.Add(pace)) {
+			c.dueAt = c.lastAsk.Add(pace)
 		}
-		t.vote(cands, probe, now, bt)
+		return
 	}
-	if pace > 0 && c.dueAt.Before(c.lastAsk.Add(pace)) {
-		c.dueAt = c.lastAsk.Add(pace)
+	by := top.at.Add(bt)
+	if c.aimed {
+		by = c.slotAt
 	}
+	var due []fetchCandidate
+	for _, cand := range free {
+		if dueFor(cand, by) >= 0 {
+			due = append(due, cand)
+		}
+	}
+	slices.SortStableFunc(due, func(a, b fetchCandidate) int { return cmp.Compare(dueFor(b, by), dueFor(a, by)) })
+	due = due[:min(len(due), int(math.Ceil(turnsPerBlock(cands, bt)-1e-9)))]
+	var rungs []fetchCandidate
+	for _, cand := range due {
+		if c.aimed && cand.id != demoted && c.score(cand.id) <= c.score(id)+bt/4 {
+			rungs = append(rungs, cand)
+		} else {
+			c.turns = append(c.turns, fetchTurn{id: cand.id})
+		}
+	}
+	if !c.aimed {
+		return
+	}
+	if len(rungs) == 0 {
+		c.dueAt, c.dueTo = c.slotAt.Add(-c.rttOf(id)), id
+		return
+	}
+	slices.SortStableFunc(rungs, func(a, b fetchCandidate) int { return cmp.Compare(c.score(b.id), c.score(a.id)) })
+	step, k := max(2*c.bestRTT(cands), bt/40), len(rungs)
+	for j, cand := range rungs[:k-1] {
+		c.turns = append(c.turns, fetchTurn{cand.id, c.slotAt.Add(-time.Duration(k-1-j)*step - c.rttOf(cand.id))})
+	}
+	probe := rungs[k-1].id
+	c.turns = append(c.turns, fetchTurn{id: probe})
+	c.dueAt, c.dueTo = c.slotAt.Add(-c.rttOf(probe)), probe
 }
 
-// dueFor is how long cand's turn has been due (spec §6.8 turns): the
-// window of its next health poll, one interval up to its tick, has no
-// local fetch yet, so a fetch now meets that poll's latest part; negative
-// while not due, and for a voter with no poll.
-func dueFor(cand fetchCandidate, now time.Time) time.Duration {
+// turnsPerBlock is Σ min(1, bt/I) over cands: how many turns their
+// statePollerIntervals pay for a block (spec §6.8 turns).
+func turnsPerBlock(cands []fetchCandidate, bt time.Duration) float64 {
+	var turns float64
+	for _, cand := range cands {
+		if cand.interval > 0 {
+			turns += min(1, float64(bt)/float64(cand.interval))
+		}
+	}
+	return turns
+}
+
+// dueFor is how long cand's turn has been due at at (spec §6.8 turns):
+// the window of its next health poll, one interval up to its tick, has
+// no local fetch yet, so a fetch then meets that poll's latest part;
+// negative while not due, and for a voter with no poll.
+func dueFor(cand fetchCandidate, at time.Time) time.Duration {
 	next := cand.poller.NextPollAt()
 	if cand.interval <= 0 || next.IsZero() {
 		return -1
@@ -591,88 +646,81 @@ func dueFor(cand fetchCandidate, now time.Time) time.Duration {
 	if cand.poller.LatestAskAt().After(opened) {
 		return -1
 	}
-	return now.Sub(opened)
+	return at.Sub(opened)
 }
 
-// vote sends, at a new block's first sight, the fetches of the voters
-// whose turn is due (spec §6.8 turns, dueFor), other than the slot's
-// aimed probe ("" with none) and not yet holding the block, longest
-// waiting first: at most ceil(Σ min(1, bt/I)) of them, one less when an
-// aimed probe takes a turn, and every one whose poll ticks within 2
-// blocks, which would fetch it then anyway. They are hash votes on the
-// new block, the turns their polls pay for, and give Firm its q holders;
-// with no turn due, Firm waits for the next one or a poll. A cache-fed
-// lane sends no aimed probe: counted against one, its Σ 0.9 spent no
-// turn. On it each vote is held (heldVote).
-func (t *ChainTracker) vote(cands []fetchCandidate, probe string, now time.Time, bt time.Duration) {
+// vote sends, at a new block's first sight, the slot's turns not sent
+// (newSlot), and every other voter whose turn is due and whose poll
+// ticks within 2 blocks, which would fetch the block then anyway; each
+// to a voter not yet holding the block and with no fetch out (that fetch
+// is its turn). They are hash votes on the new block, the turns their
+// polls pay for, and give Firm its q holders; with no turn due, Firm
+// waits for the next one or a poll. On a cache-fed lane each vote is
+// held until its voter likely holds the block.
+func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Duration) {
 	c := &t.fetcher
 	// A held vote the new sight came before votes now, as at its own sight.
-	held := c.held
-	c.held = nil
+	held, turns := c.held, c.turns
+	c.held, c.turns = nil, nil
 	for _, h := range held {
 		if !c.busy(h.id) && slices.ContainsFunc(cands, func(cand fetchCandidate) bool { return cand.id == h.id }) {
 			t.fire(h.id, now, "vote")
 		}
 	}
-	type due struct {
-		cand fetchCandidate
-		last time.Time
-	}
-	var turns float64
-	var dues []due
+	top := c.sights[len(c.sights)-1]
 	for _, cand := range cands {
-		if cand.interval <= 0 {
+		turn := slices.ContainsFunc(turns, func(r fetchTurn) bool { return r.id == cand.id })
+		if n := t.votes[cand.id]; c.busy(cand.id) || t.alive(n) && n.h.number >= c.top() ||
+			!turn && (dueFor(cand, now) < 0 || cand.poller.NextPollAt().After(now.Add(2*bt))) {
 			continue
 		}
-		turns += min(1, float64(bt)/float64(cand.interval))
-		last := cand.poller.LatestAskAt()
-		if n := t.votes[cand.id]; cand.id != probe && !c.busy(cand.id) && dueFor(cand, now) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
-			dues = append(dues, due{cand, last})
+		// On a cache-fed lane the cache sights a block before the vendors
+		// hold it: a vote at the sight answers the block before, whose hold
+		// bound then reads a block, so the state lane's Latest (LikelyHeld)
+		// trails a block. The vote waits until its voter likely holds the
+		// block (heldWait), at most a block.
+		if at := top.from.Add(min(c.voter(cand.id).heldWait(), bt)); c.cacheFed && at.After(now) {
+			c.held = append(c.held, fetchTurn{cand.id, at})
+			continue
 		}
+		t.fire(cand.id, now, "vote")
 	}
-	slices.SortStableFunc(dues, func(a, b due) int { return a.last.Compare(b.last) })
-	free := int(math.Ceil(turns - 1e-9))
-	if probe != "" {
-		free = max(free-1, 0)
-	}
-	top := c.sights[len(c.sights)-1]
-	for i, d := range dues {
-		if i < free || !d.cand.poller.NextPollAt().After(now.Add(2*bt)) {
-			// On a cache-fed lane the cache sights a block before the
-			// vendors hold it: a vote at the sight answers the block before,
-			// whose hold bound then reads a block, so the state lane's
-			// Latest (LikelyHeld) trails a block. The vote waits until its
-			// voter likely holds the block (heldWait), at most a block.
-			if at := top.from.Add(min(c.voter(d.cand.id).heldWait(), bt)); c.cacheFed && at.After(now) {
-				c.held = append(c.held, heldVote{d.cand.id, at})
-				continue
-			}
-			t.fire(d.cand.id, now, "vote")
-		}
-	}
-	slices.SortFunc(c.held, func(a, b heldVote) int { return a.at.Compare(b.at) })
 }
 
-// heldVote is a cache-fed lane's vote of voter id, sent at at (vote).
-type heldVote struct {
+// fetchTurn is a voter's turn the fetcher sends at at: a rung, a held
+// vote; a turn with no time votes at the slot's sight (vote).
+type fetchTurn struct {
 	id string
 	at time.Time
 }
 
-// sendHeld sends the held votes whose time came, each to a voter still a
-// candidate with no fetch out (that fetch is its turn), and wakes the
-// fetcher for the next.
-func (t *ChainTracker) sendHeld(cands []fetchCandidate, now time.Time) {
+// sendTurns sends the turns of list whose time came as fetches of kind,
+// each to a voter still a candidate with no fetch out (that fetch is its
+// turn), and wakes the fetcher for the next.
+func (t *ChainTracker) sendTurns(list *[]fetchTurn, cands []fetchCandidate, now time.Time, kind string) {
 	c := &t.fetcher
-	for len(c.held) > 0 && !c.held[0].at.After(now) {
-		id := c.held[0].id
-		c.held = c.held[1:]
+	var next time.Time
+	var send []string
+	*list = slices.DeleteFunc(*list, func(r fetchTurn) bool {
+		switch {
+		case r.at.IsZero():
+			return false
+		case r.at.After(now):
+			if next.IsZero() || r.at.Before(next) {
+				next = r.at
+			}
+			return false
+		}
+		send = append(send, r.id)
+		return true
+	})
+	for _, id := range send {
 		if !c.busy(id) && slices.ContainsFunc(cands, func(cand fetchCandidate) bool { return cand.id == id }) {
-			t.fire(id, now, "vote")
+			t.fire(id, now, kind)
 		}
 	}
-	if len(c.held) > 0 {
-		c.wake(c.held[0].at)
+	if !next.IsZero() {
+		c.wake(next)
 	}
 }
 
@@ -817,6 +865,7 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 // fire sends the fetcher's fetch of kind to voter id: a hash Ask newer
 // than the last answer taken from it and than the top sight, so neither a
 // fetch already read nor one sent before the top block was seen meets it.
+// It is id's turn in this slot (newSlot).
 func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 	c := &t.fetcher
 	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind}
@@ -829,6 +878,7 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 		return nil
 	}
 	c.voter(id).out = f
+	c.turns = slices.DeleteFunc(c.turns, func(r fetchTurn) bool { return r.id == id })
 	return f
 }
 
@@ -910,12 +960,12 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 	default:
 		outcome = "same"
 	}
+	if current && outcome == "early" && (loop || f.kind == "rung") && a.At.After(c.earlyAt) {
+		c.earlyAt = a.At
+	}
 	if loop && current {
 		c.lastDone = now
 		c.early = c.early || f == c.probe && outcome == "early"
-		if outcome == "early" && !a.At.IsZero() {
-			c.earlyAt = a.At
-		}
 	}
 	t.countFetch(f, a, outcome)
 }
