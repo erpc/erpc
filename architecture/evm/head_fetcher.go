@@ -488,9 +488,6 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo = target, true, 0, 0, ""
 	c.out, c.probe, c.aimed, c.early, c.again = nil, nil, false, false, false
-	if moved && pace == 0 {
-		t.vote(cands, now, bt)
-	}
 	order := c.byScore(cands)
 	if len(order) == 0 {
 		c.slotAt, c.dueAt = now, now
@@ -514,6 +511,9 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		if w := dueFor(cand, now); w >= 0 && w > waited {
 			id, waited = cand.id, w
 		}
+	}
+	if moved && pace == 0 {
+		t.vote(cands, id, now, bt)
 	}
 	switch {
 	case c.fast(cands, bt):
@@ -548,12 +548,14 @@ func dueFor(cand fetchCandidate, now time.Time) time.Duration {
 }
 
 // vote sends, at a new block's first sight, the fetches of the voters
-// whose turn is due (spec §6.8 turns, dueFor), not yet holding the
-// block, longest waiting first, at most ceil(Σ min(1, bt/I)) − 1 of
-// them, the slot's probe taking a turn too. They are hash votes on the
-// new block, the turns their polls pay for, and give Firm its q holders;
-// with no turn due, Firm waits for the next one or a poll.
-func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Duration) {
+// whose turn is due (spec §6.8 turns, dueFor), other than the slot's
+// probe and not yet holding the block, longest waiting first: at most
+// ceil(Σ min(1, bt/I)) − 1 of them, the probe taking a turn too, and
+// every one whose poll ticks within 2 blocks, which would fetch it then
+// anyway. They are hash votes on the new block, the turns their polls pay
+// for, and give Firm its q holders; with no turn due, Firm waits for the
+// next one or a poll.
+func (t *ChainTracker) vote(cands []fetchCandidate, probe string, now time.Time, bt time.Duration) {
 	c := &t.fetcher
 	type due struct {
 		cand fetchCandidate
@@ -567,13 +569,16 @@ func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Durat
 		}
 		turns += min(1, float64(bt)/float64(cand.interval))
 		last := cand.poller.LatestAskAt()
-		if n := t.votes[cand.id]; !c.busy(cand.id) && dueFor(cand, now) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
+		if n := t.votes[cand.id]; cand.id != probe && !c.busy(cand.id) && dueFor(cand, now) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
 			dues = append(dues, due{cand, last})
 		}
 	}
 	slices.SortStableFunc(dues, func(a, b due) int { return a.last.Compare(b.last) })
-	for _, d := range dues[:min(len(dues), max(int(math.Ceil(turns-1e-9))-1, 0))] {
-		t.fire(d.cand.id, now, "vote")
+	free := max(int(math.Ceil(turns-1e-9))-1, 0)
+	for i, d := range dues {
+		if i < free || !d.cand.poller.NextPollAt().After(now.Add(2*bt)) {
+			t.fire(d.cand.id, now, "vote")
+		}
 	}
 }
 
