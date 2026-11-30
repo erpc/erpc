@@ -67,9 +67,11 @@ type headFetcher struct {
 	provenBy   string
 	provenHeld bool
 	provedFor  uint64
-	// ahead is the highest block a read waits for (ReadAhead): while it
-	// is at or above target, the loop fetches target by number.
-	ahead uint64
+	// ahead is the highest block a read waits for (ReadAhead): a slot's
+	// first fetch asks it by number; aheadNew: a read raised it since the
+	// loop last looked, so its fetch goes at once.
+	ahead    uint64
+	aheadNew bool
 	// edge is the fetch that answers the first read after an idle 2 W
 	// (LatestRead). Its answer sets edgeTo, the number it brought: the
 	// edge ends once the view reaches it, or at edgeBy, W after the
@@ -644,8 +646,10 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 	if c.dueAt.IsZero() {
 		t.next(cands, now, bt, pace)
 	}
-	if c.ahead >= c.target && c.tries == 0 && !now.Before(c.slotAt) && c.dueAt.After(now) {
-		c.dueAt = now
+	if c.aheadNew && c.ahead >= c.target {
+		// A read now waits for a new block: fetch it now, from a fresh
+		// slot, whatever back-off a halt left.
+		c.aheadNew, c.tries, c.misses, c.dueAt = false, 0, 0, now
 	}
 	if now.Before(c.dueAt) {
 		c.wake(c.dueAt)
@@ -669,8 +673,12 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 		id = free[c.tries%len(free)].id
 	}
 	var f *fetchAsk
-	if c.ahead >= c.target {
-		f = t.fireBlock(id, "ahead", c.target, now)
+	if c.ahead >= c.target && c.tries == 0 {
+		// The read's own block, once a slot: a node that reached it
+		// answers it at once, where fetching the blocks between took a
+		// slot each; the retries read the tag, which moves an unbound
+		// counter too.
+		f = t.fireBlock(id, "ahead", c.ahead, now)
 	} else {
 		f = t.fire(id, now, kind)
 	}
@@ -996,7 +1004,7 @@ func (t *ChainTracker) ReadAhead(n uint64) {
 	}
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		if c := &t.fetcher; n > c.top() && n > c.ahead {
-			c.ahead = n
+			c.ahead, c.aheadNew = n, true
 		}
 	}})
 }
