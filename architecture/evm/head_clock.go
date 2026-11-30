@@ -1066,8 +1066,9 @@ func (c *headClock) arrivalSlot(bt time.Duration) (time.Duration, bool) {
 // rungs a step (delta, max(2 RTT, bt/40)) apart, the voter likeliest to
 // hold it first (byScore) last, as the probe; with no turn due, that
 // voter's one probe. When every fire answers below the target, retries
-// follow a step apart, at most a block's worth of turns of them, within a
-// quarter block after sk (addTail), then at the lane's turn rate.
+// follow, at most a block's worth of turns of them: the first a step
+// later, the rest spread to a quarter block after sk (addTail); then at
+// the lane's turn rate.
 func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk time.Time) {
 	c := &t.clock
 	c.arrival, c.ladder, c.sk, c.slotAt, c.predicted = true, true, sk, sk, sk
@@ -1304,10 +1305,17 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 		r.id = cand.id
 		if !hedge {
 			r.at = c.lastDone.Add(c.tailGap(cands, cand, bt))
+			quick := max(1, int(math.Ceil(turnsPerBlock(cands, bt)-1e-9)))
 			switch {
-			case c.arrival && c.ladder && c.tails <= max(1, int(math.Ceil(turnsPerBlock(cands, bt)-1e-9))) &&
-				c.lastDone.Add(c.delta).Sub(c.slotAt) < bt/4:
-				r.at = c.lastDone.Add(c.delta)
+			case c.arrival && c.ladder && c.tails <= quick && c.lastDone.Add(c.delta).Sub(c.slotAt) < bt/4:
+				// The first retry goes a step later: most early probes are
+				// early by less. The rest share what is left of the window,
+				// so the last lands at its end, not a turn (bt/turns) later.
+				gap := c.delta
+				if c.tails > 1 {
+					gap = max(c.delta, c.slotAt.Add(bt/4).Sub(c.lastDone)/time.Duration(quick-c.tails+1))
+				}
+				r.at = c.lastDone.Add(gap)
 				cand.poller.ClockTurn(r.at)
 			case c.ladder && c.tails > 1:
 				per := time.Duration(float64(bt) / max(1, turnsPerBlock(cands, bt)))
