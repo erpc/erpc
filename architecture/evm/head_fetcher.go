@@ -531,15 +531,20 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 }
 
-// dueFor is how long ago cand's turn fell due: its statePollerInterval
-// less a block after its last local fetch, so a turn lands before the
-// health poll's next tick and meets it (spec §6.8 turns); negative while
-// not due, and for a voter with no interval.
+// dueFor is how long cand's turn has been due (spec §6.8 turns): the
+// window of its next health poll, one interval up to its tick, has no
+// local fetch yet, so a fetch now meets that poll's latest part; negative
+// while not due, and for a voter with no poll.
 func dueFor(cand fetchCandidate, now time.Time, bt time.Duration) time.Duration {
-	if cand.interval <= 0 {
+	next := cand.poller.NextPollAt()
+	if cand.interval <= 0 || next.IsZero() {
 		return -1
 	}
-	return now.Sub(cand.poller.LatestAskAt()) - (cand.interval - min(bt, cand.interval/2))
+	opened := next.Add(-cand.interval)
+	if cand.poller.LatestAskAt().After(opened) {
+		return -1
+	}
+	return now.Sub(opened)
 }
 
 // vote sends, at a new block's first sight, the fetches of the voters

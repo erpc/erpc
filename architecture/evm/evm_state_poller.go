@@ -143,6 +143,9 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
+	// pollNext is the unix nanoseconds of the next health poll's tick, 0
+	// while no poll loop runs (NextPollAt).
+	pollNext atomic.Int64
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -306,19 +309,35 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within the interval.
+// part is met by any local fetch sent within the interval. pollNext is
+// the next tick, which the head fetcher's turns aim before.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	e.pollNext.Store(time.Now().Add(interval).UnixNano())
 	for {
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
-		case <-ticker.C:
+		case at := <-ticker.C:
+			e.pollNext.Store(at.Add(interval).UnixNano())
 		}
 		e.pollPass(interval)
 	}
+}
+
+// NextPollAt is when the upstream's next health poll is due, zero while
+// no poll loop runs: a local fetch since one interval before it meets
+// that poll's latest part.
+func (e *EvmStatePoller) NextPollAt() time.Time {
+	if e.IsObjectNull() {
+		return time.Time{}
+	}
+	if n := e.pollNext.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return time.Time{}
 }
 
 // pollPass is one health poll, its latest part met by any local fetch
