@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/erpc/erpc/architecture/evm/integrity"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/test/chainsim"
 	"github.com/erpc/erpc/util"
@@ -30,17 +31,34 @@ func init() {
 // first null the vendors left are asked at once, so the null takes the
 // first answer and the slowest one, not their sum. A vendor that holds the
 // transaction answers it; one that failed transiently keeps the hedge, which
-// finds it (spec §6.4 null tx lookup). Full HTTP server on a running
-// simulated chain.
+// finds it (spec §6.4 null tx lookup). The network's integrity enables that
+// one check alone, and with no integrity a null waits for the hedge and the
+// empty retry. Full HTTP server on a running simulated chain.
 func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 	const (
 		bt         = 400 * time.Millisecond
 		hedgeDelay = time.Second
 		slow       = 200 * time.Millisecond
 	)
-	node := newNullNode(t, bt, hedgeDelay, map[string]chainsim.Faults{
-		"http-a": {}, "http-b": {}, "http-c": {}, "http-d": {},
+	vendors := map[string]chainsim.Faults{"http-a": {}, "http-b": {}, "http-c": {}, "http-d": {}}
+	unknown := "0x" + fmt.Sprintf("%064x", 0xdead)
+
+	t.Run("with integrity off a null waits for the hedge and the empty retry", func(t *testing.T) {
+		off := newNullNode(t, bt, hedgeDelay, nil, vendors)
+		before := off.calls("eth_getTransactionReceipt")
+		res, took := off.lookup("eth_getTransactionReceipt", unknown)
+		after := off.calls("eth_getTransactionReceipt")
+		assert.Equal(t, "null", string(res))
+		assert.GreaterOrEqual(t, took, hedgeDelay, "the hedge fired")
+		for i := range off.vendors {
+			assert.Greater(t, after[i]-before[i], int64(1), "vendor %s is asked again", off.vendors[i].ID)
+		}
 	})
+
+	only := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+		Checks: map[string]*common.IntegrityCheckConfig{integrity.NullTxLookup: {Enabled: util.BoolPtr(true)}},
+	}}
+	node := newNullNode(t, bt, hedgeDelay, only, vendors)
 	vendor := func(id string) *chainsim.Vendor {
 		return node.vendors[slices.IndexFunc(node.vendors, func(v *chainsim.Vendor) bool { return v.ID == id })]
 	}
@@ -65,7 +83,6 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 			}
 		})
 	}
-	unknown := "0x" + fmt.Sprintf("%064x", 0xdead)
 
 	for _, method := range []string{"eth_getTransactionReceipt", "eth_getTransactionByHash"} {
 		t.Run(method+": a null from every vendor is the answer, asked at once after the first", func(t *testing.T) {
@@ -116,8 +133,9 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 }
 
 // nullNode is one eRPC instance on a running simulated chain whose HTTP
-// vendors have the given faults, a hedge of delay and the default empty
-// retry on transaction lookups, and retry-empty on for every request.
+// vendors have the given faults, the given integrity, a hedge of delay and
+// the default empty retry on transaction lookups, and retry-empty on for
+// every request.
 type nullNode struct {
 	t       *testing.T
 	chain   *chainsim.Chain
@@ -125,7 +143,7 @@ type nullNode struct {
 	addr    string
 }
 
-func newNullNode(t *testing.T, bt, hedgeDelay time.Duration, faults map[string]chainsim.Faults) *nullNode {
+func newNullNode(t *testing.T, bt, hedgeDelay time.Duration, integ *common.IntegrityConfig, faults map[string]chainsim.Faults) *nullNode {
 	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: bt, Seed: 13, History: 20})
 	t.Cleanup(chain.Close)
 	n := &nullNode{t: t, chain: chain}
@@ -139,6 +157,7 @@ func newNullNode(t *testing.T, bt, hedgeDelay time.Duration, faults map[string]c
 	}
 	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
 		nw.DirectiveDefaults = &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}
+		nw.Integrity = integ
 		nw.Failsafe = []*common.FailsafeConfig{{
 			MatchMethod: "eth_getTransactionReceipt|eth_getTransactionByHash",
 			Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(hedgeDelay), MaxCount: 1},

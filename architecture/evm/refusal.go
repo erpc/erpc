@@ -61,10 +61,11 @@ func AnswersAtOnce(rq *common.NormalizedRequest) bool {
 
 // NullTxLookup reports whether rq looks a transaction up by its hash
 // (eth_getTransactionReceipt, eth_getTransactionByHash), whose null from
-// every routed upstream is the answer: no upstream holds the transaction
-// now (spec §6.4 null tx lookup). A block or a mempool may gain it later,
-// which the client's next ask finds; asked again within the request, the
-// same upstreams find it only if it landed during the request.
+// every routed upstream is the answer where integrity enables
+// integrity.NullTxLookup (NullTxLookupOn, spec §6.4 null tx lookup). A block
+// or a mempool may gain it later, which the client's next ask finds; asked
+// again within the request, the same upstreams find it only if it landed
+// during the request.
 func NullTxLookup(rq *common.NormalizedRequest) bool {
 	method, _ := rq.Method()
 	return strings.EqualFold(method, "eth_getTransactionReceipt") || strings.EqualFold(method, "eth_getTransactionByHash")

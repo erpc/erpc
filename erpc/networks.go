@@ -3553,8 +3553,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - An empty eth_getLogs qualifies only past the logs gate
 				//    (spec §6.4 logs gate); else the other holders settle
 				//    it (logsProbe).
-				//  - A transaction lookup's null asks the upstreams left at
-				//    once (nullSweep).
+				//  - A transaction lookup's null, where integrity enables
+				//    the null tx lookup, asks the upstreams left at once
+				//    (nullSweep).
 				//  - Otherwise emptyish results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull() {
 					emptyish := isEmptyNetworkResult(method, r)
@@ -3587,7 +3588,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							}
 						}
 					}
-					if !acceptEmpty && emptyish && !oneUpstreamOnly && !failsafeExecutor.HasConsensus() && evm.NullTxLookup(effectiveReq) {
+					if !acceptEmpty && emptyish && !oneUpstreamOnly && !failsafeExecutor.HasConsensus() && evm.NullTxLookupOn(n, effectiveReq) {
 						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
 						if found == nil {
 							// No upstream left found it: the leg's answer

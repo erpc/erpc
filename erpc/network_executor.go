@@ -858,13 +858,13 @@ func (e *networkExecutor) runHedge(
 }
 
 // answeredNull reports whether req's empty result ends its hedge race: a
-// transaction lookup (evm.NullTxLookup), outside a consensus slot, that
-// every upstream it may select answered empty, the answer itself (spec
-// §6.4 null tx lookup). An upstream still in flight in a sibling leg, or
-// one that failed transiently, may hold what the others lack, so the race
-// waits for it. Held for the hedge, every null waited a hedge delay and a
-// second sweep for a transaction that a block or mempool rarely brought
-// within it.
+// transaction lookup whose integrity enables integrity.NullTxLookup
+// (evm.NullTxLookupOn), outside a consensus slot, that every upstream it may
+// select answered empty, the answer itself (spec §6.4 null tx lookup). An
+// upstream still in flight in a sibling leg, or one that failed
+// transiently, may hold what the others lack, so the race waits for it.
+// Held for the hedge, every null waited a hedge delay and a second sweep for
+// a transaction that a block or mempool rarely brought within it.
 func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
-	return !consensusSlot && evm.NullTxLookup(req) && req.EveryUpstreamAnsweredEmpty()
+	return !consensusSlot && req.EveryUpstreamAnsweredEmpty() && evm.NullTxLookupOn(req.Network(), req)
 }

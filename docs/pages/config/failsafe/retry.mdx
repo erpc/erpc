@@ -219,7 +219,7 @@ Source: <SourceLink file="common/match.go" lines="18-78" />
 | `retryPending` | `networks[].directiveDefaults.retryPending` | \*bool | `nil` | Retries tx-lookup methods until `emptyResultMaxAttempts` reached. |
 | `blockUnavailableDelayMultiplier` | `networks[].evm.blockUnavailableDelayMultiplier` | \*float64 | `1.0` | Scales EMA block time: `dynamicDelay = blockTime × multiplier`. Source: <SourceLink file="common/defaults.go" lines="1978" /> |
 | `emptyResultConfidence` | `networks[].evm.emptyResultConfidence` | string | `"blockHead"` | Confidence guard: `blockHead` = trust empties at chain tip; `finalizedBlock` = stricter, retry empties for non-finalized blocks. Source: <SourceLink file="common/defaults.go" lines="2075-2079" /> |
-| `markEmptyAsErrorMethods` | `networks[].evm.markEmptyAsErrorMethods` | []string | `["eth_blockNumber","eth_getBlockByNumber","eth_getTransactionByBlockHashAndIndex","eth_getTransactionByBlockNumberAndIndex","eth_getUncleByBlockHashAndIndex","eth_getUncleByBlockNumberAndIndex","debug_traceTransaction","trace_transaction","trace_block","trace_get"]` | Methods whose `null` result is converted to `ErrEndpointMissingData`. Conversion only fires when `retryEmpty == true`. `eth_getTransactionReceipt` and `eth_getTransactionByHash` are left out: a null from every upstream is their answer ([hedge](/config/failsafe/hedge)). Source: <SourceLink file="common/defaults.go" lines="2623-2656" /> |
+| `markEmptyAsErrorMethods` | `networks[].evm.markEmptyAsErrorMethods` | []string | `["eth_blockNumber","eth_getBlockByNumber","eth_getTransactionByHash","eth_getTransactionByBlockHashAndIndex","eth_getTransactionByBlockNumberAndIndex","eth_getUncleByBlockHashAndIndex","eth_getUncleByBlockNumberAndIndex","debug_traceTransaction","trace_transaction","trace_block","trace_get"]` | Methods whose `null` result is converted to `ErrEndpointMissingData`. Conversion only fires when `retryEmpty == true`, and never for `eth_getTransactionByHash` where integrity enables `nullTxLookup`. Source: <SourceLink file="common/defaults.go" lines="2623-2655" /> |
 
 ### Worked examples
 
@@ -320,8 +320,8 @@ may return a hash that only a few nodes have ingested yet. Null from one node is
 
 **3. Conservative tx-lookup failsafe — no hedge fan-out.**
 A null `eth_getTransactionByHash` / `eth_getTransactionReceipt` means the tx is not
-indexed yet. Once every upstream answered null, eRPC answers null at once: no hedge
-waits, and no empty retry asks again ([hedge](/config/failsafe/hedge)). The retry below
+indexed yet. Where [integrity](/config/failsafe/integrity) enables `nullTxLookup`, eRPC answers
+null once every upstream answered null: no hedge waits, and no empty retry asks again. The retry below
 covers upstream errors; the EMA block-time delay drives it once it warms up, so
 `emptyResultDelay` is only a cold-start fallback. No hedge: parallel-blasting a not-found
 tx just multiplies load:
