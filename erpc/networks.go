@@ -128,9 +128,11 @@ type Network struct {
 	// evidence for Firm and routing only, never a head report (spec §6.5).
 	heldAt sync.Map
 	// tapSent is the highest block a tap of this instance wrote
-	// (tapSends.write): what a read at or below it was promised
-	// (countTapPromise).
-	tapSent atomic.Uint64
+	// (noteTapSent), and tapSentShared the highest any instance sharing
+	// state wrote: what a read at or below them was promised
+	// (countTapPromise). tapSentShared is nil without shared state.
+	tapSent       atomic.Uint64
+	tapSentShared data.CounterInt64SharedVariable
 	// rangeAsks is, per upstream id, its newest range-check Ask (spec
 	// §6.4 range check): every range check of that block or a lower one
 	// joins it.
@@ -1503,11 +1505,13 @@ func (n *Network) inHeadRegion(v *common.HeadRefusal) bool {
 
 // countTapPromise counts a block read of a tap-promise method
 // (common.TapPromiseMethod) whose final answer is a JSON null or a
-// missing-data error, for a block the view pins at or below sent, the
-// highest block a tap of this instance wrote before the read began: the
-// tap promise broke (spec §17). A read above sent is a client reading
-// ahead; a hash off the pins can be a reorged block, and a block below
-// them is availability: none is counted. eth_getLogs counts only by
+// missing-data error, for a block N with sent − reorgWindow < N ≤ sent,
+// sent the highest block a tap of any instance sharing state wrote
+// before the read began (tapSentHigh): the tap promise broke (spec §17).
+// A read above sent is a client reading ahead, and a block below the
+// window is availability: neither is counted. A read by hash counts only
+// for a hash this instance's view pins, which gives its number: a hash
+// off the pins can be a reorged block. eth_getLogs counts only by
 // blockHash: an empty range is an answer.
 func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, sent uint64) {
 	if sent == 0 || n.chainTracker == nil {
@@ -1524,8 +1528,7 @@ func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedReq
 	if rerr != nil {
 		return
 	}
-	view := n.chainTracker.View()
-	var c indexer.Cursor
+	var number uint64
 	switch {
 	case len(ref) == 66:
 		// A number ref parses as a hash too, zero-padded to 32 bytes.
@@ -1534,22 +1537,47 @@ func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedReq
 		if herr != nil || !ok || num <= 0 {
 			return
 		}
-		c.Number = uint64(num)
+		c := indexer.Cursor{Number: uint64(num)}
 		copy(c.Hash[:], h)
-		if !view.Pinned(c) {
+		if !n.chainTracker.View().Pinned(c) {
 			return
 		}
+		number = c.Number
 	case bn > 0 && method != "eth_getLogs":
-		c.Number = uint64(bn)
-		if _, ok := view.PinAt(c.Number); !ok {
-			return
-		}
+		number = uint64(bn)
 	default:
 		return
 	}
-	if c.Number <= sent {
+	if number <= sent && number+uint64(n.chainTracker.ReorgWindow()) > sent {
 		common.BreakTapPromise(n.projectId, n.Label(), method)
 	}
+}
+
+// noteTapSent raises the tap marks to block, a block a tap is about to
+// write: this instance's at once, the shared one only when this
+// instance's rose, so each instance publishes each block once.
+func (n *Network) noteTapSent(block uint64) {
+	for sent := n.tapSent.Load(); block > sent; sent = n.tapSent.Load() {
+		if n.tapSent.CompareAndSwap(sent, block) {
+			if n.tapSentShared != nil {
+				n.tapSentShared.TryUpdate(context.Background(), int64(block), time.Now())
+			}
+			return
+		}
+	}
+}
+
+// tapSentHigh is the highest block a tap of any instance sharing state
+// wrote, as this instance knows it: its own, or the shared mark another
+// instance published. Only a tap's write raises either, and a tap writes
+// only a block its view pins at or below its Head, so a vendor's bogus
+// head report never does.
+func (n *Network) tapSentHigh() uint64 {
+	sent := n.tapSent.Load()
+	if n.tapSentShared != nil {
+		sent = max(sent, uint64(max(n.tapSentShared.GetValue(), 0)))
+	}
+	return sent
 }
 
 // isNullResult reports whether resp's result is JSON null.
@@ -2907,7 +2935,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 	// Taken before any dispatch: a block a tap writes while the read runs
 	// was not promised to it (countTapPromise).
-	sent := n.tapSent.Load()
+	sent := n.tapSentHigh()
 	// One Head per request (spec §7), taken before the multiplexer and the
 	// cache, and its tags interpolated to it: the cache key, every attempt
 	// and hedge, and the response all see the same latest. The block the

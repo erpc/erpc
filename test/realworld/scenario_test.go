@@ -170,7 +170,7 @@ type scenario struct {
 // (an invariant, a refusal rule or tap_promise_broken) by n on pod: each
 // band probe of a block no vendor has is one retried_missing (§6.4, rows
 // U12, X8, U13, K7), a read of an old-chain block the regression guard
-// still promises one served_missing (row C16), a read of a block the
+// still promises one served_missing (row C16), a read of a block any
 // pod's taps wrote that every vendor answers null one tap_promise_broken
 // (row U7).
 func (s *scenario) owe(pod int, series string, n float64) {

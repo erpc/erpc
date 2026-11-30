@@ -310,7 +310,7 @@ var (
 	MetricTapPromiseBrokenTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "tap_promise_broken_total",
-		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block the view pins at or below the highest block a tap of this instance wrote before the read began; must stay 0.",
+		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block within reorgWindow at or below the highest block a tap of any instance sharing state wrote before the read began; must stay 0.",
 	}, []string{"project", "network", "method"})
 
 	MetricChainTrackerConfirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
