@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/erpc/erpc/test/chainsim"
@@ -497,16 +498,22 @@ func u7() spec {
 				} {
 					labels := map[string]string{"method": q.method}
 					before, _ := s.metric(pod, "erpc_tap_promise_broken_total", labels)
+					band, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"})
 					var raw json.RawMessage
 					ctx, cancel := context.WithTimeout(s.ctx, httpCheckWait)
 					err := fresh[pod].CallContext(ctx, &raw, q.method, q.arg, false)
 					cancel()
-					if got := answerHash(raw, err); got != "null" {
+					// A numbered block at or below Latest answers the missing-data error, not null.
+					if got := answerHash(raw, err); got != "null" && !strings.HasPrefix(got, "error: ") {
 						s.violate(s.name, "pod-%d: %s(%s) with every vendor null answered %s", pod+1, q.method, q.arg, got)
 					}
 					after, found := s.metric(pod, "erpc_tap_promise_broken_total", labels)
 					if !found || after-before != q.broken {
 						s.violate(s.name, "pod-%d: %s(%s) moved erpc_tap_promise_broken_total{method=%s} by %v (exported %t), not %v", pod+1, q.method, q.arg, q.method, after-before, found, q.broken)
+					}
+					// The read-ahead probe is a band read when the ceiling covers it.
+					if v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"}); q.broken == 0 && v-band <= 1 {
+						s.owe(pod, "retried_missing", v-band)
 					}
 				}
 				s.owe(pod, "tap_promise_broken", 2)

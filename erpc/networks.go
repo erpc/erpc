@@ -1526,9 +1526,12 @@ func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedReq
 	}
 	view := n.chainTracker.View()
 	var c indexer.Cursor
-	if h, herr := util.ParseBlockHashHexToBytes(ref); herr == nil {
+	switch {
+	case len(ref) == 66:
+		// A number ref parses as a hash too, zero-padded to 32 bytes.
+		h, herr := util.ParseBlockHashHexToBytes(ref)
 		num, ok := n.chainTracker.HeldNumber(ref)
-		if !ok || num <= 0 {
+		if herr != nil || !ok || num <= 0 {
 			return
 		}
 		c.Number = uint64(num)
@@ -1536,12 +1539,12 @@ func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedReq
 		if !view.Pinned(c) {
 			return
 		}
-	} else if bn > 0 && method != "eth_getLogs" {
+	case bn > 0 && method != "eth_getLogs":
 		c.Number = uint64(bn)
 		if _, ok := view.PinAt(c.Number); !ok {
 			return
 		}
-	} else {
+	default:
 		return
 	}
 	if c.Number <= sent {
