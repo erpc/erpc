@@ -511,7 +511,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		if c.score(cand.id) > c.score(order[0].id)+bt/4 {
 			break
 		}
-		if w := dueFor(cand, now, bt); cand.interval > 0 && w >= 0 && w > waited {
+		if w := dueFor(cand, now); w >= 0 && w > waited {
 			id, waited = cand.id, w
 		}
 	}
@@ -535,7 +535,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 // window of its next health poll, one interval up to its tick, has no
 // local fetch yet, so a fetch now meets that poll's latest part; negative
 // while not due, and for a voter with no poll.
-func dueFor(cand fetchCandidate, now time.Time, bt time.Duration) time.Duration {
+func dueFor(cand fetchCandidate, now time.Time) time.Duration {
 	next := cand.poller.NextPollAt()
 	if cand.interval <= 0 || next.IsZero() {
 		return -1
@@ -567,7 +567,7 @@ func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Durat
 		}
 		turns += min(1, float64(bt)/float64(cand.interval))
 		last := cand.poller.LatestAskAt()
-		if n := t.votes[cand.id]; !c.busy(cand.id) && dueFor(cand, now, bt) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
+		if n := t.votes[cand.id]; !c.busy(cand.id) && dueFor(cand, now) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
 			dues = append(dues, due{cand, last})
 		}
 	}
