@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -21,7 +22,7 @@ const fetchRetries = 3
 
 // headFetcher is a lane's head fetcher (spec §6.8): while the lane has
 // demand it fetches each next block once at its expected arrival, retries
-// quickly when early, confirms a new block with a second voter, and backs
+// quickly when early, lets voters whose turn is due vote, and backs
 // off on a missed slot or a halt. Every answer is an observation of its
 // voter, through intake like any other. Only the tracker's goroutine
 // touches it.
@@ -53,6 +54,9 @@ type headFetcher struct {
 	out, probe          *fetchAsk
 	aimed, early, again bool
 	lastAsk, lastDone   time.Time
+	// demoted is the voter whose slot fetch answered behind another
+	// channel: it yields the next slot's probe (newSlot).
+	demoted string
 	// fix is a fetch off the loop (catch_up, guarantee, holder, edge,
 	// cold) the loop waits on until it answers or its hedge time passes.
 	fix *fetchAsk
@@ -91,6 +95,12 @@ type fetchAsk struct {
 	kind                string
 	byNumber            bool
 	hedged, done, again bool
+}
+
+// slotted reports whether f is one of the slot loop's own fetches of the
+// target, whose answer below it is early: probe, retry, slot, proof.
+func (f *fetchAsk) slotted() bool {
+	return f.kind == "probe" || f.kind == "retry" || f.kind == "slot" || f.kind == "proof"
 }
 
 func (c *headFetcher) reset() {
@@ -281,10 +291,12 @@ func (c *headFetcher) due() time.Time {
 	return c.nextAt
 }
 
-// fetchCandidate is one voter the fetcher may fetch.
+// fetchCandidate is one voter the fetcher may fetch, and its
+// statePollerInterval (0: none), the turns its operator pays for.
 type fetchCandidate struct {
-	id     string
-	poller common.EvmStatePoller
+	id       string
+	poller   common.EvmStatePoller
+	interval time.Duration
 }
 
 // fetchCandidates are the lane's voters the fetcher may fetch now, in
@@ -310,7 +322,11 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 			continue
 		}
 		if p := eu.EvmStatePoller(); p != nil && !p.IsObjectNull() && !p.HeadBackingOff() {
-			out = append(out, fetchCandidate{id: id, poller: p})
+			cand := fetchCandidate{id: id, poller: p}
+			if cfg := ups[i].Config(); cfg != nil && cfg.Evm != nil {
+				cand.interval = cfg.Evm.StatePollerInterval.Duration()
+			}
+			out = append(out, cand)
 		}
 	}
 	return out
@@ -442,11 +458,11 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 // §6.8). When it follows the previous target's sight, that sight moves
 // the probe's voter's aim up a step if the probe answered early and the
 // block came within the slot window (a missed slot or a late proposal
-// moves none), and, below q voters holding it, one confirming fetch goes
-// to the next voter. Its first fetch goes at the expected arrival at the
-// fastest voter (expected), a round trip before; on a fast chain at
-// max(2 RTT, bt) after the top sight; after a pushed sight at a quarter
-// block past the next push's due time, as a hedge.
+// moves none), and the voters whose turn is due vote (vote). Its first
+// fetch goes at the expected arrival at the fastest voter (expected), a
+// round trip before, the voter that answered behind last slot excepted;
+// on a fast chain at max(2 RTT, bt) after the top sight; after a pushed
+// sight at a quarter block past the next push's due time, as a hedge.
 func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	top := c.sights[len(c.sights)-1]
@@ -457,14 +473,20 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo = target, true, 0, 0, ""
 	c.out, c.probe, c.aimed, c.early, c.again = nil, nil, false, false, false
-	if moved && pace == 0 && !top.pushed {
-		t.confirm(cands, now)
+	if moved && pace == 0 {
+		t.vote(cands, now, bt)
 	}
 	order := c.byScore(cands)
 	if len(order) == 0 {
 		c.slotAt, c.dueAt = now, now
 		return
 	}
+	// A voter that answered behind another channel last slot yields the
+	// probe for one slot.
+	if len(order) > 1 && order[0].id == c.demoted {
+		order = order[1:]
+	}
+	c.demoted = ""
 	id := order[0].id
 	switch {
 	case c.fast(cands, bt):
@@ -482,24 +504,34 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 }
 
-// confirm sends one fetch to the fastest free voter that does not hold
-// the top block while fewer than q voters' votes do (spec §6.5 Firm).
-func (t *ChainTracker) confirm(cands []fetchCandidate, now time.Time) {
+// vote sends, at a new block's first sight, the fetches of the voters
+// whose turn is due (spec §6.8 turns): each last fetched its
+// statePollerInterval or more ago and not yet holding the block, longest
+// waiting first, at most ceil(Σ min(1, bt/I)) − 1 of them, the slot's
+// probe taking a turn too. They are hash votes on the new block, the
+// turns their polls pay for, and give Firm its q holders; with no turn
+// due, Firm waits for the next one or a poll.
+func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Duration) {
 	c := &t.fetcher
-	top, held := c.top(), 0
-	for _, id := range t.voters.Voters {
-		if n := t.votes[id]; t.alive(n) && n.h.number >= top {
-			held++
+	type due struct {
+		cand fetchCandidate
+		last time.Time
+	}
+	var turns float64
+	var dues []due
+	for _, cand := range cands {
+		if cand.interval <= 0 {
+			continue
+		}
+		turns += min(1, float64(bt)/float64(cand.interval))
+		last := cand.poller.LatestAskAt()
+		if n := t.votes[cand.id]; !c.busy(cand.id) && !last.Add(cand.interval).After(now) && (!t.alive(n) || n.h.number < c.top()) {
+			dues = append(dues, due{cand, last})
 		}
 	}
-	if held >= max(t.voters.Need, 1) {
-		return
-	}
-	for _, cand := range c.byScore(cands) {
-		if n := t.votes[cand.id]; !t.alive(n) || n.h.number < top {
-			t.fire(cand.id, now, "confirm")
-			return
-		}
+	slices.SortStableFunc(dues, func(a, b due) int { return a.last.Compare(b.last) })
+	for _, d := range dues[:min(len(dues), max(int(math.Ceil(turns-1e-9))-1, 0))] {
+		t.fire(d.cand.id, now, "vote")
 	}
 }
 
@@ -723,8 +755,13 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		return
 	case !current:
 		outcome = "behind"
-	default:
+		if f.slotted() {
+			c.demoted = f.id
+		}
+	case f.slotted():
 		outcome = "early"
+	default:
+		outcome = "same"
 	}
 	if loop && current {
 		c.lastDone = now
