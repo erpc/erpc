@@ -484,7 +484,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	moved := c.planned && target != c.target
 	if moved && c.probe != nil && c.early && !top.from.After(c.slotAt.Add(c.window(cands, bt))) {
 		v := c.voter(c.probe.id)
-		v.aim = min(v.aim+c.step(c.probe.id, bt), bt/2)
+		v.aim = min(v.aim+c.step(c.probe.id, bt), bt)
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo = target, true, 0, 0, ""
 	c.out, c.probe, c.aimed, c.early, c.again = nil, nil, false, false, false
@@ -518,6 +518,11 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	switch {
 	case c.fast(cands, bt):
 		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
+		c.dueAt = c.slotAt
+	case c.cacheFed:
+		// The cache's poll brings each block before the vendors hold it: a
+		// fetch only hedges a stalled cache, a block after it is due.
+		c.slotAt = top.at.Add(2 * bt)
 		c.dueAt = c.slotAt
 	case top.pushed:
 		c.slotAt = top.at.Add(bt + max(bt/4, 2*c.rttOf(id)))
