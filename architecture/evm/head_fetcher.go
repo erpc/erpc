@@ -256,13 +256,28 @@ func (c *headFetcher) step(id string, bt time.Duration) time.Duration {
 // one block, and id's aim. On a slot chain (bt of 2 s or more on whole
 // seconds, the top header's timestamp a slot or less from now) the slot
 // starts at that timestamp, so a late sight moves no slot and aim starts
-// at bt/10; else at the top block's first local sight, aim from 0.
+// at bt/10. Else it is the earliest of the recent first sights carried
+// forward a block time each, since the last gap of half a block or more
+// (a missed slot, a halt), aim from 0: each sight bounds when its block
+// came from above, and anchored on the top sight alone a late hit made
+// every next probe as late.
 func (c *headFetcher) expected(id string, bt time.Duration, now time.Time) time.Time {
 	top := c.sights[len(c.sights)-1]
 	base, grid := top.at, false
 	if slot := bt.Round(time.Second); top.ts > 0 && slot >= 2*time.Second && (bt-slot).Abs() <= slot/100 {
 		if ts := time.Unix(int64(top.ts), 0); ts.Add(slot).Sub(now).Abs() <= slot {
 			base, bt, grid = ts, slot, true
+		}
+	}
+	if !grid {
+		for i := len(c.sights) - 2; i >= 0; i-- {
+			s, next := c.sights[i], c.sights[i+1]
+			if next.at.Sub(s.at) > time.Duration(next.number-s.number)*bt+bt/2 {
+				break
+			}
+			if at := s.at.Add(time.Duration(top.number-s.number) * bt); at.Before(base) {
+				base = at
+			}
 		}
 	}
 	v := c.voter(id)
@@ -487,7 +502,19 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		order = order[1:]
 	}
 	c.demoted = ""
-	id := order[0].id
+	// The probe is a due turn where one is near the fastest: of the voters
+	// within bt/4 of its score, the one waiting longest past its
+	// statePollerInterval, so probes rotate and pay for the health polls'
+	// latest part.
+	id, waited := order[0].id, time.Duration(-1)
+	for _, cand := range order {
+		if c.score(cand.id) > c.score(order[0].id)+bt/4 {
+			break
+		}
+		if w := now.Sub(cand.poller.LatestAskAt()) - cand.interval; cand.interval > 0 && w >= 0 && w > waited {
+			id, waited = cand.id, w
+		}
+	}
 	switch {
 	case c.fast(cands, bt):
 		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
