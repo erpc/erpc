@@ -21,7 +21,7 @@ import (
 //     upstream, Prism's voter), the network takes it as that voter's poll
 //     of latest: the same request to the same server, which the voter's
 //     own client would send. Else it proves its block exists
-//     (ChainTracker.Sighted), so the block clock fetches it at once.
+//     (ChainTracker.Sighted), so the head fetcher fetches it at once.
 //   - Clamp, with evm.servedTip.followCacheHead: a network-wide read's
 //     "latest" stops at it, so a client that reads "latest" and then asks
 //     for that block's receipts, logs or body asks for a block the cache

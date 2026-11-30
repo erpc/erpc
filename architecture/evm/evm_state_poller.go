@@ -796,10 +796,9 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 // errHeldNotFound: a held fetch's node answered no block for the number.
 var errHeldNotFound = errors.New("node answered no block")
 
-// FetchHeld fetches block number from the upstream for the block clock:
-// a by-hash answer's proven block (spec §6.4, §6.8 proof probe), or the
-// shared early fetch of
-// a block reads wait for (§6.8). By number, the node answers its
+// FetchHeld fetches block number from the upstream for the head fetcher:
+// a by-hash answer's proven block (spec §6.4, §6.8 trigger), or the
+// target a read waits for (§6.8 read ahead). By number, the node answers its
 // canonical block: by hash it answers a side block it saw too, which
 // would vote an orphan. Its header, with an intake bound, goes to it as
 // this upstream's held header (HeaderHeld), sent at the answer's At; the
@@ -1372,7 +1371,7 @@ type pollSource struct {
 type HeaderKind uint8
 
 const (
-	// HeaderPolled: a poll of latest, the block clock's included; it votes
+	// HeaderPolled: a poll of latest, the head fetcher's included; it votes
 	// (spec §6.3).
 	HeaderPolled HeaderKind = iota
 	// HeaderStreamed: a push on its source's own channel (spec §6.2).
@@ -1382,23 +1381,23 @@ const (
 	HeaderForkPolled
 	// HeaderCached: the cache's poll of latest at the voter's own server
 	// (spec §6.8 cache head): it votes as a poll does, and reaches the
-	// block clock as a push does, since no fetch of the voter brought it.
+	// head fetcher as a push does, since no fetch of the voter brought it.
 	HeaderCached
 	// HeaderReadFull: a client's read of latest with its transactions,
 	// sent as the tag (spec §6.4 client read): it votes as a poll does;
 	// its header lacks the block's transaction hashes, so it seeds no
 	// cache entry of the block (§6.8 seed).
 	HeaderReadFull
-	// HeaderHeld: a block the block clock fetched by number, a by-hash
-	// answer's proven block or a read ahead's shared early fetch (FetchHeld,
+	// HeaderHeld: a block the head fetcher fetched by number, a by-hash
+	// answer's proven block or the target a read waits for (FetchHeld,
 	// spec §6.4, §6.8): it votes as a poll does, the node holds the block;
 	// it says nothing of the node's head above it, so it bounds no hold of
 	// a later block (§6.8 hold bounds).
 	HeaderHeld
 )
 
-// pushed: no fetch of the voter brought the header, so to the block clock
-// it arrives as a push does.
+// pushed: no fetch of the voter brought the header, so to the head
+// fetcher it arrives as a push does.
 func (k HeaderKind) pushed() bool { return k == HeaderStreamed || k == HeaderCached }
 
 // label names k in metrics: the via of erpc_head_sight_delay_seconds.

@@ -54,7 +54,7 @@ type Network struct {
 	cacheDal             common.CacheDAL
 	// cacheHead is the cache's fresh head (evm.CacheHead), nil without a
 	// head-aware realtime policy: its poll is its own voter's poll of
-	// latest, else sights blocks for the block clock (cacheHeadPolled), and
+	// latest, else a trigger of the head fetcher (cacheHeadPolled), and
 	// with evm.servedTip.followCacheHead it lowers network-wide reads'
 	// Latest (anchorHead). servedLatest is the Latest those reads took
 	// last, its Clamp's floor.
@@ -1364,7 +1364,7 @@ func (n *Network) EvmLatestAskAt(ids []string) map[string]time.Time {
 }
 
 // EvmAskHead is the Ask of upstreamId's head at pace, after after, for a
-// chain tracker's settle or block clock (spec §6.5 rule 5, §6.8);
+// chain tracker's settle or head fetcher (spec §6.5 rule 5, §6.8);
 // AskBackoff when the network has no such upstream with a poller.
 func (n *Network) EvmAskHead(ctx context.Context, upstreamId string, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) common.HeadAnswer {
 	if n.upstreamsRegistry != nil {
@@ -1382,7 +1382,7 @@ func (n *Network) EvmAskHead(ctx context.Context, upstreamId string, need common
 }
 
 // EvmFetchHeld fetches block number from upstreamId for a chain tracker's
-// block clock's shared early fetch (spec §6.8,
+// head fetcher (spec §6.8,
 // evm.EvmStatePoller.FetchHeld); AskBackoff when the network has no such
 // upstream with a poller.
 func (n *Network) EvmFetchHeld(ctx context.Context, upstreamId string, number uint64) common.HeadAnswer {
@@ -1612,7 +1612,7 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 // a null asks the next holder at once; no answer within its hedge delay
 // (logsHedgeDelay) asks the next too, the first still in flight. With no
 // such holder left, it waits for one whose evidence reaches block, which
-// the clock's fetches bring (it sends no fetch of its own), until W after
+// the head fetcher's fetches bring (it sends no fetch of its own), until W after
 // u's answer. An upstream below block is never asked: its empty answer
 // proves nothing. Nobody within W: u is asked once more and its answer
 // served (maybe_reasked), since a log index that trailed u's head catches
@@ -2614,7 +2614,7 @@ func readsHeadTag(ctx context.Context, req *common.NormalizedRequest, latestHead
 }
 
 // headFamilyMethod is the method whose answers time an upstream's round
-// trip for byRoundTrip: the clock's fetches and the client reads of a
+// trip for byRoundTrip: the head fetcher's fetches and the client reads of a
 // block at or near the head both send it, so every upstream that serves
 // either has a sample, and its small fixed answer times the link, not
 // the work.
@@ -4190,7 +4190,7 @@ func (n *Network) handleBlockSkip(
 	req.MarkUpstreamCompleted(ctx, u, nil, errToStore)
 
 	// When the block is slightly ahead (retryable), the skip is the lane's
-	// read ahead of it (spec §6.4, §6.8): the clock's shared early fetch
+	// read ahead of it (spec §6.4, §6.8): the head fetcher's fetch of it
 	// brings its holders, the request never waits on it, and the retry
 	// after blockUnavailableDelay sees their heads. A block at or below the
 	// request Head's Latest, or one the view pins (Held), asks nothing more:

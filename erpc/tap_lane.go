@@ -41,7 +41,7 @@ func gated(f indexer.ChainFeed, nw *Network, selector string) indexer.ChainFeed 
 // Read returns the next batch from c up to the lane's Head: Applied blocks
 // above it, or every one while the network-wide pins hold another block at
 // its number, wait for the lane's view to move. Each Read is the lane's
-// demand, so its block clock runs while the tap waits (spec §6.8).
+// demand, so its head fetcher runs while the tap waits (spec §6.8).
 // Reverted blocks pass, so a reorg still reaches the client. Each Applied
 // block is ready from the later of its stamp and when the lane's view
 // first reached it.

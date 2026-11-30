@@ -45,8 +45,8 @@ var (
 //
 // Heads are wanted while a tap needs every block (pace 0: eth_subscribe
 // newHeads or logs, a gRPC block stream) and sourceIdleStop after; a
-// paced tap, the integrity follow tap, is fed by the block clock alone.
-// Heads that no push brings come from each lane's block clock (spec §6.8),
+// paced tap, the integrity follow tap, is fed by the head fetcher alone.
+// Heads that no push brings come from each lane's head fetcher (spec §6.8),
 // which fetches the voters' heads while taps demand them. It runs on one
 // goroutine, from network init whether or not a WebSocket or gRPC server
 // runs, and wakes on demand changes, hash-voter changes, subscribe
@@ -66,7 +66,7 @@ type sourceReconciler struct {
 	sources map[string]*source
 	mu      sync.Mutex
 	// heads: some upstream is a subscription source or has a poller the
-	// block clock fetches; push: some push source can carry pending
+	// head fetcher fetches; push: some push source can carry pending
 	// transactions.
 	heads, push bool
 	// headsSeen is when a pass last saw heads wanted by a tap, or saw that
@@ -160,7 +160,7 @@ func pendingRefusal(err error) bool {
 
 // source is one upstream's transports: push over its WebSocket client,
 // when mode is not off; clocked: its state poller is bound to intake, so
-// the block clock can fetch its heads.
+// the head fetcher can fetch its heads.
 type source struct {
 	id      string
 	mode    common.SubscriptionSourceMode
@@ -709,7 +709,7 @@ func (n *Network) subscriptionSourced(subType string) bool {
 }
 
 // live reports whether a source the last pass set feeds subType now: a
-// connected push source, or for heads the block clock of a network with a
+// connected push source, or for heads the head fetcher of a network with a
 // poller.
 func (r *sourceReconciler) live(subType string) bool {
 	switch subType {

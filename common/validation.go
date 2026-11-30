@@ -1189,7 +1189,7 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 	}
 	pushes := e.SubscriptionSource != "" && e.SubscriptionSource != SubscriptionSourceOff
 	// A source is push only (spec §5.1): heads of any other endpoint come
-	// from the block clock.
+	// from the head fetcher.
 	if pushes && !util.IsWsEndpoint(u.Endpoint) {
 		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource %s needs a ws or wss endpoint, %s is not one", u.Id, e.SubscriptionSource, util.RedactEndpoint(u.Endpoint))
 	}

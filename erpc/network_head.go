@@ -48,7 +48,7 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // interpolation all see the same Latest. A request naming the finalized
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
 // Finality). A read of latest
-// (evm.ReadsLatest) is the block clock's demand (§6.8); the first after W
+// (evm.ReadsLatest) is the head fetcher's demand (§6.8); the first after 2 W
 // without demand waits for the view to reach the idle edge's fetch,
 // before the cache: a cache hit is pinned to that Head too. A head number
 // never waits. A network-wide client request's
@@ -372,8 +372,8 @@ func (n *Network) markLanes(u common.Upstream) {
 // upstreams with known heads serves its first request with a Head, then
 // computes the dirty lanes on each wake (markLanes) and marks every lane
 // each headRefresh until the app stops, and runs the cache head's poll
-// (evm.CacheHead.Run), whose heads are its own voter's polls or the block
-// clock's sightings (cacheHeadPolled), as long. Once per network: its
+// (evm.CacheHead.Run), whose heads are its own voter's polls or the head
+// fetcher's triggers (cacheHeadPolled), as long. Once per network: its
 // bootstrap can run again after it succeeded.
 func (n *Network) startHeads() {
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm || n.appCtx == nil {
@@ -956,8 +956,8 @@ func selectorOf(req *common.NormalizedRequest) string {
 
 // EvmAwaitCeiling waits for selector sel's lane ceiling to reach block, at
 // most W or until ctx ends (spec §6.4 near future). The wait is the lane's
-// read ahead of block (readAhead): the block clock's shared early fetch
-// and its ladder move the ceiling, and the wait fetches nothing of its
+// read ahead of block (readAhead): the head fetcher's slot loop fetches
+// it and moves the ceiling, and the wait fetches nothing of its
 // own. It returns the ceiling and oldest report it last saw.
 func (n *Network) EvmAwaitCeiling(ctx context.Context, sel string, block int64) (ceiling int64, oldestReportAt time.Time) {
 	n.readAhead(sel, block)
@@ -1206,7 +1206,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 // toBlock (spec §6.4 range check), until u, whose counter is below
 // toBlock, holds it, at most W or until ctx ends, and reports whether it
 // does. While toBlock is above the lane's Latest, the wait is the lane's
-// read ahead (readAhead): the clock's shared fetch brings it, and the wait
+// read ahead (readAhead): the head fetcher's fetch brings it, and the wait
 // fetches nothing of its own. Once the block exists (the lane's Latest
 // reaches it), an untried upstream of u's tier whose evidence shows it
 // goes first: u is skipped with no fetch (holderAhead). With none, u is
