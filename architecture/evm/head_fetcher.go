@@ -741,7 +741,7 @@ func (t *ChainTracker) fireBlock(id, kind string, number uint64, now time.Time) 
 
 // fetchAnswered takes the answer to fetch f on the tracker's goroutine,
 // after the observation it carried, and counts it by f's kind and outcome.
-// A new block's probe moves its voter's aim down a quarter step. A loop
+// A new block's probe moves its voter's aim down an eighth step. A loop
 // fetch another fetch met at or below f's top says nothing of target
 // (joined): it goes again at once to the same voter, once.
 func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswer) {
@@ -794,7 +794,7 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		if f == c.probe {
 			bt := t.BlockTime()
 			v := c.voter(f.id)
-			v.aim = max(v.aim-c.step(f.id, bt)/4, -bt/4)
+			v.aim = max(v.aim-c.step(f.id, bt)/8, -bt/4)
 		}
 	case a.Outcome != common.AskFetched && loop && current && !f.again:
 		c.dueAt, c.dueTo, c.again, c.tries = now, f.id, true, c.tries-1
