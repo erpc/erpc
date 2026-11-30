@@ -496,7 +496,7 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 	})
 }
 
-func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
+func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	fillFetches := func() float64 {
@@ -509,8 +509,10 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 	type forwardUnderTest struct{}
 	fctx := func(ctx context.Context) context.Context { return context.WithValue(ctx, forwardUnderTest{}, true) }
 	marked := func(r *http.Response) bool { return r.Request.Context().Value(forwardUnderTest{}) != nil }
-	// numberedBlockCalls counts block fetches by number.
-	var traceCalls, numberedBlockCalls atomic.Int32
+	// numberedBlockCalls counts block fetches by number; calls, each
+	// method's calls of a Forward under test.
+	var traceCalls, receiptCalls, numberedBlockCalls atomic.Int32
+	calls := map[string]*atomic.Int32{"debug_traceBlockByNumber": &traceCalls, "eth_getBlockReceipts": &receiptCalls}
 	var empty atomic.Bool
 	var latestNum atomic.Int64
 	latestNum.Store(0x3e8)
@@ -569,17 +571,28 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + headers[n] + `}`))
 			return r
 		}).BodyString(`{}`)
-		gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "debug_traceBlockByNumber") }).Reply(200).Map(func(r *http.Response) *http.Response {
-			if marked(r) {
-				traceCalls.Add(1)
-			}
-			result := `[{"result":{"type":"CALL","gasUsed":"0x0"}}]`
-			if empty.Load() && (blockRef(util.SafeReadBody(r.Request)) != 0x3ea || host == "http://rpc1.localhost") {
-				result = "[" + strings.Repeat(" ", 128) + "]"
-			}
-			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
-			return r
-		}).BodyString(`{}`)
+		// A block with transactions answers them; an empty one, or rpc1 for
+		// any block, answers an empty array. Receipts come as nodes send
+		// them, traces padded with whitespace.
+		for method, full := range map[string]string{
+			"debug_traceBlockByNumber": `[{"result":{"type":"CALL","gasUsed":"0x0"}}]`,
+			"eth_getBlockReceipts":     `[{"transactionHash":"0x` + strings.Repeat("cd", 32) + `","status":"0x1","logs":[]}]`,
+		} {
+			gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).Reply(200).Map(func(r *http.Response) *http.Response {
+				if marked(r) {
+					calls[method].Add(1)
+				}
+				result := full
+				if empty.Load() && (blockRef(util.SafeReadBody(r.Request)) != 0x3ea || host == "http://rpc1.localhost") {
+					result = "[]"
+					if method == "debug_traceBlockByNumber" {
+						result = "[" + strings.Repeat(" ", 128) + "]"
+					}
+				}
+				r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+				return r
+			}).BodyString(`{}`)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -593,17 +606,22 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 	n.sources.start(ctx)
 	// The project calls it for a client request; the follow tap starts there.
 	evm.ClientRequested(n)
-	request := func(ref string) *common.NormalizedRequest {
-		r := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByNumber","params":["%s",{"tracer":"callTracer"}]}`, ref)))
+	request := func(method, ref string) *common.NormalizedRequest {
+		params := fmt.Sprintf(`["%s"]`, ref)
+		if method == "debug_traceBlockByNumber" {
+			params = fmt.Sprintf(`["%s",{"tracer":"callTracer"}]`, ref)
+		}
+		r := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}`, method, params)))
 		r.SetNetwork(n)
 		r.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 		return r
 	}
-	warm := request("0x3e8")
+	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
+	warm := trace("0x3e8")
 	resp, err := n.Forward(ctx, warm)
 	require.NoError(t, err)
 	resp.Release()
-	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyTraceBlock(warm) }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(warm) }, 2*time.Second, 10*time.Millisecond)
 	// Fill holds the pinned chain reorgWindow blocks below the head and
 	// stops there: no resumable tap is open.
 	tracker := evm.ChainTrackerOf(ctx, n, "")
@@ -618,27 +636,30 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 	require.Equal(t, 0x3e8-window, from, "fill stops reorgWindow blocks below the head")
 	require.Equal(t, fills, fillFetches(), "no fill fetch below reorgWindow")
 	empty.Store(true)
-	// 0x3e8 and 0x3e7 are pinned with no transactions; latest is a tag and
-	// 0x100 lies below the window, so neither is proven.
-	for _, ref := range []string{"0x3e8", "0x3e7", "latest", "0x100"} {
-		beforeTrace, beforeBlock := traceCalls.Load(), numberedBlockCalls.Load()
-		start := time.Now()
-		resp, err = n.Forward(fctx(ctx), request(ref))
-		require.NoError(t, err)
-		jrr, e := resp.JsonRpcResponse()
-		require.NoError(t, e)
-		t.Logf("ref=%s result=%q proof=%v", ref, jrr.GetResultString(), evm.HasVerifiedEmptyTraceBlock(resp.Request()))
-		require.True(t, strings.HasPrefix(strings.TrimSpace(jrr.GetResultString()), "["))
-		resp.Release()
-		calls := traceCalls.Load() - beforeTrace
-		if ref == "0x3e8" || ref == "0x3e7" {
-			require.Equal(t, int32(1), calls)
-			require.Equal(t, beforeBlock, numberedBlockCalls.Load(), "the held pin proves the block: no block fetch at all")
-			require.Less(t, time.Since(start), 250*time.Millisecond)
-		} else {
-			require.Greater(t, calls, int32(1))
+	// 0x3e8 and 0x3e7 are pinned with no transactions, so their empty
+	// traces and receipts are the answer; latest is a tag and 0x100 lies
+	// below the window, so neither is proven.
+	for method, counter := range calls {
+		for _, ref := range []string{"0x3e8", "0x3e7", "latest", "0x100"} {
+			before, beforeBlock := counter.Load(), numberedBlockCalls.Load()
+			start := time.Now()
+			resp, err = n.Forward(fctx(ctx), request(method, ref))
+			require.NoError(t, err)
+			jrr, e := resp.JsonRpcResponse()
+			require.NoError(t, e)
+			t.Logf("method=%s ref=%s result=%q proof=%v", method, ref, jrr.GetResultString(), evm.HasVerifiedEmptyBlock(resp.Request()))
+			require.True(t, strings.HasPrefix(strings.TrimSpace(jrr.GetResultString()), "["))
+			resp.Release()
+			got := counter.Load() - before
+			if ref == "0x3e8" || ref == "0x3e7" {
+				require.Equal(t, int32(1), got, "%s %s", method, ref)
+				require.Equal(t, beforeBlock, numberedBlockCalls.Load(), "the held pin proves the block: no block fetch at all")
+				require.Less(t, time.Since(start), 250*time.Millisecond)
+			} else {
+				require.Greater(t, got, int32(1), "%s %s", method, ref)
+			}
+			t.Logf("method=%s ref=%s calls=%d numberedBlockCalls=%d elapsed=%v", method, ref, got, numberedBlockCalls.Load()-beforeBlock, time.Since(start))
 		}
-		t.Logf("ref=%s traceCalls=%d numberedBlockCalls=%d elapsed=%v", ref, calls, numberedBlockCalls.Load()-beforeBlock, time.Since(start))
 	}
 	// With no source, the follow tap's demand makes the tracker ask for
 	// latest each block time: the pins follow the network head.
@@ -650,24 +671,27 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3ea)
 		return ok
 	}, 2*time.Second, 10*time.Millisecond)
-	noRoot := request("0x3e9")
-	require.False(t, evm.HasVerifiedEmptyTraceBlock(noRoot), "a header without transactionsRoot proves nothing")
-	beforeMissing := traceCalls.Load()
-	resp, err = n.Forward(fctx(ctx), noRoot)
-	require.NoError(t, err)
-	resp.Release()
-	require.Greater(t, traceCalls.Load()-beforeMissing, int32(1))
-	t.Logf("no transactionsRoot traceCalls=%d", traceCalls.Load()-beforeMissing)
-	beforeNonempty := traceCalls.Load()
-	resp, err = n.Forward(fctx(ctx), request("0x3ea"))
-	require.False(t, evm.HasVerifiedEmptyTraceBlock(request("0x3ea")), "a transactionsRoot of one transaction proves the block is not empty")
-	require.NoError(t, err)
-	jrr, err := resp.JsonRpcResponse()
-	require.NoError(t, err)
-	require.Contains(t, jrr.GetResultString(), "CALL")
-	resp.Release()
-	require.Equal(t, int32(2), traceCalls.Load()-beforeNonempty)
-	t.Logf("known nonempty traceCalls=%d", traceCalls.Load()-beforeNonempty)
+	marker := map[string]string{"debug_traceBlockByNumber": "CALL", "eth_getBlockReceipts": "transactionHash"}
+	for method, counter := range calls {
+		noRoot := request(method, "0x3e9")
+		require.False(t, evm.HasVerifiedEmptyBlock(noRoot), "a header without transactionsRoot proves nothing")
+		beforeMissing := counter.Load()
+		resp, err = n.Forward(fctx(ctx), noRoot)
+		require.NoError(t, err)
+		resp.Release()
+		require.Greater(t, counter.Load()-beforeMissing, int32(1), method)
+		t.Logf("method=%s no transactionsRoot calls=%d", method, counter.Load()-beforeMissing)
+		beforeNonempty := counter.Load()
+		resp, err = n.Forward(fctx(ctx), request(method, "0x3ea"))
+		require.False(t, evm.HasVerifiedEmptyBlock(request(method, "0x3ea")), "a transactionsRoot of one transaction proves the block is not empty")
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		require.Contains(t, jrr.GetResultString(), marker[method], "rpc1's empty array is no answer for a block with a transaction")
+		resp.Release()
+		require.Equal(t, int32(2), counter.Load()-beforeNonempty, method)
+		t.Logf("method=%s known nonempty calls=%d", method, counter.Load()-beforeNonempty)
+	}
 	latestNum.Store(0x3eb)
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
 		u.EvmStatePoller().SuggestLatestBlock(0x3eb, time.Now())
@@ -676,14 +700,16 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3eb)
 		return ok
 	}, 15*time.Second, 10*time.Millisecond)
-	forged := request("0x3eb")
-	require.False(t, evm.HasVerifiedEmptyTraceBlock(forged), "an empty-trie root in a header whose hash does not recompute proves nothing")
-	beforeForged := traceCalls.Load()
-	resp, err = n.Forward(fctx(ctx), forged)
-	require.NoError(t, err)
-	resp.Release()
-	require.Greater(t, traceCalls.Load()-beforeForged, int32(1), "the empty trace is not trusted on that header's word")
-	t.Logf("non-recomputing header traceCalls=%d", traceCalls.Load()-beforeForged)
+	for method, counter := range calls {
+		forged := request(method, "0x3eb")
+		require.False(t, evm.HasVerifiedEmptyBlock(forged), "an empty-trie root in a header whose hash does not recompute proves nothing")
+		beforeForged := counter.Load()
+		resp, err = n.Forward(fctx(ctx), forged)
+		require.NoError(t, err)
+		resp.Release()
+		require.Greater(t, counter.Load()-beforeForged, int32(1), "the empty %s answer is not trusted on that header's word", method)
+		t.Logf("method=%s non-recomputing header calls=%d", method, counter.Load()-beforeForged)
+	}
 	for _, tc := range []struct {
 		name    string
 		list    []string
@@ -724,16 +750,16 @@ func TestEmptyResultAcceptFollowedTraceBlock(t *testing.T) {
 			}
 		}
 		before := traceCalls.Load()
-		resp, err = n.Forward(fctx(ctx), request("0x3e8"))
+		resp, err = n.Forward(fctx(ctx), trace("0x3e8"))
 		require.NoError(t, err)
 		resp.Release()
-		calls := traceCalls.Load() - before
+		got := traceCalls.Load() - before
 		if tc.accept {
-			require.Equal(t, int32(1), calls)
+			require.Equal(t, int32(1), got)
 		} else {
-			require.Greater(t, calls, int32(1))
+			require.Greater(t, got, int32(1))
 		}
-		t.Logf("policy=%s traceCalls=%d", tc.name, calls)
+		t.Logf("policy=%s traceCalls=%d", tc.name, got)
 	}
 	// The heads since moved the window's top only: one fill fetch per
 	// block of reorgWindow over the whole flow.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/erpc/erpc/test/chainsim"
@@ -49,9 +50,11 @@ const (
 
 	// u7Below: U7 reads blocks from this far below the head when its
 	// clients opened, below every vendor's head and Latest (§19 U7).
-	// u7Probes: how many it reads.
+	// u7Probes: how many it reads. u7Ahead: its read-ahead probe, this far
+	// above the halted tip.
 	u7Below  = 10
 	u7Probes = 10
+	u7Ahead  = 5
 
 	// u13Ahead: http-b's bogus head jump, past the major-move threshold of
 	// 60s of chain (§5.3 check 2: identity is verified on a major jump).
@@ -423,7 +426,11 @@ func refuseEverywhere(s *scenario, classes []string) {
 // below Latest that skips cache reads (the tracker's own fetches cache
 // every recent block) reaches http-a, is retried on another upstream and
 // answers the block; a second read, cache allowed, answers it too: the
-// null was never cached (§19 U7; §6.4 N ≤ Latest is served; §7).
+// null was never cached (§19 U7; §6.4 N ≤ Latest is served; §7). Then,
+// on a halted chain, every vendor answers null: the halted tip, which each
+// pod's taps wrote, read by number and by hash breaks the tap promise once
+// each (by number also served_missing); a block u7Ahead above it, read
+// ahead, breaks none (§17).
 func u7() spec {
 	return spec{name: "U7", cache: true, bound: healthyDelivery,
 		network: map[string]interface{}{"selectionPolicy": rankFirst("http-a")},
@@ -471,6 +478,51 @@ func u7() spec {
 			if asked == 0 {
 				s.violate("harness", "no read reached %s while it answered null (every vendor: %d): nothing exercised the retry", s.upstream("http-a"), dispatched)
 			}
+			s.blocks(25)
+
+			s.chain.Halt(true)
+			tip := s.chain.Tip()
+			time.Sleep(healthyDelivery + otherInstanceWait)
+			for _, v := range s.vendors {
+				v.Update(func(f *chainsim.Faults) { f.NullHeld = true })
+			}
+			s.logf("halted at %d %s; every vendor answers null for every block", tip.Number, short(tip.Hash))
+			for pod := range s.h.pods {
+				for _, q := range []struct {
+					method, arg string
+					broken      float64
+				}{
+					{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number), 1},
+					{"eth_getBlockByHash", tip.Hash.Hex(), 1},
+					{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number + u7Ahead), 0},
+				} {
+					labels := map[string]string{"method": q.method}
+					before, _ := s.metric(pod, "erpc_tap_promise_broken_total", labels)
+					band, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"})
+					var raw json.RawMessage
+					ctx, cancel := context.WithTimeout(s.ctx, httpCheckWait)
+					err := fresh[pod].CallContext(ctx, &raw, q.method, q.arg, false)
+					cancel()
+					// A numbered block at or below Latest answers the missing-data error, not null.
+					if got := answerHash(raw, err); got != "null" && !strings.HasPrefix(got, "error: ") {
+						s.violate(s.name, "pod-%d: %s(%s) with every vendor null answered %s", pod+1, q.method, q.arg, got)
+					}
+					after, found := s.metric(pod, "erpc_tap_promise_broken_total", labels)
+					if !found || after-before != q.broken {
+						s.violate(s.name, "pod-%d: %s(%s) moved erpc_tap_promise_broken_total{method=%s} by %v (exported %t), not %v", pod+1, q.method, q.arg, q.method, after-before, found, q.broken)
+					}
+					// The read-ahead probe is a band read when the ceiling covers it.
+					if v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"}); q.broken == 0 && v-band <= 1 {
+						s.owe(pod, "retried_missing", v-band)
+					}
+				}
+				s.owe(pod, "tap_promise_broken", 2)
+				s.owe(pod, "served_missing", 1)
+			}
+			for _, v := range s.vendors {
+				v.Update(func(f *chainsim.Faults) { f.NullHeld = false })
+			}
+			s.chain.Halt(false)
 			s.blocks(25)
 		}}
 }

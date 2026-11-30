@@ -63,8 +63,9 @@ func (qe *EvmQueryExecutor) pipeThrough(ctx context.Context, ups common.Upstream
 	defer cancel(nil)
 	ctx, span := common.StartDetailSpan(ctx, "Query.PipeThrough")
 	defer span.End()
-	// The upstream's grpc.headers (auth keys) go on every call, as SendRequest sends them.
-	ctx = client.WithHeaders(ctx)
+	// The upstream's grpc.headers (auth keys) and the caller's user id go on
+	// every call, as SendRequest sends them.
+	ctx = client.WithHeaders(ctx, qe.parent)
 
 	var deadline *time.Timer
 	if firstPage > 0 {

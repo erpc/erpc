@@ -272,6 +272,7 @@ Methods column: **block** = `eth_getBlockByNumber`/`eth_getBlockByHash`; **recei
 | `getLogsFilterSanity` | intrinsic | `eth_getLogs` | a returned log doesn't match the request's own filter/range |
 | `getLogsCompleteness` ※ | corroborated | `eth_getLogs` | logs missing/extra/altered vs the cached canonical receipts for that block |
 | `getLogsEmptyGate` | corroborated | `eth_getLogs` | an empty answer for blocks near the head that the held headers don't prove empty is served only once one other upstream that holds the block agrees, or that upstream's logs are served (the logs gate). Off, the answer is served as it came and the gate sends nothing: no probe, no header lookup, no bloom-trust receipts |
+| `nullTxLookup` | corroborated | receipt, txByHash | a null from every routed upstream is the answer: no hedge or empty retry asks again, and after the first null the upstreams left are asked at once. An upstream that failed transiently or is still in flight keeps the race. Off, a null waits for the hedge and the empty retry |
 | `txPinConsistency` ※ | corroborated | txByHash | a mined tx's claimed block coordinates ≠ the committed pin |
 | `parentHashLinkage` ※ | corroborated | `eth_getBlockByNumber` | block N's `parentHash` ≠ the hash observed for N-1 |
 | `hashStability` ※ | corroborated | `eth_getBlockByNumber` | a block number's hash changed from what was observed |
@@ -489,14 +490,16 @@ networks: [{ evm: { chainId: 1 }, integrity: { level: "authoritative" } }]`}
   ts={`integrity: { level: "corroborated" }`}
 />
 
-**5. Only the logs gate.** Keep every other check off and still confirm empty `eth_getLogs` answers near the head:
+**5. Only the logs gate, or only fast null tx lookups.** Keep every other check off and enable one request-path check alone:
 
 <ConfigTabs path="projects[].networks[].integrity"
   yaml={`integrity:
   checks:
     getLogsEmptyGate:
+      enabled: true
+    nullTxLookup:
       enabled: true`}
-  ts={`integrity: { checks: { getLogsEmptyGate: { enabled: true } } }`}
+  ts={`integrity: { checks: { getLogsEmptyGate: { enabled: true }, nullTxLookup: { enabled: true } } }`}
 />
 
 **6. Safe rollout — observe before you enforce.** Set everything to `soft-flag` first: violations are recorded (a `WARN` log + the `validation` metrics bucket) but the response is still served, so you can measure your upstreams' data quality without failing traffic. Once it's quiet, flip `finalized` back to `reject`:
