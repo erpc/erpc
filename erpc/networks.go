@@ -1773,6 +1773,60 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 	}
 }
 
+// nullSweep asks at once every upstream the leg may still select (next,
+// attempted), once one answered req's transaction lookup null (spec §6.4
+// null tx lookup): the null is the answer only when each of them gives it,
+// so a null asks them all anyway, and asked one after another it took the
+// sum of their round trips, the slowest's in full. It returns the first
+// non-empty answer and cancels the other asks; nil when none found the
+// transaction.
+func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error)) *common.NormalizedResponse {
+	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
+	defer span.End()
+	var ups []common.Upstream
+	for {
+		u, err := next()
+		if err != nil {
+			break
+		}
+		if _, seen := attempted[u.Id()]; seen {
+			// Picks wrapped around: free the reservation, as the leg does.
+			req.ConsumedUpstreams.Delete(u)
+			break
+		}
+		attempted[u.Id()] = struct{}{}
+		if skipErr, retryable := n.checkUpstreamBlockAvailability(ctx, u, req, method); skipErr != nil {
+			ulg := n.logger.With().Str("upstreamId", u.Id()).Logger()
+			n.handleBlockSkip(ctx, span, &ulg, u, req, method, skipErr, retryable)
+			continue
+		}
+		ups = append(ups, u)
+	}
+	span.SetAttributes(attribute.Int("asked", len(ups)))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		r   *common.NormalizedResponse
+		err error
+	}
+	answers := make(chan answer, len(ups))
+	for _, u := range ups {
+		go func() {
+			r, err := send(ctx, u)
+			answers <- answer{r, err}
+		}()
+	}
+	for range ups {
+		a := <-answers
+		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && !isEmptyNetworkResult(method, a.r) {
+			span.SetAttributes(attribute.String("outcome", "found"))
+			return a.r
+		}
+	}
+	span.SetAttributes(attribute.String("outcome", "null"))
+	return nil
+}
+
 // logsHedgeDelay is how long the logs probe waits on holder v before it
 // asks the next one too: v's eth_getLogs p90 from the latency the network
 // routes by, so about one probe in ten pays a second call; at most W/4,
@@ -3575,30 +3629,33 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - An empty eth_getLogs qualifies only past the logs gate
 				//    (spec §6.4 logs gate); else the other holders settle
 				//    it (logsProbe).
+				//  - A transaction lookup's null, where integrity enables
+				//    the null tx lookup, asks the upstreams left at once
+				//    (nullSweep).
 				//  - Otherwise emptyish results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull() {
 					emptyish := isEmptyNetworkResult(method, r)
 					acceptEmpty := !emptyish || finalEmpty ||
 						(!failsafeExecutor.HasConsensus() && (refusal.AboveFirm() && !emptyAnswer ||
 							!refusal.AboveFirm() && failsafeExecutor.acceptsEmptyResult(method, r)))
+					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
+						vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
+						if e := n.normalizeResponse(c, effectiveReq, vr); e != nil {
+							verr = e
+						}
+						effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
+						if vr != nil {
+							vr.SetUpstream(v)
+							vr.WithRequest(effectiveReq)
+						}
+						return vr, verr
+					}
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if refusal.AboveFirm() {
 								refusal.Miss(leg)
-							}
-							send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
-								vlg := lg.With().Str("upstreamId", v.Id()).Logger()
-								vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
-								if e := n.normalizeResponse(c, effectiveReq, vr); e != nil {
-									verr = e
-								}
-								effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
-								if vr != nil {
-									vr.SetUpstream(v)
-									vr.WithRequest(effectiveReq)
-								}
-								return vr, verr
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
 								common.SetTraceSpanError(loopSpan, err)
@@ -3606,6 +3663,19 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 								return nil, err
 							}
 						}
+					}
+					if !acceptEmpty && emptyish && !oneUpstreamOnly && !failsafeExecutor.HasConsensus() && evm.NullTxLookupOn(n, effectiveReq) {
+						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
+						if found == nil {
+							// No upstream left found it: the leg's answer
+							// is this null, and the hedge's verdict waits
+							// on any that failed or a sibling in flight.
+							bestResp = r
+							loopSpan.SetStatus(codes.Ok, "")
+							loopSpan.End()
+							break
+						}
+						r, emptyish, acceptEmpty = found, false, true
 					}
 					if acceptEmpty {
 						st := effectiveReq.ExecState()
