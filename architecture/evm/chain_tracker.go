@@ -4557,14 +4557,15 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
-// HasVerifiedEmptyTraceBlock reports whether the pinned header at the
-// request's block proves it has no transactions and used no gas: its hash
-// recomputes, its transactionsRoot is the empty-trie root and its gasUsed
-// is 0. Header fields alone prove it, since source headers carry no
-// transactions, but only fields the hash commits to; a chain whose profile
-// turns transactionsRootRecompute off may leave system transactions out of
-// the root, so it proves nothing there. It never fetches.
-func HasVerifiedEmptyTraceBlock(req *common.NormalizedRequest) bool {
+// HasVerifiedEmptyBlock reports whether the pinned header at the request's
+// block proves it has no transactions and used no gas, so its receipts and
+// traces are empty: its hash recomputes, its transactionsRoot is the
+// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
+// source headers carry no transactions, but only fields the hash commits
+// to; a chain whose profile turns transactionsRootRecompute off may leave
+// system transactions out of the root, so it proves nothing there. It never
+// fetches.
+func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
 	}

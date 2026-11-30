@@ -172,18 +172,27 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 	return e.emptyResultAccept
 }
 
+// acceptsEmptyResult reports whether resp, an empty answer of method, is the
+// request's answer: method is in the accept list, or, while no explicit list
+// replaced the default, the pinned header proves the block empty.
 func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
 	if slices.Contains(e.EmptyResultAccept(), method) {
 		return true
 	}
-	if method != "debug_traceBlockByNumber" ||
+	if !emptyForEmptyBlock(method) ||
 		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
 		return false
 	}
-	return isEmptyTraceArray(resp) && evm.HasVerifiedEmptyTraceBlock(resp.Request())
+	return isEmptyArray(resp) && evm.HasVerifiedEmptyBlock(resp.Request())
 }
 
-func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
+// emptyForEmptyBlock reports whether method, asked by block number, answers
+// an empty array for a block with no transactions.
+func emptyForEmptyBlock(method string) bool {
+	return method == "debug_traceBlockByNumber" || method == "eth_getBlockReceipts"
+}
+
+func isEmptyArray(resp *common.NormalizedResponse) bool {
 	if resp == nil {
 		return false
 	}
@@ -205,7 +214,7 @@ func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
 }
 
 func isEmptyNetworkResult(method string, resp *common.NormalizedResponse) bool {
-	return resp.IsResultEmptyish() || (method == "debug_traceBlockByNumber" && isEmptyTraceArray(resp))
+	return resp.IsResultEmptyish() || (emptyForEmptyBlock(method) && isEmptyArray(resp))
 }
 
 // HasHedge returns whether hedge is configured.
