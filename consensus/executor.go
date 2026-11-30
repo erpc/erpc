@@ -945,13 +945,17 @@ func (e *executor) executeParticipant(
 		}
 	}
 
-	pace.delivered[index].Store(true)
-	responseChan <- &execResult{
+	res := &execResult{
 		Result:   respObj,
 		Err:      respErr,
 		Upstream: upstream,
 		Index:    index,
 	}
+	// Hash here so replies hash in parallel; the analyzer's own pass then hits
+	// the response's hash memo instead of hashing each body in turn.
+	classifyAndHashResponse(res, ctx, e.config)
+	pace.delivered[index].Store(true)
+	responseChan <- res
 }
 
 // shouldShortCircuit decides if remaining requests can be safely cancelled.
