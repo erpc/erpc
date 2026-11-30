@@ -1122,7 +1122,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 		switch {
 		case m.Reason == common.AskRefusal:
 			refusalAsks.Add(1)
-		case m.Reason == common.AskClock && m.Outcome == common.AskFetched:
+		case m.Reason == common.AskFetcher && m.Outcome == common.AskFetched:
 			clockFetches.Add(1)
 		}
 	}

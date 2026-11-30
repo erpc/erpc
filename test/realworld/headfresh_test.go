@@ -599,7 +599,7 @@ func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 }
 
 // clockMix is, per pod, where a new-image pod's head fetches went: its
-// block clock's Asks by kind and outcome (erpc_head_clock_total) and its
+// head fetcher's Asks by kind and outcome (erpc_head_fetch_total) and its
 // head Asks that fetched, by reason (erpc_head_ask_total); and its client
 // reads of latest sent as the tag, by outcome
 // (erpc_chain_tracker_latest_read_total), client demand the old image
@@ -621,7 +621,7 @@ func (s *scenario) clockMix() []map[string]float64 {
 				continue
 			}
 			switch {
-			case x.name == "erpc_head_clock_total":
+			case x.name == "erpc_head_fetch_total":
 				m["clock "+x.labels["kind"]+" "+x.labels["outcome"]] += x.value
 			case x.name == "erpc_head_ask_total" && x.labels["outcome"] == "fetched":
 				m["ask "+x.labels["reason"]+" fetched"] += x.value
@@ -648,7 +648,7 @@ func clientTagReads(mix map[string]float64) (n float64) {
 	return n
 }
 
-// blockFetches is how many of mix's block-clock fetches were one block
+// blockFetches is how many of mix's head fetcher fetches were one block
 // by hash or number (kinds held and ahead), which reach a vendor as no
 // latest read.
 func blockFetches(mix map[string]float64) (n float64) {

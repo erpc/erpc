@@ -118,14 +118,13 @@ func (a *CacheHead) endHold() {
 }
 
 // Run refreshes the connector's head while demand reports a reader of the
-// network's head, until ctx ends, and calls polled with each fresh head
-// other than the last it reported: the block the connector fetched (its
-// eth_getBlockByNumber("latest", false) result), when that fetch was
-// sent, and its number. It refreshes every eighth of a block, or of the
-// TTL when that is sooner, 50 ms to 1 s: at most 8 polls a block, so a
-// head the network takes from the cache trails the cache by an eighth of
-// a block at most, and the age polling adds stays a small share of the
-// bound. Without a reader it fetches nothing and looks for one at the
+// network's head (the head fetcher's demand), until ctx ends, and calls
+// polled with each fresh head other than the last it reported: the block
+// the connector fetched (its eth_getBlockByNumber("latest", false)
+// result), when that fetch was sent, and its number. It refreshes every
+// eighth of a block, 50 ms to 1 s: at most 8 polls a block, so a head the
+// network takes from the cache trails the cache by an eighth of a block
+// at most. Without a reader it fetches nothing and looks for one at the
 // same pace: the connector's own head poll runs once a minute, so a
 // realtime age guard and Clamp then read a stale head, and fail open. A
 // fetch may take up to the TTL: one slower than that returns a head the
@@ -150,7 +149,7 @@ func (a *CacheHead) Run(ctx context.Context, demand func() bool, polled func(blo
 				polled(block, sent, number)
 			}
 		}
-		timer.Reset(min(max(min(a.blockTime(), ttl)/8, 50*time.Millisecond), time.Second))
+		timer.Reset(min(max(a.blockTime()/8, 50*time.Millisecond), time.Second))
 	}
 }
 

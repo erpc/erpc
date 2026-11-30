@@ -685,20 +685,6 @@ func TestCovPoller_PollFinalized_MajorJumpFromAnotherChainIsRejected(t *testing.
 // Debounce resolution
 // ---------------------------------------------------------------------------
 
-func TestCovPoller_ResolveDebounce_DynamicMultiplierScalesBlockTime(t *testing.T) {
-	p, up, _ := covPollerNew(t, "cov-debounce-mult", covPollerBlocks(1, 1))
-	feedBlockTime(t, p, up, 1, 12) // 12s blocks
-
-	half := 0.5
-	bt := p.tracker.GetNetworkBlockTime(up.NetworkId())
-	assert.Equal(t, time.Duration(float64(bt)*half), p.resolveDebounce(&common.EvmNetworkConfig{DynamicBlockTimeDebounceMultiplier: &half}))
-
-	zero := 0.0
-	assert.Equal(t, time.Duration(float64(bt)*common.DefaultDynamicBlockTimeDebounceMultiplier),
-		p.resolveDebounce(&common.EvmNetworkConfig{DynamicBlockTimeDebounceMultiplier: &zero}),
-		"a non-positive multiplier falls back to the default")
-}
-
 func TestCovPoller_ResolveFinalizedDebounce(t *testing.T) {
 	const base = 2 * time.Second
 	half := 0.5
@@ -909,7 +895,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, common.AskInflight, paced.Outcome, "a fetch within the caller's pace meets it past the cadence")
 		assert.Equal(t, common.AskSharedFresh, p.Ask(ctx, common.HeadNeedNumber, time.Hour, time.Time{}, common.AskRefusal).Outcome)
 		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
-		assert.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Outcome, "pace 0 is the cadence")
+		assert.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome, "pace 0 is the cadence")
 		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
 
 		fork := p.Ask(ctx, common.HeadNeedFork, time.Hour, time.Time{}, common.AskRefusal)
@@ -983,7 +969,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		start := time.Now()
 		var clock atomic.Int64
 		p.tracker.SetClockForTest(func() time.Time { return start.Add(time.Duration(clock.Load())) })
-		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle"))
+		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskFetcher), "idle"))
 
 		// Every round Asks the head as the block clock does and polls
 		// finalized; it counts the node's fetches of each.
@@ -992,7 +978,7 @@ func TestCovPoller_Ask(t *testing.T) {
 			l0, f0 := fetched("latest"), fetched("finalized")
 			outcomes = map[common.AskOutcome]int{}
 			for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(time.Millisecond) {
-				outcomes[p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Outcome]++
+				outcomes[p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome]++
 				_, err := p.PollFinalizedBlockNumber(ctx)
 				require.NoError(t, err)
 			}
@@ -1028,10 +1014,10 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Less(t, latest, atCadence/4, "a benched node whose head stays is fetched far less often than its cadence")
 		assert.Less(t, finalized, atCadence/4, "the finalized poll waits as long")
 		assert.Positive(t, outcomes[common.AskBackoff], "callers read an idle wait as a backoff")
-		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		assert.True(t, p.HeadBackingOff(), "the block clock skips it while it waits")
 		assert.Equal(t, AskMaxBackoff.Load(), p.BackedOffCadence(), "the bench reads the idle wait")
-		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle")), idleAsks,
+		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskFetcher), "idle")), idleAsks,
 			"the ask metric tells an idle wait from a failure backoff")
 
 		// The node moves again: it is fetched at most one backoff later,
@@ -1040,7 +1026,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		moved := fetched("latest")
 		for deadline := time.Now().Add(time.Second); fetched("latest") == moved; time.Sleep(time.Millisecond) {
 			require.True(t, time.Now().Before(deadline), "a node that moves again is fetched within one backoff")
-			p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+			p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		}
 		require.True(t, p.tracker.IsHeadBenched(up), "still benched: the new head alone ends the wait")
 		assert.Equal(t, cadence, p.backoff())
@@ -1053,7 +1039,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		// the cleared bench ends the wait at once, with no fetch.
 		moving.Store(false)
 		poll(window)
-		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		require.True(t, p.HeadBackingOff())
 		before := fetched("latest")
 		p.tracker.SetLatestBlockNumber(up, top, 1_700_000_000+top)

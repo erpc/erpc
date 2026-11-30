@@ -130,8 +130,8 @@ func (n *Network) followsCacheHead() bool {
 // by a request sent at sent (evm.CacheHead.Run): the poll of latest of the
 // cache's own voter (cacheVoter), which intake checks and votes as that
 // voter's own poll, since it is the same request to the same server; with
-// no such voter, a sighting of number for the network-wide lane's block
-// clock (ChainTracker.Sighted).
+// no such voter, the network-wide lane's trigger for number
+// (ChainTracker.Sighted).
 func (n *Network) cacheHeadPolled(block []byte, sent time.Time, number int64) {
 	t := n.chainTracker
 	if t == nil || number <= 0 {
@@ -146,11 +146,10 @@ func (n *Network) cacheHeadPolled(block []byte, sent time.Time, number int64) {
 }
 
 // cacheHeadDemand reports whether the network-wide lane has a reader of
-// its head (ChainTracker.ClockRuns): the cache head's poll then runs at
-// its fast pace.
+// its head (ChainTracker.HeadDemanded): the cache head's poll then runs.
 func (n *Network) cacheHeadDemand() bool {
 	t := n.chainTracker
-	return t != nil && t.ClockRuns()
+	return t != nil && t.HeadDemanded()
 }
 
 // cacheVoter is the id of selector's lane voter at the server the cache
@@ -270,14 +269,15 @@ func viewHead(h *common.EvmHead, v evm.View, limit int64) {
 }
 
 // laneStill reports whether req's lane's view still stands at latest, the
-// Latest req took at its start, its block clock runs, and no by-hash answer
-// or cache sighting showed a block above it (ChainTracker.ProvenAbove): a
-// block that landed during its sweep, a preconfirmation or an early block
-// shows data a hedge could find, and a stopped clock leaves the view, and
-// so LatestAt, up to a full poll behind the chain (spec §6.4 settled head).
+// Latest req took at its start, its head fetcher runs, and no by-hash
+// answer or cache sighting showed a block above it (ChainTracker.
+// ProvenAbove): a block that landed during its sweep, a preconfirmation or
+// an early block shows data a hedge could find, and a stopped fetcher
+// leaves the view, and so LatestAt, up to a health poll behind the chain
+// (spec §6.4 settled head).
 func (n *Network) laneStill(req *common.NormalizedRequest, latest int64) bool {
 	t := n.laneTracker(selectorOf(req))
-	if t == nil || !t.ClockRuns() || t.ProvenAbove() > uint64(latest) {
+	if t == nil || !t.HeadDemanded() || t.ProvenAbove() > uint64(latest) {
 		return false
 	}
 	head, ok := t.View().Head()
@@ -503,11 +503,11 @@ func (n *Network) refreshLane(l *servedTipLane) {
 		}
 	}
 	// The latest axis's lag is main's: the ballot's Freshest less the
-	// served Head. A lane without read demand stops its clock while the
+	// served Head. A lane without read demand stops its fetcher while the
 	// polls move the ballot, and its next read fetches a fresh head, so
 	// it lags by nothing a client reads.
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.HeadDemanded() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -515,7 +515,7 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	}
 	l.gauges.latest.observe(view, freshest, l.latest.age())
 	// The step's timing reads the first voter's report of a block: a lane
-	// whose clock fetches about one voter a block has its q-th report a
+	// whose fetcher fetches about one voter a block has its q-th report a
 	// block or more after it, and the view later still, while each
 	// voter's finalized moves with its own head. A report more than W of
 	// blocks above the view counts at that bound, so a far-ahead head
@@ -1423,11 +1423,12 @@ var byHashFamily = map[string][]interface{}{
 // provisional, a preconfirmation's that the sealed block replaces (an
 // optimism flashblocks upstream's receipts), so a wait for the view to
 // include it ended null for a receipt that exists, and a cached copy
-// would outlive the hash. It is the block clock's proof that the block
-// came (ChainTracker.Proven): the voter that answered gets the fetch of
+// would outlive the hash. It is the head fetcher's trigger for that block
+// (ChainTracker.Proven): an eth_getBlockByHash answer is its upstream's
+// held header at no call; else the voter that answered gets the fetch of
 // that block by number (held), once per block, else the cache's own voter
 // (cacheVoter), else the lane's first voter whose counter holds it, gets
-// the probe of its head. No read waits on either.
+// the fetch of its head. No read waits on either.
 func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) bool {
 	bn := byHashBlock(ctx, req, resp)
 	if bn <= 0 {
@@ -1447,10 +1448,15 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 	by, held := "", false
 	if u, ok := resp.Upstream().(common.EvmUpstream); ok && u != nil && !resp.SentAt().IsZero() {
 		by, held = u.Id(), true
+		// A block by hash is its upstream's held header, a vote at no
+		// call (spec §6.8 trigger): the node holds it.
+		if sh, err := evm.ByHashHeader(ctx, req, resp); err == nil {
+			n.intake.Observe(evm.Observation{Upstream: by, Header: sh, Kind: evm.HeaderHeld, SentAt: resp.SentAt(), RecvAt: time.Now()})
+		}
 	} else if by = n.cacheVoter(sel); by == "" {
 		by = n.firstHolder(sel, bn)
 	}
-	t.Proven(uint64(bn), held, by, resp.SentAt())
+	t.Proven(uint64(bn), held, by)
 	return true
 }
 

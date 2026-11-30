@@ -1423,33 +1423,32 @@ func (s *scenario) logReadLatency(b *strings.Builder, name string, ims []*freshI
 	}
 }
 
-// judgeClockEarly flags a new-image pod whose block clock's probes and
-// retries answered the block before (erpc_head_clock_total, outcome early
-// or behind) on more than p21EarlyShare of its fetches (every outcome but
-// joined and skipped_push), or has no clock series.
+// judgeClockEarly flags a new-image pod whose head fetcher's probes,
+// retries and slot fetches answered the block before
+// (erpc_head_fetch_total, outcome early or behind) on more than
+// p21EarlyShare of its fetches (every outcome but joined), or has no
+// fetcher series.
 func (s *scenario) judgeClockEarly() {
 	for _, p := range s.h.pods {
 		if p.old {
 			continue
 		}
-		total, ok := s.metric(p.idx, "erpc_head_clock_total", nil)
+		total, ok := s.metric(p.idx, "erpc_head_fetch_total", nil)
 		if !ok || total == 0 {
-			s.violate(s.name, "pod-%d: no erpc_head_clock_total series: the pod runs no block clock", p.idx+1)
+			s.violate(s.name, "pod-%d: no erpc_head_fetch_total series: the pod runs no head fetcher", p.idx+1)
 			continue
 		}
-		for _, o := range []string{"joined", "skipped_push"} {
-			v, _ := s.metric(p.idx, "erpc_head_clock_total", map[string]string{"outcome": o})
-			total -= v
-		}
+		v, _ := s.metric(p.idx, "erpc_head_fetch_total", map[string]string{"outcome": "joined"})
+		total -= v
 		var early float64
-		for _, kind := range []string{"probe", "retry"} {
+		for _, kind := range []string{"probe", "retry", "slot"} {
 			for _, o := range []string{"early", "behind"} {
-				v, _ := s.metric(p.idx, "erpc_head_clock_total", map[string]string{"kind": kind, "outcome": o})
+				v, _ := s.metric(p.idx, "erpc_head_fetch_total", map[string]string{"kind": kind, "outcome": o})
 				early += v
 			}
 		}
 		if total <= 0 || early/total > p21EarlyShare {
-			s.violate(s.name, "pod-%d: %.0f of %.0f block-clock fetches early (%.1f%%), bound %.0f%%", p.idx+1, early, total, 100*early/max(total, 1), 100*p21EarlyShare)
+			s.violate(s.name, "pod-%d: %.0f of %.0f head fetcher fetches early (%.1f%%), bound %.0f%%", p.idx+1, early, total, 100*early/max(total, 1), 100*p21EarlyShare)
 		}
 	}
 }

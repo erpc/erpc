@@ -1440,11 +1440,9 @@ func (c *GrpcUpstreamConfig) Copy() *GrpcUpstreamConfig {
 type EvmUpstreamConfig struct {
 	ChainId             int64    `yaml:"chainId" json:"chainId"`
 	StatePollerInterval Duration `yaml:"statePollerInterval,omitempty" json:"statePollerInterval" tstype:"Duration"`
-	// StatePollerDebounce overrides the debounce interval for the state poller.
-	// When 0 (default), the interval is dynamically inferred from the chain's
-	// observed block time; until that is known, the network-level
-	// FallbackStatePollerDebounce when set, else 0.7s (the 1s cold block
-	// time × dynamicBlockTimeDebounceMultiplier).
+	// StatePollerDebounce overrides the cadence of the upstream's head Ask
+	// (spec §6.8). When 0 (default) it is 0.7 of the chain's observed
+	// block time, of the 1s cold block time until that is known.
 	StatePollerDebounce                Duration                    `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
 	BlockAvailability                  *EvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
 	GetLogsAutoSplittingRangeThreshold int64                       `yaml:"getLogsAutoSplittingRangeThreshold,omitempty" json:"getLogsAutoSplittingRangeThreshold"`
@@ -3090,10 +3088,9 @@ func (s *SvmUpstreamConfig) Copy() *SvmUpstreamConfig {
 }
 
 type EvmNetworkConfig struct {
-	ChainId                     int64               `yaml:"chainId" json:"chainId"`
-	FallbackFinalityDepth       int64               `yaml:"fallbackFinalityDepth,omitempty" json:"fallbackFinalityDepth"`
-	FallbackStatePollerDebounce Duration            `yaml:"fallbackStatePollerDebounce,omitempty" json:"fallbackStatePollerDebounce" tstype:"Duration"`
-	Integrity                   *EvmIntegrityConfig `yaml:"integrity,omitempty" json:"integrity"`
+	ChainId               int64               `yaml:"chainId" json:"chainId"`
+	FallbackFinalityDepth int64               `yaml:"fallbackFinalityDepth,omitempty" json:"fallbackFinalityDepth"`
+	Integrity             *EvmIntegrityConfig `yaml:"integrity,omitempty" json:"integrity"`
 
 	// ServedTip configures how the network derives the "latest"/"finalized"
 	// block it advertises to clients (and enforces via block-availability).
@@ -3166,13 +3163,6 @@ type EvmNetworkConfig struct {
 	// `{net_peerCount: false}` routes net_peerCount to the upstreams. Every
 	// method in LocalAnswerMethods is answered by eRPC unless set false here.
 	LocalAnswers map[string]bool `yaml:"localAnswers,omitempty" json:"localAnswers,omitempty"`
-
-	// DynamicBlockTimeDebounceMultiplier scales the EMA-estimated block time to derive
-	// the debounce interval for block polling. A value of 0.7 means debounce = 70% of
-	// the estimated block time, preferring fresher data at the cost of slightly more
-	// polling. Lower values reduce staleness risk; higher values reduce RPC calls.
-	// Default: 0.7 (30% under the estimated block time).
-	DynamicBlockTimeDebounceMultiplier *float64 `yaml:"dynamicBlockTimeDebounceMultiplier,omitempty" json:"dynamicBlockTimeDebounceMultiplier,omitempty"`
 
 	// FinalizedDebounceDepthMultiplier sets how stale an upstream's finalized block may
 	// get before the state poller fetches it again, as a fraction of the chain's
@@ -3320,17 +3310,6 @@ func (c *EvmNetworkConfig) ServedTipQuorum() ServedTipQuorum {
 		return 0
 	}
 	return c.ServedTip.Quorum
-}
-
-// PollCadence is the head poll debounce at blockTime: blockTime ×
-// dynamicBlockTimeDebounceMultiplier, the default for an unset or
-// non-positive multiplier. Nil-receiver safe.
-func (c *EvmNetworkConfig) PollCadence(blockTime time.Duration) time.Duration {
-	mult := DefaultDynamicBlockTimeDebounceMultiplier
-	if c != nil && c.DynamicBlockTimeDebounceMultiplier != nil && *c.DynamicBlockTimeDebounceMultiplier > 0 {
-		mult = *c.DynamicBlockTimeDebounceMultiplier
-	}
-	return time.Duration(float64(blockTime) * mult)
 }
 
 // EvmIntegrityConfig is deprecated. Use DirectiveDefaultsConfig for validation settings.

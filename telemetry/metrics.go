@@ -313,21 +313,20 @@ var (
 		Help:      "Blocks between the network-wide chain tracker's highest pin and its view's Head.",
 	}, []string{"project", "network"})
 
-	// MetricHeadClockTotal counts a lane's block clock fetches, one per
-	// answer, by kind (rung, probe, retry, vote, catch_up, guarantee,
-	// holder, edge, cold, held: a by-hash answer's block fetched by number,
-	// ahead: the shared early fetch, its block by number) and outcome: new
-	// (a new block), early (a rung's, probe's or retry's answer: the block
-	// was not there yet; an ahead fetch answered null), behind (another
-	// channel brought the block first), same (another kind's answer
-	// brought none), failed, joined (another fetch met the Ask: no fetch),
-	// dropped (answered after a clock reset), and skipped_push (a probe a
-	// push or another local fetch made needless: no fetch). Fetches are
-	// every outcome but joined and skipped_push.
-	MetricHeadClockTotal = DefineCounter(prometheus.CounterOpts{
+	// MetricHeadFetchTotal counts a lane's head fetcher fetches, one per
+	// answer, by kind (probe: a slot's aimed fetch; retry; slot: a later
+	// slot's after a miss; confirm: a new block's second voter; ahead: the
+	// target by number for a waiting read; held: a by-hash answer's block
+	// by number; proof; catch_up, guarantee, holder, edge, cold) and
+	// outcome: new (a new block), early (the block was not there yet; a by
+	// number fetch answered null), behind (another channel brought the
+	// block first), failed, joined (another fetch met the Ask: no fetch),
+	// dropped (answered after a reset). Fetches are every outcome but
+	// joined.
+	MetricHeadFetchTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
-		Name:      "head_clock_total",
-		Help:      "Block clock fetches of a lane's chain tracker, by kind (rung, probe, retry, vote, catch_up, guarantee, holder, edge, cold, held, ahead) and outcome (new, early, behind, same, failed, joined, dropped, skipped_push).",
+		Name:      "head_fetch_total",
+		Help:      "Head fetcher fetches of a lane's chain tracker, by kind (probe, retry, slot, confirm, ahead, held, proof, catch_up, guarantee, holder, edge, cold) and outcome (new, early, behind, failed, joined, dropped).",
 	}, []string{"project", "network", "lane", "kind", "outcome"})
 
 	MetricHeadViewLagSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
@@ -350,12 +349,6 @@ var (
 		Help:      "Average time (each new block weighs 1/8) from a block's timestamp to its arrival on this instance from one source upstream, by bound: hit (its first answer holding the block, an upper bound for a fetch), miss (send of its last answer below the block when that was a fetch, a lower bound).",
 	}, []string{"project", "network", "upstream", "bound"})
 
-	MetricHeadClockOffsetBlocks = DefineGauge(prometheus.GaugeOpts{
-		Namespace: "erpc",
-		Name:      "head_clock_offset_blocks",
-		Help:      "A lane block clock's offset: where its ladder's last rung aims, in block times after the predicted sight, in [-0.5, 1].",
-	}, []string{"project", "network", "lane"})
-
 	MetricHeadFirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "head_firm_lag_blocks",
@@ -365,7 +358,7 @@ var (
 	MetricHeadHoldWaitSeconds = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "head_hold_wait_seconds",
-		Help:      "A lane clock's learned hold time per upstream, by bound: after (longest current hold bound, while one held), wait (a held block's attempt wait), sure (after, once clockFit bounds fill the window).",
+		Help:      "A lane fetcher's learned hold time per upstream, by bound: after (longest current hold bound, while one held), wait (a held block's attempt wait), sure (after, once 8 bounds fill the window).",
 	}, []string{"project", "network", "lane", "upstream", "bound"})
 
 	// MetricNetworkServedTipBlockNumber is the block number the network actually

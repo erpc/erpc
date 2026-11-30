@@ -396,7 +396,7 @@ func TestCovDefaults_EvmUpstreamSetDefaults(t *testing.T) {
 }
 
 func TestCovDefaults_NetworkSetDefaults_NetworkDefaultsPrecedence(t *testing.T) {
-	dbt, fdm, bud := 2.0, 3.0, 4.0
+	fdm, bud := 3.0, 4.0
 	defaults := &NetworkDefaults{
 		RateLimitBudget:   "nd",
 		CacheKeySuffix:    "sfx",
@@ -405,23 +405,21 @@ func TestCovDefaults_NetworkSetDefaults_NetworkDefaultsPrecedence(t *testing.T) 
 		Multiplexing:      util.BoolPtr(false),
 		Failover:          &FailoverConfig{OnDefaultsExhausted: util.BoolPtr(true)},
 		Evm: &EvmNetworkConfig{
-			Integrity:                          &EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(false)},
-			FallbackStatePollerDebounce:        covDefaultsDur(3 * time.Second),
-			DynamicBlockTimeDebounceMultiplier: &dbt,
-			FinalizedDebounceDepthMultiplier:   &fdm,
-			BlockUnavailableDelayMultiplier:    &bud,
-			FallbackFinalityDepth:              77,
-			GetLogsMaxAllowedAddresses:         11,
-			GetLogsMaxAllowedTopics:            12,
-			GetLogsSplitOnError:                util.BoolPtr(false),
-			GetLogsSplitConcurrency:            3,
-			GetLogsMaxResponseBytes:            1024,
-			TraceFilterSplitOnError:            util.BoolPtr(true),
-			TraceFilterSplitConcurrency:        4,
-			ServedTip:                          &EvmServedTipConfig{Quorum: 3},
-			EmptyResultConfidence:              AvailbilityConfidenceFinalized,
-			ShortCircuitFutureBlocks:           util.BoolPtr(true),
-			LocalAnswers:                       map[string]bool{"eth_chainId": true, "net_version": false},
+			Integrity:                        &EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(false)},
+			FinalizedDebounceDepthMultiplier: &fdm,
+			BlockUnavailableDelayMultiplier:  &bud,
+			FallbackFinalityDepth:            77,
+			GetLogsMaxAllowedAddresses:       11,
+			GetLogsMaxAllowedTopics:          12,
+			GetLogsSplitOnError:              util.BoolPtr(false),
+			GetLogsSplitConcurrency:          3,
+			GetLogsMaxResponseBytes:          1024,
+			TraceFilterSplitOnError:          util.BoolPtr(true),
+			TraceFilterSplitConcurrency:      4,
+			ServedTip:                        &EvmServedTipConfig{Quorum: 3},
+			EmptyResultConfidence:            AvailbilityConfidenceFinalized,
+			ShortCircuitFutureBlocks:         util.BoolPtr(true),
+			LocalAnswers:                     map[string]bool{"eth_chainId": true, "net_version": false},
 		},
 	}
 
@@ -442,8 +440,6 @@ func TestCovDefaults_NetworkSetDefaults_NetworkDefaultsPrecedence(t *testing.T) 
 	*defaults.Failover.OnDefaultsExhausted = true
 
 	e := n.Evm
-	assert.Equal(t, covDefaultsDur(3*time.Second), e.FallbackStatePollerDebounce)
-	assert.Equal(t, 2.0, *e.DynamicBlockTimeDebounceMultiplier)
 	assert.Equal(t, 3.0, *e.FinalizedDebounceDepthMultiplier)
 	assert.Equal(t, 4.0, *e.BlockUnavailableDelayMultiplier)
 	assert.Equal(t, int64(77), e.FallbackFinalityDepth)
@@ -642,7 +638,6 @@ func TestCovDefaults_SelectionPolicyAndEvmNetworkDefaults(t *testing.T) {
 	assert.Nil(t, e.MaxFutureBlockRetryDistance, "deprecated field is cleared")
 	assert.Equal(t, []string{}, e.MarkEmptyAsErrorMethods, "explicit empty list is kept")
 	assert.Equal(t, AvailbilityConfidenceBlockHead, e.EmptyResultConfidence)
-	assert.Zero(t, e.FallbackStatePollerDebounce, "no default: the cold block time sets the cold cadence")
 	assert.Equal(t, 10, e.TraceFilterSplitConcurrency)
 	assert.Nil(t, e.TraceFilterSplitOnError)
 }

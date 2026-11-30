@@ -12,10 +12,9 @@ import (
 
 func baseValidEvmNetworkConfig() *EvmNetworkConfig {
 	return &EvmNetworkConfig{
-		ChainId:                     1,
-		FallbackFinalityDepth:       1024,
-		FallbackStatePollerDebounce: Duration(1),
-		GetLogsMaxAllowedRange:      1000,
+		ChainId:                1,
+		FallbackFinalityDepth:  1024,
+		GetLogsMaxAllowedRange: 1000,
 	}
 }
 

@@ -1,0 +1,329 @@
+package evm
+
+import (
+	"slices"
+	"time"
+
+	"github.com/erpc/erpc/telemetry"
+)
+
+// creditFit is how many recent first sights, and hold bounds per voter,
+// the fetcher keeps.
+const creditFit = 8
+
+// headSight is the first local sight of a number: when it reached this
+// instance (at), when its evidence was taken (from: a fetch's send, a
+// push's receipt), its header timestamp (0: none) and whether a push, not
+// a fetch, brought it.
+type headSight struct {
+	number uint64
+	at     time.Time
+	from   time.Time
+	ts     uint64
+	pushed bool
+}
+
+// appendSight appends s to sights, keeping the newest creditFit.
+func appendSight(sights []headSight, s headSight) []headSight {
+	sights = append(sights, s)
+	if over := len(sights) - creditFit; over > 0 {
+		sights = slices.Delete(sights, 0, over)
+	}
+	return sights
+}
+
+// holdBound is how long after a block's first sight a voter was seen with
+// it (held, an upper bound on its lack) or without it (a lower bound).
+type holdBound struct {
+	d    time.Duration
+	held bool
+}
+
+// fetchVoter is what the fetcher learned of one voter: its round trip's
+// EMA and mean deviation; aim, where its fetch of the next block goes
+// relative to the block's expected arrival (spec §6.8); bounds, its last
+// creditFit bounds on how long after a block's first sight it held the
+// block, which routing reads (HoldsLikely). asked and askedAt are its
+// last fetch's answer and send time, open until a first sight above it
+// decides whether it lagged (answered). out is the fetcher's fetch of it
+// in flight.
+type fetchVoter struct {
+	rtt, dev time.Duration
+	samples  int
+	aim      time.Duration
+	aimSet   bool
+	bounds   []holdBound
+	asked    uint64
+	askedAt  time.Time
+	open     bool
+	out      *fetchAsk
+}
+
+// current is v's hold bounds since its lag last fell by half or more:
+// from its newest held bound above 0 and under half a lack before it,
+// which ends that lack. A lack that spiked once else stood in every wait
+// for the window's bounds. A hold at 0 is the voter's own first sight,
+// which says nothing of its lag behind the others.
+func (v *fetchVoter) current() []holdBound {
+	start := 0
+	var lack time.Duration
+	for i, b := range v.bounds {
+		switch {
+		case !b.held:
+			lack = max(lack, b.d)
+		case b.d > 0 && 2*b.d < lack:
+			start, lack = i, 0
+		}
+	}
+	return v.bounds[start:]
+}
+
+// holdAfter is the longest of v's current hold bounds: false while none
+// of them saw it hold a block, and the voter is no likely holder.
+func (v *fetchVoter) holdAfter() (time.Duration, bool) {
+	var d time.Duration
+	held := false
+	for _, b := range v.current() {
+		d = max(d, b.d)
+		held = held || b.held
+	}
+	return d, held
+}
+
+// heldWait is how long after a block's first sight v most likely holds it
+// (spec §6.4 held): of its current bounds, the shortest held bound at or
+// past its longest lack, else that lack, 0 with neither.
+func (v *fetchVoter) heldWait() time.Duration {
+	bounds := v.current()
+	var lack time.Duration
+	for _, b := range bounds {
+		if !b.held {
+			lack = max(lack, b.d)
+		}
+	}
+	wait, found := lack, false
+	for _, b := range bounds {
+		if b.held && b.d >= lack && (!found || b.d < wait) {
+			wait, found = b.d, true
+		}
+	}
+	return wait
+}
+
+// answered takes voter id's fetch sent at sent that answered number: a
+// fetch sent before it that brought a higher number shows the voter
+// lagged by at least the gap. A first sight above number decides it now
+// if there is one, else when it comes (saw); each answer is decided once.
+func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
+	v := c.voter(id)
+	if v.asked == number && v.askedAt.Equal(sent) {
+		return
+	}
+	v.asked, v.askedAt, v.open = number, sent, true
+	for _, s := range c.sights {
+		if s.number == number {
+			c.bound(id, max(sent.Sub(s.from), 0), true)
+		}
+	}
+	var from time.Time
+	for _, s := range c.sights {
+		if s.number > number && (from.IsZero() || s.from.Before(from)) {
+			from = s.from
+		}
+	}
+	if from.IsZero() {
+		return
+	}
+	v.open = false
+	if sent.After(from) {
+		c.bound(id, sent.Sub(from), false)
+	}
+}
+
+// bound keeps d, how long after a block's first sight voter id was seen
+// with it (held) or without it, among its last creditFit hold bounds.
+func (c *headFetcher) bound(id string, d time.Duration, held bool) {
+	v := c.voter(id)
+	if len(v.bounds) == creditFit {
+		v.bounds = append(v.bounds[:0], v.bounds[1:]...)
+	}
+	v.bounds = append(v.bounds, holdBound{d, held})
+}
+
+// holdCredit is what the fetcher published for readers on other
+// goroutines: its recent first sights, how long after a first sight each
+// voter with hold bounds holds the block (holdAfter), and how long a held
+// block's attempt waits for each (heldWait); sure, the holdAfter of each
+// voter whose bounds fill the window. moved is closed when the next
+// publish replaces it, so a held block's wait wakes on new evidence.
+type holdCredit struct {
+	sights            []headSight
+	after, wait, sure map[string]time.Duration
+	moved             chan struct{}
+}
+
+// publishCredit publishes the fetcher's sights and its voters' hold waits
+// when any moved since the last publish.
+func (t *ChainTracker) publishCredit() {
+	c := &t.fetcher
+	if p := t.credit.Load(); p != nil && slices.Equal(p.sights, c.sights) && len(p.wait) == len(c.ups) {
+		same, known, full := true, 0, 0
+		for id, v := range c.ups {
+			d, ok := v.holdAfter()
+			if ok {
+				known++
+			}
+			sure, isSure := p.sure[id]
+			if isSure {
+				full++
+			}
+			wait, voted := p.wait[id]
+			if was, had := p.after[id]; !voted || had != ok || ok && was != d || wait != v.heldWait() ||
+				isSure != (ok && len(v.bounds) == creditFit) || isSure && sure != d {
+				same = false
+				break
+			}
+		}
+		if same && known == len(p.after) && full == len(p.sure) {
+			return
+		}
+	}
+	p := &holdCredit{sights: slices.Clone(c.sights), after: make(map[string]time.Duration, len(c.ups)),
+		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
+	for id, v := range c.ups {
+		p.wait[id] = v.heldWait()
+		if d, ok := v.holdAfter(); ok {
+			p.after[id] = d
+			if len(v.bounds) == creditFit {
+				p.sure[id] = d
+			}
+		}
+	}
+	old := t.credit.Swap(p)
+	if old != nil {
+		close(old.moved)
+	}
+	t.exportCredit(old, p)
+}
+
+// exportCredit sets erpc_head_hold_wait_seconds to p's hold waits and
+// deletes the series old had that p lacks. Runs only on a publish that
+// moved, so it uses the vec directly; a cached handle would outlive its
+// deletion.
+func (t *ChainTracker) exportCredit(old, p *holdCredit) {
+	project, network, lane := t.projectId(), t.networkLabel(), t.laneLabel()
+	export := func(bound string, now map[string]time.Duration, was map[string]time.Duration) {
+		for id, d := range now {
+			telemetry.MetricHeadHoldWaitSeconds.WithLabelValues(project, network, lane, id, bound).Set(d.Seconds())
+		}
+		for id := range was {
+			if _, ok := now[id]; !ok {
+				telemetry.MetricHeadHoldWaitSeconds.DeleteLabelValues(project, network, lane, id, bound)
+			}
+		}
+	}
+	var was holdCredit
+	if old != nil {
+		was = *old
+	}
+	export("after", p.after, was.after)
+	export("wait", p.wait, was.wait)
+	export("sure", p.sure, was.sure)
+}
+
+// CreditMoved is closed at the next publish of hold evidence (holdCredit),
+// nil before the first.
+func (t *ChainTracker) CreditMoved() <-chan struct{} {
+	if p := t.credit.Load(); p != nil {
+		return p.moved
+	}
+	return nil
+}
+
+// HoldsLikely reports whether voter id most likely holds block n at now,
+// for routing a thin Head's reads (spec §6.4 thin): n's first sight was
+// taken at least id's hold wait (holdAfter) before now. False when n is
+// not among the recent sights, or id has no hold bounds.
+func (t *ChainTracker) HoldsLikely(id string, n uint64, now time.Time) bool {
+	p := t.credit.Load()
+	for _, s := range p.sightsOf() {
+		if s.number == n {
+			return p.holdsLikely(id, s, now)
+		}
+	}
+	return false
+}
+
+// LikelyHeld is the highest recent sight voter id most likely holds at now
+// (HoldsLikely), for a method-only lane's Latest (spec §6.5 state lane);
+// 0 with none.
+func (t *ChainTracker) LikelyHeld(id string, now time.Time) uint64 {
+	p := t.credit.Load()
+	sights := p.sightsOf()
+	for i := len(sights) - 1; i >= 0; i-- {
+		if p.holdsLikely(id, sights[i], now) {
+			return sights[i].number
+		}
+	}
+	return 0
+}
+
+// sightsOf is p's sights, none before the first publish.
+func (p *holdCredit) sightsOf() []headSight {
+	if p == nil {
+		return nil
+	}
+	return p.sights
+}
+
+// holdsLikely reports whether s's first sight was taken at least id's
+// hold wait before now; false while id has no hold bounds.
+func (p *holdCredit) holdsLikely(id string, s headSight, now time.Time) bool {
+	after, ok := p.after[id]
+	return ok && now.Sub(s.from) >= after
+}
+
+// HeldAt is when voter id holds block n, for a Held request's attempts
+// (spec §6.4 held): n's first sight plus id's held wait, when it most
+// likely holds it; with surely, plus its longest hold bound (holdAfter),
+// read only once its bounds fill the window (holdCredit.sure). False when
+// n is not among the recent sights, or id has no such bound.
+func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
+	p := t.credit.Load()
+	if p == nil {
+		return time.Time{}, false
+	}
+	after, held := p.after[id]
+	if surely {
+		after, held = p.sure[id]
+	} else {
+		after = p.wait[id]
+	}
+	if !held {
+		return time.Time{}, false
+	}
+	for _, s := range p.sights {
+		if s.number == n {
+			return s.from.Add(after), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ObserveHold takes a request's answer from voter id for block n, sent at
+// sent, that served it (held) or lacked it (spec §6.4 held): a hold bound
+// of id, as a fetch's answer is. Free evidence: no fetch is sent for it.
+func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
+	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+		c := &t.fetcher
+		if c.ups[id] == nil {
+			return
+		}
+		for _, s := range c.sights {
+			if s.number == n {
+				c.bound(id, max(sent.Sub(s.from), 0), held)
+				return
+			}
+		}
+	}})
+}
