@@ -511,7 +511,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		if c.score(cand.id) > c.score(order[0].id)+bt/4 {
 			break
 		}
-		if w := now.Sub(cand.poller.LatestAskAt()) - cand.interval; cand.interval > 0 && w >= 0 && w > waited {
+		if w := dueFor(cand, now, bt); cand.interval > 0 && w >= 0 && w > waited {
 			id, waited = cand.id, w
 		}
 	}
@@ -531,13 +531,23 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 }
 
+// dueFor is how long ago cand's turn fell due: its statePollerInterval
+// less a block after its last local fetch, so a turn lands before the
+// health poll's next tick and meets it (spec §6.8 turns); negative while
+// not due, and for a voter with no interval.
+func dueFor(cand fetchCandidate, now time.Time, bt time.Duration) time.Duration {
+	if cand.interval <= 0 {
+		return -1
+	}
+	return now.Sub(cand.poller.LatestAskAt()) - (cand.interval - min(bt, cand.interval/2))
+}
+
 // vote sends, at a new block's first sight, the fetches of the voters
-// whose turn is due (spec §6.8 turns): each last fetched its
-// statePollerInterval or more ago and not yet holding the block, longest
-// waiting first, at most ceil(Σ min(1, bt/I)) − 1 of them, the slot's
-// probe taking a turn too. They are hash votes on the new block, the
-// turns their polls pay for, and give Firm its q holders; with no turn
-// due, Firm waits for the next one or a poll.
+// whose turn is due (spec §6.8 turns, dueFor), not yet holding the
+// block, longest waiting first, at most ceil(Σ min(1, bt/I)) − 1 of
+// them, the slot's probe taking a turn too. They are hash votes on the
+// new block, the turns their polls pay for, and give Firm its q holders;
+// with no turn due, Firm waits for the next one or a poll.
 func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Duration) {
 	c := &t.fetcher
 	type due struct {
@@ -552,7 +562,7 @@ func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Durat
 		}
 		turns += min(1, float64(bt)/float64(cand.interval))
 		last := cand.poller.LatestAskAt()
-		if n := t.votes[cand.id]; !c.busy(cand.id) && !last.Add(cand.interval).After(now) && (!t.alive(n) || n.h.number < c.top()) {
+		if n := t.votes[cand.id]; !c.busy(cand.id) && dueFor(cand, now, bt) >= 0 && (!t.alive(n) || n.h.number < c.top()) {
 			dues = append(dues, due{cand, last})
 		}
 	}
