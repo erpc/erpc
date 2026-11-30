@@ -845,9 +845,9 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 
 	// The one holder (hn2) holds the read until the block exists: its
 	// attempt ends at its bound (aboveLatestFloor, no round trip known), a
-	// miss with no holder left, so the leg takes its one retry on an
-	// upstream below the block, and that null is the answer at once: no
-	// hedge (500 ms) waited for.
+	// cut that leaves the leg's retry, so the leg asks both upstreams below
+	// the block, and their null is the answer at once: no hedge (500 ms)
+	// waited for.
 	var heldNull, held atomic.Int64
 	for id, calls := range map[string]*atomic.Int64{"hn1": &heldNull, "hn2": &held, "hn3": &heldNull} {
 		delay := time.Duration(0)
@@ -889,8 +889,67 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "null", jrr.GetResultString(), "no upstream served the block: null")
 	assert.Less(t, took, 450*time.Millisecond, "the held attempt ends at its bound, and no hedge is waited for")
-	assert.Equal(t, int64(1), heldNull.Load(), "the leg's one retry: one upstream below the block")
+	assert.Equal(t, int64(2), heldNull.Load(), "the cut and the one retry: both upstreams below the block")
 	assert.Equal(t, int64(1), held.Load(), "the holder, asked once")
+}
+
+// A band read whose retry lands on a vendor that holds the read until the
+// block exists gets one more pick: the cut attempt gave no answer, so it
+// leaves the leg's retry (spec §6.4 band). Three upstreams report 100:
+// cb1 lacks 101, cb2 holds the read 2 s, cb3's node has it. In any order
+// the leg reaches cb3 and serves the block, each upstream asked at most
+// once, and no 2 s hold is waited out.
+func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := map[string]*atomic.Int64{"cb1": {}, "cb2": {}, "cb3": {}}
+	for id, result := range map[string]string{"cb1": "null", "cb2": "null", "cb3": futureBlockSentinel} {
+		delay := time.Duration(0)
+		if id == "cb2" {
+			delay = 2 * time.Second
+		}
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != id+".localhost" {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+					return false
+				}
+				calls[id].Add(1)
+				return true
+			}).
+			Reply(200).
+			Delay(delay).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+	}
+	tip, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "cb1", chainID: 123, latestBlock: 100},
+		{id: "cb2", chainID: 123, latestBlock: 100},
+		{id: "cb3", chainID: 123, latestBlock: 100},
+	})
+	tip.cfg.Evm.ShortCircuitFutureBlocks = util.BoolPtr(true)
+	sampleBlockTime(t, tip)
+	require.Equal(t, int64(100), servedHead(tip, ctx).Ceiling)
+
+	start := time.Now()
+	resp := forwardGetBlockByNumber(t, ctx, tip, "0x65")
+	took := time.Since(start)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0x270f", "cb3 holds the block: not null")
+	assert.Less(t, took, time.Second, "cb2's hold ends at its bound")
+	for id, n := range calls {
+		assert.LessOrEqual(t, n.Load(), int64(1), "%s asked at most once", id)
+	}
+	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one

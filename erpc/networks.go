@@ -3456,7 +3456,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					fwdCtx, cancelBound = context.WithTimeoutCause(loopCtx, bound, errAboveLatestBound)
 				}
 				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.Retries)
-				if err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound) {
+				cut := err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound)
+				if cut {
 					// A vendor that holds a read until the block exists
 					// held it past its usual answer: that attempt is a
 					// miss (spec §6.4 band).
@@ -3551,7 +3552,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				}
 				finalEmpty := false
 				if refusal.AboveFirm() && missing {
-					verdict := refusal.Miss(leg)
+					var verdict common.MissVerdict
+					if cut {
+						verdict = refusal.MissCut(leg)
+					} else {
+						verdict = refusal.Miss(leg)
+					}
 					if emptyAnswer && evm.AnswersAtOnce(effectiveReq) && (refusal.Held || refusal.Rule == common.HeadThin) {
 						// A block we announced or pin exists: a node's
 						// null for it is that node's missing data, never
