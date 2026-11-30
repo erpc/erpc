@@ -119,9 +119,8 @@ eRPC keeps the `safe` tag verbatim and routes standard block-tagged JSON-RPC req
 
 **Debounce resolution.** To avoid redundant RPC calls, each fetch is gated by `resolveDebounce()`, which picks the first applicable value from:
 1. `upstream.evm.statePollerDebounce` — hard per-upstream override; short-circuits all other steps.
-2. `tracker.GetNetworkBlockTime × dynamicBlockTimeDebounceMultiplier` (default 0.7) — set by the first block-time sample, which needs 2 timestamp changes after the first observed header.
-3. `network.evm.fallbackStatePollerDebounce` (no default) — when set, used until step 2 applies.
-4. The 1 s cold block time × the multiplier (0.7 s) — until step 2 applies.
+2. `tracker.GetNetworkBlockTime × 0.7` — set by the first block-time sample, which needs 2 timestamp changes after the first observed header.
+3. The 1 s cold block time × 0.7 (0.7 s) — until step 2 applies.
 
 On a 12 s Ethereum Mainnet chain this yields ~8.4 s debounce — fresh enough to catch every block, conservative enough that concurrent pollers share one actual RPC call per window. In Redis-backed multi-pod deployments, the shared counter coalesces fetches across replicas too.
 
@@ -226,10 +225,10 @@ An `eth_getBlockByNumber("latest")` that the cache misses, or that no cache hold
 
 #### Cache head
 
-A network whose cache has a head-aware realtime policy (the source the anchor below reads) polls that connector's head while the network-wide lane has a reader: every eighth of a block or of the TTL, whichever is sooner (50ms–1s), each fetch allowed up to the TTL, with or without `followCacheHead`. Without a reader it fetches nothing; the connector's own head poll runs once a minute. Each new head young enough for the TTL is used once:
+A network whose cache has a head-aware realtime policy (the source the anchor below reads) polls that connector's head while the network-wide lane's head fetcher has demand: every eighth of a block (50ms–1s), each fetch allowed up to the TTL, with or without `followCacheHead`. Without demand it fetches nothing; the connector's own head poll runs once a minute. Each new head young enough for the TTL is used once:
 
-- **The cache's own voter's poll:** when a lane voter's endpoint host:port is the connector's server (Prism's upstream), the head is that voter's poll of `latest`: the same request to the same server. It passes intake's checks and votes as the voter's own poll would, so the view moves when the cache holds a block, at most an eighth of a block after it. The block clock takes it as a push: it hedges a block only a slot after its predicted sight, since earlier the poll brings it first. Each other voter whose turn falls in that block votes once it most likely holds the block (its measured hold time, as for a held block), at most a block later, not at the poll's sight, when vendors still lack it: so a method only the vendors serve (`eth_call`) gets its `latest` quorum on the new block.
-- **A sighting:** with no such voter, the head tells the network-wide block clock that its block exists, and the clock fetches it at once as the block's one probe, to a voter whose turn falls in that block once that voter most likely holds it, else to the clock's fastest voter. A by-hash answer above `Latest` is the same proof, and a cache answer prefers the cache's own upstream. A later proof of a block already probed fetches nothing.
+- **The cache's own voter's poll:** when a lane voter's endpoint host:port is the connector's server (Prism's upstream), the head is that voter's poll of `latest`: the same request to the same server. It passes intake's checks and votes as the voter's own poll would, so the view moves when the cache holds a block, at most an eighth of a block after it. The head fetcher takes it as a push: it fetches a block only as a hedge, a quarter block after the next poll is due.
+- **A sighting:** with no such voter, the head is the network-wide head fetcher's trigger for its block: one fetch at once, unless a fetch is already out. A by-hash answer above `Latest` is the same trigger, and a cache answer prefers the cache's own upstream. A later trigger of a block already fetched fetches nothing.
 - **Methods:** a gRPC BDS upstream serves only the methods its client maps (blocks, receipts, logs, traces, balances). For any other method (`eth_call`) it is no server, so that method's `latest` stops at a block the upstreams that serve it hold.
 
 #### Cache-head anchor
@@ -280,7 +279,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 | Field | Type | Default | Behavior / footguns |
 |---|---|---|---|
 | `upstreams[*].evm.statePollerInterval` | Duration | `30s` | How often `Poll()` fires. **`0` disables the poller entirely**: no background goroutine, no initial synchronous poll. Consequences: `LatestBlock()` returns 0, `FinalizedBlock()` returns 0, `SyncingState()` returns `Unknown`, block-availability checks fail-open, `IsBlockFinalized` returns `ErrFinalizedBlockUnavailable` immediately. Intentional opt-out for chains where polling is expensive. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="147-160" /> |
-| `upstreams[*].evm.statePollerDebounce` | Duration | `0` (defer to dynamic/fallback) | Hard per-upstream override for the debounce window. When non-zero, short-circuits the entire `resolveDebounce` algorithm — EMA path and `fallbackStatePollerDebounce` are both bypassed. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="360-363" /> |
+| `upstreams[*].evm.statePollerDebounce` | Duration | `0` (0.7 × block time) | Hard per-upstream override for the head Ask's cadence. When non-zero, short-circuits `resolveDebounce`. |
 | `upstreams[*].evm.blockAvailability.lower.updateRate` | Duration | `0` (freeze after first detection) | Re-detection cadence for `earliestBlockPlus`-based lower bounds. `0` means the binary-search result is never refreshed within a process lifetime. **Ignored for `latestBlockMinus` and `exactBlock` bounds.** The scheduler goroutine is NOT restarted on config hot-reload. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="694-700" /> |
 | `upstreams[*].evm.blockAvailability.upper.updateRate` | Duration | `0` (freeze after first detection) | Same semantics as `lower.updateRate`. The minimum non-zero rate across lower and upper bounds for the same probe governs the scheduler goroutine. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="694-700" /> |
 
@@ -288,9 +287,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 
 | Field | Type | Default | Behavior / footguns |
 |---|---|---|---|
-| `networks[*].evm.fallbackStatePollerDebounce` | Duration | unset | Debounce used while the block time is not yet known (step 3 of `resolveDebounce`). Unset, the 1 s cold block time × the multiplier (0.7 s) applies. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="505-530" /> |
 | `networks[*].evm.fallbackFinalityDepth` | int64 | `1024` | Blocks subtracted from latest to infer finalized when the upstream does not support `eth_getBlockByNumber("finalized")`. Applied only when `skipFinalizedCheck` is set, `finalizedBlock == 0` and `latestBlock > 0`. Source: <SourceLink file="common/defaults.go" lines="1975" /> |
-| `networks[*].evm.dynamicBlockTimeDebounceMultiplier` | \*float64 | `0.7` | Scales the EMA block time to compute the debounce. **`0` is silently treated as unset** — the default 0.7 is used. Valid useful range: `0.1`–`1.0`; values above `1.0` make the debounce longer than one block time, causing stale data between polls. To eliminate the EMA-derived debounce, use `statePollerDebounce` on the upstream instead. Source: <SourceLink file="architecture/evm/evm_state_poller.go" lines="368-372" /> |
 | `networks[*].evm.finalizedDebounceDepthMultiplier` | \*float64 | `0.05` | Finalized polls wait until the upstream's finalized block is older than `(latest − finalized) × EMA block time × multiplier`, when that is longer than the regular debounce. `0` disables it: finalized uses the regular debounce, as before. Also throttles the forced finalized re-check of `blockAvailability` with finalized confidence. Source: <SourceLink file="common/defaults.go" lines="2446" /> |
 
 `networks[*].evm.servedTip.*` keys (`quorum`, `maxRegressionBlocks`, `guaranteedMethods`, `guaranteedFor`, `followCacheHead`) and the removed keys with their migration: [Networks config](/config/projects/networks#config-schema).
@@ -316,25 +313,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 }]`}
 />
 
-**2. Faster polling for a sub-second chain (Arbitrum).** The block time auto-tunes the debounce to ~70% of block time from its first sample, 2 timestamp changes after the first header; before that the cold debounce is 0.7 s (the 1 s cold block time × 0.7). `fallbackStatePollerDebounce` shortens those first headers:
-
-<ConfigTabs
-  path="networks[].evm"
-  yaml={`networks:
-  - architecture: evm
-    evm:
-      chainId: 42161
-      fallbackStatePollerDebounce: 200ms`}
-  ts={`networks: [{
-  architecture: "evm",
-  evm: {
-    chainId: 42161,
-    fallbackStatePollerDebounce: "200ms",
-  },
-}]`}
-/>
-
-**3. Guaranteed method floor for a mixed trace/non-trace fleet.** Some upstreams support `trace_*`; others do not. Without `guaranteedMethods`, the served tip could advance to a block no trace-capable upstream has yet:
+**2. Guaranteed method floor for a mixed trace/non-trace fleet.** Some upstreams support `trace_*`; others do not. Without `guaranteedMethods`, the served tip could advance to a block no trace-capable upstream has yet:
 
 <ConfigTabs
   path="networks[].evm.servedTip"
@@ -355,7 +334,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 }]`}
 />
 
-**4. Keep the advertised tip servable by the group consensus requires.** A mixed pool whose own nodes trail the third-party majority by a few blocks: `consensus.requiredParticipants` demands them in the winning group, but `"latest"` resolves to a block they do not have yet, so every request becomes a composition dispute. Name the same tag in `guaranteedFor` and the tip tracks whatever the group can actually serve — no cushion constant to size or revisit:
+**3. Keep the advertised tip servable by the group consensus requires.** A mixed pool whose own nodes trail the third-party majority by a few blocks: `consensus.requiredParticipants` demands them in the winning group, but `"latest"` resolves to a block they do not have yet, so every request becomes a composition dispute. Name the same tag in `guaranteedFor` and the tip tracks whatever the group can actually serve — no cushion constant to size or revisit:
 
 <ConfigTabs
   path="networks[].evm.servedTip"
@@ -380,7 +359,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 }]`}
 />
 
-**5. Disable the poller for a static archive upstream.** When an archive node is used only for historical queries and tracking chain head is unnecessary or costly:
+**4. Disable the poller for a static archive upstream.** When an archive node is used only for historical queries and tracking chain head is unnecessary or costly:
 
 <ConfigTabs
   path="upstreams[].evm"
@@ -404,8 +383,6 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 ### Best practices
 
 - Use `guaranteedMethods: ["trace_*"]` when mixing archive and non-archive upstreams — prevents the served tip from advancing past what trace-capable nodes have.
-- Lower `fallbackStatePollerDebounce` to 200–500 ms on sub-second chains (Arbitrum, Base, Optimism) to poll faster than the 0.7 s cold cadence during warm-up.
-- Avoid setting `dynamicBlockTimeDebounceMultiplier: 0`; it is silently ignored and the default 0.7 is used. To impose a fixed debounce, use `statePollerDebounce` on the upstream instead.
 - Monitor `erpc_upstream_block_head_lag` per upstream, and alert on `erpc_network_served_tip_advance_age_seconds` (stuck tip), `erpc_network_served_tip_regression_total` and `erpc_upstream_head_benched_total` ([metrics reference](/reference/metrics#area-3-block-number-and-tip-tracking)).
 
 ### Edge cases & gotchas
@@ -413,7 +390,7 @@ With a `use-upstream` selector, `EvmRoutableUpstreams` narrows the candidates to
 1. **`statePollerInterval: 0` disables the poller silently.** All block numbers return 0, syncing state is `Unknown`, `IsBlockFinalized` returns `ErrFinalizedBlockUnavailable` immediately, and block availability checks fail-open. The upstream is not excluded from selection but its head is 0, so it never votes.
 2. **Two upstreams with the default quorum serve the lower head.** One stalled node holds `latest` until it is benched (its stall window: 90s at the default 30s `statePollerInterval`); then the other votes alone. A node that is catching up slowly is not benched and holds `latest` at its head until `eth_syncing` reports it syncing.
 3. **A rogue head needs `quorum − 1` accomplices.** One far-future or wrong-chain head never moves the pick at quorum ≥ 2.
-4. **`dynamicBlockTimeDebounceMultiplier: 0` is silently treated as unset.** The guard `> 0` causes the value to fall through to the default 0.7.
+4. **`statePollerDebounce` is not capped.** A set value is the upstream's head Ask cadence even above the 12 s cap the derived one has: the head fetcher's fetches of that upstream join one fetch per window.
 5. **`eventLogs` probe requires ≥1 log entry.** A block with no events returns an empty array, treated as "not available" — the binary search may incorrectly mark data-sparse blocks as unavailable.
 6. **`updateRate` goroutine is NOT restarted on config hot-reload.** Only a process restart picks up a changed `updateRate` for `earliestBlockPlus` bounds. Setting `updateRate` alongside `latestBlockMinus` produces a validation warning (not an error); the value is silently ignored at runtime.
 7. **`ErrFinalizedBlockUnavailable` is retryable.** It carries no explicit opt-out flag, so `IsRetryableTowardNetwork` returns true. On the wire it maps to HTTP 200 with JSON-RPC error code `-32603`.
@@ -484,7 +461,7 @@ Served-tip and bench metrics (`erpc_network_served_tip_*`, `erpc_upstream_head_b
 
 - [Selection policies](/config/projects/selection-policies) — uses `blockNumberLagAbove` and `blockHeadLag` produced by this subsystem to deprioritize lagging upstreams.
 - [Upstream config](/config/projects) — where `evm.statePollerInterval`, `evm.statePollerDebounce`, and `evm.blockAvailability` are set.
-- [Network config](/config/projects/networks) — where `evm.servedTip`, `evm.fallbackStatePollerDebounce`, and `evm.dynamicBlockTimeDebounceMultiplier` are set.
+- [Network config](/config/projects/networks) — where `evm.servedTip` is set.
 - [Cache](/config/database) — uses `ExtractBlockReferenceFromRequest` / `ExtractBlockReferenceFromResponse` to build cache keys from block numbers and tags.
 - [eth\_getLogs splitting](/reference/evm/getlogs-splitting) — calls `CheckBlockRangeAvailability` from this subsystem to gate range queries.
 
