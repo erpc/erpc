@@ -139,7 +139,7 @@ func (n *Network) cacheHeadPolled(block []byte, sent time.Time, number int64) {
 	}
 	if id := n.cacheVoter(""); id != "" {
 		sh, err := evm.ParseSourceHeader(block)
-		n.intake.Polled(id, sh, err, evm.HeaderCached, sent)
+		n.intake.Observe(evm.Observation{Upstream: id, Header: sh, Malformed: err, Kind: evm.HeaderCached, SentAt: sent, RecvAt: time.Now()})
 		return
 	}
 	t.Sighted(uint64(number))
