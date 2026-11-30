@@ -283,7 +283,7 @@ func TestCovInteg_ResolveAnchors(t *testing.T) {
 	}
 }
 
-func TestCovInteg_HasVerifiedEmptyTraceBlock(t *testing.T) {
+func TestCovInteg_HasVerifiedEmptyBlock(t *testing.T) {
 	ctx := t.Context()
 	net := &covIntegGroupNet{newCovIntegNet("cov-integ-trace", nil, nil)}
 	mkReq := func(body string, withNet bool, dirs *common.RequestDirectives) *common.NormalizedRequest {
@@ -305,19 +305,19 @@ func TestCovInteg_HasVerifiedEmptyTraceBlock(t *testing.T) {
 	}
 	pin(StartChainTrackers(ctx, net), 0x10, 0)
 
-	assert.False(t, HasVerifiedEmptyTraceBlock(nil))
-	assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0x10"), false, nil)), "no network")
-	assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(`not-json`, true, nil)), "unparseable request")
-	assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("16"), true, nil)), "decimal ref is not a hex block")
-	assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0xzz"), true, nil)), "malformed hex")
-	assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0x11"), true, nil)), "no pin at that height")
-	assert.True(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0x10"), true, nil)))
+	assert.False(t, HasVerifiedEmptyBlock(nil))
+	assert.False(t, HasVerifiedEmptyBlock(mkReq(traceBody("0x10"), false, nil)), "no network")
+	assert.False(t, HasVerifiedEmptyBlock(mkReq(`not-json`, true, nil)), "unparseable request")
+	assert.False(t, HasVerifiedEmptyBlock(mkReq(traceBody("16"), true, nil)), "decimal ref is not a hex block")
+	assert.False(t, HasVerifiedEmptyBlock(mkReq(traceBody("0xzz"), true, nil)), "malformed hex")
+	assert.False(t, HasVerifiedEmptyBlock(mkReq(traceBody("0x11"), true, nil)), "no pin at that height")
+	assert.True(t, HasVerifiedEmptyBlock(mkReq(traceBody("0x10"), true, nil)))
 
 	t.Run("group-scoped request reads only its group's tracker", func(t *testing.T) {
 		dirs := &common.RequestDirectives{UseUpstream: "grp"}
-		assert.False(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0x10"), true, dirs)), "group tracker absent")
+		assert.False(t, HasVerifiedEmptyBlock(mkReq(traceBody("0x10"), true, dirs)), "group tracker absent")
 		pin(ChainTrackerOf(ctx, net, "grp"), 0x20, 0)
-		assert.True(t, HasVerifiedEmptyTraceBlock(mkReq(traceBody("0x20"), true, dirs)))
+		assert.True(t, HasVerifiedEmptyBlock(mkReq(traceBody("0x20"), true, dirs)))
 	})
 
 	t.Run("a pinned header carrying gas is not proof", func(t *testing.T) {
@@ -325,7 +325,7 @@ func TestCovInteg_HasVerifiedEmptyTraceBlock(t *testing.T) {
 		pin(StartChainTrackers(ctx, net2), 0x30, 0x5208)
 		r := common.NewNormalizedRequest([]byte(traceBody("0x30")))
 		r.SetNetwork(net2)
-		assert.False(t, HasVerifiedEmptyTraceBlock(r))
+		assert.False(t, HasVerifiedEmptyBlock(r))
 	})
 }
 
