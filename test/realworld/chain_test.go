@@ -374,7 +374,8 @@ func c15() spec {
 // OUT_OF_RANGE; and no read is answered from the old chain, though its
 // finalized block was cached permanently. A read of an old-chain block
 // at or below the Latest the regression guard holds may count
-// served_missing; no other may (§6.4, §14, §10.1, §10.2; §17; §19 C16).
+// served_missing, and tap_promise_broken while the old pins stand; no
+// other may (§6.4, §14, §10.1, §10.2; §17; §19 C16).
 func c16() spec {
 	return spec{name: "C16", cache: true, bound: healthyDelivery, sim: chainsim.Config{First: c16First},
 		allow: []string{"ws:logs-end", "ws:jump", "grpc:OutOfRange"},
@@ -431,9 +432,10 @@ func c16() spec {
 			// Below the old tip by more than reorgWindow: the old tree,
 			// held while its top is inside maxBackfill, no longer holds it.
 			dead := s.chain.CanonAt(was.Number - 2*reorgWindow)
-			missing0 := make([]float64, len(s.h.pods))
+			missing0, promise0 := make([]float64, len(s.h.pods)), make([]float64, len(s.h.pods))
 			for pod := range s.h.pods {
 				missing0[pod], _ = s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "served_missing"})
+				promise0[pod], _ = s.metric(pod, "erpc_tap_promise_broken_total", nil)
 			}
 			at := time.Now()
 			ex := s.excuse(-1, at)
@@ -471,8 +473,10 @@ func c16() spec {
 			time.Sleep(time.Until(last.Add(liveBound)))
 			for pod := range s.h.pods {
 				v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "served_missing"})
-				s.logf("pod-%d: %v served_missing while the guard held Latest", pod+1, v-missing0[pod])
+				p, _ := s.metric(pod, "erpc_tap_promise_broken_total", nil)
+				s.logf("pod-%d: %v served_missing, %v tap_promise_broken while the guard held Latest", pod+1, v-missing0[pod], p-promise0[pod])
 				s.owe(pod, "served_missing", v-missing0[pod])
+				s.owe(pod, "tap_promise_broken", p-promise0[pod])
 			}
 			// Taps restart once the pins re-anchor, after Latest follows,
 			// within c16Follow; ws logs then close 1013 over

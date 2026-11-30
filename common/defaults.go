@@ -2621,7 +2621,8 @@ func DefaultEmptyResultAccept() []string {
 // Note: eth_getBlockByHash is intentionally excluded because subgraph-based
 // upstreams commonly return empty for this method, which is expected behavior.
 // Note: eth_getTransactionReceipt is excluded as a quick remedy. Ideally we'd
-// only allow null for pending txs.
+// only allow null for pending txs. Where integrity enables the null tx lookup
+// (spec §6.4), eth_getTransactionByHash's null is no error either.
 // Note: eth_getBlockReceipts is excluded for the same reason as
 // eth_getTransactionReceipt — an empty array is the legitimate response for
 // blocks with zero transactions and should not be retried as missing data.

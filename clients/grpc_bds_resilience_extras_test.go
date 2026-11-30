@@ -285,7 +285,8 @@ func TestSendRequest_HappyPath_GetBlockByNumber(t *testing.T) {
 
 // TestSendRequest_HeadersPassedAsMetadata verifies SetHeaders entries
 // become outgoing gRPC metadata, on requests and on the pool's own ChainId
-// verification probes. Authentication / routing logic depends on this —
+// verification probes, and that a request's user id rides along as
+// x-erpc-user-id. Authentication / routing logic depends on this —
 // silently dropping headers would be a P0 production bug (an auth gateway
 // rejects every unauthenticated maintainer probe).
 func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
@@ -303,6 +304,18 @@ func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
 	vals := md.Get("x-test-header")
 	require.Equal(t, []string{"deadbeef"}, vals,
 		"client-set header must reach the server as gRPC metadata")
+	require.Empty(t, md.Get("x-erpc-user-id"), "a request with no user must not send a user id")
+
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}`))
+	req.SetUserFromTrustedHeader("cust-1")
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Equal(t, []string{"cust-1"}, md.Get("x-erpc-user-id"),
+		"the request's user id must reach the server as gRPC metadata")
+	require.Equal(t, []string{"deadbeef"}, md.Get("x-test-header"),
+		"configured headers must still arrive next to the user id")
 
 	// The pool's chain-identity probe (maintainer tick, recycle, construction)
 	// must carry the same headers. SetHeaders ran after construction, so this

@@ -59,14 +59,16 @@ func AnswersAtOnce(rq *common.NormalizedRequest) bool {
 	return strings.EqualFold(method, "eth_getBlockByNumber")
 }
 
-// NullUntilMined reports whether rq is an eth_getTransactionReceipt, whose
-// null means the transaction is not mined yet: only a new block changes
-// it, so a hedge on a settled Head (common.EvmHead.Settled) finds nothing
-// the first sweep missed (spec §6.4 settled head). eth_getTransactionByHash
-// is not: a node's mempool can gain the pending transaction between blocks.
-func NullUntilMined(rq *common.NormalizedRequest) bool {
+// NullTxLookup reports whether rq looks a transaction up by its hash
+// (eth_getTransactionReceipt, eth_getTransactionByHash), whose null from
+// every routed upstream is the answer where integrity enables
+// integrity.NullTxLookup (NullTxLookupOn, spec §6.4 null tx lookup). A block
+// or a mempool may gain it later, which the client's next ask finds; asked
+// again within the request, the same upstreams find it only if it landed
+// during the request.
+func NullTxLookup(rq *common.NormalizedRequest) bool {
 	method, _ := rq.Method()
-	return strings.EqualFold(method, "eth_getTransactionReceipt")
+	return strings.EqualFold(method, "eth_getTransactionReceipt") || strings.EqualFold(method, "eth_getTransactionByHash")
 }
 
 // ShortCircuitsFuture reports whether a future block on rq gets null with
@@ -123,8 +125,8 @@ func IsRangeQuery(method string) bool {
 // whose one head fetch every such read shares, and is decided again on
 // the ceiling the wait saw: still above it, n is future; Latest stays the
 // request's own (spec §7). Without wait, a near n above a report 1 bt old
-// or older is in the band, the cheaper way to be wrong. A band block is
-// the lane's read ahead too, in the background.
+// or older, or at most 2 above the ceiling, is in the band, the cheaper way
+// to be wrong. A band block is the lane's read ahead too, in the background.
 func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool) *common.HeadRefusal {
 	net, _ := nw.(headRefuser)
 	bt, cold := health.ColdBlockTime, true
@@ -146,6 +148,10 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 		switch {
 		case !nearFuture(h, bt, n, now):
 			v.Rule = common.HeadFuture
+		case !wait && n-h.Ceiling <= 2:
+			// A node can hold such a block before its report shows it, and
+			// an instance with no push feed reads reports late.
+			v.Rule = common.HeadBand
 		case wait && net != nil:
 			h.Ceiling, h.OldestReportAt = net.EvmAwaitCeiling(ctx, sel, n)
 			if cold {

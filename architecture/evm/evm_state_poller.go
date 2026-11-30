@@ -2284,9 +2284,16 @@ func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.Ev
 		case <-e.appCtx.Done():
 			return
 		case <-ticker.C:
-			// Use PollEarliestBlockNumber with rate as staleness
-			// TryUpdateIfStale handles cross-instance coordination
-			_, err := e.PollEarliestBlockNumber(e.appCtx, probe, rate)
+			// A search gets half a period. Without a deadline here it gets only
+			// sharedState.fallbackTimeout (3s by default), and a node with slow
+			// probes cannot finish ~30 of them in that time.
+			// Staleness is a quarter period: the counter dates each attempt after
+			// its tick, so with staleness = rate the next tick read it as fresh
+			// and searches ran every other tick, failed ones too. A report from
+			// another instance in the last quarter still skips the tick.
+			ctx, cancel := context.WithTimeout(e.appCtx, rate/2)
+			_, err := e.PollEarliestBlockNumber(ctx, probe, rate/4)
+			cancel()
 			if err != nil {
 				e.logger.Debug().
 					Err(err).
@@ -3001,6 +3008,12 @@ func (e *EvmStatePoller) binarySearchEarliest(ctx context.Context, probe common.
 		mid := l + (r-l)/2
 		ok, _, err := e.checkProbe(ctx, eff, mid)
 		if err != nil {
+			return 0, err
+		}
+		// Probes treat a transport error as "not available". After the
+		// deadline every probe fails that way, and the search would settle
+		// on the tip.
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		e.logger.Debug().

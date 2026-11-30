@@ -1129,10 +1129,8 @@ func (t *ChainTracker) Sighted(n uint64) {
 }
 
 // prove records that block n exists, shown by voter by (held: by its own
-// by-hash answer), and raises ProvenAbove to n.
+// by-hash answer).
 func (t *ChainTracker) prove(n uint64, held bool, by string) {
-	for p := t.provenAbove.Load(); n > p && !t.provenAbove.CompareAndSwap(p, n); p = t.provenAbove.Load() {
-	}
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		if c := &t.fetcher; n > c.top() && n > c.proven {
 			c.proven, c.provenBy, c.provenHeld = n, by, held

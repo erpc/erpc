@@ -219,6 +219,40 @@ func TestAdaptiveDuration_Resolve(t *testing.T) {
 	}
 }
 
+// A policy's own delay under a quantile default, as the network and upstream
+// failsafe merge resolves it with a warm p95 of 2s.
+func TestAdaptiveDuration_PolicyDelayUnderQuantileDefault(t *testing.T) {
+	t.Parallel()
+	def := func() *AdaptiveDuration {
+		return &AdaptiveDuration{Quantile: 0.95, Min: Duration(500 * time.Millisecond), Max: Duration(10 * time.Second)}
+	}
+	p95 := &fakeQuantile{val: 2 * time.Second}
+	ms := func(n int) Duration { return Duration(time.Duration(n) * time.Millisecond) }
+
+	cases := []struct {
+		name string
+		own  *AdaptiveDuration
+		want time.Duration
+	}{
+		{"plain base stays exact", &AdaptiveDuration{Base: ms(100)}, 100 * time.Millisecond},
+		{"base with bounds stays exact", &AdaptiveDuration{Base: ms(100), Max: ms(300)}, 100 * time.Millisecond},
+		{"bounds only keep the default quantile", &AdaptiveDuration{Min: ms(100), Max: ms(100)}, 100 * time.Millisecond},
+		{"own quantile keeps the default bounds", &AdaptiveDuration{Quantile: 0.5}, 2 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := &HedgePolicyConfig{Delay: tc.own.Copy()}
+			require.NoError(t, h.SetDefaults(&HedgePolicyConfig{MaxCount: 1, Delay: def()}))
+			assert.Equal(t, tc.want, h.Delay.Resolve(p95), "hedge delay")
+
+			to := &TimeoutPolicyConfig{Duration: tc.own.Copy()}
+			require.NoError(t, to.SetDefaults(&TimeoutPolicyConfig{Duration: def()}))
+			assert.Equal(t, tc.want, to.Duration.Resolve(p95), "timeout")
+		})
+	}
+}
+
 func TestAdaptiveDuration_IsZero(t *testing.T) {
 	t.Parallel()
 	assert.True(t, (*AdaptiveDuration)(nil).IsZero())

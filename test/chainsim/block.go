@@ -163,6 +163,15 @@ func (b *Block) Receipt(i int) map[string]interface{} {
 	return b.receiptAt(i, li, false, false, false)
 }
 
+// Tx is transaction i as eth_getTransactionByHash answers it.
+func (b *Block) Tx(i int) map[string]interface{} {
+	return map[string]interface{}{
+		"hash": txHash(b.Hash, i).Hex(), "blockHash": b.Hash.Hex(), "blockNumber": hexU(b.Number),
+		"transactionIndex": hexU(uint64(i)), "nonce": hexU(uint64(i)), "type": "0x0",
+		"gas": "0x5208", "gasPrice": "0x1", "value": "0x0", "input": "0x",
+	}
+}
+
 // JSON is the header as eth_getBlockByNumber(n, false) answers it.
 func (b *Block) JSON() json.RawMessage { return b.raw }
 
