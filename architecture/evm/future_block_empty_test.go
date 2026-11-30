@@ -51,6 +51,29 @@ func TestEmptyResultBeyondConfidence(t *testing.T) {
 	assert.False(t, EmptyResultBeyondConfidence(ctx, mk(noHead, 9_000_000)), "unknown head → fail open")
 }
 
+// TestMissCutBoundsLeg pins the cut's one free retry (spec §6.4 band): in
+// either order a leg gets one cut and one miss retried, then its answer
+// is final, so it asks at most 3 upstreams.
+func TestMissCutBoundsLeg(t *testing.T) {
+	ctx := context.Background()
+	nw := &queryTestNetwork{
+		cfg:     &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 1}},
+		latest:  1000,
+		ceiling: 1005,
+	}
+	for name, cutFirst := range map[string]bool{"cut then null": true, "null then cut": false} {
+		r, leg := HeadRefusalOf(ctx, blockReq(nw, 1003)), &common.RefusalLeg{}
+		first, second := r.MissCut, r.Miss
+		if !cutFirst {
+			first, second = r.Miss, r.MissCut
+		}
+		assert.Equal(t, common.MissRetry, first(leg), "%s: first retried", name)
+		assert.Equal(t, common.MissRetry, second(leg), "%s: second retried", name)
+		assert.Equal(t, common.MissFinal, r.MissCut(leg), "%s: a second cut is final", name)
+		assert.Equal(t, common.MissFinal, r.Miss(leg), "%s: a third null is final", name)
+	}
+}
+
 // TestEmptyResultBeyondConfidence_Finalized pins the finalizedBlock confidence level:
 // the comparison head becomes the finalized head, so blocks between finalized and
 // latest (unfinalized) count as beyond-confidence (their empty is legitimately
