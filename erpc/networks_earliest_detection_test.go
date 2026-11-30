@@ -309,9 +309,9 @@ func TestEarliestDetection_InitialDetectionAlwaysRunsOnBootstrap(t *testing.T) {
 }
 
 // TestEarliestDetection_SchedulerHandlesPeriodicUpdates tests that the scheduler
-// keeps re-detecting the earliest block, and that a re-search on a node with
-// slow probes keeps the true floor. A search needs ~30 probes; at 20ms each it
-// outlasts sharedState.fallbackTimeout (200ms here), which once capped it, so
+// re-detects the earliest block on every tick, and that a re-search on a node
+// with slow probes keeps the true floor. A search needs ~30 probes; at 10ms each
+// it outlasts sharedState.fallbackTimeout (200ms here), which once capped it, so
 // every probe after the cap read "not available" and the floor became the tip.
 func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 	util.ResetGock()
@@ -323,7 +323,7 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 
 	const floor = 100
 	const updateRate = 1500 * time.Millisecond
-	var detectionCalls int32
+	var searches int32
 
 	upCfg := &common.UpstreamConfig{
 		Id:       "rpc1",
@@ -360,13 +360,13 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 		Persist().
 		Filter(func(r *http.Request) bool {
 			n, ok := blockParam(r)
-			if ok {
-				atomic.AddInt32(&detectionCalls, 1)
+			if ok && n == 0 {
+				atomic.AddInt32(&searches, 1)
 			}
 			return ok && n < floor
 		}).
 		Reply(200).
-		Delay(20 * time.Millisecond).
+		Delay(10 * time.Millisecond).
 		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
 	gock.New("http://rpc1.localhost").
 		Post("").
@@ -376,7 +376,7 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 			return ok && n >= floor
 		}).
 		Reply(200).
-		Delay(20 * time.Millisecond).
+		Delay(10 * time.Millisecond).
 		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0xc8"}})
 
 	rlr, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
@@ -417,11 +417,12 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 
 	require.Eventually(t, func() bool { return forward("0xc8") == nil }, 5*time.Second, 100*time.Millisecond,
 		"block 200 is above the floor (100) and must be served once a search completes")
-	callsAfterFirstSearch := atomic.LoadInt32(&detectionCalls)
+	searchesAfterFirst := atomic.LoadInt32(&searches)
 
-	// Two more re-searches run; each must find the floor again, not the tip.
-	time.Sleep(2*updateRate + 500*time.Millisecond)
-	assert.Greater(t, atomic.LoadInt32(&detectionCalls), callsAfterFirstSearch, "expected scheduler to trigger additional detection calls")
+	// Each tick searches again and finds the floor again, not the tip. Searches
+	// once ran every other tick, as each attempt left the counter fresh.
+	time.Sleep(4*updateRate + 500*time.Millisecond)
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&searches)-searchesAfterFirst, int32(4), "expected a search on every tick")
 	assert.NoError(t, forward("0xc8"), "a re-search must keep the floor at 100, not raise it to the tip")
 	err := forward("0x32")
 	require.Error(t, err, "block 50 is below the floor")
