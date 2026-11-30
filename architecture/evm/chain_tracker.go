@@ -1020,7 +1020,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
-	t.fetcher.saw(h.number, now, from, msg.via, h.timestamp)
+	t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()

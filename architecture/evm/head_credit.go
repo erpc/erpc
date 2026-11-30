@@ -40,18 +40,14 @@ type holdBound struct {
 }
 
 // fetchVoter is what the fetcher learned of one voter: its round trip's
-// EMA and mean deviation; aim, where its fetch of the next block goes
-// relative to the block's expected arrival (spec §6.8); bounds, its last
-// creditFit bounds on how long after a block's first sight it held the
-// block, which routing reads (HoldsLikely). asked and askedAt are its
-// last fetch's answer and send time, open until a first sight above it
-// decides whether it lagged (answered). out is the fetcher's fetch of it
-// in flight.
+// EMA and mean deviation; bounds, its last creditFit bounds on how long
+// after a block's first sight it held the block, which routing reads
+// (HoldsLikely). asked and askedAt are its last fetch's answer and send
+// time, open until a first sight above it decides whether it lagged
+// (answered). out is the fetcher's fetch of it in flight.
 type fetchVoter struct {
 	rtt, dev time.Duration
 	samples  int
-	aim      time.Duration
-	aimSet   bool
 	bounds   []holdBound
 	asked    uint64
 	askedAt  time.Time
