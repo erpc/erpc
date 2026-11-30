@@ -1844,11 +1844,26 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 			answers <- answer{r, err}
 		}()
 	}
-	for range ups {
+	for i := 0; i < len(ups); i++ {
 		a := <-answers
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && !isEmptyNetworkResult(method, a.r) {
 			span.SetAttributes(attribute.String("outcome", "found"))
+			// Remaining legs cancel via defer cancel(); drain their
+			// answers so pooled response buffers are released.
+			if left := len(ups) - i - 1; left > 0 {
+				go func(left int) {
+					for j := 0; j < left; j++ {
+						b := <-answers
+						if b.r != nil {
+							b.r.Release()
+						}
+					}
+				}(left)
+			}
 			return a.r
+		}
+		if a.r != nil {
+			a.r.Release()
 		}
 	}
 	span.SetAttributes(attribute.String("outcome", "null"))
