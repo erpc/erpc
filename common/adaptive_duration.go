@@ -141,8 +141,12 @@ func (d *AdaptiveDuration) validate(field string) error {
 // inheritFrom fills any zero field in d with the corresponding value
 // from src. Used by SetDefaults to merge per-policy defaults without
 // clobbering user-supplied values. Safe on nil src.
+//
+// A base with no quantile is static and inherits nothing: Resolve returns
+// it exactly. Inheriting a quantile turned "100ms" under a quantile default
+// into 100ms + p95, floored at the default's min.
 func (d *AdaptiveDuration) inheritFrom(src *AdaptiveDuration) {
-	if d == nil || src == nil {
+	if d == nil || src == nil || (d.Base != 0 && d.Quantile == 0) {
 		return
 	}
 	if d.Base == 0 {

@@ -157,7 +157,7 @@ The two scopes compose multiplicatively: `network.maxAttempts: 3` × `upstream.m
 
 Followed evidence belongs to one network instance and selector group. Networks with the same chain ID in different projects or instances do not share evidence.
 
-**Empty block traces.** At network scope, `debug_traceBlockByNumber` accepts `[]` early only when the existing followed segment proves the requested numeric block has no transactions and zero gas used. The cached header must match the requested height and canonical hash, with an explicit empty transaction list. Tags, missing transaction lists, and unfollowed heights retain normal retry and hedge behavior. The acceptance check makes no auxiliary RPC request. Whitespace inside or around the array does not change this policy. Without consensus, verified empty arrays also stop the upstream sweep. Setting `retry.emptyResultAccept` explicitly replaces the default: an empty list disables trace acceptance, while a list containing `debug_traceBlockByNumber` accepts all empty shapes for that method. Existing terminal all-empty behavior remains unchanged. Source: <SourceLink file="erpc/network_executor.go" lines="137-171" />
+**Empty blocks.** At network scope, `debug_traceBlockByNumber` and `eth_getBlockReceipts` accept `[]` early only when the followed header proves the requested numeric block empty: the header hash recomputes, `transactionsRoot` is the empty-trie root, and `gasUsed` is zero. Tags, block hashes, unfollowed heights, and chains whose profile disables the empty-block check retain normal retry and hedge behavior. The acceptance check makes no auxiliary RPC request. Whitespace inside or around the array does not change this policy. Without consensus, verified empty arrays also stop the upstream sweep below the firm block. Setting `retry.emptyResultAccept` explicitly replaces the default: an empty list disables this acceptance, while a list containing a method accepts all empty shapes for that method. Existing terminal all-empty behavior remains unchanged. Source: <SourceLink file="erpc/network_executor.go" lines="175-218" />
 
 **"Data not yet available" unified delay path.** When the retry reason is `block_unavailable`, `empty_result`, or `missing_data`, `computeDelay` takes a special path: it first tries `dynamicBlockUnavailableDelay()` — the per-network EMA block time × `blockUnavailableDelayMultiplier` (default 1.0). If the EMA hasn't warmed yet (returns 0), it falls back to the static `emptyResultDelay` config value. For genuine errors (`retryable_error`, `pending_tx`) it uses the standard `ComputeBackoff` formula.
 
@@ -219,7 +219,7 @@ Source: <SourceLink file="common/match.go" lines="18-78" />
 | `retryPending` | `networks[].directiveDefaults.retryPending` | \*bool | `nil` | Retries tx-lookup methods until `emptyResultMaxAttempts` reached. |
 | `blockUnavailableDelayMultiplier` | `networks[].evm.blockUnavailableDelayMultiplier` | \*float64 | `1.0` | Scales EMA block time: `dynamicDelay = blockTime × multiplier`. Source: <SourceLink file="common/defaults.go" lines="1978" /> |
 | `emptyResultConfidence` | `networks[].evm.emptyResultConfidence` | string | `"blockHead"` | Confidence guard: `blockHead` = trust empties at chain tip; `finalizedBlock` = stricter, retry empties for non-finalized blocks. Source: <SourceLink file="common/defaults.go" lines="2075-2079" /> |
-| `markEmptyAsErrorMethods` | `networks[].evm.markEmptyAsErrorMethods` | []string | `["eth_blockNumber","eth_getBlockByNumber","eth_getTransactionByHash","eth_getTransactionByBlockHashAndIndex","eth_getTransactionByBlockNumberAndIndex","eth_getUncleByBlockHashAndIndex","eth_getUncleByBlockNumberAndIndex","debug_traceTransaction","trace_transaction","trace_block","trace_get"]` | Methods whose `null` result is converted to `ErrEndpointMissingData`. Conversion only fires when `retryEmpty == true`. Source: <SourceLink file="common/defaults.go" lines="2044-2058" /> |
+| `markEmptyAsErrorMethods` | `networks[].evm.markEmptyAsErrorMethods` | []string | `["eth_blockNumber","eth_getBlockByNumber","eth_getTransactionByHash","eth_getTransactionByBlockHashAndIndex","eth_getTransactionByBlockNumberAndIndex","eth_getUncleByBlockHashAndIndex","eth_getUncleByBlockNumberAndIndex","debug_traceTransaction","trace_transaction","trace_block","trace_get"]` | Methods whose `null` result is converted to `ErrEndpointMissingData`. Conversion only fires when `retryEmpty == true`, and never for `eth_getTransactionByHash` where integrity enables `nullTxLookup`. Source: <SourceLink file="common/defaults.go" lines="2623-2655" /> |
 
 ### Worked examples
 
@@ -318,12 +318,13 @@ may return a hash that only a few nodes have ingested yet. Null from one node is
 }]`}
 />
 
-**3. Conservative tx-lookup failsafe — one retry, one block of patience.**
+**3. Conservative tx-lookup failsafe — no hedge fan-out.**
 A null `eth_getTransactionByHash` / `eth_getTransactionReceipt` means the tx is not
-indexed yet. Rotating through all 6 upstreams × 6 retries (18–33 calls) for a tx that
-simply isn't propagated yet wastes quota. Cap to 2 attempts; the EMA block-time delay
-drives the single retry once it warms up, so `emptyResultDelay` is only a cold-start
-fallback. No hedge: parallel-blasting a not-found tx just multiplies load:
+indexed yet. Where [integrity](/config/failsafe/integrity) enables `nullTxLookup`, eRPC answers
+null once every upstream answered null: no hedge waits, and no empty retry asks again. The retry below
+covers upstream errors; the EMA block-time delay drives it once it warms up, so
+`emptyResultDelay` is only a cold-start fallback. No hedge: parallel-blasting a not-found
+tx just multiplies load:
 
 <ConfigTabs
   path="projects[].networks[].failsafe[]"

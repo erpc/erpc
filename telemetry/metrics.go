@@ -307,6 +307,12 @@ var (
 		Help:      "Chain-tracking invariant violations, by invariant; every one but final_hash_changed (a followed majority revert of a finalized block) must stay 0.",
 	}, []string{"project", "network", "invariant"})
 
+	MetricTapPromiseBrokenTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "tap_promise_broken_total",
+		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block the view pins at or below the highest block a tap of this instance wrote before the read began; must stay 0.",
+	}, []string{"project", "network", "method"})
+
 	MetricChainTrackerConfirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "chain_tracker_confirm_lag_blocks",
