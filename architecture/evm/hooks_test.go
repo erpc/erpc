@@ -25,9 +25,9 @@ func TestUpstreamPostForward_UnexpectedEmpty_ListedMethods(t *testing.T) {
 	methods := []string{
 		// Blocks (eth_getBlockByHash excluded - subgraphs return empty for it)
 		"eth_getBlockByNumber",
-		// Transactions (eth_getTransactionReceipt and eth_getBlockReceipts excluded -
-		// pending txs return null and 0-tx blocks legitimately return empty arrays)
-		"eth_getTransactionByHash",
+		// Transactions (eth_getTransactionReceipt, eth_getTransactionByHash and
+		// eth_getBlockReceipts excluded - a null from every upstream is the tx
+		// lookup's answer and 0-tx blocks legitimately return empty arrays)
 		"eth_getTransactionByBlockHashAndIndex",
 		"eth_getTransactionByBlockNumberAndIndex",
 		// Uncles/ommers

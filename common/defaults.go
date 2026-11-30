@@ -2627,8 +2627,11 @@ func DefaultEmptyResultAccept() []string {
 //
 // Note: eth_getBlockByHash is intentionally excluded because subgraph-based
 // upstreams commonly return empty for this method, which is expected behavior.
-// Note: eth_getTransactionReceipt is excluded as a quick remedy. Ideally we'd
-// only allow null for pending txs.
+// Note: eth_getTransactionReceipt and eth_getTransactionByHash are excluded:
+// each upstream's null is that upstream's answer, the leg asks the others,
+// and a null from every one is the request's answer (spec §6.4 null tx
+// lookup). Made an error, a null every upstream gave was retried as missing
+// data after a block's wait.
 // Note: eth_getBlockReceipts is excluded for the same reason as
 // eth_getTransactionReceipt — an empty array is the legitimate response for
 // blocks with zero transactions and should not be retried as missing data.
@@ -2640,7 +2643,6 @@ func DefaultMarkEmptyAsErrorMethods() []string {
 	return []string{
 		"eth_blockNumber",
 		"eth_getBlockByNumber",
-		"eth_getTransactionByHash",
 		"eth_getTransactionByBlockHashAndIndex",
 		"eth_getTransactionByBlockNumberAndIndex",
 		"eth_getUncleByBlockHashAndIndex",

@@ -59,14 +59,15 @@ func AnswersAtOnce(rq *common.NormalizedRequest) bool {
 	return strings.EqualFold(method, "eth_getBlockByNumber")
 }
 
-// NullUntilMined reports whether rq is an eth_getTransactionReceipt, whose
-// null means the transaction is not mined yet: only a new block changes
-// it, so a hedge on a settled Head (common.EvmHead.Settled) finds nothing
-// the first sweep missed (spec §6.4 settled head). eth_getTransactionByHash
-// is not: a node's mempool can gain the pending transaction between blocks.
-func NullUntilMined(rq *common.NormalizedRequest) bool {
+// NullTxLookup reports whether rq looks a transaction up by its hash
+// (eth_getTransactionReceipt, eth_getTransactionByHash), whose null from
+// every routed upstream is the answer: no upstream holds the transaction
+// now (spec §6.4 null tx lookup). A block or a mempool may gain it later,
+// which the client's next ask finds; asked again within the request, the
+// same upstreams find it only if it landed during the request.
+func NullTxLookup(rq *common.NormalizedRequest) bool {
 	method, _ := rq.Method()
-	return strings.EqualFold(method, "eth_getTransactionReceipt")
+	return strings.EqualFold(method, "eth_getTransactionReceipt") || strings.EqualFold(method, "eth_getTransactionByHash")
 }
 
 // ShortCircuitsFuture reports whether a future block on rq gets null with

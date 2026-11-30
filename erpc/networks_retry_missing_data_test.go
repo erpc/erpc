@@ -1822,11 +1822,14 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
-		// rpc1 answers null, then returns the tx on the retry.
+		// rpc1 answers null, then returns the tx on the retry. A tx lookup by
+		// hash takes no retry once every upstream answered null (§6.4 null tx
+		// lookup), so the retry is of a lookup by block hash and index.
+		const method = "eth_getTransactionByBlockHashAndIndex"
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(r), "eth_getTransactionByHash")
+				return strings.Contains(util.SafeReadBody(r), method)
 			}).
 			Times(1).
 			Reply(200).
@@ -1834,7 +1837,7 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(r), "eth_getTransactionByHash")
+				return strings.Contains(util.SafeReadBody(r), method)
 			}).
 			Times(1).
 			Reply(200).
@@ -1852,7 +1855,7 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 		)
 		network.PinUpstreamOrderForTest("rpc1")
 
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["` + txHash + `"]}`))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","0x0"]}`))
 		req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
 
 		resp, err := network.Forward(ctx, req)
@@ -1860,8 +1863,8 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 		require.Equal(t, "rpc1", resp.UpstreamId())
 		require.Equal(t, 2, resp.Attempts(), "rpc1 answers null once, then wins the retry")
 
-		assert.Equal(t, int64(0), misbehaviors(t, network, "rpc1"),
-			"the winning upstream is never counted for its own earlier empty answer")
+		got := network.metricsTracker.GetUpstreamMethodMetrics(findUpstream(t, network, "rpc1"), method, common.DataFinalityStateAll).MisbehaviorsTotal.Load()
+		assert.Equal(t, int64(0), got, "the winning upstream is never counted for its own earlier empty answer")
 	})
 
 	t.Run("PrunedNodeCallByBlockHash_NoPunishment", func(t *testing.T) {
