@@ -94,6 +94,9 @@ func (s *ServerConfig) Validate() error {
 	if s.MaxTimeout == nil || *s.MaxTimeout == 0 {
 		return fmt.Errorf("server.maxTimeout is required")
 	}
+	if s.MaxRequestBodySize != nil && *s.MaxRequestBodySize < 0 {
+		return fmt.Errorf("server.maxRequestBodySize must be 0 (no limit) or greater, got %d", *s.MaxRequestBodySize)
+	}
 	if ws := s.WebSocket; ws != nil {
 		if ws.PingInterval == nil || *ws.PingInterval <= 0 {
 			return fmt.Errorf("server.webSocket.pingInterval must be greater than 0")
@@ -1096,6 +1099,17 @@ func (u *UpstreamConfig) Validate(c *Config, skipEndpointCheck bool) error {
 	if !skipEndpointCheck && u.Endpoint == "" {
 		return fmt.Errorf("upstream.*.endpoint is required")
 	}
+	// routing.probe is compared by value against the two constants, so an
+	// unrecognised spelling — a YAML boolean such as `probe: false` lands here
+	// as the string "false" — silently means "not off", i.e. probing stays on
+	// while the config reads as though it were disabled.
+	if u.Routing != nil && u.Routing.Probe != "" {
+		allowed := []ProbeMode{ProbeModeOn, ProbeModeOff}
+		if !slices.Contains(allowed, u.Routing.Probe) {
+			return fmt.Errorf("upstream '%s': routing.probe '%s' is invalid, must be one of: %v",
+				u.Id, u.Routing.Probe, allowed)
+		}
+	}
 	if ca := u.CreditAllowance; ca != nil && (ca.Credits <= 0 || ca.ApiKey == "") {
 		return fmt.Errorf("upstream '%s': creditAllowance needs credits > 0 and apiKey", u.Id)
 	}
@@ -1168,10 +1182,16 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 			return fmt.Errorf("upstream.*.evm.chainId must be 0 for non-http endpoints, but '%d' is provided for %s", e.ChainId, util.RedactEndpoint(u.Endpoint))
 		}
 	}
+	switch e.SubscriptionSource {
+	case "", SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways:
+	default:
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource '%s' is invalid, must be one of: %s, %s, %s", u.Id, e.SubscriptionSource, SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways)
+	}
+	pushes := e.SubscriptionSource != "" && e.SubscriptionSource != SubscriptionSourceOff
 	// A source is push only (spec §5.1): heads of any other endpoint come
 	// from the block clock.
-	if e.SubscriptionSource != nil && *e.SubscriptionSource && !util.IsWsEndpoint(u.Endpoint) {
-		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource needs a ws or wss endpoint, %s is not one", u.Id, util.RedactEndpoint(u.Endpoint))
+	if pushes && !util.IsWsEndpoint(u.Endpoint) {
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource %s needs a ws or wss endpoint, %s is not one", u.Id, e.SubscriptionSource, util.RedactEndpoint(u.Endpoint))
 	}
 
 	if e.StatePollerInterval == 0 {
@@ -1179,8 +1199,8 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 	}
 	// Shadow upstreams never join the network's upstreams, so intake would
 	// drop every header they feed.
-	if e.SubscriptionSource != nil && *e.SubscriptionSource && u.IsShadow() {
-		return fmt.Errorf("upstream '%s': evm.subscriptionSource cannot be true on a shadow upstream", u.Id)
+	if pushes && u.IsShadow() {
+		return fmt.Errorf("upstream '%s': evm.subscriptionSource %s is invalid on a shadow upstream, only off", u.Id, e.SubscriptionSource)
 	}
 	// NodeType deprecated; keep syntax validation for back-compat only
 	if e.NodeType != "" {
@@ -1417,6 +1437,31 @@ func (c *CircuitBreakerPolicyConfig) Validate() error {
 	return nil
 }
 
+// lookupMethodFields resolves a per-method field list with the same
+// exact-first / case-insensitive precedence used at runtime for
+// blockEvidenceFields and ignoreFields. Returns the matched key so callers
+// can cite it in errors.
+func lookupMethodFields(defs map[string][]string, method string) ([]string, string, bool) {
+	if len(defs) == 0 || method == "" {
+		return nil, "", false
+	}
+	if fields, ok := defs[method]; ok {
+		return fields, method, true
+	}
+	var bestKey string
+	var best []string
+	var found bool
+	for k, v := range defs {
+		if !strings.EqualFold(k, method) {
+			continue
+		}
+		if !found || k < bestKey {
+			bestKey, best, found = k, v, true
+		}
+	}
+	return best, bestKey, found
+}
+
 func (c *ConsensusPolicyConfig) Validate() error {
 	if c.MaxParticipants <= 0 {
 		return fmt.Errorf("consensus.maxParticipants must be greater than 0")
@@ -1483,6 +1528,37 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	// at once.
 	if anyWaivable && !haveNeverWaivableFloor {
 		return fmt.Errorf("consensus.requiredParticipants: a policy using waiveAgreementOnMissingData or waiveAgreementOnEmptyOutsideRetention must also keep at least one never-waivable entry with minAgreement > 0 (the waivable quotas cannot be the only floor)")
+	}
+	// An evidence path that is also ignored would let differing block numbers
+	// collapse into one winner group while the waiver reads the block from a
+	// size-selected response. An ignore path that is an ancestor of the
+	// evidence path strips it too (ignoreFields["receipt"] removes
+	// receipt.blockNumber). Method lookup matches runtime methodFields.
+	for method, evidencePaths := range c.BlockEvidenceFields {
+		ignored, ignoreKey, found := lookupMethodFields(c.IgnoreFields, method)
+		if !found {
+			continue
+		}
+		for _, ep := range evidencePaths {
+			for _, ip := range ignored {
+				if ip == ep || strings.HasPrefix(ep, ip+".") {
+					return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is also listed in ignoreFields[%q]: evidence fields must not be ignored or the waiver's block can disagree with the winning group", method, ep, ignoreKey)
+				}
+			}
+		}
+	}
+	// extractFieldValues reads only "result", a flat field of a result object,
+	// or "*.field" over an array result. A nested path resolves to nothing at
+	// runtime and would silently never waive.
+	for method, paths := range c.BlockEvidenceFields {
+		for _, ep := range paths {
+			if ep == "result" || strings.HasPrefix(ep, "*.") {
+				continue
+			}
+			if strings.Contains(ep, ".") {
+				return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is unsupported: use \"result\", a flat field (e.g. \"blockNumber\"), or an array wildcard \"*.field\"", method, ep)
+			}
+		}
 	}
 	// Smoke-compile the custom-policy eval function so a syntactically broken
 	// selector fails at load time rather than falling closed on every request.
@@ -1872,6 +1948,9 @@ func (n *NetworkConfig) Validate(c *Config) error {
 	if err := validateCacheKeySuffix("network.*.cacheKeySuffix", n.CacheKeySuffix); err != nil {
 		return err
 	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("network.*.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
 	for i, sr := range n.StaticResponses {
 		if err := sr.Validate(); err != nil {
 			return fmt.Errorf("network.*.staticResponses[%d]: %w", i, err)
@@ -1886,6 +1965,9 @@ func (n *NetworkConfig) Validate(c *Config) error {
 func (n *NetworkDefaults) Validate() error {
 	if n == nil {
 		return nil
+	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("networkDefaults.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
 	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
@@ -1935,6 +2017,9 @@ func (e *EvmNetworkConfig) Validate() error {
 		if !slices.Contains(LocalAnswerMethods(), method) {
 			return fmt.Errorf("network.*.evm.localAnswers.%s: eRPC has no local answer for this method; one of %v", method, LocalAnswerMethods())
 		}
+	}
+	if q := e.CallGasCapQuorum; q < 0 && q != ServedTipQuorumMajority {
+		return fmt.Errorf("network.*.evm.callGasCapQuorum must be an integer >= 1 or \"majority\"")
 	}
 	if e.ServedTip != nil {
 		if q := e.ServedTip.Quorum; q < 0 && q != ServedTipQuorumMajority {

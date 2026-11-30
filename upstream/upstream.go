@@ -306,8 +306,6 @@ func NewUpstream(
 		supportedMethods:     sync.Map{},
 		networkLabel:         atomic.Value{},
 	}
-	pup.networkLabel.Store("n/a")
-
 	pup.initRateLimitAutoTuner()
 
 	if vn != nil {
@@ -426,11 +424,10 @@ func (u *Upstream) NetworkLabel() string {
 	if u == nil {
 		return "n/a"
 	}
-	lbl, ok := u.networkLabel.Load().(string)
-	if !ok {
-		return u.NetworkId()
+	if lbl, ok := u.networkLabel.Load().(string); ok {
+		return lbl
 	}
-	return lbl
+	return u.NetworkId()
 }
 
 func (u *Upstream) VendorName() string {
@@ -554,13 +551,10 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		u.networkId.Store(nid)
 	}
 
-	// Prefer alias as label when provided; otherwise default to networkId if label is empty or "n/a"
+	// Alias, when set, names the network in metrics; otherwise NetworkLabel
+	// falls back to the network id stored above.
 	if cfg.Alias != "" {
 		u.networkLabel.Store(cfg.Alias)
-	} else {
-		if lbl, ok := u.networkLabel.Load().(string); !ok || lbl == "" || lbl == "n/a" {
-			u.networkLabel.Store(nid)
-		}
 	}
 }
 
@@ -773,10 +767,13 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					CreditUnits: creditUnits,
 				})
 				// Prometheus: one outcome counter increment per attempt.
+				// Network label comes from the upstream, not the request:
+				// internal calls (state polls) carry no request network and
+				// would land under "n/a".
 				finality := nrq.Finality(ctx)
 				telemetry.MetricUpstreamAttemptOutcomeTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(outcome),
@@ -786,7 +783,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				).Inc()
 				telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(reason),
@@ -802,7 +799,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				if vendorName := u.VendorName(); creditUnits > 0 && vendorName != "" {
 					telemetry.MetricUpstreamCreditUnitsTotal.WithLabelValues(
 						u.ProjectId,
-						nrq.NetworkLabel(),
+						u.NetworkLabel(),
 						cfg.Id,
 						vendorName,
 						method,
@@ -968,25 +965,23 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				// quantile — the upstream did real work; the duration
 				// reflects actual response time.
 				//
-				// A primary attempt cancelled because another attempt won
-				// the hedge race records its elapsed time as a latency
-				// lower bound, kept apart from ResponseQuantiles (which
-				// also drives adaptive timeouts and hedge delays) and read
-				// only by the selection policy. Without it, an upstream
-				// whose every attempt loses the hedge race keeps an empty
-				// sketch and the policy ranks it fastest. Client cancels
-				// and deadlines record nothing: their elapsed time is the
-				// caller's patience, not this upstream's speed. Hedge
-				// attempts are skipped: a losing hedge is cancelled when
-				// the earlier primary answers, so its elapsed time says
-				// little about its own latency.
+				// A cancelled primary attempt records its elapsed time as a
+				// latency lower bound, whatever cancelled it: it did not
+				// answer within that time, so the bound never exceeds its
+				// real latency. The bound is kept apart from
+				// ResponseQuantiles (which also drives adaptive timeouts and
+				// hedge delays) and read only by the selection policy.
+				// Without it, an upstream that hangs some reads until clients
+				// give up keeps an empty sketch and the policy ranks it
+				// fastest. Hedge attempts are skipped: a losing hedge is
+				// cancelled when the earlier primary answers, so its elapsed
+				// time says little about its own latency.
 				//
 				// All other errors fired before / instead of a meaningful
 				// response and would conflate "broken" with "slow" if
 				// counted; they stay out of the quantile.
 				isRevert := common.HasErrorCode(errCall, common.ErrCodeEndpointExecutionException)
-				if !hedgeAttempt && common.HasErrorCode(errCall, common.ErrCodeEndpointRequestCanceled) &&
-					errors.Is(context.Cause(ctx), failsafe.ErrHedgeLost) {
+				if !hedgeAttempt && common.HasErrorCode(errCall, common.ErrCodeEndpointRequestCanceled) {
 					timer.ObserveCancelled()
 				} else {
 					timer.ObserveDuration(isRevert)
@@ -1067,7 +1062,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				finality := nrq.Finality(ctx)
 				telemetry.MetricNetworkTimeoutFiredTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					method,
 					finality.String(),
 					string(common.ScopeUpstream),

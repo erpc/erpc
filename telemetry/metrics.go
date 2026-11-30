@@ -69,6 +69,12 @@ var (
 		Help:      "Finalized block number of upstreams.",
 	}, []string{"project", "vendor", "network", "upstream"})
 
+	MetricUpstreamCallGasCap = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_call_gas_cap",
+		Help:      "Most gas an upstream lets one eth_call use, as eRPC last measured it.",
+	}, []string{"project", "vendor", "network", "upstream"})
+
 	// MetricUpstreamSvmFirstAvailableSlot is an upstream's oldest stored block,
 	// from getBlocksWithLimit(0, 1). It is probed, and routing uses it, only
 	// for an upstream whose svm.blockAvailability declares a
@@ -127,6 +133,12 @@ var (
 		Namespace: "erpc",
 		Name:      "network_dynamic_block_time_milliseconds",
 		Help:      "Dynamically computed block time per network in milliseconds.",
+	}, []string{"project", "network"})
+
+	MetricNetworkCallGasCap = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "network_call_gas_cap",
+		Help:      "Most gas one eth_call may use on the network: evm.callGasCap, else the highest cap evm.callGasCapQuorum of its upstreams give; eRPC lowers a larger gas to it.",
 	}, []string{"project", "network"})
 
 	MetricUpstreamWebsocketConnected = DefineGauge(prometheus.GaugeOpts{
@@ -268,7 +280,7 @@ var (
 	MetricChainTrackerFetchTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "chain_tracker_fetch_total",
-		Help:      "Chain tracker fetches by kind, scheduler class and outcome (ok, error, capacity: every upstream tried refused for capacity).",
+		Help:      "Chain tracker fetches by kind (header, receipts, logs, logs_hash: the logs gate's one header lookup by blockHash, bloom_trust: a block's receipts fetched to earn or keep the trust the logs gate's bloom verdicts need), scheduler class and outcome (ok, error, capacity: every upstream tried refused for capacity).",
 	}, []string{"project", "network", "kind", "class", "outcome"})
 
 	MetricChainTrackerFetchSlots = DefineGauge(prometheus.GaugeOpts{
@@ -325,11 +337,36 @@ var (
 		Buckets:   []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 	}, []string{"project", "network", "lane"})
 
+	MetricHeadSightDelaySeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "head_sight_delay_seconds",
+		Help:      "Time from a block's timestamp to its first sight on this instance, by the channel that brought it (poll, push, fork_poll, cache, read, held). Whole-second timestamps read up to 1 s high on chains faster than 1 s.",
+		Buckets:   []float64{0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 10},
+	}, []string{"project", "network", "via"})
+
+	MetricHeadArrivalDelaySeconds = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_arrival_delay_seconds",
+		Help:      "Average time (each new block weighs 1/8) from a block's timestamp to its arrival on this instance from one source upstream, by bound: hit (its first answer holding the block, an upper bound for a fetch), miss (send of its last answer below the block when that was a fetch, a lower bound).",
+	}, []string{"project", "network", "upstream", "bound"})
+
+	MetricHeadClockOffsetBlocks = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_clock_offset_blocks",
+		Help:      "A lane block clock's offset: where its ladder's last rung aims, in block times after the predicted sight, in [-0.5, 1].",
+	}, []string{"project", "network", "lane"})
+
 	MetricHeadFirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "head_firm_lag_blocks",
 		Help:      "Blocks between a lane view's Head and its Firm: the thin region.",
 	}, []string{"project", "network", "lane"})
+
+	MetricHeadHoldWaitSeconds = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_hold_wait_seconds",
+		Help:      "A lane clock's learned hold time per upstream, by bound: after (longest current hold bound, while one held), wait (a held block's attempt wait), sure (after, once clockFit bounds fill the window).",
+	}, []string{"project", "network", "lane", "upstream", "bound"})
 
 	// MetricNetworkServedTipBlockNumber is the block number the network actually
 	// advertises/serves as the tip for a block tag (axis=latest|finalized): the
@@ -421,6 +458,12 @@ var (
 		Name:      "selection_position",
 		Help:      "Selection-policy output position for an upstream: 0 = primary, 1+ = runner-up, -1 = excluded this tick.",
 	}, []string{"project", "network", "method", "upstream"})
+
+	MetricSelectionHeldPosition = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "selection_held_position",
+		Help:      "Held-ranking position for an upstream (finalized block reads on a network with a frozen upstream): 0 = primary, 1+ = runner-up, -1 = excluded; absent while the slot runs no held ranking. finality is the slot's (\"*\" unless evalScope splits by finality).",
+	}, []string{"project", "network", "method", "finality", "upstream"})
 
 	MetricSelectionRejectionTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
@@ -693,12 +736,13 @@ var (
 	}, []string{"project", "vendor", "network", "upstream", "category", "check", "outcome"})
 
 	// MetricIntegrityAuxRequest counts auxiliary requests issued by integrity
-	// checks — force-fetches that are NOT part of the user's request (canonical
-	// header/receipts corroboration), by kind and outcome.
+	// checks — upstream requests that are NOT part of the user's request
+	// (canonical header/receipts corroboration, the logs gate's), by kind and
+	// outcome.
 	MetricIntegrityAuxRequest = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "integrity_aux_request_total",
-		Help:      "Total auxiliary (force-fetch) requests issued by integrity checks, by node group, kind (canonical_header/canonical_receipts), the actual method sent, target-block finality (finalized/unfinalized/unknown) and outcome (ok/error).",
+		Help:      "Total auxiliary requests issued by integrity checks, beyond the user's request, by node group, kind (canonical_header/canonical_receipts; the logs gate's logs_probe: an eth_getLogs ask of another holder or the re-ask, logs_hash: its header lookup of a blockHash, bloom_trust: a block's receipts fetched to earn or keep bloom trust), the actual method sent, target-block finality (finalized/unfinalized/unknown) and outcome (ok/error).",
 	}, []string{"project", "vendor", "network", "upstream", "group", "kind", "method", "finality", "outcome"})
 
 	// MetricIntegritySaved counts requests the integrity module SAVED: a check
@@ -1014,12 +1058,32 @@ var (
 		Help:      "Total requests naming a block, by the refusal rule's outcome: served, thin_found and thin_missing (Firm < N <= Latest, found or still empty or missing after the retry), retried_found, retried_missing (above Latest, at most the ceiling, empty or missing after the retry), served_missing (eth_getBlockByNumber with Latest - reorgWindow < N <= Latest, null or missing after the retry; must stay 0; other methods are not counted, their null or missing-data answer can be legit), future, future_after_wait.",
 	}, []string{"project", "network", "rule"})
 
+	// MetricLogsEmptyGateTotal counts the logs gate's verdicts on empty
+	// eth_getLogs answers the refusal rule would serve (spec §6.4 logs
+	// gate, §17): old (the block reached the view head W or more ago:
+	// served at once, unjudged), no (the pinned headers prove the range
+	// has no matching log: an empty block, a zero bloom, or a bloom that
+	// misses the filter once receipts proved the network's blooms; served
+	// at once), or, for a range that may hold
+	// one, maybe_alone (the request may select no other upstream, by its
+	// routing or its use-upstream selector, a split piece's pin included:
+	// served at once), maybe_agreed (another holder answered it empty
+	// too), maybe_found (another holder answered logs) and maybe_reasked
+	// (no holder answered within W: the first upstream's second answer).
+	// maybe_agreed, maybe_found and maybe_reasked are the reads that asked
+	// other holders, one at a time.
+	MetricLogsEmptyGateTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "logs_empty_gate_total",
+		Help:      "Total empty eth_getLogs answers the logs gate judged, by verdict: old (the block reached the view head W or more ago; served unjudged), no (headers prove no matching log: an empty block, a zero bloom, or a bloom that misses the filter once receipts proved the network's blooms; served), maybe_alone (the request may select no other upstream, by routing or use-upstream selector, split pieces included; served unconfirmed), maybe_agreed (another holder answered empty; served), maybe_found (another holder answered logs; served), maybe_reasked (no holder answered within W; the first upstream asked again and its answer served). maybe_agreed, maybe_found and maybe_reasked asked other holders one at a time, the next on an error, a null or the hedge delay. The gate runs only where integrity enables the getLogsEmptyGate check.",
+	}, []string{"project", "network", "verdict"})
+
 	// MetricHeadAskTotal counts every head Ask (spec §6.8, §17) by its
 	// caller and how it was met.
 	MetricHeadAskTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_ask_total",
-		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff).",
+		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, pushed).",
 	}, []string{"project", "network", "reason", "outcome"})
 
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
@@ -1322,9 +1386,11 @@ var (
 	}, []string{"project", "network", "tag", "reason"})
 
 	// MetricConsensusCompositionWaiverUnproven counts fail-closed empty-outside-
-	// retention evaluations where the waiver could not be proven (no requested
-	// block, no finite abstainer availability lower bound, and/or no known
-	// chain head). Reason is one of: no_request_block, no_avail_bound, no_head.
+	// retention evaluations where the waiver could not be proven. Reason is one
+	// of: no_request_block (neither the request nor the answer names a block),
+	// block_unconfirmed (no upstream outside the winners returned a hash
+	// lookup's answer block), block_contradicted (one did, and it disagrees),
+	// no_avail_bound, no_head.
 	// Mid-round deferral (round still collecting) is debug-logged, not counted.
 	MetricConsensusCompositionWaiverUnproven = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",

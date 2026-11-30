@@ -180,7 +180,7 @@ A failed `eth_subscribe` leaves your WebSocket connection open. You can retry on
 wss newHeads / http poll → intake → chain tracker → confirmed head → taps → ws / gRPC
 ```
 
-**Sources.** An upstream with `evm.subscriptionSource` on (the default for `ws://` / `wss://` endpoints) subscribes `newHeads` from network init, whether or not a WebSocket or gRPC server runs. Other upstreams feed heads by polling `eth_getBlockByNumber("latest")` on the state poller's cadence, while a client subscribes or the [integrity follow tap](/config/failsafe/integrity) runs. A source that refuses `newHeads` as unsupported is polled instead and asked again on each reconnect and every 10 min.
+**Sources.** An upstream with `evm.subscriptionSource: onDemand` (the default for `ws://` / `wss://` endpoints) subscribes `newHeads` while a client needs every block: a `newHeads` or `logs` subscription, or a gRPC block stream. It unsubscribes 60s after the last one ends. With no such client it opens no upstream subscription, so a provider that bills subscription traffic bills none. `always` subscribes from network init, whether or not a WebSocket or gRPC server runs. A pushed head meets the upstream's own latest poll, so a push-fed upstream is not polled for latest as well. Other upstreams feed heads by polling `eth_getBlockByNumber("latest")` on the state poller's cadence, while a client subscribes or the [integrity follow tap](/config/failsafe/integrity) runs. A source that refuses `newHeads` as unsupported is polled instead and asked again on each reconnect and every 10 min.
 
 **Voters.** An upstream votes while the selection policy routes to it, it is not syncing and its head is not benched. Each header passes intake first: parsing, header integrity when integrity is on, and the chain-identity check. A header that fails is dropped and counted in `erpc_chain_tracker_source_heads_total`.
 
@@ -381,7 +381,7 @@ X-Erpc-Network-Id: evm:1\r\n
 {"jsonrpc":"2.0","id":1,"result":"0x1234567"}
 ```
 
-- **Responses** (single and batch) carry exactly the cost headers the same calls would get over HTTP (`X-ERPC-Calls`, `X-ERPC-Billable`, `X-ERPC-Methods`, `X-ERPC-Credits`, `X-ERPC-Credits-Total`, `X-ERPC-Credits-Version`, `X-ERPC-Network-Id`, `X-ERPC-Network-Alias`). A batch's `X-ERPC-Calls` counts every request in it, including id-less requests (JSON-RPC notifications) that get no reply entry.
+- **Responses** (single and batch) carry exactly the cost headers the same calls would get over HTTP (`X-ERPC-Calls`, `X-ERPC-Billable`, `X-ERPC-Methods`, `X-ERPC-Credits`, `X-ERPC-Credits-Total`, `X-ERPC-Credits-Version`, `X-ERPC-Network-Id`, `X-ERPC-Network-Alias`, `X-ERPC-Finality`). A batch's `X-ERPC-Calls` counts every request in it, including id-less requests (JSON-RPC notifications) that get no reply entry.
 - **Calls that get no reply** — an id-less request, or a batch of only those — still ran, so they get a *metering-only* message: the header block for those calls followed by an empty body. A proxy meters it and never relays it.
 - **Messages that routed no call** — a batch that is not valid JSON, an empty batch — start with just `\r\n`.
 - **Subscription notifications** (`eth_subscription`) each carry `X-ERPC-Calls: 1`, `X-ERPC-Billable: 1`, `X-ERPC-Methods: eth_subscription`, `X-ERPC-Subscription: <newHeads|logs|newPendingTransactions>`, `X-ERPC-Network-Id` and `X-ERPC-Network-Alias`; no credits.

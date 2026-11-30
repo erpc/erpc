@@ -16,7 +16,6 @@ import (
 const (
 	CompositeTypeNone                      = "none"
 	CompositeTypeLogsSplitOnError          = "logs-split-on-error"
-	CompositeTypeLogsSplitProactive        = "logs-split-proactive"
 	CompositeTypeTraceFilterSplitOnError   = "trace-filter-split-on-error"
 	CompositeTypeTraceFilterSplitProactive = "trace-filter-split-proactive"
 	CompositeTypeMulticall3                = "multicall3"
@@ -53,6 +52,65 @@ func WithConsensusSlot(ctx context.Context) context.Context {
 func IsConsensusSlot(ctx context.Context) bool {
 	v, _ := ctx.Value(ConsensusSlotContextKey).(bool)
 	return v
+}
+
+// slotPaceContextKey carries the *SlotPace of one consensus participant slot.
+type slotPaceContextKey struct{}
+
+// SlotPace tells a consensus round when one participant slot can next
+// answer. A slot is idle while none of its attempts is in flight and the next
+// one waits on a timer (a hedge delay or a retry delay); it is busy otherwise.
+// The round stops waiting for slots that stay idle past its wait cap: their
+// answers could not arrive before the cap ends the round anyway, nor before a
+// request timeout that comes first.
+type SlotPace struct {
+	// idleUntil is when the slot's next attempt starts, in Unix nanoseconds;
+	// 0 while an attempt is in flight.
+	idleUntil atomic.Int64
+	wake      chan<- struct{}
+}
+
+// NewSlotPace returns a busy pace that signals wake, without blocking, each
+// time the slot goes idle. One wake channel serves every slot of a round.
+func NewSlotPace(wake chan<- struct{}) *SlotPace {
+	return &SlotPace{wake: wake}
+}
+
+// IdleUntil records that the slot starts no attempt before next.
+func (p *SlotPace) IdleUntil(next time.Time) {
+	if p == nil {
+		return
+	}
+	p.idleUntil.Store(next.UnixNano())
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Busy records that an attempt of the slot is in flight.
+func (p *SlotPace) Busy() {
+	if p == nil {
+		return
+	}
+	p.idleUntil.Store(0)
+}
+
+// IdleThrough reports whether the slot starts no attempt before t.
+func (p *SlotPace) IdleThrough(t time.Time) bool {
+	v := p.idleUntil.Load()
+	return v != 0 && v >= t.UnixNano()
+}
+
+// WithSlotPace returns ctx carrying the pace of its consensus slot.
+func WithSlotPace(ctx context.Context, p *SlotPace) context.Context {
+	return context.WithValue(ctx, slotPaceContextKey{}, p)
+}
+
+// SlotPaceOf returns the pace of ctx's consensus slot, or nil.
+func SlotPaceOf(ctx context.Context) *SlotPace {
+	p, _ := ctx.Value(slotPaceContextKey{}).(*SlotPace)
+	return p
 }
 
 // WithSweepIteration returns ctx marked as a non-first sweep pick.
@@ -1291,6 +1349,24 @@ func (r *NormalizedRequest) Validate() error {
 		return NewErrInvalidRequest(fmt.Errorf("method is required"))
 	}
 
+	// JSON-RPC 2.0 §4: an id is a string, a number, or null. Answer any other
+	// id as an Invalid Request here, before routing, so it reaches no
+	// upstream instead of failing late on every one of them.
+	if jrq, err := r.resolveJsonRpc(); err == nil && jrq != nil {
+		jrq.RLock()
+		invalid := jrq.idInvalid
+		jrq.RUnlock()
+		if invalid {
+			return NewErrInvalidRequest(NewErrJsonRpcExceptionInternal(
+				0,
+				JsonRpcErrorClientSideException,
+				"invalid request: id must be a string, number, or null",
+				nil,
+				nil,
+			))
+		}
+	}
+
 	return nil
 }
 
@@ -1674,6 +1750,22 @@ func (r *NormalizedRequest) ReserveUpstream(upstream Upstream) bool {
 	return r.reserveLocked(upstream)
 }
 
+// Reserved reports whether this request selected upstream and holds it: the
+// attempt is in flight or answered for good. A cancelled or retryable miss
+// releases it.
+func (r *NormalizedRequest) Reserved(upstream Upstream) bool {
+	if r == nil {
+		return false
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+	if r.ConsumedUpstreams == nil {
+		return false
+	}
+	_, ok := r.ConsumedUpstreams.Load(upstream)
+	return ok
+}
+
 // Untried reports whether NextUpstream may still select upstream for a
 // first answer: selectable, not consumed, and with no answer of it stored.
 func (r *NormalizedRequest) Untried(upstream Upstream) bool {
@@ -1690,6 +1782,19 @@ func (r *NormalizedRequest) Untried(upstream Upstream) bool {
 	}
 	_, consumed := r.ConsumedUpstreams.Load(upstream)
 	return !consumed
+}
+
+// MatchesUseUpstream reports whether the request's UseUpstream selector (a
+// client's X-ERPC-Use-Upstream, or a split piece's pin) lets it select
+// upstream at all, whatever it already tried; every upstream matches
+// without one.
+func (r *NormalizedRequest) MatchesUseUpstream(upstream Upstream) bool {
+	if r == nil {
+		return false
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+	return r.matchesUseUpstreamLocked(upstream)
 }
 
 // reserveLocked reserves upstream when it is selectable and not consumed
@@ -1713,22 +1818,27 @@ func (r *NormalizedRequest) matchesUseUpstreamLocked(upstream Upstream) bool {
 	return err == nil && match
 }
 
-// failedPermanentlyLocked reports whether upstream already answered with an
-// error no retry changes (method ignored, execution exception, etc.).
-// Retryable errors, missing data included, leave it selectable.
+// failedPermanentlyLocked reports whether upstream already gave this request
+// an answer no retry changes: an error not retryable toward it (method
+// ignored, execution exception, etc.), or a permanent missing-data verdict
+// (a skipped slot, a history page that ends at its floor). Missing data is
+// retryable toward other upstreams, but asking the same upstream again in a
+// hedge leg or a retry repeats the same verdict. Other retryable errors,
+// not-yet-available data included, leave it selectable.
 func (r *NormalizedRequest) failedPermanentlyLocked(upstream Upstream) bool {
 	prevErr, exists := r.ErrorsByUpstream.Load(upstream)
 	if !exists {
 		return false
 	}
 	pe, ok := prevErr.(error)
-	return ok && !IsRetryableTowardsUpstream(pe)
+	return ok && (!IsRetryableTowardsUpstream(pe) || IsPermanentlyMissingData(pe))
 }
 
 // AllUpstreamsFailedPermanently reports whether every upstream this request
-// may select has already answered with an error that NextUpstream will not
-// re-select (an execution exception, an unsupported method). A retry or hedge
-// can then draw no upstream at all, so it cannot change the outcome.
+// may select has already given an answer that NextUpstream will not re-select
+// (an execution exception, an unsupported method, a permanent missing-data
+// verdict). A retry or hedge can then draw no upstream at all, so it cannot
+// change the outcome.
 func (r *NormalizedRequest) AllUpstreamsFailedPermanently() bool {
 	if r == nil {
 		return false
@@ -1743,6 +1853,36 @@ func (r *NormalizedRequest) AllUpstreamsFailedPermanently() bool {
 		}
 		selectable++
 		if !r.failedPermanentlyLocked(upstream) {
+			return false
+		}
+	}
+	return selectable > 0
+}
+
+// EveryUpstreamAnsweredEmpty reports whether every upstream this request
+// may select answered empty or with an error no retry changes: a transient
+// error (timeout, 429, 5xx) or an attempt still in flight in a sibling leg
+// is no answer, and that upstream may hold what the rest lack. False with
+// no selectable upstream.
+func (r *NormalizedRequest) EveryUpstreamAnsweredEmpty() bool {
+	if r == nil {
+		return false
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+
+	selectable := 0
+	for _, upstream := range r.upstreamList {
+		if !r.matchesUseUpstreamLocked(upstream) {
+			continue
+		}
+		selectable++
+		stored, ok := r.ErrorsByUpstream.Load(upstream)
+		if !ok {
+			return false
+		}
+		err, _ := stored.(error)
+		if err == nil || !HasErrorCode(err, ErrCodeEndpointMissingData) && IsRetryableTowardsUpstream(err) {
 			return false
 		}
 	}

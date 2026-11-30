@@ -103,6 +103,13 @@ type NetworkMetadata struct {
 	// only; guarded by the network entry's headMu.
 	headReport      headReport
 	finalizedReport headReport
+	// frozenFrom is when the head will have stood unchanged for its stall
+	// window (headChangedAt + stallAfter, set at each evaluateHeadBench);
+	// aliveUntil is two fetch cadences after the last head report. Unix
+	// nanoseconds on the tracker clock, read lock-free by IsHeadFrozen. On
+	// upstream entries only.
+	frozenFrom atomic.Int64
+	aliveUntil atomic.Int64
 	// hashVote is this upstream's newest hash vote's number (spec §6.3): a
 	// header this instance received by push or fetched with cache reads
 	// skipped; 0 before the first. Written under the network entry's
@@ -172,9 +179,9 @@ func (t *Timer) ObserveDuration(isSuccess bool) {
 	t.tracker.RecordUpstreamDuration(t.upstream, t.method, duration, isSuccess, t.compositeType, t.finality, t.userId)
 }
 
-// ObserveCancelled records a primary attempt cancelled because another
-// attempt won the hedge race: the elapsed time is a lower bound on its
-// latency.
+// ObserveCancelled records a cancelled primary attempt, whether another
+// attempt won the hedge race or the caller gave up: the elapsed time is a
+// lower bound on its latency.
 func (t *Timer) ObserveCancelled() {
 	duration := time.Since(t.start)
 	t.tracker.RecordUpstreamCancelledDuration(t.upstream, t.method, duration, t.compositeType, t.finality, t.userId)
@@ -253,11 +260,11 @@ type TrackedMetrics struct {
 	// hot-path write.
 	LastAccessedAtMs atomic.Int64 `json:"-"`
 
-	// cancelledQuantiles holds the elapsed time of primary attempts
-	// cancelled because another attempt won the hedge race: lower bounds
-	// on their latency. Kept out of ResponseQuantiles, which also drives
-	// adaptive timeouts and hedge delays; only PolicyQuantiles reads it.
-	// Allocated on the first such cancellation.
+	// cancelledQuantiles holds the elapsed time of cancelled primary
+	// attempts (hedge lost or caller gone): lower bounds on their latency.
+	// Kept out of ResponseQuantiles, which also drives adaptive timeouts
+	// and hedge delays; only PolicyQuantiles reads it. Allocated on the
+	// first such cancellation.
 	cancelledQuantiles atomic.Pointer[QuantileTracker]
 }
 
@@ -299,11 +306,11 @@ func (m *TrackedMetrics) GetResponseQuantiles() common.QuantileTracker {
 }
 
 // PolicyQuantiles reads qtiles off ResponseQuantiles merged with the
-// cancelled-attempt lower bounds. Each answered or hedge-lost primary
+// cancelled-attempt lower bounds. Each answered or cancelled primary
 // attempt then counts as min(latency, elapsed at cancel), so these
 // quantiles never exceed the true ones. Without the lower bounds, an
-// upstream whose every attempt loses a hedge race keeps an empty sketch
-// and reads as 0 s, the fastest.
+// upstream that never answers before the hedge or the caller gives up
+// keeps an empty sketch and reads as 0 s, the fastest.
 func (m *TrackedMetrics) PolicyQuantiles(qtiles []float64) []time.Duration {
 	return m.ResponseQuantiles.quantilesWith(m.cancelledQuantiles.Load(), qtiles)
 }
@@ -443,6 +450,11 @@ type Tracker struct {
 	// Cache of pre-bound Prometheus observers for upstream request duration
 	// Keyed by the full label set to avoid per-request MetricVec map lookups.
 	urdObsCache sync.Map // map[urdoKey]prometheus.Observer
+	// metricCacheMu serializes the miss path (acquire + store) of urdObsCache
+	// and remoteRateLimitedCounterCache against sweep eviction (delete +
+	// release), so each cached full tuple holds its series exactly once
+	// (AcquireLabelValues).
+	metricCacheMu sync.Mutex
 
 	// Caches for other hot-path metrics
 	remoteRateLimitedCounterCache sync.Map // map[rrltKey]prometheus.Counter
@@ -509,14 +521,21 @@ func (t *Tracker) getUpstreamRequestDurationObserver(up common.Upstream, method,
 		co.lastAccessedAtMs.Store(nowMs)
 		return co.obs
 	}
+	t.metricCacheMu.Lock()
+	defer t.metricCacheMu.Unlock()
+	if v, ok := t.urdObsCache.Load(key); ok {
+		co := v.(*cachedObserver)
+		co.lastAccessedAtMs.Store(nowMs)
+		return co.obs
+	}
 	co := &cachedObserver{
-		obs: telemetry.MetricUpstreamRequestDuration.WithLabelValues(
+		obs: telemetry.MetricUpstreamRequestDuration.AcquireLabelValues(
 			key.project, key.vendor, key.network, key.upstream, key.category, key.composite, key.finality, key.user,
 		),
 	}
 	co.lastAccessedAtMs.Store(nowMs)
-	actual, _ := t.urdObsCache.LoadOrStore(key, co)
-	return actual.(*cachedObserver).obs
+	t.urdObsCache.Store(key, co)
+	return co.obs
 }
 
 // Reuse the same shape previously used for upstream rate limit counters to keep cache keys stable for remote.
@@ -539,8 +558,15 @@ func (t *Tracker) getRemoteRateLimitedCounter(up common.Upstream, method, userId
 		cc.lastAccessedAtMs.Store(nowMs)
 		return cc.ctr
 	}
+	t.metricCacheMu.Lock()
+	defer t.metricCacheMu.Unlock()
+	if v, ok := t.remoteRateLimitedCounterCache.Load(key); ok {
+		cc := v.(*cachedCounter)
+		cc.lastAccessedAtMs.Store(nowMs)
+		return cc.ctr
+	}
 	cc := &cachedCounter{
-		ctr: telemetry.MetricRateLimitsTotal.WithLabelValues(
+		ctr: telemetry.MetricRateLimitsTotal.AcquireLabelValues(
 			key.project,   // project
 			key.network,   // network
 			key.vendor,    // vendor
@@ -556,8 +582,8 @@ func (t *Tracker) getRemoteRateLimitedCounter(up common.Upstream, method, userId
 		),
 	}
 	cc.lastAccessedAtMs.Store(nowMs)
-	actual, _ := t.remoteRateLimitedCounterCache.LoadOrStore(key, cc)
-	return actual.(*cachedCounter).ctr
+	t.remoteRateLimitedCounterCache.Store(key, cc)
+	return cc.ctr
 }
 
 type ubKey struct {
@@ -825,6 +851,13 @@ func (t *Tracker) sweepIdleObservers(cutoffMs int64) {
 			return true
 		}
 		k := key.(urdoKey)
+		t.metricCacheMu.Lock()
+		defer t.metricCacheMu.Unlock()
+		// Re-check under the lock: a miss may have replaced the entry, or a
+		// hit refreshed it, since Range read it.
+		if v, ok := t.urdObsCache.Load(key); !ok || v.(*cachedObserver).lastAccessedAtMs.Load() >= cutoffMs {
+			return true
+		}
 		t.urdObsCache.Delete(key)
 		telemetry.MetricUpstreamRequestDuration.DeleteLabelValues(
 			k.project, k.vendor, k.network, k.upstream, k.category, k.composite, k.finality, k.user,
@@ -838,6 +871,11 @@ func (t *Tracker) sweepIdleObservers(cutoffMs int64) {
 			return true
 		}
 		k := key.(rrltKey)
+		t.metricCacheMu.Lock()
+		defer t.metricCacheMu.Unlock()
+		if v, ok := t.remoteRateLimitedCounterCache.Load(key); !ok || v.(*cachedCounter).lastAccessedAtMs.Load() >= cutoffMs {
+			return true
+		}
 		t.remoteRateLimitedCounterCache.Delete(key)
 		telemetry.MetricRateLimitsTotal.DeleteLabelValues(
 			k.project, k.network, k.vendor, k.upstream, k.category, k.finality, k.user, k.agentName,
@@ -1384,8 +1422,8 @@ func (t *Tracker) RecordUpstreamDuration(up common.Upstream, method string, d ti
 	obs.Observe(sec)
 }
 
-// RecordUpstreamCancelledDuration records the elapsed time of a primary
-// attempt cancelled because another attempt won the hedge race. It feeds
+// RecordUpstreamCancelledDuration records the elapsed time of a cancelled
+// primary attempt (hedge lost or caller gone). It feeds
 // only the per-upstream lower-bound sketch read by PolicyQuantiles;
 // ResponseQuantiles and the network aggregates stay real-latency only.
 func (t *Tracker) RecordUpstreamCancelledDuration(up common.Upstream, method string, d time.Duration, comp string, finality common.DataFinalityState, userId string) {
@@ -1934,6 +1972,13 @@ func (t *Tracker) evaluateHeadBench(ntwMeta *NetworkMetadata, changed *NetworkMe
 		ref = 0
 	}
 	for _, u := range reporters {
+		// A hash-vote reporter with no head yet has no change time; it is
+		// never benched, so 0 only keeps the conversion defined.
+		var frozenFrom int64
+		if !u.meta.headChangedAt.IsZero() {
+			frozenFrom = u.meta.headChangedAt.Add(u.stallAfter).UnixNano()
+		}
+		u.meta.frozenFrom.Store(frozenFrom)
 		head := u.meta.evmLatestBlockNumber.Load()
 		behind := head > 0 && (numberBehind(u, changed, ref, now, blockTime) || headIsBehind(u, reporters, now, blockTime))
 		switch {
@@ -2135,6 +2180,24 @@ func (t *Tracker) IsHeadBenched(ups common.Upstream) bool {
 		return v.(*NetworkMetadata).headBenched.Load()
 	}
 	return false
+}
+
+// IsHeadFrozen reports whether the upstream's head is frozen: benched, unchanged
+// for its stall window, and reported within two fetch cadences, so the node
+// still answers. It reads the clock now, so a node that stops answering
+// leaves at once. A push source with no new head reports nothing, so it is
+// not frozen.
+func (t *Tracker) IsHeadFrozen(ups common.Upstream) bool {
+	v, ok := t.metadata.Load(metadataKey{ups, ups.NetworkId()})
+	if !ok {
+		return false
+	}
+	m := v.(*NetworkMetadata)
+	if !m.headBenched.Load() {
+		return false
+	}
+	now := t.now().UnixNano()
+	return now >= m.frozenFrom.Load() && now <= m.aliveUntil.Load()
 }
 
 // RecordHashVote makes number ups's newest hash vote (spec §6.3). Its hash
@@ -2568,6 +2631,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	// network made beyond its last report (headReport).
 	now, blockTime := t.now(), time.Duration(ntwMeta.evmBlockTime.Load())
 	upsMeta.headReport.reported(now, ntwBn)
+	upsMeta.aliveUntil.Store(now.Add(2 * fetchCadence(upstream, upsMeta, blockTime)).UnixNano())
 	// Ages are set for the reporter and for reporters whose hash age started
 	// or ended; every reporter's, which run with time, once a second.
 	allAges := now.Sub(ntwMeta.agesAt) >= reportAgesEvery

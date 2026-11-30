@@ -151,6 +151,12 @@ type ExecState struct {
 	// that opt-in — waiver-free configs keep prior empty-reject recovery.
 	keepEmptyConsensusSlot atomic.Bool
 
+	// missingDataAbstainers holds the ids of the upstreams whose consensus
+	// quota opts into waiveAgreementOnMissingData. The SVM history sweep
+	// reads it so a consensus slot turns an incomplete answer into a
+	// MissingData abstention only where the waiver can release it.
+	missingDataAbstainers atomic.Pointer[map[string]struct{}]
+
 	StartedAt time.Time
 
 	// upstreamAttempts records every (upstream, attempt) tuple in the
@@ -158,6 +164,71 @@ type ExecState struct {
 	// the slice is safe across concurrent participant goroutines.
 	upstreamMu       sync.Mutex
 	upstreamAttempts []UpstreamAttempt
+
+	// Sub-request billing: an eth_query* request served by the query shim
+	// does its work in sub-requests, each its own NormalizedRequest with its
+	// own attempt log. Their billable count and credits roll up here so the
+	// parent's cost headers bill that work; the parent's attempt log stays
+	// its own.
+	subBillable atomic.Int32
+	subMu       sync.Mutex
+	subCredits  map[string]int64 // "vendor:method" → units
+}
+
+// RecordSubrequest rolls one finished sub-request into s: one billable unit
+// when billable, and the vendor credits of every attempt in sub keyed
+// "vendor:method". Thread-safe.
+func (s *ExecState) RecordSubrequest(method string, billable bool, sub *ExecState) {
+	if s == nil {
+		return
+	}
+	if billable {
+		s.subBillable.Add(1)
+	}
+	if sub == nil || sub == s {
+		return
+	}
+	sub.upstreamMu.Lock()
+	defer sub.upstreamMu.Unlock()
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	for i := range sub.upstreamAttempts {
+		a := &sub.upstreamAttempts[i]
+		if a.CreditUnits == 0 || a.VendorName == "" {
+			continue
+		}
+		if s.subCredits == nil {
+			s.subCredits = make(map[string]int64, 2)
+		}
+		s.subCredits[a.VendorName+":"+method] += a.CreditUnits
+	}
+}
+
+// SubrequestBillable returns how many billable sub-requests RecordSubrequest
+// rolled into s.
+func (s *ExecState) SubrequestBillable() int {
+	if s == nil {
+		return 0
+	}
+	return int(s.subBillable.Load())
+}
+
+// SubrequestCredits returns the sub-request credits keyed "vendor:method",
+// nil when none accrued. Thread-safe; the returned map is a fresh copy.
+func (s *ExecState) SubrequestCredits() map[string]int64 {
+	if s == nil {
+		return nil
+	}
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if len(s.subCredits) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(s.subCredits))
+	for k, v := range s.subCredits {
+		out[k] = v
+	}
+	return out
 }
 
 // RecordUpstreamAttempt appends a participant record. Called by the
@@ -317,7 +388,8 @@ func (s *ExecState) ConsensusPolicy() string {
 
 // SetKeepEmptyConsensusSlot records whether hedge keep() should accept an
 // empty JSON-RPC result as the consensus slot's vote for this round's method
-// (empty-outside-retention waiver + a concrete block in the request).
+// (empty-outside-retention waiver + a block it can judge: the request's, or a
+// hash lookup's answer block).
 // Cleared/false leaves prior empty-reject recovery intact.
 func (s *ExecState) SetKeepEmptyConsensusSlot(keep bool) {
 	if s == nil {
@@ -333,6 +405,34 @@ func (s *ExecState) KeepEmptyConsensusSlot() bool {
 		return false
 	}
 	return s.keepEmptyConsensusSlot.Load()
+}
+
+// SetMissingDataAbstainers records the ids of the upstreams whose consensus
+// quota opts into waiveAgreementOnMissingData this round. Nil clears it.
+func (s *ExecState) SetMissingDataAbstainers(ids map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	if ids == nil {
+		s.missingDataAbstainers.Store(nil)
+		return
+	}
+	s.missingDataAbstainers.Store(&ids)
+}
+
+// MissingDataAbstainer reports whether upstreamId's consensus quota can waive
+// its MissingData vote this round, so an incomplete answer may abstain as
+// MissingData instead of voting as data.
+func (s *ExecState) MissingDataAbstainer(upstreamId string) bool {
+	if s == nil {
+		return false
+	}
+	ids := s.missingDataAbstainers.Load()
+	if ids == nil {
+		return false
+	}
+	_, ok := (*ids)[upstreamId]
+	return ok
 }
 
 // ExecStateSnapshot is a plain-int view of ExecState for log/span

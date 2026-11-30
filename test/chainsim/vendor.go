@@ -27,6 +27,7 @@ type Faults struct {
 	HeadJitter      time.Duration // serves each canonical block a further [0, HeadJitter] after HeadDelay, fixed per vendor and block
 	TagDelay        time.Duration // eth_blockNumber and the latest tag name its newest block served at least this long, as a load balancer whose head readers trail its block readers; newHeads pushes do not wait
 	BlockLag        time.Duration // eth_getBlockByNumber of a number and eth_getBlockByHash serve a block only this long after its tag names it, as a load balancer whose head readers lead its block readers; receipts, logs and state do not wait
+	LogsLag         time.Duration // eth_getLogs, by range or blockHash, leaves out a block's logs until this long after its tag names it, as a vendor whose log index trails its head: its [] for the block reads as a block with no logs; receipts and blocks do not wait
 	PushDelay       time.Duration // newHeads pushes leave this long after the vendor serves the block over HTTP
 	Frozen          bool          // head stops moving; still answers what it holds
 	WrongChainID    bool          // eth_chainId answers another chain
@@ -36,6 +37,8 @@ type Faults struct {
 	BareHeaders     bool          // blocks and newHeads pushes lack stateRoot (Bare): no header format encodes them
 	NullReceipts    bool          // eth_getBlockReceipts answers null
 	ReceiptsDown    bool          // eth_getBlockReceipts answers -32603
+	TxReceiptsDown  bool          // eth_getTransactionReceipt answers -32603
+	ReceiptsLead    time.Duration // eth_getTransactionReceipt answers a canonical block's receipts this long before the vendor serves the block, as a flashblocks node answers preconfirmed receipts; blocks, head and pushes do not move
 	LogsDown        bool          // eth_getLogs answers -32603
 	CapLogs         bool          // eth_getLogs one log short where the bloom and logIndexes hide it (lastLogCovered)
 	TruncReceipts   bool          // receipts without their last 10
@@ -52,6 +55,7 @@ type Faults struct {
 	RefuseFinalized bool          // the finalized and safe tags answer unsupported, as Prism's readers do
 	Slow            time.Duration // every answer waits this long
 	SlowReceipts    time.Duration // receipts and logs answers wait this long more
+	SlowTxReceipts  time.Duration // eth_getTransactionReceipt answers wait this long more
 	SlowHistory     time.Duration // answers by hash, and by number below its head, wait this long more
 	SilentHeads     bool          // newHeads subscriptions stay open and push nothing
 	SilentPending   bool          // newPendingTransactions subscriptions push nothing
@@ -115,6 +119,8 @@ type Vendor struct {
 	served   map[Hash]bool
 	// latestCalls are the eth_getBlockByNumber(latest) calls answered.
 	latestCalls []LatestCall
+	// methodCalls counts the JSON-RPC calls answered, per method.
+	methodCalls map[string]int64
 
 	connects, headsSubs, pendingSubs, logsSubs, throttled, receiptsCalls  atomic.Int64
 	logsCalls, slowAnswers, forgedHeads, cappedLogs, subSeq, headsRefused atomic.Int64
@@ -197,7 +203,7 @@ func (c *Chain) AddVendor(id, name string, ws bool) (*Vendor, error) {
 		return nil, err
 	}
 	v := &Vendor{ID: id, Name: name, WS: ws, chain: c, ln: ln, seen: make(map[Hash]bool), conns: make(map[*wsConn]bool),
-		numberCalls: make(map[uint64][]numberCall), receipts: make(map[Hash]int), served: make(map[Hash]bool)}
+		numberCalls: make(map[uint64][]numberCall), receipts: make(map[Hash]int), served: make(map[Hash]bool), methodCalls: make(map[string]int64)}
 	v.srv = &http.Server{Handler: v, ReadHeaderTimeout: 10 * time.Second}
 	c.mu.Lock()
 	v.setTipLocked(c.tipLocked())
@@ -276,13 +282,16 @@ func (v *Vendor) Head() *Block {
 
 // ServesAt is when the vendor first answers method for b: its mint, plus
 // HeadDelay and its HeadJitter share, plus BlockLag for a block read by
-// number or hash.
+// number or hash, or LogsLag for its logs.
 func (v *Vendor) ServesAt(b *Block, method string) time.Time {
 	v.chain.mu.Lock()
 	defer v.chain.mu.Unlock()
 	at := b.MintedAt.Add(v.serveDelayLocked(b))
-	if method == "eth_getBlockByNumber" || method == "eth_getBlockByHash" {
+	switch method {
+	case "eth_getBlockByNumber", "eth_getBlockByHash":
 		at = at.Add(v.faults.BlockLag)
+	case "eth_getLogs":
+		at = at.Add(v.faults.LogsLag)
 	}
 	return at
 }
@@ -323,6 +332,14 @@ func (v *Vendor) NumberCalls(n uint64, full bool, from, to time.Time) int {
 	return k
 }
 
+// MethodCalls counts the method calls the vendor answered, over HTTP and
+// ws, batch members each.
+func (v *Vendor) MethodCalls(method string) int64 {
+	v.chain.mu.Lock()
+	defer v.chain.mu.Unlock()
+	return v.methodCalls[method]
+}
+
 // Stats are the vendor's counters.
 func (v *Vendor) Stats() Stats {
 	return Stats{Calls: v.calls.Load(), Connects: v.connects.Load(), HeadsSubscribes: v.headsSubs.Load(), PendingSubscribes: v.pendingSubs.Load(),
@@ -337,6 +354,18 @@ func (v *Vendor) ReceiptsOf(h Hash) (calls int, served bool) {
 	v.chain.mu.Lock()
 	defer v.chain.mu.Unlock()
 	return v.receipts[h], v.served[h]
+}
+
+// OpenHeads counts the newHeads subscriptions open on the vendor's
+// sockets now: subscribed and not unsubscribed, on a socket still open.
+func (v *Vendor) OpenHeads() int {
+	v.chain.mu.Lock()
+	defer v.chain.mu.Unlock()
+	n := 0
+	for w := range v.conns {
+		n += len(w.heads)
+	}
+	return n
 }
 
 // Push writes raws, in order, on each of the vendor's newHeads
@@ -520,8 +549,9 @@ func (v *Vendor) pendingPushesLocked(b *Block, out []push) []push {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int         `json:"code"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data,omitempty"`
 }
 
 func reply(id interface{}, res interface{}, e *rpcError) map[string]interface{} {
@@ -559,7 +589,7 @@ func (v *Vendor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		v.throttled.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_ = json.NewEncoder(w).Encode(reply(nil, nil, &rpcError{-32005, "rate limit exceeded"}))
+		_ = json.NewEncoder(w).Encode(reply(nil, nil, &rpcError{Code: -32005, Message: "rate limit exceeded"}))
 		return
 	}
 	batch := bytes.HasPrefix(bytes.TrimSpace(body), []byte("["))
@@ -733,7 +763,7 @@ func (v *Vendor) handleWS(wc *wsConn, req map[string]interface{}) {
 	switch {
 	case f.Throttled:
 		v.throttled.Add(1)
-		e = &rpcError{-32005, "rate limit exceeded"}
+		e = &rpcError{Code: -32005, Message: "rate limit exceeded"}
 	case method == "eth_subscribe":
 		topic, _ := firstString(params)
 		sub := fmt.Sprintf("0x%x", v.subSeq.Add(1))
@@ -742,7 +772,7 @@ func (v *Vendor) handleWS(wc *wsConn, req map[string]interface{}) {
 		switch {
 		case topic == "newHeads" && f.NoNewHeads:
 			v.headsRefused.Add(1)
-			e = &rpcError{-32601, "notifications not supported"}
+			e = &rpcError{Code: -32601, Message: "notifications not supported"}
 		case topic == "newHeads":
 			v.headsSubs.Add(1)
 			if open {
@@ -756,7 +786,7 @@ func (v *Vendor) handleWS(wc *wsConn, req map[string]interface{}) {
 		case topic == "logs":
 			v.logsSubs.Add(1)
 		default:
-			e = &rpcError{-32602, "unknown subscription " + topic}
+			e = &rpcError{Code: -32602, Message: "unknown subscription " + topic}
 		}
 		c.mu.Unlock()
 		res = sub
@@ -801,19 +831,36 @@ func parseNumber(s string) (uint64, bool) {
 
 // byNumberLocked walks the vendor's own branch down to n.
 func (v *Vendor) byNumberLocked(n uint64) *Block {
+	if b := v.atOrBelowLocked(n); b != nil && b.Number == n {
+		return b
+	}
+	return nil
+}
+
+// atOrBelowLocked is the highest block of the vendor's own branch at or
+// below n.
+func (v *Vendor) atOrBelowLocked(n uint64) *Block {
 	b := v.tip
 	for b != nil && b.Number > n {
 		b = b.Parent
 	}
-	if b == nil || b.Number != n {
-		return nil
-	}
 	return b
+}
+
+// leadsLocked reports whether the vendor answers b's receipts ahead of b
+// itself (ReceiptsLead): b is canonical and its serve time, less the lead,
+// has passed.
+func (v *Vendor) leadsLocked(b *Block) bool {
+	lead := v.faults.ReceiptsLead
+	return lead > 0 && v.chain.canonAtLocked(b.Number) == b && !time.Now().Before(b.MintedAt.Add(v.serveDelayLocked(b)-lead))
 }
 
 // answer serves one JSON-RPC call from the vendor's view and faults.
 func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcError) {
 	v.calls.Add(1)
+	v.chain.mu.Lock()
+	v.methodCalls[method]++
+	v.chain.mu.Unlock()
 	if method == "eth_getBlockReceipts" {
 		if res, ok := v.trapped(params); ok {
 			return res, nil
@@ -841,7 +888,7 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 	f := v.faults
 	if f.Capacity {
 		v.capacityRefused.Add(1)
-		return nil, &rpcError{-32005, "compute units exceeded"}
+		return nil, &rpcError{Code: -32005, Message: "compute units exceeded"}
 	}
 	if v.prunedLocked(method, params) {
 		v.prunedRefused.Add(1)
@@ -881,7 +928,7 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		hs, _ := firstString(params)
 		h, ok := parseHash(hs)
 		if !ok {
-			return nil, &rpcError{-32602, "invalid hash"}
+			return nil, &rpcError{Code: -32602, Message: "invalid hash"}
 		}
 		if f.NullHeld || !v.seen[h] || !v.servesLocked(c.byHash[h]) {
 			return nil, nil
@@ -894,7 +941,7 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		case "latest", "pending":
 			v.latestCalls = append(v.latestCalls, LatestCall{At: time.Now(), Refused: f.RefuseLatest})
 			if f.RefuseLatest {
-				return nil, &rpcError{-32000, "latest block tag not supported"}
+				return nil, &rpcError{Code: -32000, Message: "latest block tag not supported"}
 			}
 			tip := v.tagTipLocked()
 			if f.Ahead > 0 {
@@ -903,22 +950,24 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 			b = tip
 		case "finalized", "safe":
 			if c.cfg.NoFinalized || f.NoFinalized {
-				return nil, &rpcError{-32602, "invalid block number tag " + tag}
+				return nil, &rpcError{Code: -32602, Message: "invalid block number tag " + tag}
 			}
 			if f.RefuseFinalized {
-				return nil, &rpcError{-32000, tag + " block tag not supported"}
+				return nil, &rpcError{Code: -32000, Message: tag + " block tag not supported"}
 			}
 			depth := uint64(FinalizedLag)
 			if f.FinalityDepth > 0 {
 				depth = f.FinalityDepth
 			}
-			b = v.byNumberLocked(c.finalizedLocked(v.tip.Number, depth))
+			// A finalized epoch that is a null round names the block below it,
+			// as Lotus does.
+			b = v.atOrBelowLocked(c.finalizedLocked(v.tip.Number, depth))
 		case "earliest":
 			b = c.canon[0]
 		default:
 			n, ok := parseNumber(tag)
 			if !ok {
-				return nil, &rpcError{-32602, "invalid block number"}
+				return nil, &rpcError{Code: -32602, Message: "invalid block number"}
 			}
 			full := len(params) > 1 && params[1] == true
 			v.numberCalls[n] = append(v.numberCalls[n], numberCall{at: time.Now(), full: full})
@@ -927,6 +976,14 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 			}
 			if b = v.byNumberLocked(n); b != nil && !v.servesLocked(b) {
 				b = nil
+			}
+			if b == nil && c.cfg.Lotus {
+				if n > v.tagTipLocked().Number {
+					return nil, &rpcError{Code: 1, Message: "requested a future epoch (beyond 'latest')"}
+				}
+				if v.atOrBelowLocked(n) != nil {
+					return nil, &rpcError{Code: 12, Message: fmt.Sprintf("requested epoch was a null round (%d)", n), Data: n}
+				}
 			}
 		}
 		if b == nil {
@@ -938,14 +995,14 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		hs, _ := firstString(params)
 		h, ok := parseHash(hs)
 		if !ok {
-			return nil, &rpcError{-32602, "invalid block hash"}
+			return nil, &rpcError{Code: -32602, Message: "invalid block hash"}
 		}
 		v.receipts[h]++
 		switch {
 		case f.NoReceipts:
-			return nil, &rpcError{-32601, "the method eth_getBlockReceipts does not exist/is not available"}
+			return nil, &rpcError{Code: -32601, Message: "the method eth_getBlockReceipts does not exist/is not available"}
 		case f.ReceiptsDown || c.failingLocked(h):
-			return nil, &rpcError{-32603, "receipts unavailable"}
+			return nil, &rpcError{Code: -32603, Message: "receipts unavailable"}
 		}
 		b := c.byHash[h]
 		if b == nil || !v.seen[h] || f.NullHeld || f.NullReceipts {
@@ -966,27 +1023,30 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		}
 		return rs, nil
 	case "eth_getTransactionReceipt":
+		if f.TxReceiptsDown {
+			return nil, &rpcError{Code: -32603, Message: "receipt unavailable"}
+		}
 		hs, _ := firstString(params)
 		h, ok := parseHash(hs)
 		if !ok {
-			return nil, &rpcError{-32602, "invalid transaction hash"}
+			return nil, &rpcError{Code: -32602, Message: "invalid transaction hash"}
 		}
 		tx, ok := c.byTx[h]
-		if !ok || f.NullHeld || v.byNumberLocked(tx.b.Number) != tx.b {
+		if !ok || f.NullHeld || v.byNumberLocked(tx.b.Number) != tx.b && !v.leadsLocked(tx.b) {
 			return nil, nil
 		}
 		return tx.b.Receipt(tx.i), nil
 	case "eth_getLogs":
 		v.logsCalls.Add(1)
 		if f.LogsDown {
-			return nil, &rpcError{-32603, "logs unavailable"}
+			return nil, &rpcError{Code: -32603, Message: "logs unavailable"}
 		}
 		return v.logsLocked(params)
 	case "eth_getBlockTransactionCountByNumber":
 		tag, _ := firstString(params)
 		n, ok := parseNumber(tag)
 		if !ok {
-			return nil, &rpcError{-32602, "invalid block number"}
+			return nil, &rpcError{Code: -32602, Message: "invalid block number"}
 		}
 		b := v.byNumberLocked(n)
 		if b == nil {
@@ -1007,6 +1067,8 @@ func (v *Vendor) delay(method string, params []interface{}) time.Duration {
 	switch method {
 	case "eth_getBlockReceipts", "eth_getLogs":
 		d += f.SlowReceipts
+	case "eth_getTransactionReceipt":
+		d += f.SlowTxReceipts
 	case "eth_getBlockByHash":
 		d += f.SlowHistory
 	case "eth_getBlockByNumber":
@@ -1070,7 +1132,7 @@ func ParentNumber(n uint64) uint64 { return n / 4 }
 // call to an address with no code; any other call "0x0".
 func (v *Vendor) callLocked(params []interface{}) (interface{}, *rpcError) {
 	if len(params) == 0 {
-		return nil, &rpcError{-32602, "missing call"}
+		return nil, &rpcError{Code: -32602, Message: "missing call"}
 	}
 	tx, _ := params[0].(map[string]interface{})
 	to, _ := tx["to"].(string)
@@ -1114,7 +1176,7 @@ func (v *Vendor) stateAtLocked(params []interface{}, i int) (*Block, *rpcError) 
 			default:
 				n, ok := parseNumber(ref)
 				if !ok {
-					return nil, &rpcError{-32602, "invalid block number"}
+					return nil, &rpcError{Code: -32602, Message: "invalid block number"}
 				}
 				at = v.byNumberLocked(n)
 			}
@@ -1131,7 +1193,7 @@ func (v *Vendor) stateAtLocked(params []interface{}, i int) (*Block, *rpcError) 
 		}
 	}
 	if at == nil {
-		return nil, &rpcError{-32000, "header not found"}
+		return nil, &rpcError{Code: -32000, Message: "header not found"}
 	}
 	return at, nil
 }
@@ -1141,22 +1203,24 @@ func (v *Vendor) stateAtLocked(params []interface{}, i int) (*Block, *rpcError) 
 func (v *Vendor) logsLocked(params []interface{}) (interface{}, *rpcError) {
 	q, _ := params[0].(map[string]interface{})
 	if q == nil {
-		return nil, &rpcError{-32602, "invalid filter"}
+		return nil, &rpcError{Code: -32602, Message: "invalid filter"}
 	}
 	var blocks []*Block
 	if hs, ok := q["blockHash"].(string); ok {
 		h, ok := parseHash(hs)
 		if !ok {
-			return nil, &rpcError{-32602, "invalid block hash"}
+			return nil, &rpcError{Code: -32602, Message: "invalid block hash"}
 		}
 		if v.chain.failingLocked(h) {
-			return nil, &rpcError{-32603, "logs unavailable"}
+			return nil, &rpcError{Code: -32603, Message: "logs unavailable"}
 		}
 		b := v.chain.byHash[h]
 		if b == nil || !v.seen[h] {
-			return nil, &rpcError{-32000, "unknown block"}
+			return nil, &rpcError{Code: -32000, Message: "unknown block"}
 		}
-		blocks = []*Block{b}
+		if v.logsIndexedLocked(b) {
+			blocks = []*Block{b}
+		}
 	} else {
 		from, to := v.tip.Number, v.tip.Number
 		if s, ok := q["fromBlock"].(string); ok && s != "latest" {
@@ -1166,7 +1230,7 @@ func (v *Vendor) logsLocked(params []interface{}) (interface{}, *rpcError) {
 			to, _ = parseNumber(s)
 		}
 		for n := from; n <= to && n <= v.tip.Number; n++ {
-			if b := v.byNumberLocked(n); b != nil {
+			if b := v.byNumberLocked(n); b != nil && v.logsIndexedLocked(b) {
 				blocks = append(blocks, b)
 			}
 		}
@@ -1186,6 +1250,12 @@ func (v *Vendor) logsLocked(params []interface{}) (interface{}, *rpcError) {
 		}
 	}
 	return out, nil
+}
+
+// logsIndexedLocked reports whether the vendor's log index holds b's logs:
+// LogsLag after its tag names b.
+func (v *Vendor) logsIndexedLocked(b *Block) bool {
+	return v.faults.LogsLag == 0 || !time.Now().Before(b.MintedAt.Add(v.serveDelayLocked(b)+v.faults.LogsLag))
 }
 
 // queryOf parses a filter's address (one or a list) and positional topics

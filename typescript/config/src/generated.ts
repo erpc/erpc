@@ -96,9 +96,10 @@ export type AskReason = string;
 export const AskClock: AskReason = "clock";
 /**
  * AskPoll: the latest part of an upstream's full poll, every
- * statePollerInterval; a clock fetch within the interval meets it,
- * within the interval plus a block, at most two intervals, while the
- * clock has a turn of the upstream planned (ClockTurn).
+ * statePollerInterval; a head the upstream pushed or a clock fetch
+ * within the interval meets it, within the interval plus a block, at
+ * most two intervals, while the clock has a turn of the upstream
+ * planned (ClockTurn).
  */
 export const AskPoll: AskReason = "poll";
 export const AskRefusal: AskReason = "refusal";
@@ -125,6 +126,11 @@ export const AskInflight: AskOutcome = "inflight";
  * AskBackoff: the upstream backs off; nothing was fetched.
  */
 export const AskBackoff: AskOutcome = "backoff";
+/**
+ * AskPushed: a head the upstream pushed within the pace met its
+ * poll's latest part; nothing was fetched.
+ */
+export const AskPushed: AskOutcome = "pushed";
 /**
  * HeadAnswer is what a head Ask gives its caller: the fetch's one
  * outcome, the same for every waiter.
@@ -379,6 +385,12 @@ export interface ServerConfig {
   trustedIPForwarders?: string[];
   trustedIPHeaders?: string[];
   responseHeaders?: { [key: string]: string};
+  /**
+   * MaxRequestBodySize caps one HTTP request body in bytes, counted after
+   * gzip decompression (0 = unlimited). An over-limit body gets HTTP 413
+   * and none of it runs.
+   */
+  maxRequestBodySize?: number /* int64 */;
   webSocket?: WebSocketServerConfig;
   /**
    * ExecutionHeaders controls the per-request diagnostic headers
@@ -893,6 +905,7 @@ export interface NetworkDefaults {
   multiplexing?: boolean;
   cacheKeySuffix?: string;
   failover?: FailoverConfig;
+  maxClientBatchSize?: number /* int */;
 }
 /**
  * FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -1212,12 +1225,15 @@ export interface EvmUpstreamConfig {
    */
   pinLatestTag?: boolean;
   /**
-   * SubscriptionSource makes this ws/wss upstream a push source of the chain
-   * tracker: it subscribes newHeads from network init. true on any other
-   * endpoint is refused at load: the block clock fetches every upstream's
-   * head. Unset: true for ws/wss endpoints, false otherwise.
+   * SubscriptionSource sets when this ws/wss upstream pushes newHeads to
+   * the chain tracker: off, onDemand (while a client tap needs every
+   * block: eth_subscribe newHeads or logs, a gRPC block stream; it stops
+   * 60s after the last one ends) or always (from network init). Anything
+   * but off on another endpoint is refused at load: the block clock
+   * fetches every upstream's head. Unset: onDemand for ws/wss endpoints,
+   * off otherwise.
    */
-  subscriptionSource?: boolean;
+  subscriptionSource?: SubscriptionSourceMode;
   /**
    * Deprecated: never read at runtime. Configure data integrity via the network
    * `integrity` block instead. Retained only so existing YAML still parses.
@@ -1238,6 +1254,13 @@ export interface EvmUpstreamConfig {
    * per pack. Nil (default) sends every eth_call alone.
    */
   multicall3?: EvmMulticall3Config;
+  /**
+   * CallGasCap is the most gas this upstream lets one eth_call use, in place
+   * of the cap eRPC measures. Set it for a node that refuses gas above its
+   * cap, which the probe cannot measure, or to correct a measure. 0
+   * (default) measures it.
+   */
+  callGasCap?: number /* uint64 */;
 }
 /**
  * EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -1305,6 +1328,14 @@ export interface EvmAvailabilityBoundConfig {
   probe?: EvmAvailabilityProbeType;
   updateRate?: Duration;
 }
+/**
+ * SubscriptionSourceMode is when a ws/wss upstream pushes newHeads
+ * (evm.subscriptionSource).
+ */
+export type SubscriptionSourceMode = string;
+export const SubscriptionSourceOff: SubscriptionSourceMode = "off";
+export const SubscriptionSourceOnDemand: SubscriptionSourceMode = "onDemand";
+export const SubscriptionSourceAlways: SubscriptionSourceMode = "always";
 export interface FailsafeConfig {
   matchMethod?: string;
   matchFinality?: DataFinalityState[];
@@ -1440,6 +1471,17 @@ export interface ConsensusPolicyConfig {
    */
   preferHighestValueFor?: { [key: string]: string[]};
   /**
+   * BlockEvidenceFields is an opt-in that weakens the empty-outside-retention
+   * waiver. It names, per method, the response field paths that carry the
+   * winning answer's own block number ("result", a flat field such as
+   * "blockNumber", or "*.field" for array results). When neither the request
+   * nor a non-winner gives the waiver a block, it trusts this one. The
+   * agreeing upstreams then vouch for their own claim: two that collude can
+   * get a fabricated hash lookup served. A non-winner that contradicts the
+   * block still fails the waiver closed.
+   */
+  blockEvidenceFields?: { [key: string]: string[]};
+  /**
    * FireAndForget when true, allows consensus to return a response to the client immediately
    * upon short-circuit, but does NOT cancel in-flight requests to other upstreams.
    * This is useful for write operations like eth_sendRawTransaction where you want to
@@ -1571,16 +1613,18 @@ export interface ConsensusRequiredParticipant {
    * WaiveAgreementOnEmptyOutsideRetention, when true, waives this entry's
    * MinAgreement quota for a round in which at least MinAgreement distinct
    * tag-matching participants returned an EMPTY result, no matching
-   * participant returned a non-empty result, AND the block number the
-   * client's request names is older than RetentionBlocks behind the observed
-   * chain head. It lets an abstainer that legitimately pruned old history
-   * (e.g. post-EIP-4444) fall out of the quota without weakening the quota
-   * for recent data — a null on a recent block still holds the quota and
-   * disputes. The block comes from the request, never from an answer, so
-   * agreeing upstreams cannot fabricate the proof. Requests that name no
-   * concrete block (hash lookups, tags) never waive. A matching sibling that
-   * returned data also holds the quota (that is a real vote, not a prune).
-   * Sibling errors do not block the empty count. Requires RetentionBlocks > 0.
+   * participant returned a non-empty result, AND the block is older than
+   * RetentionBlocks behind the observed chain head. It lets an abstainer that
+   * legitimately pruned old history (e.g. post-EIP-4444) fall out of the
+   * quota without weakening the quota for recent data — a null on a recent
+   * block still holds the quota and disputes. The block is the one the
+   * client's request names. A hash lookup names none, so its answer's block
+   * counts only once an upstream outside the agreeing set confirms it;
+   * agreeing upstreams cannot fabricate the proof unless the policy opts
+   * into BlockEvidenceFields. Tag requests never waive.
+   * A matching sibling that returned data also holds the quota (that is a
+   * real vote, not a prune). Sibling errors do not block the empty count.
+   * Requires RetentionBlocks > 0.
    * Default false = the quota is never waived on empty (strict).
    */
   waiveAgreementOnEmptyOutsideRetention?: boolean;
@@ -1741,6 +1785,14 @@ export interface NetworkConfig {
    * network id are escaped; see CachePartitionKey.
    */
   cacheKeySuffix?: string;
+  /**
+   * MaxClientBatchSize caps how many requests one client JSON-RPC batch may
+   * address to this network. Unset inherits networkDefaults; unset there or
+   * 0 means no limit. An over-limit batch runs none of its requests.
+   * Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
+   * eRPC itself sends to an upstream.
+   */
+  maxClientBatchSize?: number /* int */;
 }
 /**
  * StaticResponseConfig declares a canned JSON-RPC response for a specific
@@ -1995,6 +2047,23 @@ export interface EvmNetworkConfig {
    */
   traceFilterSplitConcurrency?: number /* int */;
   /**
+   * CallGasCap is the most gas one eth_call may use on this network: eRPC
+   * lowers a larger gas to it, as a node lowers it to its own cap. 0
+   * (default) takes the highest cap that CallGasCapQuorum of the network's
+   * upstreams give (upstreams[].evm.callGasCap, else measured); routing
+   * sends a call to those first. A value above it is a promise fewer
+   * upstreams keep, so it fails sooner when they are down.
+   */
+  callGasCap?: number /* uint64 */;
+  /**
+   * CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+   * an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+   * DefaultServedTipQuorum (2), so one node's large cap is never promised
+   * alone. With fewer upstreams than the quorum, the cap is the one all of
+   * them give.
+   */
+  callGasCapQuorum?: number | 'majority';
+  /**
    * EnforceBlockAvailability controls whether the network should enforce per-upstream
    * block availability bounds (upper/lower) for methods by default. Method-level config may override.
    * When nil or true, enforcement is enabled.
@@ -2145,15 +2214,17 @@ export interface EvmServedTipConfig {
   guaranteedFor?: string[];
   /**
    * MaxRegressionBlocks is how far below the corroborated LIVE upstream head
-   * (the second-highest live head) the pick may fall before it is treated as
-   * a poisoned ballot rather than as reality. While a pick is below that
-   * bound the network keeps serving its last corroborated pick (in-process,
-   * for at most one minute, then it fails open and serves the pick as
-   * computed). 0 uses DefaultToleratedBlockHeadRollback (1024) — the same
-   * rollback tolerance the state poller and health tracker apply to a
-   * retreating head, so all three layers agree on what counts as a genuine
-   * deep correction. -1 disables the regression guard entirely; no other
-   * negative value is accepted.
+   * (the second-highest live head) the finalized pick may fall before it is
+   * treated as a poisoned ballot rather than as reality. While a pick is
+   * below that bound the network keeps serving its last corroborated pick
+   * (in-process, for at most one minute, then it fails open and serves the
+   * pick as computed). 0 uses DefaultToleratedBlockHeadRollback (1024) - the
+   * same rollback tolerance the state poller and health tracker apply to a
+   * retreating head - widened to twice the lane's typical finality step
+   * (the lower median of its last eight finalized advances), so a chain
+   * that finalizes in larger batches does not hold when one voter lags a
+   * batch. -1 disables the regression guard entirely; no other negative
+   * value is accepted.
    */
   maxRegressionBlocks?: number /* int64 */;
   /**
@@ -2645,10 +2716,11 @@ export interface IntegritySettings {
    * rejects feed — for the selection policy to act on (e.g. the
    * misbehaviorRateAbove predicate); absence of proof has no effect at all,
    * and ObserveOnly suppresses the misbehavior recording like every other
-   * integrity effect. Requires follow to be enabled (the verified header is
-   * the trust anchor). Off by default. The "latest" tag-state probe behind
-   * the tag-state gate runs on every network from its first client
-   * request, whatever this says.
+   * integrity effect. These pinned probes require follow to be enabled
+   * (the verified header is the trust anchor). Off by default. On, it also
+   * runs, from the network's first client request, the "latest" tag-state
+   * probe behind the tag-state gate, with or without follow; off, no probe
+   * runs and that gate skips no upstream.
    */
   stateProbe?: IntegrityStateProbeConfig;
   /**
@@ -2985,6 +3057,22 @@ export interface ExecStateSnapshot {
 }
 
 //////////
+// source: history_evidence.go
+
+/**
+ * HistoryEvidence is what an architecture tells the consensus history waivers
+ * (waiveAgreementOnEmptyOutsideRetention, waiveAgreementOnMissingData) about
+ * where data sits on its chain. A block is the chain's height unit: an EVM
+ * block number, an SVM slot. Every method fails closed: it answers 0, false or
+ * "" when it cannot tell, and the waiver then holds the quota.
+ */
+export type HistoryEvidence = any;
+
+//////////
+// source: history_evidence_evm.go
+
+
+//////////
 // source: network.go
 
 export type NetworkArchitecture = string;
@@ -3053,6 +3141,26 @@ export interface EvmHead {
    */
   ceilingpeak: number /* int64 */;
   ceilingfellat: any /* time.Time */;
+  /**
+   * LatestAt is when the lane's view first stood at Latest; zero when
+   * Latest is not the view's Head (a limit, a guarantee cap, the cache
+   * head's anchor lowered it) or unknown.
+   */
+  latestat: any /* time.Time */;
+  /**
+   * Anchored is set when the read follows the cache's fresh head
+   * (evm.servedTip.followCacheHead): Latest is at most that head, and a
+   * read of latest is served from the cache or by number, never sent to
+   * an upstream as the tag. Unset with no cache head, or a stale one.
+   */
+  anchored: boolean;
+  /**
+   * NextAt is the earliest time the lane's next block may come: LatestAt
+   * plus the shorter of half a block and the shortest recent step of the
+   * view; zero while LatestAt is, or too few steps or no block time are
+   * known.
+   */
+  nextat: any /* time.Time */;
 }
 /**
  * HeadRule is the refusal rule's row for block N on a request (spec §6.4).

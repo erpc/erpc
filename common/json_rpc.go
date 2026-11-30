@@ -1220,6 +1220,17 @@ type JsonRpcRequest struct {
 	// (JSON-RPC 2.0 §4.1). "id": null is a request, not a notification.
 	idAbsent bool
 
+	// idInvalid records that the "id" member was neither a string, a number,
+	// nor null (JSON-RPC 2.0 §4). Validate rejects such a request before it
+	// is routed, and its error reply carries a null id: the id it gave cannot
+	// be echoed.
+	idInvalid bool
+
+	// idNullReply makes error replies carry a null id. An architecture sets
+	// it when its nodes cannot read the id the client gave and answer null
+	// for it (a Solana node and a negative id).
+	idNullReply bool
+
 	// networkId holds the optional top-level "networkId" member, the body-side
 	// equivalent of the /<architecture>/<chainId> path segments. It is captured
 	// by the envelope parse so routing reads it from the same result as
@@ -1227,7 +1238,54 @@ type JsonRpcRequest struct {
 	// upstream: the outbound body is rebuilt from the four JSON-RPC members.
 	networkId string
 
+	// paramsLiteral keeps the verbatim "params" bytes, but only when the body
+	// holds a number whose literal form the float64 decode of Params loses: a
+	// fraction or exponent (470000000.0 decodes like 470000000), a minus sign,
+	// or more than 15 digits. It is the request as the client sent it; params
+	// rewrites never update it.
+	paramsLiteral []byte
+
 	cacheHash atomic.Value
+}
+
+// ParamsLiteral returns the "params" bytes as the client sent them when a
+// number there lost its literal form in the float64 decode of Params, else
+// nil. An architecture whose nodes tell 5 from 5.0, or need integers above
+// 2^53 exactly, decodes these bytes instead of reading Params.
+func (r *JsonRpcRequest) ParamsLiteral() []byte {
+	if r == nil {
+		return nil
+	}
+	return r.paramsLiteral
+}
+
+// hasLossyNumber reports whether data holds a JSON number that a float64
+// decode does not carry literally: one with a fraction, an exponent or a minus
+// sign, or with more than 15 digits. It scans bytes only, so the common
+// request pays no allocation.
+func hasLossyNumber(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '"':
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
+				}
+			}
+		case c == '-':
+			return true
+		case c >= '0' && c <= '9':
+			j := i
+			for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+				j++
+			}
+			if j-i > 15 || (j < len(data) && (data[j] == '.' || data[j] == 'e' || data[j] == 'E')) {
+				return true
+			}
+			i = j - 1
+		}
+	}
+	return false
 }
 
 // NetworkIdHint returns the "networkId" member carried in the request body, or
@@ -1314,11 +1372,14 @@ func (r *JsonRpcRequest) Clone() *JsonRpcRequest {
 	}
 
 	clone := &JsonRpcRequest{
-		JSONRPC:  r.JSONRPC,
-		ID:       r.ID,
-		Method:   r.Method,
-		Params:   clonedParams,
-		idAbsent: r.idAbsent,
+		JSONRPC:       r.JSONRPC,
+		ID:            r.ID,
+		Method:        r.Method,
+		Params:        clonedParams,
+		idAbsent:      r.idAbsent,
+		idInvalid:     r.idInvalid,
+		idNullReply:   r.idNullReply,
+		paramsLiteral: r.paramsLiteral,
 	}
 	// Carry idRaw forward so the cloned request still round-trips its id
 	// byte-for-byte through normalizeResponse. Without this, the clone falls
@@ -1389,14 +1450,30 @@ func (r *JsonRpcRequest) IDRawBytes() []byte {
 // carry: the client's verbatim id bytes when the wire had them, else the typed
 // id. A `null` id answers `null` only when echoNull is set (Solana, as Agave
 // does); otherwise it answers the random id the request was given for
-// upstreams, which is what EVM clients have always received.
+// upstreams, which is what EVM clients have always received. An id that is not
+// a JSON-RPC id (a bool, object, or array) answers `null` (JSON-RPC 2.0 §5),
+// and so does an id marked by AnswerIDAsNull.
 func (r *JsonRpcRequest) ResponseID(echoNull bool) interface{} {
+	r.RLock()
+	nullID := r.idInvalid || r.idNullReply
+	r.RUnlock()
+	if nullID {
+		return nil
+	}
 	if raw := r.IDRawBytes(); raw != nil && (echoNull || string(raw) != "null") {
 		return json.RawMessage(raw)
 	}
 	r.RLock()
 	defer r.RUnlock()
 	return r.ID
+}
+
+// AnswerIDAsNull makes error replies to this request carry `"id": null`, as a
+// node does for an id it cannot read.
+func (r *JsonRpcRequest) AnswerIDAsNull() {
+	r.Lock()
+	r.idNullReply = true
+	r.Unlock()
 }
 
 // UnmarshalJSON is the one place a raw request body becomes a JsonRpcRequest.
@@ -1449,11 +1526,29 @@ func (r *JsonRpcRequest) UnmarshalJSON(data []byte) error {
 	r.Method = aux.Method.value
 	r.networkId, _ = aux.NetworkID.(string)
 	r.idAbsent = aux.ID == nil
+	if r.Params != nil && hasLossyNumber(data) {
+		lit := &struct {
+			Params json.RawMessage `json:"params"`
+		}{}
+		if SonicCfg.Unmarshal(data, lit) == nil {
+			r.paramsLiteral = lit.Params
+		}
+	}
 
 	if aux.ID != nil {
 		var id interface{}
 		if err := SonicCfg.Unmarshal(aux.ID, &id); err != nil {
 			return err
+		}
+		switch id.(type) {
+		case float64, string, nil:
+		default:
+			// A bool, object, or array id is not a JSON-RPC id. The request
+			// still parses so Validate can answer it as an Invalid Request
+			// on its own, without failing the rest of a batch.
+			r.idInvalid = true
+			r.ID = util.RandomID()
+			return nil
 		}
 		// Preserve the verbatim id bytes, `null` included, so the response
 		// echoes exactly what the client sent. The typed ID below still gets a
@@ -1470,8 +1565,17 @@ func (r *JsonRpcRequest) UnmarshalJSON(data []byte) error {
 			// onto the same internal id. idRaw still preserves the original
 			// bytes for the client echo, but this typed ID feeds the upstream
 			// request body and internal identity, so it must not be corrupted.
-			idInt, err := strconv.ParseInt(util.B2Str(bytes.TrimSpace(aux.ID)), 10, 64)
+			idText := util.B2Str(bytes.TrimSpace(aux.ID))
+			idInt, err := strconv.ParseInt(idText, 10, 64)
 			if err != nil {
+				// An integer above the int64 range, up to the u64 maximum
+				// (the id range of a Solana node), is echoed from idRaw. The
+				// typed ID only names the request upstream, so it gets a
+				// random value, as a null id does.
+				if _, uerr := strconv.ParseUint(idText, 10, 64); uerr == nil {
+					r.ID = util.RandomID()
+					return nil
+				}
 				return fmt.Errorf("json-rpc request id %s cannot be represented as a 64-bit integer", aux.ID)
 			}
 			r.ID = idInt
@@ -1990,6 +2094,21 @@ func TranslateToJsonRpcException(err error) error {
 			0,
 			JsonRpcErrorParseException,
 			"failed to parse json-rpc request",
+			err,
+			nil,
+		)
+	}
+	// JSON-RPC 2.0 "Invalid Request": the envelope itself is refused before
+	// any of it runs, so the message names the limit the client crossed.
+	if HasErrorCode(err, ErrCodeClientBatchTooLarge, ErrCodeRequestBodyTooLarge) {
+		msg := "request too large"
+		if se, ok := err.(StandardError); ok {
+			msg = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorClientSideException,
+			msg,
 			err,
 			nil,
 		)

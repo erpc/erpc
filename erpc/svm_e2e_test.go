@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -23,6 +24,14 @@ import (
 // svmNet wires up a minimal Network + registry for a single SVM mainnet-beta
 // project. All upstreams passed in must already carry type:svm + svm.cluster.
 func setupTestSvmNetwork(t *testing.T, ctx context.Context, upstreams []*common.UpstreamConfig) *Network {
+	t.Helper()
+	return setupTestSvmNetworkWithConfig(t, ctx, nil, upstreams)
+}
+
+// setupTestSvmNetworkWithConfig is setupTestSvmNetwork with configure applied to
+// the network config (failsafe, directive defaults), defaulted as config
+// loading does.
+func setupTestSvmNetworkWithConfig(t *testing.T, ctx context.Context, configure func(*common.NetworkConfig), upstreams []*common.UpstreamConfig) *Network {
 	t.Helper()
 
 	rateLimitersRegistry, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
@@ -58,6 +67,10 @@ func setupTestSvmNetwork(t *testing.T, ctx context.Context, upstreams []*common.
 			Cluster:    "mainnet-beta",
 			Commitment: "confirmed",
 		},
+	}
+	if configure != nil {
+		configure(networkConfig)
+		require.NoError(t, networkConfig.SetDefaults(upstreams, nil))
 	}
 	network, err := NewNetwork(
 		ctx, &log.Logger, "test", networkConfig,
@@ -518,6 +531,59 @@ func TestSvm_CacheHit_ServedFromCacheOnSecondRequest(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(jrr2.GetResultBytes()), "cached-block-42",
 		"second identical request must be served from cache")
+}
+
+// TestSvm_ConfigLessRead_ReachesUpstreamWithConfig: some providers answer
+// -32602 "missing value for required argument 1" to getBlock/getTransaction
+// sent without the optional config object, so eRPC never forwards those
+// config-less. With no network default it appends `{}` (agave's defaults);
+// with one it appends the commitment, as before. The mock matches only the
+// expected params, so a config-less forward fails the request.
+func TestSvm_ConfigLessRead_ReachesUpstreamWithConfig(t *testing.T) {
+	cases := []struct {
+		name, commitment, method, params, wantParams string
+	}{
+		{"getBlock/no-default", "", "getBlock", `[42]`, `"params":[42,{}]`},
+		{"getTransaction/no-default", "", "getTransaction", `["sig1"]`, `"params":["sig1",{}]`},
+		{"getBlock/default", "finalized", "getBlock", `[42]`, `"params":[42,{"commitment":"finalized"}]`},
+		{"getTransaction/default", "finalized", "getTransaction", `["sig1"]`, `"params":["sig1",{"commitment":"finalized"}]`},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			host := fmt.Sprintf("svm-configless-%d.localhost", i)
+			util.SetupMocksForSvmStatePoller(host, 1000, 990)
+
+			var sent string
+			gock.New("http://" + host).
+				Post("").
+				Times(1).
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != host || !strings.Contains(body, `"method":"`+tc.method+`"`) {
+						return false
+					}
+					sent = body
+					return strings.Contains(body, tc.wantParams)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":{"answered":true}}`)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			net, _ := setupTestSvmNetworkWithCommitment(t, ctx, tc.commitment, []*common.UpstreamConfig{
+				svmUpstreamConfig("rpc1", host),
+			})
+
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, tc.method, tc.params)
+			resp, err := svmProjectForward(ctx, net, common.NewNormalizedRequest([]byte(body)))
+			require.NoError(t, err, "upstream saw %s", sent)
+			jrr, err := resp.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Contains(t, string(jrr.GetResultBytes()), `"answered":true`, "upstream saw %s", sent)
+		})
+	}
 }
 
 // TestSvm_MixedProjectWithEvm verifies that a single PreparedProject can route
@@ -1026,6 +1092,19 @@ func setupTestSvmNetworkFinalized(t *testing.T, ctx context.Context, upstreams [
 // of every SDK call that omits the field.
 func setupTestSvmNetworkWithCommitment(t *testing.T, ctx context.Context, commitment string, upstreams []*common.UpstreamConfig) (*Network, *upstream.UpstreamsRegistry) {
 	t.Helper()
+	return setupTestSvmNetworkFromConfig(t, ctx, &common.NetworkConfig{
+		Architecture: common.ArchitectureSvm,
+		Svm: &common.SvmNetworkConfig{
+			Cluster:    "mainnet-beta",
+			Commitment: commitment,
+		},
+	}, upstreams)
+}
+
+// setupTestSvmNetworkFromConfig builds the SVM network from a caller-owned
+// config, e.g. one carrying a production-shaped failsafe policy.
+func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkConfig *common.NetworkConfig, upstreams []*common.UpstreamConfig) (*Network, *upstream.UpstreamsRegistry) {
+	t.Helper()
 
 	rateLimitersRegistry, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
 	metricsTracker := health.NewTracker(&log.Logger, "test", time.Minute)
@@ -1052,14 +1131,6 @@ func setupTestSvmNetworkWithCommitment(t *testing.T, ctx context.Context, commit
 		upstreams, ssr, rateLimitersRegistry, vr, pr,
 		nil, metricsTracker, nil,
 	)
-
-	networkConfig := &common.NetworkConfig{
-		Architecture: common.ArchitectureSvm,
-		Svm: &common.SvmNetworkConfig{
-			Cluster:    "mainnet-beta",
-			Commitment: commitment,
-		},
-	}
 	network, err := NewNetwork(
 		ctx, &log.Logger, "test", networkConfig,
 		rateLimitersRegistry, upstreamsRegistry, metricsTracker, nil,

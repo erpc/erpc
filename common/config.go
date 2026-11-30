@@ -162,6 +162,10 @@ type ServerConfig struct {
 	TrustedIPForwarders []string          `yaml:"trustedIPForwarders,omitempty" json:"trustedIPForwarders"`
 	TrustedIPHeaders    []string          `yaml:"trustedIPHeaders,omitempty" json:"trustedIPHeaders"`
 	ResponseHeaders     map[string]string `yaml:"responseHeaders,omitempty" json:"responseHeaders"`
+	// MaxRequestBodySize caps one HTTP request body in bytes, counted after
+	// gzip decompression (0 = unlimited). An over-limit body gets HTTP 413
+	// and none of it runs.
+	MaxRequestBodySize *int64 `yaml:"maxRequestBodySize,omitempty" json:"maxRequestBodySize"`
 
 	WebSocket *WebSocketServerConfig `yaml:"webSocket,omitempty" json:"webSocket"`
 
@@ -765,15 +769,16 @@ const (
 // Removed legacy nested UserAgentConfig; use ProjectConfig.UserAgentMode
 
 type NetworkDefaults struct {
-	RateLimitBudget   string                   `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
-	Failsafe          []*FailsafeConfig        `yaml:"failsafe,omitempty" json:"failsafe"`
-	SelectionPolicy   *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty" json:"selectionPolicy"`
-	DirectiveDefaults *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty" json:"directiveDefaults"`
-	Evm               *EvmNetworkConfig        `yaml:"evm,omitempty" json:"evm" tstype:"TsEvmNetworkConfigForDefaults"`
-	Svm               *SvmNetworkConfig        `yaml:"svm,omitempty" json:"svm" tstype:"TsSvmNetworkConfigForDefaults"`
-	Multiplexing      *bool                    `yaml:"multiplexing,omitempty" json:"multiplexing"`
-	CacheKeySuffix    string                   `yaml:"cacheKeySuffix,omitempty" json:"cacheKeySuffix"`
-	Failover          *FailoverConfig          `yaml:"failover,omitempty" json:"failover"`
+	RateLimitBudget    string                   `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
+	Failsafe           []*FailsafeConfig        `yaml:"failsafe,omitempty" json:"failsafe"`
+	SelectionPolicy    *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty" json:"selectionPolicy"`
+	DirectiveDefaults  *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty" json:"directiveDefaults"`
+	Evm                *EvmNetworkConfig        `yaml:"evm,omitempty" json:"evm" tstype:"TsEvmNetworkConfigForDefaults"`
+	Svm                *SvmNetworkConfig        `yaml:"svm,omitempty" json:"svm" tstype:"TsSvmNetworkConfigForDefaults"`
+	Multiplexing       *bool                    `yaml:"multiplexing,omitempty" json:"multiplexing"`
+	CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty" json:"cacheKeySuffix"`
+	Failover           *FailoverConfig          `yaml:"failover,omitempty" json:"failover"`
+	MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
 }
 
 // FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -818,14 +823,15 @@ func (n *NetworkDefaults) UnmarshalYAML(unmarshal func(interface{}) error) error
 
 	// If that fails, try the old format with single failsafe object
 	type oldNetworkDefaults struct {
-		RateLimitBudget   string                   `yaml:"rateLimitBudget,omitempty"`
-		Failsafe          *FailsafeConfig          `yaml:"failsafe,omitempty"`
-		SelectionPolicy   *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty"`
-		DirectiveDefaults *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty"`
-		Evm               *EvmNetworkConfig        `yaml:"evm,omitempty"`
-		Svm               *SvmNetworkConfig        `yaml:"svm,omitempty"`
-		CacheKeySuffix    string                   `yaml:"cacheKeySuffix,omitempty"`
-		Failover          *FailoverConfig          `yaml:"failover,omitempty"`
+		RateLimitBudget    string                   `yaml:"rateLimitBudget,omitempty"`
+		Failsafe           *FailsafeConfig          `yaml:"failsafe,omitempty"`
+		SelectionPolicy    *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty"`
+		DirectiveDefaults  *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty"`
+		Evm                *EvmNetworkConfig        `yaml:"evm,omitempty"`
+		Svm                *SvmNetworkConfig        `yaml:"svm,omitempty"`
+		CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty"`
+		Failover           *FailoverConfig          `yaml:"failover,omitempty"`
+		MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty"`
 	}
 
 	var old oldNetworkDefaults
@@ -843,6 +849,7 @@ func (n *NetworkDefaults) UnmarshalYAML(unmarshal func(interface{}) error) error
 	n.Evm = old.Evm
 	n.Svm = old.Svm
 	n.Failover = old.Failover
+	n.MaxClientBatchSize = old.MaxClientBatchSize
 
 	if old.Failsafe != nil {
 		// Ensure MatchMethod has a default value for backward compatibility
@@ -1465,11 +1472,14 @@ type EvmUpstreamConfig struct {
 	// it lacks fails as missing data so the next upstream answers, instead of an older "latest".
 	// Never a request whose tag reaches upstreams as is (translateLatestTag: false, skip-interpolation).
 	PinLatestTag *bool `yaml:"pinLatestTag,omitempty" json:"pinLatestTag"`
-	// SubscriptionSource makes this ws/wss upstream a push source of the chain
-	// tracker: it subscribes newHeads from network init. true on any other
-	// endpoint is refused at load: the block clock fetches every upstream's
-	// head. Unset: true for ws/wss endpoints, false otherwise.
-	SubscriptionSource *bool `yaml:"subscriptionSource,omitempty" json:"subscriptionSource"`
+	// SubscriptionSource sets when this ws/wss upstream pushes newHeads to
+	// the chain tracker: off, onDemand (while a client tap needs every
+	// block: eth_subscribe newHeads or logs, a gRPC block stream; it stops
+	// 60s after the last one ends) or always (from network init). Anything
+	// but off on another endpoint is refused at load: the block clock
+	// fetches every upstream's head. Unset: onDemand for ws/wss endpoints,
+	// off otherwise.
+	SubscriptionSource SubscriptionSourceMode `yaml:"subscriptionSource,omitempty" json:"subscriptionSource"`
 	// Deprecated: never read at runtime. Configure data integrity via the network
 	// `integrity` block instead. Retained only so existing YAML still parses.
 	DeprecatedIntegrity *UpstreamIntegrityConfig `yaml:"integrity,omitempty" json:"integrity"`
@@ -1494,6 +1504,11 @@ type EvmUpstreamConfig struct {
 	// Multicall3 aggregate3 eth_call, so a vendor billed per request is billed once
 	// per pack. Nil (default) sends every eth_call alone.
 	Multicall3 *EvmMulticall3Config `yaml:"multicall3,omitempty" json:"multicall3"`
+	// CallGasCap is the most gas this upstream lets one eth_call use, in place
+	// of the cap eRPC measures. Set it for a node that refuses gas above its
+	// cap, which the probe cannot measure, or to correct a measure. 0
+	// (default) measures it.
+	CallGasCap uint64 `yaml:"callGasCap,omitempty" json:"callGasCap"`
 }
 
 // EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -1661,10 +1676,6 @@ func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 		v := *c.PinLatestTag
 		copied.PinLatestTag = &v
 	}
-	if c.SubscriptionSource != nil {
-		v := *c.SubscriptionSource
-		copied.SubscriptionSource = &v
-	}
 	if c.DeprecatedIntegrity != nil {
 		copied.DeprecatedIntegrity = c.DeprecatedIntegrity.Copy()
 	}
@@ -1684,13 +1695,26 @@ func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 	return copied
 }
 
-// IsSubscriptionSource reports whether the upstream feeds the chain tracker:
-// evm.subscriptionSource, or, unset, whether its endpoint is ws/wss.
-func (u *UpstreamConfig) IsSubscriptionSource() bool {
-	if u.Evm != nil && u.Evm.SubscriptionSource != nil {
-		return *u.Evm.SubscriptionSource
+// SubscriptionSourceMode is when a ws/wss upstream pushes newHeads
+// (evm.subscriptionSource).
+type SubscriptionSourceMode string
+
+const (
+	SubscriptionSourceOff      SubscriptionSourceMode = "off"
+	SubscriptionSourceOnDemand SubscriptionSourceMode = "onDemand"
+	SubscriptionSourceAlways   SubscriptionSourceMode = "always"
+)
+
+// SubscriptionSource is the upstream's evm.subscriptionSource, or, unset,
+// onDemand for a ws/wss endpoint and off for any other.
+func (u *UpstreamConfig) SubscriptionSource() SubscriptionSourceMode {
+	if u.Evm != nil && u.Evm.SubscriptionSource != "" {
+		return u.Evm.SubscriptionSource
 	}
-	return util.IsWsEndpoint(u.Endpoint)
+	if util.IsWsEndpoint(u.Endpoint) {
+		return SubscriptionSourceOnDemand
+	}
+	return SubscriptionSourceOff
 }
 
 // IsShadow reports whether the upstream only receives copies of served
@@ -2045,6 +2069,15 @@ type ConsensusPolicyConfig struct {
 	// or field name for nested result objects (e.g., "nonce" for result.nonce).
 	// When multiple fields are specified, they act as tie-breakers in order.
 	PreferHighestValueFor map[string][]string `yaml:"preferHighestValueFor,omitempty" json:"preferHighestValueFor"`
+	// BlockEvidenceFields is an opt-in that weakens the empty-outside-retention
+	// waiver. It names, per method, the response field paths that carry the
+	// winning answer's own block number ("result", a flat field such as
+	// "blockNumber", or "*.field" for array results). When neither the request
+	// nor a non-winner gives the waiver a block, it trusts this one. The
+	// agreeing upstreams then vouch for their own claim: two that collude can
+	// get a fabricated hash lookup served. A non-winner that contradicts the
+	// block still fails the waiver closed.
+	BlockEvidenceFields map[string][]string `yaml:"blockEvidenceFields,omitempty" json:"blockEvidenceFields,omitempty"`
 	// FireAndForget when true, allows consensus to return a response to the client immediately
 	// upon short-circuit, but does NOT cancel in-flight requests to other upstreams.
 	// This is useful for write operations like eth_sendRawTransaction where you want to
@@ -2176,16 +2209,18 @@ type ConsensusRequiredParticipant struct {
 	// WaiveAgreementOnEmptyOutsideRetention, when true, waives this entry's
 	// MinAgreement quota for a round in which at least MinAgreement distinct
 	// tag-matching participants returned an EMPTY result, no matching
-	// participant returned a non-empty result, AND the block number the
-	// client's request names is older than RetentionBlocks behind the observed
-	// chain head. It lets an abstainer that legitimately pruned old history
-	// (e.g. post-EIP-4444) fall out of the quota without weakening the quota
-	// for recent data — a null on a recent block still holds the quota and
-	// disputes. The block comes from the request, never from an answer, so
-	// agreeing upstreams cannot fabricate the proof. Requests that name no
-	// concrete block (hash lookups, tags) never waive. A matching sibling that
-	// returned data also holds the quota (that is a real vote, not a prune).
-	// Sibling errors do not block the empty count. Requires RetentionBlocks > 0.
+	// participant returned a non-empty result, AND the block is older than
+	// RetentionBlocks behind the observed chain head. It lets an abstainer that
+	// legitimately pruned old history (e.g. post-EIP-4444) fall out of the
+	// quota without weakening the quota for recent data — a null on a recent
+	// block still holds the quota and disputes. The block is the one the
+	// client's request names. A hash lookup names none, so its answer's block
+	// counts only once an upstream outside the agreeing set confirms it;
+	// agreeing upstreams cannot fabricate the proof unless the policy opts
+	// into BlockEvidenceFields. Tag requests never waive.
+	// A matching sibling that returned data also holds the quota (that is a
+	// real vote, not a prune). Sibling errors do not block the empty count.
+	// Requires RetentionBlocks > 0.
 	// Default false = the quota is never waived on empty (strict).
 	WaiveAgreementOnEmptyOutsideRetention bool `yaml:"waiveAgreementOnEmptyOutsideRetention,omitempty" json:"waiveAgreementOnEmptyOutsideRetention,omitempty"`
 	// RetentionBlocks is the depth, in blocks behind the observed chain head,
@@ -2234,7 +2269,7 @@ func consensusPolicyRejectUnknownFields(value *yaml.Node) error {
 		"maxParticipants": true, "agreementThreshold": true, "disputeBehavior": true,
 		"lowParticipantsBehavior": true, "preferNonEmpty": true, "preferLargerResponses": true,
 		"preferHighestValueFor": true, "ignoreFields": true, "punishMisbehavior": true,
-		"misbehaviorsDestination": true, "requiredParticipants": true,
+		"misbehaviorsDestination": true, "requiredParticipants": true, "blockEvidenceFields": true,
 		"fireAndForget": true, "maxWaitOnResult": true, "maxWaitOnEmpty": true,
 		"disputeLogLevel": true, "customPolicy": true, "policies": true, "extends": true,
 		"cacheableResponses": true,
@@ -2305,6 +2340,14 @@ func (c *ConsensusPolicyConfig) Copy() *ConsensusPolicyConfig {
 		for method, fields := range c.PreferHighestValueFor {
 			copied.PreferHighestValueFor[method] = make([]string, len(fields))
 			copy(copied.PreferHighestValueFor[method], fields)
+		}
+	}
+
+	if c.BlockEvidenceFields != nil {
+		copied.BlockEvidenceFields = make(map[string][]string, len(c.BlockEvidenceFields))
+		for method, fields := range c.BlockEvidenceFields {
+			copied.BlockEvidenceFields[method] = make([]string, len(fields))
+			copy(copied.BlockEvidenceFields[method], fields)
 		}
 	}
 
@@ -2688,6 +2731,12 @@ type NetworkConfig struct {
 	// When {networkId}:{suffix} is itself a valid network id, colons in the
 	// network id are escaped; see CachePartitionKey.
 	CacheKeySuffix string `yaml:"cacheKeySuffix,omitempty" json:"cacheKeySuffix"`
+	// MaxClientBatchSize caps how many requests one client JSON-RPC batch may
+	// address to this network. Unset inherits networkDefaults; unset there or
+	// 0 means no limit. An over-limit batch runs none of its requests.
+	// Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
+	// eRPC itself sends to an upstream.
+	MaxClientBatchSize *int `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
 }
 
 // StaticResponseConfig declares a canned JSON-RPC response for a specific
@@ -2748,18 +2797,19 @@ func (n *NetworkConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 	// If that fails, try the old format with single failsafe object
 	type oldNetworkConfig struct {
-		Architecture      NetworkArchitecture      `yaml:"architecture"`
-		RateLimitBudget   string                   `yaml:"rateLimitBudget,omitempty"`
-		Failsafe          *FailsafeConfig          `yaml:"failsafe,omitempty"`
-		Evm               *EvmNetworkConfig        `yaml:"evm,omitempty"`
-		Svm               *SvmNetworkConfig        `yaml:"svm,omitempty"`
-		SelectionPolicy   *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty"`
-		DirectiveDefaults *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty"`
-		Alias             string                   `yaml:"alias,omitempty"`
-		Methods           *MethodsConfig           `yaml:"methods,omitempty"`
-		StaticResponses   []*StaticResponseConfig  `yaml:"staticResponses,omitempty"`
-		CacheKeySuffix    string                   `yaml:"cacheKeySuffix,omitempty"`
-		Failover          *FailoverConfig          `yaml:"failover,omitempty"`
+		Architecture       NetworkArchitecture      `yaml:"architecture"`
+		RateLimitBudget    string                   `yaml:"rateLimitBudget,omitempty"`
+		Failsafe           *FailsafeConfig          `yaml:"failsafe,omitempty"`
+		Evm                *EvmNetworkConfig        `yaml:"evm,omitempty"`
+		Svm                *SvmNetworkConfig        `yaml:"svm,omitempty"`
+		SelectionPolicy    *SelectionPolicyConfig   `yaml:"selectionPolicy,omitempty"`
+		DirectiveDefaults  *DirectiveDefaultsConfig `yaml:"directiveDefaults,omitempty"`
+		Alias              string                   `yaml:"alias,omitempty"`
+		Methods            *MethodsConfig           `yaml:"methods,omitempty"`
+		StaticResponses    []*StaticResponseConfig  `yaml:"staticResponses,omitempty"`
+		CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty"`
+		Failover           *FailoverConfig          `yaml:"failover,omitempty"`
+		MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty"`
 	}
 
 	var old oldNetworkConfig
@@ -2781,6 +2831,7 @@ func (n *NetworkConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	n.StaticResponses = old.StaticResponses
 	n.CacheKeySuffix = old.CacheKeySuffix
 	n.Failover = old.Failover
+	n.MaxClientBatchSize = old.MaxClientBatchSize
 
 	if old.Failsafe != nil {
 		// Ensure MatchMethod has a default value for backward compatibility
@@ -3079,6 +3130,19 @@ type EvmNetworkConfig struct {
 	// TraceFilterSplitConcurrency caps in-flight sub-requests when a trace_filter
 	// or arbtrace_filter request is split. Zero falls back to 10.
 	TraceFilterSplitConcurrency int `yaml:"traceFilterSplitConcurrency,omitempty" json:"traceFilterSplitConcurrency"`
+	// CallGasCap is the most gas one eth_call may use on this network: eRPC
+	// lowers a larger gas to it, as a node lowers it to its own cap. 0
+	// (default) takes the highest cap that CallGasCapQuorum of the network's
+	// upstreams give (upstreams[].evm.callGasCap, else measured); routing
+	// sends a call to those first. A value above it is a promise fewer
+	// upstreams keep, so it fails sooner when they are down.
+	CallGasCap uint64 `yaml:"callGasCap,omitempty" json:"callGasCap"`
+	// CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+	// an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+	// DefaultServedTipQuorum (2), so one node's large cap is never promised
+	// alone. With fewer upstreams than the quorum, the cap is the one all of
+	// them give.
+	CallGasCapQuorum ServedTipQuorum `yaml:"callGasCapQuorum,omitempty" json:"callGasCapQuorum,omitempty" tstype:"number | 'majority'"`
 	// EnforceBlockAvailability controls whether the network should enforce per-upstream
 	// block availability bounds (upper/lower) for methods by default. Method-level config may override.
 	// When nil or true, enforcement is enabled.
@@ -3214,15 +3278,17 @@ type EvmServedTipConfig struct {
 	GuaranteedFor []string `yaml:"guaranteedFor,omitempty" json:"guaranteedFor,omitempty"`
 
 	// MaxRegressionBlocks is how far below the corroborated LIVE upstream head
-	// (the second-highest live head) the pick may fall before it is treated as
-	// a poisoned ballot rather than as reality. While a pick is below that
-	// bound the network keeps serving its last corroborated pick (in-process,
-	// for at most one minute, then it fails open and serves the pick as
-	// computed). 0 uses DefaultToleratedBlockHeadRollback (1024) — the same
-	// rollback tolerance the state poller and health tracker apply to a
-	// retreating head, so all three layers agree on what counts as a genuine
-	// deep correction. -1 disables the regression guard entirely; no other
-	// negative value is accepted.
+	// (the second-highest live head) the finalized pick may fall before it is
+	// treated as a poisoned ballot rather than as reality. While a pick is
+	// below that bound the network keeps serving its last corroborated pick
+	// (in-process, for at most one minute, then it fails open and serves the
+	// pick as computed). 0 uses DefaultToleratedBlockHeadRollback (1024) - the
+	// same rollback tolerance the state poller and health tracker apply to a
+	// retreating head - widened to twice the lane's typical finality step
+	// (the lower median of its last eight finalized advances), so a chain
+	// that finalizes in larger batches does not hold when one voter lags a
+	// batch. -1 disables the regression guard entirely; no other negative
+	// value is accepted.
 	MaxRegressionBlocks int64 `yaml:"maxRegressionBlocks,omitempty" json:"maxRegressionBlocks,omitempty"`
 
 	// FollowCacheHead lowers the "latest" a network-wide read takes to the
@@ -3798,6 +3864,25 @@ func escapePartitionSegment(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// IsPartitionSegment reports whether s is one partition-key segment as
+// escapePartitionSegment writes it: no bare ':' and no dangling '\'. Connectors
+// that expand the trailing '*' of a CachePartitionKey match it against one
+// segment, so "evm:1:*" reads ref "5" but not suffix "systx" plus ref "5".
+func IsPartitionSegment(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ':':
+			return false
+		case '\\':
+			i++
+			if i == len(s) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c *NetworkConfig) NetworkId() string {

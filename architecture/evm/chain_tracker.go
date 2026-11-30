@@ -2,10 +2,12 @@ package evm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/architecture/evm/integrity"
+	"github.com/erpc/erpc/architecture/evm/logfilter"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
@@ -134,7 +137,15 @@ type ChainTracker struct {
 	waiting      map[[32]byte][]*node // held roots by the parent hash they lack
 	heights      map[uint64][]*node   // held headers per height, oldest first
 	exts         map[*node]*extension // every held root: its walk or fill
-	votes        map[string]*node     // source upstream id -> its vote
+	// nulls are the null rounds upstreams answered, for as long as the
+	// window holds the heights around them (pruneNulls); gaps are the votes
+	// whose held parent sits below the heights a probe asks (probeGap), by
+	// the vote's hash; notGaps are the votes a probe found no gap of null
+	// rounds under, by hash, with their number.
+	nulls   nullRounds
+	gaps    map[[32]byte][]trackerMsg
+	notGaps map[[32]byte]uint64
+	votes   map[string]*node // source upstream id -> its vote
 	// finals is each upstream's newest finalized evidence (finalThrough).
 	finals map[string]finalEvidence
 	// rewindDue holds the voters without a fresh hash vote on the new pins
@@ -157,6 +168,19 @@ type ChainTracker struct {
 	// credit is the clock's sights and hold waits as last published for
 	// routing on other goroutines (HoldsLikely).
 	credit atomic.Pointer[holdCredit]
+	// arrivals is each source voter's highest number the network-wide
+	// tracker took from it (observeDelays); tracker goroutine only.
+	arrivals map[string]arrivalSeen
+	// offShown is the clock offset last set on its gauge (exportOff).
+	offShown float64
+	// steps are the view's last viewSteps per-block steps, the time its Head
+	// took to rise by one block (recordStep); tracker goroutine only.
+	// stepMin publishes their minimum and count (MinStep).
+	steps   []time.Duration
+	stepMin atomic.Pointer[viewStep]
+	// provenAbove is the highest block a by-hash answer or cache sighting
+	// showed (prove): data of it was visible (ProvenAbove).
+	provenAbove atomic.Uint64
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within W of it the clock runs.
 	// edge, while set, is closed once the clock's first fetch after an
@@ -197,6 +221,12 @@ type ChainTracker struct {
 	settleTaken map[string]time.Time
 	demoted     []string
 	forkAt      time.Time
+	// forked is, per voter whose vote is off the pins, the highest number
+	// it shares with the pins: its newest pinned ancestor's, or, for a
+	// branch whose parent is not held, the height below its root. Last
+	// handed to the network: it holds no pinned block above it, so routing
+	// never sends it a read of one first (spec §6.1). Network-wide only.
+	forked map[string]int64
 	// sampled is the view Head last fed to the block time.
 	sampled *chainHeader
 
@@ -258,6 +288,77 @@ type node struct {
 	children []*node
 }
 
+func (n *node) blockNumber() uint64        { return n.h.number }
+func (h *chainHeader) blockNumber() uint64 { return h.number }
+
+// numbered is a held header or its node, by block number.
+type numbered interface{ blockNumber() uint64 }
+
+// position is the one conversion of a block number to its place in run,
+// headers in ascending order whose numbers skip only null rounds (spec
+// §6.5): the index of the first at or above n, and whether it is n. A run
+// without null rounds, the usual one, answers in O(1); one with, by
+// binary search.
+func position[T numbered](run []T, n uint64) (int, bool) {
+	if len(run) == 0 || n <= run[0].blockNumber() {
+		return 0, len(run) > 0 && run[0].blockNumber() == n
+	}
+	if n > run[len(run)-1].blockNumber() {
+		return len(run), false
+	}
+	if d := n - run[0].blockNumber(); d < uint64(len(run)) && run[d].blockNumber() == n {
+		return int(d), true
+	}
+	return slices.BinarySearchFunc(run, n, func(e T, n uint64) int { return cmp.Compare(e.blockNumber(), n) })
+}
+
+// nullRounds are the heights an upstream answered are null rounds, with no
+// block (spec §6.5 rule 1), ascending. A slice once published is never
+// written: the tracker replaces it on each change.
+type nullRounds []uint64
+
+func (nr nullRounds) has(n uint64) bool {
+	_, ok := slices.BinarySearch(nr, n)
+	return ok
+}
+
+// below is the height under n that is no known null round: the number of
+// n's parent when every height between them is one.
+func (nr nullRounds) below(n uint64) uint64 {
+	for n--; n > 0 && nr.has(n); n-- {
+	}
+	return n
+}
+
+// links reports whether p may be h's parent by number: one below it, or
+// lower with every height strictly between a null round. p's own height
+// never matters: a null round one fork's node answered does not stop the
+// block another branch holds there. Without that evidence a header naming
+// a held parent under a number further up stays out (§19 U12).
+func (nr nullRounds) links(p, h *chainHeader) bool {
+	if p.number >= h.number {
+		return false
+	}
+	lo, _ := slices.BinarySearch(nr, p.number+1)
+	hi, _ := slices.BinarySearch(nr, h.number)
+	return uint64(hi-lo) == h.number-p.number-1
+}
+
+// with is nr with n.
+func (nr nullRounds) with(n uint64) nullRounds {
+	i, ok := slices.BinarySearch(nr, n)
+	if ok {
+		return nr
+	}
+	return slices.Insert(slices.Clip(nr), i, n)
+}
+
+// from is nr without the heights below lo.
+func (nr nullRounds) from(lo uint64) nullRounds {
+	i, _ := slices.BinarySearch(nr, lo)
+	return nr[i:]
+}
+
 // feedState is what the tracker publishes after each change, as one
 // pointer: the pins and the lane's view on them, {Head, Firm} (spec §6.5).
 // HTTP reads and every tap read one state, so they never see two views.
@@ -270,11 +371,13 @@ type feedState struct {
 	// firm is the view's Firm: the highest block at or below Head that q
 	// voters hold; 0 while unknown.
 	firm uint64
-	// viewAt is when the view first stood at its Head: how long it has
-	// stood bounds the Head's age from below (LatestRead).
+	// viewAt is when the view first stood at its Head: View.HeadAt and the
+	// view steps (MinStep) read it.
 	viewAt  time.Time
 	changed chan struct{}  // closed once a newer state is published
 	logs    indexer.Cursor // the logs head (spec §1)
+	// nulls are the tracker's null rounds when it published the state.
+	nulls nullRounds
 	// backing is the pins' count of votes, for ReconfirmPin, tap start
 	// and the gRPC stall rule.
 	backing *pinBacking
@@ -295,11 +398,21 @@ func (s *feedState) viewHead() *chainHeader {
 	return s.pins[s.view]
 }
 
-func (s *feedState) pinAt(n uint64) *chainHeader {
-	if len(s.pins) == 0 || n < s.base || n-s.base >= uint64(len(s.pins)) {
-		return nil
+// parentOf is the cursor of the pin at index i's parent: the pin below it,
+// or under the lowest pin the height below it that is no known null
+// round, so a cursor names the parent's real number.
+func (s *feedState) parentOf(i int) indexer.Cursor {
+	if i > 0 {
+		return s.pins[i-1].cursor()
 	}
-	return s.pins[n-s.base]
+	return indexer.Cursor{Number: s.nulls.below(s.pins[0].number), Hash: s.pins[0].parentHash}
+}
+
+func (s *feedState) pinAt(n uint64) *chainHeader {
+	if i, ok := position(s.pins, n); ok {
+		return s.pins[i]
+	}
+	return nil
 }
 
 // pinned is c's header while c is pinned.
@@ -361,6 +474,7 @@ type trackerMsg struct {
 	hdr      *chainHeader // set when the sender already parsed raw
 	at       time.Time    // a source vote's evidence time
 	via      HeaderKind   // how a source vote came: a poll's, a push's, the cache's
+	recv     time.Time    // when a source header reached this instance, before the mailbox
 	held     *heldReceipts
 	done     chan struct{}
 	fn       func()
@@ -517,18 +631,24 @@ func (t *ChainTracker) Wait() {
 func (t *ChainTracker) clear() {
 	t.nodes = make(map[[32]byte]*node)
 	t.waiting = make(map[[32]byte][]*node)
+	t.notGaps = make(map[[32]byte]uint64)
 	t.heights, t.forks = make(map[uint64][]*node), make(map[uint64]struct{})
 	t.odd = make(map[*node]struct{})
 	t.spine.cut(t.spine.len() - 1)
 	t.pinRun, t.badLink = pinRun{}, nil
 	t.exts = make(map[*node]*extension)
+	t.nulls, t.gaps = nil, make(map[[32]byte][]trackerMsg)
 	t.votes = make(map[string]*node)
 	t.finals = make(map[string]finalEvidence)
 	t.rewindDue = nil
 	t.pending = make(map[string]*node)
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
+	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
+	t.steps = nil
+	t.stepMin.Store(nil)
+	t.provenAbove.Store(0)
 	t.readAhead.Store(0)
 	t.readAheadAt.Store(0)
 	t.settle = nil
@@ -588,9 +708,14 @@ func (t *ChainTracker) observeAnswer(upstreamId string, h *chainHeader) {
 }
 
 // observeSource is Observe for a source header intake already parsed,
-// with its evidence time and how it came.
+// with its evidence time and how it came. The network-wide tracker also
+// takes its receipt time, for its arrival delays (observeDelays).
 func (t *ChainTracker) observeSource(upstreamId string, h *chainHeader, at time.Time, via HeaderKind) {
-	t.mb.put(trackerMsg{kind: msgHeader, upstream: upstreamId, vote: voteSource, hdr: h, at: at, via: via})
+	msg := trackerMsg{kind: msgHeader, upstream: upstreamId, vote: voteSource, hdr: h, at: at, via: via}
+	if t.selector == "" {
+		msg.recv = time.Now()
+	}
+	t.mb.put(msg)
 }
 
 // observeFinal takes upstreamId's finalized evidence (finalThrough).
@@ -839,8 +964,14 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// or a held parent, under another number does not hash to what it
 	// names: the held header stands. Held, it would take the real block's
 	// place, and the chain would no longer link through it (a node that
-	// reports its tip's header under a number far ahead, §19 U12).
-	if p := t.nodes[h.parentHash]; p != nil && p.h.number+1 != h.number {
+	// reports its tip's header under a number far ahead, §19 U12). Only
+	// null rounds between them let a parent sit lower; a vote's sender is
+	// asked the heights not known to be (probeGap).
+	if p := t.nodes[h.parentHash]; p != nil && !t.nulls.links(p.h, h) {
+		if msg.vote == voteSource {
+			msg.hdr = h
+			t.probeGap(msg, p.h)
+		}
 		return
 	}
 	nd := t.nodes[h.hash]
@@ -888,7 +1019,11 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 			t.clock.bound(msg.upstream, 0, true)
 		}
 	}
-	t.clock.saw(h.number, now, from, msg.via, t.BlockTime())
+	if t.selector == "" && h.timestamp > 0 {
+		t.observeDelays(msg, h)
+	}
+	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime(), h.timestamp)
+	t.exportOff()
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()
@@ -1085,7 +1220,9 @@ func (t *ChainTracker) vendorTable() *Vendors {
 // whose pace keeps it to one fetch per W. A voter still off W after the
 // first poll loses its number vote and goes last in routing, until its
 // vote is on the branch again. The network reads the demoted set; forkAt
-// is the next poll or demotion.
+// is the next poll or demotion. Routing reads, at once, each off voter's
+// newest pinned ancestor (forked): within W a by-number read of a pinned
+// block above it went to the forked node first and served its branch.
 func (t *ChainTracker) trackForks() {
 	now, w := time.Now(), t.W()
 	for u := range t.offPins {
@@ -1099,6 +1236,7 @@ func (t *ChainTracker) trackForks() {
 		}
 	}
 	var demoted, first, again []string
+	forked := map[string]int64{}
 	t.forkAt = time.Time{}
 	soonest := func(at time.Time) {
 		if !at.IsZero() && (t.forkAt.IsZero() || at.Before(t.forkAt)) {
@@ -1110,6 +1248,11 @@ func (t *ChainTracker) trackForks() {
 			delete(t.offPins, u)
 			delete(t.refreshedAt, u)
 			continue
+		}
+		if b := t.branchOf(nd); b.parent != nil {
+			forked[u] = int64(b.parent.h.number)
+		} else {
+			forked[u] = int64(b.h.number) - 1
 		}
 		since, ok := t.offPins[u]
 		if !ok {
@@ -1130,6 +1273,12 @@ func (t *ChainTracker) trackForks() {
 	}
 	if t.selector != "" {
 		return
+	}
+	if !maps.Equal(forked, t.forked) {
+		t.forked = forked
+		if n, ok := t.network.(interface{ EvmVotesForked(at map[string]int64) }); ok {
+			t.callNetwork("votes-forked", func() { n.EvmVotesForked(forked) })
+		}
 	}
 	if p, ok := t.network.(interface {
 		EvmPollForks(ids []string, pace time.Duration) time.Time
@@ -1175,32 +1324,12 @@ func (t *ChainTracker) hold(h *chainHeader) *node {
 		telemetry.CounterHandle(telemetry.MetricChainTrackerHeaderProofTotal, t.projectId(), t.networkLabel(), proof, reason).Inc()
 	}
 	nd := &node{h: h}
-	if p := t.nodes[h.parentHash]; p != nil && p.h.number+1 == h.number {
+	if p := t.nodes[h.parentHash]; p != nil && t.nulls.links(p.h, h) {
 		nd.parent = p
 		p.children = append(p.children, nd)
 	} else {
 		t.waiting[h.parentHash] = append(t.waiting[h.parentHash], nd)
 		t.exts[nd] = &extension{atBase: h.number == 0}
-	}
-	var kept []*node
-	var walk *extension
-	for _, c := range t.waiting[h.hash] {
-		if c.h.number != h.number+1 {
-			kept = append(kept, c)
-			continue
-		}
-		c.parent = nd
-		nd.children = append(nd.children, c)
-		t.markOdd(c)
-		if e := t.exts[c]; e != nil && e.walk > 0 && !e.atBase && (walk == nil || e.walk > walk.walk) {
-			walk = e
-		}
-		delete(t.exts, c)
-	}
-	if len(kept) > 0 {
-		t.waiting[h.hash] = kept
-	} else {
-		delete(t.waiting, h.hash)
 	}
 	t.nodes[h.hash] = nd
 	t.held.Store(h.hashHex, h)
@@ -1213,15 +1342,53 @@ func (t *ChainTracker) hold(h *chainHeader) *node {
 	if t.maxHeld == nil || h.number > t.maxHeld.number {
 		t.maxHeld = h
 	}
+	t.join(nd)
+	t.capOrphans(h.number, nd)
+	return nd
+}
+
+// join hangs every held root that names nd as parent, and links to it,
+// under nd. A walk of a root that joins goes on from the root of nd's
+// tree.
+func (t *ChainTracker) join(nd *node) {
+	h := nd.h
+	var kept []*node
+	var walk *extension
+	for _, c := range t.waiting[h.hash] {
+		if !t.nulls.links(h, c.h) {
+			kept = append(kept, c)
+			continue
+		}
+		c.parent = nd
+		nd.children = append(nd.children, c)
+		t.markOdd(c)
+		if e := t.exts[c]; e != nil && e.walk > 0 && !e.atBase && (walk == nil || e.walk > walk.walk) {
+			walk = e
+		}
+		delete(t.exts, c)
+		t.treesDirty = true
+	}
+	if len(kept) > 0 {
+		t.waiting[h.hash] = kept
+	} else {
+		delete(t.waiting, h.hash)
+	}
 	if walk != nil {
 		r := t.rootOf(nd)
 		if e := t.exts[r]; e != nil && !e.atBase && !e.capped && r != t.pinRoot() {
 			e.sender, e.walked = walk.sender, true
-			e.walk = max(e.walk, walk.walk-int(h.number+1-r.h.number))
+			// The walk's credit is in blocks: those from r up to the root
+			// that joined, null rounds not counted.
+			blocks := 1
+			for x := nd; x != r && x != nil; x = x.parent {
+				blocks++
+			}
+			e.walk = max(e.walk, walk.walk-blocks)
+			if e.ahead == nil {
+				e.ahead = walk.ahead
+			}
 		}
 	}
-	t.capOrphans(h.number, nd)
-	return nd
 }
 
 // markOdd records n in odd when its timestamp is 0 or older than its
@@ -1355,14 +1522,7 @@ func (t *ChainTracker) rootOf(n *node) *node {
 }
 
 func (t *ChainTracker) pinned(n *node) bool {
-	if len(t.pins) == 0 {
-		return false
-	}
-	base := t.pins[0].h.number
-	if n.h.number < base || n.h.number-base >= uint64(len(t.pins)) {
-		return false
-	}
-	return t.pins[n.h.number-base] == n
+	return t.pinNode(n.h.number) == n
 }
 
 // voter is one counted vote: who cast it and for which held header.
@@ -1438,10 +1598,10 @@ func (t *ChainTracker) stands(k roundKey) bool {
 
 // pinNode is the pin at height n, nil when none is.
 func (t *ChainTracker) pinNode(n uint64) *node {
-	if len(t.pins) == 0 || n < t.pins[0].h.number || n-t.pins[0].h.number >= uint64(len(t.pins)) {
-		return nil
+	if i, ok := position(t.pins, n); ok {
+		return t.pins[i]
 	}
-	return t.pins[n-t.pins[0].h.number]
+	return nil
 }
 
 // branchOf is the first block of nd's branch off the pins: its oldest
@@ -1687,7 +1847,7 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 		for _, i := range counts.reach {
 			reached = max(reached, i)
 		}
-		if pinned := int(t.pins[0].h.number) - int(spine[0].h.number); reached+1 < pinned {
+		if pinned, _ := position(spine, t.pins[0].h.number); reached+1 < pinned {
 			run = reached
 		}
 		for n := range t.forks {
@@ -1709,7 +1869,8 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 		if i, ok := spineIndex(spine, cur); ok && i < run {
 			j := run
 			if k, _ := slices.BinarySearch(forks, cur.h.number+1); k < len(forks) {
-				j = min(j, int(forks[k]-1-spine[0].h.number))
+				fork, _ := position(spine, forks[k])
+				j = min(j, fork-1)
 			}
 			if j > i {
 				if onSpine {
@@ -1779,7 +1940,7 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 // node's count is the votes that reach the spine at or above it, so the
 // count costs what the votes sit off the spine, not the window's depth.
 type voteCounts struct {
-	spine []*node // root first; consecutive numbers
+	spine []*node // root first
 	reach []int   // per vote that reaches the spine, the index it reaches
 	off   map[*node]int
 	roots map[*node]struct{} // the roots of the trees holding a vote
@@ -1799,16 +1960,10 @@ func (c *voteCounts) of(n *node) int {
 	return k
 }
 
-// spineIndex is n's index in ns, consecutive headers root first.
+// spineIndex is n's index in ns, headers root first.
 func spineIndex(ns []*node, n *node) (int, bool) {
-	if len(ns) == 0 || n.h.number < ns[0].h.number {
-		return 0, false
-	}
-	i := n.h.number - ns[0].h.number
-	if i >= uint64(len(ns)) || ns[i] != n {
-		return 0, false
-	}
-	return int(i), true
+	i, ok := position(ns, n.h.number)
+	return i, ok && ns[i] == n
 }
 
 // spine is the head pin's ancestors, root first, kept across updates in
@@ -2011,8 +2166,8 @@ func (t *ChainTracker) moveOf(old []*chainHeader, path []*node) move {
 	}
 	base := path[0].h.number
 	pathAt := func(n uint64) *chainHeader {
-		if n >= base && n-base < uint64(len(path)) {
-			return path[n-base].h
+		if i, ok := position(path, n); ok {
+			return path[i].h
 		}
 		return nil
 	}
@@ -2129,7 +2284,7 @@ type unlinkedPin struct {
 }
 
 // finalThrough is the number of the highest final pin of hs, pins oldest
-// first at consecutive numbers, 0 while none is (spec §6.5): at most fin,
+// first, 0 while none is (spec §6.5): at most fin,
 // and covered by a voter's finalized evidence on this instance. A header
 // its finalized poll answered covers the pins at and below it while hs
 // holds that header; a derived finalized number covers the pins at and
@@ -2139,10 +2294,8 @@ func (t *ChainTracker) finalThrough(hs []*chainHeader, fin int64) (through uint6
 		return 0
 	}
 	holds := func(ev finalEvidence) bool {
-		if len(hs) == 0 || ev.number < hs[0].number || ev.number-hs[0].number >= uint64(len(hs)) {
-			return false
-		}
-		return hs[ev.number-hs[0].number].hash == ev.hash
+		i, ok := position(hs, ev.number)
+		return ok && hs[i].hash == ev.hash
 	}
 	for u, ev := range t.finals {
 		if !t.voters.all && !slices.Contains(t.voters.Voters, u) {
@@ -2344,10 +2497,11 @@ func (t *ChainTracker) evict() {
 		}
 	}
 	t.evictReceipts()
+	t.pruneNulls()
 }
 
 func (t *ChainTracker) newFeedState(pins []*node) *feedState {
-	s := &feedState{pins: t.pinHeaders(pins), changed: make(chan struct{})}
+	s := &feedState{pins: t.pinHeaders(pins), changed: make(chan struct{}), nulls: t.nulls}
 	if len(s.pins) > 0 {
 		s.base = s.pins[0].number
 	}
@@ -2371,16 +2525,16 @@ func (t *ChainTracker) pinHeaders(pins []*node) []*chainHeader {
 		return []*chainHeader{}
 	}
 	r := &t.pinRun
-	base, top := pins[0].h.number, pins[len(pins)-1].h.number
 	if r.n > 0 {
 		last := r.buf[r.off : r.off+r.n]
-		lb, lt := last[0].number, last[r.n-1].number
 		// One shared header makes every height below it, down to the
 		// lower base, one chain in both.
-		m := min(top, lt)
-		start := r.off + int(base) - int(lb)
+		m := min(pins[len(pins)-1].h.number, last[r.n-1].number)
+		i, inPins := position(pins, m)
+		j, inLast := position(last, m)
+		start := r.off + j - i
 		end := start + len(pins)
-		if m >= max(base, lb) && pins[m-base].h == last[m-lb] &&
+		if inPins && inLast && pins[i].h == last[j] &&
 			(start >= r.off || start >= 0 && r.off == r.lo) &&
 			(end <= r.off+r.n || end <= len(r.buf) && r.off+r.n == r.hi) {
 			for i := start; i < r.off; i++ {
@@ -2419,7 +2573,8 @@ func (t *ChainTracker) stamp(s *feedState) {
 	stampRun(s.pins[:s.view+1], now, func(*chainHeader) bool { return false }, func(h *chainHeader) *atomic.Int64 { return &h.confirmedAt })
 	if l := s.pinAt(s.logs.Number); l != nil && l.hash == s.logs.Hash {
 		hole := func(h *chainHeader) bool { return t.feedNeeds(h) && t.heldReceiptsOf(h.hash) == nil }
-		stampRun(s.pins[:l.number-s.base+1], now, hole, func(h *chainHeader) *atomic.Int64 { return &h.logsAt })
+		i, _ := position(s.pins, l.number)
+		stampRun(s.pins[:i+1], now, hole, func(h *chainHeader) *atomic.Int64 { return &h.logsAt })
 	}
 }
 
@@ -2488,8 +2643,10 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 				bad = j + 1
 			}
 		}
-		if p := t.badLink; bad == 0 && p != nil && s.pinAt(p.number) == p && p.number > s.base && unlinked(int(p.number-s.base)) {
-			bad = int(p.number - s.base)
+		if p := t.badLink; bad == 0 && p != nil {
+			if i, ok := position(s.pins, p.number); ok && i > 0 && s.pins[i] == p && unlinked(i) {
+				bad = i
+			}
 		}
 		t.badLink = nil
 		if bad > 0 {
@@ -2511,6 +2668,9 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 	}
 	if h != nil {
 		telemetry.GaugeHandle(telemetry.MetricHeadFirmLagBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(float64(h.number - min(s.firm, h.number)))
+	}
+	if h != nil && prev != nil && h.number > prev.number {
+		t.recordStep(s.viewAt.Sub(old.viewAt) / time.Duration(h.number-prev.number))
 	}
 	if h != nil && h != prev {
 		if seen := t.clock.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
@@ -2557,6 +2717,85 @@ func (t *ChainTracker) laneLabel() string {
 	return t.group
 }
 
+// arrivalSeen is a source voter's highest number the network-wide tracker
+// took from it, the send of its latest fetch at that number (at, zero when
+// only pushes brought it), which bounds when the voter lacked the next
+// block, and the averages of both arrival bounds (ok once sampled).
+type arrivalSeen struct {
+	top           uint64
+	at            time.Time
+	hit, miss     time.Duration
+	hitOk, missOk bool
+}
+
+// arrivalEMA folds sample d into average avg at the weight of one block in
+// 8, as the clock's round trips (sampleRTT); the first sample is the
+// average.
+func arrivalEMA(avg time.Duration, ok bool, d time.Duration) time.Duration {
+	if !ok {
+		return d
+	}
+	return avg + (d-avg)/8
+}
+
+// observeDelays records, for a source header on the network-wide tracker
+// only (lanes see the same headers), how long after its timestamp it
+// reached this instance (msg.recv, before the mailbox; whole-second
+// timestamps read up to 1 s high on chains faster than 1 s):
+//   - erpc_head_sight_delay_seconds, once per number above the top sight,
+//     by the channel that brought it;
+//   - erpc_head_arrival_delay_seconds, each source voter's average over the
+//     numbers it rises to: hit, its first answer that held h (an upper
+//     bound for a fetch); miss, the send of its last fetch below h (a lower
+//     bound). Its first answer bounds nothing. A gauge, not a histogram:
+//     one series per voter and bound.
+func (t *ChainTracker) observeDelays(msg trackerMsg, h *chainHeader) {
+	if msg.vote != voteSource || msg.via == HeaderHeld || msg.recv.IsZero() {
+		return
+	}
+	ts := time.Unix(int64(h.timestamp), 0)
+	recv := max(msg.recv.Sub(ts), 0)
+	project, network := t.projectId(), t.networkLabel()
+	if top := t.clock.top(); top > 0 && h.number > top {
+		telemetry.ObserverHandle(telemetry.MetricHeadSightDelaySeconds, project, network, msg.via.label()).Observe(recv.Seconds())
+	}
+	a, ok := t.arrivals[msg.upstream]
+	if ok && h.number < a.top {
+		return
+	}
+	next := a
+	if !msg.via.pushed() {
+		next.at = msg.at
+	} else if !ok || h.number > a.top {
+		next.at = time.Time{}
+	}
+	if ok && h.number > a.top {
+		next.hit, next.hitOk = arrivalEMA(a.hit, a.hitOk, recv), true
+		telemetry.GaugeHandle(telemetry.MetricHeadArrivalDelaySeconds, project, network, msg.upstream, "hit").Set(next.hit.Seconds())
+		if a.at.After(ts) {
+			next.miss, next.missOk = arrivalEMA(a.miss, a.missOk, a.at.Sub(ts)), true
+			telemetry.GaugeHandle(telemetry.MetricHeadArrivalDelaySeconds, project, network, msg.upstream, "miss").Set(next.miss.Seconds())
+		}
+	}
+	next.top = h.number
+	t.arrivals[msg.upstream] = next
+}
+
+// exportOff sets erpc_head_clock_offset_blocks to the clock's offset when
+// it moved: where the ladder's last rung aims, in block times after the
+// predicted sight (headClock.off); on a slot chain, where its probe aims
+// after the slot's timestamp (headClock.aim).
+func (t *ChainTracker) exportOff() {
+	off := t.clock.off
+	if t.clock.arrival {
+		off = float64(t.clock.aim) / float64(t.sampledBlockTime())
+	}
+	if off != t.offShown {
+		t.offShown = off
+		telemetry.GaugeHandle(telemetry.MetricHeadClockOffsetBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(off)
+	}
+}
+
 // sampleView hands each new view Head of the network-wide tracker to the
 // network: its block time (spec §6.7) takes only headers the view reached,
 // so a lagging or bogus source header never is a sample, and the lag
@@ -2578,7 +2817,8 @@ func (t *ChainTracker) sampleView(s *feedState) {
 // how many pins, from the lowest, no counted vote disputes; and the lane's
 // number facts the view reads with them.
 type pinBacking struct {
-	base  uint64
+	// pins are the headers of the pins it counts, its indexes theirs.
+	pins  []*chainHeader
 	backs []pinBack // by index, ascending
 	// need is q.Of(hash voters); voters is how many hash voters there are;
 	// vendors is how many vendors the network's upstreams name.
@@ -2619,12 +2859,24 @@ func (b *pinBacking) head() int {
 	}
 	i := min(b.served, b.undisputed-1)
 	if b.guarantee > 0 {
-		if uint64(b.guarantee) < b.base {
+		g, at := position(b.pins, uint64(b.guarantee))
+		if !at {
+			g--
+		}
+		if g < 0 {
 			return -1
 		}
-		i = min(i, int(uint64(b.guarantee)-b.base))
+		i = min(i, g)
 	}
 	return i
+}
+
+// base is the number of the lowest pin, 0 while none is.
+func (b *pinBacking) base() uint64 {
+	if len(b.pins) == 0 {
+		return 0
+	}
+	return b.pins[0].number
 }
 
 // firm is the view's Firm for a Head at index head: the highest block at
@@ -2634,10 +2886,10 @@ func (b *pinBacking) firm(head int) uint64 {
 	if head < 0 {
 		return 0
 	}
-	top := b.base + uint64(head)
+	top := b.pins[head].number
 	var firm uint64
 	if need := max(b.need, 1); len(b.backs) >= need {
-		firm = b.base + uint64(b.backs[len(b.backs)-need].i)
+		firm = b.pins[b.backs[len(b.backs)-need].i].number
 	}
 	if b.holders > 0 {
 		firm = max(firm, uint64(b.holders))
@@ -2648,10 +2900,11 @@ func (b *pinBacking) firm(head int) uint64 {
 // confirms reports whether the pin at n is PinFresh (spec §6.5): backed by
 // q counted votes and the evidence quorum of vendors, and undisputed.
 func (b *pinBacking) confirms(n uint64) bool {
-	if n < b.base || n-b.base >= uint64(b.undisputed) {
+	i, ok := position(b.pins, n)
+	if !ok || i >= b.undisputed {
 		return false
 	}
-	backs := b.backs[b.atLeast(int(n-b.base)):]
+	backs := b.backs[b.atLeast(i):]
 	if len(backs) < max(b.need, 1) {
 		return false
 	}
@@ -2667,7 +2920,7 @@ func (b *pinBacking) confirms(n uint64) bool {
 // same reports whether b and o count the same votes, hash voters and lane
 // numbers over the same pins.
 func (b *pinBacking) same(o *pinBacking) bool {
-	return o != nil && b.base == o.base && b.need == o.need && b.voters == o.voters && b.vendors == o.vendors &&
+	return o != nil && b.base() == o.base() && b.need == o.need && b.voters == o.voters && b.vendors == o.vendors &&
 		b.holders == o.holders && b.guarantee == o.guarantee && b.undisputed == o.undisputed && b.served == o.served && slices.Equal(b.backs, o.backs)
 }
 
@@ -2679,22 +2932,22 @@ func (b *pinBacking) same(o *pinBacking) bool {
 // below that point: the fork choice weighed those votes, and a lone
 // minority vote never holds back the block a majority backs (rule 2); a
 // branch it may yet win stays disputed (rule 1).
-func (t *ChainTracker) backingOf(path []*node) *pinBacking {
+func (t *ChainTracker) backingOf(path []*node, pins []*chainHeader) *pinBacking {
 	vt := t.vendorTable()
-	b := &pinBacking{need: t.voters.Need, voters: len(t.voters.Hash), vendors: vt.Distinct, holders: t.voters.Holders, guarantee: t.voters.Guarantee}
+	b := &pinBacking{pins: pins, need: t.voters.Need, voters: len(t.voters.Hash), vendors: vt.Distinct, holders: t.voters.Holders, guarantee: t.voters.Guarantee}
 	if t.voters.all {
 		b.voters = 1
 	}
 	if len(path) == 0 {
 		return b
 	}
-	base, head := path[0].h.number, len(path)-1
-	b.base, b.undisputed = base, len(path)
+	head := len(path) - 1
+	b.undisputed = len(path)
 	// pinUnder is the index of the highest pin n descends from; -1 none.
 	pinUnder := func(n *node) int {
-		for a := n; a != nil && a.h.number >= base; a = a.parent {
-			if d := a.h.number - base; d < uint64(len(path)) && path[d] == a {
-				return int(d)
+		for a := n; a != nil && a.h.number >= path[0].h.number; a = a.parent {
+			if i, ok := position(path, a.h.number); ok && path[i] == a {
+				return i
 			}
 		}
 		return -1
@@ -2768,11 +3021,13 @@ func (t *ChainTracker) backingOf(path []*node) *pinBacking {
 // and within the guarantee, so only a pins move or a guarantee lowers it;
 // Firm is the highest block at or below Head that q voters hold.
 func (t *ChainTracker) setView(s *feedState, path []*node) {
-	b := t.backingOf(path)
+	b := t.backingOf(path, s.pins)
 	s.backing, s.view = b, b.head()
 	prev := t.state.Load()
-	if ph := prev.viewHead(); ph != nil && s.pinAt(ph.number) == ph && (b.guarantee <= 0 || ph.number <= uint64(b.guarantee)) {
-		s.view = max(s.view, int(ph.number-s.base))
+	if ph := prev.viewHead(); ph != nil && (b.guarantee <= 0 || ph.number <= uint64(b.guarantee)) {
+		if i, ok := position(s.pins, ph.number); ok && s.pins[i] == ph {
+			s.view = max(s.view, i)
+		}
 	}
 	s.firm = b.firm(s.view)
 	if h := s.viewHead(); h != nil && h == prev.viewHead() {
@@ -2867,7 +3122,7 @@ func (t *ChainTracker) gateSend() {
 	if len(pub.pins) == 0 {
 		return
 	}
-	s := &feedState{base: pub.base, pins: pub.pins, changed: pub.changed}
+	s := &feedState{base: pub.base, pins: pub.pins, changed: pub.changed, nulls: t.nulls}
 	t.setView(s, t.pins)
 	if s.view == pub.view && s.firm == pub.firm && s.backing.same(pub.backing) {
 		return
@@ -3009,7 +3264,7 @@ func (t *ChainTracker) nextHead(ctx context.Context, prev, known *chainHeader, c
 		case h.number == 0:
 			return h.cursor(), nil
 		}
-		return indexer.Cursor{Number: h.number - 1, Hash: h.parentHash}, nil
+		return s.parentOf(s.view), nil
 	}
 }
 
@@ -3187,11 +3442,11 @@ func (t *ChainTracker) readAt(s *feedState, tr *treeState, c indexer.Cursor, rr 
 	if head == nil {
 		return indexer.Batch{}, readWaitPins, nil
 	}
-	if p := s.pinAt(c.Number); p != nil && p.hash == c.Hash {
-		return t.applied(s, c.Number+1, rr), readWaitPins, nil
+	if i, ok := position(s.pins, c.Number); ok && s.pins[i].hash == c.Hash {
+		return t.applied(s, i+1, rr), readWaitPins, nil
 	}
-	if c.Number+1 == s.base && s.pins[0].parentHash == c.Hash {
-		return t.applied(s, s.base, rr), readWaitPins, nil
+	if c.Number < s.base && s.pins[0].parentHash == c.Hash {
+		return t.applied(s, 0, rr), readWaitPins, nil
 	}
 	held := t.heldHeader(c.Hash)
 	if held != nil && held.number != c.Number {
@@ -3216,37 +3471,29 @@ func (t *ChainTracker) readAt(s *feedState, tr *treeState, c indexer.Cursor, rr 
 	return indexer.Batch{}, readFetch, nil
 }
 
-// applied is the pins from number from to the view's Head, at most
+// applied is the pins from index from to the view's Head, at most
 // reorgWindow of them, ending before the first block whose receipts the tap
-// needs and lacks; empty while from is above the Head. from is at least
-// the lowest pin. A block is deliverable to a logs tap no sooner than the
-// blocks before it whose receipts the tap needs: a hole the tap waited on
-// carries its Read's stamp to every block after it, here up to reorgWindow
-// back and through the batch, while a tap that needs no hole measures from
-// the stamps alone.
-func (t *ChainTracker) applied(s *feedState, from uint64, rr *readReceipts) indexer.Batch {
-	head := s.viewHead()
-	if head == nil || from > head.number {
+// needs and lacks; empty while from is above the Head. A block is
+// deliverable to a logs tap no sooner than the blocks before it whose
+// receipts the tap needs: a hole the tap waited on carries its Read's
+// stamp to every block after it, here up to reorgWindow back and through
+// the batch, while a tap that needs no hole measures from the stamps
+// alone.
+func (t *ChainTracker) applied(s *feedState, from int, rr *readReceipts) indexer.Batch {
+	if s.viewHead() == nil || from > s.view {
 		return indexer.Batch{}
 	}
 	logs := rr.o.MayMatch != nil
 	var prev time.Time
-	for n := from - 1; logs && n+uint64(t.window) >= from; n-- {
-		c := s.pinAt(n)
-		if c == nil {
-			break
-		}
+	for i := from - 1; logs && i >= max(0, from-t.window); i-- {
+		c := s.pins[i]
 		if at := c.logsAt.Load(); at != 0 && time.Unix(0, at).After(prev) && t.tapNeeds(rr.o, c) {
 			prev = time.Unix(0, at)
 		}
-		if n == 0 {
-			break
-		}
 	}
-	last := min(head.number, from+uint64(t.window)-1)
+	last := min(s.view, from+t.window-1)
 	b := indexer.Batch{Applied: make([]indexer.Block, 0, last-from+1)}
-	for n := from; n <= last; n++ {
-		p := s.pinAt(n)
+	for _, p := range s.pins[from : last+1] {
 		blk := p.block()
 		if rr.lacks(t, p, &blk) {
 			if len(b.Applied) == 0 {
@@ -3286,24 +3533,28 @@ func (t *ChainTracker) applied(s *feedState, from uint64, rr *readReceipts) inde
 // no receipts of the branch (spec §10.1).
 func (t *ChainTracker) revert(s *feedState, tr *treeState, h *chainHeader, rr *readReceipts) (indexer.Batch, readStep, error) {
 	var branch []*chainHeader
-	var from uint64
+	var from int
 	for x := h; ; {
 		branch = append(branch, x)
-		p := s.pinAt(x.number - 1)
-		if x.number == s.base && x.parentHash == s.pins[0].parentHash {
-			from = s.base
+		if x.parentHash == s.pins[0].parentHash {
+			from = 0
 			break
 		}
 		if x.number == 0 {
 			return t.unlinked(tr, x)
 		}
-		if p != nil && p.hash == x.parentHash {
-			from = p.number + 1
-			break
-		}
 		parent := t.heldHeader(x.parentHash)
-		if parent == nil || parent.number+1 != x.number {
+		if parent == nil {
+			if p := s.pinAt(s.nulls.below(x.number)); p != nil && p.hash == x.parentHash {
+				parent = p
+			}
+		}
+		if parent == nil || !s.nulls.links(parent, x) {
 			return t.unlinked(tr, x)
+		}
+		if i, ok := position(s.pins, parent.number); ok && s.pins[i].hash == parent.hash {
+			from = i + 1
+			break
 		}
 		x = parent
 	}
@@ -3501,6 +3752,14 @@ func (v View) Head() (head indexer.Cursor, ok bool) {
 	return indexer.Cursor{}, false
 }
 
+// HeadAt is when the view first stood at its Head; zero while it has none.
+func (v View) HeadAt() time.Time {
+	if v.s.viewHead() == nil {
+		return time.Time{}
+	}
+	return v.s.viewAt
+}
+
 // Firm is the view's Firm, 0 while unknown; at most Head.
 func (v View) Firm() uint64 { return v.s.firm }
 
@@ -3509,7 +3768,7 @@ func (v View) Firm() uint64 { return v.s.firm }
 // number alone (spec §6.5); ok false otherwise.
 func (v View) Capped() (n uint64, ok bool) {
 	b := v.s.backing
-	if b == nil || b.guarantee <= 0 || uint64(b.guarantee) >= b.base || b.served < 0 {
+	if b == nil || b.guarantee <= 0 || uint64(b.guarantee) >= b.base() || b.served < 0 {
 		return 0, false
 	}
 	return uint64(b.guarantee), true
@@ -3517,6 +3776,15 @@ func (v View) Capped() (n uint64, ok bool) {
 
 // Pinned reports whether c is pinned in the view's pins.
 func (v View) Pinned(c indexer.Cursor) bool { return v.s.pinned(c) != nil }
+
+// Block is the highest height at or below n that is no null round the
+// view knows of: the number a tag resolves to (spec §6.5 View).
+func (v View) Block(n uint64) uint64 {
+	if v.s.nulls.has(n) {
+		return v.s.nulls.below(n)
+	}
+	return n
+}
 
 // PinAt is the view's pin at height n; ok false while none is.
 func (v View) PinAt(n uint64) (indexer.Cursor, bool) {
@@ -3549,6 +3817,38 @@ func (t *ChainTracker) ReachedAt(n uint64) time.Time {
 	}
 	return t.reached[i].at
 }
+
+// viewSteps is how many of the view's per-block steps MinStep keeps.
+const viewSteps = 64
+
+type viewStep struct {
+	min time.Duration
+	n   int
+}
+
+// recordStep keeps step, the time the view's Head took per block it rose,
+// among the last viewSteps, and publishes their minimum (MinStep).
+func (t *ChainTracker) recordStep(step time.Duration) {
+	if t.steps = append(t.steps, step); len(t.steps) > viewSteps {
+		t.steps = t.steps[len(t.steps)-viewSteps:]
+	}
+	t.stepMin.Store(&viewStep{min: slices.Min(t.steps), n: len(t.steps)})
+}
+
+// MinStep is the shortest per-block step of the view's Head over its last
+// viewSteps rises, and how many steps it saw; 0, 0 before the first: the
+// next block can come no sooner than recent blocks came.
+func (t *ChainTracker) MinStep() (time.Duration, int) {
+	if s := t.stepMin.Load(); s != nil {
+		return s.min, s.n
+	}
+	return 0, 0
+}
+
+// ProvenAbove is the highest block a by-hash answer or cache sighting
+// showed (Proven, Sighted), 0 before one: data of a block above the view
+// can be visible before the block reaches it (a preconfirmation).
+func (t *ChainTracker) ProvenAbove() uint64 { return t.provenAbove.Load() }
 
 // Tip returns the head now, without waiting.
 func (t *ChainTracker) Tip() (indexer.Cursor, bool) {
@@ -3583,12 +3883,18 @@ func (t *ChainTracker) ReorgWindow() int { return t.window }
 // poller's debounce reads too); health.ColdBlockTime until the first
 // sample, 2 timestamp changes after the first observed header (spec §6.7).
 func (t *ChainTracker) BlockTime() time.Duration {
-	if n, ok := t.network.(interface{ EvmBlockTime() time.Duration }); ok {
-		if bt := n.EvmBlockTime(); bt > 0 {
-			return bt
-		}
+	if bt := t.sampledBlockTime(); bt > 0 {
+		return bt
 	}
 	return health.ColdBlockTime
+}
+
+// sampledBlockTime is the network's block time, 0 before its first sample.
+func (t *ChainTracker) sampledBlockTime() time.Duration {
+	if n, ok := t.network.(interface{ EvmBlockTime() time.Duration }); ok {
+		return n.EvmBlockTime()
+	}
+	return 0
 }
 
 // W is the freshness window (health.FreshnessWindow, spec §1). Hash
@@ -3657,6 +3963,110 @@ func (t *ChainTracker) HeaderAt(number int64) (*integrity.Header, bool) {
 		return p.parsed, true
 	}
 	return nil, false
+}
+
+// LogsVerdict is the logs gate's verdict on a range (LogsMayExist).
+type LogsVerdict uint8
+
+const (
+	LogsUnheld LogsVerdict = iota // the range is below the pins, or none is held, or no header has the hash: none judges it
+	LogsNone                      // every pinned block of the range proves no log matches
+	LogsMaybe                     // a block of the range may hold a matching log
+	LogsOld                       // its block reached the view head w or more ago: not judged
+)
+
+// LogsMayExist is the logs gate (spec §6.4 logs gate) for an empty
+// eth_getLogs answer of f over [from, to]: LogsOld when the pin at to
+// reached the view head w or more ago (settled); else LogsMaybe when the
+// range reaches above the pins (no header shows that block yet) or a
+// pinned header there does not prove that none of its logs match
+// (provesNoLogs); LogsNone when every pinned block of the range proves
+// it. Held data only: it fetches nothing and locks nothing; a verdict
+// bloom trust decides makes a trust check due, off the caller's path.
+func (t *ChainTracker) LogsMayExist(f *logfilter.LogsFilter, from, to int64, w time.Duration) LogsVerdict {
+	s := t.state.Load()
+	if len(s.pins) == 0 || to < int64(s.base) {
+		return LogsUnheld
+	}
+	if to > int64(s.head().number) {
+		return LogsMaybe
+	}
+	// A null round at to holds no block: the pin below it ends the range.
+	hi, at := position(s.pins, uint64(to))
+	if !at {
+		hi--
+	}
+	if settled(s.pins[hi], w) {
+		return LogsOld
+	}
+	lo, _ := position(s.pins, uint64(max(from, 0)))
+	lo = min(lo, hi+1)
+	for _, p := range slices.Backward(s.pins[lo : hi+1]) {
+		if !t.provesNoLogs(p, f.MayMatch) {
+			return LogsMaybe
+		}
+	}
+	return LogsNone
+}
+
+// LogsMayExistAt is LogsMayExist for upstream's empty eth_getLogs answer
+// of f by block hash: the header's number, with LogsOld when it reached
+// the view head w or more ago, LogsNone when its bloom proves no log
+// matches, else LogsMaybe. A held header (pinned or not, HeaderByHash) is
+// judged in memory. Any other is looked up once by hash, cache first, from
+// upstream alone, since its empty answer claims the block: then it is old
+// when the pin at its height, or the lowest pin above it, reached the view
+// head w or more ago. A lookup that finds none (a load balancer's block
+// readers can trail the tag its log reads follow) gives LogsMaybe at the
+// block after the head: a hash no tracker holds yet is most likely the
+// newest block. LogsUnheld only with no pin at all.
+func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilter, hash, upstream string, w time.Duration) (int64, LogsVerdict) {
+	key, ok := hashKey(hash)
+	if !ok {
+		return 0, LogsUnheld
+	}
+	var ch *chainHeader
+	if h, ok := t.held.Load(key); ok {
+		ch = h.(*chainHeader)
+		if settled(ch, w) {
+			return int64(ch.number), LogsOld
+		}
+	} else {
+		spec := t.headerSpec(classHead, "eth_getBlockByHash", key, upstream, true)
+		spec.kind = "logs_hash"
+		res := t.fetch.fetch(ctx, t, spec)
+		s := t.state.Load()
+		ch, _ = res.val.(*chainHeader)
+		number := int64(-1)
+		if ch != nil {
+			number = int64(ch.number)
+		}
+		t.emitAuxFetch("logs_hash", "eth_getBlockByHash", number, res)
+		if ch == nil {
+			if len(s.pins) == 0 {
+				return 0, LogsUnheld
+			}
+			return int64(s.head().number) + 1, LogsMaybe
+		}
+		if len(s.pins) > 0 && ch.number <= s.head().number {
+			if i, _ := position(s.pins, ch.number); settled(s.pins[i], w) {
+				return int64(ch.number), LogsOld
+			}
+		}
+	}
+	if t.provesNoLogs(ch, f.MayMatch) {
+		return int64(ch.number), LogsNone
+	}
+	return int64(ch.number), LogsMaybe
+}
+
+// settled reports whether h, as a pin, reached the view head w or more
+// ago (its confirmed stamp): a log index that trails its own head lags it
+// by less than W. A header with no stamp (unpinned, or not yet stamped)
+// counts as new.
+func settled(h *chainHeader, w time.Duration) bool {
+	at := h.confirmedAt.Load()
+	return at != 0 && time.Now().UnixNano()-at >= int64(w)
 }
 
 // HeaderByHash is a held header by hash, pinned or not. It never fetches.
@@ -3767,7 +4177,7 @@ func (t *ChainTracker) ReconfirmPin(ctx context.Context, number int64) (string, 
 		}
 		return "", integrity.PinUnverifiable
 	}
-	if s.backing.confirms(n) || outcome == settleDecided && n-s.base < uint64(s.backing.undisputed) {
+	if i, _ := position(s.pins, n); s.backing.confirms(n) || outcome == settleDecided && i < s.backing.undisputed {
 		return p.hashHex, integrity.PinFresh
 	}
 	return p.hashHex, integrity.PinRateLimited
@@ -4021,6 +4431,26 @@ func (t *ChainTracker) emitAux(kind, method, finality string, ok bool) {
 	).Inc()
 }
 
+// CountAux records an auxiliary request a caller outside the tracker sent
+// for block number of t's lane (the logs gate's probe legs), as emitAux.
+// Nil-safe.
+func (t *ChainTracker) CountAux(kind, method string, number int64, ok bool) {
+	if t == nil || t.network == nil {
+		return
+	}
+	t.emitAux(kind, method, t.finalityLabel(number), ok)
+}
+
+// emitAuxFetch records res, a fetch of block number for an auxiliary
+// kind, as emitAux, when it reached an upstream: a cache answer or a
+// backed-off key sent none.
+func (t *ChainTracker) emitAuxFetch(kind, method string, number int64, res fetchResult) {
+	if errors.Is(res.err, errFetchBackoff) || res.err == nil && res.upstream == "" {
+		return
+	}
+	t.emitAux(kind, method, t.finalityLabel(number), res.err == nil)
+}
+
 // projectId / networkLabel are nil-safe metric label helpers.
 func (t *ChainTracker) projectId() string {
 	if t.network == nil {
@@ -4127,14 +4557,15 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
-// HasVerifiedEmptyTraceBlock reports whether the pinned header at the
-// request's block proves it has no transactions and used no gas: its hash
-// recomputes, its transactionsRoot is the empty-trie root and its gasUsed
-// is 0. Header fields alone prove it, since source headers carry no
-// transactions, but only fields the hash commits to; a chain whose profile
-// turns transactionsRootRecompute off may leave system transactions out of
-// the root, so it proves nothing there. It never fetches.
-func HasVerifiedEmptyTraceBlock(req *common.NormalizedRequest) bool {
+// HasVerifiedEmptyBlock reports whether the pinned header at the request's
+// block proves it has no transactions and used no gas, so its receipts and
+// traces are empty: its hash recomputes, its transactionsRoot is the
+// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
+// source headers carry no transactions, but only fields the hash commits
+// to; a chain whose profile turns transactionsRootRecompute off may leave
+// system transactions out of the root, so it proves nothing there. It never
+// fetches.
+func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
 	}
@@ -4321,8 +4752,9 @@ func seedLane(ctx context.Context, wide, t *ChainTracker) {
 	}
 }
 
-// ClientRequested starts n's state probes and an integrity follow tap per
-// tracker at the network's first client request, as main started its
+// ClientRequested starts n's state probes, when integrity turns
+// stateProbe on, and an integrity follow tap per tracker, when it turns
+// follow on, at the network's first client request, as main started its
 // follower and prober, and keeps them on (spec §6.11 Probe, §13): an idle
 // network sends no follow Asks and no probes, and its trackers serve no
 // history for its integrity checks (readServed), so they walk nothing.
@@ -4338,14 +4770,16 @@ func ClientRequested(n common.Network) {
 		return
 	}
 	nt.requested.Store(true)
-	// The context and proof probes ride on the follow tap: its pinned
-	// headers are the anchor for judging an upstream's state claims.
-	var probeCfg *common.IntegrityStateProbeConfig
-	if cfg := n.Config(); cfg != nil && cfg.Integrity != nil && cfg.Integrity.Follow.IsEnabled() && cfg.Integrity.StateProbe.IsEnabled() {
-		probeCfg = cfg.Integrity.StateProbe
-	}
-	if wide := nt.groups[""]; wide != nil {
-		startStateProber(nt.ctx, n, wide, probeCfg)
+	if cfg := n.Config(); cfg != nil && cfg.Integrity != nil && cfg.Integrity.StateProbe.IsEnabled() {
+		// The context and proof probes ride on the follow tap: its pinned
+		// headers are the anchor for judging an upstream's state claims.
+		var pinned *common.IntegrityStateProbeConfig
+		if cfg.Integrity.Follow.IsEnabled() {
+			pinned = cfg.Integrity.StateProbe
+		}
+		if wide := nt.groups[""]; wide != nil {
+			startStateProber(nt.ctx, n, wide, pinned)
+		}
 	}
 	for _, t := range nt.groups {
 		startFollow(nt, n, t)
@@ -4507,6 +4941,16 @@ func (t *ChainTracker) HeldNumber(hash string) (int64, bool) {
 		return int64(h.(*chainHeader).number), true
 	}
 	return 0, false
+}
+
+// ParentCursor is the cursor of b's parent under its real number: the held
+// parent's, else the height below b that is no null round t knows of. It
+// never fetches and takes no lock.
+func (t *ChainTracker) ParentCursor(b indexer.Block) indexer.Cursor {
+	if p := t.heldHeader(b.ParentHash); p != nil {
+		return p.cursor()
+	}
+	return indexer.Cursor{Number: t.state.Load().nulls.below(b.Number), Hash: b.ParentHash}
 }
 
 func tickTrackers(n common.Network) {

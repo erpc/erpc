@@ -12,6 +12,7 @@ import (
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/consensus"
 	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/rs/zerolog"
@@ -125,12 +126,37 @@ func (e *networkExecutor) HasConsensus() bool {
 	return e.cfg.Consensus != nil
 }
 
+// runsConsensus reports whether Run votes req through the consensus policy.
+// The SkipConsensus directive (header `X-ERPC-Skip-Consensus: true`, query
+// `?skip-consensus=true`, or `directiveDefaults.skipConsensus: true`) falls
+// through to the standard retry+hedge path; retry, hedge, breaker and timeout
+// still apply.
+//
+// A single-dispatch write (requestAirdrop) must never enter consensus: the
+// executor spawns maxParticipants slots in parallel, each drawing a
+// DISTINCT upstream, so one client call would mint once per participant and
+// then report a dispute over the signatures it just created. Falling
+// through to retry(hedge(sweep)) keeps the single-dispatch guard that the
+// hedge gate and the SVM post-forward write guard already enforce.
+// Tx broadcasts stay consensus-eligible on purpose — consensus
+// short-circuits them to the first valid signature.
+func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
+	if !e.HasConsensus() || e.consensus == nil {
+		return false
+	}
+	if rds := req.Directives(); rds != nil && rds.SkipConsensus {
+		return false
+	}
+	m, err := req.Method()
+	return err != nil || !svm.IsSingleDispatchWriteMethod(m)
+}
+
 // consensusKeepsEmptyAsSlotVote reports whether the selected consensus policy
 // opted into empty-outside-retention waiver for this request's method, so a
 // consensus-slot hedge must keep an emptyish result as the slot's vote
 // (feature §7.1.4). The flag is stamped by consensus.executor once the
-// policy for the round is known — only when the request names a concrete
-// block so the waiver can actually prove — before participant hedges run.
+// policy for the round is known — only when the waiver can get a block (the
+// request's, or a hash lookup's answer block) — before participant hedges run.
 func (e *networkExecutor) consensusKeepsEmptyAsSlotVote(req *common.NormalizedRequest) bool {
 	if req == nil {
 		return false
@@ -146,18 +172,27 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 	return e.emptyResultAccept
 }
 
+// acceptsEmptyResult reports whether resp, an empty answer of method, is the
+// request's answer: method is in the accept list, or, while no explicit list
+// replaced the default, the pinned header proves the block empty.
 func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
 	if slices.Contains(e.EmptyResultAccept(), method) {
 		return true
 	}
-	if method != "debug_traceBlockByNumber" ||
+	if !emptyForEmptyBlock(method) ||
 		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
 		return false
 	}
-	return isEmptyTraceArray(resp) && evm.HasVerifiedEmptyTraceBlock(resp.Request())
+	return isEmptyArray(resp) && evm.HasVerifiedEmptyBlock(resp.Request())
 }
 
-func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
+// emptyForEmptyBlock reports whether method, asked by block number, answers
+// an empty array for a block with no transactions.
+func emptyForEmptyBlock(method string) bool {
+	return method == "debug_traceBlockByNumber" || method == "eth_getBlockReceipts"
+}
+
+func isEmptyArray(resp *common.NormalizedResponse) bool {
 	if resp == nil {
 		return false
 	}
@@ -179,7 +214,7 @@ func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
 }
 
 func isEmptyNetworkResult(method string, resp *common.NormalizedResponse) bool {
-	return resp.IsResultEmptyish() || (method == "debug_traceBlockByNumber" && isEmptyTraceArray(resp))
+	return resp.IsResultEmptyish() || (emptyForEmptyBlock(method) && isEmptyArray(resp))
 }
 
 // HasHedge returns whether hedge is configured.
@@ -231,54 +266,38 @@ func (e *networkExecutor) Run(
 	}
 
 	// Consensus branch: each slot is retry(hedge(tryOneUpstream)).
-	// Skipped when the request carries the SkipConsensus directive (header
-	// `X-ERPC-Skip-Consensus: true`, query `?skip-consensus=true`, or
-	// `directiveDefaults.skipConsensus: true` in the network/project config).
-	// Falls through to the standard non-consensus retry+hedge path; all
-	// other policies (retry, hedge, breaker, timeout) still apply.
-	skipConsensus := false
-	if rds := req.Directives(); rds != nil {
-		skipConsensus = rds.SkipConsensus
-	}
-	// A single-dispatch write (requestAirdrop) must never enter consensus: the
-	// executor spawns maxParticipants slots in parallel, each drawing a
-	// DISTINCT upstream, so one client call would mint once per participant and
-	// then report a dispute over the signatures it just created. Falling
-	// through to retry(hedge(sweep)) keeps the single-dispatch guard that the
-	// hedge gate below and the SVM post-forward write guard already enforce.
-	// Tx broadcasts stay consensus-eligible on purpose — consensus
-	// short-circuits them to the first valid signature.
-	singleDispatchWrite := false
-	if m, merr := req.Method(); merr == nil {
-		singleDispatchWrite = svm.IsSingleDispatchWriteMethod(m)
-	}
-	if e.HasConsensus() && e.consensus != nil && !skipConsensus && !singleDispatchWrite {
+	if e.runsConsensus(req) {
 		slotInner := func(slotCtx context.Context, slotReq *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			return e.runRetryHedge(slotCtx, slotReq, tryOneUpstream, true)
+			return e.runRetryHedge(slotCtx, slotReq, tryOneUpstream, true, common.SlotPaceOf(slotCtx))
 		}
 		return e.consensus.Run(ctx, req, slotInner)
 	}
 
 	// Non-consensus branch: retry(hedge(runUpstreamSweep)).
-	return e.runRetryHedge(ctx, req, runUpstreamSweep, false)
+	return e.runRetryHedge(ctx, req, runUpstreamSweep, false, nil)
 }
 
+// runRetryHedge runs retry(hedge(inner)). pace, when set, learns each wait
+// with no attempt in flight, so a consensus round can stop waiting for a
+// slot that cannot answer before its wait cap.
 func (e *networkExecutor) runRetryHedge(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	hedgeWrapped := func(ctx context.Context) (*common.NormalizedResponse, error) {
-		return e.runHedge(ctx, req, inner, consensusSlot)
+		return e.runHedge(ctx, req, inner, consensusSlot, pace)
 	}
-	return e.runRetry(ctx, req, hedgeWrapped)
+	return e.runRetry(ctx, req, hedgeWrapped, pace)
 }
 
 func (e *networkExecutor) runRetry(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	hedged func(ctx context.Context) (*common.NormalizedResponse, error),
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	maxAttempts := 1
 	if e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.MaxAttempts > 0 {
@@ -402,7 +421,10 @@ func (e *networkExecutor) runRetry(
 					req.Finality(ctx).String(),
 				).Observe(d.Seconds())
 			}
-			if serr := failsafe.SleepCtx(ctx, d); serr != nil {
+			pace.IdleUntil(time.Now().Add(d))
+			serr := failsafe.SleepCtx(ctx, d)
+			pace.Busy()
+			if serr != nil {
 				// SleepCtx returns ctx.Err(). Get the cause for typed wrapping.
 				if cause := context.Cause(ctx); cause != nil {
 					return bestResp, cause
@@ -489,10 +511,8 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 			return ""
 		}
 		if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
-			if se, ok := err.(common.StandardError); ok {
-				if retryable, ok := se.DeepSearch("retryableTowardNetwork").(bool); ok && retryable {
-					return "execution_exception_retryable"
-				}
+			if common.IsRetryableExecutionException(err) {
+				return "execution_exception_retryable"
 			}
 			return ""
 		}
@@ -679,6 +699,7 @@ func (e *networkExecutor) runHedge(
 	req *common.NormalizedRequest,
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	if e.cfg == nil || e.cfg.Hedge == nil || e.cfg.Hedge.MaxCount <= 0 {
 		return inner(ctx, req)
@@ -700,10 +721,11 @@ func (e *networkExecutor) runHedge(
 	// delays, Quantile for adaptive timing, Min/Max for floor/ceiling.
 	// ResolveForRequest looks up per-method latency via the network's
 	// QuantileTracker; returns Base alone when no data is available
-	// (cold start, no quantile, or no network on the request).
-	spec := e.cfg.Hedge.Delay
-	delayFn := func(idx int) time.Duration {
-		return spec.ResolveForRequest(req)
+	// (cold start, no quantile, or no network on the request). Resolved
+	// once, so every fire and settledNull read the same delay.
+	delay := e.cfg.Hedge.Delay.ResolveForRequest(req)
+	delayFn := func(int) time.Duration {
+		return delay
 	}
 	var fireCount atomic.Int32
 	wrapInner := func(hctx context.Context) (*common.NormalizedResponse, error) {
@@ -711,7 +733,25 @@ func (e *networkExecutor) runHedge(
 		_ = idx // hedge tag could be carried via a typed context value
 		return inner(hctx, req)
 	}
+	// A consensus slot casts one vote. The race returned its kept or last
+	// leg's answer, often a leg that re-asked another seat's failing
+	// upstream or found none left: that replaced this seat's own answer,
+	// and a tie's verdict then hung on which leg finished last. The slot
+	// never votes below the best answer it got, ranked as the round ranks
+	// votes (consensus.SlotVoteRank): the earliest on a tie, the race's
+	// answer over an equal one.
+	var (
+		vote     *common.NormalizedResponse
+		voteErr  error
+		voteRank int
+		voted    bool
+	)
 	keep := func(r *common.NormalizedResponse, err error) bool {
+		if consensusSlot {
+			if rank := consensus.SlotVoteRank(ctx, r, err); !voted || rank > voteRank {
+				vote, voteErr, voteRank, voted = r, err, rank, true
+			}
+		}
 		kept := false
 		defer func() {
 			if !kept || r == nil || r.Upstream() == nil {
@@ -780,7 +820,7 @@ func (e *networkExecutor) runHedge(
 				kept = true
 				return true
 			}
-			if !e.acceptsEmptyResult(method, r) {
+			if !e.acceptsEmptyResult(method, r) && !e.settledNull(req, consensusSlot, delay) {
 				return false
 			}
 		}
@@ -794,6 +834,7 @@ func (e *networkExecutor) runHedge(
 	}
 	hooks := failsafe.HedgeHooks{
 		OnFire: func(fireIdx int, d time.Duration) {
+			pace.Busy()
 			if st := req.ExecState(); st != nil {
 				// Each hedge fire is an extra inner invocation at the
 				// network scope: counts as both an attempt and a hedge.
@@ -802,8 +843,38 @@ func (e *networkExecutor) runHedge(
 				st.NetworkHedges.Add(1)
 			}
 		},
+		OnIdle: pace.IdleUntil,
 	}
-	return failsafe.RunHedged[*common.NormalizedResponse](
+	resp, err := failsafe.RunHedged[*common.NormalizedResponse](
 		ctx, e.cfg.Hedge.MaxCount, delayFn, wrapInner, keep, release, hooks,
 	)
+	if consensusSlot && voted && ctx.Err() == nil && consensus.SlotVoteRank(ctx, resp, err) < voteRank {
+		if resp != nil {
+			resp.Release()
+		}
+		return vote, voteErr
+	}
+	return resp, err
+}
+
+// settledNull reports whether req's empty result ends its hedge race: a
+// lookup whose null only a new block changes (evm.NullUntilMined), outside
+// a consensus slot, answered empty by every upstream it may select, on a
+// Head no block can move before the last hedge would fire, delay times
+// MaxCount (common.EvmHead.Settled, spec §6.4 settled head), whose view
+// has not moved and above which no data showed since the request took it
+// (laneStill). A hedge then asks every
+// upstream again for the answer the first sweep already had; an upstream
+// still in flight in a sibling leg, or one that failed transiently, may
+// hold what the others lack, so the race waits for it.
+func (e *networkExecutor) settledNull(req *common.NormalizedRequest, consensusSlot bool, delay time.Duration) bool {
+	if consensusSlot || !evm.NullUntilMined(req) || !req.EveryUpstreamAnsweredEmpty() {
+		return false
+	}
+	h := req.EvmHead()
+	if h == nil || !h.Settled(time.Now(), delay*time.Duration(e.cfg.Hedge.MaxCount)) {
+		return false
+	}
+	n, ok := req.Network().(*Network)
+	return ok && n.laneStill(req, h.Latest)
 }

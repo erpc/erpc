@@ -1,6 +1,7 @@
 package erpc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -50,7 +51,7 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // (evm.ReadsLatest) is the block clock's demand (§6.8); the first after W
 // without demand waits for the view to reach the idle edge's fetch,
 // before the cache: a cache hit is pinned to that Head too. A head number
-// waits only on a view that stood for W. A network-wide client request's
+// never waits. A network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
 // seeds, probes) takes the tracker's own Head, so it neither starts the
@@ -83,27 +84,38 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 	return h
 }
 
-// anchorHead is h, a network-wide read's Head, with Latest lowered to the
-// cache's fresh head (evm.servedTip.followCacheHead, evm.CacheHead.Clamp
-// against the latest last served): Latest takes the view's pin at that
+// anchorHead is h, a network-wide read's Head, anchored to the cache's
+// fresh head (evm.servedTip.followCacheHead, evm.CacheHead.Clamp against
+// the latest last served): Anchored, so the read is served from the cache
+// or by number, never sent as the tag (tagsLatestRead), and Latest lowered
+// to the clamp when it is below: Latest takes the view's pin at that
 // number, its hash, and Finalized and Firm stay at or below it, as
-// viewHead does for a limit. Only the read Head: headFor, the view, pins,
-// intake, hash votes, the block clock, the refusal ceiling and every
-// stream stay on the tracker's own head.
+// viewHead does for a limit. h as is while the cache's head is stale. Only
+// the read Head: headFor, the view, pins, intake, hash votes, the block
+// clock, the refusal ceiling and every stream stay on the tracker's own
+// head.
 func (n *Network) anchorHead(h *common.EvmHead) *common.EvmHead {
-	latest := n.cacheHead.Clamp(h.Latest, n.servedLatest.Load())
-	if latest >= h.Latest {
+	latest, fresh := n.cacheHead.Clamp(h.Latest, n.servedLatest.Load())
+	if !fresh {
 		return h
 	}
 	a := *h
+	a.Anchored = true
+	if latest >= h.Latest {
+		return &a
+	}
 	c, pinned := indexer.Cursor{}, false
 	if t := n.laneTracker(""); t != nil {
-		c, pinned = t.View().PinAt(uint64(latest))
-	}
-	if !pinned {
+		v := t.View()
+		if c, pinned = v.PinAt(uint64(latest)); !pinned {
+			c = indexer.Cursor{Number: v.Block(uint64(latest))}
+		}
+	} else {
 		c = indexer.Cursor{Number: uint64(latest)}
 	}
+	latest = int64(c.Number)
 	a.Latest, a.LatestHash = latest, c.Hash
+	a.LatestAt, a.NextAt = time.Time{}, time.Time{}
 	a.Firm = min(a.Firm, latest)
 	a.Finalized = min(a.Finalized, latest)
 	return &a
@@ -183,7 +195,9 @@ func (n *Network) requestScope(ctx context.Context, req *common.NormalizedReques
 // no lane, or a method only some of its upstreams serve, takes the
 // stateless pick of the facts and the selector lane's view, its Head
 // capped at the block q of the scope's upstreams likely hold
-// (likelyHolders); Firm stays the view's, by proof.
+// (likelyHolders); Firm stays the view's, by proof. A Head that is the
+// view's own carries the earliest time the lane's next block may come
+// (nextAt).
 func (n *Network) headFor(s tipScope) *common.EvmHead {
 	var h common.EvmHead
 	var limit int64
@@ -193,40 +207,81 @@ func (n *Network) headFor(s tipScope) *common.EvmHead {
 		h = n.computeHead(nil, s)
 		limit = n.likelyHolders(s)
 	}
+	h.LatestAt, h.NextAt = time.Time{}, time.Time{}
 	if t := n.laneTracker(s.sel); t != nil {
 		viewHead(&h, t.View(), limit)
+		h.NextAt = n.nextAt(t, h.LatestAt)
 	}
 	return &h
 }
+
+// nextAt is the earliest time the lane's next block may come after its
+// view's Head stood at latestAt: plus the shorter of half a block and the
+// shortest of the view's recent steps (ChainTracker.MinStep). Zero while
+// latestAt is, the block time is cold, or fewer than minViewSteps steps
+// are known (spec §6.4 settled head).
+func (n *Network) nextAt(t *evm.ChainTracker, latestAt time.Time) time.Time {
+	bt := n.EvmBlockTime()
+	step, steps := t.MinStep()
+	if latestAt.IsZero() || bt <= 0 || steps < minViewSteps {
+		return time.Time{}
+	}
+	return latestAt.Add(min(bt/2, step))
+}
+
+// minViewSteps is how many view steps nextAt needs before it bounds
+// anything.
+const minViewSteps = 8
 
 // viewHead sets h's view fields from v, its Head at most limit when that
 // is set; Finalized never above the Head. A limit the pins do not hold
 // (its upstreams' branch is not linked to them yet), or a guarantee cap
 // below the pins (View.Capped), serves the number alone: no hash to check
 // an answer against, and never a block above what the selector's or the
-// guarantee's upstreams hold.
+// guarantee's upstreams hold. LatestAt is set only for the view's own
+// Head.
 func viewHead(h *common.EvmHead, v evm.View, limit int64) {
 	head, ok := v.Head()
+	at := v.HeadAt()
 	if !ok {
 		n, capped := v.Capped()
 		if !capped {
-			h.Latest, h.LatestHash, h.Firm = 0, [32]byte{}, 0
+			h.Latest, h.LatestHash, h.Firm, h.LatestAt = 0, [32]byte{}, 0, time.Time{}
 			return
 		}
-		head = indexer.Cursor{Number: n}
+		head, at = indexer.Cursor{Number: v.Block(n)}, time.Time{}
 	}
 	if limit > 0 && uint64(limit) < head.Number {
 		c, pinned := v.PinAt(uint64(limit))
 		if !pinned {
-			c = indexer.Cursor{Number: uint64(limit)}
+			c = indexer.Cursor{Number: v.Block(uint64(limit))}
 		}
-		head = c
+		head, at = c, time.Time{}
 	}
-	h.Latest, h.LatestHash = int64(head.Number), head.Hash
+	h.Latest, h.LatestHash, h.LatestAt = int64(head.Number), head.Hash, at
 	h.Firm = int64(min(v.Firm(), head.Number))
 	if h.Finalized > h.Latest {
 		h.Finalized = h.Latest
 	}
+	// A tag never resolves to a null round, a height with no block.
+	if h.Finalized > 0 {
+		h.Finalized = int64(v.Block(uint64(h.Finalized)))
+	}
+}
+
+// laneStill reports whether req's lane's view still stands at latest, the
+// Latest req took at its start, its block clock runs, and no by-hash answer
+// or cache sighting showed a block above it (ChainTracker.ProvenAbove): a
+// block that landed during its sweep, a preconfirmation or an early block
+// shows data a hedge could find, and a stopped clock leaves the view, and
+// so LatestAt, up to a full poll behind the chain (spec §6.4 settled head).
+func (n *Network) laneStill(req *common.NormalizedRequest, latest int64) bool {
+	t := n.laneTracker(selectorOf(req))
+	if t == nil || !t.ClockRuns() || t.ProvenAbove() > uint64(latest) {
+		return false
+	}
+	head, ok := t.View().Head()
+	return ok && int64(head.Number) == latest
 }
 
 // laneTracker is the chain tracker whose view selector sel's lane serves:
@@ -548,7 +603,7 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 	// which is a deliberate operator-configured clamp the guard must not
 	// fight.
 	if l != nil {
-		tip = n.guardServedTipRegression("finalized", l.label, &l.finalized, pick, live)
+		tip = n.guardServedTipRegression("finalized", l.label, &l.finalized, pick, live, n.servedTipMaxRegressionBlocks(l))
 	}
 
 	// Capability guarantee (#855): the served finalized must never exceed
@@ -577,7 +632,7 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 	// are read together.
 	if l != nil {
 		computed := tip
-		tolerance := n.finalizedFloorTolerance()
+		tolerance := n.finalizedFloorTolerance(l)
 		held := l.holdFinalized(tip, backing, tolerance)
 		if l == &n.servedTipAll {
 			held = n.shareFinalized(held, tip, backing, tolerance)
@@ -834,10 +889,14 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // full window instead, and waiting for evidence of one without: a retry
 // at once, or at the next one's held wait, missed too (P21-avax: 4-9
 // follow-ups failed per run, most in a pod's first 10 s). It ends with
-// ctx. The request itself is the probe: no head fetch is sent for it.
+// ctx. The request itself is the probe: no head fetch is sent for it. With
+// no upstream but those whose hash vote left the pins below bn, no holder
+// can come: it sends at once, as before the wait. Upstreams short of an
+// eth_call's gas (gasFit) go after all others, holders or not: a holder
+// short of it runs the call to an out-of-gas answer, never retried.
 func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest, ups []common.Upstream, bn int64, retry bool) []common.Upstream {
 	t := n.laneTracker(selectorOf(req))
-	if t == nil || len(ups) == 0 {
+	if t == nil || len(ups) == 0 || !slices.ContainsFunc(ups, func(u common.Upstream) bool { return !n.forkedBelow(u, bn) }) {
 		return ups
 	}
 	credit := creditCap(n.requestHead(ctx, req))
@@ -848,6 +907,7 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 	}
 	limit := time.Now().Add(most)
 	at := make(map[string]time.Time, len(ups))
+	fit := callGasFit(ctx, req)
 	out := slices.Clone(ups)
 	for {
 		computed, moved := n.headsComputed(), t.CreditMoved()
@@ -862,7 +922,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			}
 			at[u.Id()] = a
 		}
-		slices.SortStableFunc(out, func(a, b common.Upstream) int { return at[a.Id()].Compare(at[b.Id()]) })
+		slices.SortStableFunc(out, func(a, b common.Upstream) int {
+			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
+		})
 		due := at[out[0].Id()]
 		if due.After(limit) {
 			due = limit

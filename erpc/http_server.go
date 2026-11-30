@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/auth"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
@@ -44,7 +45,6 @@ type HttpServer struct {
 	serverV4                *http.Server
 	serverV6                *http.Server
 	sharedGrpcServer        *GrpcServer
-	stopGrpcStreams         context.CancelFunc
 	erpc                    *ERPC
 	logger                  *zerolog.Logger
 	healthCheckAuthRegistry *auth.AuthRegistry
@@ -182,13 +182,14 @@ func NewHttpServer(
 			return nil, err
 		}
 		srv.sharedGrpcServer = sharedGrpcServer
-		streamsCtx, stopStreams := context.WithCancel(context.Background())
-		srv.stopGrpcStreams = stopStreams
-		streamingMethods := make(map[string]struct{})
+		// streamingMethods maps each streaming method to whether it ends
+		// itself at StopStreams.
+		streamingMethods := make(map[string]bool)
 		for svc, info := range sharedGrpcServer.server.GetServiceInfo() {
 			for _, m := range info.Methods {
 				if m.IsServerStream || m.IsClientStream {
-					streamingMethods["/"+svc+"/"+m.Name] = struct{}{}
+					method := "/" + svc + "/" + m.Name
+					streamingMethods[method] = sharedGrpcServer.endsAtStopStreams(method)
 				}
 			}
 		}
@@ -196,7 +197,7 @@ func NewHttpServer(
 			if r.ProtoMajor == 2 && strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") {
 				// net/http applies ReadTimeout and WriteTimeout to each HTTP/2 stream
 				// and resets it on expiry; long-lived gRPC streams must outlive them.
-				if _, ok := streamingMethods[r.URL.Path]; ok {
+				if endsItself, ok := streamingMethods[r.URL.Path]; ok {
 					rc := http.NewResponseController(w)
 					if err := rc.SetReadDeadline(time.Time{}); err != nil {
 						logger.Warn().Err(err).Str("method", r.URL.Path).Msg("failed to clear read deadline of gRPC stream")
@@ -204,11 +205,13 @@ func NewHttpServer(
 					if err := rc.SetWriteDeadline(time.Time{}); err != nil {
 						logger.Warn().Err(err).Str("method", r.URL.Path).Msg("failed to clear write deadline of gRPC stream")
 					}
-					ctx, cancel := context.WithCancel(r.Context())
-					defer cancel()
-					stop := context.AfterFunc(streamsCtx, cancel)
-					defer stop()
-					r = r.WithContext(ctx)
+					if !endsItself {
+						ctx, cancel := context.WithCancel(r.Context())
+						defer cancel()
+						stop := context.AfterFunc(sharedGrpcServer.streams, cancel)
+						defer stop()
+						r = r.WithContext(ctx)
+					}
 				}
 				sharedGrpcServer.server.ServeHTTP(w, r)
 				return
@@ -453,14 +456,18 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 				return
 			}
 			// Every message on the connection authenticates with this upgrade
-			// request's credentials, so refuse the upgrade when no strategy
-			// accepts them rather than hold a connection that can never be
-			// served. Method scoping and rate limits still apply per message.
+			// request's credentials and targets this network, so refuse the
+			// upgrade with the HTTP answer when either fails rather than hold
+			// a connection that can never be served. Method scoping and rate
+			// limits still apply per message.
 			nq := common.NewNormalizedRequest(nil)
 			nq.SetClientIP(s.resolveRealClientIP(r))
 			ap, err := auth.NewPayloadFromHttp("", r.RemoteAddr, r.Header, r.URL.Query())
 			if err == nil {
 				err = project.AcceptsConsumerPayload(httpCtx, nq, ap)
+			}
+			if err == nil {
+				_, err = project.GetNetwork(httpCtx, architecture+":"+chainId)
 			}
 			if err != nil {
 				handleErrorResponse(
@@ -506,6 +513,16 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 			bodyReader = gzReader
 		}
 
+		// Bound the decompressed body: reading stops one byte past the limit,
+		// which is enough to tell an over-limit body from one at the limit.
+		var maxBodySize int64
+		if s.serverCfg.MaxRequestBodySize != nil {
+			maxBodySize = *s.serverCfg.MaxRequestBodySize
+		}
+		if maxBodySize > 0 {
+			bodyReader = io.LimitReader(bodyReader, maxBodySize+1)
+		}
+
 		// Replace the existing body read with our potentially decompressed reader
 		_, readBodySpan := common.StartDetailSpan(httpCtx, "Http.ReadBody")
 		body, cleanup, err := util.ReadAll(bodyReader, 2048)
@@ -514,6 +531,9 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 			defer cleanup()
 		}
 		readBodySpan.End()
+		if err == nil && maxBodySize > 0 && int64(len(body)) > maxBodySize {
+			err = common.NewErrRequestBodyTooLarge(maxBodySize)
+		}
 		if err != nil {
 			common.SetTraceSpanError(readBodySpan, err)
 			handleErrorResponse(
@@ -560,6 +580,55 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					common.NetworkArchitecture(architecture),
 				)
 				common.SetTraceSpanError(parseRequestsSpan, err)
+				parseRequestsSpan.End()
+				return
+			}
+		}
+
+		if isBatch && project != nil {
+			if capArch, capErr := clientBatchCapError(httpCtx, project, requests, architecture, chainId); capErr != nil {
+				handleErrorResponse(
+					httpCtx,
+					&lg,
+					&startedAt,
+					nil,
+					capErr,
+					w,
+					encoder,
+					writeFatalError,
+					&common.TRUE,
+					s.executionHeadersMode(),
+					capArch,
+				)
+				parseRequestsSpan.End()
+				return
+			}
+		}
+
+		// A Solana node answers a batch as one parsed value: "[]" gets HTTP
+		// 200 with no body, and an element whose id it cannot read fails the
+		// whole batch with one -32700. EVM nodes answer per element.
+		if isBatch && architecture == string(common.ArchitectureSvm) {
+			if len(requests) == 0 {
+				w.WriteHeader(http.StatusOK)
+				common.EnrichHTTPServerSpan(httpCtx, http.StatusOK, nil)
+				parseRequestsSpan.End()
+				return
+			}
+			if perr := svm.BatchParseError(requests); perr != nil {
+				handleErrorResponse(
+					httpCtx,
+					&lg,
+					&startedAt,
+					nil,
+					perr,
+					w,
+					encoder,
+					writeFatalError,
+					s.serverCfg.IncludeErrorDetails,
+					s.executionHeadersMode(),
+					common.ArchitectureSvm,
+				)
 				parseRequestsSpan.End()
 				return
 			}
@@ -767,6 +836,11 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					}
 				}
 
+				// Each request of a path-less batch names its own network, so
+				// resolve into locals: writing the shared path values from
+				// concurrent goroutines raced and routed every request of the
+				// batch to whichever network one of them named first.
+				architecture, chainId := architecture, chainId
 				var networkId string
 
 				if architecture == "" || chainId == "" {
@@ -849,8 +923,8 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 		common.InjectHTTPResponseTraceContext(httpCtx, w)
 
 		// Notifications get no entry; a request of only notifications gets an
-		// empty body. An empty batch ("[]") still has len(responses)==0 and
-		// must keep writing "[]" via the isBatch branch below.
+		// empty body. An EVM empty batch ("[]") still has len(responses)==0
+		// and must keep writing "[]" via the isBatch branch below.
 		replies := responses
 		if slices.Contains(notifications, true) {
 			replies = make([]interface{}, 0, len(responses))
@@ -1470,11 +1544,21 @@ func (s *HttpServer) costHeadersEnabled() bool {
 func isBillableItem(ctx context.Context, item interface{}) bool {
 	switch v := item.(type) {
 	case *common.NormalizedResponse:
-		return v != nil && !v.IsObjectNull(ctx)
+		return v != nil && isBillableResult(ctx, v, nil)
 	case *HttpJsonRpcErrorResponse:
-		return v != nil && common.HasErrorCode(v.Cause, common.ErrCodeEndpointExecutionException)
+		return v != nil && isBillableResult(ctx, nil, v.Cause)
 	}
 	return false
+}
+
+// isBillableResult is isBillableItem for a (response, error) pair as
+// Network.Forward returns it, so query shim sub-requests bill by the same
+// rule as the calls a client sends.
+func isBillableResult(ctx context.Context, resp *common.NormalizedResponse, err error) bool {
+	if err != nil {
+		return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException)
+	}
+	return resp != nil && !resp.IsObjectNull(ctx)
 }
 
 // costHeaders builds the opt-in cost/billing header group for the routed
@@ -1482,14 +1566,19 @@ func isBillableItem(ctx context.Context, item interface{}) bool {
 // responses, and for HTTP (writeCostHeaders) and WebSocket cost frames:
 //
 //	X-ERPC-Calls:           routed JSON-RPC sub-calls in this response
-//	X-ERPC-Billable:        how many were billable (isBillableItem)
+//	X-ERPC-Billable:        how many were billable (isBillableItem); an
+//	                        eth_query* call served by the query shim counts
+//	                        its billable sub-requests, at least 1 when the
+//	                        call itself is billable
 //	X-ERPC-Methods:         distinct methods, sorted, comma-joined
 //	X-ERPC-Credits:         `vendor:method=<units>` segments, sorted and
 //	                        ';'-joined — the credit units accrued by every
 //	                        physical upstream attempt (retries, hedges,
 //	                        consensus slots; see UpstreamAttempt.CreditUnits),
 //	                        read from the request-object aggregate
-//	                        (NormalizedRequest.CreditUnitsByVendor).
+//	                        (NormalizedRequest.CreditUnitsByVendor), plus the
+//	                        credits of an eth_query* call's shim sub-requests
+//	                        keyed `vendor:<sub-request method>`.
 //	                        Omitted when nothing accrued (e.g. pure cache hits).
 //	X-ERPC-Credits-Total:   the grand total credit units across all vendors
 //	                        and sub-calls in this response; alongside X-ERPC-Credits.
@@ -1507,6 +1596,12 @@ func isBillableItem(ctx context.Context, item interface{}) bool {
 //	                        single network, so a disagreement means the value
 //	                        is not a fact about the response and is omitted
 //	                        rather than guessed.
+//	X-ERPC-Finality:        `finalized`, `unfinalized`, `realtime` or `unknown`:
+//	                        the response's finality, else the request's — the
+//	                        value eRPC's own `finality` metric label carries,
+//	                        so a proxy can split its latency by how recent the
+//	                        data is. Emitted only when every routed sub-call
+//	                        has the same one, for the reason the network is.
 //
 // nil when the group is off or there are no items: early errors that never
 // routed a request have no routed call to account for.
@@ -1514,20 +1609,28 @@ func (s *HttpServer) costHeaders(ctx context.Context, items []interface{}) http.
 	if !s.costHeadersEnabled() || len(items) == 0 {
 		return nil
 	}
-	billable := 0
+	billed := 0
 	methods := map[string]struct{}{}
 	credits := map[string]int64{} // "vendor:method" → units
 	var creditsTotal int64
 	networkId, networkAlias := "", ""
 	networkAmbiguous := false
+	finality, finalityAmbiguous := "", false
 	for _, item := range items {
-		if isBillableItem(ctx, item) {
-			billable++
-		}
+		billable := isBillableItem(ctx, item)
 		req := extractRequest(item)
 		if req == nil {
+			if billable {
+				billed++
+			}
 			continue
 		}
+		st := req.ExecState()
+		units := st.SubrequestBillable()
+		if billable && units == 0 {
+			units = 1
+		}
+		billed += units
 		// Network of the routed call. "n/a" is what NetworkId/NetworkLabel
 		// return when the network was never resolved (e.g. internal
 		// eth_chainId probes), so it is not a network and is skipped.
@@ -1538,6 +1641,11 @@ func (s *HttpServer) costHeaders(ctx context.Context, items []interface{}) http.
 			case networkId != id:
 				networkAmbiguous = true
 			}
+		}
+		if f := itemFinality(ctx, item, req); finality == "" {
+			finality = f
+		} else if finality != f {
+			finalityAmbiguous = true
 		}
 		method, _ := req.Method()
 		if method != "" {
@@ -1554,15 +1662,22 @@ func (s *HttpServer) costHeaders(ctx context.Context, items []interface{}) http.
 				creditsTotal += units
 			}
 		}
+		for key, units := range st.SubrequestCredits() {
+			credits[key] += units
+			creditsTotal += units
+		}
 	}
 	h := make(http.Header, 8)
 	h.Set("X-ERPC-Calls", strconv.Itoa(len(items)))
-	h.Set("X-ERPC-Billable", strconv.Itoa(billable))
+	h.Set("X-ERPC-Billable", strconv.Itoa(billed))
 	if networkId != "" && !networkAmbiguous {
 		h.Set("X-ERPC-Network-Id", networkId)
 		if networkAlias != "" && networkAlias != "n/a" {
 			h.Set("X-ERPC-Network-Alias", networkAlias)
 		}
+	}
+	if finality != "" && !finalityAmbiguous {
+		h.Set("X-ERPC-Finality", finality)
 	}
 	if len(methods) > 0 {
 		names := make([]string, 0, len(methods))
@@ -1587,6 +1702,16 @@ func (s *HttpServer) costHeaders(ctx context.Context, items []interface{}) http.
 		h.Set("X-ERPC-Credits-Version", common.ErpcVersion)
 	}
 	return h
+}
+
+// itemFinality is the finality eRPC's own metrics give one routed sub-call:
+// the response's when there is one (it can read the block from the answer),
+// else the request's.
+func itemFinality(ctx context.Context, item interface{}, req *common.NormalizedRequest) string {
+	if resp, ok := item.(*common.NormalizedResponse); ok && resp != nil {
+		return resp.Finality(ctx).String()
+	}
+	return req.Finality(ctx).String()
 }
 
 // writeCostHeaders sets costHeaders on an HTTP response, before WriteHeader.
@@ -1747,11 +1872,15 @@ func determineResponseStatusCode(res interface{}, architectureHint ...common.Net
 	// 400 Bad Request - malformed requests. Solana clients expect what Agave
 	// does: HTTP 200 with the -32700/-32600/-32602 error in the body. web3.js
 	// and @solana/kit throw a transport error on 400 and never read the code.
-	case common.HasErrorCode(err, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest) &&
+	case common.HasErrorCode(err, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge) &&
 		isSvmRequest(extractRequest(res), architectureHint...):
 		return http.StatusOK
-	case common.HasErrorCode(err, common.ErrCodeInvalidUrlPath, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest):
+	case common.HasErrorCode(err, common.ErrCodeInvalidUrlPath, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge):
 		return http.StatusBadRequest
+	// 413 Content Too Large - the body crossed server.maxRequestBodySize. A
+	// transport limit, not a malformed body, so Solana requests get it too.
+	case common.HasErrorCode(err, common.ErrCodeRequestBodyTooLarge):
+		return http.StatusRequestEntityTooLarge
 	// 401 Unauthorized - authentication failures
 	case common.HasErrorCode(err, common.ErrCodeAuthUnauthorized, common.ErrCodeEndpointUnauthorized):
 		return http.StatusUnauthorized
@@ -1828,6 +1957,8 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeAuthUnauthorized,
 			common.ErrCodeAuthRateLimitRuleExceeded,
 			common.ErrCodeJsonRpcRequestUnmarshal,
+			common.ErrCodeRequestBodyTooLarge,
+			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
 		) {
 			logger.Debug().Err(err).Object("request", nq).Object("response", respMarshaler).Msg("forward request errored with client-side exception")
@@ -1848,6 +1979,69 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 	}
 
 	return resp
+}
+
+// clientBatchCapError reports the first network whose maxClientBatchSize a
+// batch exceeds, counting only the requests addressed to it, with that
+// network's architecture so the reply takes its wire shape. A URL path names
+// one network for the whole batch; without one each request names its own
+// ("networkId"), so a batch spanning networks is held to each network's own
+// limit. Requests whose network does not resolve fail on their own later.
+func clientBatchCapError(ctx context.Context, project *PreparedProject, requests []json.RawMessage, architecture, chainId string) (common.NetworkArchitecture, error) {
+	if architecture != "" && chainId != "" {
+		nw, err := project.GetNetwork(ctx, architecture+":"+chainId)
+		if err != nil {
+			return "", nil
+		}
+		return networkBatchCapError(nw, len(requests))
+	}
+	if !projectHasClientBatchCap(project.Config) {
+		return "", nil
+	}
+	byHint := make(map[string]int)
+	for _, raw := range requests {
+		if hint := common.NewNormalizedRequest(raw).NetworkIdHint(); hint != "" {
+			byHint[hint]++
+		}
+	}
+	// An alias and the canonical id are one network, so count by network.
+	byNetwork := make(map[*Network]int, len(byHint))
+	for hint, n := range byHint {
+		if nw, err := project.GetNetwork(ctx, hint); err == nil {
+			byNetwork[nw] += n
+		}
+	}
+	for nw, n := range byNetwork {
+		if arch, err := networkBatchCapError(nw, n); err != nil {
+			return arch, err
+		}
+	}
+	return "", nil
+}
+
+func networkBatchCapError(nw *Network, batchSize int) (common.NetworkArchitecture, error) {
+	cfg := nw.Config()
+	if cfg == nil || cfg.MaxClientBatchSize == nil || *cfg.MaxClientBatchSize <= 0 || batchSize <= *cfg.MaxClientBatchSize {
+		return "", nil
+	}
+	return nw.Architecture(), common.NewErrClientBatchTooLarge(nw.Id(), batchSize, *cfg.MaxClientBatchSize)
+}
+
+// projectHasClientBatchCap spares batches routed per request the extra
+// envelope parse when no network of the project can carry a limit.
+func projectHasClientBatchCap(cfg *common.ProjectConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.NetworkDefaults != nil && cfg.NetworkDefaults.MaxClientBatchSize != nil && *cfg.NetworkDefaults.MaxClientBatchSize > 0 {
+		return true
+	}
+	for _, n := range cfg.Networks {
+		if n != nil && n.MaxClientBatchSize != nil && *n.MaxClientBatchSize > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // isSvmRequest reports whether a request targets a Solana network. Authentication
@@ -2146,8 +2340,8 @@ func (s *HttpServer) Shutdown(logger *zerolog.Logger) error {
 
 	// Streams on the shared port have no deadlines, so nothing else ends an
 	// idle one and it would hold Shutdown for its whole budget.
-	if s.stopGrpcStreams != nil {
-		s.stopGrpcStreams()
+	if s.sharedGrpcServer != nil {
+		s.sharedGrpcServer.StopStreams()
 	}
 	s.shutdownWebSockets(logger, 0)
 

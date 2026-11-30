@@ -79,6 +79,30 @@ type EvmHead struct {
 	// reports any more (spec §10.1, §19 C16).
 	CeilingPeak   int64
 	CeilingFellAt time.Time
+	// LatestAt is when the lane's view first stood at Latest; zero when
+	// Latest is not the view's Head (a limit, a guarantee cap, the cache
+	// head's anchor lowered it) or unknown.
+	LatestAt time.Time
+	// Anchored is set when the read follows the cache's fresh head
+	// (evm.servedTip.followCacheHead): Latest is at most that head, and a
+	// read of latest is served from the cache or by number, never sent to
+	// an upstream as the tag. Unset with no cache head, or a stale one.
+	Anchored bool
+	// NextAt is the earliest time the lane's next block may come: LatestAt
+	// plus the shorter of half a block and the shortest recent step of the
+	// view; zero while LatestAt is, or too few steps or no block time are
+	// known.
+	NextAt time.Time
+}
+
+// Settled reports whether no block can reach an upstream within d of now:
+// Latest stood at least d before now, and Latest+1 is due more than d
+// after it. A lookup asked again d later can only find what a block that
+// reached an upstream within d brought: one that just came (an upstream
+// slower than this instance's view) or one about to come. Either time
+// unknown: not settled.
+func (h EvmHead) Settled(now time.Time, d time.Duration) bool {
+	return !h.LatestAt.IsZero() && !h.NextAt.IsZero() && !now.Before(h.LatestAt.Add(d)) && h.NextAt.Sub(now) > d
 }
 
 // HeadRule is the refusal rule's row for block N on a request (spec §6.4).
@@ -232,6 +256,11 @@ type SvmNetwork interface {
 	// out a slot some upstream can already serve. Advertising a head to clients
 	// needs the majority one, so a lone rogue upstream cannot inflate it.
 	SvmHighestFinalizedSlotMax(ctx context.Context) int64
+	// SvmHighestLatestSlotMax is the latest (processed) slot of the
+	// MOST-ADVANCED upstream, harvested answers included. The availability
+	// guards raise the indexed frontier with it: an upstream that answered at
+	// a slot holds it, even before its next shred-insert poll.
+	SvmHighestLatestSlotMax(ctx context.Context) int64
 	SvmHighestIndexedSlot(ctx context.Context) int64
 	SvmEnforceBlockAvailability() bool
 }
@@ -243,6 +272,15 @@ func EvmHeadOf(n Network, ctx context.Context, req *NormalizedRequest) EvmHead {
 		return e.EvmHead(ctx, req)
 	}
 	return EvmHead{}
+}
+
+// RunsConsensus reports whether n votes req through a consensus policy;
+// false for a network that cannot say.
+func RunsConsensus(n Network, ctx context.Context, req *NormalizedRequest) bool {
+	c, ok := n.(interface {
+		RunsConsensus(context.Context, *NormalizedRequest) bool
+	})
+	return ok && c.RunsConsensus(ctx, req)
 }
 
 func IsValidArchitecture(architecture string) bool {

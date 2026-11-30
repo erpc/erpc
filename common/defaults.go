@@ -1896,6 +1896,9 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		if u.Evm.TraceFilterAutoSplittingRangeThreshold == 0 && defaults.Evm.TraceFilterAutoSplittingRangeThreshold != 0 {
 			u.Evm.TraceFilterAutoSplittingRangeThreshold = defaults.Evm.TraceFilterAutoSplittingRangeThreshold
 		}
+		if u.Evm.CallGasCap == 0 {
+			u.Evm.CallGasCap = defaults.Evm.CallGasCap
+		}
 	}
 	// Mirrors the evm branch above: upstreamDefaults.svm is a template, so an
 	// upstream that omits its own `svm` block inherits the whole thing (copied,
@@ -2121,9 +2124,20 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	if e.StatePollerDebounce == 0 && defaults != nil && defaults.StatePollerDebounce != 0 {
 		e.StatePollerDebounce = defaults.StatePollerDebounce
 	}
-	if e.SubscriptionSource == nil && defaults != nil && defaults.SubscriptionSource != nil {
-		v := *defaults.SubscriptionSource
-		e.SubscriptionSource = &v
+	// Static and provider-generated upstreams both inherit here. eth_getLogs
+	// splits at each upstream's own threshold, so a provider upstream left at 0
+	// sent whole ranges its vendor refuses.
+	if e.GetLogsAutoSplittingRangeThreshold == 0 && defaults != nil {
+		e.GetLogsAutoSplittingRangeThreshold = defaults.GetLogsAutoSplittingRangeThreshold
+	}
+	if e.TraceFilterAutoSplittingRangeThreshold == 0 && defaults != nil {
+		e.TraceFilterAutoSplittingRangeThreshold = defaults.TraceFilterAutoSplittingRangeThreshold
+	}
+	if e.CallGasCap == 0 && defaults != nil {
+		e.CallGasCap = defaults.CallGasCap
+	}
+	if e.SubscriptionSource == "" && defaults != nil {
+		e.SubscriptionSource = defaults.SubscriptionSource
 	}
 	if e.NodeType == "" {
 		if defaults != nil && defaults.NodeType != "" {
@@ -2230,6 +2244,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 		}
 		if n.CacheKeySuffix == "" {
 			n.CacheKeySuffix = defaults.CacheKeySuffix
+		}
+		if n.MaxClientBatchSize == nil && defaults.MaxClientBatchSize != nil {
+			v := *defaults.MaxClientBatchSize
+			n.MaxClientBatchSize = &v
 		}
 		if len(defaults.Failsafe) > 0 {
 			if len(n.Failsafe) == 0 {
@@ -2339,6 +2357,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			}
 			if n.Evm.GetLogsMaxAllowedRange == 0 && defaults.Evm.GetLogsMaxAllowedRange != 0 {
 				n.Evm.GetLogsMaxAllowedRange = defaults.Evm.GetLogsMaxAllowedRange
+			}
+			if n.Evm.CallGasCap == 0 {
+				n.Evm.CallGasCap = defaults.Evm.CallGasCap
+			}
+			if n.Evm.CallGasCapQuorum == 0 {
+				n.Evm.CallGasCapQuorum = defaults.Evm.CallGasCapQuorum
 			}
 			if n.Evm.GetLogsSplitConcurrency == 0 && defaults.Evm.GetLogsSplitConcurrency != 0 {
 				n.Evm.GetLogsSplitConcurrency = defaults.Evm.GetLogsSplitConcurrency
@@ -3316,6 +3340,12 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 		base.PreferHighestValueFor = make(map[string][]string, len(child.PreferHighestValueFor))
 		for method, fields := range child.PreferHighestValueFor {
 			base.PreferHighestValueFor[method] = append([]string(nil), fields...)
+		}
+	}
+	if child.BlockEvidenceFields != nil {
+		base.BlockEvidenceFields = make(map[string][]string, len(child.BlockEvidenceFields))
+		for method, fields := range child.BlockEvidenceFields {
+			base.BlockEvidenceFields[method] = append([]string(nil), fields...)
 		}
 	}
 	if child.fireAndForgetSet {

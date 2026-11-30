@@ -61,16 +61,13 @@ func releaseHedgeTimer(t *time.Timer) {
 	hedgeTimerPool.Put(t)
 }
 
-// ErrHedgeLost is the cancel cause of attempts still in flight when a
-// sibling attempt wins the race. Read it with context.Cause to tell a
-// lost race from a caller cancel or deadline. It wraps context.Canceled
-// so cause-based error classification still sees a cancellation.
-var ErrHedgeLost = fmt.Errorf("another hedged attempt won the race: %w", context.Canceled)
-
 // HedgeHooks lets the caller observe hedge events. OnFire fires when an
-// extra hedge attempt is spawned — useful for metric increments.
+// extra hedge attempt is spawned — useful for metric increments. OnIdle fires
+// when every attempt returned without a winner and the next hedge waits for
+// its timer; next is when that hedge fires.
 type HedgeHooks struct {
 	OnFire func(fireIdx int, delay time.Duration)
+	OnIdle func(next time.Time)
 }
 
 // hedgeResult is the value posted to the result channel by every
@@ -116,8 +113,8 @@ func RunHedged[R any](
 		maxHedges = 0
 	}
 
-	siblingCtx, cancelAll := context.WithCancelCause(parentCtx)
-	defer cancelAll(nil)
+	siblingCtx, cancelAll := context.WithCancel(parentCtx)
+	defer cancelAll()
 
 	resultCh := make(chan hedgeResult[R], maxHedges+1)
 	fired := 0
@@ -168,6 +165,8 @@ func RunHedged[R any](
 	// from `hedgeTimerPool` — at high RPS this `time.NewTimer` was
 	// a per-request alloc visible in the heap profile.
 	var hedgeTimer *time.Timer
+	// hedgeAt is when hedgeTimer fires.
+	var hedgeAt time.Time
 	resetHedgeTimer := func() {
 		if hedgeTimer != nil {
 			releaseHedgeTimer(hedgeTimer)
@@ -184,6 +183,7 @@ func RunHedged[R any](
 		if d < 0 {
 			d = 0
 		}
+		hedgeAt = time.Now().Add(d)
 		hedgeTimer = borrowHedgeTimer(d)
 	}
 	resetHedgeTimer()
@@ -211,7 +211,7 @@ func RunHedged[R any](
 		case <-parentCtx.Done():
 			// Timer cleanup handled by the deferred release at function
 			// exit — no explicit Stop needed here.
-			cancelAll(nil)
+			cancelAll()
 			// Drain pending goroutines, releasing their results.
 			for pending > 0 {
 				res := <-resultCh
@@ -250,7 +250,7 @@ func RunHedged[R any](
 			if keep == nil || keep(res.r, res.err) {
 				winner = res
 				winnerSet = true
-				cancelAll(ErrHedgeLost)
+				cancelAll()
 				if hedgeTimer != nil {
 					releaseHedgeTimer(hedgeTimer)
 					hedgeTimer = nil
@@ -267,6 +267,9 @@ func RunHedged[R any](
 			// last non-kept result with its error.
 			if pending == 0 && (hedgeTimer == nil) {
 				return res.r, res.err
+			}
+			if pending == 0 && hooks.OnIdle != nil {
+				hooks.OnIdle(hedgeAt)
 			}
 		}
 	}
