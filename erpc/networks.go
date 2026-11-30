@@ -127,6 +127,10 @@ type Network struct {
 	// by-number client answers from it held (*atomic.Int64): holder
 	// evidence for Firm and routing only, never a head report (spec §6.5).
 	heldAt sync.Map
+	// tapSent is the highest block a tap of this instance wrote
+	// (tapSends.write): what a read at or below it was promised
+	// (countTapPromise).
+	tapSent atomic.Uint64
 	// rangeAsks is, per upstream id, its newest range-check Ask (spec
 	// §6.4 range check): every range check of that block or a lower one
 	// joins it.
@@ -1454,8 +1458,10 @@ func (n *Network) refuseFutureRange(req *common.NormalizedRequest, method string
 // missing-data answers at or below Firm can be legit (an index past a
 // block's count, a state read on a pruned node), and blocks below the
 // head region are availability, not the promise: no refusal, as for
-// requests naming no block and empty answers.
-func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error) {
+// requests naming no block and empty answers. It counts the tap promise
+// too (countTapPromise), against sent.
+func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, sent uint64) {
+	n.countTapPromise(ctx, req, resp, err, sent)
 	v := req.HeadRefusal()
 	if v == nil || v.Block <= 0 {
 		return
@@ -1493,6 +1499,57 @@ func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedReques
 // chain tracker's window. With the head unknown no block was promised.
 func (n *Network) inHeadRegion(v *common.HeadRefusal) bool {
 	return v.Latest > 0 && n.chainTracker != nil && v.Block <= v.Latest && v.Block > v.Latest-int64(n.chainTracker.ReorgWindow())
+}
+
+// countTapPromise counts a block read of a tap-promise method
+// (common.TapPromiseMethod) whose final answer is a JSON null or a
+// missing-data error, for a block the view pins at or below sent, the
+// highest block a tap of this instance wrote before the read began: the
+// tap promise broke (spec §17). A read above sent is a client reading
+// ahead; a hash off the pins can be a reorged block, and a block below
+// them is availability: none is counted. eth_getLogs counts only by
+// blockHash: an empty range is an answer.
+func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, sent uint64) {
+	if sent == 0 || n.chainTracker == nil {
+		return
+	}
+	if (err != nil && !missingDataErr(err)) || (err == nil && !isNullResult(ctx, resp)) {
+		return
+	}
+	method, _ := req.Method()
+	if !common.TapPromiseMethod(method) {
+		return
+	}
+	ref, bn, rerr := evm.ExtractBlockReferenceFromRequest(ctx, req)
+	if rerr != nil {
+		return
+	}
+	view := n.chainTracker.View()
+	var c indexer.Cursor
+	switch {
+	case len(ref) == 66:
+		// A number ref parses as a hash too, zero-padded to 32 bytes.
+		h, herr := util.ParseBlockHashHexToBytes(ref)
+		num, ok := n.chainTracker.HeldNumber(ref)
+		if herr != nil || !ok || num <= 0 {
+			return
+		}
+		c.Number = uint64(num)
+		copy(c.Hash[:], h)
+		if !view.Pinned(c) {
+			return
+		}
+	case bn > 0 && method != "eth_getLogs":
+		c.Number = uint64(bn)
+		if _, ok := view.PinAt(c.Number); !ok {
+			return
+		}
+	default:
+		return
+	}
+	if c.Number <= sent {
+		common.BreakTapPromise(n.projectId, n.Label(), method)
+	}
 }
 
 // isNullResult reports whether resp's result is JSON null.
@@ -2794,6 +2851,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			return resp, err
 		}
 	}
+	// Taken before any dispatch: a block a tap writes while the read runs
+	// was not promised to it (countTapPromise).
+	sent := n.tapSent.Load()
 	// One Head per request (spec §7), taken before the multiplexer and the
 	// cache, and its tags interpolated to it: the cache key, every attempt
 	// and hedge, and the response all see the same latest. The block the
@@ -3028,7 +3088,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 	if resp, ok := n.tryShortCircuitFutureBlock(ctx, req); ok {
 		forwardSpan.SetAttributes(attribute.Bool("future_block.short_circuit", true))
-		n.countRefusal(ctx, req, resp, nil)
+		n.countRefusal(ctx, req, resp, nil, sent)
 		if mlx != nil {
 			mlx.Close(ctx, resp, nil)
 		}
@@ -3768,7 +3828,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// LVR is a borrowed pointer — consensus executor owns releasing all participant
 			// responses (winners and losers). Just drop our reference to avoid dangling pointer.
 			req.ClearLastValidResponse()
-			n.countRefusal(ctx, req, nil, translatedErr)
+			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
 		}
 
@@ -3790,7 +3850,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if mlx != nil {
 				mlx.Close(ctx, nil, translatedErr)
 			}
-			n.countRefusal(ctx, req, nil, translatedErr)
+			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
 		}
 	}
@@ -3908,7 +3968,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		req.ClearLastValidResponse()
 	}
 
-	n.countRefusal(ctx, req, resp, nil)
+	n.countRefusal(ctx, req, resp, nil, sent)
 	return resp, nil
 }
 
