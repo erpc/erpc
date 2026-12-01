@@ -843,11 +843,11 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	_, _ = final.Forward(ctx, req)
 	assert.Equal(t, int64(2), finalAnswers.Load(), "each upstream that gave a final answer, asked once")
 
-	// The one holder (hn2) holds the read until the block exists: its
-	// attempt ends at its bound (aboveLatestFloor, no round trip known), a
-	// cut that leaves the leg's retry, so the leg asks both upstreams below
-	// the block, and their null is the answer at once: no hedge (500 ms)
-	// waited for.
+	// The one holder (hn2), its head at the block, holds the read until
+	// the block exists: its attempt ends at its bound (half a block time,
+	// at least aboveLatestFloor), a cut that leaves the leg's retry, so the
+	// leg asks both upstreams below the block, and their null is the
+	// answer then: no hedge (3 s) waited for.
 	var heldNull, held atomic.Int64
 	for id, calls := range map[string]*atomic.Int64{"hn1": &heldNull, "hn2": &held, "hn3": &heldNull} {
 		delay := time.Duration(0)
@@ -876,19 +876,21 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	})
 	ex, err = NewNetworkExecutor(&common.FailsafeConfig{
 		MatchMethod: "*",
-		Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(500 * time.Millisecond), MaxCount: 1},
+		Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(3 * time.Second), MaxCount: 1},
 	}, hedged.logger, nil, nil)
 	require.NoError(t, err)
 	hedged.failsafeExecutors = []*networkExecutor{ex}
 	require.Equal(t, int64(100), servedHead(hedged, ctx).Latest)
 
+	bound := max(aboveLatestFloor, hedged.EvmBlockTime()/2)
 	start = time.Now()
 	resp = forwardGetBlockByNumber(t, ctx, hedged, "0x65")
 	took = time.Since(start)
 	jrr, err = resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "null", jrr.GetResultString(), "no upstream served the block: null")
-	assert.Less(t, took, 450*time.Millisecond, "the held attempt ends at its bound, and no hedge is waited for")
+	assert.GreaterOrEqual(t, took, bound, "the holder at the block is waited for its bound")
+	assert.Less(t, took, bound+250*time.Millisecond, "the held attempt ends at its bound, and no hedge is waited for")
 	assert.Equal(t, int64(2), heldNull.Load(), "the cut and the one retry: both upstreams below the block")
 	assert.Equal(t, int64(1), held.Load(), "the holder, asked once")
 }
@@ -950,6 +952,48 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(1), "%s asked at most once", id)
 	}
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
+
+	// An upstream whose head is at the block reported it (a pushing
+	// vendor's twin): its slower answer is the block, so its attempt gets
+	// half a block time, not aboveLatestFloor. Cut at 200 ms, tw's 350 ms
+	// answer became tb1's and tb2's null for a block the instance had
+	// streamed (spec §6.4 band).
+	twin := map[string]*atomic.Int64{"tw": {}, "tb1": {}, "tb2": {}}
+	for id, result := range map[string]string{"tw": futureBlockSentinel, "tb1": "null", "tb2": "null"} {
+		delay := time.Duration(0)
+		if id == "tw" {
+			delay = 350 * time.Millisecond
+		}
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != id+".localhost" {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+					return false
+				}
+				twin[id].Add(1)
+				return true
+			}).
+			Reply(200).
+			Delay(delay).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+	}
+	pushed, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "tw", chainID: 123, latestBlock: 101},
+		{id: "tb1", chainID: 123, latestBlock: 100},
+		{id: "tb2", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, pushed)
+	require.Equal(t, int64(100), servedHead(pushed, ctx).Latest)
+	resp = forwardGetBlockByNumber(t, ctx, pushed, "0x65")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0x270f", "tw, at the block, answers it after 350 ms: not null")
+	assert.Equal(t, int64(1), twin["tw"].Load(), "tw asked once")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one

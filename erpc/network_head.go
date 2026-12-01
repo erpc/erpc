@@ -1075,6 +1075,9 @@ var errAboveLatestBound = errors.New("attempt above Latest passed its bound")
 // when u's own head is past the block: the block exists there, and its
 // read is a history read, slower than a tip read (cut at 200 ms, four
 // holders' 400 ms answers ended null in the chain feed's slow reorg walk).
+// At least half a block time when u's head is at the block: it reported
+// the block, and cut at 200 ms, a pushing vendor's slow answer became the
+// next upstream's null for a block the instance had just streamed.
 func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstream) time.Duration {
 	v := req.HeadRefusal()
 	if v == nil || v.Latest <= 0 || v.Block <= v.Latest || !evm.AnswersAtOnce(req) {
@@ -1082,14 +1085,18 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 	}
 	// A credit never lifts a head above Latest, so Latest as the cap
 	// changes nothing here.
-	if n.reachedHead(u, v.Latest) > v.Block {
+	floor := aboveLatestFloor
+	switch reached := n.reachedHead(u, v.Latest); {
+	case reached > v.Block:
 		return 0
+	case reached == v.Block:
+		floor = max(floor, n.EvmBlockTime()/2)
 	}
 	if n.metricsTracker == nil {
-		return aboveLatestFloor
+		return floor
 	}
 	p50 := n.metricsTracker.GetUpstreamMethodMetrics(u, headFamilyMethod, common.DataFinalityStateAll).ResponseQuantiles.GetQuantile(0.5)
-	return max(aboveLatestFloor, 2*p50)
+	return max(floor, 2*p50)
 }
 
 // awaitBandHolder waits, once every routed upstream of req answered its
