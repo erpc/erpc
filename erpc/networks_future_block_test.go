@@ -965,7 +965,10 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 // reach it, and a range still above the ceiling after W is refused,
 // counted future_after_wait. A numbered block read there never waits
 // (§6.4 band sweep): it answers what the nodes answer, null before they
-// hold it.
+// hold it. A read joins an identical read in flight only on its own side
+// of its Latest (§7): a read whose Head reached the block while a read
+// above its own Latest was out gets the block, never that read's null as
+// missing data.
 func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -1108,6 +1111,77 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	assert.Equal(t, "null", jrr.GetResultString(), "a block below the head region no node holds")
 	assert.Positive(t, deepCalls.Load())
 	assert.Equal(t, servedMissing+1, refusals("served_missing"), "below the head region is availability, not the promise")
+
+	// The leader reads 0x65 above Latest 100: a node answers null, and the
+	// leg's retry is out when the nodes and the view reach 0x65. A read
+	// sent then has Latest 0x65 and gets the block; the leader's retry
+	// still answers null, as a node whose block readers trail its head,
+	// and so do any attempts the leader sends after it (P23-slow: block
+	// not found 2ms after the Head moved, the leader's null judged as
+	// missing data).
+	var aheadCalls atomic.Int64
+	var nodesHold atomic.Bool
+	retryOut, release := make(chan struct{}), make(chan struct{})
+	for _, id := range ids {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				result := "null"
+				if nodesHold.Load() {
+					result = futureBlockSentinel
+				}
+				if aheadCalls.Add(1) == 2 {
+					close(retryOut)
+					<-release
+				}
+				body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	type answer struct {
+		resp *common.NormalizedResponse
+		err  error
+	}
+	readAhead := func() <-chan answer {
+		out := make(chan answer, 1)
+		go func() {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x65",false]}`))
+			resp, err := network.Forward(ctx, req)
+			resp, err = evm.HandleNetworkPostForward(ctx, network, req, resp, err)
+			out <- answer{resp, err}
+		}()
+		return out
+	}
+	leader := readAhead()
+	<-retryOut
+	head.Store(0x65)
+	for _, u := range ups {
+		voteHead(t, network, u, 0x65)
+	}
+	require.Equal(t, int64(0x65), servedHead(network, ctx).Latest)
+	nodesHold.Store(true)
+	follower := readAhead()
+	time.Sleep(200 * time.Millisecond)
+	nodesHold.Store(false)
+	close(release)
+	got := <-follower
+	require.NoError(t, got.err, "a block its Latest names: never missing data the nodes hold")
+	jrr, err = got.resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0x270f", "the block, which the nodes hold")
+	got = <-leader
+	require.NoError(t, got.err)
+	jrr, err = got.resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", jrr.GetResultString(), "the leader's answer above its Latest, as the nodes gave it")
 
 	// bt 1s: W 3s, so the near future is 4 blocks above the ceiling: W of
 	// chain, and the block the chain may have made since the report.
