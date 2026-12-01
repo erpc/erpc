@@ -1022,7 +1022,9 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 
 			// Best-effort fast propagation (no distributed lock): publish the latest state so
 			// other instances can update their local counters quickly via WatchCounterInt64.
-			pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait)
+			// A remote round trip, so fallbackTimeout bounds it: lockMaxWait (a lock
+			// wait) failed every publish once a round trip took longer, and stopped sharing.
+			pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
 			_ = c.registry.connector.PublishCounterInt64(pubCtx, c.key, local)
 			pubCancel()
 

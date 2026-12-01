@@ -258,9 +258,13 @@ var n6Faults = []struct {
 	hold func(s *scenario)
 }{
 	// Each redis command answers a round trip later: the proxy delays
-	// every chunk half of it each way.
+	// every chunk half of it each way. Under 300 ms the pods still share
+	// their counters: a counter one pod moves reaches the other.
 	{"slow-300ms", func(s *scenario) {
-		s.redisFaults(linkFaults{Latency: 150 * time.Millisecond}, func() { time.Sleep(n6Stage) })
+		s.redisFaults(linkFaults{Latency: 150 * time.Millisecond}, func() {
+			time.Sleep(n6Stage - n6FlowWatch)
+			s.n6Flow("under slow-300ms")
+		})
 	}},
 	{"slow-3s", func(s *scenario) {
 		s.redisFaults(linkFaults{Latency: 1500 * time.Millisecond}, func() { time.Sleep(n6Stage) })
