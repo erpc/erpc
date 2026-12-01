@@ -1951,6 +1951,9 @@ func (n *NetworkConfig) Validate(c *Config) error {
 	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
 		return fmt.Errorf("network.*.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
 	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("network.*.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
+	}
 	for i, sr := range n.StaticResponses {
 		if err := sr.Validate(); err != nil {
 			return fmt.Errorf("network.*.staticResponses[%d]: %w", i, err)
@@ -1968,6 +1971,9 @@ func (n *NetworkDefaults) Validate() error {
 	}
 	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
 		return fmt.Errorf("networkDefaults.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("networkDefaults.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
 	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }

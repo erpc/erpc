@@ -4724,6 +4724,9 @@ func (n *Network) handleMultiplexing(ctx context.Context, lg *zerolog.Logger, re
 	// Loop handles the edge case where we find a closed multiplexer during cleanup.
 	for {
 		mlx := NewMultiplexer(mlxHash)
+		mlx.onCloseZeroFollowers = func() {
+			n.inFlightRequests.CompareAndDelete(mlxHash, mlx)
+		}
 		vinf, loaded := n.inFlightRequests.LoadOrStore(mlxHash, mlx)
 
 		if !loaded {
@@ -4744,6 +4747,7 @@ func (n *Network) handleMultiplexing(ctx context.Context, lg *zerolog.Logger, re
 			continue
 		}
 
+		inf.followers++
 		inf.copyWg.Add(1)
 		inf.mu.Unlock()
 
@@ -4790,6 +4794,9 @@ func (n *Network) leadMultiplexer(ctx context.Context, req *common.NormalizedReq
 		return nil
 	}
 	mlx := NewMultiplexer(hash)
+	mlx.onCloseZeroFollowers = func() {
+		n.inFlightRequests.CompareAndDelete(hash, mlx)
+	}
 	if _, loaded := n.inFlightRequests.LoadOrStore(hash, mlx); loaded {
 		return nil
 	}
@@ -4833,8 +4840,9 @@ func (n *Network) cleanupMultiplexer(mlx *Multiplexer) {
 	mlx.closed = true
 	mlx.mu.Unlock()
 
-	// Remove from map so new requests create their own multiplexer
-	n.inFlightRequests.Delete(mlx.hash)
+	// Remove only this multiplexer from the map so we never evict a newer
+	// leader that already replaced it after a zero-follower Close.
+	n.inFlightRequests.CompareAndDelete(mlx.hash, mlx)
 
 	// Wait for all followers to finish copying before releasing.
 	// Wait() is safe because closed=true prevents any new Add() calls.
