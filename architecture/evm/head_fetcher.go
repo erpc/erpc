@@ -85,10 +85,10 @@ type headFetcher struct {
 	provenHeld bool
 	provedFor  uint64
 	// ahead is the highest block a read waits for (ReadAhead): a slot's
-	// first fetch asks it by number; aheadNew: a read raised it since the
-	// loop last looked, so its fetch goes at once.
-	ahead    uint64
-	aheadNew bool
+	// first fetch asks it by number; aheadAt when a read raised it, so
+	// its fetch goes within a block of that, whatever back-off a halt left.
+	ahead   uint64
+	aheadAt time.Time
 	// edge is the fetch that answers the first read after an idle 2 W
 	// (LatestRead). Its answer sets edgeTo, the number it brought: the
 	// edge ends once the view reaches it, or at edgeBy, W after the
@@ -788,8 +788,12 @@ func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 // voter by score; then the next slot, backing off ×2 up to W. A fast
 // chain or paced demand retries nothing: its next fetch is a period or a
 // slot on. A fetch unanswered past its hedge time sends the next now.
-// While a read waits for target (ReadAhead) the loop fetches it by
-// number, and once its slot is due, at once.
+// While a read waits for target (ReadAhead) the slot's first fetch asks
+// the read's block by number, at its time, and at most a block after the
+// read raised the mark when no fetch went since: sent at once, before the
+// block existed, it answered null and its retries came on top (P23: 1.36
+// head fetches per block, P23-slow 4.5; main's shared early fetch, at the
+// predicted sight, 0.97 and 1.03).
 func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	if c.out != nil {
@@ -804,10 +808,10 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 	if c.dueAt.IsZero() {
 		t.next(cands, now, bt, pace)
 	}
-	if c.aheadNew && c.ahead >= c.target {
-		// A read now waits for a new block: fetch it now, from a fresh
-		// slot, whatever back-off a halt left.
-		c.aheadNew, c.tries, c.misses, c.dueAt = false, 0, 0, now
+	if c.ahead >= c.target && c.lastAsk.Before(c.aheadAt) {
+		if at := c.aheadAt.Add(bt); c.dueAt.After(at) {
+			c.tries, c.misses, c.dueAt = 0, 0, at
+		}
 	}
 	if now.Before(c.dueAt) {
 		c.wake(c.dueAt)
@@ -1146,9 +1150,9 @@ func (t *ChainTracker) MarkRead() {
 
 // ReadAhead takes a read that waits for block n above the view (spec
 // §6.4 near future, band verdict, gate skip): it is the lane's demand, and
-// while n is at or above the fetcher's target, the slot loop fetches the
-// target by number, at once when its slot is due (loop). The mark holds
-// W after the last such read (readAheadStale).
+// while n is at or above the fetcher's target, the slot's first fetch asks
+// n by number, at most a block after the read (loop). The mark holds W
+// after the last such read (readAheadStale).
 func (t *ChainTracker) ReadAhead(n uint64) {
 	t.MarkRead()
 	fresh := t.readAheadAt.Swap(time.Now().UnixNano()) == 0
@@ -1163,7 +1167,7 @@ func (t *ChainTracker) ReadAhead(n uint64) {
 	}
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		if c := &t.fetcher; n > c.top() && n > c.ahead {
-			c.ahead, c.aheadNew = n, true
+			c.ahead, c.aheadAt = n, time.Now()
 		}
 	}})
 }
