@@ -37,7 +37,10 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 	const largeSize = 1 * 1024 * 1024 // well above
 
 	type expected struct {
-		resultB []byte
+		resultB  []byte
+		errMsg   string
+		parseErr error
+		errText  string
 	}
 
 	parsed := make([]*JsonRpcResponse, numResponses)
@@ -53,21 +56,32 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 		contentRune := byte('a' + (i % 26))
 		body := bytes.Repeat([]byte{contentRune}, size)
 
-		// Build a JSON-RPC envelope: {"jsonrpc":"2.0","id":N,"result":"<body>"}
-		// using a string so the bytes are JSON-quoted (no need to escape since
-		// our content alphabet is all letters).
-		envelope := []byte(fmt.Sprintf(
-			`{"jsonrpc":"2.0","id":%d,"result":%q}`,
-			i, string(body),
-		))
+		// Results, error objects and unparseable bodies, so every member
+		// and the parse error are checked after the pool reuses buffers.
+		var envelope []byte
+		switch i % 4 {
+		case 1:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":%q}}`, i, string(body)))
+		case 2:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%q} %c`, i, string(body), contentRune))
+		default:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%q}`, i, string(body)))
+		}
 
 		r := &JsonRpcResponse{}
 		err := r.ParseFromStream(nil, bytes.NewReader(envelope), len(envelope))
-		require.NoErrorf(t, err, "response %d failed to parse", i)
-
 		parsed[i] = r
-		want[i] = expected{
-			resultB: append([]byte(nil), body...),
+		switch i % 4 {
+		case 1:
+			require.NoErrorf(t, err, "response %d failed to parse", i)
+			require.NotNilf(t, r.Error, "response %d has no error", i)
+			want[i] = expected{errMsg: string(body)}
+		case 2:
+			require.Errorf(t, err, "response %d parsed trailing junk", i)
+			want[i] = expected{parseErr: err, errText: err.Error()}
+		default:
+			require.NoErrorf(t, err, "response %d failed to parse", i)
+			want[i] = expected{resultB: append([]byte(nil), body...)}
 		}
 	}
 
@@ -75,6 +89,15 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 	// their original content. If the buffer-pool safety guarantee was broken,
 	// some r.result would now reflect a later response's content.
 	for i, r := range parsed {
+		switch i % 4 {
+		case 1:
+			assert.Equalf(t, want[i].errMsg, r.Error.Message, "response %d error message corrupted", i)
+			assert.EqualValuesf(t, i, r.ID(), "response %d id corrupted", i)
+			continue
+		case 2:
+			assert.Equalf(t, want[i].errText, want[i].parseErr.Error(), "response %d parse error corrupted", i)
+			continue
+		}
 		gotResult := r.GetResultBytes()
 
 		// r.result is the JSON-encoded result, which for our envelope is the
@@ -151,6 +174,9 @@ func TestParseFromStream_ConcurrentBufferPoolSafety(t *testing.T) {
 // into a struct used to allocate 9-13x the body on arm64 while it skipped
 // that array, so one large response could exhaust a pod's memory.
 func TestParseFromStream_LargeResultMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("-race doubles util.ReadAll's allocation; measure on a normal build")
+	}
 	const logs = 20_000
 	var b bytes.Buffer
 	b.WriteString(`{"jsonrpc":"2.0","id":1,"result":[`)
@@ -175,8 +201,9 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 	r := parse()
 	runtime.ReadMemStats(&after)
 
-	allocated := after.TotalAlloc - before.TotalAlloc
-	assert.Less(t, allocated, uint64(2*len(envelope)), "parse of a %d-byte body allocated %d bytes", len(envelope), allocated)
+	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(envelope))
+	t.Logf("parse of a %d-byte body allocated %.3fx the body", len(envelope), ratio)
+	assert.Less(t, ratio, 1.5)
 	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
 }
 

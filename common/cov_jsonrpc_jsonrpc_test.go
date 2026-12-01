@@ -146,6 +146,26 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
 		}
 	})
+
+	t.Run("member lookup edge cases", func(t *testing.T) {
+		for _, tc := range []struct{ body, id, result string }{
+			{`{"id":1,"result":"0x1","result":"0x2"}`, "1", `"0x1"`},
+			{`{"id":1,"id":2,"result":"0x1"}`, "1", `"0x1"`},
+			{`{"id":1,"Result":"0x1"}`, "1", ""},
+			{`{"id":1,"res\u0075lt":"0x1"}`, "1", `"0x1"`},
+			{`{"id":1,"result":"\\\u0041"}`, "1", `"\\\u0041"`},
+			{`{"id":1}`, "1", ""},
+		} {
+			r := &JsonRpcResponse{}
+			require.NoError(t, r.ParseFromStream(nil, strings.NewReader(tc.body), 0), tc.body)
+			assert.Equal(t, tc.id, string(r.idBytes), tc.body)
+			assert.Equal(t, tc.result, r.GetResultString(), tc.body)
+		}
+		for _, body := range []string{``, `null`, `[{"id":1,"result":"0x1"}]`, `{"id":1,"result":"0x1"} x`} {
+			r := &JsonRpcResponse{}
+			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
+		}
+	})
 }
 
 func TestCovJsonrpc_ParseError_Shapes(t *testing.T) {

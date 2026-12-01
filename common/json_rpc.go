@@ -443,6 +443,7 @@ func jsonSyntaxError(data []byte, pos int) error {
 
 // rawJSONMember returns the raw bytes of a top-level member of an already
 // validated JSON object as a substring of src, or "" when it is absent.
+// src may alias a pooled buffer, so an error never keeps a reference to it.
 func rawJSONMember(src, key string) (string, error) {
 	s := ast.NewSearcher(src)
 	s.ValidateJSON = false
@@ -450,10 +451,13 @@ func rawJSONMember(src, key string) (string, error) {
 	if err == ast.ErrNotExist {
 		return "", nil
 	}
-	if err != nil {
-		return "", err
+	if err == nil {
+		var raw string
+		if raw, err = n.Raw(); err == nil {
+			return raw, nil
+		}
 	}
-	return n.Raw()
+	return "", fmt.Errorf("cannot read json-rpc member %q: %s", key, err.Error())
 }
 
 func (r *JsonRpcResponse) SetResultWriter(w util.ByteWriter) {
