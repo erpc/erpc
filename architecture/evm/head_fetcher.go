@@ -562,15 +562,15 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo, c.turns = target, true, 0, 0, "", nil
 	c.out, c.probe, c.aimed, c.early, c.again, c.earlyAt = nil, nil, false, false, false, time.Time{}
-	order := c.byScore(cands)
-	free := order
-	if len(order) == 0 {
-		// Every voter has a fetch out: the slot is laid all the same, and
-		// its fetch goes to the first voter free then (loop). Laid at now,
-		// it went the moment that fetch answered, below the block
-		// (P21-celo: 42% of fetcher fetches early).
-		order = cands
-	}
+	// The probe's voter is ranked with the voters whose fetch is out: the
+	// sight that lays the slot is often the fastest voter's own answer,
+	// whose fetch ends just after its observation. Ranked without it, a
+	// third of P23's probes went to the second fastest, and another vendor
+	// held each tip within W (P23-lone: no read met a lone tip). A voter
+	// still busy at the probe's time yields it to the first free one (loop).
+	order := slices.Clone(cands)
+	slices.SortStableFunc(order, func(a, b fetchCandidate) int { return cmp.Compare(c.score(a.id), c.score(b.id)) })
+	free := c.byScore(cands)
 	if len(order) == 0 {
 		c.slotAt, c.dueAt = now, now
 		return
