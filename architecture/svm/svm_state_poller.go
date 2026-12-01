@@ -500,12 +500,15 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			outShred = outcome
 			if shred > 0 {
 				shredSlot = shred
-				e.shredInsertSlotShared.TryUpdate(e.appCtx, shred, time.Now())
 			}
 		}()
 	}
 
 	wg.Wait()
+	// Reported after the slot views: its report vouches for them (fresh).
+	if shredSlot > 0 {
+		e.shredInsertSlotShared.TryUpdate(e.appCtx, shredSlot, time.Now())
+	}
 
 	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
 	// probeNoSignal on every probe carries no evidence — the counter and the
@@ -650,20 +653,20 @@ func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.Norm
 }
 
 // LatestSlot, FinalizedSlot and ShredInsertSlot read 0 (unknown, which every
-// caller fails open on) once their last observation is older than
+// caller fails open on) once nothing observed the upstream within
 // viewFreshness: the poller does not probe while its network is idle, and
 // guards sized for one debounce of staleness must not judge the first
 // request after an idle spell against the slots it left behind.
 func (e *SvmStatePoller) LatestSlot() int64 {
-	return e.fresh(e.latestSlotShared.GetValue(), e.latestSlotShared.ReportAt())
+	return e.fresh(e.latestSlotShared)
 }
 
 func (e *SvmStatePoller) FinalizedSlot() int64 {
-	return e.fresh(e.finalizedSlotShared.GetValue(), e.finalizedSlotShared.ReportAt())
+	return e.fresh(e.finalizedSlotShared)
 }
 
 func (e *SvmStatePoller) ShredInsertSlot() int64 {
-	return e.fresh(e.shredInsertSlotShared.GetValue(), e.shredInsertSlotShared.ReportAt())
+	return e.fresh(e.shredInsertSlotShared)
 }
 
 // viewFreshness is how old a slot observation may be and still bound
@@ -673,11 +676,19 @@ func (e *SvmStatePoller) viewFreshness() time.Duration {
 	return time.Duration(e.debounceInterval.Load()) + health.FreshnessWindow(DefaultPollInterval)
 }
 
-func (e *SvmStatePoller) fresh(v int64, at time.Time) int64 {
+// fresh dates a view by its own report or the shred-insert slot's, whichever
+// is newer. Every poll, this instance's or a peer's, reports the shred slot
+// last, and a peer does not push a view its poll left unchanged: a stalled
+// replay must still read as its stale slot, not as unknown.
+func (e *SvmStatePoller) fresh(c data.CounterInt64SharedVariable) int64 {
+	at := c.ReportAt()
+	if s := e.shredInsertSlotShared.ReportAt(); s.After(at) {
+		at = s
+	}
 	if time.Since(at) > e.viewFreshness() {
 		return 0
 	}
-	return v
+	return c.GetValue()
 }
 
 func (e *SvmStatePoller) MaxShredInsertSlotLag() int64 {
