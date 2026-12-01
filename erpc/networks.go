@@ -154,6 +154,10 @@ type Network struct {
 	taps         *indexer.Taps
 	mempool      *mempool.Feed
 	bg           util.Goroutines
+
+	// svmDemand is an SVM network's read demand: its upstreams' state
+	// pollers probe while it is active. Nil on non-SVM networks.
+	svmDemand *svm.Demand
 }
 
 // wait waits, once the app ctx ended, until no goroutine of the network's
@@ -2945,6 +2949,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	if n.cfg.Architecture == common.ArchitectureEvm {
 		n.requestHead(ctx, req)
 		namedBlock = n.routingBlockNumber(ctx, req)
+	} else if n.svmDemand != nil {
+		n.svmDemand.MarkRead()
 	}
 	if err := n.prepareRequest(ctx, req); err != nil {
 		common.SetTraceSpanError(forwardSpan, err)

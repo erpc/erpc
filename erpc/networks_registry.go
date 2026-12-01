@@ -207,6 +207,9 @@ func NewNetwork(
 	if policyEngine != nil {
 		policyEngine.OnEligibleChanged(network.networkId, network.headsChanged)
 	}
+	if nwCfg.Architecture == common.ArchitectureSvm {
+		network.svmDemand = svm.NewDemand()
+	}
 	if upstreamsRegistry != nil {
 		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.watchHeadCounters)
 	}

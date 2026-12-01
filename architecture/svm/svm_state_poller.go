@@ -161,6 +161,11 @@ type SvmStatePoller struct {
 	// back to 0 once appCtx cancellation tears the loop down.
 	loopsRunning atomic.Int32
 
+	// demand is the network's read demand (BindDemand): the loop probes only
+	// while it is active. Nil until the upstream joins a network, which is
+	// also before anything reads these views.
+	demand atomic.Pointer[Demand]
+
 	// cordonedByHealth records whether THIS poller took the upstream out of
 	// rotation, making cordon/uncordon edge-triggered and keeping a recovery
 	// from lifting an operator's manual cordon. See applyHealthToRouting.
@@ -322,28 +327,46 @@ func (e *SvmStatePoller) SetSkipProcessedSlotProbe(v bool) {
 	e.skipProcessed.Store(v)
 }
 
+// BindDemand gates the poll loop on the network's read demand.
+func (e *SvmStatePoller) BindDemand(d *Demand) {
+	e.demand.Store(d)
+}
+
 func (e *SvmStatePoller) loop(interval time.Duration) {
 	e.loopsRunning.Add(1)
 	defer e.loopsRunning.Add(-1)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	// The first tick polls without demand, as EvmStatePoller.Bootstrap does:
+	// the floors and tips the first request routes on are known by then.
+	warm := true
 	for {
+		d := e.demand.Load()
+		var woken <-chan struct{}
+		if d != nil {
+			woken = d.Woken()
+		}
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down svm state poller due to app context interruption")
 			return
 		case <-ticker.C:
-			func() {
-				defer e.recoverPanic("loop")
-				nctx, cancel := context.WithTimeout(e.appCtx, 15*time.Second)
-				defer cancel()
-				if err := e.Poll(nctx); err != nil {
-					if !errors.Is(nctx.Err(), context.Canceled) {
-						e.logger.Warn().Err(err).Msg("svm state poll failed")
-					}
-				}
-			}()
+		case <-woken:
 		}
+		if !warm && (d == nil || !d.Active(time.Now())) {
+			continue
+		}
+		warm = false
+		func() {
+			defer e.recoverPanic("loop")
+			nctx, cancel := context.WithTimeout(e.appCtx, 15*time.Second)
+			defer cancel()
+			if err := e.Poll(nctx); err != nil {
+				if !errors.Is(nctx.Err(), context.Canceled) {
+					e.logger.Warn().Err(err).Msg("svm state poll failed")
+				}
+			}
+		}()
 	}
 }
 
