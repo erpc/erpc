@@ -27,14 +27,16 @@ func NewDemand() *Demand {
 	return d
 }
 
-// MarkRead records a request that reads the network's slots.
-func (d *Demand) MarkRead() {
+// MarkRead records a request that reads the network's slots. It reports
+// whether the request ended an idle spell, which woke the pollers.
+func (d *Demand) MarkRead() bool {
 	now := time.Now().UnixNano()
 	if prev := d.readAt.Swap(now); prev != 0 && time.Duration(now-prev) < readDemand {
-		return
+		return false
 	}
 	ch := make(chan struct{})
 	close(*d.edge.Swap(&ch))
+	return true
 }
 
 // Active reports whether a request read the network within readDemand of now.

@@ -2949,8 +2949,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	if n.cfg.Architecture == common.ArchitectureEvm {
 		n.requestHead(ctx, req)
 		namedBlock = n.routingBlockNumber(ctx, req)
-	} else if n.svmDemand != nil {
-		n.svmDemand.MarkRead()
+	} else if n.svmDemand != nil && n.svmDemand.MarkRead() && n.metricsTracker != nil {
+		n.metricsTracker.ResumeHeads(n.networkId)
 	}
 	if err := n.prepareRequest(ctx, req); err != nil {
 		common.SetTraceSpanError(forwardSpan, err)

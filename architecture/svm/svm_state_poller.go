@@ -111,7 +111,9 @@ type SvmStatePoller struct {
 	// peer-seeded observation on the next tick's fast path.
 	firstAvailableSlotPending atomic.Bool
 
-	shredInsertSlot       atomic.Int64
+	shredInsertSlot atomic.Int64
+	// shredInsertAt is the UnixMilli shredInsertSlot was last observed.
+	shredInsertAt         atomic.Int64
 	maxShredInsertSlotLag atomic.Int64
 	healthy               atomic.Bool
 
@@ -509,7 +511,8 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// (and on a skipped tick the shared value is traffic-fed and current).
 	if shredSlot > 0 {
 		e.shredInsertSlot.Store(shredSlot)
-		if latest := e.LatestSlot(); latest > 0 {
+		e.shredInsertAt.Store(time.Now().UnixMilli())
+		if latest := e.latestSlotShared.GetValue(); latest > 0 {
 			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
 			// structurally >= the replayed (processed) slot, so ingestion lag is
 			// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
@@ -626,16 +629,35 @@ func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.Norm
 	return e.upstream.Forward(ctx, req, true, false)
 }
 
+// LatestSlot, FinalizedSlot and ShredInsertSlot read 0 (unknown, which every
+// caller fails open on) once their last observation is older than
+// viewFreshness: the poller does not probe while its network is idle, and
+// guards sized for one debounce of staleness must not judge the first
+// request after an idle spell against the slots it left behind.
 func (e *SvmStatePoller) LatestSlot() int64 {
-	return e.latestSlotShared.GetValue()
+	return e.fresh(e.latestSlotShared.GetValue(), e.latestSlotShared.ReportAt())
 }
 
 func (e *SvmStatePoller) FinalizedSlot() int64 {
-	return e.finalizedSlotShared.GetValue()
+	return e.fresh(e.finalizedSlotShared.GetValue(), e.finalizedSlotShared.ReportAt())
 }
 
 func (e *SvmStatePoller) ShredInsertSlot() int64 {
-	return e.shredInsertSlot.Load()
+	return e.fresh(e.shredInsertSlot.Load(), time.UnixMilli(e.shredInsertAt.Load()))
+}
+
+// viewFreshness is how old a slot observation may be and still bound
+// routing: one debounce between polls plus a freshness window for the poll
+// itself to land.
+func (e *SvmStatePoller) viewFreshness() time.Duration {
+	return time.Duration(e.debounceInterval.Load()) + health.FreshnessWindow(DefaultPollInterval)
+}
+
+func (e *SvmStatePoller) fresh(v int64, at time.Time) int64 {
+	if time.Since(at) > e.viewFreshness() {
+		return 0
+	}
+	return v
 }
 
 func (e *SvmStatePoller) MaxShredInsertSlotLag() int64 {
@@ -710,7 +732,7 @@ func (e *SvmStatePoller) refreshFirstAvailableSlot(ctx context.Context) {
 			// floor near MaxInt64 and self-evicting from every slot-named
 			// read. When LatestSlot is still 0 the check is skipped, so a cold
 			// poller cannot reject a legitimate sample.
-			if latest := e.LatestSlot(); latest > 0 && slot > latest {
+			if latest := e.latestSlotShared.GetValue(); latest > 0 && slot > latest {
 				return 0, fmt.Errorf("first available slot %d is above own latest slot %d", slot, latest)
 			}
 			e.firstAvailableSlotPending.Store(false)
@@ -883,7 +905,7 @@ func (e *SvmStatePoller) applyHealthToRouting() {
 	e.logger.Warn().
 		Int64("shredInsertSlot", e.shredInsertSlot.Load()).
 		Int64("shredInsertSlotLag", e.maxShredInsertSlotLag.Load()).
-		Int64("latestSlot", e.LatestSlot()).
+		Int64("latestSlot", e.latestSlotShared.GetValue()).
 		Str("reason", reason).
 		Msg("svm upstream unhealthy; cordoning out of rotation")
 	common.CordonClassed(e.upstream, "*", reason, common.CordonClassAvailability)
