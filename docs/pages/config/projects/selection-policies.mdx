@@ -365,7 +365,7 @@ return live.filter(all(creditPaceBelow(1.0), not(hangs))).union(live);
 
 `hangs` keeps a prepaid upstream out of the fill while its p90 is over 1 s and over 3× a peer's on some method; it then ranks by score like the rest. Without it, the fill puts an upstream that hangs some reads first even when a peer answers them in a fraction of the time.
 
-Size the `creditRemainingBelow` margin above the credits the account bills during the vendor's usage-reporting lag (QuickNode: 2-3 h of hourly buckets; Alchemy: about 1 minute) plus the 5-minute refresh and the stale window.
+Size the `creditRemainingBelow` margin above the credits the account bills during the vendor's usage-reporting lag (QuickNode: 2-3 h of hourly buckets; Alchemy: about 1 minute) plus the 5-minute refresh and the stale window. The gauges `erpc_upstream_credit_remaining` and `erpc_upstream_credit_pace` export both fields, so an alert can warn before the policy acts on them.
 
 Note: `samplesAbove`/`samplesBelow` predicates are marked `isGuard=true` so they do not appear as primary exclusion reasons when they do NOT trip; they only appear when they are the leaf that fires.
 

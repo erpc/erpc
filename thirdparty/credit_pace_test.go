@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,9 @@ import (
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/internal/policy"
 	"github.com/erpc/erpc/internal/policy/stdlib"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -47,12 +51,38 @@ type creditPaceVendor struct {
 	onAccount, offAccount string
 }
 
+// creditGauge reads one upstream's series of a credit gauge; ok is false
+// when the series is absent.
+func creditGauge(t *testing.T, vec *prometheus.GaugeVec, vendor, upstream string) (value float64, ok bool) {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 16)
+	go func() { vec.Collect(ch); close(ch) }()
+	want := map[string]string{"project": "p1", "vendor": vendor, "network": "evm:42161", "upstream": upstream}
+	for m := range ch {
+		var pb dto.Metric
+		require.NoError(t, m.Write(&pb))
+		matched := 0
+		for _, l := range pb.GetLabel() {
+			if want[l.GetName()] == l.GetValue() {
+				matched++
+			}
+		}
+		if matched == len(want) {
+			value, ok = pb.GetGauge().GetValue(), true
+		}
+	}
+	return value, ok
+}
+
 // A prepaid upstream on the allowance account is promoted ahead of a
 // per-call vendor while account usage is behind pace, falls back to its
 // configured last place once ahead, and is dropped near the allowance. An
 // upstream on another account (its credits bill elsewhere) never gets credit
 // fields, so it keeps its configured place. Cold start, before the first
-// usage and account-list readings, keeps the configured order.
+// usage and account-list readings, keeps the configured order. The
+// upstream_credit_remaining / upstream_credit_pace gauges carry exactly the
+// fields the policy saw: absent at cold start, off the account and after
+// the engine stops.
 func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 	const allowance = int64(90_000_000_000)
 	periodStart := time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
@@ -134,6 +164,9 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 		} {
 			t.Run(vendor.name+"/"+tc.apiKey, func(t *testing.T) {
 				release := make(chan struct{})
+				// A failed assertion before the release must still free the held
+				// usage handler, or server.Close waits on it forever.
+				releaseUsage := sync.OnceFunc(func() { close(release) })
 				serve := vendor.handler(tc.used, release)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if vendor.accountKey(r) != tc.apiKey {
@@ -144,6 +177,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 				}))
 				defer server.Close()
 				defer vendor.point(server.URL)()
+				defer releaseUsage()
 
 				v := vendor.create()
 				ca := &common.CreditAllowanceConfig{Credits: allowance, ApiKey: tc.apiKey}
@@ -191,14 +225,36 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 					return vendor.accountListed(v, tc.apiKey)
 				}, 5*time.Second, 10*time.Millisecond)
 				require.Equal(t, []string{"fallback", "prepaid", "other-account"}, order())
+				absent := func(ids ...string) {
+					t.Helper()
+					for _, id := range ids {
+						_, ok := creditGauge(t, telemetry.MetricUpstreamCreditRemaining, vendor.name, id)
+						require.False(t, ok, "upstream_credit_remaining for %s", id)
+						_, ok = creditGauge(t, telemetry.MetricUpstreamCreditPace, vendor.name, id)
+						require.False(t, ok, "upstream_credit_pace for %s", id)
+					}
+				}
+				absent("prepaid", "other-account")
 
-				close(release)
+				releaseUsage()
 				require.Eventually(t, func() bool {
 					_, ok := provider.CreditUsage(&logger, onAccount)
 					return ok
 				}, 5*time.Second, 10*time.Millisecond)
 
 				require.Equal(t, tc.want, order())
+
+				remaining, ok := creditGauge(t, telemetry.MetricUpstreamCreditRemaining, vendor.name, "prepaid")
+				require.True(t, ok)
+				require.Equal(t, float64(allowance-tc.used), remaining)
+				pace, ok := creditGauge(t, telemetry.MetricUpstreamCreditPace, vendor.name, "prepaid")
+				require.True(t, ok)
+				reading := common.CreditUsage{Used: tc.used, PeriodStart: periodStart, PeriodEnd: periodStart.AddDate(0, 1, 0)}
+				require.InDelta(t, reading.Pace(allowance, time.Now()), pace, 1e-4)
+				absent("other-account")
+
+				engine.Stop()
+				absent("prepaid")
 			})
 		}
 	}
