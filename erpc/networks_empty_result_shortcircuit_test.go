@@ -497,8 +497,9 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 }
 
 // A chain whose header format eRPC reproduces proves an empty block by its
-// hash; one whose format it cannot reproduce (Flow EVM) by 2 vendors' votes
-// on that hash.
+// hash; one whose format it cannot reproduce (Flow EVM) by 2 vendors'
+// copies of the header, the tracker asking a second vendor for the pins
+// that lack its copy.
 func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	t.Run("HashRecomputes", func(t *testing.T) { followedEmptyBlock(t, true) })
 	t.Run("FormatUnreproducible", func(t *testing.T) { followedEmptyBlock(t, false) })
@@ -524,17 +525,17 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 	var empty atomic.Bool
 	var latestNum atomic.Int64
 	latestNum.Store(0x3e8)
-	// rpc1Lags: rpc1's latest stops at 0x3ea.
+	// rpc1Lags: rpc1's latest stops at 0x3ea, and it has no block above.
 	var rpc1Lags atomic.Bool
 	rpc1Lags.Store(!recomputes)
 	// Headers carry no transactions array, as source headers do: only
 	// transactionsRoot and gasUsed prove a block empty, and only in a header
-	// whose hash recomputes or, where no header's does, that 2 vendors vote
-	// for. Blocks are held as first answered, so each case is its own
-	// height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a root with
-	// one transaction, 0x3eb the empty-trie root in a header whose hash does
-	// not recompute where the others' do, or, where none does, a block only
-	// rpc2 reaches: rpc1's latest stops at 0x3ea.
+	// whose hash recomputes or, where no header's does, whose copies from 2
+	// vendors say so. Blocks are held as first answered, so each case is its
+	// own height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a root
+	// with one transaction, 0x3eb the empty-trie root in a header whose hash
+	// does not recompute where the others' do, or, where none does, a block
+	// only rpc2 has.
 	headers := make(map[int64]string)
 	hashes := make(map[int64]gethcommon.Hash)
 	var parent gethcommon.Hash
@@ -581,13 +582,18 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 			if n >= 0 && marked(r) {
 				numberedBlockCalls.Add(1)
 			}
+			lags := rpc1Lags.Load() && host == "http://rpc1.localhost"
 			if n < 0 {
 				n = latestNum.Load()
-				if rpc1Lags.Load() && host == "http://rpc1.localhost" {
+				if lags {
 					n = min(n, 0x3ea)
 				}
 			}
-			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + headers[n] + `}`))
+			header, ok := headers[n]
+			if !ok || lags && n > 0x3ea {
+				header = "null"
+			}
+			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + header + `}`))
 			return r
 		}).BodyString(`{}`).Delay(headerDelay[host])
 		// A block with transactions answers them; an empty one, or rpc1 for
@@ -724,9 +730,15 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3eb)
 		return ok
 	}, 15*time.Second, 10*time.Millisecond)
+	// Both pollers vote again: where hashes recompute, both vendors hold
+	// 0x3eb's mismatched hash; where none does, rpc1 still lacks 0x3eb.
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		require.NoError(t, u.EvmStatePoller().Poll(ctx))
+	}
+	require.Never(t, func() bool { return evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3eb")) }, 500*time.Millisecond, 10*time.Millisecond,
+		"neither a hash that fails the format others pass, nor one vendor's copy, proves a block empty")
 	for method, counter := range calls {
 		forged := request(method, "0x3eb")
-		require.False(t, evm.HasVerifiedEmptyBlock(forged), "neither a header whose hash does not recompute where others' do, nor one vendor's vote, proves a block empty")
 		beforeForged := counter.Load()
 		resp, err = n.Forward(fctx(ctx), forged)
 		require.NoError(t, err)
@@ -735,7 +747,7 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 		t.Logf("method=%s non-recomputing header calls=%d", method, counter.Load()-beforeForged)
 	}
 	if !recomputes {
-		// rpc1 reaches 0x3eb: the second vendor's vote proves it.
+		// rpc1 reaches 0x3eb: its copy is the second vendor's.
 		rpc1Lags.Store(false)
 		for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
 			require.NoError(t, u.EvmStatePoller().Poll(ctx))

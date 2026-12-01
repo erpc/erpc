@@ -126,6 +126,11 @@ type ChainTracker struct {
 	// this tracker (receiptsByHash), in unix nanoseconds: the demand
 	// that prefetches receipts at pin time for W after it (spec §11).
 	receiptsReadAt atomic.Int64
+	// emptyReadAt is when a client check last read an empty-block proof
+	// that vendors' header copies must give (HasVerifiedEmptyBlock), in
+	// unix nanoseconds: the demand that asks pins for those copies for W
+	// after it (askEmptyCopies).
+	emptyReadAt atomic.Int64
 
 	// Owned by the tracker's goroutine.
 	// receiptsDown is when receipts sweeps, which ask every upstream, began
@@ -278,6 +283,33 @@ type node struct {
 	h        *chainHeader
 	parent   *node
 	children []*node
+	// empty and full are the vendors whose copies of h's hash say the
+	// block is empty, or not (fieldVote). asked is when askEmptyCopies
+	// asked each vendor for its copy, zero once one answered; asking: an
+	// ask is out.
+	empty, full []string
+	asked       map[string]time.Time
+	asking      bool
+}
+
+// fieldVote counts vendor's copy c of n's hash. A hash eRPC cannot
+// recompute commits to none of its fields, and a vote for a later pin
+// backs this one by parent links alone, so only copies from the evidence
+// quorum of vendors (spec §6.10) prove the block empty, and only while
+// they outnumber the vendors whose copies say otherwise.
+func (n *node) fieldVote(vendor string, c *chainHeader, networkVendors int) {
+	if vendor == "" {
+		return
+	}
+	side := &n.full
+	if c.saysEmpty() {
+		side = &n.empty
+	}
+	if slices.Contains(*side, vendor) {
+		return
+	}
+	*side = append(*side, vendor)
+	n.h.emptyAgreed.Store(meetsEvidence(len(n.empty), networkVendors) && len(n.empty) > len(n.full))
 }
 
 func (n *node) blockNumber() uint64        { return n.h.number }
@@ -904,6 +936,7 @@ func (t *ChainTracker) update() bool {
 	ok = t.guard("clock", t.runClock, nil) && ok
 	ok = t.guard("trees", t.publishTrees, nil) && ok
 	ok = t.guard("receipts", t.planReceipts, nil) && ok
+	ok = t.guard("empties", t.askEmptyCopies, nil) && ok
 	return t.guard("wake", t.rearm, nil) && ok
 }
 
@@ -979,6 +1012,8 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		}
 		nd = t.hold(h)
 	}
+	vt := t.vendorTable()
+	nd.fieldVote(vt.Of[msg.upstream], h, vt.Distinct)
 	// The block clock's phase: the first local sight of each new number,
 	// on any channel. A pushing voter that reports often (within a block)
 	// and newly reaches a number another channel brought first lags by the
@@ -4495,17 +4530,89 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
+// askEmptyCopies asks for the header copies an empty-block proof lacks
+// while a client check read one within W (emptyReadAt). A voter's polls
+// land on some blocks only, so its votes leave most pins with one
+// vendor's copy. Each pin within reorgWindow of the head whose header says
+// the block is empty, on a hash that commits to none of its fields, gets
+// one fetch at a time by number from a voter of a vendor that gave no copy
+// of it: any voter, since a slow poller's hash age outruns W on a fast
+// chain while its node holds the block. A vendor whose fetch failed is
+// asked again only once its voter voted at or above the pin since: its
+// node then holds the block.
+func (t *ChainTracker) askEmptyCopies() {
+	head := t.head()
+	if head == nil || !t.canFetch() || !t.recent(t.emptyReadAt.Load()) || t.fetch.bloom.prof().emptyOff {
+		return
+	}
+	vt := t.vendorTable()
+	for i := len(t.pins) - 1; i >= 0; i-- {
+		nd := t.pins[i]
+		if nd.h.number+uint64(t.window) < head.number {
+			return
+		}
+		if nd.asking || nd.h.emptyAgreed.Load() || !nd.h.saysEmpty() {
+			continue
+		}
+		if proof, _ := t.headerProof(nd.h); proof != "unverified" {
+			continue
+		}
+		id := t.emptyCopyVoter(nd, vt)
+		if id == "" {
+			continue
+		}
+		vendor := vt.Of[id]
+		if !t.fetchHeld(id, nd.h.number, func(a common.HeadAnswer) {
+			nd.asking = false
+			sh, ok := a.Header.(SourceHeader)
+			if a.Err != nil || !ok {
+				return
+			}
+			nd.asked[vendor] = time.Time{}
+			if sh.h.hash == nd.h.hash {
+				nd.fieldVote(vendor, sh.h, t.vendorTable().Distinct)
+			}
+		}) {
+			return
+		}
+		if nd.asked == nil {
+			nd.asked = make(map[string]time.Time)
+		}
+		nd.asked[vendor], nd.asking = time.Now(), true
+	}
+}
+
+// emptyCopyVoter is the first voter whose vendor gave no copy of nd's hash
+// and may be asked for one (askEmptyCopies); "" when none.
+func (t *ChainTracker) emptyCopyVoter(nd *node, vt *Vendors) string {
+	for _, id := range t.voters.Voters {
+		v := vt.Of[id]
+		if v == "" || slices.Contains(nd.empty, v) || slices.Contains(nd.full, v) {
+			continue
+		}
+		if at, ok := nd.asked[v]; ok {
+			if vote := t.votes[id]; at.IsZero() || vote == nil || vote.h.number < nd.h.number || !t.voteAt[id].After(at) {
+				continue
+			}
+		}
+		return id
+	}
+	return ""
+}
+
 // HasVerifiedEmptyBlock reports whether the pinned header at the request's
 // block proves it has no transactions and used no gas, so its receipts and
-// traces are empty: its transactionsRoot is the empty-trie root, its
-// gasUsed is 0, and its hash recomputes or, on a chain whose header format
-// eRPC cannot reproduce (Flow EVM, Sei), confirms holds it (q counted votes
-// from the evidence quorum of vendors). A mismatch, a hash the network's
-// format fails on while it reproduces others, is never proof. Header fields
-// alone prove it, since source headers carry no transactions, but only
-// fields the hash commits to; a chain whose profile turns
-// transactionsRootRecompute off may leave system transactions out of the
-// root, so it proves nothing there. It never fetches.
+// traces are empty: its transactionsRoot is the empty-trie root and its
+// gasUsed is 0 (saysEmpty), fields its hash commits to when it recomputes.
+// On a chain whose header format eRPC cannot reproduce (Flow EVM, Sei) the
+// hash commits to none, so copies from the evidence quorum of vendors must
+// say so (emptyAgreed); a mismatch, a hash the network's format fails on
+// while it reproduces others, is never proof. Header fields alone prove
+// it, since source headers carry no transactions; a chain whose profile
+// turns transactionsRootRecompute off may leave system transactions out
+// of the root, so it proves nothing there. It never fetches: a read that
+// needs copies is the demand on which the tracker asks pins for them
+// (askEmptyCopies).
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
@@ -4544,19 +4651,18 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if t == nil {
 		return false
 	}
-	s := t.state.Load()
-	h := s.pinAt(uint64(number))
-	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff {
-		return false
-	}
-	if gas, err := common.HexToInt64(h.parsed.GasUsed); err != nil || gas != 0 {
+	h := t.state.Load().pinAt(uint64(number))
+	if h == nil || !h.saysEmpty() || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
 	if h.hashRecomputes() {
 		return true
 	}
-	proof, _ := t.headerProof(h)
-	return proof != "mismatch" && s.backing.confirms(uint64(number))
+	if proof, _ := t.headerProof(h); proof == "mismatch" {
+		return false
+	}
+	t.emptyReadAt.Store(time.Now().UnixNano())
+	return h.emptyAgreed.Load()
 }
 
 // --- registry: one tracker per (network, group) ---

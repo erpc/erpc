@@ -35,6 +35,10 @@ type chainHeader struct {
 	// emptyTxs: transactionsRoot is the empty-trie root, so the block has
 	// no transactions and no receipts.
 	emptyTxs bool
+	// emptyAgreed: copies of this hash from the evidence quorum of vendors
+	// say the block is empty (saysEmpty), and more vendors than say
+	// otherwise (node.fieldVote). The tracker sets it; any goroutine reads.
+	emptyAgreed atomic.Bool
 
 	// verified: a registered header format reproduces the hash, from this
 	// copy or another held copy of it; encodable: the chain's format
@@ -141,6 +145,16 @@ func checkChainHeader(raw json.RawMessage, h *integrity.Header, ts uint64) (*cha
 	ch.emptyTxs = strings.EqualFold(h.TransactionsRoot, integrity.EmptyTrieRoot)
 	ch.hashHex = hexHash(ch.hash)
 	return ch, nil
+}
+
+// saysEmpty reports whether this copy's fields say the block has no
+// transactions: the empty-trie transactionsRoot and gasUsed 0.
+func (h *chainHeader) saysEmpty() bool {
+	if !h.emptyTxs {
+		return false
+	}
+	gas, err := common.HexToInt64(h.parsed.GasUsed)
+	return err == nil && gas == 0
 }
 
 // ParseHeader is intake check 0 for a source header; it returns the header's
