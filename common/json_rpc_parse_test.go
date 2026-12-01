@@ -148,8 +148,8 @@ func TestParseFromStream_ConcurrentBufferPoolSafety(t *testing.T) {
 
 // A large result must cost about one copy of the body, whatever its shape.
 // An eth_getLogs result is an array of small objects; decoding the envelope
-// into a struct used to allocate ~13x the body while it skipped that array,
-// so one large response could exhaust a pod's memory.
+// into a struct used to allocate 9-13x the body on arm64 while it skipped
+// that array, so one large response could exhaust a pod's memory.
 func TestParseFromStream_LargeResultMemory(t *testing.T) {
 	const logs = 20_000
 	var b bytes.Buffer

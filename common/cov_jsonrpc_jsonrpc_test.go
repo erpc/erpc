@@ -128,6 +128,24 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 		assert.Equal(t, "0x08c379a0", r.Error.Data)
 		assert.Equal(t, `{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"execution reverted","data":"0x08c379a0"}}`, covJsonrpcWrite(t, r))
 	})
+
+	t.Run("blank bytes before the object", func(t *testing.T) {
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.ParseFromStream(nil, strings.NewReader(" \t\r\n{\"id\":1,\"result\":\"0x1\"}"), 0))
+		assert.Equal(t, `"0x1"`, r.GetResultString())
+	})
+
+	t.Run("invalid escape anywhere is a parse error", func(t *testing.T) {
+		for _, body := range []string{
+			`{"id":1,"result":"\q"}`,
+			`{"id":1,"result":["\u12"]}`,
+			`{"id":1,"error":{"code":1,"message":"\x00"}}`,
+			`{"id":1,"result":"0x1","extra":"\q"}`,
+		} {
+			r := &JsonRpcResponse{}
+			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
+		}
+	})
 }
 
 func TestCovJsonrpc_ParseError_Shapes(t *testing.T) {

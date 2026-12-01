@@ -297,8 +297,9 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 	}
 
 	// Members are located in place instead of unmarshalled into a struct:
-	// sonic's struct decoder allocates ~13x the body while it skips a large
-	// result, enough for one big eth_getLogs response to exhaust memory.
+	// sonic's struct decoder on arm64 (optdec) allocates 9-13x the body while
+	// it skips a large result (amd64: 2x), enough for one big eth_getLogs
+	// response to exhaust memory.
 	// The searcher does not reject malformed bytes outside the member it
 	// returns, so the whole document is validated first.
 	//
@@ -393,8 +394,9 @@ func invalidJSONObjectAt(data []byte) int {
 	if !ok {
 		return max(pos, 0)
 	}
-	// On success pos is the first non-blank byte.
-	if data[pos] != '{' {
+	// sonic's compat Valid (go1.27+, other arches) reports pos 0 on success,
+	// so locate the first non-blank byte here.
+	if pos := len(data) - len(bytes.TrimLeft(data, " \t\r\n")); data[pos] != '{' {
 		return pos
 	}
 	return invalidJSONEscapeAt(data)
