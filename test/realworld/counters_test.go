@@ -259,10 +259,14 @@ var n6Faults = []struct {
 }{
 	// Each redis command answers a round trip later: the proxy delays
 	// every chunk half of it each way.
-	{"slow-300ms", func(s *scenario) { s.redisFaults(linkFaults{Latency: 150 * time.Millisecond}, n6Stage) }},
-	{"slow-3s", func(s *scenario) { s.redisFaults(linkFaults{Latency: 1500 * time.Millisecond}, n6Stage) }},
+	{"slow-300ms", func(s *scenario) {
+		s.redisFaults(linkFaults{Latency: 150 * time.Millisecond}, func() { time.Sleep(n6Stage) })
+	}},
+	{"slow-3s", func(s *scenario) {
+		s.redisFaults(linkFaults{Latency: 1500 * time.Millisecond}, func() { time.Sleep(n6Stage) })
+	}},
 	// TCP accepts, nothing answers, no reset: only timeouts end a command.
-	{"blackhole", func(s *scenario) { s.redisFaults(linkFaults{BlackHole: true}, n6Stage) }},
+	{"blackhole", func(s *scenario) { s.redisFaults(linkFaults{BlackHole: true}, func() { time.Sleep(n6Stage) }) }},
 	{"flapping", (*scenario).redisFlap},
 	{"stale", (*scenario).redisStale},
 	{"ahead", (*scenario).redisAhead},
@@ -273,20 +277,16 @@ var n6Faults = []struct {
 	}},
 }
 
-// redisFaults holds faults on every pod's link to redis for d, then lifts
-// them, and logs how many connections each pod opened to redis meanwhile.
-func (s *scenario) redisFaults(f linkFaults, d time.Duration) {
-	opened := make([]int64, len(s.h.pods))
-	for i, p := range s.h.pods {
-		opened[i] = s.h.redis.px.accepts(p)
+// redisFaults holds faults on every pod's link to redis while hold runs,
+// then lifts them.
+func (s *scenario) redisFaults(f linkFaults, hold func()) {
+	for _, p := range s.h.pods {
 		s.h.redis.px.set(p, f)
 	}
-	time.Sleep(d)
-	for i, p := range s.h.pods {
+	hold()
+	for _, p := range s.h.pods {
 		s.h.redis.px.set(p, linkFaults{})
-		opened[i] = s.h.redis.px.accepts(p) - opened[i]
 	}
-	s.logf("redis connections each pod opened under the fault: %v", opened)
 }
 
 // redisAway takes redis away from every pod (connections refused, open
@@ -376,15 +376,24 @@ type n6Span struct {
 	name     string
 	from, to time.Time
 	fetch    fetchSpan
+	// dials are the connections each pod opened to redis in the stage.
+	dials []int64
 }
 
 // n6Span runs hold as stage name and returns its span.
 func (s *scenario) n6Span(name string, hold func()) n6Span {
 	s.logf("N6 stage %s", name)
 	a, from := s.fetchMark(), time.Now()
+	dials := make([]int64, len(s.h.pods))
+	for i, p := range s.h.pods {
+		dials[i] = s.h.redis.px.accepts(p)
+	}
 	hold()
-	sp := n6Span{name: name, from: from, to: time.Now()}
+	sp := n6Span{name: name, from: from, to: time.Now(), dials: dials}
 	sp.fetch.add(a, s.fetchMark())
+	for i, p := range s.h.pods {
+		sp.dials[i] = s.h.redis.px.accepts(p) - sp.dials[i]
+	}
 	return sp
 }
 
@@ -393,7 +402,7 @@ func (s *scenario) n6Span(name string, hold func()) n6Span {
 func (s *scenario) n6Judge(w *servingWatch, healthy n6Span, spans []n6Span) {
 	_, hp99, _ := w.took(healthy.from, healthy.to)
 	var b strings.Builder
-	fmt.Fprintf(&b, "%-11s %6s %8s %8s %8s  %s\n", "stage", "reads", "p50", "p99", "max", "head fetches per block by pod")
+	fmt.Fprintf(&b, "%-11s %6s %8s %8s %8s  %-14s %s\n", "stage", "reads", "p50", "p99", "max", "redis dials", "head fetches per block by pod")
 	for i, sp := range append([]n6Span{healthy}, spans...) {
 		p50, p99, n := w.took(sp.from, sp.to)
 		var rates []string
@@ -405,7 +414,7 @@ func (s *scenario) n6Judge(w *servingWatch, healthy n6Span, spans []n6Span) {
 				s.violate(s.name, "%s: pod-%d sent %.3f head fetches per block over %d blocks, bound %.3f: a fetch storm", sp.name, pod+1, rate, sp.fetch.blocks, bound)
 			}
 		}
-		fmt.Fprintf(&b, "%-11s %6d %8s %8s %8s  %s\n", sp.name, n, p50, p99, w.longest(sp.from, sp.to), strings.Join(rates, " "))
+		fmt.Fprintf(&b, "%-11s %6d %8s %8s %8s  %-14s %s\n", sp.name, n, p50, p99, w.longest(sp.from, sp.to), fmt.Sprint(sp.dials), strings.Join(rates, " "))
 		if i > 0 && p99 > hp99+n6ReadSlack {
 			s.violate(s.name, "%s", s.h.host.verdict(sp.from, sp.to, fmt.Sprintf("%s: tip read p99 %s over %d reads, bound %s (healthy %s + %s)", sp.name, p99, n, hp99+n6ReadSlack, hp99, n6ReadSlack)))
 		}
