@@ -467,7 +467,7 @@ One chain tracker per network follows the canonical chain from source headers an
 | `erpc_selection_eval_errors_total` | counter | project, network, method, kind | Eval failure. `kind` ∈ `"timeout"`, `"throw"`, `"invalid_return"`, `"fallback_default"`. |
 | `erpc_selection_readmit_age_seconds` | histogram | project, network, method | `now − excludedSince` at readmit. Buckets: 1–3600 s. |
 | `erpc_upstream_credit_remaining` | gauge | project, vendor, network, upstream | What the policy reads as `u.creditRemaining`: `creditAllowance.credits` minus the vendor account's credits used this billing period (negative past the allowance). Set each tick of the network's wildcard slot; absent, like the field, without an allowance or a usage reading fresher than 30 min, and deleted when the slot stops. |
-| `erpc_upstream_credit_pace` | gauge | project, vendor, network, upstream | What the policy reads as `u.creditPace`: credits used over the allowance pro-rated to 2 h ago (1.0 = on track to use exactly the allowance). Same presence as `erpc_upstream_credit_remaining`, except absent in a billing period's first 2 h. |
+| `erpc_upstream_credit_pace` | gauge | project, vendor, network, upstream | What the policy reads as `u.creditPace`: credits used over the allowance pro-rated to when the vendor's count is complete (1.0 = on track to use exactly the allowance). Same presence as `erpc_upstream_credit_remaining`, except absent until the count covers part of the billing period. |
 
 #### Area 9: Consensus
 
