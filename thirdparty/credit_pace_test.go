@@ -41,7 +41,7 @@ type creditPaceVendor struct {
 	name                  string
 	create                func() common.Vendor
 	point                 func(serverURL string) (restore func())
-	handler               func(used int64, release <-chan struct{}) http.HandlerFunc
+	handler               func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc
 	accountKey            func(r *http.Request) string
 	accountListed         func(v common.Vendor, key string) bool
 	onAccount, offAccount string
@@ -52,10 +52,12 @@ type creditPaceVendor struct {
 // configured last place once ahead, and is dropped near the allowance. An
 // upstream on another account (its credits bill elsewhere) never gets credit
 // fields, so it keeps its configured place. Cold start, before the first
-// usage and account-list readings, keeps the configured order.
+// usage and account-list readings, keeps the configured order, and so does
+// a period's first common.CreditUsageReportLag: its usage is not counted yet.
 func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 	const allowance = int64(90_000_000_000)
-	periodStart := time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
+	tenDaysIn := time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
+	justStarted := time.Now().Add(-30 * time.Minute).UTC().Truncate(time.Second)
 	vendors := []creditPaceVendor{
 		{
 			name:   "quicknode",
@@ -65,7 +67,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 				quicknodeUsageURL, quicknodeEndpointsURL = base+"/v0/usage/rpc", base+"/v0/endpoints"
 				return func() { quicknodeUsageURL, quicknodeEndpointsURL = prevUsage, prevEndpoints }
 			},
-			handler: func(used int64, release <-chan struct{}) http.HandlerFunc {
+			handler: func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/v0/endpoints":
@@ -94,7 +96,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 				alchemyUsageURL, alchemyAppsURL = base+"/v1/usage/summary", base+"/v1/apps"
 				return func() { alchemyUsageURL, alchemyAppsURL = prevUsage, prevApps }
 			},
-			handler: func(used int64, release <-chan struct{}) http.HandlerFunc {
+			handler: func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/v1/apps":
@@ -124,17 +126,19 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 
 	for _, vendor := range vendors {
 		for _, tc := range []struct {
-			apiKey string
-			used   int64
-			want   []string
+			apiKey      string
+			periodStart time.Time
+			used        int64
+			want        []string
 		}{
-			{apiKey: "behind-pace", used: 1_000_000_000, want: []string{"prepaid", "fallback", "other-account"}},
-			{apiKey: "ahead-pace", used: 50_000_000_000, want: []string{"fallback", "prepaid", "other-account"}},
-			{apiKey: "at-allowance", used: allowance - 1_000_000_000, want: []string{"fallback", "other-account"}},
+			{apiKey: "behind-pace", periodStart: tenDaysIn, used: 1_000_000_000, want: []string{"prepaid", "fallback", "other-account"}},
+			{apiKey: "ahead-pace", periodStart: tenDaysIn, used: 50_000_000_000, want: []string{"fallback", "prepaid", "other-account"}},
+			{apiKey: "at-allowance", periodStart: tenDaysIn, used: allowance - 1_000_000_000, want: []string{"fallback", "other-account"}},
+			{apiKey: "uncounted-start", periodStart: justStarted, used: 0, want: []string{"fallback", "prepaid", "other-account"}},
 		} {
 			t.Run(vendor.name+"/"+tc.apiKey, func(t *testing.T) {
 				release := make(chan struct{})
-				serve := vendor.handler(tc.used, release)
+				serve := vendor.handler(tc.used, tc.periodStart, release)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if vendor.accountKey(r) != tc.apiKey {
 						w.WriteHeader(http.StatusUnauthorized)
