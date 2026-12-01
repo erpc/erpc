@@ -496,7 +496,15 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 	})
 }
 
+// A chain whose header format eRPC reproduces proves an empty block by its
+// hash; one whose format it cannot reproduce (Flow EVM) by 2 vendors' votes
+// on that hash.
 func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
+	t.Run("HashRecomputes", func(t *testing.T) { followedEmptyBlock(t, true) })
+	t.Run("FormatUnreproducible", func(t *testing.T) { followedEmptyBlock(t, false) })
+}
+
+func followedEmptyBlock(t *testing.T, recomputes bool) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	fillFetches := func() float64 {
@@ -516,12 +524,17 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	var empty atomic.Bool
 	var latestNum atomic.Int64
 	latestNum.Store(0x3e8)
+	// rpc1Lags: rpc1's latest stops at 0x3ea.
+	var rpc1Lags atomic.Bool
+	rpc1Lags.Store(!recomputes)
 	// Headers carry no transactions array, as source headers do: only
 	// transactionsRoot and gasUsed prove a block empty, and only in a header
-	// whose hash recomputes. Blocks are held as first answered, so each case
-	// is its own height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a
-	// root with one transaction, 0x3eb the empty-trie root in a header whose
-	// hash does not recompute.
+	// whose hash recomputes or, where no header's does, that 2 vendors vote
+	// for. Blocks are held as first answered, so each case is its own
+	// height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a root with
+	// one transaction, 0x3eb the empty-trie root in a header whose hash does
+	// not recompute where the others' do, or, where none does, a block only
+	// rpc2 reaches: rpc1's latest stops at 0x3ea.
 	headers := make(map[int64]string)
 	hashes := make(map[int64]gethcommon.Hash)
 	var parent gethcommon.Hash
@@ -536,10 +549,10 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		require.NoError(t, err)
 		var fields map[string]any
 		require.NoError(t, json.Unmarshal(raw, &fields))
-		switch n {
-		case 0x3e9:
+		if n == 0x3e9 {
 			delete(fields, "transactionsRoot")
-		case 0x3eb:
+		}
+		if !recomputes || n == 0x3eb {
 			fields["extraData"] = "0x01"
 		}
 		raw, err = json.Marshal(fields)
@@ -557,6 +570,9 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		n, _ := common.HexToInt64(m[1])
 		return n
 	}
+	// rpc2 answers headers slower: a read of the head's block goes first to
+	// the fastest round trip (byRoundTrip), so rpc1 is tried first there too.
+	headerDelay := map[string]time.Duration{"http://rpc1.localhost": 0, "http://rpc2.localhost": 5 * time.Millisecond}
 	for _, host := range []string{"http://rpc1.localhost", "http://rpc2.localhost"} {
 		gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).Reply(200).BodyString(`{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)
 		gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_syncing") }).Reply(200).BodyString(`{"jsonrpc":"2.0","id":1,"result":false}`)
@@ -567,10 +583,13 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 			}
 			if n < 0 {
 				n = latestNum.Load()
+				if rpc1Lags.Load() && host == "http://rpc1.localhost" {
+					n = min(n, 0x3ea)
+				}
 			}
 			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + headers[n] + `}`))
 			return r
-		}).BodyString(`{}`)
+		}).BodyString(`{}`).Delay(headerDelay[host])
 		// A block with transactions answers them; an empty one, or rpc1 for
 		// any block, answers an empty array. Receipts come as nodes send
 		// them, traces padded with whitespace.
@@ -606,6 +625,11 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	n.sources.start(ctx)
 	// The project calls it for a client request; the follow tap starts there.
 	evm.ClientRequested(n)
+	// Each poller casts its upstream's hash vote, as its interval does in
+	// production: 2 vendors back the pins.
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		require.NoError(t, u.EvmStatePoller().Poll(ctx))
+	}
 	request := func(method, ref string) *common.NormalizedRequest {
 		params := fmt.Sprintf(`["%s"]`, ref)
 		if method == "debug_traceBlockByNumber" {
@@ -702,13 +726,21 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	}, 15*time.Second, 10*time.Millisecond)
 	for method, counter := range calls {
 		forged := request(method, "0x3eb")
-		require.False(t, evm.HasVerifiedEmptyBlock(forged), "an empty-trie root in a header whose hash does not recompute proves nothing")
+		require.False(t, evm.HasVerifiedEmptyBlock(forged), "neither a header whose hash does not recompute where others' do, nor one vendor's vote, proves a block empty")
 		beforeForged := counter.Load()
 		resp, err = n.Forward(fctx(ctx), forged)
 		require.NoError(t, err)
 		resp.Release()
 		require.Greater(t, counter.Load()-beforeForged, int32(1), "the empty %s answer is not trusted on that header's word", method)
 		t.Logf("method=%s non-recomputing header calls=%d", method, counter.Load()-beforeForged)
+	}
+	if !recomputes {
+		// rpc1 reaches 0x3eb: the second vendor's vote proves it.
+		rpc1Lags.Store(false)
+		for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+			require.NoError(t, u.EvmStatePoller().Poll(ctx))
+		}
+		require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3eb")) }, 2*time.Second, 10*time.Millisecond)
 	}
 	for _, tc := range []struct {
 		name    string

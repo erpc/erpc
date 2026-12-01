@@ -4497,12 +4497,15 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 
 // HasVerifiedEmptyBlock reports whether the pinned header at the request's
 // block proves it has no transactions and used no gas, so its receipts and
-// traces are empty: its hash recomputes, its transactionsRoot is the
-// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
-// source headers carry no transactions, but only fields the hash commits
-// to; a chain whose profile turns transactionsRootRecompute off may leave
-// system transactions out of the root, so it proves nothing there. It never
-// fetches.
+// traces are empty: its transactionsRoot is the empty-trie root, its
+// gasUsed is 0, and its hash recomputes or, on a chain whose header format
+// eRPC cannot reproduce (Flow EVM, Sei), confirms holds it (q counted votes
+// from the evidence quorum of vendors). A mismatch, a hash the network's
+// format fails on while it reproduces others, is never proof. Header fields
+// alone prove it, since source headers carry no transactions, but only
+// fields the hash commits to; a chain whose profile turns
+// transactionsRootRecompute off may leave system transactions out of the
+// root, so it proves nothing there. It never fetches.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
@@ -4541,12 +4544,19 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if t == nil {
 		return false
 	}
-	h := t.state.Load().pinAt(uint64(number))
-	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff || !h.hashRecomputes() {
+	s := t.state.Load()
+	h := s.pinAt(uint64(number))
+	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
-	gas, err := common.HexToInt64(h.parsed.GasUsed)
-	return err == nil && gas == 0
+	if gas, err := common.HexToInt64(h.parsed.GasUsed); err != nil || gas != 0 {
+		return false
+	}
+	if h.hashRecomputes() {
+		return true
+	}
+	proof, _ := t.headerProof(h)
+	return proof != "mismatch" && s.backing.confirms(uint64(number))
 }
 
 // --- registry: one tracker per (network, group) ---
