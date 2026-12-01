@@ -36,13 +36,14 @@ type headFetcher struct {
 	// cacheFed: the cache's poll brought a first sight since the reset;
 	// the hold bounds taken before it were cleared then.
 	cacheFed bool
-	// phase is the newest first sight that bounds when its block came
-	// (saw): carried forward, it is when a later block is expected
-	// (carried). aim is where the probe goes relative to the expected
-	// arrival, the lane's: the arrival phase is the chain's, and each
-	// voter's round trip is apart.
-	phase headSight
-	aim   time.Duration
+	// phases are the newest first sights that bound when their blocks
+	// came (saw), oldest first, since the last missed slot or halt: the
+	// newest, carried forward, is when a later block is expected
+	// (carried), at the period they span (period). aim is where the probe
+	// goes relative to the expected arrival, the lane's: the arrival phase
+	// is the chain's, and each voter's round trip is apart.
+	phases []headSight
+	aim    time.Duration
 
 	// target is the block the slot loop fetches, the top sight's next;
 	// planned once its slot is laid (newSlot). slotAt is when target is
@@ -127,14 +128,15 @@ func (c *headFetcher) reset() {
 
 // saw records the first local sight of number at at, its evidence taken
 // at from, come via, timestamped ts, at block time bt. Each open fetch
-// answer below number is decided (answered). The sight is the phase
-// (spec §6.8) when it bounds its block's arrival: the first; after a
-// fetch of this slot answered below it (earlyAt), less half the time
-// between that answer's evidence and this one's, within which the block
-// came; before the phase carried to it; or past that plus aim and half a
-// block (a missed slot, a halt, a late proposal). The probe's own hit at
-// its aim says only when the fetcher fetched: as the anchor, each slot
-// added its aim to the last and the probes only grew later (P21).
+// answer below number is decided (answered). The sight is a phase (spec
+// §6.8) when it bounds its block's arrival: the first; after a fetch of
+// this slot answered below it (earlyAt), less half the time between that
+// answer's evidence and this one's, within which the block came; before
+// the phase carried to it; or past that plus aim and half a block (a
+// missed slot, a halt, a late proposal), which starts the phases over.
+// The probe's own hit at its aim says only when the fetcher fetched: as
+// the anchor, each slot added its aim to the last and the probes only
+// grew later (P21).
 func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts uint64, bt time.Duration) {
 	if number <= c.top() {
 		return
@@ -149,15 +151,17 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts 
 	}
 	s := headSight{number: number, at: at, from: from, ts: ts, pushed: via.pushed()}
 	c.sights = appendSight(c.sights, s)
-	carried := c.carried(s, bt)
-	switch {
-	case c.phase.number == 0 || at.Before(carried) || at.After(carried.Add(max(c.aim, 0)+bt/2)):
-		c.phase = s
-	case !c.earlyAt.IsZero():
-		c.phase = s
+	if len(c.phases) == 0 {
+		c.phases = []headSight{s}
+	} else if carried := c.carried(s, bt); at.After(carried.Add(max(c.aim, 0) + bt/2)) {
+		c.phases = []headSight{s}
+	} else if at.Before(carried) {
+		c.phases = appendSight(c.phases, s)
+	} else if !c.earlyAt.IsZero() {
 		if from.After(c.earlyAt) {
-			c.phase.at = at.Add(-from.Sub(c.earlyAt) / 2)
+			s.at = at.Add(-from.Sub(c.earlyAt) / 2)
 		}
+		c.phases = appendSight(c.phases, s)
 	}
 	for id, v := range c.ups {
 		if v.open && v.asked < number {
@@ -284,32 +288,48 @@ func (c *headFetcher) fast(cands []fetchCandidate, bt time.Duration) bool {
 }
 
 // expected is when target is expected to reach the probe's voter
-// (spec §6.8): the top block's carried sight (carried), one block (on a
+// (spec §6.8): the top block's carried sight (carried), one period (on a
 // slot chain one slot), and the lane's aim.
 func (c *headFetcher) expected(bt time.Duration) time.Time {
 	top := c.sights[len(c.sights)-1]
+	next := c.period(bt)
 	if slot, ok := slotOf(bt); ok && top.ts > 0 {
-		bt = slot
+		next = slot
 	}
-	return c.carried(top, bt).Add(bt + c.aim)
+	return c.carried(top, bt).Add(next + c.aim)
 }
 
-// carried is when the phase (saw) says block s first reached this
-// instance: on a slot chain, the phase's sight plus the time between
+// carried is when the newest phase (saw) says block s first reached
+// this instance: on a slot chain, the phase's sight plus the time between
 // both headers' timestamps, since a slot's timestamp says when it began
-// (a missed slot included); else plus a block time per number. The
-// chain's arrival phase, where in its slot each block comes, is a
-// mint's: it holds the whole run (a whole-second grid minted 0-1 s into
-// each second), so the aim is only a margin there too. Aimed from the
-// slot's timestamp, the aim had to learn that phase a step per early
-// probe: 0.9 s in, P20-zora-lag took 1.29 head fetches per block, 0.3 s
-// in, 1.05.
+// (a missed slot included); else plus a period per number. The chain's
+// arrival phase, where in its slot each block comes, is a mint's: it
+// holds the whole run (a whole-second grid minted 0-1 s into each
+// second), so the aim is only a margin there too. Aimed from the slot's
+// timestamp, the aim had to learn that phase a step per early probe:
+// 0.9 s in, P20-zora-lag took 1.29 head fetches per block, 0.3 s in, 1.05.
 func (c *headFetcher) carried(s headSight, bt time.Duration) time.Time {
-	p := c.phase
+	p := c.phases[len(c.phases)-1]
 	if _, ok := slotOf(bt); ok && p.ts > 0 && s.ts >= p.ts {
 		return p.at.Add(time.Duration(s.ts-p.ts) * time.Second)
 	}
-	return p.at.Add(time.Duration(s.number-p.number) * bt)
+	return p.at.Add(time.Duration(s.number-p.number) * c.period(bt))
+}
+
+// period is the time per block from the oldest phase to the newest, once
+// they span 16 numbers (a phase's 30 ms spread on P21 then errs at most
+// 2 ms a block; over 4 it erred 4 ms), else bt. The block time estimate
+// reads whole-second timestamps: on P21's 0.25 s blocks it went 357 ms
+// cold, 233 ms at 24 s and 250 ms only after a minute; carried at 233 ms,
+// a phase was 17 ms later each block, so every few blocks a probe came
+// early, until an aim of 50 ms (P21 pod-4: 44 of the first 240 probes
+// early, 6.3% over the run).
+func (c *headFetcher) period(bt time.Duration) time.Duration {
+	first, last := c.phases[0], c.phases[len(c.phases)-1]
+	if n := last.number - first.number; n >= 16 && last.at.After(first.at) {
+		return last.at.Sub(first.at) / time.Duration(n)
+	}
+	return bt
 }
 
 // slotOf is the slot of a chain whose block time bt is 2 s or more
@@ -507,10 +527,11 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 // the retries' first gap) if it answered early and the block came within
 // the slot window (a missed slot or a late proposal moves none), else
 // down a 32nd step: about one probe in 33 is early and finds the block a
-// gap later. An aim above a step falls a 16th of itself instead, so one
-// a cold block time raised falls back within seconds (P21: 230 ms at the
-// start, still 136 ms 5 minutes later). The slot's sight sends the turns
-// it left unsent as votes (vote). Then the new slot's due turns are laid
+// gap later. The aim stays within the slot window: an early probe whose
+// block came past it moves none, so an aim past it only waits longer (a
+// cold block time raised it to 230 ms on P21, which a 16th of the aim a
+// block brought back down). The slot's sight sends the turns it left
+// unsent as votes (vote). Then the new slot's due turns are laid
 // (spec §6.8 turns): at most ceil(Σ min(1, bt/I)) voters due by the expected
 // arrival, longest waiting first. On an aimed slot those within bt/4 of
 // the fastest voter's score are its rungs, slowest first, a step apart,
@@ -526,14 +547,12 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	top := c.sights[len(c.sights)-1]
 	moved := c.planned && target != c.target
 	if moved && c.probe != nil {
-		step := max(2*c.bestRTT(cands), bt/40)
+		step, win := max(2*c.bestRTT(cands), bt/40), c.window(cands, bt)
 		switch {
-		case !c.early && c.aim > step:
-			c.aim -= c.aim / 16
 		case !c.early:
-			c.aim = max(c.aim-step/32, -bt/4)
-		case !top.from.After(c.slotAt.Add(c.window(cands, bt))):
-			c.aim = min(c.aim+step, bt)
+			c.aim = max(min(c.aim, win)-step/32, -bt/4)
+		case !top.from.After(c.slotAt.Add(win)):
+			c.aim = min(c.aim+step, win)
 		}
 	}
 	if moved && pace == 0 {
