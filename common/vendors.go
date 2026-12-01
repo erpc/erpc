@@ -63,10 +63,9 @@ type CreditUsage struct {
 }
 
 // CreditUsageReportLag is how far behind its fetch a usage reading may still
-// be incomplete: vendors count usage late. QuickNode publishes hourly buckets
-// 1-2 h after they close (2026-12-01: at 02:10 UTC the 01:00 hour read 0), so
-// a pace against the allowance pro-rated to the fetch reads uncounted usage
-// as unspent credit, most of all early in a period.
+// be incomplete: vendors count usage late, some in hourly buckets published
+// after the hour closes. A pace against the allowance pro-rated to the fetch
+// reads uncounted usage as unspent credit, most of all early in a period.
 const CreditUsageReportLag = 2 * time.Hour
 
 // Pace is Used over the allowance pro-rated to `now` minus
