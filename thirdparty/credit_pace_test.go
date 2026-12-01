@@ -40,12 +40,13 @@ func (u *pacedUpstream) Uncordon(method, reason string) {}
 
 // creditPaceVendor is one prepaid vendor's account APIs, mocked: the server
 // answers the account's endpoint/app list at once and holds the usage
-// reading until release closes.
+// reading until release closes. dataThrough is the latest time the reading
+// counts, for a vendor whose API reports it.
 type creditPaceVendor struct {
 	name                  string
 	create                func() common.Vendor
 	point                 func(serverURL string) (restore func())
-	handler               func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc
+	handler               func(used int64, periodStart, dataThrough time.Time, release <-chan struct{}) http.HandlerFunc
 	accountKey            func(r *http.Request) string
 	accountListed         func(v common.Vendor, key string) bool
 	onAccount, offAccount string
@@ -79,15 +80,17 @@ func creditGauge(t *testing.T, vec *prometheus.GaugeVec, vendor, upstream string
 // configured last place once ahead, and is dropped near the allowance. An
 // upstream on another account (its credits bill elsewhere) never gets credit
 // fields, so it keeps its configured place. Cold start, before the first
-// usage and account-list readings, keeps the configured order, and so does
-// a period's first common.CreditUsageReportLag: its usage is not counted yet.
+// usage and account-list readings, keeps the configured order, and so does a
+// period whose usage the vendor has not counted yet: pace runs to when each
+// vendor's count is complete, so a fresh period is not read as unspent.
 // The upstream_credit_remaining / upstream_credit_pace gauges carry exactly
 // the fields the policy saw: absent at cold start, off the account and after
 // the engine stops.
 func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 	const allowance = int64(90_000_000_000)
-	tenDaysIn := time.Now().Add(-10 * 24 * time.Hour).UTC().Truncate(time.Second)
-	justStarted := time.Now().Add(-30 * time.Minute).UTC().Truncate(time.Second)
+	now := time.Now().UTC().Truncate(time.Second)
+	tenDaysIn := now.Add(-10 * 24 * time.Hour)
+	justStarted := now.Add(-30 * time.Minute)
 	vendors := []creditPaceVendor{
 		{
 			name:   "quicknode",
@@ -97,7 +100,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 				quicknodeUsageURL, quicknodeEndpointsURL = base+"/v0/usage/rpc", base+"/v0/endpoints"
 				return func() { quicknodeUsageURL, quicknodeEndpointsURL = prevUsage, prevEndpoints }
 			},
-			handler: func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc {
+			handler: func(used int64, periodStart, _ time.Time, release <-chan struct{}) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/v0/endpoints":
@@ -126,7 +129,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 				alchemyUsageURL, alchemyAppsURL = base+"/v1/usage/summary", base+"/v1/apps"
 				return func() { alchemyUsageURL, alchemyAppsURL = prevUsage, prevApps }
 			},
-			handler: func(used int64, periodStart time.Time, release <-chan struct{}) http.HandlerFunc {
+			handler: func(used int64, periodStart, dataThrough time.Time, release <-chan struct{}) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/v1/apps":
@@ -139,7 +142,7 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 					case "/v1/usage/summary":
 						<-release
 						_, _ = fmt.Fprintf(w, `{"data":{"billingPeriod":{"startTime":%q,"endTime":%q},"totals":{"monthToDate":{"amount":"%d","unit":"ALCHEMY_COMPUTE_UNIT","usd":"1.00"},"last7Days":{"amount":"0","unit":"ALCHEMY_COMPUTE_UNIT"},"last30Days":{"amount":"0","unit":"ALCHEMY_COMPUTE_UNIT"}},"freshness":{"dataThrough":%q,"containsPartialToday":true,"updateCadence":"minute"}}}`,
-							periodStart.Format(time.RFC3339), periodStart.AddDate(0, 1, 0).Format(time.RFC3339), used, time.Now().UTC().Format(time.RFC3339))
+							periodStart.Format(time.RFC3339), periodStart.AddDate(0, 1, 0).Format(time.RFC3339), used, dataThrough.Format(time.RFC3339))
 					default:
 						w.WriteHeader(http.StatusNotFound)
 					}
@@ -158,20 +161,41 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 		for _, tc := range []struct {
 			apiKey      string
 			periodStart time.Time
+			dataThrough time.Time
 			used        int64
-			want        []string
+			want        map[string][]string
 		}{
-			{apiKey: "behind-pace", periodStart: tenDaysIn, used: 1_000_000_000, want: []string{"prepaid", "fallback", "other-account"}},
-			{apiKey: "ahead-pace", periodStart: tenDaysIn, used: 50_000_000_000, want: []string{"fallback", "prepaid", "other-account"}},
-			{apiKey: "at-allowance", periodStart: tenDaysIn, used: allowance - 1_000_000_000, want: []string{"fallback", "other-account"}},
-			{apiKey: "uncounted-start", periodStart: justStarted, used: 0, want: []string{"fallback", "prepaid", "other-account"}},
+			{apiKey: "behind-pace", periodStart: tenDaysIn, dataThrough: now, used: 1_000_000_000, want: map[string][]string{
+				"quicknode": {"prepaid", "fallback", "other-account"},
+				"alchemy":   {"prepaid", "fallback", "other-account"},
+			}},
+			{apiKey: "ahead-pace", periodStart: tenDaysIn, dataThrough: now, used: 50_000_000_000, want: map[string][]string{
+				"quicknode": {"fallback", "prepaid", "other-account"},
+				"alchemy":   {"fallback", "prepaid", "other-account"},
+			}},
+			{apiKey: "at-allowance", periodStart: tenDaysIn, dataThrough: now, used: allowance - 1_000_000_000, want: map[string][]string{
+				"quicknode": {"fallback", "other-account"},
+				"alchemy":   {"fallback", "other-account"},
+			}},
+			// 30 minutes in, nothing billed yet. Alchemy counts through now, so
+			// the period is truly behind pace; QuickNode's count lags hours, so
+			// it has no pace yet.
+			{apiKey: "fresh-start", periodStart: justStarted, dataThrough: now, used: 0, want: map[string][]string{
+				"quicknode": {"fallback", "prepaid", "other-account"},
+				"alchemy":   {"prepaid", "fallback", "other-account"},
+			}},
+			// Alchemy reports it has counted nothing past the period start.
+			{apiKey: "uncounted-start", periodStart: justStarted, dataThrough: justStarted, used: 0, want: map[string][]string{
+				"quicknode": {"fallback", "prepaid", "other-account"},
+				"alchemy":   {"fallback", "prepaid", "other-account"},
+			}},
 		} {
 			t.Run(vendor.name+"/"+tc.apiKey, func(t *testing.T) {
 				release := make(chan struct{})
 				// A failed assertion before the release must still free the held
 				// usage handler, or server.Close waits on it forever.
 				releaseUsage := sync.OnceFunc(func() { close(release) })
-				serve := vendor.handler(tc.used, tc.periodStart, release)
+				serve := vendor.handler(tc.used, tc.periodStart, tc.dataThrough, release)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if vendor.accountKey(r) != tc.apiKey {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -246,13 +270,13 @@ func TestCreditPace_DrivesPolicyOrder(t *testing.T) {
 					return ok
 				}, 5*time.Second, 10*time.Millisecond)
 
-				require.Equal(t, tc.want, order())
+				require.Equal(t, tc.want[vendor.name], order())
 
 				remaining, ok := creditGauge(t, telemetry.MetricUpstreamCreditRemaining, vendor.name, "prepaid")
 				require.True(t, ok)
 				require.Equal(t, float64(allowance-tc.used), remaining)
-				reading := common.CreditUsage{Used: tc.used, PeriodStart: tc.periodStart, PeriodEnd: tc.periodStart.AddDate(0, 1, 0)}
-				wantPace, paced := reading.Pace(allowance, time.Now())
+				reading, _ := provider.CreditUsage(&logger, onAccount)
+				wantPace, paced := reading.Pace(allowance)
 				pace, ok := creditGauge(t, telemetry.MetricUpstreamCreditPace, vendor.name, "prepaid")
 				require.Equal(t, paced, ok, "upstream_credit_pace present")
 				require.InDelta(t, wantPace, pace, 1e-4)

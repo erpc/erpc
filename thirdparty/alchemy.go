@@ -485,7 +485,9 @@ func alchemyAdminGet(ctx context.Context, rawURL, accessKey string, out interfac
 // fetchAlchemyUsage reads the team's month-to-date CU from GET
 // /v1/usage/summary (needs the Usage read permission). Documented shape:
 // {"data":{"billingPeriod":{"startTime":<ISO>,"endTime":<ISO>},
-// "totals":{"monthToDate":{"amount":"<decimal>","unit":"ALCHEMY_COMPUTE_UNIT"},...}}}.
+// "totals":{"monthToDate":{"amount":"<decimal>","unit":"ALCHEMY_COMPUTE_UNIT"},...},
+// "freshness":{"dataThrough":<ISO>,...}}}; dataThrough is the latest time
+// the totals include.
 func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsage, error) {
 	var body struct {
 		Data *struct {
@@ -499,6 +501,9 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 					Unit   string `json:"unit"`
 				} `json:"monthToDate"`
 			} `json:"totals"`
+			Freshness struct {
+				DataThrough time.Time `json:"dataThrough"`
+			} `json:"freshness"`
 		} `json:"data"`
 	}
 	if err := alchemyAdminGet(ctx, alchemyUsageURL, accessKey, &body); err != nil {
@@ -506,6 +511,9 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 	}
 	if body.Data == nil || body.Data.BillingPeriod.StartTime.IsZero() || !body.Data.BillingPeriod.EndTime.After(body.Data.BillingPeriod.StartTime) {
 		return common.CreditUsage{}, fmt.Errorf("alchemy usage: no billing period in response")
+	}
+	if body.Data.Freshness.DataThrough.IsZero() {
+		return common.CreditUsage{}, fmt.Errorf("alchemy usage: no freshness.dataThrough in response")
 	}
 	mtd := body.Data.Totals.MonthToDate
 	if mtd.Unit != "ALCHEMY_COMPUTE_UNIT" {
@@ -516,10 +524,11 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 		return common.CreditUsage{}, fmt.Errorf("alchemy usage: monthToDate amount %q is not a CU count", mtd.Amount)
 	}
 	return common.CreditUsage{
-		Used:        int64(used),
-		PeriodStart: body.Data.BillingPeriod.StartTime,
-		PeriodEnd:   body.Data.BillingPeriod.EndTime,
-		FetchedAt:   time.Now(),
+		Used:           int64(used),
+		PeriodStart:    body.Data.BillingPeriod.StartTime,
+		PeriodEnd:      body.Data.BillingPeriod.EndTime,
+		FetchedAt:      time.Now(),
+		CountedThrough: body.Data.Freshness.DataThrough,
 	}, nil
 }
 

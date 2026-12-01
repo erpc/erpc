@@ -54,27 +54,25 @@ type CreditUsageProvider interface {
 
 // CreditUsage is one account usage reading. PeriodStart/PeriodEnd bound the
 // billing period the Used credits belong to; FetchedAt is when the vendor
-// API returned it.
+// API returned it. CountedThrough is when Used is complete up to: vendors
+// count usage late, so a reading's last minutes or hours are not in Used yet,
+// and each vendor sets this from its own reporting lag.
 type CreditUsage struct {
-	Used        int64
-	PeriodStart time.Time
-	PeriodEnd   time.Time
-	FetchedAt   time.Time
+	Used           int64
+	PeriodStart    time.Time
+	PeriodEnd      time.Time
+	FetchedAt      time.Time
+	CountedThrough time.Time
 }
 
-// CreditUsageReportLag is how far behind its fetch a usage reading may still
-// be incomplete: vendors count usage late, some in hourly buckets published
-// after the hour closes. A pace against the allowance pro-rated to the fetch
-// reads uncounted usage as unspent credit, most of all early in a period.
-const CreditUsageReportLag = 2 * time.Hour
-
-// Pace is Used over the allowance pro-rated to `now` minus
-// CreditUsageReportLag: 1.0 means on track to spend exactly the allowance by
-// period end, above 1.0 means ahead of it. ok=false within the period's first
-// CreditUsageReportLag, where no counted usage can be judged.
-func (c CreditUsage) Pace(allowance int64, now time.Time) (float64, bool) {
+// Pace is Used over the allowance pro-rated to CountedThrough: 1.0 means on
+// track to spend exactly the allowance by period end, above 1.0 means ahead
+// of it. Pro-rating to the fetch instead would read uncounted usage as unspent
+// credit, most of all early in a period. ok=false until CountedThrough is
+// past PeriodStart: no counted usage to judge yet.
+func (c CreditUsage) Pace(allowance int64) (float64, bool) {
 	total := c.PeriodEnd.Sub(c.PeriodStart)
-	elapsed := now.Add(-CreditUsageReportLag).Sub(c.PeriodStart)
+	elapsed := c.CountedThrough.Sub(c.PeriodStart)
 	if allowance <= 0 || total <= 0 || elapsed <= 0 {
 		return 0, false
 	}

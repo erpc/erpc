@@ -979,8 +979,8 @@ export interface UpstreamConfig {
      * CreditAllowance is the prepaid credit allowance of the vendor account
      * this upstream bills to. When set and the vendor reports account usage
      * (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-     * credits used this billing period over the allowance pro-rated to
-     * common.CreditUsageReportLag ago, absent in a period's first such lag.
+     * credits used this billing period over the allowance pro-rated to when
+     * the vendor's count is complete (common.CreditUsage.CountedThrough).
      */
     creditAllowance?: CreditAllowanceConfig;
     shadow?: ShadowUpstreamConfig;

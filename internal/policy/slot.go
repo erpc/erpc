@@ -220,7 +220,7 @@ func (s *Slot) stop() {
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
 	s.emitHeldPositions(nil, nil)
-	s.emitCreditGauges(nil, time.Time{})
+	s.emitCreditGauges(nil)
 }
 
 // decisionsRingSize bounds the slot's in-memory decision history.
@@ -241,7 +241,7 @@ func (s *Slot) tickOnce() {
 
 	// Re-resolve upstreams each tick so newly-bootstrapped ones become visible.
 	ups := s.upstreamsFn()
-	s.emitCreditGauges(ups, start)
+	s.emitCreditGauges(ups)
 
 	// 1. Snapshot metrics for every upstream.
 	metrics, metricsAcrossMethods, metricsByMethod := snapshotMetrics(s.engine.tracker, ups, s.method, parseFinality(s.finality))
@@ -536,7 +536,7 @@ type creditSeries struct{ vendor, upstream string }
 // the series of upstreams that no longer have them. Only the network's
 // wildcard slot emits: the values are account-wide, so every other slot of
 // the network would write the same numbers.
-func (s *Slot) emitCreditGauges(ups []common.Upstream, now time.Time) {
+func (s *Slot) emitCreditGauges(ups []common.Upstream) {
 	if s.method != "*" || s.finality != "*" || s.boundary != "*" {
 		return
 	}
@@ -549,7 +549,7 @@ func (s *Slot) emitCreditGauges(ups []common.Upstream, now time.Time) {
 		}
 		series := creditSeries{vendor: u.VendorName(), upstream: u.Id()}
 		telemetry.MetricUpstreamCreditRemaining.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(float64(allowance - usage.Used))
-		if pace, ok := usage.Pace(allowance, now); ok {
+		if pace, ok := usage.Pace(allowance); ok {
 			telemetry.MetricUpstreamCreditPace.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(pace)
 		} else {
 			telemetry.MetricUpstreamCreditPace.DeleteLabelValues(project, series.vendor, s.networkLabel, series.upstream)
