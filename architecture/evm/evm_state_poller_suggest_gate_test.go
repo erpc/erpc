@@ -186,7 +186,8 @@ func chainIdRecheckFast(t *testing.T) {
 
 // A fixed endpoint recovers without any further head move: the recheck lifts
 // the availability class it set, and only that class, so an operator cordon
-// placed meanwhile stays.
+// placed meanwhile stays. The lift ends heads' gate first, reads the head,
+// then lifts the class: the class list is the lift's end.
 func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	chainIdRecheckFast(t)
 	up := newSuggestGateUpstream(123, "999", nil)
@@ -203,10 +204,10 @@ func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 
 	up.Cordon("*", "ops maintenance")
 	up.setChainId("123", nil)
-	require.Eventually(t, func() bool { return !p.ChainIdCordoned() }, 2*time.Second, 10*time.Millisecond,
-		"matching chainId must lift the chain-identity cordon with no head move")
-	assert.Equal(t, []common.CordonClass{common.CordonClassOperator}, up.cordonClasses(),
-		"recovery must clear only the availability class")
+	require.Eventually(t, func() bool {
+		return slices.Equal([]common.CordonClass{common.CordonClassOperator}, up.cordonClasses())
+	}, 2*time.Second, 10*time.Millisecond, "matching chainId must lift only the availability class, with no head move")
+	assert.False(t, p.ChainIdCordoned())
 	assert.Equal(t, int64(1000), p.LatestBlock())
 }
 
