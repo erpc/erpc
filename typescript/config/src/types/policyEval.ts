@@ -109,13 +109,16 @@ export type PolicyEvalUpstream = {
   readonly config: UpstreamConfig;
   readonly metrics: PolicyEvalUpstreamMetrics;
   /**
-   * Account credits used this billing period over the pro-rata
-   * `creditAllowance` (1.0 = on track). Absent without an allowance,
-   * before the vendor's first usage reading, or when the reading is over
-   * 30 minutes old.
+   * Account credits used this billing period over the `creditAllowance`
+   * pro-rated to 2 h ago (1.0 = on track; vendors count usage late).
+   * Absent without an allowance, before the vendor's first usage reading,
+   * when the reading is over 30 minutes old, or in the period's first 2 h.
    */
   readonly creditPace?: number;
-  /** `creditAllowance.credits` minus account credits used; absent like `creditPace`. */
+  /**
+   * `creditAllowance.credits` minus account credits used; absent like
+   * `creditPace`, except in the period's first 2 h, where it is present.
+   */
   readonly creditRemaining?: number;
 
   /**

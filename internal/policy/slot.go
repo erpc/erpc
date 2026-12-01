@@ -549,7 +549,11 @@ func (s *Slot) emitCreditGauges(ups []common.Upstream, now time.Time) {
 		}
 		series := creditSeries{vendor: u.VendorName(), upstream: u.Id()}
 		telemetry.MetricUpstreamCreditRemaining.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(float64(allowance - usage.Used))
-		telemetry.MetricUpstreamCreditPace.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(usage.Pace(allowance, now))
+		if pace, ok := usage.Pace(allowance, now); ok {
+			telemetry.MetricUpstreamCreditPace.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(pace)
+		} else {
+			telemetry.MetricUpstreamCreditPace.DeleteLabelValues(project, series.vendor, s.networkLabel, series.upstream)
+		}
 		gauged = append(gauged, series)
 	}
 	for _, old := range s.creditGauged {

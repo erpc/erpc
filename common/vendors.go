@@ -62,18 +62,26 @@ type CreditUsage struct {
 	FetchedAt   time.Time
 }
 
-// Pace is Used over the allowance pro-rated to `now`: 1.0 means on track to
-// spend exactly the allowance by period end, above 1.0 means ahead of it.
-func (c CreditUsage) Pace(allowance int64, now time.Time) float64 {
+// CreditUsageReportLag is how far behind its fetch a usage reading may still
+// be incomplete: vendors count usage late, some in hourly buckets published
+// after the hour closes. A pace against the allowance pro-rated to the fetch
+// reads uncounted usage as unspent credit, most of all early in a period.
+const CreditUsageReportLag = 2 * time.Hour
+
+// Pace is Used over the allowance pro-rated to `now` minus
+// CreditUsageReportLag: 1.0 means on track to spend exactly the allowance by
+// period end, above 1.0 means ahead of it. ok=false within the period's first
+// CreditUsageReportLag, where no counted usage can be judged.
+func (c CreditUsage) Pace(allowance int64, now time.Time) (float64, bool) {
 	total := c.PeriodEnd.Sub(c.PeriodStart)
-	elapsed := now.Sub(c.PeriodStart)
+	elapsed := now.Add(-CreditUsageReportLag).Sub(c.PeriodStart)
 	if allowance <= 0 || total <= 0 || elapsed <= 0 {
-		return 0
+		return 0, false
 	}
 	if elapsed > total {
 		elapsed = total
 	}
-	return float64(c.Used) / (float64(allowance) * elapsed.Seconds() / total.Seconds())
+	return float64(c.Used) / (float64(allowance) * elapsed.Seconds() / total.Seconds()), true
 }
 
 // ResolveCreditUnits is the shared table-resolution convention most
