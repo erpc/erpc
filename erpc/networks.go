@@ -127,6 +127,12 @@ type Network struct {
 	// by-number client answers from it held (*atomic.Int64): holder
 	// evidence for Firm and routing only, never a head report (spec §6.5).
 	heldAt sync.Map
+	// tapSent is the highest block a tap of this instance wrote
+	// (noteTapSent), and tapSentShared the highest any instance sharing
+	// state wrote: what a read at or below them was promised
+	// (countTapPromise). tapSentShared is nil without shared state.
+	tapSent       atomic.Uint64
+	tapSentShared data.CounterInt64SharedVariable
 	// rangeAsks is, per upstream id, its newest range-check Ask (spec
 	// §6.4 range check): every range check of that block or a lower one
 	// joins it.
@@ -1454,8 +1460,10 @@ func (n *Network) refuseFutureRange(req *common.NormalizedRequest, method string
 // missing-data answers at or below Firm can be legit (an index past a
 // block's count, a state read on a pruned node), and blocks below the
 // head region are availability, not the promise: no refusal, as for
-// requests naming no block and empty answers.
-func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error) {
+// requests naming no block and empty answers. It counts the tap promise
+// too (countTapPromise), against sent.
+func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, sent uint64) {
+	n.countTapPromise(ctx, req, resp, err, sent)
 	v := req.HeadRefusal()
 	if v == nil || v.Block <= 0 {
 		return
@@ -1495,6 +1503,83 @@ func (n *Network) inHeadRegion(v *common.HeadRefusal) bool {
 	return v.Latest > 0 && n.chainTracker != nil && v.Block <= v.Latest && v.Block > v.Latest-int64(n.chainTracker.ReorgWindow())
 }
 
+// countTapPromise counts a block read of a tap-promise method
+// (common.TapPromiseMethod) whose final answer is a JSON null or a
+// missing-data error, for a block N with sent − reorgWindow < N ≤ sent,
+// sent the highest block a tap of any instance sharing state wrote
+// before the read began (tapSentHigh): the tap promise broke (spec §17).
+// A read above sent is a client reading ahead, and a block below the
+// window is availability: neither is counted. A read by hash counts only
+// for a hash this instance's view pins, which gives its number: a hash
+// off the pins can be a reorged block. eth_getLogs counts only by
+// blockHash: an empty range is an answer.
+func (n *Network) countTapPromise(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, sent uint64) {
+	if sent == 0 || n.chainTracker == nil {
+		return
+	}
+	if (err != nil && !missingDataErr(err)) || (err == nil && !isNullResult(ctx, resp)) {
+		return
+	}
+	method, _ := req.Method()
+	if !common.TapPromiseMethod(method) {
+		return
+	}
+	ref, bn, rerr := evm.ExtractBlockReferenceFromRequest(ctx, req)
+	if rerr != nil {
+		return
+	}
+	var number uint64
+	switch {
+	case len(ref) == 66:
+		// A number ref parses as a hash too, zero-padded to 32 bytes.
+		h, herr := util.ParseBlockHashHexToBytes(ref)
+		num, ok := n.chainTracker.HeldNumber(ref)
+		if herr != nil || !ok || num <= 0 {
+			return
+		}
+		c := indexer.Cursor{Number: uint64(num)}
+		copy(c.Hash[:], h)
+		if !n.chainTracker.View().Pinned(c) {
+			return
+		}
+		number = c.Number
+	case bn > 0 && method != "eth_getLogs":
+		number = uint64(bn)
+	default:
+		return
+	}
+	if number <= sent && number+uint64(n.chainTracker.ReorgWindow()) > sent {
+		common.BreakTapPromise(n.projectId, n.Label(), method)
+	}
+}
+
+// noteTapSent raises the tap marks to block, a block a tap is about to
+// write: this instance's at once, the shared one only when this
+// instance's rose, so each instance publishes each block once.
+func (n *Network) noteTapSent(block uint64) {
+	for sent := n.tapSent.Load(); block > sent; sent = n.tapSent.Load() {
+		if n.tapSent.CompareAndSwap(sent, block) {
+			if n.tapSentShared != nil {
+				n.tapSentShared.TryUpdate(context.Background(), int64(block), time.Now())
+			}
+			return
+		}
+	}
+}
+
+// tapSentHigh is the highest block a tap of any instance sharing state
+// wrote, as this instance knows it: its own, or the shared mark another
+// instance published. Only a tap's write raises either, and a tap writes
+// only a block its view pins at or below its Head, so a vendor's bogus
+// head report never does.
+func (n *Network) tapSentHigh() uint64 {
+	sent := n.tapSent.Load()
+	if n.tapSentShared != nil {
+		sent = max(sent, uint64(max(n.tapSentShared.GetValue(), 0)))
+	}
+	return sent
+}
+
 // isNullResult reports whether resp's result is JSON null.
 func isNullResult(ctx context.Context, resp *common.NormalizedResponse) bool {
 	if resp == nil {
@@ -1529,10 +1614,12 @@ func (n *Network) rangeHeld(method string, u common.Upstream, refusal *common.He
 }
 
 // holdsBlock reports whether u's evidence (reachedHead, uncredited)
-// reaches block.
+// reaches block. headLagToleranceBlocks is no evidence: it lets the gate
+// send u a block above its head, and a node whose log index lacks the block
+// answers eth_getLogs with an empty range (spec §19 P23-band-tol).
 func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 	head := n.reachedHead(u, 0)
-	return head > 0 && common.EvmHeadReaches(u, head, block)
+	return head > 0 && head >= block
 }
 
 // logsGate is the logs gate on u's empty eth_getLogs answer of req, one
@@ -1712,6 +1799,60 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			return canceled()
 		}
 	}
+}
+
+// nullSweep asks at once every upstream the leg may still select (next,
+// attempted), once one answered req's transaction lookup null (spec §6.4
+// null tx lookup): the null is the answer only when each of them gives it,
+// so a null asks them all anyway, and asked one after another it took the
+// sum of their round trips, the slowest's in full. It returns the first
+// non-empty answer and cancels the other asks; nil when none found the
+// transaction.
+func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error)) *common.NormalizedResponse {
+	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
+	defer span.End()
+	var ups []common.Upstream
+	for {
+		u, err := next()
+		if err != nil {
+			break
+		}
+		if _, seen := attempted[u.Id()]; seen {
+			// Picks wrapped around: free the reservation, as the leg does.
+			req.ConsumedUpstreams.Delete(u)
+			break
+		}
+		attempted[u.Id()] = struct{}{}
+		if skipErr, retryable := n.checkUpstreamBlockAvailability(ctx, u, req, method); skipErr != nil {
+			ulg := n.logger.With().Str("upstreamId", u.Id()).Logger()
+			n.handleBlockSkip(ctx, span, &ulg, u, req, method, skipErr, retryable)
+			continue
+		}
+		ups = append(ups, u)
+	}
+	span.SetAttributes(attribute.Int("asked", len(ups)))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		r   *common.NormalizedResponse
+		err error
+	}
+	answers := make(chan answer, len(ups))
+	for _, u := range ups {
+		go func() {
+			r, err := send(ctx, u)
+			answers <- answer{r, err}
+		}()
+	}
+	for range ups {
+		a := <-answers
+		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && !isEmptyNetworkResult(method, a.r) {
+			span.SetAttributes(attribute.String("outcome", "found"))
+			return a.r
+		}
+	}
+	span.SetAttributes(attribute.String("outcome", "null"))
+	return nil
 }
 
 // logsHedgeDelay is how long the logs probe waits on holder v before it
@@ -2792,6 +2933,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			return resp, err
 		}
 	}
+	// Taken before any dispatch: a block a tap writes while the read runs
+	// was not promised to it (countTapPromise).
+	sent := n.tapSentHigh()
 	// One Head per request (spec §7), taken before the multiplexer and the
 	// cache, and its tags interpolated to it: the cache key, every attempt
 	// and hedge, and the response all see the same latest. The block the
@@ -3026,7 +3170,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 	if resp, ok := n.tryShortCircuitFutureBlock(ctx, req); ok {
 		forwardSpan.SetAttributes(attribute.Bool("future_block.short_circuit", true))
-		n.countRefusal(ctx, req, resp, nil)
+		n.countRefusal(ctx, req, resp, nil, sent)
 		if mlx != nil {
 			mlx.Close(ctx, resp, nil)
 		}
@@ -3312,7 +3456,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					fwdCtx, cancelBound = context.WithTimeoutCause(loopCtx, bound, errAboveLatestBound)
 				}
 				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.Retries)
-				if err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound) {
+				cut := err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound)
+				if cut {
 					// A vendor that holds a read until the block exists
 					// held it past its usual answer: that attempt is a
 					// miss (spec §6.4 band).
@@ -3407,7 +3552,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				}
 				finalEmpty := false
 				if refusal.AboveFirm() && missing {
-					verdict := refusal.Miss(leg)
+					var verdict common.MissVerdict
+					if cut {
+						verdict = refusal.MissCut(leg)
+					} else {
+						verdict = refusal.Miss(leg)
+					}
 					if emptyAnswer && evm.AnswersAtOnce(effectiveReq) && (refusal.Held || refusal.Rule == common.HeadThin) {
 						// A block we announced or pin exists: a node's
 						// null for it is that node's missing data, never
@@ -3417,16 +3567,32 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 					switch {
 					case refusal.Rule == common.HeadBand && evm.AnswersAtOnce(effectiveReq):
-						// An eth_getBlockByNumber above Latest asks only
-						// upstreams whose evidence reaches the block, then
-						// takes the answer, the truthful null included: no
-						// other upstream, leg or network retry asks again
-						// (spec §6.4 band). Swept, a block no vendor served
-						// yet cost every upstream a call, and the ones that
-						// hold such a read until the block exists held it
-						// seconds.
+						// An eth_getBlockByNumber above Latest asks the
+						// upstreams whose evidence reaches the block, else,
+						// on the leg's first miss, one upstream no leg asked:
+						// a node can hold the block before its report shows
+						// it. Then it takes the answer, the truthful null
+						// included: no other upstream, leg or network retry
+						// asks again (spec §6.4 band). Swept, a block no
+						// vendor served yet cost every upstream a call, and
+						// the ones that hold such a read until the block
+						// exists held it seconds.
+						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
+						if next == nil && verdict == common.MissRetry {
+							asked, open := maps.Clone(attempted), false
+							for _, up := range effectiveReq.Upstreams() {
+								if !effectiveReq.Untried(up) {
+									asked[up.Id()] = struct{}{}
+								} else if _, seen := asked[up.Id()]; !seen {
+									open = true
+								}
+							}
+							if open {
+								next = n.headFirst(loopCtx, effectiveReq, asked, refusal.Block)
+							}
+						}
 						verdict = common.MissFinal
-						if next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block); next != nil {
+						if next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						} else {
 							// The truthful null, whatever form the miss
@@ -3497,30 +3663,33 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - An empty eth_getLogs qualifies only past the logs gate
 				//    (spec §6.4 logs gate); else the other holders settle
 				//    it (logsProbe).
+				//  - A transaction lookup's null, where integrity enables
+				//    the null tx lookup, asks the upstreams left at once
+				//    (nullSweep).
 				//  - Otherwise emptyish results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull() {
 					emptyish := isEmptyNetworkResult(method, r)
 					acceptEmpty := !emptyish || finalEmpty ||
 						(!failsafeExecutor.HasConsensus() && (refusal.AboveFirm() && !emptyAnswer ||
 							!refusal.AboveFirm() && failsafeExecutor.acceptsEmptyResult(method, r)))
+					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
+						vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
+						if e := n.normalizeResponse(c, effectiveReq, vr); e != nil {
+							verr = e
+						}
+						effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
+						if vr != nil {
+							vr.SetUpstream(v)
+							vr.WithRequest(effectiveReq)
+						}
+						return vr, verr
+					}
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if refusal.AboveFirm() {
 								refusal.Miss(leg)
-							}
-							send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
-								vlg := lg.With().Str("upstreamId", v.Id()).Logger()
-								vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
-								if e := n.normalizeResponse(c, effectiveReq, vr); e != nil {
-									verr = e
-								}
-								effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
-								if vr != nil {
-									vr.SetUpstream(v)
-									vr.WithRequest(effectiveReq)
-								}
-								return vr, verr
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
 								common.SetTraceSpanError(loopSpan, err)
@@ -3528,6 +3697,19 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 								return nil, err
 							}
 						}
+					}
+					if !acceptEmpty && emptyish && !oneUpstreamOnly && !failsafeExecutor.HasConsensus() && evm.NullTxLookupOn(n, effectiveReq) {
+						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
+						if found == nil {
+							// No upstream left found it: the leg's answer
+							// is this null, and the hedge's verdict waits
+							// on any that failed or a sibling in flight.
+							bestResp = r
+							loopSpan.SetStatus(codes.Ok, "")
+							loopSpan.End()
+							break
+						}
+						r, emptyish, acceptEmpty = found, false, true
 					}
 					if acceptEmpty {
 						st := effectiveReq.ExecState()
@@ -3750,7 +3932,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// LVR is a borrowed pointer — consensus executor owns releasing all participant
 			// responses (winners and losers). Just drop our reference to avoid dangling pointer.
 			req.ClearLastValidResponse()
-			n.countRefusal(ctx, req, nil, translatedErr)
+			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
 		}
 
@@ -3772,7 +3954,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if mlx != nil {
 				mlx.Close(ctx, nil, translatedErr)
 			}
-			n.countRefusal(ctx, req, nil, translatedErr)
+			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
 		}
 	}
@@ -3890,7 +4072,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		req.ClearLastValidResponse()
 	}
 
-	n.countRefusal(ctx, req, resp, nil)
+	n.countRefusal(ctx, req, resp, nil, sent)
 	return resp, nil
 }
 
@@ -4159,6 +4341,8 @@ func (n *Network) upstreamHeads(eu common.EvmUpstream) (latest int64, finalized 
 
 // handleBlockSkip records telemetry when a block availability check causes an upstream to be skipped,
 // and triggers an async state poller refresh for retryable cases so subsequent retries see fresh block numbers.
+// The skip counts in upstream_request_skipped_total, never upstream_request_errors_total: no request was
+// sent, so upstream error-rate metrics and alerts must not see it.
 func (n *Network) handleBlockSkip(
 	ctx context.Context,
 	span trace.Span,
@@ -4176,11 +4360,9 @@ func (n *Network) handleBlockSkip(
 		attribute.Bool("skip_retryable", isRetryable),
 	)
 	finality := req.Finality(ctx)
-	telemetry.CounterHandle(telemetry.MetricUpstreamErrorTotal,
+	telemetry.CounterHandle(telemetry.MetricUpstreamSkippedTotal,
 		n.projectId, u.VendorName(), n.Label(), u.Id(), method,
-		common.ErrorFingerprint(skipErr), string(common.SeverityInfo),
-		req.CompositeType(), finality.String(),
-		req.UserId(), req.AgentName()).Inc()
+		finality.String(), req.UserId(), req.AgentName()).Inc()
 	errToStore := skipErr
 	if !isRetryable {
 		errToStore = common.NewErrUpstreamRequestSkipped(skipErr, u.Id())

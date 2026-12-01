@@ -103,6 +103,18 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.GetLogsEmptyGate).Enabled
 }
 
+// NullTxLookupOn reports whether req's transaction lookup takes a null from
+// every routed upstream as its answer (integrity.NullTxLookup): req is one
+// (NullTxLookup), and n's integrity config, with req's header selector,
+// enables the check. Off, a null waits for the hedge and the empty retry.
+func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
+	if !NullTxLookup(req) {
+		return false
+	}
+	cs, _, _, _ := resolveIntegrity(n, req.Directives())
+	return cs.For(integrity.NullTxLookup).Enabled
+}
+
 // integrityReadsHistory reports whether a request on a network with cfg may
 // run a check that reads the tracker's history (CheckSet.ReadsHistory): by
 // the configured settings, or by a profile or level its header may select.

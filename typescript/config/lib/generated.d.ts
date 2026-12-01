@@ -340,6 +340,12 @@ export interface ServerConfig {
     responseHeaders?: {
         [key: string]: string;
     };
+    /**
+     * MaxRequestBodySize caps one HTTP request body in bytes, counted after
+     * gzip decompression (0 = unlimited). An over-limit body gets HTTP 413
+     * and none of it runs.
+     */
+    maxRequestBodySize?: number;
     webSocket?: WebSocketServerConfig;
     /**
      * ExecutionHeaders controls the per-request diagnostic headers
@@ -860,6 +866,7 @@ export interface NetworkDefaults {
     multiplexing?: boolean;
     cacheKeySuffix?: string;
     failover?: FailoverConfig;
+    maxClientBatchSize?: number;
 }
 /**
  * FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -972,7 +979,8 @@ export interface UpstreamConfig {
      * CreditAllowance is the prepaid credit allowance of the vendor account
      * this upstream bills to. When set and the vendor reports account usage
      * (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-     * credits used this billing period over the pro-rata allowance so far.
+     * credits used this billing period over the allowance pro-rated to when
+     * the vendor's count is complete (common.CreditUsage.CountedThrough).
      */
     creditAllowance?: CreditAllowanceConfig;
     shadow?: ShadowUpstreamConfig;
@@ -1220,6 +1228,13 @@ export interface EvmUpstreamConfig {
      * per pack. Nil (default) sends every eth_call alone.
      */
     multicall3?: EvmMulticall3Config;
+    /**
+     * CallGasCap is the most gas this upstream lets one eth_call use, in place
+     * of the cap eRPC measures. Set it for a node that refuses gas above its
+     * cap, which the probe cannot measure, or to correct a measure. 0
+     * (default) measures it.
+     */
+    callGasCap?: number;
 }
 /**
  * EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -1756,6 +1771,14 @@ export interface NetworkConfig {
      * network id are escaped; see CachePartitionKey.
      */
     cacheKeySuffix?: string;
+    /**
+     * MaxClientBatchSize caps how many requests one client JSON-RPC batch may
+     * address to this network. Unset inherits networkDefaults; unset there or
+     * 0 means no limit. An over-limit batch runs none of its requests.
+     * Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
+     * eRPC itself sends to an upstream.
+     */
+    maxClientBatchSize?: number;
 }
 /**
  * StaticResponseConfig declares a canned JSON-RPC response for a specific
@@ -2010,6 +2033,23 @@ export interface EvmNetworkConfig {
      */
     traceFilterSplitConcurrency?: number;
     /**
+     * CallGasCap is the most gas one eth_call may use on this network: eRPC
+     * lowers a larger gas to it, as a node lowers it to its own cap. 0
+     * (default) takes the highest cap that CallGasCapQuorum of the network's
+     * upstreams give (upstreams[].evm.callGasCap, else measured); routing
+     * sends a call to those first. A value above it is a promise fewer
+     * upstreams keep, so it fails sooner when they are down.
+     */
+    callGasCap?: number;
+    /**
+     * CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+     * an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+     * DefaultServedTipQuorum (2), so one node's large cap is never promised
+     * alone. With fewer upstreams than the quorum, the cap is the one all of
+     * them give.
+     */
+    callGasCapQuorum?: number | 'majority';
+    /**
      * EnforceBlockAvailability controls whether the network should enforce per-upstream
      * block availability bounds (upper/lower) for methods by default. Method-level config may override.
      * When nil or true, enforcement is enabled.
@@ -2162,15 +2202,17 @@ export interface EvmServedTipConfig {
     guaranteedFor?: string[];
     /**
      * MaxRegressionBlocks is how far below the corroborated LIVE upstream head
-     * (the second-highest live head) the pick may fall before it is treated as
-     * a poisoned ballot rather than as reality. While a pick is below that
-     * bound the network keeps serving its last corroborated pick (in-process,
-     * for at most one minute, then it fails open and serves the pick as
-     * computed). 0 uses DefaultToleratedBlockHeadRollback (1024) — the same
-     * rollback tolerance the state poller and health tracker apply to a
-     * retreating head, so all three layers agree on what counts as a genuine
-     * deep correction. -1 disables the regression guard entirely; no other
-     * negative value is accepted.
+     * (the second-highest live head) the finalized pick may fall before it is
+     * treated as a poisoned ballot rather than as reality. While a pick is
+     * below that bound the network keeps serving its last corroborated pick
+     * (in-process, for at most one minute, then it fails open and serves the
+     * pick as computed). 0 uses DefaultToleratedBlockHeadRollback (1024) - the
+     * same rollback tolerance the state poller and health tracker apply to a
+     * retreating head - widened to twice the lane's typical finality step
+     * (the lower median of its last eight finalized advances), so a chain
+     * that finalizes in larger batches does not hold when one voter lags a
+     * batch. -1 disables the regression guard entirely; no other negative
+     * value is accepted.
      */
     maxRegressionBlocks?: number;
     /**
@@ -2995,6 +3037,14 @@ export interface ExecStateSnapshot {
     consensuspolicy: string;
     startedat: any;
 }
+/**
+ * HistoryEvidence is what an architecture tells the consensus history waivers
+ * (waiveAgreementOnEmptyOutsideRetention, waiveAgreementOnMissingData) about
+ * where data sits on its chain. A block is the chain's height unit: an EVM
+ * block number, an SVM slot. Every method fails closed: it answers 0, false or
+ * "" when it cannot tell, and the waiver then holds the quota.
+ */
+export type HistoryEvidence = any;
 export type NetworkArchitecture = string;
 export declare const ArchitectureEvm: NetworkArchitecture;
 export declare const ArchitectureSvm: NetworkArchitecture;
@@ -3061,18 +3111,12 @@ export interface EvmHead {
     ceilingpeak: number;
     ceilingfellat: any;
     /**
-     * LatestAt is when the lane's view first stood at Latest; zero when
-     * Latest is not the view's Head (a limit, a guarantee cap, the cache
-     * head's anchor lowered it) or unknown.
+     * Anchored is set when the read follows the cache's fresh head
+     * (evm.servedTip.followCacheHead): Latest is at most that head, and a
+     * read of latest is served from the cache or by number, never sent to
+     * an upstream as the tag. Unset with no cache head, or a stale one.
      */
-    latestat: any;
-    /**
-     * NextAt is the earliest time the lane's next block may come: LatestAt
-     * plus the shorter of half a block and the shortest recent step of the
-     * view; zero while LatestAt is, or too few steps or no block time are
-     * known.
-     */
-    nextat: any;
+    anchored: boolean;
 }
 /**
  * HeadRule is the refusal rule's row for block N on a request (spec §6.4).

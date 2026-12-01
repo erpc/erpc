@@ -149,9 +149,10 @@ next:
 // its row says otherwise); erpc_head_refusal_total{rule=retried_missing}
 // at the scenario's own band probes, each a retried miss by definition;
 // and {rule=served_missing}, a broken head promise, at 0 unless its row
-// owes it (§6.4, §17, §19; owe). The harness runs it on every new-image
-// pod after each scenario; a scrape adds the counts from before each
-// restart of the pod (pod.counted).
+// owes it; erpc_tap_promise_broken_total, a delivered block read null,
+// exported and at 0 unless its row owes it (§6.4, §17, §19; owe). The
+// harness runs it on every new-image pod after each scenario; a scrape
+// adds the counts from before each restart of the pod (pod.counted).
 func (s *scenario) requireNoInvariantViolation(pod int) {
 	ss, err := s.h.pods[pod].scrape()
 	if err != nil {
@@ -177,6 +178,13 @@ func (s *scenario) requireNoInvariantViolation(pod int) {
 		if v, _ := sumOf(ss, "erpc_head_refusal_total", map[string]string{"project": s.project, "network": s.network(), "rule": rule}); v != want {
 			s.violate(s.name, "pod-%d: erpc_head_refusal_total{rule=%s} = %v, not the %v its row owes", pod+1, rule, v, want)
 		}
+	}
+	want := s.owedOn(pod, "tap_promise_broken")
+	switch v, found := sumOf(ss, "erpc_tap_promise_broken_total", map[string]string{"project": s.project, "network": s.network()}); {
+	case !found:
+		s.violate(s.name, "pod-%d does not export erpc_tap_promise_broken_total for %s (§17)", pod+1, s.network())
+	case v != want:
+		s.violate(s.name, "pod-%d: erpc_tap_promise_broken_total = %v, not the %v its row owes", pod+1, v, want)
 	}
 }
 

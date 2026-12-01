@@ -1003,7 +1003,8 @@ type UpstreamConfig struct {
 	// CreditAllowance is the prepaid credit allowance of the vendor account
 	// this upstream bills to. When set and the vendor reports account usage
 	// (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-	// credits used this billing period over the pro-rata allowance so far.
+	// credits used this billing period over the allowance pro-rated to when
+	// the vendor's count is complete (common.CreditUsage.CountedThrough).
 	CreditAllowance *CreditAllowanceConfig `yaml:"creditAllowance,omitempty" json:"creditAllowance,omitempty"`
 	Shadow          *ShadowUpstreamConfig  `yaml:"shadow,omitempty" json:"shadow"`
 

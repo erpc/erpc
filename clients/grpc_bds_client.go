@@ -43,9 +43,10 @@ type GrpcBdsClient interface {
 	SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error)
 	SetHeaders(h map[string]string)
 	QueryClient() evm.QueryServiceClient
-	// WithHeaders returns ctx carrying the upstream's grpc.headers as outgoing
-	// metadata, for calls made on QueryClient() outside SendRequest.
-	WithHeaders(ctx context.Context) context.Context
+	// WithHeaders returns ctx carrying the upstream's grpc.headers and req's
+	// user id (x-erpc-user-id; req may be nil) as outgoing metadata, for calls
+	// made on QueryClient() outside SendRequest.
+	WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context
 }
 
 // Shutdown is deliberately NOT on GrpcBdsClient, for the same reason
@@ -332,7 +333,7 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 
 	span.SetAttributes(attribute.String("request.method", jrReq.Method))
 
-	ctx = c.WithHeaders(ctx)
+	ctx = c.WithHeaders(ctx, req)
 
 	conn := c.pool.Pick()
 	if conn == nil || conn.rpcClient == nil {
@@ -1056,13 +1057,29 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers as outgoing
-// metadata; ctx unchanged when none are configured.
-func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context) context.Context {
-	if c == nil || len(c.headers) == 0 {
+// WithHeaders returns ctx carrying the configured grpc.headers and req's user
+// id as outgoing metadata; ctx unchanged when there is neither.
+func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
+	if c == nil {
 		return ctx
 	}
-	return metadata.NewOutgoingContext(ctx, metadata.New(c.headers))
+	var userId string
+	if u := req.User(); u != nil {
+		userId = u.Id
+	}
+	if len(c.headers) == 0 && userId == "" {
+		return ctx
+	}
+	md := make(metadata.MD, len(c.headers)+1)
+	for k, v := range c.headers {
+		md.Set(k, v)
+	}
+	// Prism shares its cold-read pool per caller by this key. A value the
+	// operator pinned in grpc.headers wins, so one upstream sees one meaning.
+	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
+		md.Set(common.HeaderUserId, userId)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 func (c *GenericGrpcBdsClient) QueryClient() evm.QueryServiceClient {

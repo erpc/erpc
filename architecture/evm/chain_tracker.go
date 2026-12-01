@@ -168,14 +168,11 @@ type ChainTracker struct {
 	// credit is the clock's sights and hold waits as last published for
 	// routing on other goroutines (HoldsLikely).
 	credit atomic.Pointer[holdCredit]
-	// steps are the view's last viewSteps per-block steps, the time its Head
-	// took to rise by one block (recordStep); tracker goroutine only.
-	// stepMin publishes their minimum and count (MinStep).
-	steps   []time.Duration
-	stepMin atomic.Pointer[viewStep]
-	// provenAbove is the highest block a by-hash answer or cache sighting
-	// showed (prove): data of it was visible (ProvenAbove).
-	provenAbove atomic.Uint64
+	// arrivals is each source voter's highest number the network-wide
+	// tracker took from it (observeDelays); tracker goroutine only.
+	arrivals map[string]arrivalSeen
+	// offShown is the clock offset last set on its gauge (exportOff).
+	offShown float64
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within W of it the clock runs.
 	// edge, while set, is closed once the clock's first fetch after an
@@ -365,10 +362,7 @@ type feedState struct {
 	view int
 	// firm is the view's Firm: the highest block at or below Head that q
 	// voters hold; 0 while unknown.
-	firm uint64
-	// viewAt is when the view first stood at its Head: View.HeadAt and the
-	// view steps (MinStep) read it.
-	viewAt  time.Time
+	firm    uint64
 	changed chan struct{}  // closed once a newer state is published
 	logs    indexer.Cursor // the logs head (spec §1)
 	// nulls are the tracker's null rounds when it published the state.
@@ -469,6 +463,7 @@ type trackerMsg struct {
 	hdr      *chainHeader // set when the sender already parsed raw
 	at       time.Time    // a source vote's evidence time
 	via      HeaderKind   // how a source vote came: a poll's, a push's, the cache's
+	recv     time.Time    // when a source header reached this instance, before the mailbox
 	held     *heldReceipts
 	done     chan struct{}
 	fn       func()
@@ -638,10 +633,8 @@ func (t *ChainTracker) clear() {
 	t.pending = make(map[string]*node)
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
+	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
-	t.steps = nil
-	t.stepMin.Store(nil)
-	t.provenAbove.Store(0)
 	t.readAhead.Store(0)
 	t.readAheadAt.Store(0)
 	t.settle = nil
@@ -701,9 +694,14 @@ func (t *ChainTracker) observeAnswer(upstreamId string, h *chainHeader) {
 }
 
 // observeSource is Observe for a source header intake already parsed,
-// with its evidence time and how it came.
+// with its evidence time and how it came. The network-wide tracker also
+// takes its receipt time, for its arrival delays (observeDelays).
 func (t *ChainTracker) observeSource(upstreamId string, h *chainHeader, at time.Time, via HeaderKind) {
-	t.mb.put(trackerMsg{kind: msgHeader, upstream: upstreamId, vote: voteSource, hdr: h, at: at, via: via})
+	msg := trackerMsg{kind: msgHeader, upstream: upstreamId, vote: voteSource, hdr: h, at: at, via: via}
+	if t.selector == "" {
+		msg.recv = time.Now()
+	}
+	t.mb.put(msg)
 }
 
 // observeFinal takes upstreamId's finalized evidence (finalThrough).
@@ -1007,7 +1005,11 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 			t.clock.bound(msg.upstream, 0, true)
 		}
 	}
-	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime())
+	if t.selector == "" && h.timestamp > 0 {
+		t.observeDelays(msg, h)
+	}
+	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime(), h.timestamp)
+	t.exportOff()
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()
@@ -2653,9 +2655,6 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 	if h != nil {
 		telemetry.GaugeHandle(telemetry.MetricHeadFirmLagBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(float64(h.number - min(s.firm, h.number)))
 	}
-	if h != nil && prev != nil && h.number > prev.number {
-		t.recordStep(s.viewAt.Sub(old.viewAt) / time.Duration(h.number-prev.number))
-	}
 	if h != nil && h != prev {
 		if seen := t.clock.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
 			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen).Seconds())
@@ -2699,6 +2698,85 @@ func (t *ChainTracker) laneLabel() string {
 		return "all"
 	}
 	return t.group
+}
+
+// arrivalSeen is a source voter's highest number the network-wide tracker
+// took from it, the send of its latest fetch at that number (at, zero when
+// only pushes brought it), which bounds when the voter lacked the next
+// block, and the averages of both arrival bounds (ok once sampled).
+type arrivalSeen struct {
+	top           uint64
+	at            time.Time
+	hit, miss     time.Duration
+	hitOk, missOk bool
+}
+
+// arrivalEMA folds sample d into average avg at the weight of one block in
+// 8, as the clock's round trips (sampleRTT); the first sample is the
+// average.
+func arrivalEMA(avg time.Duration, ok bool, d time.Duration) time.Duration {
+	if !ok {
+		return d
+	}
+	return avg + (d-avg)/8
+}
+
+// observeDelays records, for a source header on the network-wide tracker
+// only (lanes see the same headers), how long after its timestamp it
+// reached this instance (msg.recv, before the mailbox; whole-second
+// timestamps read up to 1 s high on chains faster than 1 s):
+//   - erpc_head_sight_delay_seconds, once per number above the top sight,
+//     by the channel that brought it;
+//   - erpc_head_arrival_delay_seconds, each source voter's average over the
+//     numbers it rises to: hit, its first answer that held h (an upper
+//     bound for a fetch); miss, the send of its last fetch below h (a lower
+//     bound). Its first answer bounds nothing. A gauge, not a histogram:
+//     one series per voter and bound.
+func (t *ChainTracker) observeDelays(msg trackerMsg, h *chainHeader) {
+	if msg.vote != voteSource || msg.via == HeaderHeld || msg.recv.IsZero() {
+		return
+	}
+	ts := time.Unix(int64(h.timestamp), 0)
+	recv := max(msg.recv.Sub(ts), 0)
+	project, network := t.projectId(), t.networkLabel()
+	if top := t.clock.top(); top > 0 && h.number > top {
+		telemetry.ObserverHandle(telemetry.MetricHeadSightDelaySeconds, project, network, msg.via.label()).Observe(recv.Seconds())
+	}
+	a, ok := t.arrivals[msg.upstream]
+	if ok && h.number < a.top {
+		return
+	}
+	next := a
+	if !msg.via.pushed() {
+		next.at = msg.at
+	} else if !ok || h.number > a.top {
+		next.at = time.Time{}
+	}
+	if ok && h.number > a.top {
+		next.hit, next.hitOk = arrivalEMA(a.hit, a.hitOk, recv), true
+		telemetry.GaugeHandle(telemetry.MetricHeadArrivalDelaySeconds, project, network, msg.upstream, "hit").Set(next.hit.Seconds())
+		if a.at.After(ts) {
+			next.miss, next.missOk = arrivalEMA(a.miss, a.missOk, a.at.Sub(ts)), true
+			telemetry.GaugeHandle(telemetry.MetricHeadArrivalDelaySeconds, project, network, msg.upstream, "miss").Set(next.miss.Seconds())
+		}
+	}
+	next.top = h.number
+	t.arrivals[msg.upstream] = next
+}
+
+// exportOff sets erpc_head_clock_offset_blocks to the clock's offset when
+// it moved: where the ladder's last rung aims, in block times after the
+// predicted sight (headClock.off); on a slot chain, where its probe aims
+// after the slot's timestamp (headClock.aim).
+func (t *ChainTracker) exportOff() {
+	off := t.clock.off
+	if t.clock.arrival {
+		off = float64(t.clock.aim) / float64(t.sampledBlockTime())
+	}
+	if off != t.offShown {
+		t.offShown = off
+		telemetry.GaugeHandle(telemetry.MetricHeadClockOffsetBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(off)
+	}
 }
 
 // sampleView hands each new view Head of the network-wide tracker to the
@@ -2935,11 +3013,6 @@ func (t *ChainTracker) setView(s *feedState, path []*node) {
 		}
 	}
 	s.firm = b.firm(s.view)
-	if h := s.viewHead(); h != nil && h == prev.viewHead() {
-		s.viewAt = prev.viewAt
-	} else {
-		s.viewAt = time.Now()
-	}
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -3657,14 +3730,6 @@ func (v View) Head() (head indexer.Cursor, ok bool) {
 	return indexer.Cursor{}, false
 }
 
-// HeadAt is when the view first stood at its Head; zero while it has none.
-func (v View) HeadAt() time.Time {
-	if v.s.viewHead() == nil {
-		return time.Time{}
-	}
-	return v.s.viewAt
-}
-
 // Firm is the view's Firm, 0 while unknown; at most Head.
 func (v View) Firm() uint64 { return v.s.firm }
 
@@ -3722,38 +3787,6 @@ func (t *ChainTracker) ReachedAt(n uint64) time.Time {
 	}
 	return t.reached[i].at
 }
-
-// viewSteps is how many of the view's per-block steps MinStep keeps.
-const viewSteps = 64
-
-type viewStep struct {
-	min time.Duration
-	n   int
-}
-
-// recordStep keeps step, the time the view's Head took per block it rose,
-// among the last viewSteps, and publishes their minimum (MinStep).
-func (t *ChainTracker) recordStep(step time.Duration) {
-	if t.steps = append(t.steps, step); len(t.steps) > viewSteps {
-		t.steps = t.steps[len(t.steps)-viewSteps:]
-	}
-	t.stepMin.Store(&viewStep{min: slices.Min(t.steps), n: len(t.steps)})
-}
-
-// MinStep is the shortest per-block step of the view's Head over its last
-// viewSteps rises, and how many steps it saw; 0, 0 before the first: the
-// next block can come no sooner than recent blocks came.
-func (t *ChainTracker) MinStep() (time.Duration, int) {
-	if s := t.stepMin.Load(); s != nil {
-		return s.min, s.n
-	}
-	return 0, 0
-}
-
-// ProvenAbove is the highest block a by-hash answer or cache sighting
-// showed (Proven, Sighted), 0 before one: data of a block above the view
-// can be visible before the block reaches it (a preconfirmation).
-func (t *ChainTracker) ProvenAbove() uint64 { return t.provenAbove.Load() }
 
 // Tip returns the head now, without waiting.
 func (t *ChainTracker) Tip() (indexer.Cursor, bool) {
@@ -4462,14 +4495,15 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
-// HasVerifiedEmptyTraceBlock reports whether the pinned header at the
-// request's block proves it has no transactions and used no gas: its hash
-// recomputes, its transactionsRoot is the empty-trie root and its gasUsed
-// is 0. Header fields alone prove it, since source headers carry no
-// transactions, but only fields the hash commits to; a chain whose profile
-// turns transactionsRootRecompute off may leave system transactions out of
-// the root, so it proves nothing there. It never fetches.
-func HasVerifiedEmptyTraceBlock(req *common.NormalizedRequest) bool {
+// HasVerifiedEmptyBlock reports whether the pinned header at the request's
+// block proves it has no transactions and used no gas, so its receipts and
+// traces are empty: its hash recomputes, its transactionsRoot is the
+// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
+// source headers carry no transactions, but only fields the hash commits
+// to; a chain whose profile turns transactionsRootRecompute off may leave
+// system transactions out of the root, so it proves nothing there. It never
+// fetches.
+func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
 	}

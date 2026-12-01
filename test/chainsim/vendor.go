@@ -37,7 +37,7 @@ type Faults struct {
 	BareHeaders     bool          // blocks and newHeads pushes lack stateRoot (Bare): no header format encodes them
 	NullReceipts    bool          // eth_getBlockReceipts answers null
 	ReceiptsDown    bool          // eth_getBlockReceipts answers -32603
-	TxReceiptsDown  bool          // eth_getTransactionReceipt answers -32603
+	TxReceiptsDown  bool          // eth_getTransactionReceipt and eth_getTransactionByHash answer -32603
 	ReceiptsLead    time.Duration // eth_getTransactionReceipt answers a canonical block's receipts this long before the vendor serves the block, as a flashblocks node answers preconfirmed receipts; blocks, head and pushes do not move
 	LogsDown        bool          // eth_getLogs answers -32603
 	CapLogs         bool          // eth_getLogs one log short where the bloom and logIndexes hide it (lastLogCovered)
@@ -55,7 +55,7 @@ type Faults struct {
 	RefuseFinalized bool          // the finalized and safe tags answer unsupported, as Prism's readers do
 	Slow            time.Duration // every answer waits this long
 	SlowReceipts    time.Duration // receipts and logs answers wait this long more
-	SlowTxReceipts  time.Duration // eth_getTransactionReceipt answers wait this long more
+	SlowTxReceipts  time.Duration // eth_getTransactionReceipt and eth_getTransactionByHash answers wait this long more
 	SlowHistory     time.Duration // answers by hash, and by number below its head, wait this long more
 	SilentHeads     bool          // newHeads subscriptions stay open and push nothing
 	SilentPending   bool          // newPendingTransactions subscriptions push nothing
@@ -663,7 +663,7 @@ func (v *Vendor) prunedLocked(method string, params []interface{}) bool {
 		return byNumber(first)
 	case "eth_getBlockByHash", "eth_getBlockReceipts":
 		return byHash(first)
-	case "eth_getTransactionReceipt":
+	case "eth_getTransactionReceipt", "eth_getTransactionByHash":
 		h, ok := parseHash(first)
 		tx, found := v.chain.byTx[h]
 		return ok && found && tx.b.Number < floor
@@ -1022,9 +1022,9 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 			}
 		}
 		return rs, nil
-	case "eth_getTransactionReceipt":
+	case "eth_getTransactionReceipt", "eth_getTransactionByHash":
 		if f.TxReceiptsDown {
-			return nil, &rpcError{Code: -32603, Message: "receipt unavailable"}
+			return nil, &rpcError{Code: -32603, Message: "transaction unavailable"}
 		}
 		hs, _ := firstString(params)
 		h, ok := parseHash(hs)
@@ -1034,6 +1034,9 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		tx, ok := c.byTx[h]
 		if !ok || f.NullHeld || v.byNumberLocked(tx.b.Number) != tx.b && !v.leadsLocked(tx.b) {
 			return nil, nil
+		}
+		if method == "eth_getTransactionByHash" {
+			return tx.b.Tx(tx.i), nil
 		}
 		return tx.b.Receipt(tx.i), nil
 	case "eth_getLogs":
@@ -1067,7 +1070,7 @@ func (v *Vendor) delay(method string, params []interface{}) time.Duration {
 	switch method {
 	case "eth_getBlockReceipts", "eth_getLogs":
 		d += f.SlowReceipts
-	case "eth_getTransactionReceipt":
+	case "eth_getTransactionReceipt", "eth_getTransactionByHash":
 		d += f.SlowTxReceipts
 	case "eth_getBlockByHash":
 		d += f.SlowHistory

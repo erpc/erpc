@@ -307,6 +307,12 @@ var (
 		Help:      "Chain-tracking invariant violations, by invariant; every one but final_hash_changed (a followed majority revert of a finalized block) must stay 0.",
 	}, []string{"project", "network", "invariant"})
 
+	MetricTapPromiseBrokenTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "tap_promise_broken_total",
+		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block within reorgWindow at or below the highest block a tap of any instance sharing state wrote before the read began; must stay 0.",
+	}, []string{"project", "network", "method"})
+
 	MetricChainTrackerConfirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "chain_tracker_confirm_lag_blocks",
@@ -337,11 +343,36 @@ var (
 		Buckets:   []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 	}, []string{"project", "network", "lane"})
 
+	MetricHeadSightDelaySeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "head_sight_delay_seconds",
+		Help:      "Time from a block's timestamp to its first sight on this instance, by the channel that brought it (poll, push, fork_poll, cache, read, held). Whole-second timestamps read up to 1 s high on chains faster than 1 s.",
+		Buckets:   []float64{0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 10},
+	}, []string{"project", "network", "via"})
+
+	MetricHeadArrivalDelaySeconds = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_arrival_delay_seconds",
+		Help:      "Average time (each new block weighs 1/8) from a block's timestamp to its arrival on this instance from one source upstream, by bound: hit (its first answer holding the block, an upper bound for a fetch), miss (send of its last answer below the block when that was a fetch, a lower bound).",
+	}, []string{"project", "network", "upstream", "bound"})
+
+	MetricHeadClockOffsetBlocks = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_clock_offset_blocks",
+		Help:      "A lane block clock's offset: where its ladder's last rung aims, in block times after the predicted sight, in [-0.5, 1].",
+	}, []string{"project", "network", "lane"})
+
 	MetricHeadFirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "head_firm_lag_blocks",
 		Help:      "Blocks between a lane view's Head and its Firm: the thin region.",
 	}, []string{"project", "network", "lane"})
+
+	MetricHeadHoldWaitSeconds = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "head_hold_wait_seconds",
+		Help:      "A lane clock's learned hold time per upstream, by bound: after (longest current hold bound, while one held), wait (a held block's attempt wait), sure (after, once clockFit bounds fill the window).",
+	}, []string{"project", "network", "lane", "upstream", "bound"})
 
 	// MetricNetworkServedTipBlockNumber is the block number the network actually
 	// advertises/serves as the tip for a block tag (axis=latest|finalized): the
@@ -966,6 +997,20 @@ var (
 		Name:      "upstream_credit_units_total",
 		Help:      "Total vendor credit units accrued by upstream attempts, per (project, network, upstream, vendor, method, finality). Vendor-owned units, not money; not comparable across vendors.",
 	}, []string{"project", "network", "upstream", "vendor", "category", "finality"})
+
+	// Policies read the same two values as `u.creditRemaining` and
+	// `u.creditPace`; a series is absent exactly when those fields are.
+	MetricUpstreamCreditRemaining = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_remaining",
+		Help:      "Credits left in the vendor account behind the upstream's creditAllowance this billing period: allowance minus account-wide credits used. Negative once the account is past its allowance. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
+
+	MetricUpstreamCreditPace = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_pace",
+		Help:      "Account-wide credits used this billing period over the creditAllowance pro-rated to now: 1.0 is on track to use exactly the allowance, above 1.0 is ahead of it. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
 
 	// Vendor requests saved by packing = sum(outcome="packed") - count(batch_size).
 	MetricUpstreamMulticall3CallsTotal = DefineCounter(prometheus.CounterOpts{
