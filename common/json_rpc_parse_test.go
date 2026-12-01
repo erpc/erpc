@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -145,41 +146,38 @@ func TestParseFromStream_ConcurrentBufferPoolSafety(t *testing.T) {
 	}
 }
 
-// TestParseFromStream_LargeResultZeroCopy verifies the zero-copy path is
-// actually taken for large responses, by counting allocations.
-//
-// Pre-fix: every parse allocated at least 2× the result size (std-lib
-// RawMessage copy + explicit resultCopy). Post-fix for large bodies: the
-// big allocation is the buffer itself (driven by io.Copy), and r.result
-// references into it without an extra copy.
-//
-// We assert the parse allocates strictly less than 1 MiB total when given
-// a 1 MiB result body — proving the >1 MiB result-bytes copy was eliminated.
-func TestParseFromStream_LargeResultZeroCopy(t *testing.T) {
-	const resultSize = 1024 * 1024 // 1 MiB
-	body := strings.Repeat("Y", resultSize)
-	envelope := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, body))
-	envelopeLen := len(envelope)
-
-	parse := func() {
-		r := &JsonRpcResponse{}
-		if err := r.ParseFromStream(nil, bytes.NewReader(envelope), envelopeLen); err != nil {
-			t.Fatal(err)
+// A large result must cost about one copy of the body, whatever its shape.
+// An eth_getLogs result is an array of small objects; decoding the envelope
+// into a struct used to allocate ~13x the body while it skipped that array,
+// so one large response could exhaust a pod's memory.
+func TestParseFromStream_LargeResultMemory(t *testing.T) {
+	const logs = 20_000
+	var b bytes.Buffer
+	b.WriteString(`{"jsonrpc":"2.0","id":1,"result":[`)
+	for i := range logs {
+		if i > 0 {
+			b.WriteByte(',')
 		}
-		// Touch the result so the compiler can't optimize anything away.
-		_ = len(r.GetResultBytes())
+		fmt.Fprintf(&b, `{"address":"0x%040x","topics":["0x%064x","0x%064x"],"data":"0x%0128x","blockNumber":"0x%x","logIndex":"0x%x","removed":false}`, i, i, i+1, i, 1000+i, i)
 	}
+	b.WriteString(`]}`)
+	envelope := b.Bytes()
 
-	// Warm up to avoid measuring init paths.
-	for i := 0; i < 5; i++ {
-		parse()
+	parse := func() *JsonRpcResponse {
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.ParseFromStream(nil, bytes.NewReader(envelope), len(envelope)))
+		return r
 	}
+	parse() // warm-up: first-use init allocates
 
-	avgBytes := testing.AllocsPerRun(20, parse)
-	// Pre-fix this would have been very high — a fresh ~1 MiB allocation
-	// for resultCopy on every call, plus internal Sonic alloc. Post-fix
-	// the result-bytes are zero-copied.
-	t.Logf("AllocsPerRun=%v for 1 MiB result", avgBytes)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := parse()
+	runtime.ReadMemStats(&after)
+
+	allocated := after.TotalAlloc - before.TotalAlloc
+	assert.Less(t, allocated, uint64(2*len(envelope)), "parse of a %d-byte body allocated %d bytes", len(envelope), allocated)
+	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
 }
 
 func peek(b []byte, n int) string {
