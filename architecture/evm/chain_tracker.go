@@ -4661,7 +4661,11 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if proof, _ := t.headerProof(h); proof == "mismatch" {
 		return false
 	}
-	t.emptyReadAt.Store(time.Now().UnixNano())
+	// A read that starts the demand wakes the tracker: an idle tracker
+	// would not run askEmptyCopies until an unrelated tick.
+	if prev := t.emptyReadAt.Swap(time.Now().UnixNano()); !t.recent(prev) {
+		t.mb.put(trackerMsg{kind: msgTick})
+	}
 	return h.emptyAgreed.Load()
 }
 

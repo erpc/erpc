@@ -646,12 +646,6 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 		r.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 		return r
 	}
-	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
-	warm := trace("0x3e8")
-	resp, err := n.Forward(ctx, warm)
-	require.NoError(t, err)
-	resp.Release()
-	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(warm) }, 2*time.Second, 10*time.Millisecond)
 	// Fill holds the pinned chain reorgWindow blocks below the head and
 	// stops there: no resumable tap is open.
 	tracker := evm.ChainTrackerOf(ctx, n, "")
@@ -665,6 +659,15 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 	from, _, _ := tracker.FollowedRange()
 	require.Equal(t, 0x3e8-window, from, "fill stops reorgWindow blocks below the head")
 	require.Equal(t, fills, fillFetches(), "no fill fetch below reorgWindow")
+	// With fill settled nothing else wakes the tracker, so the warm read's
+	// demand alone has it ask a second vendor for the copy 0x3e7's pin lacks.
+	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
+	warm := trace("0x3e8")
+	resp, err := n.Forward(ctx, warm)
+	require.NoError(t, err)
+	resp.Release()
+	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(warm) }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3e7")) }, 250*time.Millisecond, 5*time.Millisecond, "the read that starts the demand wakes the tracker")
 	empty.Store(true)
 	// 0x3e8 and 0x3e7 are pinned with no transactions, so their empty
 	// traces and receipts are the answer; latest is a tag and 0x100 lies
