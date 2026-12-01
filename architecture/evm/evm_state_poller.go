@@ -1813,8 +1813,12 @@ func (e *EvmStatePoller) chainIdCordonHeld() bool {
 // lifts its own; it clears only the availability class, so an operator or
 // punishment cordon stays. A mismatch cordons again if something (an admin
 // uncordon) lifted the cordon meanwhile. Until then it checks every
-// ChainIdCordonRecheck. A major head move after the lift still passes
-// verifyChainIdOnMajorHeadMove first.
+// ChainIdCordonRecheck. The cordon gated every head the upstream reported,
+// so the lift reads its head first: it rejoins the ceiling with its head
+// now, not the one from before the cordon (§19 U13: a read inside its
+// claim right after the lift was refused until its next poll). A major
+// head move after the lift still passes verifyChainIdOnMajorHeadMove
+// first, and a mismatch it finds keeps the cordon.
 func (e *EvmStatePoller) recheckChainIdCordon() {
 	if e.appCtx.Err() != nil {
 		return
@@ -1824,8 +1828,8 @@ func (e *EvmStatePoller) recheckChainIdCordon() {
 	cancel()
 
 	e.chainIdRecheckMu.Lock()
-	defer e.chainIdRecheckMu.Unlock()
 	if e.chainIdRecheck == nil {
+		e.chainIdRecheckMu.Unlock()
 		return
 	}
 	reason, _ := e.chainIdCordonReason.Load().(string)
@@ -1840,19 +1844,29 @@ func (e *EvmStatePoller) recheckChainIdCordon() {
 		e.logger.Warn().Err(errors.Join(mismatch, err)).Dur("retryIn", ChainIdCordonRecheck.Load()).
 			Msg("upstream still fails the chain-identity check, keeping it cordoned")
 		e.chainIdRecheck.Reset(ChainIdCordonRecheck.Load())
+		e.chainIdRecheckMu.Unlock()
 		return
 	}
 	if e.chainIdMatches++; e.chainIdMatches < chainIdCordonMatches {
 		e.logger.Info().Int("matches", e.chainIdMatches).Dur("recheckIn", ChainIdCordonRecheck.Load()).
 			Msg("upstream answers for its configured chain again, keeping it cordoned until the next check matches too")
 		e.chainIdRecheck.Reset(ChainIdCordonRecheck.Load())
+		e.chainIdRecheckMu.Unlock()
 		return
 	}
 	e.chainIdMatches = 0
 	e.chainIdRecheck = nil
 	e.chainIdRecheckUnwatch()
 	e.chainIdCordonReason.Store("")
-	if cordoned {
+	e.chainIdRecheckMu.Unlock()
+	if !cordoned {
+		return
+	}
+	// Unlocked: the head's own identity check may cordon again.
+	e.Ask(e.appCtx, common.HeadNeedHash, 0, time.Now(), common.AskPoll)
+	e.chainIdRecheckMu.Lock()
+	defer e.chainIdRecheckMu.Unlock()
+	if !e.ChainIdCordoned() {
 		common.UncordonClassed(e.upstream, "*", "evm state poller: chain identity re-validated after mismatch", common.CordonClassAvailability)
 		e.chainIdCordonChanged()
 		e.logger.Info().Msg("upstream answers for its configured chain again, uncordoned")
