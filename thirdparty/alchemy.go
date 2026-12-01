@@ -487,7 +487,7 @@ func alchemyAdminGet(ctx context.Context, rawURL, accessKey string, out interfac
 // {"data":{"billingPeriod":{"startTime":<ISO>,"endTime":<ISO>},
 // "totals":{"monthToDate":{"amount":"<decimal>","unit":"ALCHEMY_COMPUTE_UNIT"},...},
 // "freshness":{"dataThrough":<ISO>,...}}}; dataThrough is the latest time
-// the totals include.
+// the totals include. Without it the reading has no pace, only credits left.
 func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsage, error) {
 	var body struct {
 		Data *struct {
@@ -511,9 +511,6 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 	}
 	if body.Data == nil || body.Data.BillingPeriod.StartTime.IsZero() || !body.Data.BillingPeriod.EndTime.After(body.Data.BillingPeriod.StartTime) {
 		return common.CreditUsage{}, fmt.Errorf("alchemy usage: no billing period in response")
-	}
-	if body.Data.Freshness.DataThrough.IsZero() {
-		return common.CreditUsage{}, fmt.Errorf("alchemy usage: no freshness.dataThrough in response")
 	}
 	mtd := body.Data.Totals.MonthToDate
 	if mtd.Unit != "ALCHEMY_COMPUTE_UNIT" {
