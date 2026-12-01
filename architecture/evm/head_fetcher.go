@@ -523,16 +523,19 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 
 // newSlot lays the slot of target, the block after the top sight (spec
 // §6.8). When it follows the previous target's sight, that sight moves
-// the lane's aim once when a probe went: up bt/40 if it answered early
-// and the block came within the slot window (a missed slot or a late
-// proposal moves none), else down a 32nd of that: about one probe in 33
-// is early. A step of the retries' first gap, max(2 RTT, bt/40), sawed
-// the aim over 80 ms where probes stopped coming early at 0 (P20: 60 ms
-// up, served latest 30 ms older than main's). The aim stays within the
-// slot window: an early probe whose block came past it moves none, so an
-// aim past it only waits longer (a cold block time raised it to 230 ms on
-// P21, which a 16th of the aim a block brought back down). The slot's
-// sight sends the turns it left unsent as votes (vote). Then the new
+// the lane's aim once when a probe went: up 32·bt/400 if it answered
+// early and the block came within the slot window (a missed slot or a
+// late proposal moves none), else down bt/400, a 32nd of that: about one
+// probe in 33 is early, as main's clock. The step sets how far past the
+// early edge the aim rides, so how often a client's read sights the block
+// before the probe goes: at bt/40 the probe went first on 90% of
+// P20-zora-lag's blocks against main's 80%, 0.07 fetches a block more; at
+// max(2 RTT, bt/40) P20's served latest was 30 ms older than main's. The
+// aim stays within the slot window: an early probe whose block came past
+// it moves none, so an aim past it only waits longer (a cold block time
+// raised it to 230 ms on P21, which a 16th of the aim a block brought
+// back down). The slot's sight sends the turns it left unsent as votes
+// (vote). Then the new
 // slot's due turns are laid (spec §6.8 turns): at most ceil(Σ min(1,
 // bt/I)) voters due by the expected arrival, longest waiting first. On an
 // aimed slot those within bt/4 of the fastest voter's score are its
@@ -549,7 +552,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	top := c.sights[len(c.sights)-1]
 	moved := c.planned && target != c.target
 	if moved && c.probe != nil {
-		step, win := bt/40, c.window(cands, bt)
+		step, win := bt*32/400, c.window(cands, bt)
 		switch {
 		case !c.early:
 			c.aim = max(min(c.aim, win)-step/32, -bt/4)
