@@ -161,10 +161,13 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 			assert.Equal(t, tc.id, string(r.idBytes), tc.body)
 			assert.Equal(t, tc.result, r.GetResultString(), tc.body)
 		}
-		for _, body := range []string{``, `null`, `[{"id":1,"result":"0x1"}]`, `{"id":1,"result":"0x1"} x`} {
+		for _, body := range []string{``, ` `, `{`, `{"id":1`, `null`, `[{"id":1,"result":"0x1"}]`, `{"id":1,"result":"0x1"} x`} {
 			r := &JsonRpcResponse{}
+			assert.LessOrEqual(t, invalidJSONObjectAt([]byte(body)), len(body), body)
 			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
 		}
+		assert.Contains(t, jsonSyntaxError([]byte("{"), 100).Error(), "at index 1 near")
+		assert.Contains(t, jsonSyntaxError([]byte("{"), -100).Error(), "at index 0 near")
 	})
 }
 

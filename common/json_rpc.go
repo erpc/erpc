@@ -392,7 +392,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 func invalidJSONObjectAt(data []byte) int {
 	ok, pos := encoder.Valid(data)
 	if !ok {
-		return max(pos, 0)
+		return min(max(pos, 0), len(data))
 	}
 	// sonic's compat Valid (go1.27+, other arches) reports pos 0 on success,
 	// so locate the first non-blank byte here.
@@ -437,8 +437,8 @@ func invalidJSONEscapeAt(data []byte) int {
 // jsonSyntaxError quotes the body around pos: a text/HTML error page from an
 // upstream is only diagnosable from its words.
 func jsonSyntaxError(data []byte, pos int) error {
-	lo, hi := max(pos-32, 0), min(pos+32, len(data))
-	return fmt.Errorf("invalid JSON object at index %d near %q", pos, data[lo:hi])
+	pos = min(max(pos, 0), len(data))
+	return fmt.Errorf("invalid JSON object at index %d near %q", pos, data[max(pos-32, 0):min(pos+32, len(data))])
 }
 
 // rawJSONMember returns the raw bytes of a top-level member of an already
