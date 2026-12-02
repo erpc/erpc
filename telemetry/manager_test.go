@@ -407,8 +407,12 @@ func TestConfigure_LabelRulesApplyBeforeRegistration(t *testing.T) {
 	// user only on method_a to evm-a or evm-b.
 	matched := map[string][]string{"category": {"method_a"}, "network": {"evm-a", "evm-b"}}
 	err := Configure(&Options{
-		// A legacy every-histogram drop that the exact subjects below override.
-		LegacyLabels: LegacyLabelConfig{HistogramDropLabels: []string{"user"}},
+		// The legacy every-histogram drops an operator keeps alongside: the
+		// exact subjects below override them.
+		LegacyLabels: LegacyLabelConfig{
+			HistogramDropLabels:     []string{"user", "composite", "agent_name"},
+			HistogramLabelOverrides: map[string][]string{"network_request_duration_seconds": {"user"}},
+		},
 		Customizations: []Customization{
 			{Subject: "*", Labels: []LabelCustomization{
 				{Subject: "user", Action: ActionDrop},
@@ -420,14 +424,18 @@ func TestConfigure_LabelRulesApplyBeforeRegistration(t *testing.T) {
 			{Subject: "network_successful_request_total", Labels: []LabelCustomization{
 				{Subject: "user", Action: ActionKeep, When: map[string][]string{"network": {"evm-a"}}},
 			}},
-			{Subject: "network_request_duration_seconds", Labels: []LabelCustomization{
-				{Subject: "*", Action: ActionDrop},
-				{Subject: "vendor", Action: ActionKeep},
-				{Subject: "finality", Action: ActionKeep},
-				{Subject: "network", Action: ActionKeep, When: matched},
-				{Subject: "category", Action: ActionKeep, When: matched},
-				{Subject: "user", Action: ActionKeep, When: matched},
-			}},
+			{
+				Subject: "network_answer_duration_seconds",
+				Buckets: []float64{0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.3, 0.5, 1, 3, 6, 10},
+				Labels: []LabelCustomization{
+					{Subject: "*", Action: ActionDrop},
+					{Subject: "vendor", Action: ActionKeep},
+					{Subject: "finality", Action: ActionKeep},
+					{Subject: "network", Action: ActionKeep, When: matched},
+					{Subject: "category", Action: ActionKeep, When: matched},
+					{Subject: "user", Action: ActionKeep, When: matched},
+				},
+			},
 		},
 	})
 	if err != nil {
@@ -485,12 +493,20 @@ func TestConfigure_LabelRulesApplyBeforeRegistration(t *testing.T) {
 		{"evm-c", "method_a", "usr-2"},
 		{"evm-c", "method_b", "usr-3"},
 	} {
-		ObserverHandle(MetricNetworkRequestDuration, "p", s[0], "v", "u", s[1], "finalized", s[2]).Observe(0.1)
+		ObserverHandle(MetricNetworkAnswerDuration, "p", s[0], "v", "u", s[1], "finalized", s[2]).Observe(0.1)
+		MetricNetworkRequestDuration.WithLabelValues("p", s[0], "v", "u", s[1], "finalized", s[2]).Observe(0.1)
 	}
-	requireSeries(t, reg, "erpc_network_request_duration_seconds",
+	requireSeries(t, reg, "erpc_network_answer_duration_seconds",
 		map[string]string{"network": "evm-a", "vendor": "v", "category": "method_a", "finality": "finalized", "user": "usr-1", "=": "1"},
 		map[string]string{"network": "", "vendor": "v", "category": "", "finality": "finalized", "user": "", "=": "3"},
 	)
+	if got := scrapedBuckets(t, reg)["erpc_network_answer_duration_seconds"]; len(got) != 2*13 || got[0] != 0.005 || got[12] != 10 {
+		t.Errorf("network_answer_duration_seconds buckets = %v, want the customized 13 on each series", got)
+	}
+	// The legacy override still keeps the real user on the network duration.
+	if n := len(scrapedSeries(t, reg, "erpc_network_request_duration_seconds")); n != 4 {
+		t.Errorf("network_request_duration_seconds has %d series, want 4: one per user, network and category", n)
+	}
 }
 
 // The deprecated per-kind knobs must keep working: they desugar onto the same
