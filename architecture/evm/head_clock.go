@@ -854,6 +854,7 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if edge != nil && c.edgeDone {
+		t.woke.Store(false)
 		close(*edge)
 		t.edge.Store(nil)
 		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
@@ -1637,9 +1638,12 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // the idle edge, which fetches heads at once; every tag read of that edge
 // waits for the view to reach the fetched head, at most W or until ctx
 // ends, so none serves a Head older than it; with no pins yet nothing
-// waits, and tags pass through (§7). A head number (number) never waits:
-// it answers from the view at once, as the old image answered from its
-// pollers, and the edge's fetch moves the view for the next read (§7).
+// waits, and tags pass through (§7). A head number (number) answers from
+// the view at once, as the old image answered from its pollers, and the
+// edge's fetch moves the view for the next read (§7), except on the edge
+// a wake opened (Woke): a quiet spell left the view as old as the spell,
+// so a head number waits for the fetch like a tag (§6.8 poll demand). A
+// wake that met a running clock has nothing to wait for.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Swap(now.UnixNano())
@@ -1651,6 +1655,13 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 				t.mb.put(trackerMsg{kind: msgTick})
 			}
 			edge = t.edge.Load()
+		}
+	}
+	if t.woke.Load() {
+		if edge == nil {
+			t.woke.Store(false)
+		} else {
+			number = false
 		}
 	}
 	if number || edge == nil || t.state.Load().viewHead() == nil {

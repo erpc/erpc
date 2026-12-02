@@ -187,6 +187,9 @@ func (n *Network) pollWoke(spell bool) {
 	if n.metricsTracker != nil {
 		n.metricsTracker.ResumeHeads(n.networkId)
 	}
+	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
+		evm.Woke(n)
+	}
 }
 
 // pollQuiet runs when a quiet spell begins: the gauges a poll moves stop,

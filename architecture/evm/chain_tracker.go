@@ -179,6 +179,9 @@ type ChainTracker struct {
 	// idle W answered.
 	latestReadAt atomic.Int64
 	edge         atomic.Pointer[chan struct{}]
+	// woke is set at a wake that ended the network's quiet spell (Woke):
+	// until the edge it meets closes, a head number read waits on it too.
+	woke atomic.Bool
 	// readAhead is the highest block a read waits for above the view
 	// (ReadAhead), so many reads of one block send the clock one message;
 	// readAheadAt when such a read last came, unix nanoseconds, 0 once the
@@ -4864,6 +4867,21 @@ func HoldersMoved(n common.Network, u common.Upstream) {
 // runs (spec §6.8): a tap needing newHeads opened or closed. It never
 // blocks.
 func DemandChanged(n common.Network) { tickTrackers(n) }
+
+// Woke tells every tracker of n that a request ended n's quiet spell
+// (spec §6.8 poll demand): the head reads of the idle edge it opens wait
+// for the edge's fetch, head numbers included (§7 family 1).
+func Woke(n common.Network) {
+	nt := registeredTrackers(n)
+	if nt == nil {
+		return
+	}
+	nt.mu.Lock()
+	defer nt.mu.Unlock()
+	for _, t := range nt.groups {
+		t.woke.Store(true)
+	}
+}
 
 // HeldNumber is the number of the header with hash that t holds; false
 // when it holds none, or t is nil. It never fetches and takes no lock.
