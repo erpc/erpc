@@ -600,7 +600,16 @@ func TestIgnoredCustomizations(t *testing.T) {
 		{Subject: "selection_primary_switch_total", Labels: []LabelCustomization{{Subject: "method", Action: ActionDrop}}},
 		// Honored: a labeled counter and a labeled histogram.
 		{Subject: "upstream_request_total", Labels: []LabelCustomization{{Subject: "user", Action: ActionDrop}}},
-		{Subject: "network_request_duration_seconds", Buckets: []float64{1, 2}},
+		{Subject: "network_request_duration_seconds", Buckets: []float64{1, 2}, Labels: []LabelCustomization{
+			// Varies against the sweeping user drop below: honored, silent.
+			{Subject: "user", Action: ActionKeep, When: map[string][]string{"network": {"evm-a"}}},
+		}},
+		{Subject: "network_successful_request_total", Labels: []LabelCustomization{
+			// Nothing drops agent_name, so keeping it on some series changes nothing.
+			{Subject: "agent_name", Action: ActionKeep, When: map[string][]string{"network": {"evm-a"}}},
+			// The family has no such label, so the condition never holds.
+			{Subject: "user", Action: ActionKeep, When: map[string][]string{"no_such_label": {"x"}}},
+		}},
 		// A sweeping subject covers every shape and must stay silent.
 		{Subject: "*", Labels: []LabelCustomization{{Subject: "user", Action: ActionDrop}}},
 	}})
@@ -610,6 +619,8 @@ func TestIgnoredCustomizations(t *testing.T) {
 
 	got := IgnoredCustomizations()
 	want := []string{
+		`erpc_network_successful_request_total: label rules conditioned on "no_such_label" never apply, the family has no such label`,
+		`erpc_network_successful_request_total: when rules on "agent_name" change nothing, every series keeps it regardless`,
 		"erpc_selection_primary_switch_total: labels ignored, this family's label set is fixed in code",
 		"erpc_upstream_block_head_lag: buckets ignored, not a histogram",
 		"erpc_upstream_block_head_lag: labels ignored, this family's label set is fixed in code",

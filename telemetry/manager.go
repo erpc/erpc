@@ -339,8 +339,9 @@ func UnmatchedSubjects() []string {
 // IgnoredCustomizations describes the label and bucket rules that name a family
 // which cannot honor them: labels on a family with no label projection (a gauge,
 // or a counter declared with a fixed label set), buckets on anything that is not
-// a histogram, and label conditions on a label the family does not carry, which
-// never hold there. Only families named exactly are reported — a subject like
+// a histogram, label conditions on a label the family does not carry, which
+// never hold there, and `when` rules that leave a label's decision the same on
+// every series. Only families named exactly are reported — a subject like
 // "upstream_*" is expected to sweep up families that support different
 // customizations, and warning for each would bury the real typos.
 func IgnoredCustomizations() []string {
@@ -365,6 +366,9 @@ func IgnoredCustomizations() []string {
 		if d.rebuild != nil {
 			for _, label := range p.absentWhenLabels(d.family, d.kind, d.schema) {
 				notes = append(notes, fmt.Sprintf("%s: label rules conditioned on %q never apply, the family has no such label", d.family, label))
+			}
+			for _, l := range p.inertWhenLabels(d.family, d.kind, d.schema) {
+				notes = append(notes, fmt.Sprintf("%s: when rules on %q change nothing, every series %s it regardless", d.family, l[0], l[1]))
 			}
 		}
 	}

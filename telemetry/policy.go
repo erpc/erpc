@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -264,7 +265,12 @@ func compileLabelRules(field string, labels []LabelCustomization) ([]labelRule, 
 		if subject.prefix {
 			key += "*"
 		}
-		key += fmt.Sprint(when)
+		for _, t := range when {
+			key += "|" + strconv.Quote(t.label) + "="
+			for _, v := range t.values {
+				key += strconv.Quote(v) + ","
+			}
+		}
 		if _, dup := seen[key]; dup {
 			return nil, fmt.Errorf("%s: label subject %q is a duplicate of an earlier entry", lf, subject.raw)
 		}
@@ -302,21 +308,15 @@ func compileWhen(field string, when map[string][]string) ([]whenTerm, error) {
 	}
 	terms := make([]whenTerm, 0, len(when))
 	for label, values := range when {
-		name := strings.TrimSpace(label)
-		if name == "" {
+		if strings.TrimSpace(label) == "" {
 			return nil, fmt.Errorf("%s: when has a blank label name", field)
 		}
 		if len(values) == 0 {
-			return nil, fmt.Errorf("%s: when.%s lists no values, so the rule never applies", field, name)
+			return nil, fmt.Errorf("%s: when.%s lists no values, so the rule never applies", field, label)
 		}
-		terms = append(terms, whenTerm{label: name, values: values})
+		terms = append(terms, whenTerm{label: label, values: values})
 	}
 	sort.Slice(terms, func(i, j int) bool { return terms[i].label < terms[j].label })
-	for i := 1; i < len(terms); i++ {
-		if terms[i].label == terms[i-1].label {
-			return nil, fmt.Errorf("%s: when names label %q twice", field, terms[i].label)
-		}
-	}
 	return terms, nil
 }
 
@@ -452,16 +452,15 @@ func (p *MetricPolicy) Exposed(family string) bool {
 func (p *MetricPolicy) projectionFor(family string, kind metricKind, schema []string) *projection {
 	pr := &projection{idx: make([]int, 0, len(schema))}
 	for i, label := range schema {
-		keep, rules := p.labelDecision(family, kind, label, schema)
-		exposed, conditional := keep, false
+		keep, rules, _ := p.labelDecision(family, kind, label, schema)
+		exposed := keep
 		for _, r := range rules {
 			exposed = exposed || r.keep
-			conditional = conditional || r.keep != keep
 		}
 		if !exposed {
 			continue
 		}
-		if conditional {
+		if varies(keep, rules) {
 			pr.conds = append(pr.conds, condLabel{pos: len(pr.idx), keep: keep, rules: rules})
 		}
 		pr.idx = append(pr.idx, i)
@@ -470,16 +469,29 @@ func (p *MetricPolicy) projectionFor(family string, kind metricKind, schema []st
 	return pr
 }
 
+// varies reports whether any conditional rule decides differently from keep,
+// i.e. whether the label's decision depends on the series.
+func varies(keep bool, rules []condRule) bool {
+	for _, r := range rules {
+		if r.keep != keep {
+			return true
+		}
+	}
+	return false
+}
+
 // labelDecision returns the decision of the last unconditional rule for label
-// (keep if none) and the conditional rules after it, which may override it per
-// series. A condition naming a label the schema lacks never holds, so its rule
-// is left out.
-func (p *MetricPolicy) labelDecision(family string, kind metricKind, label string, schema []string) (bool, []condRule) {
+// (keep if none), the conditional rules after it, which may override it per
+// series, and whether any conditional rule the schema can evaluate addressed
+// the label. A condition naming a label the schema lacks never holds, so its
+// rule is left out.
+func (p *MetricPolicy) labelDecision(family string, kind metricKind, label string, schema []string) (bool, []condRule, bool) {
 	keep := true
 	if p == nil {
-		return keep, nil
+		return keep, nil, false
 	}
 	var rules []condRule
+	hadWhen := false
 	for _, r := range p.rules {
 		if r.kinds&kind == 0 || !r.subject.matches(family) {
 			continue
@@ -494,10 +506,31 @@ func (p *MetricPolicy) labelDecision(family string, kind metricKind, label strin
 			}
 			if terms, ok := resolveWhen(lr.when, schema); ok {
 				rules = append(rules, condRule{keep: lr.keep, when: terms})
+				hadWhen = true
 			}
 		}
 	}
-	return keep, rules
+	return keep, rules, hadWhen
+}
+
+// inertWhenLabels lists the labels of this family that `when` rules address
+// without changing the decision on any series, each with that one decision
+// ("keeps" or "drops"). Such rules do nothing; a keep with nothing dropping
+// the label leaves it on every series.
+func (p *MetricPolicy) inertWhenLabels(family string, kind metricKind, schema []string) [][2]string {
+	var out [][2]string
+	for _, label := range schema {
+		keep, rules, hadWhen := p.labelDecision(family, kind, label, schema)
+		if !hadWhen || varies(keep, rules) {
+			continue
+		}
+		decision := "drops"
+		if keep {
+			decision = "keeps"
+		}
+		out = append(out, [2]string{label, decision})
+	}
+	return out
 }
 
 // resolveWhen maps a condition's label names onto schema positions; false when
