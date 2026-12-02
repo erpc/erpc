@@ -3,6 +3,7 @@ package telemetry
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -71,6 +72,11 @@ type Customization struct {
 type LabelCustomization struct {
 	Subject string
 	Action  string
+
+	// When narrows the rule to series whose full-schema value of each named
+	// label is one of the listed values. A key may name a label the family
+	// drops. Nil applies the rule to every series.
+	When map[string][]string
 }
 
 // LegacyLabelConfig carries the deprecated per-kind label knobs. They are
@@ -138,6 +144,15 @@ type rule struct {
 type labelRule struct {
 	subject pattern
 	keep    bool
+
+	// when is nil for a rule that applies to every series; otherwise every
+	// term must hold for the series. Terms are sorted by label.
+	when []whenTerm
+}
+
+type whenTerm struct {
+	label  string
+	values []string
 }
 
 // MetricPolicy resolves what the metrics config says about a given family:
@@ -241,10 +256,15 @@ func compileLabelRules(field string, labels []LabelCustomization) ([]labelRule, 
 		if err != nil {
 			return nil, err
 		}
+		when, err := compileWhen(lf, l.When)
+		if err != nil {
+			return nil, err
+		}
 		key := subject.match
 		if subject.prefix {
 			key += "*"
 		}
+		key += fmt.Sprint(when)
 		if _, dup := seen[key]; dup {
 			return nil, fmt.Errorf("%s: label subject %q is a duplicate of an earlier entry", lf, subject.raw)
 		}
@@ -255,14 +275,49 @@ func compileLabelRules(field string, labels []LabelCustomization) ([]labelRule, 
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, labelRule{subject: subject, keep: action == ActionKeep})
+		out = append(out, labelRule{subject: subject, keep: action == ActionKeep, when: when})
 	}
 	// Broadest first, so "agent_*: drop" plus "agent_name: keep" resolves the
-	// same way regardless of the order they are written in.
+	// same way regardless of the order they are written in. On equal subjects a
+	// conditional rule is the narrower one, so it follows the unconditional.
 	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].subject.specificity() < out[j].subject.specificity()
+		si, sj := out[i].subject.specificity(), out[j].subject.specificity()
+		if si != sj {
+			return si < sj
+		}
+		return out[i].when == nil && out[j].when != nil
 	})
 	return out, nil
+}
+
+// compileWhen validates a label rule's condition. An empty map, a blank key or
+// an empty value list would make the rule apply nowhere or everywhere by
+// accident, so each is an error.
+func compileWhen(field string, when map[string][]string) ([]whenTerm, error) {
+	if when == nil {
+		return nil, nil
+	}
+	if len(when) == 0 {
+		return nil, fmt.Errorf("%s: when is empty; omit it to apply the rule to every series", field)
+	}
+	terms := make([]whenTerm, 0, len(when))
+	for label, values := range when {
+		name := strings.TrimSpace(label)
+		if name == "" {
+			return nil, fmt.Errorf("%s: when has a blank label name", field)
+		}
+		if len(values) == 0 {
+			return nil, fmt.Errorf("%s: when.%s lists no values, so the rule never applies", field, name)
+		}
+		terms = append(terms, whenTerm{label: name, values: values})
+	}
+	sort.Slice(terms, func(i, j int) bool { return terms[i].label < terms[j].label })
+	for i := 1; i < len(terms); i++ {
+		if terms[i].label == terms[i-1].label {
+			return nil, fmt.Errorf("%s: when names label %q twice", field, terms[i].label)
+		}
+	}
+	return terms, nil
 }
 
 // compileLegacyLabels turns the deprecated per-kind knobs into rules. A drop
@@ -386,35 +441,99 @@ func (p *MetricPolicy) Exposed(family string) bool {
 	return exposed
 }
 
-// labelIndices returns the positions of `schema` the policy retains for this
-// family. Rules are consulted broadest first, so a more specific subject's label
-// rules override a broader one's.
-func (p *MetricPolicy) labelIndices(family string, kind metricKind, schema []string) []int {
-	out := make([]int, 0, len(schema))
+// projectionFor resolves how this family's full-schema values map onto the
+// label set it exposes. Rules are consulted broadest first, so a more specific
+// subject's label rules override a broader one's, and for each series the last
+// rule that applies decides.
+//
+// A label is exposed when some series can keep it. A label whose decision
+// depends on a `when` condition is exposed, and blanked to "" on the series
+// that drop it.
+func (p *MetricPolicy) projectionFor(family string, kind metricKind, schema []string) *projection {
+	pr := &projection{idx: make([]int, 0, len(schema))}
 	for i, label := range schema {
-		if p.keepsLabel(family, kind, label) {
-			out = append(out, i)
+		keep, rules := p.labelDecision(family, kind, label, schema)
+		exposed, conditional := keep, false
+		for _, r := range rules {
+			exposed = exposed || r.keep
+			conditional = conditional || r.keep != keep
 		}
+		if !exposed {
+			continue
+		}
+		if conditional {
+			pr.conds = append(pr.conds, condLabel{pos: len(pr.idx), keep: keep, rules: rules})
+		}
+		pr.idx = append(pr.idx, i)
 	}
-	return out
+	pr.identity = len(pr.idx) == len(schema) && pr.conds == nil
+	return pr
 }
 
-func (p *MetricPolicy) keepsLabel(family string, kind metricKind, label string) bool {
+// labelDecision returns the decision of the last unconditional rule for label
+// (keep if none) and the conditional rules after it, which may override it per
+// series. A condition naming a label the schema lacks never holds, so its rule
+// is left out.
+func (p *MetricPolicy) labelDecision(family string, kind metricKind, label string, schema []string) (bool, []condRule) {
 	keep := true
 	if p == nil {
-		return keep
+		return keep, nil
 	}
+	var rules []condRule
 	for _, r := range p.rules {
 		if r.kinds&kind == 0 || !r.subject.matches(family) {
 			continue
 		}
 		for _, lr := range r.labels {
-			if lr.subject.matches(label) {
-				keep = lr.keep
+			if !lr.subject.matches(label) {
+				continue
+			}
+			if lr.when == nil {
+				keep, rules = lr.keep, nil
+				continue
+			}
+			if terms, ok := resolveWhen(lr.when, schema); ok {
+				rules = append(rules, condRule{keep: lr.keep, when: terms})
 			}
 		}
 	}
-	return keep
+	return keep, rules
+}
+
+// resolveWhen maps a condition's label names onto schema positions; false when
+// a name is not in the schema.
+func resolveWhen(when []whenTerm, schema []string) ([]condTerm, bool) {
+	terms := make([]condTerm, len(when))
+	for i, t := range when {
+		idx := slices.Index(schema, t.label)
+		if idx < 0 {
+			return nil, false
+		}
+		terms[i] = condTerm{idx: idx, values: t.values}
+	}
+	return terms, true
+}
+
+// absentWhenLabels lists the `when` label names, in rules matching this
+// family, that its schema lacks. Such a rule never applies to the family.
+func (p *MetricPolicy) absentWhenLabels(family string, kind metricKind, schema []string) []string {
+	if p == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range p.rules {
+		if r.kinds&kind == 0 || !r.subject.matches(family) {
+			continue
+		}
+		for _, lr := range r.labels {
+			for _, t := range lr.when {
+				if !slices.Contains(schema, t.label) && !slices.Contains(out, t.label) {
+					out = append(out, t.label)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // BucketsFor returns the bucket boundaries an operator configured for this

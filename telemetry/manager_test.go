@@ -3,7 +3,9 @@ package telemetry
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -351,19 +353,83 @@ func scrapedLabels(t *testing.T, reg *prometheus.Registry) map[string]map[string
 	return labelsOf
 }
 
+// scrapedSeries returns each gathered series of family as its label pairs, with
+// its counter value or histogram sample count under the key "=".
+func scrapedSeries(t *testing.T, reg *prometheus.Registry, family string) []map[string]string {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather() failed: %v", err)
+	}
+	var out []map[string]string
+	for _, mf := range mfs {
+		if mf.GetName() != family {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			s := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				s[lp.GetName()] = lp.GetValue()
+			}
+			if h := m.GetHistogram(); h != nil {
+				s["="] = fmt.Sprint(h.GetSampleCount())
+			} else {
+				s["="] = fmt.Sprint(m.GetCounter().GetValue())
+			}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// requireSeries fails unless family's scrape is exactly want, in any order.
+func requireSeries(t *testing.T, reg *prometheus.Registry, family string, want ...map[string]string) {
+	t.Helper()
+	got := scrapedSeries(t, reg, family)
+	key := func(s []map[string]string) []string {
+		out := make([]string, len(s))
+		for i, m := range s {
+			out[i] = fmt.Sprint(m)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if !reflect.DeepEqual(key(got), key(want)) {
+		t.Errorf("%s series:\n got  %v\n want %v", family, key(got), key(want))
+	}
+}
+
 // Label rules reach the labeled counters through Configure, which is the step that
 // both installs the policy and registers under it.
 func TestConfigure_LabelRulesApplyBeforeRegistration(t *testing.T) {
 	reg := withFreshRegistry(t)
-	err := Configure(&Options{Customizations: []Customization{
-		{Subject: "*", Labels: []LabelCustomization{
-			{Subject: "user", Action: ActionDrop},
-			{Subject: "agent_name", Action: ActionDrop},
-		}},
-		{Subject: "upstream_request_total", Labels: []LabelCustomization{
-			{Subject: "user", Action: ActionKeep},
-		}},
-	}})
+	// The conditional keeps reuse one condition: real network, category and
+	// user only on method_a to evm-a or evm-b.
+	matched := map[string][]string{"category": {"method_a"}, "network": {"evm-a", "evm-b"}}
+	err := Configure(&Options{
+		// A legacy every-histogram drop that the exact subjects below override.
+		LegacyLabels: LegacyLabelConfig{HistogramDropLabels: []string{"user"}},
+		Customizations: []Customization{
+			{Subject: "*", Labels: []LabelCustomization{
+				{Subject: "user", Action: ActionDrop},
+				{Subject: "agent_name", Action: ActionDrop},
+			}},
+			{Subject: "upstream_request_total", Labels: []LabelCustomization{
+				{Subject: "user", Action: ActionKeep},
+			}},
+			{Subject: "network_successful_request_total", Labels: []LabelCustomization{
+				{Subject: "user", Action: ActionKeep, When: map[string][]string{"network": {"evm-a"}}},
+			}},
+			{Subject: "network_request_duration_seconds", Labels: []LabelCustomization{
+				{Subject: "*", Action: ActionDrop},
+				{Subject: "vendor", Action: ActionKeep},
+				{Subject: "finality", Action: ActionKeep},
+				{Subject: "network", Action: ActionKeep, When: matched},
+				{Subject: "category", Action: ActionKeep, When: matched},
+				{Subject: "user", Action: ActionKeep, When: matched},
+			}},
+		},
+	})
 	if err != nil {
 		t.Fatalf("Configure failed: %v", err)
 	}
@@ -392,6 +458,39 @@ func TestConfigure_LabelRulesApplyBeforeRegistration(t *testing.T) {
 			t.Errorf("%q must be dropped from upstream_request_skipped_total", l)
 		}
 	}
+
+	// Counter: user is real on evm-a only; evm-b's users collapse onto user="".
+	for _, s := range [][2]string{{"evm-a", "usr-1"}, {"evm-b", "usr-1"}, {"evm-b", "usr-2"}} {
+		CounterHandle(MetricNetworkSuccessfulRequests, "p", s[0], "v", "u", "c", "1", "f", "false", s[1], "agent").Inc()
+	}
+	base := map[string]string{"project": "p", "vendor": "v", "upstream": "u", "category": "c", "attempt": "1", "finality": "f", "emptyish": "false"}
+	with := func(m map[string]string, kv ...string) map[string]string {
+		out := maps.Clone(m)
+		for i := 0; i < len(kv); i += 2 {
+			out[kv[i]] = kv[i+1]
+		}
+		return out
+	}
+	requireSeries(t, reg, "erpc_network_successful_request_total",
+		with(base, "network", "evm-a", "user", "usr-1", "=", "1"),
+		with(base, "network", "evm-b", "user", "", "=", "2"),
+	)
+
+	// Histogram: network, category and user are real only on matching series;
+	// every other series keeps vendor and finality and collapses the rest to "".
+	// project and upstream are gone; the legacy user drop is overridden.
+	for _, s := range [][3]string{
+		{"evm-a", "method_a", "usr-1"},
+		{"evm-a", "method_b", "usr-1"},
+		{"evm-c", "method_a", "usr-2"},
+		{"evm-c", "method_b", "usr-3"},
+	} {
+		ObserverHandle(MetricNetworkRequestDuration, "p", s[0], "v", "u", s[1], "finalized", s[2]).Observe(0.1)
+	}
+	requireSeries(t, reg, "erpc_network_request_duration_seconds",
+		map[string]string{"network": "evm-a", "vendor": "v", "category": "method_a", "finality": "finalized", "user": "usr-1", "=": "1"},
+		map[string]string{"network": "", "vendor": "v", "category": "", "finality": "finalized", "user": "", "=": "3"},
+	)
 }
 
 // The deprecated per-kind knobs must keep working: they desugar onto the same
