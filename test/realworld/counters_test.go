@@ -46,9 +46,8 @@ const (
 	// n6FlowWatch (harness): after each stage, how long pod-2, cut from
 	// ws-a, is watched hearing ws-a's head from pod-1 through redis.
 	n6FlowWatch = 10 * time.Second
-	// n6ReadSlack: a fault stage's tip read p99 is at most the healthy
-	// stage's plus lockMaxWait (100 ms), the longest foreground wait the
-	// shared-state config names: no read waits on redis (§15.1).
+	// n6ReadSlack (harness): a fault stage's tip read p99 is at most the
+	// healthy stage's plus this: no read waits on redis (§15.1).
 	n6ReadSlack = 100 * time.Millisecond
 	// n6FetchFactor, n6FetchSlack (harness): a pod's head fetches per
 	// block in a fault stage are at most n6FetchFactor times the healthy
@@ -61,6 +60,14 @@ const (
 	// runs about 110, give or take 25 with its open connections; a leak
 	// per redis command or reconnect passes it within one stage.
 	n6GoroutineSlack = 50
+	// n6DialFactor, n6DialSlack (harness): in a stage where redis answers
+	// within fallbackTimeout, a pod opens at most n6DialFactor times the
+	// healthy stage's connections to redis plus n6DialSlack (its pool
+	// grows while commands take longer). A command cut short by its
+	// timeout drops its connection, so more is a command redis answers
+	// timing out, one redial per push.
+	n6DialFactor = 2
+	n6DialSlack  = 10
 )
 
 // cut is one pod cut from one vendor key: that pod hears the vendor's head
@@ -201,21 +208,24 @@ func (s *scenario) requireLatestFollows(pod int) {
 // pod serves eth_blockNumber and getBlockByNumber(latest) within W of the
 // tip, never above it and never lower than it served before; its tip read
 // p99 stays within the healthy one's plus n6ReadSlack, and its head
-// fetches per block within n6FetchFactor of the healthy ones. After each
-// stage the pods write the push upstreams' counters to redis again, at the
-// tip, and a counter one pod moves reaches the other (no wedge); after the
-// last, no pod restarted or leaked goroutines.
+// fetches per block within n6FetchFactor of the healthy ones. Where redis
+// answers within fallbackTimeout, the pods write the push upstreams'
+// counters to redis at the tip and keep their connections. After each
+// stage the pods write those counters to redis again, at the tip, and a
+// counter one pod moves reaches the other (no wedge), after the healthy
+// stage too; after the last, no pod restarted or leaked goroutines.
 func n6() spec {
 	return spec{name: "N6", bound: healthyDelivery, body: func(s *scenario) {
 		s.blocks(25)
 		w := s.watchServing()
 		pids, g0 := s.pids(), s.goroutines()
-		healthy := s.n6Span("healthy", func() { time.Sleep(n6Stage) })
+		healthy := s.n6Span("healthy", true, func() { time.Sleep(n6Stage) })
+		s.n6Flow("after healthy")
 		var spans []n6Span
 		for _, f := range n6Faults {
-			spans = append(spans, s.n6Span(f.name, func() { f.hold(s) }))
-			s.n6Rejoin(f.name)
-			s.n6Flow(f.name)
+			spans = append(spans, s.n6Span(f.name, f.answers, func() { f.hold(s) }))
+			s.n6Stored("after " + f.name)
+			s.n6Flow("after " + f.name)
 		}
 		w.stop()
 		s.n6Judge(w, healthy, spans)
@@ -239,11 +249,11 @@ func n6() spec {
 // refuses reconnects: a read sent to ws-a fails at once, where a
 // black-holed socket held the logs tap's tip receipts reads to their
 // timeout, 3.5 s each, on every image.
-func (s *scenario) n6Flow(stage string) {
+func (s *scenario) n6Flow(when string) {
 	pod, px := s.h.pods[1], s.proxies["ws-a"]
 	px.set(pod, linkFaults{Refuse: true})
 	px.closeAll(pod)
-	s.requireFlow([]cut{{1, "ws-a"}}, n6FlowWatch, "after "+stage)
+	s.requireFlow([]cut{{1, "ws-a"}}, n6FlowWatch, when)
 	before := px.accepts(pod)
 	px.set(pod, linkFaults{})
 	for start := time.Now(); px.accepts(pod) == before && time.Since(start) < silentReconnect; {
@@ -252,29 +262,33 @@ func (s *scenario) n6Flow(stage string) {
 }
 
 // n6Faults are N6's fault stages, in order. Each holds its fault on redis
-// and lifts it.
+// and lifts it. answers: redis answers every command within
+// fallbackTimeout through the fault.
 var n6Faults = []struct {
-	name string
-	hold func(s *scenario)
+	name    string
+	answers bool
+	hold    func(s *scenario)
 }{
 	// Each redis command answers a round trip later: the proxy delays
 	// every chunk half of it each way. Under 300 ms the pods still share
-	// their counters: a counter one pod moves reaches the other.
-	{"slow-300ms", func(s *scenario) {
+	// and store their counters: redis holds them at the tip, and a
+	// counter one pod moves reaches the other.
+	{"slow-300ms", true, func(s *scenario) {
 		s.redisFaults(linkFaults{Latency: 150 * time.Millisecond}, func() {
 			time.Sleep(n6Stage - n6FlowWatch)
+			s.n6Stored("under slow-300ms")
 			s.n6Flow("under slow-300ms")
 		})
 	}},
-	{"slow-3s", func(s *scenario) {
+	{"slow-3s", false, func(s *scenario) {
 		s.redisFaults(linkFaults{Latency: 1500 * time.Millisecond}, func() { time.Sleep(n6Stage) })
 	}},
 	// TCP accepts, nothing answers, no reset: only timeouts end a command.
-	{"blackhole", func(s *scenario) { s.redisFaults(linkFaults{BlackHole: true}, func() { time.Sleep(n6Stage) }) }},
-	{"flapping", (*scenario).redisFlap},
-	{"stale", (*scenario).redisStale},
-	{"ahead", (*scenario).redisAhead},
-	{"down", func(s *scenario) {
+	{"blackhole", false, func(s *scenario) { s.redisFaults(linkFaults{BlackHole: true}, func() { time.Sleep(n6Stage) }) }},
+	{"flapping", false, (*scenario).redisFlap},
+	{"stale", false, (*scenario).redisStale},
+	{"ahead", false, (*scenario).redisAhead},
+	{"down", false, func(s *scenario) {
 		if err := s.h.redis.down(n6Down); err != nil {
 			s.t.Fatalf("redis restart: %v", err)
 		}
@@ -352,22 +366,23 @@ func (s *scenario) redisAhead() {
 	}
 }
 
-// n6Rejoin: within n6Rejoin of stage's end, redis holds each push
-// upstream's latest counter within W of the tip and at most at it: the
-// pods write their counters again, and a stale or ahead one is gone.
-func (s *scenario) n6Rejoin(stage string) {
-	back := time.Now()
+// n6Stored: within n6Rejoin from now, redis holds each push upstream's
+// latest counter within W of the tip and at most at it: the pods write
+// their counters, and a stale or ahead one is gone. when names the moment
+// in messages ("after slow-3s").
+func (s *scenario) n6Stored(when string) {
+	from := time.Now()
 	for _, key := range []string{"ws-a", "ws-b"} {
 		ckey := upstreamCounterKey(s.upSpec(key), "latestBlock")
 		for {
 			st, err := s.h.redis.counter(ckey)
 			tip := s.chain.Tip().Number
 			if err == nil && uint64(st.Value)+headSlackBlocks >= tip && uint64(st.Value) <= tip {
-				s.logf("after %s: %s's counter in redis at %d by %s, tip %d, %s after the stage", stage, s.upstream(key), st.Value, st.UpdatedBy, tip, time.Since(back).Round(100*time.Millisecond))
+				s.logf("%s: %s's counter in redis at %d by %s, tip %d, %s later", when, s.upstream(key), st.Value, st.UpdatedBy, tip, time.Since(from).Round(100*time.Millisecond))
 				break
 			}
-			if time.Since(back) > n6Rejoin {
-				s.violate(s.name, "after %s: redis holds %s's counter at %d (err %v), not within %d of the tip %d, %s after the stage", stage, s.upstream(key), st.Value, err, headSlackBlocks, tip, n6Rejoin)
+			if time.Since(from) > n6Rejoin {
+				s.violate(s.name, "%s: redis holds %s's counter at %d (err %v), not within %d of the tip %d, %s later", when, s.upstream(key), st.Value, err, headSlackBlocks, tip, n6Rejoin)
 				break
 			}
 			time.Sleep(scrapeEvery)
@@ -382,10 +397,12 @@ type n6Span struct {
 	fetch    fetchSpan
 	// dials are the connections each pod opened to redis in the stage.
 	dials []int64
+	// answers: redis answered every command within fallbackTimeout.
+	answers bool
 }
 
 // n6Span runs hold as stage name and returns its span.
-func (s *scenario) n6Span(name string, hold func()) n6Span {
+func (s *scenario) n6Span(name string, answers bool, hold func()) n6Span {
 	s.logf("N6 stage %s", name)
 	a, from := s.fetchMark(), time.Now()
 	dials := make([]int64, len(s.h.pods))
@@ -393,7 +410,7 @@ func (s *scenario) n6Span(name string, hold func()) n6Span {
 		dials[i] = s.h.redis.px.accepts(p)
 	}
 	hold()
-	sp := n6Span{name: name, from: from, to: time.Now(), dials: dials}
+	sp := n6Span{name: name, from: from, to: time.Now(), dials: dials, answers: answers}
 	sp.fetch.add(a, s.fetchMark())
 	for i, p := range s.h.pods {
 		sp.dials[i] = s.h.redis.px.accepts(p) - sp.dials[i]
@@ -401,8 +418,8 @@ func (s *scenario) n6Span(name string, hold func()) n6Span {
 	return sp
 }
 
-// n6Judge prints each stage's tip reads and head fetches, and holds every
-// fault stage to the healthy one's bounds.
+// n6Judge prints each stage's tip reads, redis dials and head fetches, and
+// holds every fault stage to the healthy one's bounds.
 func (s *scenario) n6Judge(w *servingWatch, healthy n6Span, spans []n6Span) {
 	_, hp99, _ := w.took(healthy.from, healthy.to)
 	var b strings.Builder
@@ -421,6 +438,11 @@ func (s *scenario) n6Judge(w *servingWatch, healthy n6Span, spans []n6Span) {
 		fmt.Fprintf(&b, "%-11s %6d %8s %8s %8s  %-14s %s\n", sp.name, n, p50, p99, w.longest(sp.from, sp.to), fmt.Sprint(sp.dials), strings.Join(rates, " "))
 		if i > 0 && p99 > hp99+n6ReadSlack {
 			s.violate(s.name, "%s", s.h.host.verdict(sp.from, sp.to, fmt.Sprintf("%s: tip read p99 %s over %d reads, bound %s (healthy %s + %s)", sp.name, p99, n, hp99+n6ReadSlack, hp99, n6ReadSlack)))
+		}
+		for pod, d := range sp.dials {
+			if bound := n6DialFactor*healthy.dials[pod] + n6DialSlack; i > 0 && sp.answers && d > bound {
+				s.violate(s.name, "%s: pod-%d opened %d connections to redis, bound %d (healthy %d): commands redis answers time out and redial", sp.name, pod+1, d, bound, healthy.dials[pod])
+			}
 		}
 	}
 	s.logf("N6 stages:\n%s", b.String())
