@@ -265,6 +265,10 @@ var alchemyCreditUnitsSections = map[string]bool{
 // table row), rejecting the "Method" header and "---" separator rows.
 var alchemyMethodRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]+$`)
 
+// markdownEscapeRe matches a CommonMark backslash escape (a backslash before
+// ASCII punctuation). The docs write method names as `eth\_call`.
+var markdownEscapeRe = regexp.MustCompile(`\\([!-/:-@\[-` + "`" + `{-~])`)
+
 // CreditUnits implements common.CreditUnitsProvider: Alchemy's CU table
 // (live-fetched from the docs, built-in fallback), overridable per method
 // via `providers[].settings.creditUnits`.
@@ -378,7 +382,7 @@ func parseAlchemyCreditUnits(md string) map[string]int64 {
 		if len(cells) < 2 {
 			continue
 		}
-		method := strings.Trim(strings.TrimSpace(cells[0]), "`*")
+		method := markdownEscapeRe.ReplaceAllString(strings.Trim(strings.TrimSpace(cells[0]), "`*"), "$1")
 		if !alchemyMethodRe.MatchString(method) {
 			continue // header ("Method") / separator ("---") / junk
 		}
@@ -485,7 +489,9 @@ func alchemyAdminGet(ctx context.Context, rawURL, accessKey string, out interfac
 // fetchAlchemyUsage reads the team's month-to-date CU from GET
 // /v1/usage/summary (needs the Usage read permission). Documented shape:
 // {"data":{"billingPeriod":{"startTime":<ISO>,"endTime":<ISO>},
-// "totals":{"monthToDate":{"amount":"<decimal>","unit":"ALCHEMY_COMPUTE_UNIT"},...}}}.
+// "totals":{"monthToDate":{"amount":"<decimal>","unit":"ALCHEMY_COMPUTE_UNIT"},...},
+// "freshness":{"dataThrough":<ISO>,...}}}; dataThrough is the latest time
+// the totals include. Without it the reading has no pace, only credits left.
 func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsage, error) {
 	var body struct {
 		Data *struct {
@@ -499,6 +505,9 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 					Unit   string `json:"unit"`
 				} `json:"monthToDate"`
 			} `json:"totals"`
+			Freshness struct {
+				DataThrough time.Time `json:"dataThrough"`
+			} `json:"freshness"`
 		} `json:"data"`
 	}
 	if err := alchemyAdminGet(ctx, alchemyUsageURL, accessKey, &body); err != nil {
@@ -516,10 +525,11 @@ func fetchAlchemyUsage(ctx context.Context, accessKey string) (common.CreditUsag
 		return common.CreditUsage{}, fmt.Errorf("alchemy usage: monthToDate amount %q is not a CU count", mtd.Amount)
 	}
 	return common.CreditUsage{
-		Used:        int64(used),
-		PeriodStart: body.Data.BillingPeriod.StartTime,
-		PeriodEnd:   body.Data.BillingPeriod.EndTime,
-		FetchedAt:   time.Now(),
+		Used:           int64(used),
+		PeriodStart:    body.Data.BillingPeriod.StartTime,
+		PeriodEnd:      body.Data.BillingPeriod.EndTime,
+		FetchedAt:      time.Now(),
+		CountedThrough: body.Data.Freshness.DataThrough,
 	}, nil
 }
 

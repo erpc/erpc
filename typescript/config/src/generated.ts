@@ -1012,7 +1012,8 @@ export interface UpstreamConfig {
    * CreditAllowance is the prepaid credit allowance of the vendor account
    * this upstream bills to. When set and the vendor reports account usage
    * (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-   * credits used this billing period over the pro-rata allowance so far.
+   * credits used this billing period over the allowance pro-rated to when
+   * the vendor's count is complete (common.CreditUsage.CountedThrough).
    */
   creditAllowance?: CreditAllowanceConfig;
   shadow?: ShadowUpstreamConfig;
@@ -3142,25 +3143,12 @@ export interface EvmHead {
   ceilingpeak: number /* int64 */;
   ceilingfellat: any /* time.Time */;
   /**
-   * LatestAt is when the lane's view first stood at Latest; zero when
-   * Latest is not the view's Head (a limit, a guarantee cap, the cache
-   * head's anchor lowered it) or unknown.
-   */
-  latestat: any /* time.Time */;
-  /**
    * Anchored is set when the read follows the cache's fresh head
    * (evm.servedTip.followCacheHead): Latest is at most that head, and a
    * read of latest is served from the cache or by number, never sent to
    * an upstream as the tag. Unset with no cache head, or a stale one.
    */
   anchored: boolean;
-  /**
-   * NextAt is the earliest time the lane's next block may come: LatestAt
-   * plus the shorter of half a block and the shortest recent step of the
-   * view; zero while LatestAt is, or too few steps or no block time are
-   * known.
-   */
-  nextat: any /* time.Time */;
 }
 /**
  * HeadRule is the refusal rule's row for block N on a request (spec §6.4).

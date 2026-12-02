@@ -49,7 +49,7 @@ func ExportInvariants(projectId, network string) {
 }
 
 // BreakTapPromise counts one read of method that answered null or missing
-// data for a block a tap of this instance already wrote.
+// data for a block a tap of an instance sharing state already wrote.
 func BreakTapPromise(projectId, network, method string) {
 	telemetry.MetricTapPromiseBrokenTotal.WithLabelValues(projectId, network, method).Inc()
 }

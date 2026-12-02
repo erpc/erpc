@@ -426,14 +426,16 @@ func refuseEverywhere(s *scenario, classes []string) {
 // below Latest that skips cache reads (the tracker's own fetches cache
 // every recent block) reaches http-a, is retried on another upstream and
 // answers the block; a second read, cache allowed, answers it too: the
-// null was never cached (§19 U7; §6.4 N ≤ Latest is served; §7). Then,
-// on a halted chain, every vendor answers null: the halted tip, which each
-// pod's taps wrote, read by number and by hash breaks the tap promise once
-// each (by number also served_missing); a block u7Ahead above it, read
-// ahead, breaks none (§17).
+// null was never cached (§19 U7; §6.4 N ≤ Latest is served; §7). Only
+// pod-1 has stream clients. Then, on a halted chain, every vendor answers
+// null: the halted tip, which pod-1's taps wrote, read by number breaks
+// the tap promise once on each pod, pod-2 judging it by the tap mark
+// pod-1 shared (also one served_missing each), and by hash once on pod-1;
+// a block u7Ahead above it, read ahead, breaks none (§17).
 func u7() spec {
 	return spec{name: "U7", cache: true, bound: healthyDelivery,
 		network: map[string]interface{}{"selectionPolicy": rankFirst("http-a")},
+		clients: func(s *scenario) { s.podClients(0, 0) },
 		body: func(s *scenario) {
 			base := s.chain.Tip().Number - u7Below
 			s.blocks(25)
@@ -487,15 +489,20 @@ func u7() spec {
 				v.Update(func(f *chainsim.Faults) { f.NullHeld = true })
 			}
 			s.logf("halted at %d %s; every vendor answers null for every block", tip.Number, short(tip.Hash))
-			for pod := range s.h.pods {
-				for _, q := range []struct {
-					method, arg string
-					broken      float64
-				}{
-					{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number), 1},
-					{"eth_getBlockByHash", tip.Hash.Hex(), 1},
-					{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number + u7Ahead), 0},
-				} {
+			if v, _ := s.metric(1, "erpc_taps", nil); v != 0 {
+				s.violate("harness", "pod-2 has %v open taps: its own taps, not pod-1's shared mark, would judge its reads", v)
+			}
+			type probe struct {
+				method, arg string
+				broken      float64
+			}
+			byNumber := probe{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number), 1}
+			ahead := probe{"eth_getBlockByNumber", hexutil.EncodeUint64(tip.Number + u7Ahead), 0}
+			for pod, probes := range [][]probe{
+				{byNumber, {"eth_getBlockByHash", tip.Hash.Hex(), 1}, ahead},
+				{byNumber, ahead},
+			} {
+				for _, q := range probes {
 					labels := map[string]string{"method": q.method}
 					before, _ := s.metric(pod, "erpc_tap_promise_broken_total", labels)
 					band, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"})
@@ -511,12 +518,12 @@ func u7() spec {
 					if !found || after-before != q.broken {
 						s.violate(s.name, "pod-%d: %s(%s) moved erpc_tap_promise_broken_total{method=%s} by %v (exported %t), not %v", pod+1, q.method, q.arg, q.method, after-before, found, q.broken)
 					}
+					s.owe(pod, "tap_promise_broken", q.broken)
 					// The read-ahead probe is a band read when the ceiling covers it.
 					if v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "retried_missing"}); q.broken == 0 && v-band <= 1 {
 						s.owe(pod, "retried_missing", v-band)
 					}
 				}
-				s.owe(pod, "tap_promise_broken", 2)
 				s.owe(pod, "served_missing", 1)
 			}
 			for _, v := range s.vendors {

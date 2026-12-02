@@ -201,9 +201,16 @@ func fetchQuicknodeCreditUnits(ctx context.Context, apiKey, slug string) (map[st
 }
 
 // DefaultQuicknodeUsageRecheckInterval is how long a fetched account usage
-// reading is fresh. QuickNode's usage counter lags minutes, so polling
-// faster buys nothing.
+// reading is fresh. The reading moves in hourly buckets, so polling faster
+// buys nothing.
 const DefaultQuicknodeUsageRecheckInterval = 5 * time.Minute
+
+// quicknodeUsageLag is how far behind its fetch a usage reading is complete.
+// QuickNode counts usage in hourly buckets published after the hour closes,
+// so the open hour plus the publish delay leave up to about 3 h uncounted.
+// Too short reads uncounted usage as unspent credit; too long only lowers the
+// pace's early-period fill slightly.
+const quicknodeUsageLag = 3 * time.Hour
 
 // quicknodeUsageURL returns account-wide credits used in the current billing
 // period. Declared as a var so tests can point it at a mock server.
@@ -317,11 +324,13 @@ func fetchQuicknodeUsage(ctx context.Context, apiKey string) (common.CreditUsage
 		return common.CreditUsage{}, fmt.Errorf("quicknode usage: no billing period in response")
 	}
 	start := time.Unix(body.Data.StartTime, 0).UTC()
+	now := time.Now()
 	return common.CreditUsage{
-		Used:        body.Data.CreditsUsed,
-		PeriodStart: start,
-		PeriodEnd:   start.AddDate(0, 1, 0),
-		FetchedAt:   time.Now(),
+		Used:           body.Data.CreditsUsed,
+		PeriodStart:    start,
+		PeriodEnd:      start.AddDate(0, 1, 0),
+		FetchedAt:      now,
+		CountedThrough: now.Add(-quicknodeUsageLag),
 	}, nil
 }
 
