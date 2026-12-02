@@ -2487,8 +2487,8 @@ func (t *Tracker) SetLatestBlockNumber(upstream common.Upstream, blockNumber int
 }
 
 // ResumeHeads ends networkId's behind streaks when its heads resume after a
-// pause in which nothing polled them (an SVM network without demand): a
-// streak that began before the pause is no evidence its upstream stalled,
+// quiet spell, in which nothing polled them (spec §6.8 poll demand): a
+// streak that began before the spell is no evidence its upstream stalled,
 // and would bench it the moment a peer's first report lands.
 func (t *Tracker) ResumeHeads(networkId string) {
 	ntwMeta := t.getMetadata(metadataKey{nil, networkId})

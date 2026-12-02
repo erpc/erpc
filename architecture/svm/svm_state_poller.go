@@ -164,10 +164,9 @@ type SvmStatePoller struct {
 	// back to 0 once appCtx cancellation tears the loop down.
 	loopsRunning atomic.Int32
 
-	// demand is the network's read demand (BindDemand): the loop probes only
-	// while it is active. Nil until the upstream joins a network, which is
-	// also before anything reads these views.
-	demand atomic.Pointer[Demand]
+	// demand is the network's poll demand (BindDemand): a tick probes only
+	// while it has demand. Nil until the upstream joins a network.
+	demand atomic.Pointer[common.PollDemand]
 
 	// cordonedByHealth records whether THIS poller took the upstream out of
 	// rotation, making cordon/uncordon edge-triggered and keeping a recovery
@@ -336,19 +335,22 @@ func (e *SvmStatePoller) SetSkipProcessedSlotProbe(v bool) {
 	e.skipProcessed.Store(v)
 }
 
-// BindDemand gates the poll loop on the network's read demand.
-func (e *SvmStatePoller) BindDemand(d *Demand) {
+// BindDemand gates the poll loop on the network's poll demand.
+func (e *SvmStatePoller) BindDemand(d *common.PollDemand) {
 	e.demand.Store(d)
 }
 
+// loop polls at each tick with poll demand (spec §6.8 poll demand); a tick
+// without it is owed, and the wake pays it. The first tick polls without
+// demand, as EvmStatePoller.Bootstrap does: the floors and tips the first
+// request routes on are known by then. The ticker and Poll's debounce gate
+// bound the rate, so a paid tick needs no reset.
 func (e *SvmStatePoller) loop(interval time.Duration) {
 	e.loopsRunning.Add(1)
 	defer e.loopsRunning.Add(-1)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	// The first tick polls without demand, as EvmStatePoller.Bootstrap does:
-	// the floors and tips the first request routes on are known by then.
-	warm := true
+	warm, owed := true, false
 	for {
 		d := e.demand.Load()
 		var woken <-chan struct{}
@@ -360,20 +362,32 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 			e.logger.Debug().Msg("shutting down svm state poller due to app context interruption")
 			return
 		case <-ticker.C:
+			// A wake between Tick and the next Woken read closes a channel
+			// this loop no longer selects on: Active tells it.
+			if !warm && d != nil && !d.Tick(time.Now()) {
+				owed = true
+				if !d.Active() {
+					continue
+				}
+			}
 		case <-woken:
+			if !owed {
+				continue
+			}
 		}
-		if !warm && (d == nil || !d.Active(time.Now())) {
-			continue
-		}
-		warm = false
+		warm, owed = false, false
 		func() {
 			defer e.recoverPanic("loop")
 			nctx, cancel := context.WithTimeout(e.appCtx, 15*time.Second)
 			defer cancel()
-			if err := e.Poll(nctx); err != nil {
+			answered, err := e.poll(nctx)
+			if err != nil {
 				if !errors.Is(nctx.Err(), context.Canceled) {
 					e.logger.Warn().Err(err).Msg("svm state poll failed")
 				}
+			}
+			if answered && d != nil {
+				d.Answered()
 			}
 		}()
 	}
@@ -410,13 +424,20 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // does not wait its turn: a value loaded from shared state at boot reads
 // fresh however old it is.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
+	_, err := e.poll(ctx)
+	return err
+}
+
+// poll is Poll; answered reports whether a probe answered or a peer polled
+// within the debounce, either of which refreshed the views.
+func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
 
 	d := time.Duration(e.debounceInterval.Load())
 	last := e.lastPollAt.Load()
 	if d > 0 && last > 0 && time.Since(time.UnixMilli(last)) < d {
-		return nil
+		return false, nil
 	}
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
 
@@ -579,7 +600,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	if !peerPolled {
 		e.lastPollAt.Store(time.Now().UnixMilli())
 	}
-	return nil
+	return anyAnswered || peerPolled, nil
 }
 
 // probeOutcome is the per-probe liveness signal.

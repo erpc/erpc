@@ -16,6 +16,7 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
@@ -207,9 +208,8 @@ func NewNetwork(
 	if policyEngine != nil {
 		policyEngine.OnEligibleChanged(network.networkId, network.headsChanged)
 	}
-	if nwCfg.Architecture == common.ArchitectureSvm {
-		network.svmDemand = svm.NewDemand()
-	}
+	network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollWoke, network.pollQuiet)
+	telemetry.MetricNetworkPollDemand.WithLabelValues(projectId, network.Label()).Set(0)
 	if upstreamsRegistry != nil {
 		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.watchHeadCounters)
 	}
@@ -231,6 +231,7 @@ func NewNetwork(
 		network.intake = newNetworkIntake(network)
 		network.sources = newSourceReconciler(network)
 		network.taps = indexer.NewTaps(network.logger, projectId, func(string) {
+			network.pollDemand.Hold(len(network.taps.Demand(network.Label())) > 0)
 			network.sources.demandChanged()
 			evm.DemandChanged(network)
 		})

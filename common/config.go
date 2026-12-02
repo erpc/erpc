@@ -2738,6 +2738,10 @@ type NetworkConfig struct {
 	// Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
 	// eRPC itself sends to an upstream.
 	MaxClientBatchSize *int `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
+	// PollDemandCooldown is how long the network's upstreams keep their state
+	// polls after its last client request on this instance (spec §6.8 poll
+	// demand).
+	PollDemandCooldown Duration `yaml:"pollDemandCooldown,omitempty" json:"pollDemandCooldown" tstype:"Duration"`
 }
 
 // StaticResponseConfig declares a canned JSON-RPC response for a specific

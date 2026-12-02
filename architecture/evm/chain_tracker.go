@@ -2677,7 +2677,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		return
 	}
 	lag := 0
-	if len(s.pins) > 0 {
+	if len(s.pins) > 0 && t.pollDemand() {
 		lag = len(s.pins) - 1 - s.view
 	}
 	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))

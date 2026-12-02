@@ -1,0 +1,150 @@
+package common
+
+import (
+	"context"
+	"sync/atomic"
+	"time"
+)
+
+// DefaultPollDemandCooldown is networks[].pollDemandCooldown's default.
+const DefaultPollDemandCooldown = time.Hour
+
+// PollDemand is a network's poll demand on this instance (spec §6.8 poll
+// demand): its upstreams' state polls run while a client request reached
+// the network within the cooldown, or a tap on it is open. A tick without
+// demand fetches nothing and is owed; the request or tap that ends the
+// quiet spell wakes the pollers, which pay their owed ticks at once.
+type PollDemand struct {
+	cooldown time.Duration
+	// lastAt is the UnixNano of the last client request, 0 before the first.
+	lastAt atomic.Int64
+	// held: a tap on the network is open.
+	held atomic.Bool
+	// active is latched: the pollers poll while it is set. False at boot,
+	// when only the boot poll runs.
+	active atomic.Bool
+	// spell: a tick was skipped since the last wake.
+	spell atomic.Bool
+	woken atomic.Pointer[chan struct{}]
+	fresh atomic.Pointer[freshGate]
+
+	onWake  func(spell bool)
+	onQuiet func()
+}
+
+// freshGate is armed at a wake that ends a quiet spell; the first poll
+// answer after it closes ch. A read waits on it until max after the wake
+// (at): a view no poll refreshed by then is stale under demand, and no
+// read waits on that.
+type freshGate struct {
+	ch chan struct{}
+	at time.Time
+}
+
+// NewPollDemand returns a demand without demand: active false, so the
+// first request or open tap wakes it. onWake runs at each wake, told
+// whether it ended a quiet spell; onQuiet when a tick finds the demand
+// gone. Either may be nil.
+func NewPollDemand(cooldown time.Duration, onWake func(spell bool), onQuiet func()) *PollDemand {
+	if cooldown <= 0 {
+		cooldown = DefaultPollDemandCooldown
+	}
+	d := &PollDemand{cooldown: cooldown, onWake: onWake, onQuiet: onQuiet}
+	ch := make(chan struct{})
+	d.woken.Store(&ch)
+	return d
+}
+
+// Request marks a client request; it is on every request's path.
+func (d *PollDemand) Request() {
+	d.lastAt.Store(time.Now().UnixNano())
+	if !d.active.Load() && d.active.CompareAndSwap(false, true) {
+		d.wake()
+	}
+}
+
+// Hold records whether a tap on the network is open.
+func (d *PollDemand) Hold(open bool) {
+	d.held.Store(open)
+	if open && !d.active.Load() && d.active.CompareAndSwap(false, true) {
+		d.wake()
+	}
+}
+
+func (d *PollDemand) demanded(now time.Time) bool {
+	return d.held.Load() || now.UnixNano()-d.lastAt.Load() < int64(d.cooldown)
+}
+
+// Tick reports whether a poll's tick at now has demand, so it polls.
+// A tick without demand is owed; the wake pays it.
+func (d *PollDemand) Tick(now time.Time) bool {
+	if d.demanded(now) {
+		return true
+	}
+	d.spell.Store(true)
+	if d.active.CompareAndSwap(true, false) {
+		if d.onQuiet != nil {
+			d.onQuiet()
+		}
+		// A request may have stored lastAt after the check above and read
+		// active still set, so it woke nothing: wake for it.
+		if d.demanded(time.Now()) && d.active.CompareAndSwap(false, true) {
+			d.wake()
+		}
+	}
+	return false
+}
+
+// wake runs onWake before it wakes the pollers, so a woken poll's report
+// finds the health streaks onWake ended.
+func (d *PollDemand) wake() {
+	sp := d.spell.Swap(false)
+	if sp {
+		d.fresh.Store(&freshGate{ch: make(chan struct{}), at: time.Now()})
+	}
+	if d.onWake != nil {
+		d.onWake(sp)
+	}
+	ch := make(chan struct{})
+	close(*d.woken.Swap(&ch))
+}
+
+// Active reports whether the pollers poll: latched at a wake, cleared by
+// the first tick without demand.
+func (d *PollDemand) Active() bool {
+	return d.active.Load()
+}
+
+// Woken is closed at the next wake.
+func (d *PollDemand) Woken() <-chan struct{} {
+	return *d.woken.Load()
+}
+
+// Answered marks a poll answer: it ends the wait of reads sent since the
+// wake that ended a quiet spell.
+func (d *PollDemand) Answered() {
+	if g := d.fresh.Swap(nil); g != nil {
+		close(g.ch)
+	}
+}
+
+// WaitFresh waits, after the wake that ended a quiet spell, for the first
+// poll answer, at most max after the wake or until ctx ends.
+func (d *PollDemand) WaitFresh(ctx context.Context, max time.Duration) {
+	g := d.fresh.Load()
+	if g == nil {
+		return
+	}
+	left := time.Until(g.at.Add(max))
+	if left <= 0 {
+		d.fresh.CompareAndSwap(g, nil)
+		return
+	}
+	t := time.NewTimer(left)
+	defer t.Stop()
+	select {
+	case <-g.ch:
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
