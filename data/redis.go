@@ -462,15 +462,15 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 	return value, nil
 }
 
-// Lock attempts to acquire a distributed lock for the specified key.
-// It uses SET NX with an expiration TTL. Returns a DistributedLock instance on success.
-// The method will attempt to acquire the lock for the duration of the provided context, retrying periodically.
-// If acquired, the lock will be held in Redis for the 'ttl' duration.
-func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl time.Duration) (DistributedLock, error) {
+// Lock takes lockKey with SET NX for ttl. While another holder has it, Lock
+// tries again every lockRetryInterval for up to wait; ctx bounds each try's
+// round trip and the whole call.
+func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "RedisConnector.Lock",
 		trace.WithAttributes(
 			attribute.String("lock_key", lockKey),
 			attribute.Int64("ttl_ms", ttl.Milliseconds()),
+			attribute.Int64("wait_ms", wait.Milliseconds()),
 		),
 	)
 	defer span.End()
@@ -480,71 +480,24 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl time.Dura
 		return nil, err
 	}
 
-	// ttl parameter is now primarily for the lock's expiry in Redis.
-	// The acquisition timeout is governed by the deadline of the parent 'ctx'.
-	retryInterval := 500 * time.Millisecond // Faster retry interval for responsive operations
+	retryInterval := 500 * time.Millisecond
 	if r.cfg != nil && r.cfg.LockRetryInterval.Duration() > 0 {
 		retryInterval = r.cfg.LockRetryInterval.Duration()
 	}
-
-	// Calculate max retries based on context deadline and lock TTL
-	// We want to retry during the lock TTL period, but also ensure we leave time for operations
-	var maxRetries int
-	deadline, hasDeadline := ctx.Deadline()
-
-	// Calculate how long we should try to acquire the lock
-	// This is the minimum of: context deadline minus operation buffer, or lock TTL
-	var maxLockWaitTime time.Duration
-
-	if hasDeadline {
-		timeUntilDeadline := time.Until(deadline)
-		if timeUntilDeadline > DefaultOperationBuffer {
-			maxLockWaitTime = timeUntilDeadline - DefaultOperationBuffer
-		} else {
-			maxLockWaitTime = timeUntilDeadline / 2 // Use half if not enough time
-		}
-
-		// Cap at lock TTL since that's when the lock would be released anyway
-		if maxLockWaitTime > ttl {
-			maxLockWaitTime = ttl
-		}
-	} else {
-		// No deadline, wait up to lock TTL
-		maxLockWaitTime = ttl
-	}
-
-	// Calculate retries based on wait time
-	if maxLockWaitTime < retryInterval {
-		maxRetries = 1 // At least try once
-	} else {
-		maxRetries = int(maxLockWaitTime / retryInterval)
-		// Cap based on lockTtl to allow waiting for healthy contention
-		maxRetriesBasedOnTtl := int(ttl / retryInterval)
-		if maxRetries > maxRetriesBasedOnTtl {
-			maxRetries = maxRetriesBasedOnTtl
-		}
-		// Only enforce minimum retries if we have enough time for healthy contention
-		// Don't override short context deadlines that expect fast failure
-		if maxRetries < 3 && maxLockWaitTime > 2*retryInterval {
-			maxRetries = 3
-		}
-	}
-
-	r.logger.Debug().
-		Str("key", lockKey).
-		Dur("maxLockWaitTime", maxLockWaitTime).
-		Dur("retryInterval", retryInterval).
-		Int("maxRetries", maxRetries).
-		Msg("calculated lock acquisition strategy")
+	tries := 1 + int(wait/retryInterval)
 
 	mutex := r.redsync.NewMutex(
 		fmt.Sprintf("lock:%s", lockKey),
-		redsync.WithExpiry(ttl),               // Lock key in Redis expires after ttl
-		redsync.WithRetryDelay(retryInterval), // Wait this long between retries
-		redsync.WithTries(maxRetries),         // Attempt this many times (or until context is done)
+		redsync.WithExpiry(ttl),
+		redsync.WithRetryDelay(retryInterval),
+		redsync.WithTries(tries),
+		// redsync caps each try at 5% of ttl by default (200 ms of 4 s), below a
+		// slow backend's round trip: every try failed and dropped its connection.
+		// A try longer than ttl yields an expired lock, so ttl caps it; ctx bounds it.
+		redsync.WithTimeoutFactor(1),
 	)
 
-	r.logger.Debug().Str("key", lockKey).Dur("ttl", ttl).Dur("retryInterval", retryInterval).Int("max_tries", maxRetries).Msg("attempting to acquire distributed lock")
+	r.logger.Debug().Str("key", lockKey).Dur("ttl", ttl).Dur("wait", wait).Dur("retryInterval", retryInterval).Int("tries", tries).Msg("attempting to acquire distributed lock")
 
 	// LockContext will use the parent ctx. It will retry according to Tries and RetryDelay,
 	// but will stop early if ctx's deadline is met or ctx is cancelled.

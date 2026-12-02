@@ -896,13 +896,13 @@ func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTim
 }
 
 func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
-	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl)
+	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl, c.registry.lockMaxWait)
 	if err != nil {
 		// Log differently based on error type
 		if strings.Contains(err.Error(), "lock already taken") {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("lock held by another instance, proceeding with local lock")
 		} else if errors.Is(err, context.DeadlineExceeded) {
-			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock acquisition timed out waiting for other instance")
+			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock attempt timed out")
 		} else {
 			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("failed to remotely lock counter will only use local lock")
 		}
@@ -1028,15 +1028,16 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 			_ = c.registry.connector.PublishCounterInt64(pubCtx, c.key, local)
 			pubCancel()
 
-			// Acquire distributed lock with a bounded wait budget.
-			// NOTE: This is a background operation and MUST NOT block request flow.
-			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait)
+			// Lock to reconcile. Each try is a remote round trip, so fallbackTimeout
+			// bounds the call: bounded by lockMaxWait, a backend slower than it failed
+			// every try and never reconciled. lockMaxWait only bounds how long a lock
+			// another instance holds delays the next publish.
+			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
 			unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
-				// Could not acquire lock quickly; rely on publish-only propagation for now.
-				// If newer updates arrive, scheduleBackgroundPushCurrent() will set bgPushRequested
-				// and this loop will run again.
+				// Held elsewhere or failed: the publish above carries this value; a newer
+				// one sets bgPushRequested and runs this loop again.
 				continue
 			}
 

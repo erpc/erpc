@@ -108,6 +108,8 @@ func unwrapConnector(c Connector) Connector {
 	}
 }
 
+// cachePurgeLockTTL is the purge lock's ttl, and how long a purge waits for
+// another purge's lock: that one expires by then.
 const cachePurgeLockTTL = 30 * time.Second
 
 // PurgeConnectors runs pattern deletes across unique connectors referenced by
@@ -157,7 +159,7 @@ func PurgeConnectors(ctx context.Context, policies []*CachePolicy, scope common.
 		lockKey := "cache-purge/" + scope.NetworkId
 		var held DistributedLock
 		if holdPurgeDistributedLock(inner) {
-			if lock, err := conn.Lock(ctx, lockKey, cachePurgeLockTTL); err == nil && lock != nil && !lock.IsNil() {
+			if lock, err := conn.Lock(ctx, lockKey, cachePurgeLockTTL, cachePurgeLockTTL); err == nil && lock != nil && !lock.IsNil() {
 				held = lock
 			}
 		}

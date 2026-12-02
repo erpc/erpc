@@ -678,7 +678,9 @@ func (p *PostgreSQLConnector) Get(ctx context.Context, index, partitionKey, rang
 	return value, err
 }
 
-func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+// Lock tries once, whatever wait: a held advisory lock attempt keeps a pooled
+// connection checked out, so it is not retried.
+func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl, _ time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "PostgreSQLConnector.Lock")
 	defer span.End()
 

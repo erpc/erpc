@@ -588,7 +588,7 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 	return value, nil
 }
 
-func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "DynamoDBConnector.Lock",
 		trace.WithAttributes(
 			attribute.String("lock_key", key),
@@ -606,7 +606,8 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 	lockKey := fmt.Sprintf("%s:lock", key)
 
 	// The 'ttl' parameter defines how long the lock will be held if acquired.
-	// The overall acquisition timeout is governed by the parent 'ctx'.
+	// Retries stop once 'wait' has passed; 'ctx' bounds each attempt and the call.
+	giveUp := time.Now().Add(wait)
 
 	for {
 		// Check if the parent context is already done (e.g., request cancelled or timed out)
@@ -680,6 +681,11 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 			}
 		}
 
+		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
+			wrappedErr := fmt.Errorf("failed to acquire lock for key '%s' within %v: %w", key, wait, err)
+			common.SetTraceSpanError(span, wrappedErr)
+			return nil, wrappedErr
+		}
 		if retryableError {
 			// Wait for d.lockRetryInterval before retrying, but also respect parent context cancellation.
 			select {

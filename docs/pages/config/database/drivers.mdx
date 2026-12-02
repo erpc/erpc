@@ -247,11 +247,10 @@ ElastiCache Serverless is **not** supported (it lacks `PSUBSCRIBE`, required by 
 | `grpc.headers` | map[string]string | — | Headers sent on every gRPC call. |
 | `grpc.getTimeout` | Duration | `100ms` | Per-Get call timeout. Applied only when shorter than existing context deadline. |
 
-#### Timeout buffer constants — <SourceLink file="data/timeout_constants.go" lines="7-15" />
+#### Timeout buffer constants — <SourceLink file="data/timeout_constants.go" lines="6-12" />
 
 | Constant | Value | Usage |
 |---|---|---|
-| `DefaultOperationBuffer` | `10s` | Time reserved after lock acquisition for in-lock operations. Used by Redis lock retry budget calculation. |
 | `PollOperationBuffer` | `15s` | Reserved in the state poller after lock acquisition. |
 | `MinPollTimeout` | `30s` | Minimum timeout for a complete poll cycle. |
 

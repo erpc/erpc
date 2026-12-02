@@ -177,39 +177,31 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	ctx, c, s := newReadyRedisConnector(t, nil)
 
 	t.Run("held lock fails fast once tries are exhausted", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "held", 300*time.Millisecond)
+		lock, err := c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.NoError(t, err)
 		assert.False(t, lock.IsNil())
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		start := time.Now()
-		_, err = c.Lock(ctx, "held", 300*time.Millisecond)
+		_, err = c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to acquire lock for key 'held'")
 		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
-	t.Run("deadline shorter than the operation buffer still bounds the wait", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second)
+	t.Run("the deadline bounds the wait for a held lock", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second, 0)
 		require.NoError(t, err)
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		dctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		_, err = c.Lock(dctx, "short-deadline", 5*time.Second)
+		_, err = c.Lock(dctx, "short-deadline", 5*time.Second, 5*time.Second)
 		require.Error(t, err)
 	})
 
-	t.Run("long deadline is capped by the lock ttl", func(t *testing.T) {
-		dctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		lock, err := c.Lock(dctx, "long-deadline", time.Second)
-		require.NoError(t, err)
-		require.NoError(t, lock.Unlock(ctx))
-	})
-
 	t.Run("unlocking an expired lock reports an error", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "expires", time.Second)
+		lock, err := c.Lock(ctx, "expires", time.Second, 0)
 		require.NoError(t, err)
 		s.FastForward(2 * time.Second)
 		err = lock.Unlock(ctx)
@@ -217,7 +209,7 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	})
 
 	t.Run("unlocking a lock taken over by another owner is refused", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "stolen", 5*time.Second)
+		lock, err := c.Lock(ctx, "stolen", 5*time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, s.Set("lock:stolen", "someone-else"))
 		require.Error(t, lock.Unlock(ctx))
@@ -448,7 +440,7 @@ func TestRedisConnector_NotReadyEntryPoints(t *testing.T) {
 			assert.Error(t, c.Set(ctx, "pk", "rk", nil, nil))
 			_, err := c.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 			assert.Error(t, err)
-			_, err = c.Lock(ctx, "k", time.Second)
+			_, err = c.Lock(ctx, "k", time.Second, 0)
 			assert.Error(t, err)
 			assert.Error(t, c.Delete(ctx, "pk", "rk"))
 			_, _, err = c.List(ctx, ConnectorMainIndex, 1, "")
