@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
@@ -370,9 +371,13 @@ func (n *Network) startHeads() {
 // which moves it in or out of the ceiling and the voters, mark its lanes
 // dirty (spec §6.4); a move of its latest counter also wakes its lanes'
 // trackers, whose Firm reads it (§6.5), and a cordon change makes every
-// tracker read its voters again. The registry calls it once per upstream
+// tracker read its voters again. An SVM upstream's poller gets the
+// network's read demand instead. The registry calls it once per upstream
 // as it joins the network, which is itself a change of the voters.
 func (n *Network) watchHeadCounters(ups *upstream.Upstream) {
+	if p, ok := ups.SvmStatePoller().(*svm.SvmStatePoller); ok && !p.IsObjectNull() && n.svmDemand != nil {
+		p.BindDemand(n.svmDemand)
+	}
 	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
 		p.OnLatestBlock(func(int64) {
 			n.headMoved(ups)
