@@ -310,7 +310,7 @@ var (
 	MetricTapPromiseBrokenTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "tap_promise_broken_total",
-		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block the view pins at or below the highest block a tap of this instance wrote before the read began; must stay 0.",
+		Help:      "Block reads (eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts, eth_getLogs by blockHash) whose final answer was null or a missing-data error, for a block within reorgWindow at or below the highest block a tap of any instance sharing state wrote before the read began; must stay 0.",
 	}, []string{"project", "network", "method"})
 
 	MetricChainTrackerConfirmLagBlocks = DefineGauge(prometheus.GaugeOpts{
@@ -997,6 +997,20 @@ var (
 		Name:      "upstream_credit_units_total",
 		Help:      "Total vendor credit units accrued by upstream attempts, per (project, network, upstream, vendor, method, finality). Vendor-owned units, not money; not comparable across vendors.",
 	}, []string{"project", "network", "upstream", "vendor", "category", "finality"})
+
+	// Policies read the same two values as `u.creditRemaining` and
+	// `u.creditPace`; a series is absent exactly when those fields are.
+	MetricUpstreamCreditRemaining = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_remaining",
+		Help:      "Credits left in the vendor account behind the upstream's creditAllowance this billing period: allowance minus account-wide credits used. Negative once the account is past its allowance. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
+
+	MetricUpstreamCreditPace = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_pace",
+		Help:      "Account-wide credits used this billing period over the creditAllowance pro-rated to now: 1.0 is on track to use exactly the allowance, above 1.0 is ahead of it. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
 
 	// Vendor requests saved by packing = sum(outcome="packed") - count(batch_size).
 	MetricUpstreamMulticall3CallsTotal = DefineCounter(prometheus.CounterOpts{
