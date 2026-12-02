@@ -378,9 +378,9 @@ func (s *SharedStateConfig) Validate() error {
 			lockTtl, fallbackTimeout)
 	}
 
-	// LockMaxWait and UpdateMaxWait are foreground budgets and should be much smaller than network timeouts
+	// The lock call ends within fallbackTimeout, so a longer wait for a held lock never runs out
 	if lockMaxWait >= fallbackTimeout {
-		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v) as it's a foreground latency budget",
+		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v): it bounds how long a counter push waits for a lock another instance holds, within the lock call fallbackTimeout bounds",
 			lockMaxWait, fallbackTimeout)
 	}
 

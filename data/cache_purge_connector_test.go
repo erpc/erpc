@@ -234,7 +234,7 @@ func TestPurgeConnectors_UnsupportedReported(t *testing.T) {
 	polMem, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "mem", Network: "*", Method: "*"}, mem)
 	require.NoError(t, err)
 	stub := NewMockConnector("no-purge")
-	stub.On("Lock", ctx, "cache-purge/evm:1", cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
+	stub.On("Lock", ctx, "cache-purge/evm:1", cachePurgeLockTTL, cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
 	polStub, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "no-purge", Network: "*", Method: "*"}, stub)
 	require.NoError(t, err)
 

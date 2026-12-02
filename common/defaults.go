@@ -1042,7 +1042,7 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 		return err
 	}
 	if c.FallbackTimeout == 0 {
-		// Default timeout for Redis operations (get/set/publish)
+		// Default timeout for Redis operations (lock/get/set/publish)
 		// Allow sufficient time for network latency to cloud Redis while still failing fast
 		c.FallbackTimeout = Duration(3 * time.Second)
 	}
@@ -1051,9 +1051,8 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 		// Provides 1s buffer beyond FallbackTimeout for get+set operations
 		c.LockTtl = Duration(4 * time.Second)
 	}
-	// Foreground best-effort budgets
 	if c.LockMaxWait == 0 {
-		// How long the foreground waits to acquire the lock before proceeding locally
+		// Below the default lockRetryInterval (500ms): a held lock gets one try
 		c.LockMaxWait = Duration(100 * time.Millisecond)
 	}
 	if c.UpdateMaxWait == 0 {
