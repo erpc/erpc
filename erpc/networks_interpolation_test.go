@@ -102,6 +102,9 @@ func setupTestNetworkForInterpolation(t *testing.T, ctx context.Context, network
 	network.sources.start(ctx)
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
+	// The test's requests reach Forward, not a client entry: give the
+	// network the poll demand a client request would (spec §6.8).
+	network.pollDemand.Request()
 
 	// Wait for state poller to initialize
 	time.Sleep(500 * time.Millisecond)
