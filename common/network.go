@@ -165,7 +165,7 @@ func (r *HeadRefusal) FutureRule() string {
 
 // RefusalLeg is one execution of a request: a consensus slot, a hedge
 // leg, or a retry round's. One goroutine runs it.
-type RefusalLeg struct{ missed bool }
+type RefusalLeg struct{ missed, cut bool }
 
 // MissVerdict is what an empty or missing answer above Firm is to the leg
 // that got it.
@@ -209,6 +209,18 @@ func (r *HeadRefusal) Miss(leg *RefusalLeg) MissVerdict {
 	}
 	r.answered.Store(true)
 	return MissFinal
+}
+
+// MissCut is Miss for an attempt cut at its bound with no answer: the
+// leg's first cut leaves its retry, since a vendor that holds the read
+// until the block exists gave no answer about the block (spec §6.4 band).
+func (r *HeadRefusal) MissCut(leg *RefusalLeg) MissVerdict {
+	if !leg.cut {
+		leg.cut = true
+		r.missed.Store(true)
+		return MissRetry
+	}
+	return r.Miss(leg)
 }
 
 // Retried reports whether a leg of the request got its retryable miss.

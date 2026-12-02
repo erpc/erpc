@@ -1414,6 +1414,7 @@
   // billing period over the pro-rata `creditAllowance` (1.0 = on track to
   // use it exactly); `u.creditRemaining` is allowance minus credits used.
   // Both are absent without an allowance or before the first usage reading,
+  // and creditPace also until the vendor's count covers part of the period,
   // and every factory here is false on absence: a cold start neither
   // excludes a prepaid vendor nor promotes it.
   globalThis.creditPaceAbove = function (pace) { return _leaf(u => typeof u.creditPace === 'number' && u.creditPace > pace, 'creditPace>' + pace, 'credit_pace_above'); };
