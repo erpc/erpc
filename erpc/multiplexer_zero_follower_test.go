@@ -27,14 +27,11 @@ func TestMultiplexer_ZeroFollowersSkipsClone(t *testing.T) {
 
 	hash := "zero-follower-hash"
 	mlx := NewMultiplexer(hash)
-	mlx.onCloseZeroFollowers = func() {
-		n.inFlightRequests.CompareAndDelete(hash, mlx)
-	}
 	n.inFlightRequests.Store(hash, mlx)
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	mlx.Close(ctx, resp, nil)
+	n.closeMultiplexer(ctx, mlx, resp, nil)
 	runtime.ReadMemStats(&after)
 
 	allocated := after.TotalAlloc - before.TotalAlloc
@@ -68,9 +65,6 @@ func TestMultiplexer_WithFollowerClonesAndDelivers(t *testing.T) {
 
 	hash := "with-follower-hash"
 	mlx := NewMultiplexer(hash)
-	mlx.onCloseZeroFollowers = func() {
-		n.inFlightRequests.CompareAndDelete(hash, mlx)
-	}
 	n.inFlightRequests.Store(hash, mlx)
 
 	// Simulate one follower registering before Close.
@@ -79,7 +73,7 @@ func TestMultiplexer_WithFollowerClonesAndDelivers(t *testing.T) {
 	mlx.copyWg.Add(1)
 	mlx.mu.Unlock()
 
-	mlx.Close(ctx, resp, nil)
+	n.closeMultiplexer(ctx, mlx, resp, nil)
 
 	mlx.mu.RLock()
 	require.NotNil(t, mlx.resp)
@@ -107,16 +101,13 @@ func TestMultiplexer_ConcurrentZeroFollowerRace(t *testing.T) {
 	// Hammer concurrent leader Close + follower attach + cleanup under -race.
 	for range 200 {
 		mlx := NewMultiplexer(hash)
-		mlx.onCloseZeroFollowers = func() {
-			n.inFlightRequests.CompareAndDelete(hash, mlx)
-		}
 		n.inFlightRequests.Store(hash, mlx)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			mlx.Close(ctx, resp, nil)
+			n.closeMultiplexer(ctx, mlx, resp, nil)
 			n.cleanupMultiplexer(mlx)
 		}()
 		go func() {

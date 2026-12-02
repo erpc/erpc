@@ -194,22 +194,34 @@ func TestWsJsonRpcClient_LargeResponseHandleMessageMemory(t *testing.T) {
 func TestWsJsonRpcClient_MaxResponseBytes(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	bigResult := strings.Repeat("z", 8192)
+	var reqCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer conn.Close()
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			return
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID interface{} `json:"id"`
+			}
+			_ = common.SonicCfg.Unmarshal(msg, &req)
+			n := reqCount.Add(1)
+			var reply string
+			if n == 1 {
+				// Small reply first so readLoop loops around and arms conn.SetReadLimit.
+				reply = fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":"0x1"}`, req.ID)
+			} else {
+				reply = fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":"%s"}`, req.ID, bigResult)
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(reply)); err != nil {
+				return
+			}
 		}
-		var req struct {
-			ID interface{} `json:"id"`
-		}
-		_ = common.SonicCfg.Unmarshal(msg, &req)
-		reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":"%s"}`, req.ID, bigResult)
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(reply))
 	}))
 	defer srv.Close()
 
@@ -224,7 +236,13 @@ func TestWsJsonRpcClient_MaxResponseBytes(t *testing.T) {
 	client, err := NewWsJsonRpcClient(ctx, &lg, "test-proj", ups, wsURL, nil, nil)
 	require.NoError(t, err)
 
-	resp, err := client.SendRequest(ctx, newCappedRequest(t, 1, 1024))
+	// 1. Small reply succeeds and arms conn.SetReadLimit(1024) on readLoop.
+	okResp, err := client.SendRequest(ctx, newCappedRequest(t, 1, 1024))
+	require.NoError(t, err)
+	okResp.Release()
+
+	// 2. Oversized reply hits gorilla's SetReadLimit before buffering full frame.
+	resp, err := client.SendRequest(ctx, newCappedRequest(t, 2, 1024))
 	require.Error(t, err)
 	assert.Nil(t, resp)
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge))

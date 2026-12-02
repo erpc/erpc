@@ -111,6 +111,11 @@ type WsJsonRpcClient struct {
 	// requests with the same caller id don't collide in pending. The
 	// caller's id is restored on the response.
 	wireIDCounter atomic.Uint64
+
+	// maxReadBytes caches the network's maxResponseBytes cap so readLoop and
+	// connect can enforce gorilla's conn.SetReadLimit before buffering an
+	// oversized frame (covering both RPC replies and subscription notifications).
+	maxReadBytes atomic.Int64
 }
 
 // WsSubscription ties an eth_subscribe or eth_unsubscribe request to the
@@ -320,6 +325,10 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		return nil, err
 	}
 
+	if maxBytes := maxResponseBytesForRequest(req); maxBytes > 0 {
+		c.maxReadBytes.Store(maxBytes)
+	}
+
 	if err := c.writeToConn(conn, websocket.TextMessage, requestBody); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, idKey)
@@ -445,6 +454,9 @@ func (c *WsJsonRpcClient) connect() error {
 
 	// Every pong (here) and data frame (in readLoop) extends the liveness
 	// deadline and disarms a probe.
+	if limit := c.maxReadBytes.Load(); limit > 0 {
+		conn.SetReadLimit(limit)
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(c.pongWait))
 	conn.SetPongHandler(func(string) error {
 		c.probing.CompareAndSwap(conn, nil)
@@ -548,26 +560,37 @@ func (c *WsJsonRpcClient) readLoop() {
 			continue
 		}
 
+		limit := c.maxReadBytes.Load()
+		if limit > 0 {
+			conn.SetReadLimit(limit)
+		}
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if c.appCtx.Err() != nil {
 				return
 			}
-			var netErr net.Error
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				c.logger.Info().Msg("websocket connection closed normally")
-			} else if errors.As(err, &netErr) && netErr.Timeout() {
-				c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
-					Msg("websocket peer silent beyond liveness deadline, reconnecting")
+			var teardownErr error
+			if errors.Is(err, websocket.ErrReadLimit) && limit > 0 {
+				c.logger.Warn().Int64("maxResponseBytes", limit).Msg("websocket frame exceeded maxResponseBytes read limit, reconnecting")
+				teardownErr = common.NewErrEndpointResponseTooLarge(limit)
 			} else {
-				c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
+				var netErr net.Error
+				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					c.logger.Info().Msg("websocket connection closed normally")
+				} else if errors.As(err, &netErr) && netErr.Timeout() {
+					c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
+						Msg("websocket peer silent beyond liveness deadline, reconnecting")
+				} else {
+					c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
+				}
+				teardownErr = common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err))
 			}
 			// Only a connection that outlived a liveness window resets the
 			// backoff; one dropped right after the handshake keeps growing it.
 			if time.Since(connectedAt) >= c.pongWait {
 				backoff = wsReconnectMin
 			}
-			c.teardownConn(conn, common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err)))
+			c.teardownConn(conn, teardownErr)
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}

@@ -24,13 +24,9 @@ type Multiplexer struct {
 	copyWg sync.WaitGroup
 	// followers counts followers registered via handleMultiplexing.
 	followers int
-	// closed is set when cleanup starts (or when Close sees zero followers);
+	// closed is set when cleanup starts (or when closeOrSkip sees zero followers);
 	// prevents new followers from registering.
 	closed bool
-	// onCloseZeroFollowers detaches this multiplexer from the network's
-	// inFlightRequests map when Close observes zero registered followers,
-	// allowing Close to skip cloning resp.
-	onCloseZeroFollowers func()
 }
 
 func NewMultiplexer(hash string) *Multiplexer {
@@ -41,6 +37,10 @@ func NewMultiplexer(hash string) *Multiplexer {
 }
 
 func (m *Multiplexer) Close(ctx context.Context, resp *common.NormalizedResponse, err error) {
+	m.closeOrSkip(ctx, resp, err, nil)
+}
+
+func (m *Multiplexer) closeOrSkip(ctx context.Context, resp *common.NormalizedResponse, err error, detachIfIdle func()) {
 	_, span := common.StartDetailSpan(ctx, "Multiplexer.Close")
 	defer span.End()
 	span.SetAttributes(attribute.String("multiplexer.hash", m.hash))
@@ -60,13 +60,13 @@ func (m *Multiplexer) Close(ctx context.Context, resp *common.NormalizedResponse
 			}
 		}()
 
-		if m.followers == 0 && m.onCloseZeroFollowers != nil {
+		if m.followers == 0 && detachIfIdle != nil {
 			// No follower registered: mark closed and detach from inFlightRequests
 			// under lock so no latecomer can attach, then skip cloning resp.
 			// On large responses (e.g. 200 MB eth_getLogs) this avoids an entire
 			// redundant deep copy that cleanupMultiplexer would immediately discard.
 			m.closed = true
-			m.onCloseZeroFollowers()
+			detachIfIdle()
 			m.err = err
 			return
 		}
