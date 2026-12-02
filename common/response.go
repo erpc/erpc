@@ -48,6 +48,10 @@ type NormalizedResponse struct {
 	duration time.Duration
 	// sentAt is when the request this answers was sent to its upstream.
 	sentAt time.Time
+	// tryDuration is how long the upstream try that produced this answer
+	// took, valid when tried is set.
+	tryDuration time.Duration
+	tried       bool
 
 	// pendingOps tracks background users (e.g., async cache writes).
 	// Release will wait for all pending ops to finish before freeing buffers.
@@ -226,6 +230,26 @@ func (r *NormalizedResponse) SetSentAt(at time.Time) {
 		return
 	}
 	r.sentAt = at
+}
+
+// TryDuration is how long the upstream try that produced this answer took;
+// false for an answer no upstream try produced now (a cache hit, a local
+// answer, a multiplexed copy).
+func (r *NormalizedResponse) TryDuration() (time.Duration, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return r.tryDuration, r.tried
+}
+
+// SetTryDuration records how long the upstream try that produced this answer
+// took, from its send to its answer.
+func (r *NormalizedResponse) SetTryDuration(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.tryDuration = d
+	r.tried = true
 }
 
 func (r *NormalizedResponse) SetDuration(dur time.Duration) {
