@@ -3998,6 +3998,45 @@ func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilt
 	return int64(ch.number), LogsMaybe
 }
 
+// LogsProven reports whether the held headers prove that no log of f lies
+// in [from, to], at any age: every block of the range up to the head is
+// pinned and proves no log matches (provesNoLogs). Unlike LogsMayExist it
+// trusts no upstream's log index, so an old block is judged like a new
+// one, and a range that reaches below the pins or above the head is not
+// proved. Held data only, as LogsMayExist.
+func (t *ChainTracker) LogsProven(f *logfilter.LogsFilter, from, to int64) bool {
+	s := t.state.Load()
+	if len(s.pins) == 0 || from > to || from < int64(s.base) || to > int64(s.head().number) {
+		return false
+	}
+	lo, _ := position(s.pins, uint64(from))
+	hi, at := position(s.pins, uint64(to))
+	if !at {
+		hi--
+	}
+	if lo > hi {
+		return false
+	}
+	for _, p := range s.pins[lo : hi+1] {
+		if !t.provesNoLogs(p, f.MayMatch) {
+			return false
+		}
+	}
+	return true
+}
+
+// LogsProvenAt is LogsProven for a filter by block hash: a held header
+// (pinned or not, HeaderByHash) proves no log of f matches. A hash no
+// tracker holds is not proved; nothing is fetched.
+func (t *ChainTracker) LogsProvenAt(f *logfilter.LogsFilter, hash string) bool {
+	key, ok := hashKey(hash)
+	if !ok {
+		return false
+	}
+	h, ok := t.held.Load(key)
+	return ok && t.provesNoLogs(h.(*chainHeader), f.MayMatch)
+}
+
 // settled reports whether h, as a pin, reached the view head w or more
 // ago (its confirmed stamp): a log index that trails its own head lags it
 // by less than W. A header with no stamp (unpinned, or not yet stamped)

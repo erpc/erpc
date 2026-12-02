@@ -276,6 +276,16 @@ func RunsConsensus(n Network, ctx context.Context, req *NormalizedRequest) bool 
 	return ok && c.RunsConsensus(ctx, req)
 }
 
+// ProvesEmpty reports whether n proves an empty answer of req from data it
+// holds, with no upstream's vote (spec §6.4 logs gate: the held headers
+// show no matching log); false for a network that cannot say.
+func ProvesEmpty(n Network, req *NormalizedRequest) bool {
+	p, ok := n.(interface {
+		ProvesEmpty(*NormalizedRequest) bool
+	})
+	return ok && p.ProvesEmpty(req)
+}
+
 func IsValidArchitecture(architecture string) bool {
 	switch NetworkArchitecture(architecture) {
 	case ArchitectureEvm, ArchitectureSvm:

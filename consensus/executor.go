@@ -560,6 +560,9 @@ func (e *executor) runAnalyzer(
 	// was one empty answer: the round waits on for a second vote, then
 	// seals at once (see holdsLoneEmpty).
 	loneEmptyHeld := false
+	// emptyProven marks a round that ended on a lone empty vote the network
+	// proves (common.ProvesEmpty): no wait cap, no second vote.
+	emptyProven := false
 	// sealAtCap ends the round at its wait cap, unless the cap would serve
 	// one empty answer that no second upstream has checked.
 	sealAtCap := func() bool {
@@ -645,6 +648,17 @@ func (e *executor) runAnalyzer(
 				cancelAttempts()
 			}
 		}
+		// A lone empty the network proves needs no second vote: the round
+		// ends now on that answer. The proof decides it, not the rules, which
+		// under preferLargerResponses would dispute a lone empty vote.
+		if !shortCircuited && e.provesLoneEmpty(originalReq, analysis) {
+			emptyProven = true
+			winner = e.enforceWinnerComposition(ctx, lg, analysis, &slotResult{Result: analysis.getBestEmpty().LargestResult})
+			if !e.config.fireAndForget {
+				cancelAttempts()
+			}
+			break
+		}
 		// The cap already passed on a lone empty: this vote checks it.
 		if loneEmptyHeld && !shortCircuited && sealAtCap() {
 			break
@@ -689,6 +703,7 @@ func (e *executor) runAnalyzer(
 		attribute.Bool("idle_capped", idleCapped),
 		attribute.Int("responses.collected", len(responses)),
 		attribute.Bool("lone_empty_held", loneEmptyHeld),
+		attribute.Bool("empty_proven", emptyProven),
 	)
 
 	vendorNames := []string{}
@@ -988,6 +1003,17 @@ func (e *executor) holdsLoneEmpty(analysis *consensusAnalysis) bool {
 		}
 	}
 	return false
+}
+
+// provesLoneEmpty reports whether a round may end on its lone empty vote
+// now (holdsLoneEmpty): req's network proves the empty answer from the
+// block headers it holds (common.ProvesEmpty), so no vote can overturn it.
+func (e *executor) provesLoneEmpty(req *common.NormalizedRequest, analysis *consensusAnalysis) bool {
+	if !e.holdsLoneEmpty(analysis) || req == nil {
+		return false
+	}
+	n := req.Network()
+	return n != nil && common.ProvesEmpty(n, req)
 }
 
 // shouldShortCircuit decides if remaining requests can be safely cancelled.

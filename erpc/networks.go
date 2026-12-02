@@ -1643,20 +1643,7 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // does every answer while req's integrity leaves the check off
 // (evm.LogsGateOn): no verdict, no lookup, no trust check, no probe.
 func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream) (block int64, maybe bool) {
-	if !evm.LogsGateOn(n, req) {
-		return 0, false
-	}
-	t := n.laneTracker(selectorOf(req))
-	if t == nil {
-		return 0, false
-	}
-	jrq, err := req.JsonRpcRequest()
-	if err != nil {
-		return 0, false
-	}
-	jrq.RLock()
-	f := logfilter.Parse(jrq.Params)
-	jrq.RUnlock()
+	t, f := n.logsFilter(req)
 	if f == nil {
 		return 0, false
 	}
@@ -1686,6 +1673,54 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 		return 0, false
 	}
 	return block, true
+}
+
+// logsFilter is req's eth_getLogs filter and the tracker of req's lane
+// that judges it; a nil filter while req's integrity leaves the logs gate
+// off (evm.LogsGateOn), on a network without a tracker, or for params that
+// are no filter.
+func (n *Network) logsFilter(req *common.NormalizedRequest) (*evm.ChainTracker, *logfilter.LogsFilter) {
+	if !evm.LogsGateOn(n, req) {
+		return nil, nil
+	}
+	t := n.laneTracker(selectorOf(req))
+	if t == nil {
+		return nil, nil
+	}
+	jrq, err := req.JsonRpcRequest()
+	if err != nil {
+		return nil, nil
+	}
+	jrq.RLock()
+	f := logfilter.Parse(jrq.Params)
+	jrq.RUnlock()
+	return t, f
+}
+
+// ProvesEmpty reports whether the held headers prove an empty eth_getLogs
+// answer of req, at any age (ChainTracker.LogsProven, LogsProvenAt;
+// counted proved), so a consensus round need not wait for a second vote on
+// it. Only a header's proof counts, never an old block's trust in a log
+// index: a vendor that lacks the range's data answers it empty too. It
+// fetches nothing, so it never holds the round up.
+func (n *Network) ProvesEmpty(req *common.NormalizedRequest) bool {
+	if method, _ := req.Method(); method != "eth_getLogs" {
+		return false
+	}
+	t, f := n.logsFilter(req)
+	if f == nil {
+		return false
+	}
+	var proven bool
+	if f.BlockHash != "" {
+		proven = t.LogsProvenAt(f, f.BlockHash)
+	} else if from, to, ok := f.ConcreteRange(); ok {
+		proven = t.LogsProven(f, from, to)
+	}
+	if proven {
+		n.countLogsGate("proved")
+	}
+	return proven
 }
 
 // logsProbe settles u's empty eth_getLogs answer of req, whose block may
