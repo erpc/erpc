@@ -753,10 +753,11 @@ func (t *ChainTracker) sendTurns(list *[]fetchTurn, cands []fetchCandidate, now 
 // head) sends one fetch at once, unless a loop fetch is out, which brings
 // it as soon: the proven block by number from the voter whose by-hash
 // answer showed it, else that voter's head, else the fastest free
-// voter's. Once per target. On a cache-fed lane only the by-number fetch
-// goes: the cache's poll brings the block, and a head fetch at the
-// cache's proof reached a vendor before it held the block (P21-avax:
-// 0.13 proof fetches per block, main's clock sent none).
+// voter's. Once per target, and once more, that voter's head, after its
+// fetch by number brought no block (fetchAnswered). On a cache-fed lane
+// only the by-number fetch goes: the cache's poll brings the block, and
+// a head fetch at the cache's proof reached a vendor before it held the
+// block (P21-avax: 0.13 proof fetches per block, main's clock sent none).
 func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 	c := &t.fetcher
 	n, by, held := c.proven, c.provenBy, c.provenHeld
@@ -994,6 +995,14 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 	if loop && current {
 		c.lastDone = now
 		c.early = c.early || f == c.probe && outcome == "early"
+	}
+	if f.kind == "held" && current {
+		// The prover lacks the block by number yet (its block readers
+		// trail its by-hash ones, or a preconfirmed block): its head takes
+		// the proof at once (trigger), as main's clock's probe does. Left
+		// to the loop's retry, a gap (71 ms on 2 s blocks) later, newHeads
+		// trailed P23-band's receipt answers by p90 114 ms, main's 41 ms.
+		c.proven, c.provenBy, c.provenHeld, c.provedFor = c.target, f.id, false, 0
 	}
 	t.countFetch(f, a, outcome)
 }
