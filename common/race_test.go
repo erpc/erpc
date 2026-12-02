@@ -2,6 +2,6 @@
 
 package common
 
-// The race detector disables compiler optimizations that elide copies, so
-// allocation measurements under -race do not reflect production builds.
+// The race detector doubles util.ReadAll's allocation, so memory-bound tests
+// widen their threshold under -race instead of skipping in CI.
 const raceEnabled = true

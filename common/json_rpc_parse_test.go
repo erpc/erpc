@@ -174,8 +174,11 @@ func TestParseFromStream_ConcurrentBufferPoolSafety(t *testing.T) {
 // into a struct used to allocate 9-13x the body on arm64 while it skipped
 // that array, so one large response could exhaust a pod's memory.
 func TestParseFromStream_LargeResultMemory(t *testing.T) {
+	maxRatio := 1.5
 	if raceEnabled {
-		t.Skip("-race doubles util.ReadAll's allocation; measure on a normal build")
+		// -race doubles util.ReadAll's allocation (~2.01x vs 1.01x), so relax
+		// the bound instead of skipping — CI still catches an extra body copy.
+		maxRatio = 2.5
 	}
 	const logs = 20_000
 	var b bytes.Buffer
@@ -203,7 +206,7 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 
 	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(envelope))
 	t.Logf("parse of a %d-byte body allocated %.3fx the body", len(envelope), ratio)
-	assert.Less(t, ratio, 1.5)
+	assert.Less(t, ratio, maxRatio)
 	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
 }
 
