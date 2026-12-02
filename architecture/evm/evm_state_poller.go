@@ -334,7 +334,9 @@ func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration)
 		case <-e.appCtx.Done():
 			return false, false
 		case <-ticker.C:
-			if d == nil || d.Tick(time.Now()) {
+			// The network binds demand after the loop starts (the
+			// upstream bootstraps before it joins): read it at the tick.
+			if d = e.demand.Load(); d == nil || d.Tick(time.Now()) {
 				return true, false
 			}
 			owed = true

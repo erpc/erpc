@@ -362,6 +362,9 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 			e.logger.Debug().Msg("shutting down svm state poller due to app context interruption")
 			return
 		case <-ticker.C:
+			// The network binds demand after the loop starts (the
+			// upstream bootstraps before it joins): read it at the tick.
+			d = e.demand.Load()
 			// A wake between Tick and the next Woken read closes a channel
 			// this loop no longer selects on: Active tells it.
 			if !warm && d != nil && !d.Tick(time.Now()) {
