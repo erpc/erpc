@@ -2683,7 +2683,13 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 	if len(s.pins) > 0 && t.pollDemand() {
 		lag = len(s.pins) - 1 - s.view
 	}
-	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+	g := telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel())
+	g.Set(float64(lag))
+	// A quiet spell that began between the read above and this write
+	// zeroed the gauge first; zero it again, or the lag holds all spell.
+	if lag != 0 && !t.pollDemand() {
+		g.Set(0)
+	}
 	if h != nil && h != prev {
 		telemetry.GaugeHandle(telemetry.MetricNetworkSubscriptionLastHeadTimestamp, t.projectId(), t.networkLabel()).SetToCurrentTime()
 		// The state probes run on each change of the network-wide Head

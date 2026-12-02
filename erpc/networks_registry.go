@@ -231,7 +231,7 @@ func NewNetwork(
 		network.intake = newNetworkIntake(network)
 		network.sources = newSourceReconciler(network)
 		network.taps = indexer.NewTaps(network.logger, projectId, func(string) {
-			network.pollDemand.Hold(len(network.taps.Demand(network.Label())) > 0)
+			network.pollDemand.Hold(func() bool { return len(network.taps.Demand(network.Label())) > 0 })
 			network.sources.demandChanged()
 			evm.DemandChanged(network)
 		})

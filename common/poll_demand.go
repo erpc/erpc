@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -18,10 +19,13 @@ type PollDemand struct {
 	cooldown time.Duration
 	// lastAt is the UnixNano of the last client request, 0 before the first.
 	lastAt atomic.Int64
-	// held: a tap on the network is open.
+	// held: a tap on the network is open. Stored only under mu.
 	held atomic.Bool
+	// mu orders the wakes and quiets, so onWake and onQuiet run in the
+	// order active took and the gauges they set end on its last value.
+	mu sync.Mutex
 	// active is latched: the pollers poll while it is set. False at boot,
-	// when only the boot poll runs.
+	// when only the boot poll runs. Stored only under mu.
 	active atomic.Bool
 	// spell: a tick was skipped since the last wake.
 	spell atomic.Bool
@@ -58,16 +62,21 @@ func NewPollDemand(cooldown time.Duration, onWake func(spell bool), onQuiet func
 // Request marks a client request; it is on every request's path.
 func (d *PollDemand) Request() {
 	d.lastAt.Store(time.Now().UnixNano())
-	if !d.active.Load() && d.active.CompareAndSwap(false, true) {
+	if !d.active.Load() {
 		d.wake()
 	}
 }
 
-// Hold records whether a tap on the network is open.
-func (d *PollDemand) Hold(open bool) {
-	d.held.Store(open)
-	if open && !d.active.Load() && d.active.CompareAndSwap(false, true) {
-		d.wake()
+// Hold records whether a tap on the network is open, as open reads it.
+// open runs under mu: of tap changes that race, the last to run reads
+// the taps after all of them, so held ends on their last state.
+func (d *PollDemand) Hold(open func() bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	o := open()
+	d.held.Store(o)
+	if o && !d.active.Load() {
+		d.wakeLocked()
 	}
 }
 
@@ -81,23 +90,40 @@ func (d *PollDemand) Tick(now time.Time) bool {
 	if d.demanded(now) {
 		return true
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// A wake may have come while this tick waited for mu.
+	if d.demanded(time.Now()) {
+		return true
+	}
 	d.spell.Store(true)
-	if d.active.CompareAndSwap(true, false) {
+	if d.active.Load() {
+		d.active.Store(false)
 		if d.onQuiet != nil {
 			d.onQuiet()
 		}
 		// A request may have stored lastAt after the check above and read
 		// active still set, so it woke nothing: wake for it.
-		if d.demanded(time.Now()) && d.active.CompareAndSwap(false, true) {
-			d.wake()
+		if d.demanded(time.Now()) {
+			d.wakeLocked()
 		}
 	}
 	return false
 }
 
-// wake runs onWake before it wakes the pollers, so a woken poll's report
-// finds the health streaks onWake ended.
+// wake wakes the pollers, unless a wake latched active first.
 func (d *PollDemand) wake() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.active.Load() {
+		d.wakeLocked()
+	}
+}
+
+// wakeLocked latches active and runs onWake before it wakes the pollers,
+// so a woken poll's report finds the health streaks onWake ended.
+func (d *PollDemand) wakeLocked() {
+	d.active.Store(true)
 	sp := d.spell.Swap(false)
 	if sp {
 		d.fresh.Store(&freshGate{ch: make(chan struct{}), at: time.Now()})
