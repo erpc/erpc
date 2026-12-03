@@ -152,8 +152,9 @@ projects:
   #
   # Poller cost note: each SVM upstream is polled every 400ms (getSlot
   # processed+finalized, getMaxShredInsertSlot), throttled by
-  # statePollerDebounce, and only while the network had a request within the
-  # last 4s: idle networks send no probes. Under live traffic the poller
-  # harvests context.slot from responses and skips the redundant getSlot calls
-  # (bounded). With database.sharedState, instances take turns, so each
-  # upstream gets about one poll per debounce however many instances run.
+  # statePollerDebounce, and only while the network had a request within
+  # pollDemandCooldown (default 1h): idle networks send no probes. Under live
+  # traffic the poller harvests context.slot from responses and skips the
+  # redundant getSlot calls (bounded). With database.sharedState, instances
+  # take turns, so each upstream gets about one poll per debounce however
+  # many instances run.
