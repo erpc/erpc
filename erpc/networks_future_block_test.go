@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -1497,6 +1498,41 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, jrr.GetResultString(), `"0x65"`, "never null once the view pins another hash there")
 	assert.Equal(t, int64(2), freshCalls.Load(), "each read asked an upstream: nothing was cached")
+
+	// A block by hash above Latest is no vote: by hash a node also answers
+	// a side block it saw. hf1 answers a side block 102 (hash b2) on the
+	// view's 101; the view never takes it, and the trigger fetches 102 by
+	// number from hf1, its canonical block (spec §6.8 trigger, held).
+	sideHash := "0x00000000000000000000000000000000000000000000000000000000000000b2"
+	side, err := json.Marshal(fakeHeader(102, sideHash, tipHash("a", 101), 1_700_000_102))
+	require.NoError(t, err)
+	var byHashCalls, heldFetches atomic.Int64
+	mockMethodAnswer("eth_getBlockByHash", string(side), &byHashCalls, "hf1")
+	gock.New("http://hf1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			if r.URL.Host != "hf1.localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+				return false
+			}
+			heldFetches.Add(1)
+			return true
+		}).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 102)) + `}`))
+	const sideReq = `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["` + "0x00000000000000000000000000000000000000000000000000000000000000b2" + `",false]}`
+	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(sideReq)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), sideHash, "the side block, as returned")
+	require.Eventually(t, func() bool { return heldFetches.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
+		"the by-hash answer has its upstream's block 102 fetched by number")
+	assert.Never(t, func() bool {
+		c, ok := fresh.chainTracker.View().PinAt(102)
+		return ok && fmt.Sprintf("0x%x", c.Hash) == sideHash
+	}, 200*time.Millisecond, 10*time.Millisecond, "the view never pins the side block")
 
 	// Instance 5: its voters reported 100 at boot, poll once an hour and
 	// hold 101 by the time the request comes; only the cache holds the
