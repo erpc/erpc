@@ -122,7 +122,7 @@ func TestRedisConnector_List(t *testing.T) {
 	require.NoError(t, c.Set(ctx, "b", "2", []byte("vb"), nil))
 	require.NoError(t, c.Set(rctx, "evm:1:100", "rk", []byte("vblock"), nil))
 
-	t.Run("main index lists primary keys split on the first colon", func(t *testing.T) {
+	t.Run("main index lists primary keys split on the last colon", func(t *testing.T) {
 		items, next, err := c.List(ctx, ConnectorMainIndex, 100, "")
 		require.NoError(t, err)
 		assert.Empty(t, next)
@@ -132,7 +132,7 @@ func TestRedisConnector_List(t *testing.T) {
 		}
 		assert.Equal(t, "va", got["a|1"])
 		assert.Equal(t, "vb", got["b|2"])
-		assert.Equal(t, "vblock", got["evm|1:100:rk"])
+		assert.Equal(t, "vblock", got["evm:1:100|rk"])
 	})
 
 	t.Run("reverse index lists only reverse entries", func(t *testing.T) {
@@ -257,6 +257,7 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 	}
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
+		malformed := rejectedTotal(rejectMalformed)
 		require.NoError(t, c.client.Publish(ctx, "counter:"+key, "garbage").Err())
 		require.NoError(t, c.client.Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
 		valid := CounterInt64State{Value: 7, UpdatedAt: 300}
@@ -264,6 +265,7 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 		select {
 		case st := <-updates:
 			assert.Equal(t, valid, st, "only the valid message reaches the subscriber")
+			assert.GreaterOrEqual(t, rejectedTotal(rejectMalformed)-malformed, 2.0, "both bad messages are counted malformed")
 		case <-time.After(5 * time.Second):
 			t.Fatal("valid publish not delivered")
 		}

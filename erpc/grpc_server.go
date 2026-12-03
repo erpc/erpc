@@ -35,6 +35,11 @@ type GrpcServer struct {
 	logger    *zerolog.Logger
 	server    *grpc.Server
 
+	// streams ends when the server stops its long-lived streams
+	// (StopStreams).
+	streams     context.Context
+	stopStreams context.CancelFunc
+
 	trustedForwarderNets []net.IPNet
 	trustedForwarderIPs  map[string]struct{}
 	trustedIPHeaders     []string
@@ -70,6 +75,7 @@ func NewGrpcServer(
 		processor: NewRequestProcessor(erpcInstance, logger),
 		logger:    logger,
 	}
+	gs.streams, gs.stopStreams = context.WithCancel(context.Background())
 	if cfg != nil {
 		gs.trustedForwarderIPs = make(map[string]struct{}, len(cfg.TrustedIPForwarders))
 		for _, entry := range cfg.TrustedIPForwarders {
@@ -154,9 +160,24 @@ func (gs *GrpcServer) Start(logger *zerolog.Logger) error {
 	logger.Info().Str("addr", addr).Msg("starting gRPC server")
 	go func() {
 		<-gs.appCtx.Done()
+		gs.StopStreams()
 		gs.server.GracefulStop()
 	}()
 	return gs.server.Serve(lis)
+}
+
+// StopStreams ends every long-lived stream. StreamBlocks ends itself with
+// UNAVAILABLE "server shutting down", so its client reconnects elsewhere at
+// once (endsAtStopStreams). On the shared port HttpServer cancels the request
+// of any other stream, as a handler blocked in Recv sees nothing else; that
+// closes the handler transport, so its client reads a stream ended without
+// trailers or CANCELLED.
+func (gs *GrpcServer) StopStreams() { gs.stopStreams() }
+
+// endsAtStopStreams reports whether method's handler ends its own stream at
+// StopStreams.
+func (gs *GrpcServer) endsAtStopStreams(method string) bool {
+	return method == evm.StreamService_StreamBlocks_FullMethodName
 }
 
 func (gs *GrpcServer) extractRequestInput(ctx context.Context, method string) (*RequestInput, error) {
@@ -229,11 +250,7 @@ func (gs *GrpcServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByN
 	if string(result) == "null" {
 		return &evm.GetBlockResponse{}, nil
 	}
-	var block evm.JsonRpcBlock
-	if err := sonic.Unmarshal(result, &block); err != nil {
-		return nil, grpcStatusOf(err)
-	}
-	protoBlock, err := block.ToProto()
+	protoBlock, err := evm.ParseJsonRpcBlock(result, sonic.Unmarshal)
 	if err != nil {
 		return nil, grpcStatusOf(err)
 	}
@@ -261,11 +278,7 @@ func (gs *GrpcServer) GetBlockByHash(ctx context.Context, req *evm.GetBlockByHas
 	if string(result) == "null" {
 		return &evm.GetBlockResponse{}, nil
 	}
-	var block evm.JsonRpcBlock
-	if err := sonic.Unmarshal(result, &block); err != nil {
-		return nil, grpcStatusOf(err)
-	}
-	protoBlock, err := block.ToProto()
+	protoBlock, err := evm.ParseJsonRpcBlock(result, sonic.Unmarshal)
 	if err != nil {
 		return nil, grpcStatusOf(err)
 	}
@@ -459,16 +472,6 @@ func serveQuery[Res any](gs *GrpcServer, req proto.Message, stream grpc.ServerSt
 	}
 	return queryGrpcError(gs.processor.ProcessQueryStream(stream.Context(), input, req, func(page proto.Message) error {
 		return stream.Send(any(page).(*Res))
-	}))
-}
-
-func (gs *GrpcServer) StreamBlocks(req *evm.StreamBlocksRequest, stream evm.StreamService_StreamBlocksServer) error {
-	input, err := gs.extractRequestInput(stream.Context(), "eth_getBlockByNumber")
-	if err != nil {
-		return err
-	}
-	return grpcStatusOf(gs.processor.ProcessBlockStream(stream.Context(), input, func(header *evm.BlockHeader) error {
-		return stream.Send(&evm.StreamBlocksResponse{Header: header})
 	}))
 }
 

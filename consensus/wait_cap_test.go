@@ -3,6 +3,8 @@ package consensus
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,6 +57,42 @@ func TestWaitCap_MaxWaitOnResult_BoundsTailLatency(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Less(t, elapsed, 800*time.Millisecond,
 		"wait cap must bound elapsed time well below the straggler's 2s")
+}
+
+// TestWaitCap_KeepsReplyThatWaitedDuringAnalysis: the first reply takes longer
+// to parse than the cap, as a large Solana block does, and the second reply
+// arrives during that parse. The cap must not drop the second reply. Before
+// the fix, select picked the cap or the waiting reply at random, so the test
+// runs many rounds.
+func TestWaitCap_KeepsReplyThatWaitedDuringAnalysis(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := newBuilder().
+		WithLogger(&logger).
+		WithMaxParticipants(2).
+		WithAgreementThreshold(2).
+		WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+		WithMaxWaitOnResult(common.NewStaticDuration(5 * time.Millisecond)).
+		Build()
+
+	for round := 0; round < 12; round++ {
+		var slot atomic.Int32
+		_, err := pol.Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			if slot.Add(1) == 2 {
+				time.Sleep(5 * time.Millisecond)
+				return validResponseWithValue("0x1"), nil
+			}
+			// The analyzer parses this body lazily; it arrives after 60 ms.
+			body, w := io.Pipe()
+			go func() {
+				time.Sleep(60 * time.Millisecond)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":["0x1"]}`))
+				_ = w.Close()
+			}()
+			return common.NewNormalizedResponse().WithBody(body), nil
+		})
+		require.NoError(t, err, "round %d: the cap dropped a reply that arrived before it", round)
+	}
 }
 
 // TestWaitCap_MaxWaitOnEmpty_TighterFloor verifies that when ONLY empty
@@ -302,45 +340,90 @@ func TestIsNoAttemptError(t *testing.T) {
 	})
 }
 
-// TestNextResponse_DeliveredResponsesSurviveTheCap pins the collection
-// loop's receive step. Two responses are already in the channel and the
-// wait cap has already fired: the state the loop finds when a loaded
-// scheduler wakes it late. Both responses must count. A bare select over
-// the two picks the timer about half the time and drops them.
-func TestNextResponse_DeliveredResponsesSurviveTheCap(t *testing.T) {
-	for i := 0; i < 100; i++ {
-		responses := make(chan *execResult, 3)
-		first, second := &execResult{}, &execResult{}
-		responses <- first
-		responses <- second
-		capC := make(chan time.Time, 1)
-		capC <- time.Now()
-		capExpired := false
+// TestWaitCap_DoesNotSealWaivers pins fail-closed waivers on wait-cap: cancel
+// alone is not a round-completion barrier (calls may ignore ctx), so a
+// MissingData waiver must not fire on the partial bag.
+func TestWaitCap_DoesNotSealWaivers(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+	internal := common.NewFakeUpstream("internal-1", common.WithTags("type:internal"))
+	ext1 := common.NewFakeUpstream("external-1", common.WithTags("type:external"))
+	ext2 := common.NewFakeUpstream("external-2", common.WithTags("type:external"))
 
-		got, ok := nextResponse(responses, capC, &capExpired)
-		require.True(t, ok, "a delivered response was dropped when the cap fired")
-		require.Same(t, first, got)
+	pol := newBuilder().
+		WithLogger(&logger).
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithMaxWaitOnEmpty(common.NewStaticDuration(80 * time.Millisecond)).
+		WithRequiredParticipants([]*common.ConsensusRequiredParticipant{
+			{Tag: "type:internal", MinParticipants: 1, MinAgreement: 1, WaiveAgreementOnMissingData: true},
+			{Tag: "type:external", MinParticipants: 1, MinAgreement: 1},
+		}).
+		Build()
 
-		got, ok = nextResponse(responses, capC, &capExpired)
-		require.True(t, ok, "a delivered response was dropped when the cap fired")
-		require.Same(t, second, got)
+	req := newTestRequest()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-		got, ok = nextResponse(responses, capC, &capExpired)
-		require.False(t, ok, "with the cap fired and nothing in hand, the loop must stop")
-		require.Nil(t, got)
-		require.True(t, capExpired)
-	}
+	var slot atomic.Int32
+	_, err := pol.Run(ctx, req, func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		idx := slot.Add(1)
+		switch idx {
+		case 1:
+			return nil, common.NewErrEndpointMissingData(fmt.Errorf("missing trie node"), internal)
+		case 2:
+			return validResponseWithValue("0xaa").SetUpstream(ext1), nil
+		case 3:
+			return validResponseWithValue("0xaa").SetUpstream(ext2), nil
+		default:
+			time.Sleep(2 * time.Second)
+			return validResponseWithValue("0xstill-in-flight").SetUpstream(internal), nil
+		}
+	})
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusCompositionDispute),
+		"wait-cap must not seal the bag and waive a partial round, got: %v", err)
 }
 
-// TestNextResponse_NilDeliveryAfterTheCapIsReceived: a participant can
-// deliver nil. After the cap fires, that delivery must read as received,
-// so the loop skips it rather than stopping early.
-func TestNextResponse_NilDeliveryAfterTheCapIsReceived(t *testing.T) {
-	responses := make(chan *execResult, 1)
-	responses <- nil
-	capExpired := true
+// TestWaitCap_FireAndForgetDoesNotSealWaivers pins the same fail-closed bag
+// for fire-and-forget (which also skips cancelRemaining on wait-cap).
+func TestWaitCap_FireAndForgetDoesNotSealWaivers(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+	internal := common.NewFakeUpstream("internal-1", common.WithTags("type:internal"))
+	ext1 := common.NewFakeUpstream("external-1", common.WithTags("type:external"))
+	ext2 := common.NewFakeUpstream("external-2", common.WithTags("type:external"))
 
-	got, ok := nextResponse(responses, nil, &capExpired)
-	require.True(t, ok)
-	require.Nil(t, got)
+	pol := newBuilder().
+		WithLogger(&logger).
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithFireAndForget(true).
+		WithMaxWaitOnEmpty(common.NewStaticDuration(80 * time.Millisecond)).
+		WithRequiredParticipants([]*common.ConsensusRequiredParticipant{
+			{Tag: "type:internal", MinParticipants: 1, MinAgreement: 1, WaiveAgreementOnMissingData: true},
+			{Tag: "type:external", MinParticipants: 1, MinAgreement: 1},
+		}).
+		Build()
+
+	req := newTestRequest()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var slot atomic.Int32
+	_, err := pol.Run(ctx, req, func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		idx := slot.Add(1)
+		switch idx {
+		case 1:
+			return nil, common.NewErrEndpointMissingData(fmt.Errorf("missing trie node"), internal)
+		case 2:
+			return validResponseWithValue("0xaa").SetUpstream(ext1), nil
+		case 3:
+			return validResponseWithValue("0xaa").SetUpstream(ext2), nil
+		default:
+			time.Sleep(2 * time.Second)
+			return validResponseWithValue("0xstill-in-flight").SetUpstream(internal), nil
+		}
+	})
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusCompositionDispute),
+		"fire-and-forget wait-cap must not seal the bag and waive a still-running round, got: %v", err)
 }

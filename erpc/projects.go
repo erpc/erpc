@@ -148,7 +148,15 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 	// Ensure project label is available for budget decision metrics by setting network on request early
 	nq.SetNetwork(network)
+	evm.ClientRequested(network)
 	if err := p.AcquireRateLimitPermit(ctx, nq); err != nil {
+		common.SetTraceSpanError(span, err)
+		return nil, err
+	}
+	// The safe-block source picks the request's lane, so it routes before
+	// the first Head read (finality, the pre-forward hooks): a request takes
+	// its lane's Head once (spec §7).
+	if err := evm.ApplySafeBlockSource(ctx, network, nq); err != nil {
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}
@@ -179,31 +187,29 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 		telemetry.ObserverHandle(telemetry.MetricIntegrityOverhead, p.Config.Id, network.Label(), method).Observe(oh.Seconds())
 	}
 
-	shadowUpstreams := network.ShadowUpstreams()
-	if len(shadowUpstreams) > 0 {
-		if resp != nil {
-			jrr, jerr := resp.JsonRpcResponse(ctx)
-			if jerr != nil || jrr == nil {
-				if jerr != nil {
-					lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
-				} else {
-					lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
-				}
+	// Pick the shadow targets before any work for them: the response is
+	// parsed and cloned only when one takes this request.
+	if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 && resp != nil {
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil || jrr == nil {
+			if jerr != nil {
+				lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
 			} else {
-				jrc, cerr := jrr.Clone()
-				if cerr != nil {
-					lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
-				} else {
-					cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
-					cloneResp.SetUpstream(resp.Upstream())
-					cloneResp.SetFromCache(resp.FromCache())
-					cloneResp.SetAttempts(resp.Attempts())
-					cloneResp.SetRetries(resp.Retries())
-					cloneResp.SetHedges(resp.Hedges())
-					cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
-					cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
-					go p.executeShadowRequests(ctx, network, shadowUpstreams, cloneResp)
-				}
+				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+			}
+		} else {
+			jrc, cerr := jrr.Clone()
+			if cerr != nil {
+				lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
+			} else {
+				cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
+				cloneResp.WithSourceOf(resp)
+				cloneResp.SetAttempts(resp.Attempts())
+				cloneResp.SetRetries(resp.Retries())
+				cloneResp.SetHedges(resp.Hedges())
+				cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
+				cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
+				go p.executeShadowRequests(ctx, network, shadows, cloneResp)
 			}
 		}
 	}
@@ -229,7 +235,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			// Reliable here (IntegrityCaught is set, the outcome is known) unlike the
 			// racy hedged pass. The IsTracingDetailed gate short-circuits before any
 			// body copy, so it's zero-cost when tracing is off.
-			if common.IsTracingDetailed {
+			if common.IsTracingDetailed() {
 				if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil {
 					body := jrr.GetResultBytes()
 					if len(body) > maxIntegrityTraceResponseBytes {
@@ -239,16 +245,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 				}
 			}
 		}
-		upstream := resp.Upstream()
-		vendor := "n/a"
-		upstreamId := "n/a"
-		if resp.FromCache() {
-			vendor = "<cache>"
-			upstreamId = "<cache>"
-		} else if upstream != nil {
-			vendor = upstream.VendorName()
-			upstreamId = upstream.Id()
-		}
+		vendor, upstreamId := resp.SourceLabels()
 
 		if network.cfg.Architecture == common.ArchitectureEvm {
 			if _, bn, e := evm.ExtractBlockReferenceFromResponse(ctx, resp); e == nil && bn > 0 {
@@ -284,6 +281,19 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			finality.String(),
 			nq.UserId(),
 		).Observe(dur.Seconds())
+		// Only an answer an upstream sent now has a try to time; a cache hit
+		// or a multiplexed copy, which caused no try, is left out.
+		if try, ok := resp.TryDuration(); ok {
+			telemetry.ObserverHandle(telemetry.MetricNetworkAnswerDuration,
+				p.Config.Id,
+				network.Label(),
+				vendor,
+				upstreamId,
+				method,
+				finality.String(),
+				nq.UserId(),
+			).Observe(try.Seconds())
+		}
 		return resp, err
 	} else {
 		// FALLBACK SERVE: a fallback-eligible rejection (recordOnly verdict

@@ -204,6 +204,8 @@ func mockQueryChain(blockDelay time.Duration) {
 // ignoreMethods, selected in the order given.
 func setupQueryTestNetwork(t *testing.T, ctx context.Context, queryShim *common.EvmQueryShimConfig, ignoreMethods []string, ids ...string) *Network {
 	t.Helper()
+	// The network lives as long as t, not the caller's ctx (stopAtEnd).
+	ctx, cancel := context.WithCancel(ctx)
 
 	clr := clients.NewClientRegistry(&log.Logger, "prjA", nil, evm.NewJsonRpcErrorExtractor())
 	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{Budgets: []*common.RateLimitBudgetConfig{}}, &log.Logger)
@@ -254,14 +256,16 @@ func setupQueryTestNetwork(t *testing.T, ctx context.Context, queryShim *common.
 		Evm:          &common.EvmNetworkConfig{ChainId: 123},
 		Failsafe:     []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 1}}},
 	}, rlr, upr, mt, nil)
+	stopAtEnd(t, ntw)
+	t.Cleanup(cancel)
 	require.NoError(t, err)
 	ntw.Bootstrap(ctx)
 	time.Sleep(100 * time.Millisecond)
 	upr.OverrideOrderForTest(util.EvmNetworkId(123), ids...)
 	// The mocked chain's head: the range checks need a known latest block.
 	for _, u := range upr.GetNetworkUpstreams(ctx, util.EvmNetworkId(123)) {
-		u.EvmStatePoller().SuggestLatestBlock(qtLastNo)
-		u.EvmStatePoller().SuggestFinalizedBlock(qtLastNo)
+		u.EvmStatePoller().SuggestLatestBlock(qtLastNo, time.Now())
+		u.EvmStatePoller().SuggestFinalizedBlock(qtLastNo, time.Now())
 	}
 	return ntw
 }
@@ -288,26 +292,41 @@ func queryJson(t *testing.T, ctx context.Context, ntw *Network, method string, p
 // a QueryService client of it, with the metadata the server requires.
 func queryGrpc(t *testing.T, ctx context.Context, ntw *Network) (bdsevm.QueryServiceClient, context.Context) {
 	t.Helper()
+	conn, mdCtx := grpcConn(t, ctx, ntw)
+	return bdsevm.NewQueryServiceClient(conn), mdCtx
+}
+
+// grpcConn serves ntw on a real eRPC gRPC server (project prjA) and returns
+// a client connection to it, with the metadata the server requires.
+func grpcConn(t *testing.T, ctx context.Context, ntw *Network) (*grpc.ClientConn, context.Context) {
+	t.Helper()
 	networks := &NetworksRegistry{}
 	networks.preparedNetworks.Store(ntw.Id(), ntw)
 	erpcInstance := &ERPC{projectsRegistry: &ProjectsRegistry{preparedProjects: map[string]*PreparedProject{
 		"prjA": {Config: &common.ProjectConfig{Id: "prjA"}, networksRegistry: networks},
 	}}}
+	addr, stop := serveGrpc(t, ctx, erpcInstance)
+	t.Cleanup(stop)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	md := metadata.New(map[string]string{"x-erpc-project": "prjA", "x-erpc-chain-id": "123"})
+	return conn, metadata.NewOutgoingContext(ctx, md)
+}
+
+// serveGrpc serves e on a real eRPC gRPC server until stop.
+func serveGrpc(t *testing.T, ctx context.Context, e *ERPC) (addr string, stop func()) {
+	t.Helper()
 	gs, err := NewGrpcServer(ctx, &log.Logger, &common.ServerConfig{
 		GrpcMaxRecvMsgSize: util.IntPtr(1 << 20),
 		GrpcMaxSendMsgSize: util.IntPtr(1 << 20),
 		GrpcReflection:     util.BoolPtr(false),
-	}, erpcInstance)
+	}, e)
 	require.NoError(t, err)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = gs.server.Serve(lis) }()
-	t.Cleanup(gs.server.Stop)
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	md := metadata.New(map[string]string{"x-erpc-project": "prjA", "x-erpc-chain-id": "123"})
-	return bdsevm.NewQueryServiceClient(conn), metadata.NewOutgoingContext(ctx, md)
+	return lis.Addr().String(), gs.server.Stop
 }
 
 // grpcPages reads every page of a server stream, and the status code it
@@ -347,7 +366,7 @@ func qtField(rows []map[string]interface{}, key string) []interface{} {
 
 func TestNetworkQuery_Shim(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	mockQueryChain(0)
 
@@ -436,6 +455,7 @@ func TestNetworkQuery_Shim(t *testing.T) {
 	})
 
 	t.Run("errors carry the MIP-16 codes", func(t *testing.T) {
+		sampleBlockTime(t, ntw)
 		for _, tc := range []struct {
 			name, method, params string
 			code                 int
@@ -607,17 +627,34 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		}
 		lagging := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc2", "rpc1")
 
-		result, code := queryJson(t, ctx, lagging, "eth_queryBlocks", `[{"fromBlock":"0x64","toBlock":"0x66","fields":{"blocks":["number","hash"]}}]`)
-		require.Zero(t, code)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x66","fields":{"blocks":["number","hash"]}}]}`))
+		resp, err := lagging.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		var result map[string]interface{}
+		require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &result))
 		assert.Equal(t, []interface{}{"0x64", "0x65", "0x66"}, qtField(qtData(result, "blocks"), "number"))
 		assert.Equal(t, map[string]interface{}{"number": "0x66", "hash": qtHash(0x66), "parentHash": qtHash(0x65)}, result["cursorBlock"])
 		assert.Positive(t, lagged.Load(), "rpc2 must have been asked for 0x66 and answered null")
+
+		// The call bills one unit per sub-request (0x64, 0x65 and 0x66; the
+		// network swept 0x66's empty answer to rpc1 inside one sub-request)
+		// and carries the credits of every attempt they made. Its own
+		// attempt log stays empty: the sub-requests keep theirs.
+		h := (&HttpServer{serverCfg: &common.ServerConfig{CostHeaders: util.BoolPtr(true)}}).costHeaders(ctx, []interface{}{resp})
+		assert.Equal(t, "1", h.Get("X-ERPC-Calls"))
+		assert.Equal(t, "eth_queryBlocks", h.Get("X-ERPC-Methods"))
+		assert.Equal(t, "3", h.Get("X-ERPC-Billable"))
+		assert.Equal(t, "unknown-rpc1.localhost:eth_getBlockByNumber=1;unknown-rpc2.localhost:eth_getBlockByNumber=3", h.Get("X-ERPC-Credits"))
+		assert.Equal(t, "4", h.Get("X-ERPC-Credits-Total"))
+		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
 	})
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	mockQueryChain(time.Second)
 

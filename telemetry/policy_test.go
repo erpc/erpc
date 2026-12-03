@@ -77,7 +77,7 @@ func TestPolicy_NilExposesEverything(t *testing.T) {
 		t.Errorf("nil policy should report no unmatched subjects, got %v", got)
 	}
 	schema := []string{"project", "user"}
-	if got := p.labelIndices("erpc_upstream_request_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0, 1}) {
+	if got := p.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0, 1}) {
 		t.Errorf("nil policy should keep every label, got indices %v", got)
 	}
 }
@@ -193,13 +193,13 @@ func TestPolicy_LabelRulesByPrefixAndException(t *testing.T) {
 			{Subject: "agent_name", Action: ActionKeep},
 		},
 	})
-	got := p.labelIndices("erpc_upstream_request_total", kindCounter, schema)
+	got := p.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx
 	want := []int{0, 1, 3} // project, agent_name, user
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("labelIndices = %v, want %v (agent_version dropped, agent_name spared)", got, want)
 	}
 	// Another family is untouched by an exact subject.
-	if got := p.labelIndices("erpc_network_request_duration_seconds", kindHistogram, schema); !reflect.DeepEqual(got, []int{0, 1, 2, 3}) {
+	if got := p.projectionFor("erpc_network_request_duration_seconds", kindHistogram, schema).idx; !reflect.DeepEqual(got, []int{0, 1, 2, 3}) {
 		t.Errorf("labelIndices for an unmatched family = %v, want every position", got)
 	}
 }
@@ -215,7 +215,7 @@ func TestPolicy_LabelRuleSpecificityBeatsOrder(t *testing.T) {
 			{Subject: "agent_*", Action: ActionDrop},
 		},
 	})
-	if got := reversed.labelIndices("erpc_upstream_request_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0}) {
+	if got := reversed.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0}) {
 		t.Errorf("labelIndices = %v, want [0] — the exact label rule outranks the prefix", got)
 	}
 }
@@ -228,10 +228,10 @@ func TestPolicy_SpecificSubjectOverridesBroadLabelRule(t *testing.T) {
 		Customization{Subject: "*", Labels: []LabelCustomization{{Subject: "user", Action: ActionDrop}}},
 		Customization{Subject: "upstream_request_total", Labels: []LabelCustomization{{Subject: "user", Action: ActionKeep}}},
 	)
-	if got := p.labelIndices("erpc_upstream_request_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0, 1}) {
+	if got := p.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0, 1}) {
 		t.Errorf("labelIndices for the exempted family = %v, want [0 1]", got)
 	}
-	if got := p.labelIndices("erpc_consensus_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0}) {
+	if got := p.projectionFor("erpc_consensus_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0}) {
 		t.Errorf("labelIndices for another family = %v, want [0]", got)
 	}
 }
@@ -259,10 +259,10 @@ func TestPolicy_BucketsFor(t *testing.T) {
 func TestPolicy_LegacyDropLabelsAreKindScoped(t *testing.T) {
 	schema := []string{"project", "user"}
 	p := mustLegacyPolicy(t, LegacyLabelConfig{CounterDropLabels: []string{"user"}})
-	if got := p.labelIndices("erpc_upstream_request_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0}) {
+	if got := p.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0}) {
 		t.Errorf("counter labelIndices = %v, want [0]", got)
 	}
-	if got := p.labelIndices("erpc_network_request_duration_seconds", kindHistogram, schema); !reflect.DeepEqual(got, []int{0, 1}) {
+	if got := p.projectionFor("erpc_network_request_duration_seconds", kindHistogram, schema).idx; !reflect.DeepEqual(got, []int{0, 1}) {
 		t.Errorf("histogram labelIndices = %v, want [0 1] — counterDropLabels is counters only", got)
 	}
 }
@@ -273,10 +273,10 @@ func TestPolicy_LegacyOverridesReAddLabel(t *testing.T) {
 		HistogramDropLabels:     []string{"user"},
 		HistogramLabelOverrides: map[string][]string{"network_request_duration_seconds": {"user"}},
 	})
-	if got := p.labelIndices("erpc_network_request_duration_seconds", kindHistogram, schema); !reflect.DeepEqual(got, []int{0, 1}) {
+	if got := p.projectionFor("erpc_network_request_duration_seconds", kindHistogram, schema).idx; !reflect.DeepEqual(got, []int{0, 1}) {
 		t.Errorf("overridden histogram labelIndices = %v, want [0 1]", got)
 	}
-	if got := p.labelIndices("erpc_upstream_request_duration_seconds", kindHistogram, schema); !reflect.DeepEqual(got, []int{0}) {
+	if got := p.projectionFor("erpc_upstream_request_duration_seconds", kindHistogram, schema).idx; !reflect.DeepEqual(got, []int{0}) {
 		t.Errorf("other histogram labelIndices = %v, want [0]", got)
 	}
 }
@@ -289,7 +289,7 @@ func TestPolicy_CustomizationBeatsLegacyAtEqualSpecificity(t *testing.T) {
 		LegacyLabelConfig{CounterDropLabels: []string{"user"}},
 		Customization{Subject: "*", Labels: []LabelCustomization{{Subject: "user", Action: ActionKeep}}},
 	)
-	if got := p.labelIndices("erpc_upstream_request_total", kindCounter, schema); !reflect.DeepEqual(got, []int{0, 1}) {
+	if got := p.projectionFor("erpc_upstream_request_total", kindCounter, schema).idx; !reflect.DeepEqual(got, []int{0, 1}) {
 		t.Errorf("labelIndices = %v, want [0 1] — the customization overrides counterDropLabels", got)
 	}
 }

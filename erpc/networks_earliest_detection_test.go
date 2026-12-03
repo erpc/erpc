@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,7 +29,7 @@ import (
 // when no earliestBlockPlus config is set (baseline fail-open behavior).
 func TestEarliestDetection_FailOpenWhenNoEarliestConfigured(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,6 +85,7 @@ func TestEarliestDetection_FailOpenWhenNoEarliestConfigured(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -101,7 +104,7 @@ func TestEarliestDetection_FailOpenWhenNoEarliestConfigured(t *testing.T) {
 // succeeds, requests below the earliest bound are properly blocked.
 func TestEarliestDetection_BlocksRequestAfterSuccessfulDetection(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -197,6 +200,7 @@ func TestEarliestDetection_BlocksRequestAfterSuccessfulDetection(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -217,7 +221,7 @@ func TestEarliestDetection_BlocksRequestAfterSuccessfulDetection(t *testing.T) {
 // detection always runs on instance bootstrap, regardless of existing shared state value.
 func TestEarliestDetection_InitialDetectionAlwaysRunsOnBootstrap(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -284,7 +288,7 @@ func TestEarliestDetection_InitialDetectionAlwaysRunsOnBootstrap(t *testing.T) {
 	// The key format matches what evm_state_poller uses (version-namespaced)
 	presetKey := data.CounterValueSchemaVersion + "/earliestBlock/evm:123:rpc1/blockHeader"
 	presetCounter := ssr.GetCounterInt64(presetKey, 0)
-	presetCounter.TryUpdate(ctx, 50) // Pre-set to 50
+	presetCounter.TryUpdate(ctx, 50, time.Now()) // Pre-set to 50
 
 	// Now bootstrap - detection should still run despite existing shared state value
 	upr := upstream.NewUpstreamsRegistry(ctx, &log.Logger, "prjA", []*common.UpstreamConfig{upCfg}, ssr, rlr, vr, pr, nil, mt, nil)
@@ -293,6 +297,7 @@ func TestEarliestDetection_InitialDetectionAlwaysRunsOnBootstrap(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -304,17 +309,21 @@ func TestEarliestDetection_InitialDetectionAlwaysRunsOnBootstrap(t *testing.T) {
 }
 
 // TestEarliestDetection_SchedulerHandlesPeriodicUpdates tests that the scheduler
-// handles periodic updates after initial detection.
+// re-detects the earliest block on every tick, and that a re-search on a node
+// with slow probes keeps the true floor. A search needs ~30 probes; at 10ms each
+// it outlasts sharedState.fallbackTimeout (200ms here), which once capped it, so
+// every probe after the cap read "not available" and the floor became the tip.
 func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Track detection calls
-	var detectionCalls int32
+	const floor = 100
+	const updateRate = 1500 * time.Millisecond
+	var searches int32
 
 	upCfg := &common.UpstreamConfig{
 		Id:       "rpc1",
@@ -327,32 +336,48 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
 				Lower: &common.EvmAvailabilityBoundConfig{
 					EarliestBlockPlus: i64(0),
-					UpdateRate:        common.Duration(200 * time.Millisecond), // Fast update for testing
+					UpdateRate:        common.Duration(updateRate),
 				},
 			},
 		},
 	}
 
-	// Mock earliest detection - track calls
+	// blockParam returns the number a block request asks for; tags do not parse.
+	blockParam := func(r *http.Request) (int64, bool) {
+		var req struct {
+			Method string        `json:"method"`
+			Params []interface{} `json:"params"`
+		}
+		if json.Unmarshal([]byte(util.SafeReadBody(r)), &req) != nil || req.Method != "eth_getBlockByNumber" || len(req.Params) == 0 {
+			return 0, false
+		}
+		s, _ := req.Params[0].(string)
+		n, err := strconv.ParseInt(strings.TrimPrefix(s, "0x"), 16, 64)
+		return n, err == nil
+	}
 	gock.New("http://rpc1.localhost").
 		Post("").
 		Persist().
 		Filter(func(r *http.Request) bool {
-			body := util.SafeReadBody(r)
-			if strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, "0x0") {
-				atomic.AddInt32(&detectionCalls, 1)
-				return true
+			n, ok := blockParam(r)
+			if ok && n == 0 {
+				atomic.AddInt32(&searches, 1)
 			}
-			return false
+			return ok && n < floor
 		}).
 		Reply(200).
-		JSON(map[string]interface{}{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"result": map[string]interface{}{
-				"number": "0x0",
-			},
-		})
+		Delay(10 * time.Millisecond).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			n, ok := blockParam(r)
+			return ok && n >= floor
+		}).
+		Reply(200).
+		Delay(10 * time.Millisecond).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0xc8"}})
 
 	rlr, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
 	mt := health.NewTracker(&log.Logger, "prjA", 2*time.Second)
@@ -363,9 +388,9 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 			Driver: common.DriverMemory,
 			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
 		},
-		LockMaxWait:     common.Duration(200 * time.Millisecond),
-		UpdateMaxWait:   common.Duration(200 * time.Millisecond),
-		FallbackTimeout: common.Duration(3 * time.Second),
+		LockMaxWait:     common.Duration(100 * time.Millisecond),
+		UpdateMaxWait:   common.Duration(100 * time.Millisecond),
+		FallbackTimeout: common.Duration(200 * time.Millisecond),
 		LockTtl:         common.Duration(4 * time.Second),
 	}
 	sharedStateCfg.SetDefaults("test")
@@ -375,20 +400,33 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
 
-	// Get initial call count after bootstrap
-	time.Sleep(300 * time.Millisecond)
-	initialCalls := atomic.LoadInt32(&detectionCalls)
+	forward := func(block string) error {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["` + block + `",false]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		if resp != nil {
+			resp.Release()
+		}
+		return err
+	}
 
-	// Wait for scheduler to run a few times (updateRate = 200ms)
-	time.Sleep(600 * time.Millisecond)
+	require.Eventually(t, func() bool { return forward("0xc8") == nil }, 5*time.Second, 100*time.Millisecond,
+		"block 200 is above the floor (100) and must be served once a search completes")
+	searchesAfterFirst := atomic.LoadInt32(&searches)
 
-	// Should have more calls now due to scheduler
-	finalCalls := atomic.LoadInt32(&detectionCalls)
-	assert.Greater(t, finalCalls, initialCalls, "expected scheduler to trigger additional detection calls")
+	// Each tick searches again and finds the floor again, not the tip. Searches
+	// once ran every other tick, as each attempt left the counter fresh.
+	time.Sleep(4*updateRate + 500*time.Millisecond)
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&searches)-searchesAfterFirst, int32(4), "expected a search on every tick")
+	assert.NoError(t, forward("0xc8"), "a re-search must keep the floor at 100, not raise it to the tip")
+	err := forward("0x32")
+	require.Error(t, err, "block 50 is below the floor")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted))
 }
 
 // TestEarliestDetection_InvalidRangeTriggersFailOpen verifies that when earliest=0 is used
@@ -396,7 +434,7 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 // range (min > max) is created which triggers fail-open behavior, allowing any request.
 func TestEarliestDetection_InvalidRangeTriggersFailOpen(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -476,6 +514,7 @@ func TestEarliestDetection_InvalidRangeTriggersFailOpen(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -502,7 +541,7 @@ func TestEarliestDetection_InvalidRangeTriggersFailOpen(t *testing.T) {
 // 4. New code: 13M < 46M, but with ignoreRollbackOf=0 decreases are allowed → block 30M succeeds
 func TestEarliestDetection_StaleHighValueInSharedState(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -626,7 +665,7 @@ func TestEarliestDetection_StaleHighValueInSharedState(t *testing.T) {
 	// Simulate Redis having 46M (latest block mistakenly stored as earliest)
 	// This is the exact bug scenario from production
 	staleCounter := ssr.GetCounterInt64(presetKey, 0)
-	staleCounter.TryUpdate(ctx, 46_000_000) // WRONG: 46M is the latest, not earliest!
+	staleCounter.TryUpdate(ctx, 46_000_000, time.Now()) // WRONG: 46M is the latest, not earliest!
 	require.Equal(t, int64(46_000_000), staleCounter.GetValue(), "stale value should be set before bootstrap")
 	t.Logf("Set stale value BEFORE bootstrap: %d", staleCounter.GetValue())
 
@@ -641,6 +680,7 @@ func TestEarliestDetection_StaleHighValueInSharedState(t *testing.T) {
 	// Create network and bootstrap
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -685,10 +725,10 @@ func TestEarliestDetection_DecreaseNotAllowedWithHighRollbackThreshold(t *testin
 
 	// Counter with ignoreRollbackOf = 1024 (like latestBlock/finalizedBlock)
 	counter := ssr.GetCounterInt64("test-counter", 1024)
-	counter.TryUpdate(ctx, 100)
+	counter.TryUpdate(ctx, 100, time.Now())
 
 	// Try to decrease - should be REJECTED (existing behavior preserved)
-	counter.TryUpdate(ctx, 50)
+	counter.TryUpdate(ctx, 50, time.Now())
 
 	assert.Equal(t, int64(100), counter.GetValue(),
 		"counters with ignoreRollbackOf > 0 should still reject decreases")
@@ -711,10 +751,10 @@ func TestEarliestDetection_DecreaseAllowedWithZeroRollbackThreshold(t *testing.T
 
 	// Counter with ignoreRollbackOf = 0 (like earliestBlock)
 	counter := ssr.GetCounterInt64("test-counter", 0)
-	counter.TryUpdate(ctx, 100)
+	counter.TryUpdate(ctx, 100, time.Now())
 
 	// Try to decrease - should be ACCEPTED with ignoreRollbackOf = 0
-	counter.TryUpdate(ctx, 50)
+	counter.TryUpdate(ctx, 50, time.Now())
 
 	assert.Equal(t, int64(50), counter.GetValue(),
 		"counters with ignoreRollbackOf = 0 should accept decreases")

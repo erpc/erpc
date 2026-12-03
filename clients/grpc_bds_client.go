@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -41,9 +43,10 @@ type GrpcBdsClient interface {
 	SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error)
 	SetHeaders(h map[string]string)
 	QueryClient() evm.QueryServiceClient
-	// WithHeaders returns ctx carrying the upstream's grpc.headers as outgoing
-	// metadata, for calls made on QueryClient() outside SendRequest.
-	WithHeaders(ctx context.Context) context.Context
+	// WithHeaders returns ctx carrying the upstream's grpc.headers and req's
+	// user id (x-erpc-user-id; req may be nil) as outgoing metadata, for calls
+	// made on QueryClient() outside SendRequest.
+	WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context
 }
 
 // Shutdown is deliberately NOT on GrpcBdsClient, for the same reason
@@ -215,6 +218,34 @@ func (c *GenericGrpcBdsClient) signatureEncoding() evm.SignatureEncoding {
 	return evm.SignatureEncodingForChain(c.expectedChainId.Load())
 }
 
+// renderScratch holds buffers that results are written into. The response
+// keeps its result, so each is copied out at its exact size; the scratch
+// buffer, grown once to the usual result size, goes back to the pool.
+var renderScratch = sync.Pool{New: func() any { return new([]byte) }}
+
+// renderResult returns the JSON that write appends to an empty buffer.
+func renderResult(write func([]byte) []byte) []byte {
+	scratch := renderScratch.Get().(*[]byte)
+	b := write((*scratch)[:0])
+	out := bytes.Clone(b)
+	*scratch = b
+	renderScratch.Put(scratch)
+	return out
+}
+
+// renderBlock returns resp's block as the JSON-RPC result.
+func (c *GenericGrpcBdsClient) renderBlock(resp *evm.GetBlockResponse) ([]byte, error) {
+	var err error
+	result := renderResult(func(b []byte) []byte {
+		b, err = evm.AppendBlockJsonRpc(b, resp.Block, resp.Transactions, resp.FullTransactions, resp.Withdrawals, c.signatureEncoding())
+		return b
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal result: %w", err)
+	}
+	return result, nil
+}
+
 // grpcResponseMetadataInterceptor captures all response metadata (headers)
 // from gRPC calls and records them as span attributes on detailed traces.
 func grpcResponseMetadataInterceptor() grpc.UnaryClientInterceptor {
@@ -226,7 +257,7 @@ func grpcResponseMetadataInterceptor() grpc.UnaryClientInterceptor {
 		invoker grpc.UnaryInvoker,
 		opts ...grpc.CallOption,
 	) error {
-		if !common.IsTracingDetailed {
+		if !common.IsTracingDetailed() {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 		span := trace.SpanFromContext(ctx)
@@ -282,7 +313,7 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 		return nil, common.NewErrEndpointRequestCanceled(err)
 	}
 
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
 		)
@@ -302,7 +333,7 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 
 	span.SetAttributes(attribute.String("request.method", jrReq.Method))
 
-	ctx = c.WithHeaders(ctx)
+	ctx = c.WithHeaders(ctx, req)
 
 	conn := c.pool.Pick()
 	if conn == nil || conn.rpcClient == nil {
@@ -311,29 +342,19 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 		return nil, common.NewErrEndpointTransportFailure(c.Url, err)
 	}
 
-	var resp *common.NormalizedResponse
-	switch jrReq.Method {
-	case "eth_getBlockByNumber":
-		resp, err = c.handleGetBlockByNumber(ctx, conn, req, jrReq)
-	case "eth_getBlockByHash":
-		resp, err = c.handleGetBlockByHash(ctx, conn, req, jrReq)
-	case "eth_getLogs":
-		resp, err = c.handleGetLogs(ctx, conn, req, jrReq)
-	case "eth_getTransactionByHash":
-		resp, err = c.handleGetTransactionByHash(ctx, conn, req, jrReq)
-	case "eth_getTransactionReceipt":
-		resp, err = c.handleGetTransactionReceipt(ctx, conn, req, jrReq)
-	case "eth_getBlockReceipts":
-		resp, err = c.handleGetBlockReceipts(ctx, conn, req, jrReq)
-	case "eth_chainId":
-		resp, err = c.handleChainId(ctx, conn, req, jrReq)
-	case "getBlock":
-		resp, err = c.handleSvmGetBlock(ctx, conn, req, jrReq)
-	default:
+	handle, ok := bdsHandlers[jrReq.Method]
+	if !ok {
 		err := common.NewErrEndpointUnsupported(
 			fmt.Errorf("unsupported method for gRPC BDS client: %s", jrReq.Method),
 		)
 		common.SetTraceSpanError(span, err)
+		return nil, err
+	}
+	resp, err := handle(c, ctx, conn, req, jrReq)
+
+	// A request the handler cannot map is the upstream's refusal, not a
+	// transport failure: keep it unsupported so the network tries the next.
+	if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
 		return nil, err
 	}
 
@@ -396,6 +417,35 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 	return resp, nil
 }
 
+// bdsHandlers maps each method a BDS server serves to its handler; every
+// other method is unsupported.
+var bdsHandlers = map[string]func(*GenericGrpcBdsClient, context.Context, *bdsConn, *common.NormalizedRequest, *common.JsonRpcRequest) (*common.NormalizedResponse, error){
+	"eth_getBlockByNumber":      (*GenericGrpcBdsClient).handleGetBlockByNumber,
+	"eth_getBlockByHash":        (*GenericGrpcBdsClient).handleGetBlockByHash,
+	"eth_getLogs":               (*GenericGrpcBdsClient).handleGetLogs,
+	"eth_getTransactionByHash":  (*GenericGrpcBdsClient).handleGetTransactionByHash,
+	"eth_getTransactionReceipt": (*GenericGrpcBdsClient).handleGetTransactionReceipt,
+	"eth_getBlockReceipts":      (*GenericGrpcBdsClient).handleGetBlockReceipts,
+	"debug_traceBlockByNumber":  (*GenericGrpcBdsClient).handleTraceBlock,
+	"debug_traceBlockByHash":    (*GenericGrpcBdsClient).handleTraceBlock,
+	"debug_traceTransaction":    (*GenericGrpcBdsClient).handleTraceTransaction,
+	"trace_block":               (*GenericGrpcBdsClient).handleParityTraceBlock,
+	"eth_getBalance":            (*GenericGrpcBdsClient).handleGetBalance,
+	"eth_chainId":               (*GenericGrpcBdsClient).handleChainId,
+	"getBlock":                  (*GenericGrpcBdsClient).handleSvmGetBlock,
+	"getTransaction":            (*GenericGrpcBdsClient).handleSvmGetTransaction,
+	"getBlockTime":              (*GenericGrpcBdsClient).handleSvmGetBlockTime,
+	"getBlocksWithLimit":        (*GenericGrpcBdsClient).handleSvmGetBlocksWithLimit,
+}
+
+// GrpcBdsServes reports whether a BDS server serves method: a request
+// method its handlers map, or an eth_query* method, which its QueryService
+// streams (QueryClient).
+func GrpcBdsServes(method string) bool {
+	_, ok := bdsHandlers[method]
+	return ok || len(method) >= len("eth_query") && strings.EqualFold(method[:len("eth_query")], "eth_query")
+}
+
 func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
@@ -456,26 +506,16 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 		grpcHashSpan.SetAttributes(attribute.Bool("response_has_block", grpcResp.Block != nil))
 		grpcHashSpan.End()
 
-		var result interface{}
-		if grpcResp.Block != nil {
-			result = evm.BlockToJsonRpc(grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-		}
-
 		jsonRpcResp := &common.JsonRpcResponse{}
 		err = jsonRpcResp.SetID(jrReq.ID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to set ID: %w", err)
 		}
-
-		if result != nil {
-			resultBytes, err := sonic.Marshal(result)
-			if err != nil {
-				return nil, fmt.Errorf("failed to marshal result: %w", err)
-			}
-			jsonRpcResp.SetResult(resultBytes)
-		} else {
-			jsonRpcResp.SetResult([]byte("null"))
+		result, err := c.renderBlock(grpcResp)
+		if err != nil {
+			return nil, err
 		}
+		jsonRpcResp.SetResult(result)
 
 		return common.NewNormalizedResponse().
 			WithRequest(req).
@@ -522,26 +562,16 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 	}
 	grpcSpan.End()
 
-	var result interface{}
-	if hasBlock {
-		result = evm.BlockToJsonRpc(grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	err = jsonRpcResp.SetID(jrReq.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if result != nil {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	} else {
-		jsonRpcResp.SetResult([]byte("null"))
+	result, err := c.renderBlock(grpcResp)
+	if err != nil {
+		return nil, err
 	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -597,26 +627,16 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 		return nil, fmt.Errorf("gRPC call failed: %w", err)
 	}
 
-	var result interface{}
-	if grpcResp.Block != nil {
-		result = evm.BlockToJsonRpc(grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	err = jsonRpcResp.SetID(jrReq.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if result != nil {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	} else {
-		jsonRpcResp.SetResult([]byte("null"))
+	result, err := c.renderBlock(grpcResp)
+	if err != nil {
+		return nil, err
 	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -743,11 +763,6 @@ func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn,
 		return nil, fmt.Errorf("gRPC call failed: %w", err)
 	}
 
-	var result []interface{}
-	for _, log := range grpcResp.Logs {
-		result = append(result, evm.LogToJsonRpc(log))
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	jrReq.RLock()
 	err = jsonRpcResp.SetID(jrReq.ID)
@@ -755,16 +770,7 @@ func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn,
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if len(result) == 0 {
-		jsonRpcResp.SetResult([]byte("[]"))
-	} else {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	}
+	jsonRpcResp.SetResult(renderResult(func(b []byte) []byte { return evm.AppendLogsJsonRpc(b, grpcResp.Logs) }))
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -813,26 +819,14 @@ func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, c
 		return nil, fmt.Errorf("gRPC call failed: %w", err)
 	}
 
-	var result interface{}
-	if grpcResp.Transaction != nil {
-		result = evm.TransactionToJsonRpc(grpcResp.Transaction, c.signatureEncoding())
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	err = jsonRpcResp.SetID(jrReq.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if result != nil {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	} else {
-		jsonRpcResp.SetResult([]byte("null"))
-	}
+	jsonRpcResp.SetResult(renderResult(func(b []byte) []byte {
+		return evm.AppendTransactionJsonRpc(b, grpcResp.Transaction, c.signatureEncoding())
+	}))
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -881,26 +875,20 @@ func (c *GenericGrpcBdsClient) handleGetTransactionReceipt(ctx context.Context, 
 		return nil, fmt.Errorf("gRPC call failed: %w", err)
 	}
 
-	var result interface{}
-	if grpcResp.Receipt != nil {
-		result = evm.ReceiptToJsonRpc(grpcResp.Receipt)
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	err = jsonRpcResp.SetID(jrReq.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if result != nil {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	} else {
-		jsonRpcResp.SetResult([]byte("null"))
+	var renderErr error
+	result := renderResult(func(b []byte) []byte {
+		b, renderErr = evm.AppendReceiptJsonRpc(b, grpcResp.Receipt)
+		return b
+	})
+	if renderErr != nil {
+		return nil, fmt.Errorf("failed to marshal result: %w", renderErr)
 	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -993,30 +981,20 @@ func (c *GenericGrpcBdsClient) handleGetBlockReceipts(ctx context.Context, conn 
 		return nil, fmt.Errorf("gRPC call failed: %w", err)
 	}
 
-	// Convert receipts to JSON-RPC format
-	var result []interface{}
-	if grpcResp.Receipts != nil {
-		result = make([]interface{}, len(grpcResp.Receipts))
-		for i, receipt := range grpcResp.Receipts {
-			result[i] = evm.ReceiptToJsonRpc(receipt)
-		}
-	}
-
 	jsonRpcResp := &common.JsonRpcResponse{}
 	err = jsonRpcResp.SetID(jrReq.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-
-	if len(result) > 0 {
-		resultBytes, err := sonic.Marshal(result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal result: %w", err)
-		}
-		jsonRpcResp.SetResult(resultBytes)
-	} else {
-		jsonRpcResp.SetResult([]byte("[]"))
+	var renderErr error
+	result := renderResult(func(b []byte) []byte {
+		b, renderErr = evm.AppendReceiptsJsonRpc(b, grpcResp.Receipts)
+		return b
+	})
+	if renderErr != nil {
+		return nil, fmt.Errorf("failed to marshal result: %w", renderErr)
 	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -1079,13 +1057,29 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers as outgoing
-// metadata; ctx unchanged when none are configured.
-func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context) context.Context {
-	if c == nil || len(c.headers) == 0 {
+// WithHeaders returns ctx carrying the configured grpc.headers and req's user
+// id as outgoing metadata; ctx unchanged when there is neither.
+func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
+	if c == nil {
 		return ctx
 	}
-	return metadata.NewOutgoingContext(ctx, metadata.New(c.headers))
+	var userId string
+	if u := req.User(); u != nil {
+		userId = u.Id
+	}
+	if len(c.headers) == 0 && userId == "" {
+		return ctx
+	}
+	md := make(metadata.MD, len(c.headers)+1)
+	for k, v := range c.headers {
+		md.Set(k, v)
+	}
+	// Prism shares its cold-read pool per caller by this key. A value the
+	// operator pinned in grpc.headers wins, so one upstream sees one meaning.
+	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
+		md.Set(common.HeaderUserId, userId)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 func (c *GenericGrpcBdsClient) QueryClient() evm.QueryServiceClient {
@@ -1227,13 +1221,17 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 		return nil, err
 	}
 
+	commitment, servable := svmReaderCommitment(ctx, req, svmCommitment(opts.Commitment), slot)
+	if !servable {
+		return nil, svmUnservable("slot %d is not finalized on this network", slot)
+	}
 	grpcReq := &svm.GetBlockRequest{
 		Slot:               slot,
 		TransactionDetails: details,
 		// Inverted: the proto's false is Agave's `rewards: true` default.
 		ExcludeRewards:                 opts.Rewards != nil && !*opts.Rewards,
 		MaxSupportedTransactionVersion: opts.MaxSupportedTransactionVersion,
-		Commitment:                     svmCommitment(opts.Commitment),
+		Commitment:                     commitment,
 		MinContextSlot:                 opts.MinContextSlot,
 		// GenesisHash is deliberately never set: the reader does not publish
 		// its own, and asserting one it cannot verify would be refused.
@@ -1252,7 +1250,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 		grpcSpan.SetAttributes(attribute.String("grpc_error", err.Error()))
 		common.SetTraceSpanError(grpcSpan, err)
 		grpcSpan.End()
-		return nil, svmMapGetBlockError(err)
+		return nil, svmMapError(err)
 	}
 	grpcSpan.SetAttributes(
 		attribute.String("slot_status", grpcResp.SlotStatus.String()),
@@ -1282,20 +1280,16 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 	} else {
 		result = svm.BlockToJsonRpc(grpcResp.Block, grpcResp.Signatures)
 	}
-
-	jsonRpcResp := &common.JsonRpcResponse{}
-	if err := jsonRpcResp.SetID(jrReq.ID); err != nil {
-		return nil, fmt.Errorf("failed to set ID: %w", err)
+	// Agave's history leaves these null on old slots where the reader holds
+	// a value; render what Agave renders.
+	history := svmHistoryOf(req)
+	if !history.RecordsBlockTime(slot) {
+		result["blockTime"] = nil
 	}
-	resultBytes, err := sonic.Marshal(result)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal result: %w", err)
+	if !history.RecordsBlockHeight(slot) {
+		result["blockHeight"] = nil
 	}
-	jsonRpcResp.SetResult(resultBytes)
-
-	return common.NewNormalizedResponse().
-		WithRequest(req).
-		WithJsonRpcResponse(jsonRpcResp), nil
+	return svmResult(req, jrReq, result)
 }
 
 // svmParseSlot accepts the slot as the JSON number it is on the wire. Solana
@@ -1345,10 +1339,10 @@ func svmCommitment(s string) svm.Commitment {
 	return svm.Commitment_COMMITMENT_FINALIZED
 }
 
-// svmMapGetBlockError decides, per gRPC status, whether the miss is benign
+// svmMapError decides, per gRPC status, whether an SVM reader miss is benign
 // (fall through to a live upstream) or a genuine transport failure worth
 // scoring against the connector.
-func svmMapGetBlockError(err error) error {
+func svmMapError(err error) error {
 	st, ok := status.FromError(err)
 	if !ok {
 		return fmt.Errorf("gRPC call failed: %w", err)
@@ -1361,6 +1355,7 @@ func svmMapGetBlockError(err error) error {
 			fmt.Errorf("slot outside BDS coverage: %s", st.Message()),
 		)
 	case codes.Unimplemented:
+		// Includes signature lookups while `--serve-signature-lookups` is off.
 		return common.NewErrEndpointUnsupported(
 			fmt.Errorf("method not served by BDS: %s", st.Message()),
 		)

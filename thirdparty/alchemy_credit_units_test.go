@@ -39,16 +39,17 @@ func cuReq(t *testing.T, method string) *common.NormalizedRequest {
 
 // A representative slice of the compute-unit-costs Markdown: two allowlisted
 // EVM sections, one ignored (Solana) section, plus header/separator/blank-CU
-// rows and a backticked method name.
+// rows and a backticked method name. Underscores are backslash-escaped, as
+// the live docs write them.
 const alchemyCUMarkdownSample = `# EVM: Standard JSON-RPC Methods
 
 | Method | CU | Throughput CU |
 | --- | --- | --- |
-| eth_chainId | 0 | 5 |
-| eth_call | 99 | |
-| eth_getLogs | 60 | |
+| eth\_chainId | 0 | 5 |
+| eth\_call | 99 | |
+| eth\_getLogs | 60 | |
 | ` + "`eth_getBalance`" + ` | 20 | |
-| eth_subscribe |  | 10 |
+| eth\_subscribe |  | 10 |
 
 # Solana: Standard JSON-RPC Methods
 
@@ -58,7 +59,7 @@ const alchemyCUMarkdownSample = `# EVM: Standard JSON-RPC Methods
 # Debug API
 
 | Method | CU | Throughput CU |
-| debug_traceTransaction | 40 | |
+| debug\_traceTransaction | 40 | |
 `
 
 func TestParseAlchemyCreditUnits(t *testing.T) {

@@ -21,8 +21,10 @@ Agent-written PRs are welcome — the docs here are authored agent-first, so it
 would be strange to bar agents from the code. We do ask that you say so.
 
 `.github/PULL_REQUEST_TEMPLATE.md` has an **AI assistance** section: the model,
-the harness and any skills, and whether a human read every changed line before
-you pushed. Delete the section if you wrote the change by hand.
+the harness and any skills, the thinking level, and whether a human read every
+changed line before you pushed. CI requires **Model**, **Harness / skills**,
+and **Thinking level** on every PR — if you wrote the change entirely by hand,
+set all three to `None`.
 
 This is triage information, not a scarlet letter. Agent diffs fail differently
 from human ones — they are longer, they read as confident regardless of whether

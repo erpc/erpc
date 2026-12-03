@@ -15,9 +15,8 @@ import (
 )
 
 type RequestProcessor struct {
-	erpc        *ERPC
-	logger      *zerolog.Logger
-	blockStream *blockStreamManager
+	erpc   *ERPC
+	logger *zerolog.Logger
 }
 
 type RequestInput struct {
@@ -35,7 +34,7 @@ type RequestInput struct {
 }
 
 func NewRequestProcessor(erpc *ERPC, logger *zerolog.Logger) *RequestProcessor {
-	return &RequestProcessor{erpc: erpc, logger: logger, blockStream: newBlockStreamManager()}
+	return &RequestProcessor{erpc: erpc, logger: logger}
 }
 
 func (rp *RequestProcessor) ProcessUnary(
@@ -144,7 +143,7 @@ func (rp *RequestProcessor) ProcessQueryStream(
 	}
 
 	executor := NewEvmQueryExecutor(network, &lg)
-	executor.parentRequestId = nq.ID()
+	executor.parent = nq
 	executor.projectShimPages = true
 	err = executor.Execute(ctx, queryReq, onPage)
 
