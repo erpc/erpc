@@ -964,10 +964,11 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if nd != nil && nd.h.number != h.number {
 		return
 	}
-	// A header verifies when any held copy of its hash does.
+	// A header verifies when any held copy of its hash does. Its content
+	// fields stay unproven (fieldsProven): they are this copy's, and only
+	// the copy that recomputed carries the block's.
 	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
 		if h.verify(t.chainID()); h.verified.Load() {
-			nd.h.fieldsCommitted.Store(h.fieldsCommitted.Load())
 			nd.h.verified.Store(true)
 			t.headersVerified().Store(true)
 		}

@@ -1079,12 +1079,12 @@ func (e *executor) shouldShortCircuit(winner *slotResult, analysis *consensusAna
 		common.HasErrorCode(winner.Error, common.ErrCodeConsensusCompositionDispute) {
 		return "", false
 	}
-	// A round held on a lone empty vote waits for votes that can check it,
-	// and transient missing-data answers abstain from that check
-	// (holdsLoneEmpty). Their agreement must not end the round and cancel
-	// the votes still in flight, which may agree on logs: the final pass
-	// classifies them as the rules do.
-	if held && analysis.hasRemaining() {
+	// A lone empty vote waits for votes that can check it, and transient
+	// missing-data answers abstain from that check (holdsLoneEmpty), before
+	// the wait cap or after it, until every slot answered. Their agreement
+	// must not end the round and cancel the votes still in flight, which
+	// may agree on logs: the final pass classifies them as the rules do.
+	if analysis.hasRemaining() && (held || e.holdsLoneEmpty(analysis)) {
 		if best := analysis.getBestByCount(); best != nil && groupLacksBlock(best) {
 			return "", false
 		}

@@ -587,6 +587,9 @@ func TestChainTracker(t *testing.T) {
 			h, ok := c.View().Head()
 			return ok && h.Number == 226 && h.Hash == gethcommon.HexToHash(hashes[226])
 		}, 5*time.Second, 5*time.Millisecond, "a copy of 226 that verifies serves it from one holder")
+		bad := c.heldHeader(gethcommon.HexToHash(hashes[226]))
+		require.NotNil(t, bad)
+		assert.False(t, bad.fieldsProven(), "the held copy's fields are its own: the copy that verified proves none of them")
 
 		t.Cleanup(c.Want(indexer.ReadOpts{}))
 		c.Sync(ctx)

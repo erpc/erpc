@@ -100,10 +100,10 @@ func TestWaitCap_KeepsReplyThatWaitedDuringAnalysis(t *testing.T) {
 // index trails its head, waits past the cap for a vote that can check it.
 // A transient missing-data answer (`header not found`) is no such vote,
 // before the cap or after it: its node lacks the block. Nor do two of them
-// that agree end the hold, though they meet the threshold: the votes still
-// in flight decide. Once a vote ends the hold, the round takes every reply
-// already delivered before it seals, so a matching reply queued while the
-// analyzer parsed the first still agrees.
+// that agree end the round, before the cap or after it, though they meet
+// the threshold: the votes still in flight decide. Once a vote ends the
+// hold, the round takes every reply already delivered before it seals, so
+// a matching reply queued while the analyzer parsed the first still agrees.
 func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 	const emptyCap = 10 * time.Millisecond
 	headerNotFound := func() error {
@@ -135,6 +135,9 @@ func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 	matching := func(after time.Duration) slot {
 		return slot{after, func() (*common.NormalizedResponse, error) { return logs(), nil }}
 	}
+	// slowMatching is the first vote that checks the empty: its logs parse
+	// while the other matching votes arrive, so the round seals with all.
+	slowMatching := slot{8 * emptyCap, func() (*common.NormalizedResponse, error) { return slowParse(3 * emptyCap), nil }}
 	cases := []struct {
 		name    string
 		dispute common.ConsensusDisputeBehavior
@@ -145,8 +148,10 @@ func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 			[]slot{empty, missing(0), matching(8 * emptyCap)}},
 		{"missing data after the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
 			[]slot{empty, missing(3 * emptyCap), matching(8 * emptyCap)}},
+		{"agreed missing data before the cap", common.ConsensusDisputeBehaviorReturnError, common.ConsensusLowParticipantsBehaviorReturnError,
+			[]slot{empty, missing(emptyCap / 2), missing(emptyCap / 2), slowMatching, matching(9 * emptyCap), matching(9 * emptyCap)}},
 		{"agreed missing data after the cap", common.ConsensusDisputeBehaviorReturnError, common.ConsensusLowParticipantsBehaviorReturnError,
-			[]slot{empty, missing(3 * emptyCap), missing(3 * emptyCap), matching(8 * emptyCap), matching(8 * emptyCap), matching(8 * emptyCap)}},
+			[]slot{empty, missing(3 * emptyCap), missing(3 * emptyCap), slowMatching, matching(9 * emptyCap), matching(9 * emptyCap)}},
 		{"replies queued while the analyzer parses", common.ConsensusDisputeBehaviorReturnError, common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult, []slot{
 			empty,
 			{3 * emptyCap, func() (*common.NormalizedResponse, error) { return slowParse(6 * emptyCap), nil }},

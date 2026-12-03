@@ -156,6 +156,47 @@ func (r *logsProofRig) head(t *testing.T) uint64 {
 	return uint64(n)
 }
 
+// mint halts the chain and mints one canonical block per kind at once, so
+// a request names a block of the kind the test chose, not whatever tip the
+// ticks reached; it waits until eRPC's evidence shows every vendor holds
+// the newest. The chain resumes when the test ends.
+func (r *logsProofRig) mint(t *testing.T, kinds ...chainsim.Kind) []*chainsim.Block {
+	t.Helper()
+	r.chain.Halt(true)
+	t.Cleanup(func() { r.chain.Halt(false) })
+	r.chain.Plan(kinds...)
+	r.chain.Burst(len(kinds), 0)
+	return r.minted(t, kinds...)
+}
+
+// minted is the top canonical blocks, one per kind and each of its kind,
+// once eRPC's evidence shows every vendor holds the tip.
+func (r *logsProofRig) minted(t *testing.T, kinds ...chainsim.Kind) []*chainsim.Block {
+	t.Helper()
+	tip := r.chain.Tip()
+	blocks := make([]*chainsim.Block, len(kinds))
+	for i := range blocks {
+		blocks[i] = r.chain.CanonAt(tip.Number - uint64(len(kinds)-1-i))
+		require.Equal(t, kinds[i], blocks[i].Kind(), "block %d", blocks[i].Number)
+	}
+	r.awaitHeld(t, tip.Number)
+	return blocks
+}
+
+// awaitHeld waits until eRPC's evidence shows every vendor holds block n.
+func (r *logsProofRig) awaitHeld(t *testing.T, n uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		held := 0
+		for _, u := range r.nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), r.nw.networkId) {
+			if r.nw.holdsBlock(u, int64(n)) {
+				held++
+			}
+		}
+		return held == len(r.vendors)
+	}, 10*time.Second, 20*time.Millisecond, "every vendor holds block %d", n)
+}
+
 func logsProofRange(from, to uint64, address string, topic *chainsim.Hash) map[string]interface{} {
 	f := map[string]interface{}{"fromBlock": hexutil.EncodeUint64(from), "toBlock": hexutil.EncodeUint64(to), "address": address}
 	if topic != nil {
@@ -207,10 +248,8 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 	t.Run("an empty answer the headers do not prove waits for a second vote", func(t *testing.T) {
 		vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = time.Minute })
 		t.Cleanup(func() { vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = 0 }) })
-		chain.Plan(chainsim.KindMatching)
-		n := head()
-		b := chain.CanonAt(n)
-		require.Equal(t, chainsim.KindMatching, b.Kind(), "block %d", n)
+		b := r.mint(t, chainsim.KindMatching)[0]
+		n := b.Number
 		before := proved()
 		got, took := getLogs(rng(n, n, chainsim.Addrs[0].Hex(), &chainsim.Topics[1]))
 		assert.Contains(t, string(got), b.Hash.Hex(), "the logs the fast vendor's index missed are served")
@@ -221,13 +260,8 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 	t.Run("through a reorg the proof follows the block the request names", func(t *testing.T) {
 		vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = time.Minute })
 		t.Cleanup(func() { vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = 0 }) })
-		chain.Plan(chainsim.KindEmpty, chainsim.KindEmpty)
-		head()
-		chain.Halt(true)
-		time.Sleep(3 * bt) // the tracker pins both empty blocks
-		dropped := []*chainsim.Block{chain.CanonAt(chain.Tip().Number - 1), chain.Tip()}
+		dropped := r.mint(t, chainsim.KindEmpty, chainsim.KindEmpty)
 		for _, d := range dropped {
-			require.Equal(t, chainsim.KindEmpty, d.Kind(), "block %d", d.Number)
 			before := proved()
 			got, took := getLogs(rng(d.Number, d.Number, chainsim.Addrs[0].Hex(), &chainsim.Topics[1]))
 			assert.Equal(t, "[]", string(got), "empty block %d", d.Number)
@@ -237,11 +271,10 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 
 		chain.Plan(chainsim.KindMatching, chainsim.KindMatching, chainsim.KindMatching)
 		chain.Reorg(2)
-		chain.Halt(false)
-		head()
-		for _, d := range dropped {
-			now := chain.CanonAt(d.Number)
-			require.Equal(t, chainsim.KindMatching, now.Kind(), "block %d", d.Number)
+		renewed := r.minted(t, chainsim.KindMatching, chainsim.KindMatching, chainsim.KindMatching)
+		for i, d := range dropped {
+			now := renewed[i]
+			require.Equal(t, d.Number, now.Number)
 
 			// The new block holds the log: its header proves nothing, and
 			// the slow vendors' votes serve it.
@@ -266,7 +299,7 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 		b := chain.Append(chainsim.KindMatching, func(f map[string]json.RawMessage) {
 			f["logsBloom"] = json.RawMessage(`"0x` + strings.Repeat("0", 512) + `"`)
 		})
-		head()
+		r.awaitHeld(t, b.Number)
 		before := proved()
 		got, took := getLogs(map[string]interface{}{"blockHash": b.Hash.Hex(), "address": chainsim.Addrs[0].Hex(), "topics": []interface{}{chainsim.Topics[1].Hex()}})
 		assert.Contains(t, string(got), b.Hash.Hex(), "the slow vendors' logs are served")
@@ -324,9 +357,7 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 			vendors["a"].Update(func(f *chainsim.Faults) { f.SlowReceipts = 0 })
 			vendors["b"].Update(func(f *chainsim.Faults) { f.SlowReceipts = 2 * slow })
 		})
-		chain.Plan(chainsim.KindEmpty)
-		n := head()
-		require.Equal(t, chainsim.KindEmpty, chain.CanonAt(n).Kind(), "block %d", n)
+		n := r.mint(t, chainsim.KindEmpty)[0].Number
 		got, took := getLogs(rng(n, n, chainsim.Addrs[0].Hex(), nil))
 		assert.Equal(t, "[]", string(got))
 		assert.GreaterOrEqual(t, took, slow, "vendor b's proven empty waited for vendor a or c")
@@ -350,9 +381,7 @@ func TestConsensusLogs_EmptyBlockUnprovenWaitsForSecondVote(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newLogsProofRig(t, tc.chainID, tc.observeOnly)
-			r.chain.Plan(chainsim.KindEmpty)
-			n := r.head(t)
-			require.Equal(t, chainsim.KindEmpty, r.chain.CanonAt(n).Kind(), "block %d", n)
+			n := r.mint(t, chainsim.KindEmpty)[0].Number
 			before := r.proved()
 			got, took := r.getLogs(t, logsProofRange(n, n, chainsim.Addrs[0].Hex(), &chainsim.Topics[1]))
 			assert.Equal(t, "[]", string(got))

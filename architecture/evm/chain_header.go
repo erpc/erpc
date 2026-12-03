@@ -37,10 +37,10 @@ type chainHeader struct {
 	emptyTxs bool
 
 	// verified: a registered header format reproduces the hash, from this
-	// copy or another held copy of it; fieldsCommitted: that format's hash
-	// commits the content fields (integrity.FormatCommitsFields); encodable:
-	// the chain's format encodes this copy (integrity.VerifyBlockHash). Set
-	// once by verify.
+	// copy or another held copy of it; fieldsCommitted: this copy
+	// reproduced it and that format's hash commits the content fields
+	// (integrity.FormatCommitsFields); encodable: the chain's format
+	// encodes this copy (integrity.VerifyBlockHash). Set once by verify.
 	verifyOnce      sync.Once
 	verified        atomic.Bool
 	fieldsCommitted atomic.Bool
