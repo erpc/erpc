@@ -998,6 +998,20 @@ var (
 		Help:      "Total vendor credit units accrued by upstream attempts, per (project, network, upstream, vendor, method, finality). Vendor-owned units, not money; not comparable across vendors.",
 	}, []string{"project", "network", "upstream", "vendor", "category", "finality"})
 
+	// Policies read the same two values as `u.creditRemaining` and
+	// `u.creditPace`; a series is absent exactly when those fields are.
+	MetricUpstreamCreditRemaining = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_remaining",
+		Help:      "Credits left in the vendor account behind the upstream's creditAllowance this billing period: allowance minus account-wide credits used. Negative once the account is past its allowance. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
+
+	MetricUpstreamCreditPace = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "upstream_credit_pace",
+		Help:      "Account-wide credits used this billing period over the creditAllowance pro-rated to now: 1.0 is on track to use exactly the allowance, above 1.0 is ahead of it. Absent without an allowance or a usage reading fresher than 30 minutes.",
+	}, []string{"project", "vendor", "network", "upstream"})
+
 	// Vendor requests saved by packing = sum(outcome="packed") - count(batch_size).
 	MetricUpstreamMulticall3CallsTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
@@ -1471,6 +1485,15 @@ var (
 		Namespace: "erpc",
 		Name:      "network_request_duration_seconds",
 		Help:      "Duration of requests for a network.",
+	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
+
+	// The labels and buckets match network_request_duration_seconds so the two
+	// compare series by series: the gap between them is time spent on earlier
+	// failed tries, retries and eRPC itself.
+	MetricNetworkAnswerDuration = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "network_answer_duration_seconds",
+		Help:      "Duration of the upstream try that answered a successful network request, from its send to its response; excludes earlier failed tries, and answers no upstream sent (cache hits, multiplexed copies).",
 	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
 
 	// Per-request integrity latency overhead — the time a request waited on
