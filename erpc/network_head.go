@@ -366,20 +366,27 @@ func (n *Network) startHeads() {
 	})
 }
 
-// watchHeadCounters makes every move of ups's head counters, by a poll, a
-// push or another instance, and every change of its chain-identity cordon,
-// which moves it in or out of the ceiling and the voters, mark its lanes
-// dirty (spec §6.4); a move of its latest counter also wakes its lanes'
-// trackers, whose Firm reads it (§6.5), and a cordon change makes every
-// tracker read its voters again. An SVM upstream's poller gets the
-// network's read demand instead. The registry calls it once per upstream
-// as it joins the network, which is itself a change of the voters.
-func (n *Network) watchHeadCounters(ups *upstream.Upstream) {
+// upstreamJoined binds ups's state poller to the network's poll demand
+// (spec §6.8), a shadow upstream's too: its polls cost as much. For a
+// regular upstream it then makes every move of its head counters, by a
+// poll, a push or another instance, and every change of its chain-identity
+// cordon, which moves it in or out of the ceiling and the voters, mark its
+// lanes dirty (spec §6.4); a move of its latest counter also wakes its
+// lanes' trackers, whose Firm reads it (§6.5), and a cordon change makes
+// every tracker read its voters again. A shadow upstream never votes. The
+// registry calls it once per upstream as it joins the network, which is
+// itself a change of the voters.
+func (n *Network) upstreamJoined(ups *upstream.Upstream) {
 	if p, ok := ups.SvmStatePoller().(*svm.SvmStatePoller); ok && !p.IsObjectNull() {
 		p.BindDemand(n.pollDemand)
 	}
 	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
 		p.BindDemand(n.pollDemand)
+	}
+	if ups.Config().IsShadow() {
+		return
+	}
+	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
 		p.OnLatestBlock(func(int64) {
 			n.headMoved(ups)
 			evm.HoldersMoved(n, ups)

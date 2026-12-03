@@ -211,7 +211,7 @@ func NewNetwork(
 	network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollWoke, network.pollQuiet)
 	telemetry.MetricNetworkPollDemand.WithLabelValues(projectId, network.Label()).Set(0)
 	if upstreamsRegistry != nil {
-		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.watchHeadCounters)
+		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.upstreamJoined)
 	}
 
 	if nwCfg.Architecture == "" {
