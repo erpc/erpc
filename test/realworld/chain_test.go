@@ -983,7 +983,8 @@ func c21() spec {
 				return m
 			}
 			// counts are pod's poll counters by "name upstream", nil when
-			// the scrape fails.
+			// the scrape fails or a counter has no series: an absent
+			// series would read as a flat 0.
 			counts := func(pod int) map[string]float64 {
 				ss, err := s.h.pods[pod].scrape()
 				if err != nil {
@@ -993,7 +994,10 @@ func c21() spec {
 				for _, name := range c21Counters {
 					for _, v := range c21Vendors {
 						up := s.upstream(v.key)
-						n, _ := sumOf(ss, name, match(map[string]string{"upstream": up}))
+						n, found := sumOf(ss, name, match(map[string]string{"upstream": up}))
+						if !found {
+							return nil
+						}
 						out[name+" "+up] = n
 					}
 				}
@@ -1072,7 +1076,9 @@ func c21() spec {
 			gauges := 0
 			for time.Now().Before(t0.Add(c21Quiet)) {
 				ss, err := s.h.pods[0].scrape()
-				if err == nil {
+				if err != nil {
+					s.violate(s.name, "pod-1: scrape %s into the quiet spell: %v", time.Since(quietAt).Round(time.Second), err)
+				} else {
 					gauges++
 					for _, g := range []struct {
 						name   string
@@ -1083,7 +1089,10 @@ func c21() spec {
 						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "latest"}},
 						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "finalized"}},
 					} {
-						if v, _ := sumOf(ss, g.name, match(g.labels)); v != 0 {
+						switch v, found := sumOf(ss, g.name, match(g.labels)); {
+						case !found:
+							s.violate(s.name, "pod-1: %s%v has no series %s into the quiet spell, not 0", g.name, g.labels, time.Since(quietAt).Round(time.Second))
+						case v != 0:
 							s.violate(s.name, "pod-1: %s%v is %v %s into the quiet spell, not 0", g.name, g.labels, v, time.Since(quietAt).Round(time.Second))
 						}
 					}
@@ -1091,12 +1100,18 @@ func c21() spec {
 				time.Sleep(c21Sample)
 			}
 			spell1 := counts(0)
+			if spell0 == nil || spell1 == nil {
+				s.violate(s.name, "pod-1: poll counters not scraped around the quiet spell: %v, %v", spell0, spell1)
+			}
 			for k, v := range spell1 {
 				if d := v - spell0[k]; d != 0 {
 					s.violate(s.name, "pod-1: %s moved %v in the quiet spell (%s)", k, d, time.Since(quietAt).Round(time.Second))
 				}
 			}
 			s.logf("pod-1: quiet spell of %s: %d gauge scrapes, poll counters flat at %v", time.Since(quietAt).Round(time.Second), gauges, spell1)
+			if gauges == 0 {
+				s.violate(s.name, "pod-1: no scrape in the quiet spell")
+			}
 
 			// The wake: one eth_blockNumber, then eth_getBlockByNumber(latest)
 			// every c21TagEvery for c21Woken.
@@ -1176,7 +1191,7 @@ func c21() spec {
 			// The client-less pod fetches nothing after its boot poll.
 			idle1 := counts(1)
 			if idle0 == nil || idle1 == nil {
-				s.violate(s.name, "pod-2: scrape failed")
+				s.violate(s.name, "pod-2: poll counters not scraped: %v, %v", idle0, idle1)
 			} else if total(idle1) != total(idle0) {
 				s.violate(s.name, "pod-2: poll counters moved with no client: %v -> %v", idle0, idle1)
 			}
