@@ -521,19 +521,11 @@ func (c *Chain) tick(missed bool) {
 	for f := range c.forks {
 		f.tip = c.mintLocked(f.tip, f.tip.Number+1, c.timeAtLocked(f.tip.Number+1), true)
 	}
-	// Each vendor that serves the new block later refreshes once it does.
-	delays := map[time.Duration]bool{}
-	for _, v := range c.vendors {
-		if v.faults.HeadDelay > 0 || v.faults.HeadJitter > 0 {
-			delays[v.serveDelayLocked(c.tipLocked())] = true
-		}
-	}
+	delays := c.serveDelaysLocked()
 	c.mu.Unlock()
 	writePushes(pushes)
 	c.refresh()
-	for d := range delays {
-		time.AfterFunc(d, c.refresh)
-	}
+	c.refreshAfter(delays)
 	if missed {
 		c.missed.Add(1)
 	}
@@ -546,7 +538,7 @@ func (c *Chain) tick(missed bool) {
 }
 
 // Burst mints n canonical blocks spread evenly over d, halted or not;
-// vendors follow each at once.
+// vendors follow each at once, or once they serve it (HeadDelay).
 func (c *Chain) Burst(n int, d time.Duration) {
 	for i := range n {
 		if i > 0 {
@@ -554,9 +546,31 @@ func (c *Chain) Burst(n int, d time.Duration) {
 		}
 		c.mu.Lock()
 		pushes := c.mintCanonLocked()
+		delays := c.serveDelaysLocked()
 		c.mu.Unlock()
 		writePushes(pushes)
 		c.refresh()
+		c.refreshAfter(delays)
+	}
+}
+
+// serveDelaysLocked are how long after the tip's mint each vendor that
+// serves it late (HeadDelay, HeadJitter) serves it.
+func (c *Chain) serveDelaysLocked() map[time.Duration]bool {
+	delays := map[time.Duration]bool{}
+	for _, v := range c.vendors {
+		if v.faults.HeadDelay > 0 || v.faults.HeadJitter > 0 {
+			delays[v.serveDelayLocked(c.tipLocked())] = true
+		}
+	}
+	return delays
+}
+
+// refreshAfter refreshes the vendors once per delay, so each vendor that
+// serves the new tip late follows it once it does.
+func (c *Chain) refreshAfter(delays map[time.Duration]bool) {
+	for d := range delays {
+		time.AfterFunc(d, c.refresh)
 	}
 }
 

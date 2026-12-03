@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
 	"github.com/erpc/erpc/util"
@@ -23,12 +25,15 @@ import (
 )
 
 // BSC's shape: eth_getLogs votes 2-of-3 with a 50 ms empty cap, one vendor
-// fast and two slow. A lone empty vote that the held headers prove (spec
-// §6.4 logs gate, consensus proof) ends the round at once; one they do not
-// prove waits for a second vote, which serves the logs the fast vendor's
-// log index missed. Through a reorg the proof follows the block the request
-// names: a dropped block's hash by its own header, its height by the new
-// block there.
+// fast and two slow, and a quota: one of vendors a and c (tag `checked`)
+// must agree; c, the faster slow vendor, casts the second vote. A lone empty
+// vote that the held headers prove (spec §6.4 logs gate, consensus proof)
+// ends the round at once; one they do not prove waits for a second vote,
+// which serves the logs the fast vendor's log index missed. Only a header
+// whose hash recomputes, at a height the view confirms, proves; through a
+// reorg the proof follows the block the request names: a dropped block's
+// hash by its own header, its height by the new block there. A proven vote
+// outside the quota still waits for the quota.
 func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 	const (
 		bt       = 450 * time.Millisecond
@@ -37,15 +42,23 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 	)
 	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: bt, Seed: 29, History: 20})
 	t.Cleanup(chain.Close)
-	faults := map[string]chainsim.Faults{"a": {}, "b": {SlowReceipts: slow}, "c": {SlowReceipts: slow}}
+	faults := map[string]chainsim.Faults{"a": {}, "b": {SlowReceipts: 2 * slow}, "c": {SlowReceipts: slow}}
 	vendors := map[string]*chainsim.Vendor{}
 	var ups []*common.UpstreamConfig
 	for _, id := range []string{"a", "b", "c"} {
 		v, err := chain.AddVendor(id, "vendor-"+id, false)
 		require.NoError(t, err)
 		v.SetFaults(faults[id])
+		up := sourceUpstream(v.ID, v.URL(), common.SubscriptionSourceAlways)
+		// A full poll each block: on a halted chain no block clock turn
+		// re-asks a vendor that serves the tip late (HeadDelay).
+		up.Evm.StatePollerInterval = common.Duration(bt)
+		up.VendorName = v.Name // three vendors: one alone meets no evidence quorum
+		if id != "b" {
+			up.Tags = []string{"checked"}
+		}
+		ups = append(ups, up)
 		vendors[id] = v
-		ups = append(ups, sourceUpstream(v.ID, v.URL(), common.SubscriptionSourceAlways))
 	}
 	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
 		nw.Integrity = &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
@@ -61,6 +74,7 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 				LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
 				MaxWaitOnResult:         common.NewStaticDuration(emptyCap),
 				MaxWaitOnEmpty:          common.NewStaticDuration(emptyCap),
+				RequiredParticipants:    []*common.ConsensusRequiredParticipant{{Tag: "checked", MinAgreement: 1}},
 			},
 		}}
 	}, ups...)
@@ -203,5 +217,79 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 			assert.Equal(t, "[]", string(got), "dropped block %d by hash", d.Number)
 			assert.Less(t, took, emptyCap, "dropped block %d by hash is proven", d.Number)
 		}
+	})
+
+	t.Run("a header whose hash does not recompute proves nothing", func(t *testing.T) {
+		vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = time.Minute })
+		t.Cleanup(func() { vendors["a"].Update(func(f *chainsim.Faults) { f.LogsLag = 0 }) })
+		// Every vendor serves the block's header with a zero logsBloom: its
+		// hash is the true header's, so the bloom is not the block's.
+		b := chain.Append(chainsim.KindMatching, func(f map[string]json.RawMessage) {
+			f["logsBloom"] = json.RawMessage(`"0x` + strings.Repeat("0", 512) + `"`)
+		})
+		head()
+		before := proved()
+		got, took := getLogs(map[string]interface{}{"blockHash": b.Hash.Hex(), "address": chainsim.Addrs[0].Hex(), "topics": []interface{}{chainsim.Topics[1].Hex()}})
+		assert.Contains(t, string(got), b.Hash.Hex(), "the slow vendors' logs are served")
+		assert.GreaterOrEqual(t, took, slow, "the lone empty waited for a second vote")
+		assert.Equal(t, before, proved())
+	})
+
+	t.Run("a head pin one vendor backs proves nothing", func(t *testing.T) {
+		// b and c serve block n only after the first call's miss retry,
+		// which waits up to W for a holder, has ended.
+		late := 3*bt + health.FreshnessWindow(bt) + 2*time.Second
+		for _, id := range []string{"b", "c"} {
+			vendors[id].Update(func(f *chainsim.Faults) { f.HeadDelay = late })
+		}
+		t.Cleanup(func() {
+			for _, id := range []string{"b", "c"} {
+				vendors[id].Update(func(f *chainsim.Faults) { f.HeadDelay = 0 })
+			}
+		})
+		chain.Halt(true)
+		t.Cleanup(func() { chain.Halt(false) })
+		chain.Plan(chainsim.KindEmpty)
+		chain.Burst(1, 0)
+		n := chain.Tip().Number
+		time.Sleep(3 * bt) // vendor a alone serves block n
+		before := proved()
+		// The round may end on a's vote or in a dispute; never on the proof.
+		call("eth_getLogs", rng(n, n, foreign, nil))
+		assert.Equal(t, before, proved(), "block %d has one vote", n)
+
+		// Vendors b and c serve block n too, once eRPC's evidence shows it:
+		// before that the round skips them and a's lone vote wins as a low
+		// participant count, unproven.
+		require.Eventually(t, func() bool {
+			held := 0
+			for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), nw.networkId) {
+				if nw.holdsBlock(u, int64(n)) {
+					held++
+				}
+			}
+			return held == len(vendors)
+		}, 2*late, 20*time.Millisecond, "vendors b and c hold block %d", n)
+		before = proved()
+		got, took := getLogs(rng(n, n, foreign, nil))
+		assert.Equal(t, "[]", string(got))
+		assert.Less(t, took, emptyCap, "block %d has three votes", n)
+		assert.Greater(t, proved(), before)
+	})
+
+	t.Run("a proven empty vote outside the quota waits for the quota", func(t *testing.T) {
+		// Vendor b, which no quota counts, answers first; vendor a is slow.
+		vendors["a"].Update(func(f *chainsim.Faults) { f.SlowReceipts = slow })
+		vendors["b"].Update(func(f *chainsim.Faults) { f.SlowReceipts = 0 })
+		t.Cleanup(func() {
+			vendors["a"].Update(func(f *chainsim.Faults) { f.SlowReceipts = 0 })
+			vendors["b"].Update(func(f *chainsim.Faults) { f.SlowReceipts = 2 * slow })
+		})
+		chain.Plan(chainsim.KindEmpty)
+		n := head()
+		require.Equal(t, chainsim.KindEmpty, chain.CanonAt(n).Kind(), "block %d", n)
+		got, took := getLogs(rng(n, n, chainsim.Addrs[0].Hex(), nil))
+		assert.Equal(t, "[]", string(got))
+		assert.GreaterOrEqual(t, took, slow, "vendor b's proven empty waited for vendor a or c")
 	})
 }

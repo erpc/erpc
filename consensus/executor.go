@@ -653,7 +653,7 @@ func (e *executor) runAnalyzer(
 		// under preferLargerResponses would dispute a lone empty vote.
 		if !shortCircuited && e.provesLoneEmpty(originalReq, analysis) {
 			emptyProven = true
-			winner = e.enforceWinnerComposition(ctx, lg, analysis, &slotResult{Result: analysis.getBestEmpty().LargestResult})
+			winner = &slotResult{Result: analysis.getBestEmpty().LargestResult}
 			if !e.config.fireAndForget {
 				cancelAttempts()
 			}
@@ -1006,10 +1006,16 @@ func (e *executor) holdsLoneEmpty(analysis *consensusAnalysis) bool {
 }
 
 // provesLoneEmpty reports whether a round may end on its lone empty vote
-// now (holdsLoneEmpty): req's network proves the empty answer from the
-// block headers it holds (common.ProvesEmpty), so no vote can overturn it.
+// now (holdsLoneEmpty): the vote meets every requiredParticipants quota
+// alone, and req's network proves the empty answer from the block headers
+// it holds (common.ProvesEmpty), so no vote can overturn it. A quota the
+// vote misses waits for its tagged upstreams: the proof stands in for
+// votes, not for the operator's choice of who must agree.
 func (e *executor) provesLoneEmpty(req *common.NormalizedRequest, analysis *consensusAnalysis) bool {
 	if !e.holdsLoneEmpty(analysis) || req == nil {
+		return false
+	}
+	if !resultsSatisfyAgreementQuotas(analysis.getBestEmpty().Results, e.config.requiredParticipants) {
 		return false
 	}
 	n := req.Network()

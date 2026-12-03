@@ -3999,11 +3999,13 @@ func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilt
 }
 
 // LogsProven reports whether the held headers prove that no log of f lies
-// in [from, to], at any age: every block of the range up to the head is
-// pinned and proves no log matches (provesNoLogs). Unlike LogsMayExist it
-// trusts no upstream's log index, so an old block is judged like a new
-// one, and a range that reaches below the pins or above the head is not
-// proved. Held data only, as LogsMayExist.
+// in [from, to], at any age: every block of the range up to the head is a
+// pin the view confirms (pinBacking.confirms: q votes, the vendors'
+// evidence quorum, undisputed), so the number names that block and no
+// branch a vendor may yet serve, and its header proves no log matches
+// (provesEmpty). Unlike LogsMayExist it trusts no upstream's log index, so
+// an old block is judged like a new one, and a range that reaches below
+// the pins or above the head is not proved. It never waits on a fetch.
 func (t *ChainTracker) LogsProven(f *logfilter.LogsFilter, from, to int64) bool {
 	s := t.state.Load()
 	if len(s.pins) == 0 || from > to || from < int64(s.base) || to > int64(s.head().number) {
@@ -4018,7 +4020,7 @@ func (t *ChainTracker) LogsProven(f *logfilter.LogsFilter, from, to int64) bool 
 		return false
 	}
 	for _, p := range s.pins[lo : hi+1] {
-		if !t.provesNoLogs(p, f.MayMatch) {
+		if !s.backing.confirms(p.number) || !t.provesEmpty(p, f.MayMatch) {
 			return false
 		}
 	}
@@ -4026,15 +4028,26 @@ func (t *ChainTracker) LogsProven(f *logfilter.LogsFilter, from, to int64) bool 
 }
 
 // LogsProvenAt is LogsProven for a filter by block hash: a held header
-// (pinned or not, HeaderByHash) proves no log of f matches. A hash no
-// tracker holds is not proved; nothing is fetched.
+// (pinned or not, HeaderByHash) proves no log of f matches (provesEmpty).
+// The hash names one block on any branch, so no vote backs it. A hash no
+// tracker holds is not proved; it never waits on a fetch.
 func (t *ChainTracker) LogsProvenAt(f *logfilter.LogsFilter, hash string) bool {
 	key, ok := hashKey(hash)
 	if !ok {
 		return false
 	}
 	h, ok := t.held.Load(key)
-	return ok && t.provesNoLogs(h.(*chainHeader), f.MayMatch)
+	return ok && t.provesEmpty(h.(*chainHeader), f.MayMatch)
+}
+
+// provesEmpty is the logs gate's test of h (provesNoLogs) for a verdict
+// that stands in for votes: only a header whose hash recomputes counts, as
+// the bloom and gasUsed of any other need not be the block's. As in the
+// gate, a verdict bloom trust decides makes a trust check due: at most one
+// block's receipts a minute (bloomTrustCheck), in the background. Under
+// consensus no other read earns that trust, as the gate judges no vote.
+func (t *ChainTracker) provesEmpty(h *chainHeader, may func([]byte) bool) bool {
+	return h.hashRecomputes() && t.provesNoLogs(h, may)
 }
 
 // settled reports whether h, as a pin, reached the view head w or more
