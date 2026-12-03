@@ -739,7 +739,8 @@ func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.Norm
 
 // LatestSlot, FinalizedSlot and ShredInsertSlot read 0 (unknown, which every
 // caller fails open on) once nothing observed the upstream within
-// viewFreshness: the poller does not probe while its network is idle, and
+// viewFreshness, or when the view is the one the last quiet spell left (due
+// before the wake): the poller does not probe while its network is idle, and
 // guards sized for one debounce of staleness must not judge the first
 // request after an idle spell against the slots it left behind.
 func (e *SvmStatePoller) LatestSlot() int64 {
@@ -769,6 +770,11 @@ func (e *SvmStatePoller) viewFreshness() time.Duration {
 func (e *SvmStatePoller) fresh(c data.CounterInt64SharedVariable) int64 {
 	v, at := c.Reported()
 	if time.Since(at) > e.viewFreshness() {
+		return 0
+	}
+	// A woken poll's slow or failed probe leaves its view as the spell left
+	// it, younger than viewFreshness after a short spell.
+	if d := e.demand.Load(); d != nil && d.SpellLeft(at.Add(time.Duration(e.debounceInterval.Load()))) {
 		return 0
 	}
 	return v

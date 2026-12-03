@@ -1201,41 +1201,74 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 		Persist().
 		Filter(func(r *http.Request) bool { return r.URL.Host == host2 && rpc2Dead.Load() }).
 		ReplyError(errors.New("connection refused"))
-	// Every poll that sends sends one getMaxShredInsertSlot, so its sends are
-	// the vendor's poll count. Registered first, so it answers before the
-	// poller mocks.
+	// stage picks the chain the vendors show: phases 1-4 see stage 0, and
+	// phase 5 moves it on across its quiet spell. rpc1's shred-insert slot,
+	// processed slot and getBalance context slot are the stage's processed
+	// slot; rpc2 answers getMaxShredInsertSlot and getBalance alike.
+	var stage atomic.Int32
+	stages := []struct{ processed, finalized int64 }{{1000, 990}, {1005, 1003}, {1015, 1010}}
+	// Every poll that sends sends one getMaxShredInsertSlot, so rpc1's sends
+	// are the vendor's poll count.
 	var mu sync.Mutex
 	var polls []time.Time
-	gock.New("http://" + host).
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), "getMaxShredInsertSlot") {
-				return false
-			}
-			mu.Lock()
-			polls = append(polls, time.Now())
-			mu.Unlock()
-			return true
-		}).
-		Reply(200).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
-	// Registered before the poller mocks, so they answer first: rpc1's
-	// processed slot lands slotDelay after its probe, and rpc2 answers every
-	// slot probe at once with no slot, proof of liveness but no view.
-	gock.New("http://" + host).
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			body := util.SafeReadBody(r)
-			return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, "processed")
-		}).
-		Reply(200).
-		Delay(slotDelay).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
 	// While slowFinalized is set, rpc1's finalized slot lands W after its
 	// probe: a read the wake holds waits for the processed slot only.
 	var slowFinalized atomic.Bool
+	// Registered before the poller mocks, so they answer first.
+	for s, c := range stages {
+		staged := func(r *http.Request, h string, in ...string) bool {
+			if r.URL.Host != h || stage.Load() != int32(s) {
+				return false
+			}
+			body := util.SafeReadBody(r)
+			for _, part := range in {
+				if !strings.Contains(body, part) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, h := range []string{host, host2} {
+			gock.New("http://" + h).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if !staged(r, h, `"method":"getMaxShredInsertSlot"`) {
+						return false
+					}
+					if h == host {
+						mu.Lock()
+						polls = append(polls, time.Now())
+						mu.Unlock()
+					}
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, c.processed)))
+			gock.New("http://" + h).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return staged(r, h, `"method":"getBalance"`) }).
+				Reply(200).
+				JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":%d},"value":42}}`, c.processed)))
+		}
+		// rpc1's processed slot lands slotDelay after its probe.
+		gock.New("http://" + host).
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool { return staged(r, host, `"method":"getSlot"`, "processed") }).
+			Reply(200).
+			Delay(slotDelay).
+			JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, c.processed)))
+		gock.New("http://" + host).
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return !slowFinalized.Load() && staged(r, host, `"method":"getSlot"`, "finalized")
+			}).
+			Reply(200).
+			JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, c.finalized)))
+	}
 	gock.New("http://" + host).
 		Post("").
 		Persist().
@@ -1245,7 +1278,9 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 		}).
 		Reply(200).
 		Delay(w).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":990}`))
+		JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, stages[2].finalized)))
+	// rpc2 answers every slot probe at once with no slot: proof of liveness
+	// but no view.
 	gock.New("http://" + host2).
 		Post("").
 		Persist().
@@ -1256,14 +1291,6 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"busy"}`))
 	for _, h := range []string{host, host2} {
 		util.SetupMocksForSvmStatePoller(h, 1000, 990)
-		gock.New("http://" + h).
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				return r.URL.Host == h && strings.Contains(util.SafeReadBody(r), `"method":"getBalance"`)
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":42}}`))
 	}
 	pollsSince := func(from time.Time) []time.Time {
 		mu.Lock()
@@ -1289,20 +1316,29 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 			Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host), svmUpstreamConfig("rpc2", host2)},
 		}
 	}
-	// getBalance returns the pod's answer, or the error, for the test
-	// goroutine to check: reads also run from other goroutines.
-	getBalance := func(url string) string {
-		resp, err := client.Post(url, "application/json",
-			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["11111111111111111111111111111111"]}`))
+	const balance = `{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["11111111111111111111111111111111"]}`
+	// rpc returns the pod's answer to body, or the error, for the test
+	// goroutine to check: reads also run from other goroutines. ctx ends
+	// the request.
+	rpc := func(ctx context.Context, url, body string) string {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+		if err != nil {
+			return err.Error()
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
 		if err != nil {
 			return err.Error()
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
+		answer, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return err.Error()
 		}
-		return string(body)
+		return string(answer)
+	}
+	getBalance := func(url string) string {
+		return rpc(t.Context(), url, balance)
 	}
 
 	booted := time.Now()
@@ -1367,14 +1403,29 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 	time.Sleep(4 * tick)
 	require.Empty(t, pollsSince(quietFrom), "a pod polled a cooldown after the last client")
 
-	// 5. A read on one pod ends its next quiet spell the same way. It waits
-	// for rpc1's processed slot, not for rpc1's finalized probe, slow this
-	// time: the processed report alone ends the wake's wait.
+	// 5. The chain moves on across a short quiet spell, and a finalized
+	// getBlock on one pod ends it the same way. A read at stage 1 leaves
+	// rpc1's root at 1005; the read at stage 2 comes W/2 past that root's
+	// due time, so the root is overdue at the wake yet younger than
+	// debounce + W. The read waits for rpc1's processed slot, not for
+	// rpc1's finalized probe, slow this time: the processed report alone
+	// ends the wake's wait. The overdue root bounds no read: block 1012,
+	// 7 slots past it and more than the guard's margin of 5, reaches rpc1.
+	stage.Store(1)
+	sent = time.Now()
+	require.Contains(t, getBalance(pod2+"?use-upstream=rpc1"), `"value":42`)
+	time.Sleep(time.Until(sent.Add(slotDelay + debounce + w/2)))
+	getBlock := svmCountedMock(host, "getBlock", 0, 200,
+		`{"jsonrpc":"2.0","id":1,"result":{"blockhash":"b","previousBlockhash":"a","parentSlot":1011,"transactions":[]}}`)
+	stage.Store(2)
 	slowFinalized.Store(true)
 	sent = time.Now()
-	require.Contains(t, getBalance(pod2), `"value":42`)
+	block := rpc(t.Context(), pod2+"?use-upstream=rpc1",
+		`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1012,{"commitment":"finalized","maxSupportedTransactionVersion":0}]}`)
 	tookOne := time.Since(sent)
 	slowFinalized.Store(false)
+	require.Contains(t, block, `"parentSlot":1011`, "the root the spell left rejected a block past it")
+	require.Positive(t, getBlock.Load(), "the read must reach rpc1")
 	woke = pollsSince(sent)
 	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
 	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")

@@ -31,6 +31,9 @@ type PollDemand struct {
 	spell atomic.Bool
 	woken atomic.Pointer[chan struct{}]
 	fresh atomic.Pointer[freshGate]
+	// spellEnd is the gate of the last wake that ended a quiet spell, kept
+	// after the gate opens: SpellLeft reads it.
+	spellEnd atomic.Pointer[freshGate]
 
 	onWake  func(spell bool)
 	onQuiet func()
@@ -43,6 +46,13 @@ type PollDemand struct {
 type freshGate struct {
 	ch chan struct{}
 	at time.Time
+}
+
+// left reports whether a view whose next poll is due at due is the view
+// the spell this gate ended left: due before the wake. Shared counters
+// date reports in milliseconds, so it compares at that grain.
+func (g *freshGate) left(due time.Time) bool {
+	return due.UnixMilli() < g.at.UnixMilli()
 }
 
 // NewPollDemand returns a demand without demand: active false, so the
@@ -133,7 +143,9 @@ func (d *PollDemand) wake() {
 func (d *PollDemand) wakeLocked() {
 	sp := d.spell.Swap(false)
 	if sp {
-		d.fresh.Store(&freshGate{ch: make(chan struct{}), at: time.Now()})
+		g := &freshGate{ch: make(chan struct{}), at: time.Now()}
+		d.spellEnd.Store(g)
+		d.fresh.Store(g)
 	}
 	if d.onWake != nil {
 		d.onWake(sp)
@@ -162,13 +174,20 @@ func (d *PollDemand) Woken() <-chan struct{} {
 // none.
 func (d *PollDemand) Refreshed(due time.Time) {
 	g := d.fresh.Load()
-	// Shared counters date reports in milliseconds: compare at that grain.
-	if g == nil || due.UnixMilli() < g.at.UnixMilli() {
+	if g == nil || g.left(due) {
 		return
 	}
 	if d.fresh.CompareAndSwap(g, nil) {
 		close(g.ch)
 	}
+}
+
+// SpellLeft reports whether a view whose next poll is due at due is the
+// view the last quiet spell left: due before the wake that ended it. That
+// view bounds no read, however fresh, until a poll answers it again.
+func (d *PollDemand) SpellLeft(due time.Time) bool {
+	g := d.spellEnd.Load()
+	return g != nil && g.left(due)
 }
 
 // WaitFresh waits, after the wake that ended a quiet spell, for the first
