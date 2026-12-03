@@ -323,32 +323,26 @@ func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
 // after which the next tick is a full interval later. ok is false once
 // appCtx ended.
 func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration) (ok, paid bool) {
-	owed := false
+	// woken is set while a tick is owed: the wake that pays it closes it.
+	var woken <-chan struct{}
 	for {
-		d := e.demand.Load()
-		var woken <-chan struct{}
-		if d != nil {
-			woken = d.Woken()
-		}
 		select {
 		case <-e.appCtx.Done():
 			return false, false
 		case <-ticker.C:
 			// The network binds demand after the loop starts (the
 			// upstream bootstraps before it joins): read it at the tick.
-			if d = e.demand.Load(); d == nil || d.Tick(time.Now()) {
+			d := e.demand.Load()
+			if d == nil || d.Tick(time.Now()) {
 				return true, false
 			}
-			owed = true
-			// A wake between Tick and the next Woken read closes a channel
-			// this loop no longer selects on: Active tells it.
+			// Woken before Active: a wake latches active before it closes
+			// Woken, so a wake that Active misses closes woken.
+			woken = d.Woken()
 			if !d.Active() {
 				continue
 			}
 		case <-woken:
-			if !owed {
-				continue
-			}
 		}
 		ticker.Reset(interval)
 		return true, true

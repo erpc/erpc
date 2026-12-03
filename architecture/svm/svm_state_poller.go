@@ -356,13 +356,10 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 	defer e.loopsRunning.Add(-1)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	warm, owed := true, false
+	warm := true
+	// woken is set while a tick is owed: the wake that pays it closes it.
+	var woken <-chan struct{}
 	for {
-		d := e.demand.Load()
-		var woken <-chan struct{}
-		if d != nil {
-			woken = d.Woken()
-		}
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down svm state poller due to app context interruption")
@@ -370,21 +367,17 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 		case <-ticker.C:
 			// The network binds demand after the loop starts (the
 			// upstream bootstraps before it joins): read it at the tick.
-			d = e.demand.Load()
-			// A wake between Tick and the next Woken read closes a channel
-			// this loop no longer selects on: Active tells it.
-			if !warm && d != nil && !d.Tick(time.Now()) {
-				owed = true
+			if d := e.demand.Load(); !warm && d != nil && !d.Tick(time.Now()) {
+				// Woken before Active: a wake latches active before it
+				// closes Woken, so a wake that Active misses closes woken.
+				woken = d.Woken()
 				if !d.Active() {
 					continue
 				}
 			}
 		case <-woken:
-			if !owed {
-				continue
-			}
 		}
-		warm, owed = false, false
+		warm, woken = false, nil
 		func() {
 			defer e.recoverPanic("loop")
 			nctx, cancel := context.WithTimeout(e.appCtx, 15*time.Second)
@@ -395,7 +388,7 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 					e.logger.Warn().Err(err).Msg("svm state poll failed")
 				}
 			}
-			if answered && d != nil {
+			if d := e.demand.Load(); answered && d != nil {
 				d.Answered()
 			}
 		}()
