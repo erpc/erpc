@@ -129,6 +129,11 @@ func GenerateValidationReport(ctx context.Context, cfg *common.Config) *Validati
 		Notices:  []string{},
 	}
 
+	// eRPC still starts on an unreadable level (at error level), so only validate can stop the deploy.
+	if _, err := zerolog.ParseLevel(cfg.LogLevel); err != nil {
+		report.Errors = append(report.Errors, "logLevel is not a valid level; use trace, debug, info, warn, error, fatal, panic or disabled")
+	}
+
 	// Build resources tree and totals
 	tree := ValidationResourcesTree{
 		Projects:     make([]ProjectNode, 0, len(cfg.Projects)),

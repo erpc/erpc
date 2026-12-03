@@ -28,21 +28,15 @@ func Init(
 	//
 	// 1) Set the right log level depending on the configuration
 	//
+	// An unreadable level must never raise detail: request logs carry customer data.
+	// The raw value stays out of the log; `erpc validate` reports it.
 	level, err := zerolog.ParseLevel(cfg.LogLevel)
 	if err != nil {
-		logger.Warn().Msgf("invalid log level '%s', defaulting to 'debug': %s", cfg.LogLevel, err)
-		level = zerolog.DebugLevel
+		level = zerolog.ErrorLevel
+		logger = logger.Level(level)
+		logger.Error().Msg("invalid logLevel in config; logging at error level only")
 	} else {
 		logger = logger.Level(level)
-	}
-
-	if logger.GetLevel() <= zerolog.InfoLevel {
-		finalCfgJson, err := common.SonicCfg.Marshal(cfg)
-		if err != nil {
-			logger.Warn().Msgf("failed to marshal final configuration for tracing: %v", err)
-		} else {
-			logger.Info().RawJSON("config", finalCfgJson).Msg("")
-		}
 	}
 
 	//

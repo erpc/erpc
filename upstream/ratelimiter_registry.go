@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime/debug"
@@ -94,16 +95,17 @@ func (r *RateLimitersRegistry) connectRedisTask(ctx context.Context) (err error)
 	// Recover from panics in the envoyproxy/ratelimit library
 	defer func() {
 		if rec := recover(); rec != nil {
+			// The client library's panic text can hold the URI and its password, so nothing here carries it.
 			telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
 				"ratelimiter-redis-connect",
-				fmt.Sprintf("store:%s", r.cfg.Store.Redis.URI),
-				common.ErrorFingerprint(rec),
+				"store:redis",
+				"panic",
 			).Inc()
 			r.logger.Error().
-				Interface("panic", rec).
+				Str("panicType", fmt.Sprintf("%T", rec)).
 				Str("stack", string(debug.Stack())).
 				Msg("panic recovered during Redis rate limiter connection (rate limiting will fail-open)")
-			err = fmt.Errorf("panic during Redis connection: %v", rec)
+			err = errors.New("panic during Redis connection")
 		}
 	}()
 

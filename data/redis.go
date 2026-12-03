@@ -347,7 +347,7 @@ func (r *RedisConnector) Set(ctx context.Context, partitionKey, rangeKey string,
 	}
 
 	if err := r.client.Load().Set(ctx, key, value, duration).Err(); err != nil {
-		r.logger.Warn().Err(err).Str("key", key).Msg("failed to SET in Redis")
+		r.logger.Warn().Err(err).Msg("failed to SET in Redis")
 		r.markConnectionAsLostIfNecessary(err)
 		common.SetTraceSpanError(span, err)
 		return err
@@ -363,7 +363,7 @@ func (r *RedisConnector) Set(ctx context.Context, partitionKey, rangeKey string,
 			reverseKey := fmt.Sprintf("%s#%s#%s", redisReverseIndexPrefix, wildcardPartitionKey, rangeKey)
 			// Best-effort: log on error but do not fail the primary SET.
 			if err := r.client.Load().Set(ctx, reverseKey, partitionKey, duration).Err(); err != nil {
-				r.logger.Warn().Err(err).Str("key", reverseKey).Msg("failed to SET reverse index in Redis")
+				r.logger.Warn().Err(err).Msg("failed to SET reverse index in Redis")
 			}
 		}
 	}
@@ -442,7 +442,7 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	} else if err != nil {
-		r.logger.Warn().Err(err).Str("key", key).Msg("failed to GET in Redis")
+		r.logger.Warn().Err(err).Msg("failed to GET in Redis")
 		r.markConnectionAsLostIfNecessary(err)
 		common.SetTraceSpanError(span, err)
 		return nil, err
@@ -514,13 +514,13 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 		}
 		common.SetTraceSpanError(span, err)
 		if ctx.Err() != nil {
-			r.logger.Warn().Err(err).Str("key", lockKey).Msgf("failed to acquire lock; parent context cancelled or deadline exceeded: %v", ctx.Err())
+			r.logger.Warn().Err(err).Msgf("failed to acquire lock; parent context cancelled or deadline exceeded: %v", ctx.Err())
 			return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, ctx.Err())
 		}
 		if taken {
 			r.logger.Debug().Str("key", lockKey).Dur("wait", wait).Msg("lock still held by another instance")
 		} else {
-			r.logger.Warn().Err(err).Str("key", lockKey).Msg("failed to acquire lock")
+			r.logger.Warn().Err(err).Msg("failed to acquire lock")
 			r.markConnectionAsLostIfNecessary(err)
 		}
 		return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, err)
@@ -686,7 +686,7 @@ func (r *RedisConnector) Delete(ctx context.Context, partitionKey, rangeKey stri
 
 	// Delete main key
 	if err := r.client.Load().Del(ctx, key).Err(); err != nil {
-		r.logger.Warn().Err(err).Str("key", key).Msg("failed to DELETE in Redis")
+		r.logger.Warn().Err(err).Msg("failed to DELETE in Redis")
 		r.markConnectionAsLostIfNecessary(err)
 		common.SetTraceSpanError(span, err)
 		return err
@@ -699,7 +699,7 @@ func (r *RedisConnector) Delete(ctx context.Context, partitionKey, rangeKey stri
 			reverseKey := fmt.Sprintf("%s#%s#%s", redisReverseIndexPrefix, wildcardPartitionKey, rangeKey)
 			// Best-effort: log on error but do not fail the primary DELETE
 			if err := r.client.Load().Del(ctx, reverseKey).Err(); err != nil {
-				r.logger.Warn().Err(err).Str("key", reverseKey).Msg("failed to DELETE reverse index in Redis")
+				r.logger.Warn().Err(err).Msg("failed to DELETE reverse index in Redis")
 			}
 		}
 	}
@@ -773,7 +773,7 @@ func (r *RedisConnector) List(ctx context.Context, index string, limit int, pagi
 			continue // Key was deleted between SCAN and GET
 		}
 		if err != nil {
-			r.logger.Warn().Err(err).Str("key", keys[i]).Msg("failed to GET key value in Redis List")
+			r.logger.Warn().Err(err).Msg("failed to GET key value in Redis List")
 			continue
 		}
 

@@ -157,7 +157,7 @@ func NewHttpServer(
 			resolved := os.ExpandEnv(value)
 			if resolved != "" {
 				srv.resolvedResponseHeaders[key] = resolved
-				logger.Info().Str("header", key).Str("value", resolved).Msg("custom response header configured")
+				logger.Info().Str("header", key).Msg("custom response header configured")
 			} else {
 				logger.Debug().Str("header", key).Msg("custom response header skipped (empty value after env expansion)")
 			}
@@ -553,11 +553,7 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 		}
 
 		_, parseRequestsSpan := common.StartDetailSpan(httpCtx, "Http.ParseRequests")
-		if len(body) > 0 {
-			lg.Info().RawJSON("body", body).Msgf("received http request")
-		} else {
-			lg.Info().Msgf("received http request with empty body")
-		}
+		lg.Info().Int("bodyBytes", len(body)).Msg("received http request")
 
 		var requests []json.RawMessage
 		isBatch := len(body) > 0 && body[0] == '['
@@ -1967,11 +1963,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 		} else if errors.Is(err, context.DeadlineExceeded) {
 			logger.Debug().Err(err).Object("request", nq).Object("response", respMarshaler).Msg("forward request errored with deadline exceeded")
 		} else {
-			if e, ok := err.(common.StandardError); ok {
-				logger.Warn().Err(err).Object("request", nq).Object("response", respMarshaler).Dur("durationMs", time.Since(*startedAt)).Msgf("failed to forward request: %s", e.DeepestMessage())
-			} else {
-				logger.Warn().Err(err).Object("request", nq).Object("response", respMarshaler).Dur("durationMs", time.Since(*startedAt)).Msgf("failed to forward request: %s", err.Error())
-			}
+			logger.Warn().Str("codes", errorCodes(err)).Dur("durationMs", time.Since(*startedAt)).Msg("failed to forward request")
 		}
 		if nq != nil {
 			nq.RUnlock()
@@ -2813,4 +2805,13 @@ func isAdminMethodBlocked(cfg *common.AdminConfig, method string) (bool, error) 
 		return true, nil
 	}
 	return false, nil
+}
+
+// errorCodes names an error by its codes only: messages, requests and replies
+// can carry customer data, so failure logs use this instead of the error.
+func errorCodes(err error) string {
+	if e, ok := err.(common.StandardError); ok {
+		return e.CodeChain()
+	}
+	return "GenericError"
 }
