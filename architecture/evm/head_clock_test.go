@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,6 +322,9 @@ type edgeNet struct {
 	ups    []common.Upstream
 	c      *ChainTracker
 	answer chan struct{}
+	// pause, once set, holds the next newHeads demand check until it
+	// closes: a read held as it decides the idle edge.
+	pause atomic.Pointer[chan struct{}]
 }
 
 func (n *edgeNet) EvmAllUpstreams(context.Context) []common.Upstream { return n.ups }
@@ -329,6 +333,14 @@ func (n *edgeNet) EvmBlockTime() time.Duration { return 500 * time.Millisecond }
 
 func (n *edgeNet) EvmHashVoters(string, time.Duration) HashVoters {
 	return HashVoters{Voters: []string{"node-a"}, Hash: []string{"node-a"}, Need: 1}
+}
+
+// EvmHeadsDemand reports no newHeads demand, as a network with no taps.
+func (n *edgeNet) EvmHeadsDemand() (time.Duration, bool) {
+	if p := n.pause.Swap(nil); p != nil {
+		<-*p
+	}
+	return 0, false
 }
 
 func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, _ common.AskReason) common.HeadAnswer {
@@ -368,25 +380,7 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 		{"ends at W without one", 0, 5, w, w + time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n := &edgeNet{servedChain: newServedChain(t, "evm:edge-hedge"), answer: make(chan struct{})}
-			u := common.NewFakeUpstream("node-a", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(0, 0)))
-			u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(30 * time.Second)}
-			n.ups = []common.Upstream{u}
-			n.c = newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
-			t.Cleanup(func() {
-				select {
-				case <-n.answer:
-				default:
-					close(n.answer)
-				}
-			})
-			for k := uint64(1); k <= 5; k++ {
-				h, err := parseChainHeader(testHeader(k, testHash("c", k), testHash("c", k-1)))
-				require.NoError(t, err)
-				n.c.observeSource("node-a", h, time.Now(), HeaderPolled)
-			}
-			n.c.Sync(t.Context())
-			require.Equal(t, uint64(5), n.c.state.Load().viewHead().number)
+			n := newEdgeNet(t)
 
 			if tc.answer > 0 {
 				n.hold("0x9")
@@ -401,4 +395,64 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 			assert.Equal(t, tc.head, n.c.state.Load().viewHead().number, "the view the read serves")
 		})
 	}
+}
+
+// newEdgeNet is an edgeNet whose view stands at block 5 and whose head
+// Asks wait until the test closes answer.
+func newEdgeNet(t *testing.T) *edgeNet {
+	n := &edgeNet{servedChain: newServedChain(t, "evm:edge-hedge"), answer: make(chan struct{})}
+	u := common.NewFakeUpstream("node-a", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(0, 0)))
+	u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(30 * time.Second)}
+	n.ups = []common.Upstream{u}
+	n.c = newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
+	t.Cleanup(func() {
+		select {
+		case <-n.answer:
+		default:
+			close(n.answer)
+		}
+	})
+	for k := uint64(1); k <= 5; k++ {
+		h, err := parseChainHeader(testHeader(k, testHash("c", k), testHash("c", k-1)))
+		require.NoError(t, err)
+		n.c.observeSource("node-a", h, time.Now(), HeaderPolled)
+	}
+	n.c.Sync(t.Context())
+	require.Equal(t, uint64(5), n.c.state.Load().viewHead().number)
+	return n
+}
+
+// After a wake (spec §6.8 quiet spell), every head number read waits for
+// the idle edge's fetch. Two reads race at the wake: the first is held as
+// it decides the edge. Marked before its edge opened, the first let the
+// second find a recent read and no edge, take the clock for running and
+// end the wake: both served block 5, the view the quiet spell left.
+func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
+	const answer = 300 * time.Millisecond
+	n := newEdgeNet(t)
+	n.c.woke.Store(true)
+	pause := make(chan struct{})
+	n.pause.Store(&pause)
+	time.AfterFunc(answer, func() { close(n.answer) })
+	start := time.Now()
+	var wg sync.WaitGroup
+	took := make([]time.Duration, 2)
+	read := func(i int) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.c.LatestRead(t.Context(), true)
+			took[i] = time.Since(start)
+		}()
+	}
+	read(0)
+	require.Eventually(t, func() bool { return n.pause.Load() == nil }, time.Second, time.Millisecond, "the first read is held")
+	read(1)
+	time.AfterFunc(50*time.Millisecond, func() { close(pause) })
+	wg.Wait()
+	for i, d := range took {
+		assert.GreaterOrEqual(t, d, answer, "head number read %d served the view the quiet spell left", i)
+	}
+	assert.Equal(t, uint64(10), n.c.state.Load().viewHead().number, "the view the reads serve")
+	assert.False(t, n.c.woke.Load(), "the edge's close ends the wake")
 }

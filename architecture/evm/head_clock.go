@@ -1643,19 +1643,25 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // edge's fetch moves the view for the next read (§7), except on the edge
 // a wake opened (Woke): a quiet spell left the view as old as the spell,
 // so a head number waits for the fetch like a tag (§6.8 poll demand). A
-// wake that met a running clock has nothing to wait for.
+// wake that met a running clock has nothing to wait for. The read is
+// marked after its edge opens: a read that finds the mark finds the edge
+// too, so it never takes an edge still opening for a running clock and
+// ends the wake before that edge's head comes.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
-	prev := t.latestReadAt.Swap(now.UnixNano())
+	prev := t.latestReadAt.Load()
 	edge := t.edge.Load()
+	opened := false
 	if edge == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
 		if pace, ok := t.demand(); !ok || pace > 0 {
 			ch := make(chan struct{})
-			if t.edge.CompareAndSwap(nil, &ch) {
-				t.mb.put(trackerMsg{kind: msgTick})
-			}
+			opened = t.edge.CompareAndSwap(nil, &ch)
 			edge = t.edge.Load()
 		}
+	}
+	t.latestReadAt.Store(now.UnixNano())
+	if opened {
+		t.mb.put(trackerMsg{kind: msgTick})
 	}
 	if t.woke.Load() {
 		if edge == nil {
