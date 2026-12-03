@@ -667,18 +667,26 @@ func (e *executor) runAnalyzer(
 		}
 		// A lone empty the network proves needs no second vote: the round
 		// ends now on that answer. The proof decides it, not the rules, which
-		// under preferLargerResponses would dispute a lone empty vote.
+		// under preferLargerResponses would dispute a lone empty vote. As on
+		// a short-circuit, the caller gets it now and the loop drains the
+		// rest, releasing each late reply.
 		if !shortCircuited && e.provesLoneEmpty(originalReq, analysis) {
 			emptyProven = true
+			shortCircuited = true
+			shortCircuitReason = "empty_proven"
 			winner = &slotResult{Result: analysis.getBestEmpty().LargestResult}
+			markWinningParticipants(originalReq, winner, analysis)
+			sendOutcomeOnce(consensusOutcome{winner: winner, analysis: analysis, shortCircuited: true})
 			if !e.config.fireAndForget {
 				cancelAttempts()
 			}
-			break
+			continue
 		}
-		// The cap already passed on a lone empty: this vote checks it.
-		if loneEmptyHeld && !shortCircuited && sealAtCap() {
-			break
+		// The cap already passed on a lone empty: this vote checks it, once
+		// the loop has taken every other reply already delivered.
+		if loneEmptyHeld && !shortCircuited {
+			capFired = true
+			continue
 		}
 		// A slot may have gone idle before this response armed the cap.
 		if endIfIdle(received) {
@@ -1007,19 +1015,38 @@ func (e *executor) executeParticipant(
 // holdsLoneEmpty reports whether a wait cap must not end a round yet: its
 // only vote is one empty answer and the policy needs more votes to agree.
 // A node that lags the chain answers a read at its head with empty data, so
-// a lone empty is the answer a second vote most often overturns. Slot and
-// request timeouts still bound the round, and a round whose every slot
-// answered resolves as before.
+// a lone empty is the answer a second vote most often overturns. A
+// transient missing-data answer abstains here: a node that lacks the block
+// cannot check the empty, though the rules still count it. Slot and request
+// timeouts still bound the round, and a round whose every slot answered
+// resolves as before.
 func (e *executor) holdsLoneEmpty(analysis *consensusAnalysis) bool {
-	if analysis == nil || analysis.validParticipants != 1 || !analysis.isLowParticipants(e.config.agreementThreshold) {
+	if analysis == nil {
 		return false
 	}
+	votes, empty := 0, false
 	for _, g := range analysis.groups {
-		if g.ResponseType == ResponseTypeEmpty {
-			return true
+		if g.ResponseType == ResponseTypeInfrastructureError || groupLacksBlock(g) {
+			continue
+		}
+		votes += g.Count
+		empty = empty || g.ResponseType == ResponseTypeEmpty
+	}
+	return empty && votes == 1 && votes < e.config.agreementThreshold
+}
+
+// groupLacksBlock reports whether every answer of g is a transient
+// missing-data error: nodes that do not hold the block yet.
+func groupLacksBlock(g *responseGroup) bool {
+	if !groupIsMissingDataAbstention(g) {
+		return false
+	}
+	for _, r := range g.Results {
+		if common.IsPermanentlyMissingData(r.Err) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // provesLoneEmpty reports whether a round may end on its lone empty vote

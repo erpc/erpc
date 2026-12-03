@@ -95,6 +95,85 @@ func TestWaitCap_KeepsReplyThatWaitedDuringAnalysis(t *testing.T) {
 	}
 }
 
+// TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt: a 2-of-3 eth_getLogs round
+// whose only vote at the empty cap is one `[]`, as from a vendor whose log
+// index trails its head, waits past the cap for a vote that can check it.
+// A transient missing-data answer (`header not found`) is no such vote,
+// before the cap or after it: its node lacks the block. Once a vote ends the
+// hold, the round takes every reply already delivered before it seals, so a
+// matching reply queued while the analyzer parsed the first still agrees.
+func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
+	const emptyCap = 10 * time.Millisecond
+	headerNotFound := func() error {
+		return common.NewErrEndpointMissingData(
+			common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorMissingData, "header not found", nil, nil),
+			nil,
+		)
+	}
+	logs := func() *common.NormalizedResponse { return validResponseWithValue("0xaa") }
+	// slowParse is logs whose body the analyzer reads for parse; the
+	// next reply arrives meanwhile.
+	slowParse := func(parse time.Duration) *common.NormalizedResponse {
+		body, w := io.Pipe()
+		go func() {
+			time.Sleep(parse)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":["0xaa"]}`))
+			_ = w.Close()
+		}()
+		return common.NewNormalizedResponse().WithBody(body)
+	}
+	type slot struct {
+		after time.Duration
+		reply func() (*common.NormalizedResponse, error)
+	}
+	cases := []struct {
+		name    string
+		dispute common.ConsensusDisputeBehavior
+		slots   []slot
+	}{
+		{"missing data before the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, []slot{
+			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
+			{0, func() (*common.NormalizedResponse, error) { return nil, headerNotFound() }},
+			{8 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
+		}},
+		{"missing data after the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, []slot{
+			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
+			{3 * emptyCap, func() (*common.NormalizedResponse, error) { return nil, headerNotFound() }},
+			{8 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
+		}},
+		{"replies queued while the analyzer parses", common.ConsensusDisputeBehaviorReturnError, []slot{
+			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
+			{3 * emptyCap, func() (*common.NormalizedResponse, error) { return slowParse(6 * emptyCap), nil }},
+			{5 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := zerolog.New(zerolog.NewTestWriter(t))
+			pol := newBuilder().
+				WithLogger(&logger).
+				WithMaxParticipants(3).
+				WithAgreementThreshold(2).
+				WithDisputeBehavior(tc.dispute).
+				WithPreferNonEmpty(true).
+				WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult).
+				WithMaxWaitOnEmpty(common.NewStaticDuration(emptyCap)).
+				Build()
+
+			var n atomic.Int32
+			resp, err := pol.Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				s := tc.slots[n.Add(1)-1]
+				time.Sleep(s.after)
+				return s.reply()
+			})
+			require.NoError(t, err)
+			jrr, err := resp.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Equal(t, `["0xaa"]`, jrr.GetResultString(), "the logs the empty answer missed are served")
+		})
+	}
+}
+
 // TestWaitCap_MaxWaitOnEmpty_TighterFloor verifies that when ONLY empty
 // responses have arrived, the (typically larger) maxWaitOnEmpty cap
 // applies — bounded even if no real answer is ever produced.

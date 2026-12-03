@@ -1702,7 +1702,8 @@ func (n *Network) logsFilter(req *common.NormalizedRequest) (*evm.ChainTracker, 
 // counted proved), so a consensus round need not wait for a second vote on
 // it. Only a header's proof counts, never an old block's trust in a log
 // index: a vendor that lacks the range's data answers it empty too. It
-// fetches nothing, so it never holds the round up.
+// never waits on a fetch; a verdict bloom trust decides can start the
+// tracker's background trust check (ChainTracker.provesEmpty).
 func (n *Network) ProvesEmpty(req *common.NormalizedRequest) bool {
 	if method, _ := req.Method(); method != "eth_getLogs" {
 		return false

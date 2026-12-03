@@ -46,6 +46,12 @@ func validResponseWithValue(value string) *common.NormalizedResponse {
 	return common.NewNormalizedResponse().WithJsonRpcResponse(jrpc)
 }
 
+// emptyLogsResponse is an eth_getLogs answer with no logs.
+func emptyLogsResponse() *common.NormalizedResponse {
+	jrpc, _ := common.NewJsonRpcResponse(1, []interface{}{}, nil)
+	return common.NewNormalizedResponse().WithJsonRpcResponse(jrpc)
+}
+
 type trackingReadCloser struct {
 	closeCount *atomic.Int32
 }
@@ -412,64 +418,98 @@ func TestConsensus_AgreedError_ShortCircuitsBeforeSlowStragglers(t *testing.T) {
 	close(slowRelease) // let the analyzer finish; no leaked goroutine
 }
 
+// provingNetwork proves every empty eth_getLogs answer from its headers.
+type provingNetwork struct {
+	*headNetwork
+}
+
+func (provingNetwork) ProvesEmpty(*common.NormalizedRequest) bool { return true }
+
+func (provingNetwork) GetFinality(context.Context, *common.NormalizedRequest, *common.NormalizedResponse) common.DataFinalityState {
+	return common.DataFinalityStateUnfinalized
+}
+
 // TestConsensus_ShortCircuit_ReleasesLateResponses verifies the cleanup side of
-// the refactor: once the caller has been released on short-circuit, a later
-// non-winning response still has to be released exactly once. Without this,
-// the branch fixes correctness but leaks response buffers in the background.
+// an early end: once the caller has been released, by a short-circuit rule or
+// by a lone empty vote the network proves, every later non-winning response
+// still has to be released exactly once. Without this, the round answers
+// right but leaks response buffers in the background.
 func TestConsensus_ShortCircuit_ReleasesLateResponses(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	cases := []struct {
+		name      string
+		threshold int
+		// fast answers the participants that return at once.
+		fast  []*common.NormalizedResponse
+		proof bool
+	}{
+		{"rule short-circuit", 1, []*common.NormalizedResponse{validResponseWithValue("0x1"), validResponseWithValue("0x1")}, false},
+		{"proven lone empty", 2, []*common.NormalizedResponse{emptyLogsResponse()}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := zerolog.New(zerolog.NewTestWriter(t))
+			pol := NewConsensusPolicyBuilder().
+				WithMaxParticipants(3).
+				WithAgreementThreshold(tc.threshold).
+				WithLogger(&logger).
+				Build()
 
-	pol := NewConsensusPolicyBuilder().
-		WithMaxParticipants(3).
-		WithAgreementThreshold(1).
-		WithLogger(&logger).
-		Build()
+			req := newTestRequest()
+			if tc.proof {
+				req.SetNetwork(provingNetwork{&headNetwork{}})
+			}
+			late := int32(3 - len(tc.fast))
 
-	req := newTestRequest()
+			var callCount atomic.Int32
+			var lateBodiesClosed atomic.Int32
+			slowRelease := make(chan struct{})
 
-	var callCount atomic.Int32
-	var slowBodyClosed atomic.Int32
-	slowRelease := make(chan struct{})
+			// A start barrier ensures all three participants pass
+			// executeParticipant's ctx.Err() pre-check and enter innerFn before
+			// any of them returns. Otherwise a slow CI scheduler may let the
+			// round end (cancelling the shared ctx) before a late participant
+			// enters innerFn, so its trackingReadCloser is never built: a false
+			// negative for this test's "late response is released" invariant.
+			var started sync.WaitGroup
+			started.Add(3)
+			allStarted := make(chan struct{})
+			go func() {
+				started.Wait()
+				close(allStarted)
+			}()
 
-	// A start barrier ensures all three participants pass executeParticipant's
-	// ctx.Err() pre-check and actually enter innerFn before any of them
-	// returns. Without this, slow CI schedulers may let participant 1 finish
-	// and short-circuit (cancelling the shared ctx) before participant 3 ever
-	// enters innerFn, causing the pre-check to early-return with nil and the
-	// trackingReadCloser never being constructed — a false negative for this
-	// test's "late response is released" invariant.
-	var started sync.WaitGroup
-	started.Add(3)
-	allStarted := make(chan struct{})
-	go func() {
-		started.Wait()
-		close(allStarted)
-	}()
+			ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+			resp, err := pol.Run(ctx, req, func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				n := int(callCount.Add(1))
+				started.Done()
+				<-allStarted
+				if n <= len(tc.fast) {
+					return tc.fast[n-1], nil
+				}
+				// A late participant answers despite the round's cancellation.
+				<-slowRelease
+				return validResponseWithCloser("0x2", &lateBodiesClosed), nil
+			})
 
-	ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			if tc.proof {
+				jrr, err := resp.JsonRpcResponse()
+				require.NoError(t, err)
+				assert.Equal(t, "[]", jrr.GetResultString(), "the proven empty answer is served")
+			}
+			require.Equal(t, int32(0), lateBodiesClosed.Load(), "late responses should not be released before they finish")
 
-	resp, err := pol.Run(ctx, req, func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-		n := callCount.Add(1)
-		started.Done()
-		<-allStarted
-		switch n {
-		case 1, 2:
-			return validResponseWithValue("0x1"), nil
-		default:
-			<-slowRelease
-			return validResponseWithCloser("0x2", &slowBodyClosed), nil
-		}
-	})
+			close(slowRelease)
 
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, int32(0), slowBodyClosed.Load(), "slow response should not be released before it finishes")
-
-	close(slowRelease)
-
-	require.Eventually(t, func() bool {
-		return slowBodyClosed.Load() == 1
-	}, 5*time.Second, 10*time.Millisecond, "late post-short-circuit response should be released exactly once")
+			require.Eventually(t, func() bool {
+				return lateBodiesClosed.Load() == late
+			}, 5*time.Second, 10*time.Millisecond, "every late response after an early end should be released exactly once")
+			require.Never(t, func() bool {
+				return lateBodiesClosed.Load() > late
+			}, 100*time.Millisecond, 10*time.Millisecond, "no late response is released twice")
+		})
+	}
 }
 
 // TestConsensus_HappyPath_NoCancel verifies the refactor does not break the
