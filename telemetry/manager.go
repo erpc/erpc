@@ -61,6 +61,10 @@ type definition struct {
 	kind      metricKind
 	collector prometheus.Collector
 
+	// schema is the full label list of a family with label projection, nil
+	// for one whose label set is fixed in code.
+	schema []string
+
 	// rebuild re-creates the underlying Vec under the current policy. `buckets`
 	// is the bucket list to use and `explicit` says whether an operator named
 	// this family's buckets, which overrides what the definition declares in
@@ -153,6 +157,7 @@ func DefineLabeledCounter(opts prometheus.CounterOpts, schema []string) *Labeled
 		family:    familyName(opts.Namespace, opts.Subsystem, opts.Name),
 		kind:      kindCounter,
 		collector: lc,
+		schema:    schema,
 		rebuild:   func([]float64, bool) { lc.rebuildInPlace() },
 	})
 	return lc
@@ -169,6 +174,7 @@ func DefineLabeledHistogram(opts prometheus.HistogramOpts, schema []string) *Lab
 		family:    familyName(opts.Namespace, opts.Subsystem, opts.Name),
 		kind:      kindHistogram,
 		collector: lh,
+		schema:    schema,
 		rebuild:   lh.rebuildInPlace,
 	})
 	return lh
@@ -333,7 +339,9 @@ func UnmatchedSubjects() []string {
 // IgnoredCustomizations describes the label and bucket rules that name a family
 // which cannot honor them: labels on a family with no label projection (a gauge,
 // or a counter declared with a fixed label set), buckets on anything that is not
-// a histogram. Only families named exactly are reported — a subject like
+// a histogram, label conditions on a label the family does not carry, which
+// never hold there, and `when` rules that leave a label's decision the same on
+// every series. Only families named exactly are reported — a subject like
 // "upstream_*" is expected to sweep up families that support different
 // customizations, and warning for each would bury the real typos.
 func IgnoredCustomizations() []string {
@@ -354,6 +362,14 @@ func IgnoredCustomizations() []string {
 		// label set fixed in code.
 		if d.rebuild == nil && p.hasLabelRules(d.family) {
 			notes = append(notes, fmt.Sprintf("%s: labels ignored, this family's label set is fixed in code", d.family))
+		}
+		if d.rebuild != nil {
+			for _, label := range p.absentWhenLabels(d.family, d.kind, d.schema) {
+				notes = append(notes, fmt.Sprintf("%s: label rules conditioned on %q never apply, the family has no such label", d.family, label))
+			}
+			for _, l := range p.inertWhenLabels(d.family, d.kind, d.schema) {
+				notes = append(notes, fmt.Sprintf("%s: when rules on %q change nothing, every series %s it regardless", d.family, l[0], l[1]))
+			}
 		}
 	}
 	sort.Strings(notes)

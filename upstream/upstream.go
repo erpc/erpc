@@ -861,11 +861,13 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 			)
 			sentAt := time.Now()
 			nrs, errCall := u.Client.SendRequest(ctx, nrq)
+			tryDuration := time.Since(sentAt)
 			sendSpan.End()
 			isSuccess := false
 			if errCall == nil && nrs != nil {
 				nrs.SetUpstream(u)
 				nrs.SetSentAt(sentAt)
+				nrs.SetTryDuration(tryDuration)
 				jrr, _ := nrs.JsonRpcResponse()
 				if jrr != nil && jrr.Error == nil {
 					nrq.SetLastValidResponse(ctx, nrs)

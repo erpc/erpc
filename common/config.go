@@ -3731,6 +3731,14 @@ type MetricsCustomizationConfig struct {
 type MetricLabelCustomizationConfig struct {
 	Subject string                    `yaml:"subject" json:"subject"`
 	Action  MetricCustomizationAction `yaml:"action" json:"action" tstype:"'keep' | 'drop'"`
+
+	// When applies the rule only to series whose value of each named label is
+	// one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+	// Values are matched exactly against the label's full value, before any
+	// rule drops it, so a key may name a dropped label. A label some series keep
+	// stays on the family; series that drop it carry it as "" and collapse
+	// together as an unconditional drop collapses them.
+	When map[string][]string `yaml:"when,omitempty" json:"when,omitempty"`
 }
 
 // TelemetryOptions maps the metrics config onto what the telemetry manager
@@ -3765,6 +3773,7 @@ func (m *MetricsConfig) TelemetryOptions() *telemetry.Options {
 			tc.Labels = append(tc.Labels, telemetry.LabelCustomization{
 				Subject: l.Subject,
 				Action:  string(l.Action),
+				When:    l.When,
 			})
 		}
 		o.Customizations = append(o.Customizations, tc)
