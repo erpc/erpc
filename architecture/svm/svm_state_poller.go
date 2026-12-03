@@ -440,11 +440,13 @@ func (e *SvmStatePoller) refreshed(at time.Time) {
 // Otherwise the poll first takes the upstream's turn
 // (SharedStateRegistry.TakeTurn), so two instances that tick before either
 // answer never both poll: the one that finds a peer's turn sends nothing.
-// Each poll records in the turn whether it found the upstream dead, and an
-// instance that finds a peer's turn takes its liveness verdict from that
-// record: every instance counts the same dead polls in a row, so one that
-// never wins a turn still cordons a dead upstream. An instance's first poll
-// runs whatever a peer did, so the instance gets its own first answer.
+// Each claimed poll records in the turn whether it found the upstream dead,
+// in claim order, and an instance that finds a peer's turn takes its
+// liveness verdict from that record: every instance counts the same dead
+// polls in a row, so one that never wins a turn still cordons a dead
+// upstream. An instance's first poll runs whatever a peer did, so the
+// instance gets its own first answer; with no claim of its own, its outcome
+// stays its own.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
@@ -455,6 +457,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		return nil
 	}
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
+	var claim int64
 	if !peerPolled {
 		turn := e.sharedState.TakeTurn(ctx, e.turnKey, d)
 		if !turn.Taken && last > 0 {
@@ -465,6 +468,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			}
 			return nil
 		}
+		claim = turn.Claim
 	}
 
 	skipSlots := false
@@ -576,9 +580,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		// answered, and recorded so.
 		e.consecutiveDeadPolls = 0
 	case skipSlots || anyAnswered:
-		e.consecutiveDeadPolls = e.endTurn(d, false)
+		e.consecutiveDeadPolls = e.endTurn(claim, false)
 	case anyDead:
-		e.consecutiveDeadPolls = e.endTurn(d, true)
+		e.consecutiveDeadPolls = e.endTurn(claim, true)
 	}
 	e.healthy.Store(e.consecutiveDeadPolls < deadPollsBeforeUnhealthy)
 
@@ -641,14 +645,12 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 // endTurn records whether this poll found the upstream dead in its turn
 // record and returns the dead polls in a row that every instance counts.
-// Without turns (no debounce), or with the record out of reach, it counts
-// from what this instance last knew.
-func (e *SvmStatePoller) endTurn(d time.Duration, dead bool) int {
-	if d > 0 {
-		// Not the poll's context: a dead poll can spend all of it.
-		if n, ok := e.sharedState.EndTurn(e.appCtx, e.turnKey, dead); ok {
-			return n
-		}
+// Without a claim, or with the record out of reach, it counts from what
+// this instance last knew.
+func (e *SvmStatePoller) endTurn(claim int64, dead bool) int {
+	// Not the poll's context: a dead poll can spend all of it.
+	if n, ok := e.sharedState.EndTurn(e.appCtx, e.turnKey, claim, dead); ok {
+		return n
 	}
 	if dead {
 		return e.consecutiveDeadPolls + 1

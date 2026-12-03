@@ -48,11 +48,13 @@ type SharedStateRegistry interface {
 	// other shared-state failure takes the turn: a call too many beats a
 	// missed one.
 	TakeTurn(ctx context.Context, key string, every time.Duration) Turn
-	// EndTurn records whether a turn this instance ran at key failed, and
-	// returns how many turns in a row failed, as the record now holds it:
-	// one count for every instance. ok is false when the record was not
-	// read or not stored.
-	EndTurn(ctx context.Context, key string, failed bool) (failedInARow int, ok bool)
+	// EndTurn records whether the turn claimed as claim (Turn.Claim) failed,
+	// and returns how many turns in a row failed, as the record now holds
+	// it: one count for every instance. Outcomes land in claim order: one
+	// older than an outcome the record holds is dropped, so a slow failed
+	// turn never lands after a newer turn's success. ok is false when claim
+	// is 0 or the record was not read or not stored.
+	EndTurn(ctx context.Context, key string, claim int64, failed bool) (failedInARow int, ok bool)
 	// Wait waits, once appCtx ended, until no counter refresh runs (each
 	// runs its caller's fetch, at most its fallback timeout); none starts
 	// after.
@@ -170,6 +172,9 @@ func (r *sharedStateRegistry) GetCounterInt64(key string, ignoreRollbackOf int64
 type Turn struct {
 	// Taken: this instance takes the turn.
 	Taken bool
+	// Claim fences the turn's outcome (EndTurn): 0 when no claim was
+	// stored, and the outcome stays this instance's own.
+	Claim int64
 	// FailedInARow counts the turns in a row that failed (EndTurn); Known
 	// tells whether the turn's record was read for it.
 	FailedInARow int
@@ -177,11 +182,14 @@ type Turn struct {
 }
 
 // turnRecord is the record of the turns at a key: when the last turn was
-// taken, by the taker's clock (unix ms), by which instance, and how many
-// turns in a row failed.
+// taken, by the taker's clock (unix ms), by which instance, the last claim
+// taken, the claim whose outcome the record holds, and how many turns in a
+// row failed.
 type turnRecord struct {
 	At           int64  `json:"t"`
 	By           string `json:"b,omitempty"`
+	Claim        int64  `json:"c,omitempty"`
+	Ended        int64  `json:"e,omitempty"`
 	FailedInARow int    `json:"f,omitempty"`
 }
 
@@ -190,7 +198,7 @@ func (r *sharedStateRegistry) TakeTurn(ctx context.Context, key string, every ti
 		return Turn{Taken: true}
 	}
 	fkey := fmt.Sprintf("%s/%s", r.clusterKey, key)
-	unlock, err := r.lockTurn(ctx, fkey)
+	store, unlock, err := r.lockTurn(ctx, fkey)
 	if err != nil {
 		if errors.Is(err, ErrLockHeld) {
 			return Turn{}
@@ -202,7 +210,7 @@ func (r *sharedStateRegistry) TakeTurn(ctx context.Context, key string, every ti
 
 	opCtx, opCancel := context.WithTimeout(ctx, r.fallbackTimeout)
 	defer opCancel()
-	rec, err := r.readTurn(opCtx, fkey)
+	rec, err := readTurn(opCtx, store, fkey)
 	if err != nil {
 		// A claim stored now would erase the record's failed turns.
 		r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to read turn; taking the turn")
@@ -212,16 +220,20 @@ func (r *sharedStateRegistry) TakeTurn(ctx context.Context, key string, every ti
 	if now.Sub(time.UnixMilli(rec.At)) < every {
 		return Turn{FailedInARow: rec.FailedInARow, Known: true}
 	}
-	rec.At, rec.By = now.UnixMilli(), r.instanceId
-	if err := r.writeTurn(opCtx, fkey, rec); err != nil {
+	rec.At, rec.By, rec.Claim = now.UnixMilli(), r.instanceId, rec.Claim+1
+	if err := writeTurn(opCtx, store, fkey, rec); err != nil {
 		r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to store turn claim; taking the turn")
+		return Turn{Taken: true, FailedInARow: rec.FailedInARow, Known: true}
 	}
-	return Turn{Taken: true, FailedInARow: rec.FailedInARow, Known: true}
+	return Turn{Taken: true, Claim: rec.Claim, FailedInARow: rec.FailedInARow, Known: true}
 }
 
-func (r *sharedStateRegistry) EndTurn(ctx context.Context, key string, failed bool) (int, bool) {
+func (r *sharedStateRegistry) EndTurn(ctx context.Context, key string, claim int64, failed bool) (int, bool) {
+	if claim <= 0 {
+		return 0, false
+	}
 	fkey := fmt.Sprintf("%s/%s", r.clusterKey, key)
-	unlock, err := r.lockTurn(ctx, fkey)
+	store, unlock, err := r.lockTurn(ctx, fkey)
 	if err != nil {
 		r.logger.Debug().Err(err).Str("key", fkey).Msg("turn lock failed; turn outcome not recorded")
 		return 0, false
@@ -230,34 +242,40 @@ func (r *sharedStateRegistry) EndTurn(ctx context.Context, key string, failed bo
 
 	opCtx, opCancel := context.WithTimeout(ctx, r.fallbackTimeout)
 	defer opCancel()
-	rec, err := r.readTurn(opCtx, fkey)
+	rec, err := readTurn(opCtx, store, fkey)
 	if err != nil {
 		r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to read turn; turn outcome not recorded")
 		return 0, false
 	}
-	n := 0
+	if claim <= rec.Ended {
+		// A newer turn's outcome stands.
+		return rec.FailedInARow, true
+	}
 	if failed {
-		n = rec.FailedInARow + 1
+		rec.FailedInARow++
+	} else {
+		rec.FailedInARow = 0
 	}
-	if n != rec.FailedInARow {
-		rec.FailedInARow = n
-		if err := r.writeTurn(opCtx, fkey, rec); err != nil {
-			r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to store turn outcome")
-			return 0, false
-		}
+	// A record replaced since the claim (unparsable, deleted) restarts
+	// below it: the next claim must still be newer.
+	rec.Ended, rec.Claim = claim, max(rec.Claim, claim)
+	if err := writeTurn(opCtx, store, fkey, rec); err != nil {
+		r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to store turn outcome")
+		return 0, false
 	}
-	return n, true
+	return rec.FailedInARow, true
 }
 
-// lockTurn takes the lock of the turns at fkey, waiting at most lockMaxWait.
-func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (unlock func(), err error) {
+// lockTurn takes the lock of the turns at fkey, waiting at most lockMaxWait,
+// and returns where its holder reads and writes the turn record.
+func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (store lockedStore, unlock func(), err error) {
 	lockCtx, cancel := context.WithTimeout(ctx, r.lockMaxWait)
 	lock, err := r.connector.Lock(lockCtx, fkey, r.lockTtl)
 	cancel()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return func() {
+	return storeUnder(lock, r.connector), func() {
 		unlockCtx, cancel := context.WithTimeout(r.appCtx, r.lockTtl)
 		defer cancel()
 		if err := lock.Unlock(unlockCtx); err != nil {
@@ -268,9 +286,9 @@ func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (unlock
 
 // readTurn reads the record of the turns at fkey: the zero record when none
 // is stored, or when this build cannot parse it, so the next write replaces it.
-func (r *sharedStateRegistry) readTurn(ctx context.Context, fkey string) (turnRecord, error) {
+func readTurn(ctx context.Context, store lockedStore, fkey string) (turnRecord, error) {
 	var rec turnRecord
-	raw, err := r.connector.Get(ctx, ConnectorMainIndex, fkey, "turn", nil)
+	raw, err := store.Get(ctx, ConnectorMainIndex, fkey, "turn", nil)
 	if err != nil {
 		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
 			return rec, nil
@@ -285,12 +303,12 @@ func (r *sharedStateRegistry) readTurn(ctx context.Context, fkey string) (turnRe
 
 // writeTurn stores rec with no ttl: the failed turns stand across a quiet
 // spell, as a counter's value does.
-func (r *sharedStateRegistry) writeTurn(ctx context.Context, fkey string, rec turnRecord) error {
+func writeTurn(ctx context.Context, store lockedStore, fkey string, rec turnRecord) error {
 	payload, err := common.SonicCfg.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	return r.connector.Set(ctx, fkey, "turn", payload, nil)
+	return store.Set(ctx, fkey, "turn", payload, nil)
 }
 
 func (r *sharedStateRegistry) buildCounterSyncTask(counter *counterInt64) *util.BootstrapTask {
