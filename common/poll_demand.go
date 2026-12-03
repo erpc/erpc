@@ -85,15 +85,21 @@ func (d *PollDemand) demanded(now time.Time) bool {
 }
 
 // Tick reports whether a poll's tick at now has demand, so it polls.
-// A tick without demand is owed; the wake pays it.
+// A tick without demand is owed; the wake pays it. A tick polls only
+// after the wake: one that finds a request's demand before its wake
+// wakes for it, so no poll answers before the gate and onWake.
 func (d *PollDemand) Tick(now time.Time) bool {
-	if d.demanded(now) {
+	if d.active.Load() && d.demanded(now) {
 		return true
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A wake may have come while this tick waited for mu.
+	// A wake may have come while this tick waited for mu, or a request's
+	// demand may still wait for its wake.
 	if d.demanded(time.Now()) {
+		if !d.active.Load() {
+			d.wakeLocked()
+		}
 		return true
 	}
 	d.spell.Store(true)
@@ -120,10 +126,11 @@ func (d *PollDemand) wake() {
 	}
 }
 
-// wakeLocked latches active and runs onWake before it wakes the pollers,
-// so a woken poll's report finds the health streaks onWake ended.
+// wakeLocked arms the fresh gate and runs onWake before it latches active
+// and wakes the pollers: a request that reads active set skips mu, so it
+// must find the gate armed and the trackers told (onWake), and a woken
+// poll's report must find the health streaks onWake ended.
 func (d *PollDemand) wakeLocked() {
-	d.active.Store(true)
 	sp := d.spell.Swap(false)
 	if sp {
 		d.fresh.Store(&freshGate{ch: make(chan struct{}), at: time.Now()})
@@ -131,6 +138,7 @@ func (d *PollDemand) wakeLocked() {
 	if d.onWake != nil {
 		d.onWake(sp)
 	}
+	d.active.Store(true)
 	ch := make(chan struct{})
 	close(*d.woken.Swap(&ch))
 }
