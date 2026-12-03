@@ -527,12 +527,13 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 	latestNum.Store(0x3e8)
 	// Headers carry no transactions array, as source headers do: only
 	// transactionsRoot and gasUsed prove a block empty, and only in a header
-	// whose hash recomputes or, when blockHashRecompute is explicitly
-	// disabled in integrity config, whose hash is unverified (never a
-	// mismatch). Blocks are held as first answered, so each case is its own
-	// height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a root with one
-	// transaction, 0x3eb the empty-trie root in a header whose hash does not
-	// recompute where the others' do.
+	// whose hash recomputes or, when network-level blockHashRecompute is
+	// explicitly disabled on a chain where no header has verified
+	// (!headersVerified), on those pinned fields alone. Blocks are held as
+	// first answered, so each case is its own height: 0x3e8 the empty-trie
+	// root, 0x3e9 no root, 0x3ea a root with one transaction, 0x3eb a hash
+	// mismatch where other headers verify, 0x3ec an unencodable header
+	// (unknown field) where other headers verify.
 	headers := make(map[int64]string)
 	hashes := make(map[int64]gethcommon.Hash)
 	var parent gethcommon.Hash
@@ -552,6 +553,9 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 		}
 		if !recomputes || n == 0x3eb {
 			fields["extraData"] = "0x01"
+		}
+		if n == 0x3ec {
+			fields["unknownOpaqueField"] = "0x1"
 		}
 		raw, err = json.Marshal(fields)
 		require.NoError(t, err)
@@ -614,20 +618,7 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	integrityCfg := &common.IntegrityConfig{
-		HeaderMode: common.IntegrityHeaderModeProfiles,
-		IntegritySettings: common.IntegritySettings{
-			Checks: map[string]*common.IntegrityCheckConfig{
-				"traceBlockGasReconciliation": {Enabled: util.BoolPtr(true)},
-			},
-			Follow: &common.IntegrityFollowConfig{Enabled: util.BoolPtr(true)},
-		},
-		Profiles: map[string]*common.IntegritySettings{
-			"strict":    {Checks: map[string]*common.IntegrityCheckConfig{"blockHashRecompute": {Enabled: util.BoolPtr(true)}}},
-			"skip-hash": {Checks: map[string]*common.IntegrityCheckConfig{"blockHashRecompute": {Enabled: util.BoolPtr(false)}}},
-		},
-	}
-	cfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}, Integrity: integrityCfg, Failsafe: []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond)}, Hedge: &common.HedgePolicyConfig{Delay: common.NewStaticDuration(250 * time.Millisecond), MaxCount: 1}}}}
+	cfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}, Integrity: &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{Checks: map[string]*common.IntegrityCheckConfig{"traceBlockGasReconciliation": {Enabled: util.BoolPtr(true)}}, Follow: &common.IntegrityFollowConfig{Enabled: util.BoolPtr(true)}}}, Failsafe: []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond)}, Hedge: &common.HedgePolicyConfig{Delay: common.NewStaticDuration(250 * time.Millisecond), MaxCount: 1}}}}
 	ups := []*common.UpstreamConfig{{Type: common.UpstreamTypeEvm, Id: "rpc1", Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}}, {Type: common.UpstreamTypeEvm, Id: "rpc2", Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}}}
 	require.NoError(t, cfg.SetDefaults(ups, nil))
 	n := setupTestNetwork(t, ctx, ups, cfg)
@@ -689,12 +680,6 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 	}
 	require.True(t, evm.HasVerifiedEmptyBlock(warm))
 	require.True(t, evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3e7")))
-	if !recomputes {
-		// A per-request profile re-enabling blockHashRecompute restores strict hash proof.
-		strictReq := request("eth_getBlockReceipts", "0x3e8")
-		strictReq.Directives().IntegritySelector = "strict"
-		require.False(t, evm.HasVerifiedEmptyBlock(strictReq), "profile enabling blockHashRecompute must override network opt-out")
-	}
 	// 0x3e8 and 0x3e7 are pinned with no transactions, so their empty
 	// traces and receipts are the answer; latest is a tag and 0x100 lies
 	// below the window, so neither is proven.
@@ -752,30 +737,34 @@ func followedEmptyBlock(t *testing.T, recomputes bool) {
 		t.Logf("method=%s known nonempty calls=%d", method, counter.Load()-beforeNonempty)
 	}
 	if recomputes {
-		latestNum.Store(0x3eb)
+		latestNum.Store(0x3ec)
 		for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-			u.EvmStatePoller().SuggestLatestBlock(0x3eb, time.Now())
+			u.EvmStatePoller().SuggestLatestBlock(0x3ec, time.Now())
 		}
 		require.Eventually(t, func() bool {
-			_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3eb)
+			_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3ec)
 			return ok
 		}, 15*time.Second, 10*time.Millisecond)
 		for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
 			require.NoError(t, u.EvmStatePoller().Poll(ctx))
 		}
-		for method, counter := range calls {
-			forged := request(method, "0x3eb")
-			require.False(t, evm.HasVerifiedEmptyBlock(forged), "a hash mismatch must never prove a block empty")
-			forgedOptOut := request(method, "0x3eb")
-			forgedOptOut.Directives().IntegritySelector = "skip-hash"
-			require.False(t, evm.HasVerifiedEmptyBlock(forgedOptOut), "a hash mismatch must never prove a block empty even with blockHashRecompute disabled")
-			beforeForged := counter.Load()
-			resp, err = n.Forward(fctx(ctx), forged)
-			require.NoError(t, err)
-			resp.Release()
-			require.Greater(t, counter.Load()-beforeForged, int32(1), "the empty %s answer is not trusted on that header's word", method)
-			t.Logf("method=%s non-recomputing header calls=%d", method, counter.Load()-beforeForged)
+		// Once any header on the network has verified, neither a hash mismatch
+		// (0x3eb) nor an unencodable header copy (0x3ec) proves a block empty,
+		// even if network-level blockHashRecompute is explicitly disabled.
+		n.Config().Integrity.Checks["blockHashRecompute"] = &common.IntegrityCheckConfig{Enabled: util.BoolPtr(false)}
+		for _, ref := range []string{"0x3eb", "0x3ec"} {
+			for method, counter := range calls {
+				untrusted := request(method, ref)
+				require.False(t, evm.HasVerifiedEmptyBlock(untrusted), "verifiable network must reject %s even with blockHashRecompute disabled", ref)
+				before := counter.Load()
+				resp, err = n.Forward(fctx(ctx), untrusted)
+				require.NoError(t, err)
+				resp.Release()
+				require.Greater(t, counter.Load()-before, int32(1), "verifiable network must sweep %s %s", method, ref)
+				t.Logf("method=%s ref=%s non-recomputing header calls=%d", method, ref, counter.Load()-before)
+			}
 		}
+		delete(n.Config().Integrity.Checks, "blockHashRecompute")
 	}
 	for _, tc := range []struct {
 		name    string

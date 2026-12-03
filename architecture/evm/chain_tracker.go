@@ -4499,13 +4499,13 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 // block proves it has no transactions and used no gas, so its receipts and
 // traces are empty: its transactionsRoot is the empty-trie root and its
 // gasUsed is 0 (saysEmpty), fields its hash commits to when it recomputes.
-// When an operator explicitly disables blockHashRecompute in the integrity
-// config (for chains whose header format eRPC cannot reproduce, such as
-// Flow EVM), a pinned header whose hash is merely unverified (never a
-// mismatch against a format other headers of the network pass) is trusted
-// on those fields alone. A chain whose profile turns
-// transactionsRootRecompute off may leave system transactions out of the
-// root, so it proves nothing there. It never fetches.
+// On a chain where no header format has reproduced any block hash
+// (!headersVerified, e.g. Flow EVM), explicitly disabling blockHashRecompute
+// in the network's integrity config waives the hash recomputation and trusts
+// those pinned fields alone; once any header on the network verifies, neither
+// a hash mismatch nor an unencodable copy is trusted. A chain whose profile
+// turns transactionsRootRecompute off may leave system transactions out of
+// the root, so it proves nothing there. It never fetches.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
@@ -4548,14 +4548,10 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if h == nil || !h.saysEmpty() || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
-	if h.hashRecomputes() {
+	if proof, _ := t.headerProof(h); proof == "verified" {
 		return true
 	}
-	if !blockHashRecomputeDisabled(n, req.Directives()) {
-		return false
-	}
-	proof, _ := t.headerProof(h)
-	return proof != "mismatch"
+	return !t.headersVerified().Load() && blockHashRecomputeDisabled(n)
 }
 
 // --- registry: one tracker per (network, group) ---
