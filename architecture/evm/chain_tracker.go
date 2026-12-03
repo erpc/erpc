@@ -4657,13 +4657,19 @@ func (nt *networkTrackers) get(n common.Network, groupKey, selector, lane string
 		head = func() common.EvmHead { return ln.EvmLaneHead(groupKey, selector) }
 	}
 	t := newChainTracker(nt.ctx, n, nt.window, backfill, selector, groupKey, lane, head, nt.fetch)
+	wide := nt.groups[""]
+	if wide != nil {
+		// A lane made after a wake its network-wide tracker has not met
+		// yet takes the wake (Woke): its seed is the view the quiet spell
+		// left, so its first head number read waits for its edge too.
+		t.woke.Store(wide.woke.Load())
+	}
 	nt.groups[groupKey] = t
 	if nt.requested.Load() {
 		startFollow(nt, n, t)
 	}
-	wide := nt.groups[""]
 	nt.mu.Unlock()
-	if wide != nil && wide != t {
+	if wide != nil {
 		seedLane(nt.ctx, wide, t)
 	}
 	return t
@@ -4884,7 +4890,8 @@ func DemandChanged(n common.Network) { tickTrackers(n) }
 
 // Woke tells every tracker of n that a request ended n's quiet spell
 // (spec §6.8 poll demand): the head reads of the idle edge it opens wait
-// for the edge's fetch, head numbers included (§7 family 1).
+// for the edge's fetch, head numbers included (§7 family 1). A lane made
+// later takes the wake from the network-wide tracker (networkTrackers.get).
 func Woke(n common.Network) {
 	nt := registeredTrackers(n)
 	if nt == nil {

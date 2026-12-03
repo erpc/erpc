@@ -325,6 +325,9 @@ type edgeNet struct {
 	// pause, once set, holds the next newHeads demand check until it
 	// closes: a read held as it decides the idle edge.
 	pause atomic.Pointer[chan struct{}]
+	// registered: the head Asks' answers reach every tracker of the
+	// network's lanes (ObserveSourceHeader), not c alone.
+	registered bool
 }
 
 func (n *edgeNet) EvmAllUpstreams(context.Context) []common.Upstream { return n.ups }
@@ -355,7 +358,11 @@ func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, 
 	}
 	raw := testHeader(10, testHash("c", 10), testHash("c", 9))
 	if h, err := parseChainHeader(raw); err == nil {
-		n.c.observeSource(id, h, sent, HeaderPolled)
+		if n.registered {
+			ObserveSourceHeader(n, n.ups[0], SourceHeader{h: h}, sent, HeaderPolled)
+		} else {
+			n.c.observeSource(id, h, sent, HeaderPolled)
+		}
 	}
 	return common.HeadAnswer{Outcome: common.AskFetched, At: sent, Next: sent.Add(time.Hour), Header: askedHeader(raw)}
 }
@@ -468,4 +475,24 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(start), answer, "a head number read right after a wake served the view the quiet spell left")
 	assert.Equal(t, uint64(10), soon.c.state.Load().viewHead().number, "the view the read serves")
 	assert.False(t, soon.c.woke.Load(), "the edge's close ends the wake")
+
+	// A lane the waking request makes after the wake: its seed is the view
+	// the quiet spell left, so its first head number read waits for its
+	// edge too. Made after Woke marked the network's trackers, the lane
+	// missed the wake and served block 5 at once.
+	lane := newEdgeNet(t)
+	nt := &networkTrackers{ctx: t.Context(), window: 32, fetch: newFetchScheduler(t.Context(), lane), groups: map[string]*ChainTracker{"": lane.c}}
+	chainTrackers.Store(lane, nt)
+	t.Cleanup(func() { chainTrackers.Delete(lane) })
+	lane.registered = true
+	Woke(lane)
+	g := nt.get(lane, "g:node", "node-*", "node")
+	require.NotSame(t, lane.c, g)
+	require.Equal(t, uint64(5), g.state.Load().viewHead().number, "the lane's seed")
+	time.AfterFunc(answer, func() { close(lane.answer) })
+	start = time.Now()
+	g.LatestRead(t.Context(), true)
+	assert.GreaterOrEqual(t, time.Since(start), answer, "a new lane's head number read after a wake served the view the quiet spell left")
+	assert.Equal(t, uint64(10), g.state.Load().viewHead().number, "the view the lane's read serves")
+	assert.False(t, g.woke.Load(), "the lane's edge close ends its wake")
 }
