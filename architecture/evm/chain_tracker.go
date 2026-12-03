@@ -982,13 +982,19 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// any channel. A pushing voter that reports often (within a block)
 	// and newly reaches a number another channel brought first lags by the
 	// gap; a fetch lags as headFetcher.answered says. A held block says
-	// only that its voter holds it, not that it lacked the next.
+	// only that its voter holds it, not that it lacked the next. A header
+	// more than the window above the pins is no block of the lane's chain
+	// until the pins reach it: one voter's head far ahead (§19 U12), taken
+	// as the top sight, left every fetch answering below the target,
+	// backing the loop off to W.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {
 		from = now
 	}
-	if msg.vote == voteSource {
+	head := t.head()
+	near := head == nil || h.number <= head.number+uint64(t.window)
+	if near && msg.vote == voteSource {
 		switch {
 		case msg.via == HeaderHeld:
 		case !msg.via.pushed():
@@ -1007,7 +1013,9 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
-	t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
+	if near {
+		t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
+	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()
@@ -2090,6 +2098,9 @@ func (t *ChainTracker) apply(path []*node) {
 	t.unlinkedPins = mv.unlinked
 	if mv.rewinds {
 		t.rewindDue = mv.rewindDue
+	}
+	if old := pub.head(); old != nil && head.number < old.number {
+		t.fetcher.rewind(head.number)
 	}
 	if mv.revertedFinal != nil {
 		t.revertedFinal.Store(mv.revertedFinal)

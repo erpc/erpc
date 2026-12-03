@@ -33,9 +33,10 @@ type headFetcher struct {
 	// taken is, per voter, the At of the last answer the fetcher took
 	// from it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
-	// cacheFed: the cache's poll brought a first sight since the reset;
-	// the hold bounds taken before it were cleared then.
-	cacheFed bool
+	// cachedTo is the highest number the cache's poll brought, first or
+	// not: the lane is cache-fed while it reaches the top's parent
+	// (cacheFed).
+	cachedTo uint64
 	// phases are the newest first sights that bound when their blocks
 	// came (saw), oldest first, since the last missed slot or halt: the
 	// newest, carried forward, is when a later block is expected
@@ -89,11 +90,12 @@ type headFetcher struct {
 	// its fetch goes within a block of that, whatever back-off a halt left.
 	ahead   uint64
 	aheadAt time.Time
-	// edge is the fetch that answers the first read after an idle 2 W
-	// (LatestRead). Its answer sets edgeTo, the number it brought: the
-	// edge ends once the view reaches it, or at edgeBy, W after the
-	// answer; edgeDone ends it at the next run.
-	edge     *fetchAsk
+	// edge is the fetches out when the first read after an idle 2 W came,
+	// and those sent for it (LatestRead): the first answer above the view
+	// sets edgeTo, the number it brought, and the edge ends once the view
+	// reaches it, or at edgeBy, W after the answer; once each answered
+	// with none above the view, edgeDone ends it at the next run.
+	edge     []*fetchAsk
 	edgeTo   uint64
 	edgeBy   time.Time
 	edgeDone bool
@@ -105,15 +107,21 @@ type headFetcher struct {
 }
 
 // fetchAsk is one fetch the fetcher sent: to voter id at sent, when top
-// was the top sight; kind labels erpc_head_fetch_total; byNumber: a block
-// by number (held, ahead), no head fetch.
+// was the top sight; kind labels erpc_head_fetch_total; number: the block
+// it fetches by number (held, ahead), 0 for a head fetch.
 type fetchAsk struct {
 	id                  string
 	sent                time.Time
-	top                 uint64
+	top, number         uint64
 	kind                string
-	byNumber            bool
 	hedged, done, again bool
+}
+
+// ofTarget reports whether f, sent when target was its top's next, asks
+// the target: an answer below it is early. A read's block above it is
+// not there yet when the target is (ahead).
+func (f *fetchAsk) ofTarget() bool {
+	return f.number == 0 || f.number == f.top+1
 }
 
 // slotted reports whether f is one of the slot loop's own fetches of the
@@ -138,16 +146,18 @@ func (c *headFetcher) reset() {
 // the anchor, each slot added its aim to the last and the probes only
 // grew later (P21).
 func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts uint64, bt time.Duration) {
+	if via == HeaderCached {
+		if number > c.top() && !c.cacheFed() {
+			// The cache sights blocks before any vendor holds them: a bound
+			// taken against a vendor's own first sight reads its lag as 0.
+			for _, v := range c.ups {
+				v.bounds = nil
+			}
+		}
+		c.cachedTo = max(c.cachedTo, number)
+	}
 	if number <= c.top() {
 		return
-	}
-	if via == HeaderCached && !c.cacheFed {
-		// The cache sights blocks before any vendor holds them: a bound
-		// taken against a vendor's own first sight reads its lag as 0.
-		c.cacheFed = true
-		for _, v := range c.ups {
-			v.bounds = nil
-		}
 	}
 	s := headSight{number: number, at: at, from: from, ts: ts, pushed: via.pushed()}
 	c.sights = appendSight(c.sights, s)
@@ -156,12 +166,12 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts 
 	} else if carried := c.carried(s, bt); at.After(carried.Add(max(c.aim, 0) + bt/2)) {
 		c.phases = []headSight{s}
 	} else if at.Before(carried) {
-		c.phases = appendSight(c.phases, s)
+		c.appendPhase(s)
 	} else if !c.earlyAt.IsZero() {
 		if from.After(c.earlyAt) {
 			s.at = at.Add(-from.Sub(c.earlyAt) / 2)
 		}
-		c.phases = appendSight(c.phases, s)
+		c.appendPhase(s)
 	}
 	for id, v := range c.ups {
 		if v.open && v.asked < number {
@@ -170,6 +180,40 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind, ts 
 				c.bound(id, v.askedAt.Sub(from), false)
 			}
 		}
+	}
+}
+
+// appendPhase appends phase s, dropping the oldest while creditFit newer
+// ones still span the periodSpan numbers period reads: where each block
+// is a phase (a block time far off, the case period corrects), creditFit
+// phases spanned 7 numbers and period never took over from it.
+func (c *headFetcher) appendPhase(s headSight) {
+	c.phases = append(c.phases, s)
+	for len(c.phases) > creditFit && s.number-c.phases[1].number >= periodSpan {
+		c.phases = slices.Delete(c.phases, 0, 1)
+	}
+}
+
+// cacheFed reports whether the cache's poll feeds the lane: it brought
+// the top block or its parent. A cache that stalls or falls a block
+// behind the vendors leaves the lane to the slot loop again; one that
+// trails them by less than a block keeps it.
+func (c *headFetcher) cacheFed() bool {
+	return c.cachedTo > 0 && c.cachedTo+1 >= c.top()
+}
+
+// rewind drops the sights above number, the view's head after the pins
+// moved down (a rewind, a chain restarted lower): the blocks above it are
+// not the chain's, and left as the top, every fetch answered below the
+// target until the chain climbed past them. The phases start over.
+func (c *headFetcher) rewind(number uint64) {
+	if c.top() <= number {
+		return
+	}
+	c.sights = slices.DeleteFunc(c.sights, func(s headSight) bool { return s.number > number })
+	c.phases, c.planned, c.cachedTo = nil, false, min(c.cachedTo, number)
+	if n := len(c.sights); n > 0 {
+		c.phases = []headSight{c.sights[n-1]}
 	}
 }
 
@@ -316,17 +360,21 @@ func (c *headFetcher) carried(s headSight, bt time.Duration) time.Time {
 	return p.at.Add(time.Duration(s.number-p.number) * c.period(bt))
 }
 
+// periodSpan is how many numbers the phases span before period reads the
+// time per block from them.
+const periodSpan = 16
+
 // period is the time per block from the oldest phase to the newest, once
-// they span 16 numbers (a phase's 30 ms spread on P21 then errs at most
-// 2 ms a block; over 4 it erred 4 ms), else bt. The block time estimate
-// reads whole-second timestamps: on P21's 0.25 s blocks it went 357 ms
-// cold, 233 ms at 24 s and 250 ms only after a minute; carried at 233 ms,
-// a phase was 17 ms later each block, so every few blocks a probe came
-// early, until an aim of 50 ms (P21 pod-4: 44 of the first 240 probes
-// early, 6.3% over the run).
+// they span periodSpan numbers (a phase's 30 ms spread on P21 then errs
+// at most 2 ms a block; over 4 it erred 4 ms), else bt. The block time
+// estimate reads whole-second timestamps: on P21's 0.25 s blocks it went
+// 357 ms cold, 233 ms at 24 s and 250 ms only after a minute; carried at
+// 233 ms, a phase was 17 ms later each block, so every few blocks a probe
+// came early, until an aim of 50 ms (P21 pod-4: 44 of the first 240
+// probes early, 6.3% over the run).
 func (c *headFetcher) period(bt time.Duration) time.Duration {
 	first, last := c.phases[0], c.phases[len(c.phases)-1]
-	if n := last.number - first.number; n >= 16 && last.at.After(first.at) {
+	if n := last.number - first.number; n >= periodSpan && last.at.After(first.at) {
 		return last.at.Sub(first.at) / time.Duration(n)
 	}
 	return bt
@@ -426,6 +474,19 @@ func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
 	now, bt := time.Now(), t.BlockTime()
+	// Every fetch the fetcher waits on is hedged at its time, whatever
+	// path sent it: a fix or an edge fetch sent on a quiet lane was
+	// hedged only when another message came, up to the Ask's timeout.
+	defer func() {
+		for _, f := range append([]*fetchAsk{c.fix, c.out}, c.edge...) {
+			if f == nil {
+				continue
+			}
+			if at := f.sent.Add(c.hedgeAfter(f.id, bt)); at.After(now) {
+				c.wake(at)
+			}
+		}
+	}()
 	edge := t.edge.Load()
 	if edge != nil && c.edgeTo > 0 {
 		if h := t.state.Load().viewHead(); h != nil && h.number >= c.edgeTo || !now.Before(c.edgeBy) {
@@ -446,15 +507,23 @@ func (t *ChainTracker) runFetcher() {
 	}
 	cands := t.fetchCandidates()
 	t.sendTurns(&c.held, cands, now, "vote")
-	if c.fix != nil && !c.fix.hedged {
-		if waiting && c.edge == nil {
-			c.edge = c.fix
+	if waiting && len(c.edge) == 0 {
+		// A fetch already out (the paced loop's, a fix, a vote) brings a
+		// head as soon as one the edge would send.
+		for _, v := range c.ups {
+			if v.out != nil {
+				c.edge = append(c.edge, v.out)
+			}
 		}
-		if at := c.fix.sent.Add(c.hedgeAfter(c.fix.id, bt)); now.Before(at) {
-			c.wake(at)
+	}
+	if c.fix != nil && !c.fix.hedged {
+		if now.Before(c.fix.sent.Add(c.hedgeAfter(c.fix.id, bt))) {
 			return
 		}
 		c.fix.hedged = true
+	}
+	if waiting && slices.ContainsFunc(c.edge, func(f *fetchAsk) bool { return now.Before(f.sent.Add(c.hedgeAfter(f.id, bt))) }) {
+		return
 	}
 	free := c.byScore(cands)
 	if t.fixUp(free, now, waiting) {
@@ -463,8 +532,8 @@ func (t *ChainTracker) runFetcher() {
 	if waiting || len(c.sights) == 0 {
 		if len(free) == 0 {
 			// A hedged edge fetch is still the edge's answer: with every
-			// voter busy, the edge stays until it answers.
-			if edge != nil && (c.edge == nil || c.edge.done) {
+			// voter busy, the edge stays until one answers.
+			if waiting && len(c.edge) == 0 {
 				c.edgeDone = true
 				c.nextAt = now
 			}
@@ -475,12 +544,14 @@ func (t *ChainTracker) runFetcher() {
 			kind = "edge"
 		}
 		c.fix = t.fire(free[0].id, now, kind)
-		if waiting {
+		if waiting && c.fix != nil {
 			// After an idle 2 W the answer jumps over blocks the pins
 			// lack: q answers link it in one round trip (spec §6.8).
-			c.edge = c.fix
+			c.edge = append(c.edge, c.fix)
 			for _, cand := range free[1:min(len(free), max(t.voters.Need, 1))] {
-				t.fire(cand.id, now, "edge")
+				if f := t.fire(cand.id, now, "edge"); f != nil {
+					c.edge = append(c.edge, f)
+				}
 			}
 		}
 		return
@@ -492,13 +563,11 @@ func (t *ChainTracker) runFetcher() {
 	if !t.trigger(cands, now) {
 		t.loop(cands, now, bt, pace)
 	}
-	if c.out != nil {
-		c.wake(c.out.sent.Add(c.hedgeAfter(c.out.id, bt)))
-	}
 }
 
 // fixUp sends the fetches a view stuck below its votes needs (spec §6.8
 // catch-up, guarantee, holder), all at once: each answer moves one vote.
+// While the idle edge waits, they are its fetches.
 func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool) bool {
 	c := &t.fetcher
 	for _, fix := range []struct {
@@ -509,11 +578,14 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 			continue
 		}
 		if c.fix = t.fire(fix.ids[0].id, now, fix.kind); c.fix != nil {
+			sent := []*fetchAsk{c.fix}
 			for _, cand := range fix.ids[1:] {
-				t.fire(cand.id, now, fix.kind)
+				if f := t.fire(cand.id, now, fix.kind); f != nil {
+					sent = append(sent, f)
+				}
 			}
 			if waiting {
-				c.edge = c.fix
+				c.edge = append(c.edge, sent...)
 			}
 			return true
 		}
@@ -590,7 +662,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	case c.fast(cands, bt):
 		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
 		c.dueAt = c.slotAt
-	case c.cacheFed:
+	case c.cacheFed():
 		// The cache's poll brings each block before the vendors hold it: a
 		// fetch only hedges a stalled cache, a block after it is due.
 		c.slotAt = top.at.Add(2 * bt)
@@ -600,11 +672,13 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		c.dueAt = c.slotAt
 	default:
 		c.slotAt = c.expected(bt)
-		c.aimed = true
+		c.dueAt, c.dueTo, c.aimed = c.slotAt.Add(-c.rttOf(id)), id, true
 	}
 	if pace > 0 {
-		if c.dueAt.Before(c.lastAsk.Add(pace)) {
-			c.dueAt = c.lastAsk.Add(pace)
+		// A fetch the pace holds past its aim says nothing of when the
+		// block came.
+		if at := c.lastAsk.Add(pace); c.dueAt.Before(at) {
+			c.dueAt, c.aimed = at, false
 		}
 		return
 	}
@@ -628,11 +702,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 			c.turns = append(c.turns, fetchTurn{id: cand.id})
 		}
 	}
-	if !c.aimed {
-		return
-	}
-	if len(rungs) == 0 {
-		c.dueAt, c.dueTo = c.slotAt.Add(-c.rttOf(id)), id
+	if !c.aimed || len(rungs) == 0 {
 		return
 	}
 	slices.SortStableFunc(rungs, func(a, b fetchCandidate) int { return cmp.Compare(c.score(b.id), c.score(a.id)) })
@@ -703,8 +773,9 @@ func (t *ChainTracker) vote(cands []fetchCandidate, now time.Time, bt time.Durat
 		// bound then reads a block, so the state lane's Latest (LikelyHeld)
 		// trails a block. The vote waits until its voter likely holds the
 		// block (heldWait), at most a block.
-		if at := top.from.Add(min(c.voter(cand.id).heldWait(), bt)); c.cacheFed && at.After(now) {
+		if at := top.from.Add(min(c.voter(cand.id).heldWait(), bt)); c.cacheFed() && at.After(now) {
 			c.held = append(c.held, fetchTurn{cand.id, at})
+			c.wake(at)
 			continue
 		}
 		t.fire(cand.id, now, "vote")
@@ -774,7 +845,7 @@ func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 	switch i := slices.IndexFunc(free, func(cand fetchCandidate) bool { return cand.id == by }); {
 	case i >= 0 && held:
 		f = t.fireBlock(by, "held", n, now)
-	case c.cacheFed:
+	case c.cacheFed():
 	case i >= 0:
 		f = t.fire(by, now, "proof")
 	case len(free) > 0:
@@ -806,7 +877,7 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 		if at := c.out.sent.Add(c.hedgeAfter(c.out.id, bt)); now.Before(at) {
 			return
 		}
-		c.out.hedged, c.out, c.lastDone = true, nil, now
+		c.out.hedged, c.out, c.lastDone, c.dueAt = true, nil, now, now
 	}
 	if c.ahead >= c.target && t.readAheadStale(now) {
 		c.ahead = 0
@@ -855,7 +926,7 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 		return
 	}
 	f.again, c.again = c.again, false
-	if kind == "probe" && c.aimed {
+	if kind == "probe" && c.aimed && f.ofTarget() {
 		c.probe = f
 	}
 	c.out, c.tries, c.lastAsk, c.dueAt = f, c.tries+1, now, time.Time{}
@@ -876,11 +947,11 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 	rtt := c.bestRTT(cands)
 	if c.fast(cands, bt) {
 		c.misses++
-		c.dueAt = c.lastAsk.Add(min(max(2*rtt, bt, pace)<<min(c.misses-1, 16), t.W()))
+		c.dueAt = c.lastAsk.Add(max(min(max(2*rtt, bt)<<min(c.misses-1, 16), t.W()), pace))
 		return
 	}
 	win := c.window(cands, bt)
-	if pace == 0 && !c.cacheFed && c.tries <= fetchRetries && c.misses <= 1 {
+	if pace == 0 && !c.cacheFed() && c.tries <= fetchRetries && c.misses <= 1 {
 		if at := c.lastDone.Add(max(2*rtt, win/7) << max(c.tries-1, 0)); !at.After(c.slotAt.Add(win)) {
 			c.dueAt = at
 			return
@@ -925,7 +996,7 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 // number, whose header is id's held header (HeaderHeld); no head fetch.
 func (t *ChainTracker) fireBlock(id, kind string, number uint64, now time.Time) *fetchAsk {
 	c := &t.fetcher
-	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind, byNumber: true}
+	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind, number: number}
 	seq := c.seq
 	if !t.fetchHeld(id, number, func(a common.HeadAnswer) { t.fetchAnswered(seq, f, a) }) {
 		return nil
@@ -956,7 +1027,7 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		v.out = nil
 	}
 	now := time.Now()
-	if !a.At.IsZero() && !f.byNumber {
+	if !a.At.IsZero() && f.number == 0 {
 		if a.At.After(c.taken[f.id]) {
 			c.taken[f.id] = a.At
 		}
@@ -965,22 +1036,26 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		}
 	}
 	sh, ok := a.Header.(SourceHeader)
-	if f == c.edge {
-		// The edge waits for the view to reach what its fetch brought: a
-		// jump over blocks the pins lack reaches it only once linked.
+	if i := slices.Index(c.edge, f); i >= 0 {
+		// The edge waits for the view to reach what a fetch of it brought:
+		// a jump over blocks the pins lack reaches it only once linked.
+		// One that failed or brought nothing new leaves it to the others.
+		c.edge = slices.Delete(c.edge, i, i+1)
 		if h := t.state.Load().viewHead(); a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) {
-			c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
-		} else {
+			if c.edgeTo == 0 {
+				c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
+			}
+		} else if len(c.edge) == 0 && c.edgeTo == 0 {
 			c.edgeDone = true
 		}
 	}
-	if a.Err == nil && ok && sh.h != nil && !a.At.IsZero() && !f.byNumber {
+	if a.Err == nil && ok && sh.h != nil && !a.At.IsZero() && f.number == 0 {
 		c.answered(f.id, sh.h.number, a.At)
 	}
 	current := f.top == c.top()
 	outcome := "failed"
 	switch {
-	case f.byNumber && errors.Is(a.Err, errHeldNotFound):
+	case f.number > 0 && errors.Is(a.Err, errHeldNotFound):
 		outcome = "early"
 	case a.Err != nil || !ok || sh.h == nil:
 	case sh.h.number > f.top:
@@ -999,7 +1074,7 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 	default:
 		outcome = "same"
 	}
-	if current && outcome == "early" && (loop || f.kind == "rung") && a.At.After(c.earlyAt) {
+	if current && outcome == "early" && (loop || f.kind == "rung") && f.ofTarget() && a.At.After(c.earlyAt) {
 		c.earlyAt = a.At
 	}
 	if loop && current {

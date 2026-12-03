@@ -756,6 +756,95 @@ func TestChainTracker(t *testing.T) {
 		assert.True(t, c.RevertedFinal(fin))
 		assert.False(t, c.RevertedFinal(fin+1), "a pin above Finalized keeps its cache entry")
 	})
+
+	// The head fetcher's top sight follows the chain the pins follow (spec
+	// §6.8 top sight): one voter's head 30M ahead on a parent nobody holds
+	// is no sight, and pins that move down drop the sights above them. As
+	// the top, either made every fetch answer below the target, so the
+	// loop backed off to W.
+	t.Run("the fetcher's top sight follows the pins", func(t *testing.T) {
+		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		top := func() uint64 {
+			got := make(chan uint64, 1)
+			c.mb.put(trackerMsg{kind: msgCall, fn: func() { got <- c.fetcher.top() }})
+			return <-got
+		}
+		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+		require.Equal(t, uint64(10), top())
+		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), true)
+		c.Sync(context.Background())
+		assert.Equal(t, uint64(10), top(), "a head far above the pins is no sight")
+		voteChain(t, c, "a", "b", 5, 5, testHash("a", 4))
+		voteChain(t, c, "b", "b", 5, 5, testHash("a", 4))
+		v, ok := c.HashAt(5)
+		require.True(t, ok)
+		require.Equal(t, testHash("b", 5), v, "the pins moved down to 5")
+		assert.Equal(t, uint64(5), top(), "the sights above the rewound head are dropped")
+	})
+}
+
+// The head fetcher lays each slot where spec §6.8 puts it. Paced demand
+// alone (the follow tap's 1 s on 12 s blocks): the slot's fetch goes a
+// round trip before the block's expected arrival, not the pace after the
+// last fetch, which answered early and skipped the block's slot. A cache
+// that led the lane and then stalls leaves it to the aimed loop once
+// vendors brought two blocks; one trailing them by a moment keeps it.
+// Where every block is a phase (a block time 4× too long), the phases
+// span 16 numbers and the period takes over from it.
+func TestHeadFetcher_Slots(t *testing.T) {
+	c := newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+	run := func(fn func(f *headFetcher)) {
+		done := make(chan struct{})
+		c.mb.put(trackerMsg{kind: msgCall, fn: func() { fn(&c.fetcher); close(done) }})
+		<-done
+	}
+	cands := []fetchCandidate{{id: "a", poller: common.NewFakeEvmStatePoller(0, 0)}}
+	now := time.Now()
+
+	bt := 12 * time.Second
+	var due, slot time.Time
+	run(func(f *headFetcher) {
+		f.reset()
+		f.saw(100, now, now, HeaderPolled, 1_700_000_000, bt)
+		f.lastAsk = now
+		c.newSlot(cands, 101, now, bt, time.Second)
+		due, slot = f.dueAt, f.slotAt
+	})
+	assert.Equal(t, slot.Add(-fetchUnknownRTT), due, "a paced slot's fetch goes a round trip before the block, not at the pace")
+
+	bt = 2 * time.Second
+	var fed, stalled, trailing bool
+	run(func(f *headFetcher) {
+		f.reset()
+		f.saw(10, now, now, HeaderCached, 1_700_000_010, bt)
+		f.saw(11, now.Add(bt), now.Add(bt), HeaderCached, 1_700_000_012, bt)
+		c.newSlot(cands, 12, now.Add(bt), bt, 0)
+		fed = !f.aimed
+		f.saw(12, now.Add(2*bt), now.Add(2*bt), HeaderPolled, 1_700_000_014, bt)
+		f.saw(13, now.Add(3*bt), now.Add(3*bt), HeaderPolled, 1_700_000_016, bt)
+		c.newSlot(cands, 14, now.Add(3*bt), bt, 0)
+		stalled = f.aimed
+		f.saw(13, now.Add(3*bt+300*time.Millisecond), now.Add(3*bt), HeaderCached, 1_700_000_016, bt)
+		f.saw(14, now.Add(4*bt), now.Add(4*bt), HeaderPolled, 1_700_000_018, bt)
+		c.newSlot(cands, 15, now.Add(4*bt), bt, 0)
+		trailing = !f.aimed
+	})
+	assert.True(t, fed, "the cache's poll feeds the lane: its fetch only hedges")
+	assert.True(t, stalled, "a stalled cache leaves the lane to the aimed loop")
+	assert.True(t, trailing, "a cache a moment behind the vendors feeds the lane again")
+
+	bt = time.Second
+	var period time.Duration
+	run(func(f *headFetcher) {
+		f.reset()
+		for i := range uint64(24) {
+			at := now.Add(time.Duration(i) * 250 * time.Millisecond)
+			f.saw(200+i, at, at, HeaderPolled, 0, bt)
+		}
+		period = f.period(bt)
+	})
+	assert.Equal(t, 250*time.Millisecond, period, "the phases' own period, not the block time estimate")
 }
 
 func putReceipts(c *ChainTracker, blockHash string, receipts []integrity.Receipt) {
