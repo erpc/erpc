@@ -1437,17 +1437,21 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 	// its poll publishes the views traffic dated, so a read just after that
 	// poll finds the view due after the wake: the woken poll reuses it and
 	// the read waits for no vendor fetch.
-	stopBusy := make(chan struct{})
+	// The busy loop ends with the test, an assertion's exit included: the
+	// cleanup cancels it and waits for it before the pods stop.
+	peer, stopBusy := context.WithCancel(t.Context())
 	busyDone := make(chan struct{})
+	t.Cleanup(func() {
+		stopBusy()
+		<-busyDone
+	})
 	go func() {
 		defer close(busyDone)
-		for {
+		for peer.Err() == nil {
+			rpc(peer, pod2+"?use-upstream=rpc1", balance)
 			select {
-			case <-stopBusy:
-				return
-			default:
-				getBalance(pod2 + "?use-upstream=rpc1")
-				time.Sleep(100 * time.Millisecond)
+			case <-peer.Done():
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
 	}()
@@ -1462,7 +1466,7 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 	require.Contains(t, getBalance(pod1), `"value":42`)
 	require.Less(t, time.Since(sent), slotDelay, "pod-1's read waited for a fetch while pod-2 kept the view due")
 	require.Empty(t, pollsSince(sent), "pod-1's woken poll fetched while pod-2 kept the view due")
-	close(stopBusy)
+	stopBusy()
 	<-busyDone
 
 	// 7. rpc2 dies under demand on both pods. One pod can win every poll
