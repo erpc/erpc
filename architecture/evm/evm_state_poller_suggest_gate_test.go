@@ -38,6 +38,8 @@ type suggestGateUpstream struct {
 	mu       sync.Mutex
 	chainId  string
 	chainErr error
+	// heads, while open, holds every head read, as a slow node does.
+	heads chan struct{}
 }
 
 func newSuggestGateUpstream(configuredChainId int64, detected string, detectErr error) *suggestGateUpstream {
@@ -84,7 +86,16 @@ func (u *suggestGateUpstream) UncordonClass(method, reason string, class common.
 func (u *suggestGateUpstream) ShouldHandleMethod(string) (bool, error) {
 	return true, nil
 }
-func (u *suggestGateUpstream) Forward(context.Context, *common.NormalizedRequest, bool, bool) (*common.NormalizedResponse, error) {
+func (u *suggestGateUpstream) Forward(ctx context.Context, _ *common.NormalizedRequest, _, _ bool) (*common.NormalizedResponse, error) {
+	u.mu.Lock()
+	heads := u.heads
+	u.mu.Unlock()
+	if heads != nil {
+		select {
+		case <-heads:
+		case <-ctx.Done():
+		}
+	}
 	return nil, nil
 }
 func (u *suggestGateUpstream) Cordon(method, reason string) {
@@ -186,8 +197,9 @@ func chainIdRecheckFast(t *testing.T) {
 
 // A fixed endpoint recovers without any further head move: the recheck lifts
 // the availability class it set, and only that class, so an operator cordon
-// placed meanwhile stays. The lift ends heads' gate first, reads the head,
-// then lifts the class: the class list is the lift's end.
+// placed meanwhile stays. The lift reads the head first, then lifts the
+// class: while that read is out, readers still see the cordon, so neither
+// the ceiling nor the voter set takes the counter from before it.
 func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	chainIdRecheckFast(t)
 	up := newSuggestGateUpstream(123, "999", nil)
@@ -203,7 +215,14 @@ func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	assert.True(t, p.ChainIdCordoned())
 
 	up.Cordon("*", "ops maintenance")
+	heads := make(chan struct{})
+	up.mu.Lock()
+	up.heads = heads
+	up.mu.Unlock()
 	up.setChainId("123", nil)
+	assert.Never(t, func() bool { return !p.ChainIdCordoned() }, 300*time.Millisecond, 5*time.Millisecond,
+		"the cordon shows until the lift's head read answers")
+	close(heads)
 	require.Eventually(t, func() bool {
 		return slices.Equal([]common.CordonClass{common.CordonClassOperator}, up.cordonClasses())
 	}, 2*time.Second, 10*time.Millisecond, "matching chainId must lift only the availability class, with no head move")
