@@ -78,7 +78,9 @@ func TestPollDemand(t *testing.T) {
 	require.True(t, d.Active())
 	require.True(t, closedWithin(secondRequested, time.Second))
 	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a read passed the gate before a poll refreshed a view")
-	d.Refreshed()
+	d.Refreshed(time.Now().Add(-time.Second))
+	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a view due before the wake passed the gate")
+	d.Refreshed(time.Now())
 	require.True(t, closedWithin(secondServed, time.Second))
 	hold.Store(false)
 

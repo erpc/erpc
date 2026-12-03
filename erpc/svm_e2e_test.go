@@ -1155,8 +1155,9 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 // poll demand) through two pods that share redis, over HTTP: no poll without
 // a client, a read that ends the quiet spell answered once a woken poll left
 // a slot view fresh (a probe answered with no slot releases nothing), one
-// poll per debounce across both pods under demand, and no poll once the
-// cooldown after the last client ends.
+// poll per debounce across both pods under demand, no poll once the
+// cooldown after the last client ends, and no wait on a wake while a busy
+// peer keeps the view due.
 func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -1345,7 +1346,31 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
 	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")
 
-	// 6. rpc2 dies under demand on both pods. One pod can win every poll
+	// 6. A pod whose peer stays busy wakes on the peer's slot view: the
+	// view's next poll is due after the wake, so the woken poll reuses it
+	// and the first read waits for no vendor fetch.
+	stopBusy := make(chan struct{})
+	busyDone := make(chan struct{})
+	go func() {
+		defer close(busyDone)
+		for {
+			select {
+			case <-stopBusy:
+				return
+			default:
+				getBalance(pod2)
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}()
+	time.Sleep(cooldown + 3*tick)
+	sent = time.Now()
+	require.Contains(t, getBalance(pod1), `"value":42`)
+	require.Less(t, time.Since(sent), slotDelay, "pod-1's read waited for a fetch while pod-2 kept the view due")
+	close(stopBusy)
+	<-busyDone
+
+	// 7. rpc2 dies under demand on both pods. One pod can win every poll
 	// turn, so the other never polls rpc2; both still cordon it after 2
 	// dead polls, counted in the turn's record, and every read answers
 	// from rpc1.

@@ -387,11 +387,14 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 			if err := e.Poll(nctx); err != nil && !errors.Is(nctx.Err(), context.Canceled) {
 				e.logger.Warn().Err(err).Msg("svm state poll failed")
 			}
-			// A probe that answers with no slot (a 429, a 5xx, a JSON-RPC
-			// error) proves liveness but refreshes no view: only a fresh
-			// latest view ends the wait of reads sent since the wake.
-			if d := e.demand.Load(); d != nil && e.LatestSlot() > 0 {
-				d.Refreshed()
+			// A latest view's report stands until the next poll is due, a
+			// debounce on: one due at or after the wake is the woken poll's
+			// answer, fetched or reused (Poll), and ends the wait of reads
+			// sent since the wake. A probe that answers with no slot (a 429,
+			// a 5xx, a JSON-RPC error) leaves the view the quiet spell left,
+			// however fresh, and routing never reads a shadow's.
+			if d := e.demand.Load(); d != nil && !e.upstream.Config().IsShadow() {
+				d.Refreshed(e.latestSlotShared.ReportAt().Add(time.Duration(e.debounceInterval.Load())))
 			}
 		}()
 	}

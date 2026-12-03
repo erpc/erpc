@@ -360,23 +360,18 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 		if !ok {
 			break
 		}
-		if e.pollPass(interval, paid) {
-			if d := e.demand.Load(); d != nil {
-				d.Refreshed()
-			}
-		}
+		e.pollPass(interval, paid)
 	}
 	e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 }
 
 // pollPass is one full state poll, its latest part met by any local fetch
-// sent within latestPace; it reports whether the latest part got an
-// answer. A paid tick's latest part is a number need instead, met by the
-// shared counter too: a woken poll whose counter a busy peer refreshed
-// within the interval fetches nothing (spec §6.8 poll demand), and the
-// read that woke it fetches the lane's heads itself (the idle edge). A
-// panic ends the pass, never the loop.
-func (e *EvmStatePoller) pollPass(interval time.Duration, paid bool) (answered bool) {
+// sent within latestPace. A paid tick's latest part is a number need
+// instead, met by the shared counter too: a woken poll whose counter a busy
+// peer refreshed within the interval fetches nothing (spec §6.8 poll
+// demand), and the read that woke it fetches the lane's heads itself (the
+// idle edge). A panic ends the pass, never the loop.
+func (e *EvmStatePoller) pollPass(interval time.Duration, paid bool) {
 	defer e.recoverHeadPanic("poll-loop")
 	// Calculate timeout based on shared state config:
 	// 1. Wait for distributed lock (up to lockTtl)
@@ -401,7 +396,7 @@ func (e *EvmStatePoller) pollPass(interval time.Duration, paid bool) (answered b
 	if paid {
 		need = common.HeadNeedNumber
 	}
-	answered, err := e.poll(nctx, need, e.latestPace(interval))
+	err := e.poll(nctx, need, e.latestPace(interval))
 	if err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
@@ -410,7 +405,6 @@ func (e *EvmStatePoller) pollPass(interval time.Duration, paid bool) (answered b
 			e.logger.Warn().Err(err).Msgf("failed to poll evm state")
 		}
 	}
-	return answered
 }
 
 // latestPace is how old a local fetch may be and still meet a full poll's
@@ -468,17 +462,15 @@ func (e *EvmStatePoller) bindPolledLocked() {
 // Poll fetches the upstream's state: latest, finalized, syncing and the
 // earliest probes.
 func (e *EvmStatePoller) Poll(ctx context.Context) error {
-	_, err := e.poll(ctx, common.HeadNeedHash, 0)
-	return err
+	return e.poll(ctx, common.HeadNeedHash, 0)
 }
 
 // poll is Poll with its latest part an Ask with need met within
 // latestPace (at least the cadence): for a hash need, a local fetch, so
 // requests that Ask the upstream often enough keep its hash vote as fresh
 // as the interval poll would, and the poll sends no latest fetch of its
-// own (spec §6.8 periodic poll). latestOK reports whether the latest part
-// got an answer.
-func (e *EvmStatePoller) poll(ctx context.Context, need common.HeadNeed, latestPace time.Duration) (latestOK bool, err error) {
+// own (spec §6.8 periodic poll).
+func (e *EvmStatePoller) poll(ctx context.Context, need common.HeadNeed, latestPace time.Duration) error {
 	var wg sync.WaitGroup
 	var errs []error
 	ermu := &sync.Mutex{}
@@ -505,7 +497,6 @@ func (e *EvmStatePoller) poll(ctx context.Context, need common.HeadNeed, latestP
 			ermu.Unlock()
 			return
 		}
-		latestOK = true
 	}()
 
 	// Fetch finalized block (if upstream supports)
@@ -592,7 +583,7 @@ func (e *EvmStatePoller) poll(ctx context.Context, need common.HeadNeed, latestP
 
 	wg.Wait()
 
-	return latestOK, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // resolveDebounce returns the debounce interval for poll methods.
