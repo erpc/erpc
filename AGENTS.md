@@ -305,6 +305,7 @@ the relevant one before reasoning about a panel:
 - `make fmt` clean.
 - `make test-fast` green locally; `make test` (race) green in CI.
 - Brief test plan in the description.
+- **AI assistance metadata (required by CI):** include **Model**, **Harness / skills**, and **Thinking level** in the PR description (`None` for human-only PRs). Never guess your model, harness, or thinking level if not provided in runtime context — ask the user before opening the PR.
 - **Docs ride along:** any new feature, config field, changed default, new
   edge case, or new metric updates the matching page under `docs/pages/` in
   the same PR (see "Docs conventions" below).

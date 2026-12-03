@@ -281,6 +281,19 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			finality.String(),
 			nq.UserId(),
 		).Observe(dur.Seconds())
+		// Only an answer an upstream sent now has a try to time; a cache hit
+		// or a multiplexed copy, which caused no try, is left out.
+		if try, ok := resp.TryDuration(); ok {
+			telemetry.ObserverHandle(telemetry.MetricNetworkAnswerDuration,
+				p.Config.Id,
+				network.Label(),
+				vendor,
+				upstreamId,
+				method,
+				finality.String(),
+				nq.UserId(),
+			).Observe(try.Seconds())
+		}
 		return resp, err
 	} else {
 		// FALLBACK SERVE: a fallback-eligible rejection (recordOnly verdict

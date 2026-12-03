@@ -2595,6 +2595,15 @@ export interface MetricsCustomizationConfig {
 export interface MetricLabelCustomizationConfig {
   subject: string;
   action: 'keep' | 'drop';
+  /**
+   * When applies the rule only to series whose value of each named label is
+   * one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+   * Values are matched exactly against the label's full value, before any
+   * rule drops it, so a key may name a dropped label. A label some series keep
+   * stays on the family; series that drop it carry it as "" and collapse
+   * together as an unconditional drop collapses them.
+   */
+  when?: { [key: string]: string[]};
 }
 /**
  * RateLimitStoreConfig defines where rate limit counters are stored
