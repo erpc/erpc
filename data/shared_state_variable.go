@@ -985,7 +985,9 @@ func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTim
 	}
 }
 
-func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
+// tryAcquireLock takes the counter's remote lock and returns where its
+// holder reads and writes the counter (storeUnder); nil when not taken.
+func (c *counterInt64) tryAcquireLock(ctx context.Context) (lockedStore, func()) {
 	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl)
 	if err != nil {
 		// Log differently based on error type
@@ -999,7 +1001,7 @@ func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
 	}
 	if lock != nil && !lock.IsNil() {
 		c.registry.logger.Debug().Str("key", c.key).Msg("acquired remote lock for counter")
-		return func() {
+		return storeUnder(lock, c.registry.connector), func() {
 			unlockCtx, cancel := context.WithTimeout(c.registry.appCtx, c.registry.lockTtl)
 			defer cancel()
 			if err := lock.Unlock(unlockCtx); err != nil {
@@ -1014,7 +1016,7 @@ func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *counterInt64) localState() CounterInt64State {
@@ -1028,8 +1030,8 @@ func (c *counterInt64) localState() CounterInt64State {
 	}
 }
 
-func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State, bool) {
-	remoteVal, err := c.registry.connector.Get(ctx, ConnectorMainIndex, c.key, "value", nil)
+func (c *counterInt64) tryGetRemoteState(ctx context.Context, store lockedStore) (CounterInt64State, bool) {
+	remoteVal, err := store.Get(ctx, ConnectorMainIndex, c.key, "value", nil)
 	if err != nil {
 		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("remote counter value not found, will initialize it")
@@ -1045,7 +1047,7 @@ func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State
 	return st, ok
 }
 
-func (c *counterInt64) updateRemoteState(ctx context.Context, st CounterInt64State) {
+func (c *counterInt64) updateRemoteState(ctx context.Context, store lockedStore, st CounterInt64State) {
 	if st.UpdatedBy == "" {
 		st.UpdatedBy = c.registry.instanceId
 	}
@@ -1058,9 +1060,9 @@ func (c *counterInt64) updateRemoteState(ctx context.Context, st CounterInt64Sta
 		return
 	}
 
-	err = c.registry.connector.Set(ctx, c.key, "value", payload, nil)
+	err = store.Set(ctx, c.key, "value", payload, nil)
 	if err == nil {
-		err = c.registry.connector.PublishCounterInt64(ctx, c.key, st)
+		err = store.PublishCounterInt64(ctx, c.key, st)
 	}
 	if err != nil {
 		c.registry.logger.Debug().Err(err).
@@ -1120,7 +1122,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 			// Acquire distributed lock with a bounded wait budget.
 			// NOTE: This is a background operation and MUST NOT block request flow.
 			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait)
-			unlock := c.tryAcquireLock(lockCtx)
+			store, unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
 				// Could not acquire lock quickly; rely on publish-only propagation for now.
@@ -1134,7 +1136,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 
 				// Reconcile with remote under the distributed lock.
 				getCtx, getCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-				remote, remoteOk := c.tryGetRemoteState(getCtx)
+				remote, remoteOk := c.tryGetRemoteState(getCtx, store)
 				getCancel()
 
 				// Adopt the newer state by UpdatedAt ordering.
@@ -1166,7 +1168,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 
 				if !remoteOk || local.UpdatedAt > remote.UpdatedAt {
 					pctx, cancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-					c.updateRemoteState(pctx, local)
+					c.updateRemoteState(pctx, store, local)
 					cancel()
 				}
 			}()

@@ -652,7 +652,7 @@ The RDS `db-XXXXXXXXXXXXXXXX` resource ID is the instance's resource ID (RDS con
 
 5. **DynamoDB `lockRetryInterval` has no default.** Zero duration → retry loop spins as fast as the DynamoDB API under contention. Set `dynamodb.lockRetryInterval: 100ms` in production. Contrast: Redis defaults to `500ms`. [`data/dynamodb.go:L660-L688`](https://github.com/erpc/erpc/blob/main/data/dynamodb.go#L660-L688)
 
-6. **PostgreSQL advisory lock is non-blocking.** `pg_try_advisory_xact_lock` returns immediately with `false` if locked. No built-in retry loop — callers must implement their own. [`data/postgresql.go:L558-L573`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L558-L573)
+6. **PostgreSQL advisory lock is non-blocking.** `pg_try_advisory_xact_lock` returns immediately with `false` if locked. No built-in retry loop — callers must implement their own. A held lock keeps its transaction's pool connection until `Unlock`; shared state reads and writes the record the lock guards in that transaction, so a pool of one connection runs it, and the write shows to other instances at `Unlock`. [`data/postgresql.go:L695-L810`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L695-L810)
 
 7. **PostgreSQL timeouts cannot be set via connection URI.** Unlike Redis, `initTimeout`, `getTimeout`, and `setTimeout` are always Go context deadlines. Setting `connect_timeout=5` in the DSN does NOT populate `initTimeout`. Configure all three explicitly in YAML. [`data/postgresql.go:L130-L134`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L130-L134)
 
@@ -736,6 +736,7 @@ The RDS `db-XXXXXXXXXXXXXXXX` resource ID is the instance's resource ID (RDS con
 | `PostgreSQLConnector.Lock` | PostgreSQL | |
 | `PostgreSQLConnector.Unlock` | PostgreSQL | |
 | `PostgreSQLConnector.PublishCounterInt64` | PostgreSQL | |
+| `PostgreSQLLock.Get` / `PostgreSQLLock.Set` / `PostgreSQLLock.PublishCounterInt64` | PostgreSQL | Shared-state I/O in a held lock's transaction |
 | `PostgreSQLConnector.getCurrentValue` | PostgreSQL | Detail span |
 | `PostgreSQLConnector.getWithWildcard` | PostgreSQL | Detail span |
 | `ConnectorFailsafe.Get` | FailsafeConnector | `connector.id`, `connector.partition_key`, `connector.range_key`, `failsafe.match_method`, `result.bytes` |

@@ -60,6 +60,25 @@ type DistributedLock interface {
 	IsNil() bool
 }
 
+// lockedStore is where the holder of a lock reads and writes the records
+// the lock guards (storeUnder).
+type lockedStore interface {
+	Get(ctx context.Context, index, partitionKey, rangeKey string, metadata interface{}) ([]byte, error)
+	Set(ctx context.Context, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error
+	PublishCounterInt64(ctx context.Context, key string, value CounterInt64State) error
+}
+
+// storeUnder returns where the holder of lock reads and writes: the lock
+// itself when it is a lockedStore, else c. A PostgreSQL lock keeps a pool
+// connection in its transaction: c's own calls would wait for a second
+// connection, and none comes while locks hold every one.
+func storeUnder(lock DistributedLock, c Connector) lockedStore {
+	if s, ok := lock.(lockedStore); ok {
+		return s
+	}
+	return c
+}
+
 type KeyValuePair struct {
 	PartitionKey string
 	RangeKey     string

@@ -106,12 +106,20 @@ type pgxListener struct {
 }
 
 var _ DistributedLock = &postgresLock{}
+var _ lockedStore = &postgresLock{}
+
+// pgQuerier runs a statement on a pool connection or in a lock's transaction.
+type pgQuerier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 type postgresLock struct {
-	conn   *pgxpool.Pool
-	lockID int64
-	logger *zerolog.Logger
-	tx     pgx.Tx
+	conn      *pgxpool.Pool
+	connector *PostgreSQLConnector
+	lockID    int64
+	logger    *zerolog.Logger
+	tx        pgx.Tx
 }
 
 func (l *postgresLock) IsNil() bool {
@@ -582,6 +590,10 @@ func (p *PostgreSQLConnector) Set(ctx context.Context, partitionKey, rangeKey st
 		p.logger.Debug().Int("length", len(value)).Str("partitionKey", partitionKey).Str("rangeKey", rangeKey).Msg("writing to postgres")
 	}
 
+	return p.set(ctx, pool, span, partitionKey, rangeKey, value, ttl)
+}
+
+func (p *PostgreSQLConnector) set(ctx context.Context, q pgQuerier, span trace.Span, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error {
 	var expiresAt *time.Time
 	if ttl != nil && *ttl > 0 {
 		t := time.Now().UTC().Add(*ttl)
@@ -591,15 +603,16 @@ func (p *PostgreSQLConnector) Set(ctx context.Context, partitionKey, rangeKey st
 	ctx, cancel := context.WithTimeout(ctx, p.setTimeout)
 	defer cancel()
 
+	var err error
 	if expiresAt != nil {
-		_, err = pool.Exec(ctx, fmt.Sprintf(`
+		_, err = q.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s (partition_key, range_key, value, expires_at)
 			VALUES ($1, $2, $3, $4)
 			ON CONFLICT (partition_key, range_key) DO UPDATE
 			SET value = $3, expires_at = $4
 		`, p.table), partitionKey, rangeKey, value, expiresAt)
 	} else {
-		_, err = pool.Exec(ctx, fmt.Sprintf(`
+		_, err = q.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s (partition_key, range_key, value)
 			VALUES ($1, $2, $3)
 			ON CONFLICT (partition_key, range_key) DO UPDATE
@@ -633,9 +646,10 @@ func (p *PostgreSQLConnector) Get(ctx context.Context, index, partitionKey, rang
 	}
 	defer release()
 
-	var query string
-	var args []interface{}
+	return p.get(ctx, pool, span, index, partitionKey, rangeKey)
+}
 
+func (p *PostgreSQLConnector) get(ctx context.Context, q pgQuerier, span trace.Span, index, partitionKey, rangeKey string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.getTimeout)
 	defer cancel()
 
@@ -643,20 +657,20 @@ func (p *PostgreSQLConnector) Get(ctx context.Context, index, partitionKey, rang
 	// index. On the main index it is part of the key: SVM writes reads without
 	// minContextSlot under "svm:<cluster>:*", and other connectors read it as is.
 	if strings.HasSuffix(rangeKey, "*") || (index == ConnectorReverseIndex && strings.HasSuffix(partitionKey, "*")) {
-		return p.getWithWildcard(ctx, pool, index, partitionKey, rangeKey)
+		return p.getWithWildcard(ctx, q, index, partitionKey, rangeKey)
 	}
 
-	query = fmt.Sprintf(`
+	query := fmt.Sprintf(`
 		SELECT value FROM %s
 		WHERE partition_key = $1 AND range_key = $2
 		AND (expires_at IS NULL OR expires_at > NOW())
 	`, p.table)
-	args = []interface{}{partitionKey, rangeKey}
+	args := []interface{}{partitionKey, rangeKey}
 
 	p.logger.Debug().Str("query", query).Interface("args", args).Msg("getting item from postgres")
 
 	var value []byte
-	err = pool.QueryRow(ctx, query, args...).Scan(&value)
+	err := q.QueryRow(ctx, query, args...).Scan(&value)
 
 	if err != nil {
 		p.handleConnectionFailure(err)
@@ -734,10 +748,11 @@ func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl time.Dur
 	p.logger.Trace().Str("key", key).Int64("lockID", lockID).Msg("distributed lock acquired")
 
 	return &postgresLock{
-		conn:   pool,
-		lockID: lockID,
-		logger: p.logger,
-		tx:     tx,
+		conn:      pool,
+		connector: p,
+		lockID:    lockID,
+		logger:    p.logger,
+		tx:        tx,
 	}, nil
 }
 
@@ -771,6 +786,27 @@ func (l *postgresLock) Unlock(ctx context.Context) error {
 
 	l.tx = nil
 	return nil
+}
+
+// Get, Set and PublishCounterInt64 run in the lock's transaction, on the
+// connection the lock holds: see storeUnder. A write shows to others, and a
+// notify reaches them, when Unlock commits.
+func (l *postgresLock) Get(ctx context.Context, index, partitionKey, rangeKey string, _ interface{}) ([]byte, error) {
+	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.Get")
+	defer span.End()
+	return l.connector.get(ctx, l.tx, span, index, partitionKey, rangeKey)
+}
+
+func (l *postgresLock) Set(ctx context.Context, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error {
+	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.Set")
+	defer span.End()
+	return l.connector.set(ctx, l.tx, span, partitionKey, rangeKey, value, ttl)
+}
+
+func (l *postgresLock) PublishCounterInt64(ctx context.Context, key string, value CounterInt64State) error {
+	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.PublishCounterInt64")
+	defer span.End()
+	return l.connector.publish(ctx, l.tx, span, key, value)
 }
 
 func (p *PostgreSQLConnector) WatchCounterInt64(ctx context.Context, key string) (<-chan CounterInt64State, func(), error) {
@@ -857,6 +893,10 @@ func (p *PostgreSQLConnector) PublishCounterInt64(ctx context.Context, key strin
 	}
 	defer release()
 
+	return p.publish(ctx, pool, span, key, value)
+}
+
+func (p *PostgreSQLConnector) publish(ctx context.Context, q pgQuerier, span trace.Span, key string, value CounterInt64State) error {
 	p.logger.Debug().Str("key", key).Int64("value", value.Value).Msg("publishing counter update to postgres")
 
 	channel := sanitizeChannelName(fmt.Sprintf("counter_%s", key))
@@ -865,7 +905,7 @@ func (p *PostgreSQLConnector) PublishCounterInt64(ctx context.Context, key strin
 		common.SetTraceSpanError(span, err)
 		return err
 	}
-	_, err = pool.Exec(ctx, "SELECT pg_notify($1, $2)", channel, string(payload))
+	_, err = q.Exec(ctx, "SELECT pg_notify($1, $2)", channel, string(payload))
 
 	if err != nil {
 		common.SetTraceSpanError(span, err)
@@ -1184,11 +1224,9 @@ func postgresLikePattern(s string) string {
 // "evm:1:%" read "evm:1:systx:*", the same chain under cacheKeySuffix systx.
 const postgresPartitionSegmentRegex = `^([^:\\]|\\.)*$`
 
-// getWithWildcard takes an already-acquired pool from the caller so it
-// shares the same RLock-scope and skips a redundant nil check. Caller is
-// responsible for ensuring `pool` is non-nil and that the connMu read lock
-// is held for the duration of this call.
-func (p *PostgreSQLConnector) getWithWildcard(ctx context.Context, pool *pgxpool.Pool, index, partitionKey, rangeKey string) ([]byte, error) {
+// getWithWildcard runs on q, which the caller holds: an acquired pool under
+// the connMu read lock, or a lock's transaction.
+func (p *PostgreSQLConnector) getWithWildcard(ctx context.Context, q pgQuerier, index, partitionKey, rangeKey string) ([]byte, error) {
 	ctx, span := common.StartDetailSpan(ctx, "PostgreSQLConnector.getWithWildcard",
 		trace.WithAttributes(
 			attribute.String("index", index),
@@ -1233,7 +1271,7 @@ func (p *PostgreSQLConnector) getWithWildcard(ctx context.Context, pool *pgxpool
 	p.logger.Debug().Str("query", query).Interface("args", args).Msg("getting item from postgres with wildcard")
 
 	var value []byte
-	err := pool.QueryRow(ctx, query, args...).Scan(&value)
+	err := q.QueryRow(ctx, query, args...).Scan(&value)
 
 	if errors.Is(err, pgx.ErrNoRows) {
 		err := common.NewErrRecordNotFound(partitionKey, rangeKey, PostgreSQLDriverName)
