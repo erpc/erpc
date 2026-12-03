@@ -562,9 +562,12 @@ func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 	// Safe to read the latest slot now — the processed-slot goroutine has
 	// joined (and on a skipped tick the shared value is traffic-fed and
 	// current). Both sides are the shared values, so every instance reads
-	// the same lag.
+	// the same lag. Each must be fresh by its own report: after a quiet
+	// spell, a processed probe that failed leaves the slot as old as the
+	// spell, and the whole gap would read as ingestion lag. The last
+	// verdict then stands.
 	if shredSlot > 0 || peerPolled {
-		if shred, latest := e.shredInsertSlotShared.GetValue(), e.latestSlotShared.GetValue(); shred > 0 && latest > 0 {
+		if shred, latest := e.ShredInsertSlot(), e.LatestSlot(); shred > 0 && latest > 0 {
 			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
 			// structurally >= the replayed (processed) slot, so ingestion lag is
 			// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
