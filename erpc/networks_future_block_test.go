@@ -1056,6 +1056,35 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 				return res
 			})
 	}
+	// The 0x65 reads below: registered before the network runs, as gock
+	// mutates a mock after registering it.
+	var aheadCalls atomic.Int64
+	var nodesHold atomic.Bool
+	retryOut, release := make(chan struct{}), make(chan struct{})
+	for _, id := range ids {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				result := "null"
+				if nodesHold.Load() {
+					result = futureBlockSentinel
+				}
+				if aheadCalls.Add(1) == 2 {
+					close(retryOut)
+					<-release
+				}
+				body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
 
 	network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "fm1", chainID: 123, latestBlock: 100},
@@ -1119,48 +1148,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	// and so do any attempts the leader sends after it (P23-slow: block
 	// not found 2ms after the Head moved, the leader's null judged as
 	// missing data).
-	var aheadCalls atomic.Int64
-	var nodesHold atomic.Bool
-	retryOut, release := make(chan struct{}), make(chan struct{})
-	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				result := "null"
-				if nodesHold.Load() {
-					result = futureBlockSentinel
-				}
-				if aheadCalls.Add(1) == 2 {
-					close(retryOut)
-					<-release
-				}
-				body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
-	}
-	type answer struct {
-		resp *common.NormalizedResponse
-		err  error
-	}
-	readAhead := func() <-chan answer {
-		out := make(chan answer, 1)
-		go func() {
-			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x65",false]}`))
-			resp, err := network.Forward(ctx, req)
-			resp, err = evm.HandleNetworkPostForward(ctx, network, req, resp, err)
-			out <- answer{resp, err}
-		}()
-		return out
-	}
-	leader := readAhead()
+	leader := forwardAsync(ctx, network, blockReq("0x65", ""))
 	<-retryOut
 	head.Store(0x65)
 	for _, u := range ups {
@@ -1168,11 +1156,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	}
 	require.Equal(t, int64(0x65), servedHead(network, ctx).Latest)
 	nodesHold.Store(true)
-	follower := readAhead()
-	time.Sleep(200 * time.Millisecond)
-	nodesHold.Store(false)
-	close(release)
-	got := <-follower
+	got := settleFollower(forwardAsync(ctx, network, blockReq("0x65", "")), &nodesHold, release)
 	require.NoError(t, got.err, "a block its Latest names: never missing data the nodes hold")
 	jrr, err = got.resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
@@ -1305,6 +1289,142 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	assert.Zero(t, refusalAsks.Load(), "the wait Asks no voter")
 	assert.Positive(t, clockFetches.Load(), "the read ahead fetched the head")
 	assert.LessOrEqual(t, clockFetches.Load(), int64(waited/(100*time.Millisecond))+2, "about one head fetch a bt, not one per voter")
+}
+
+// A read of a block the lane's view pins, above the read's own Latest (a
+// selector with no lane caps Latest at its upstreams' heads, §6.5), is
+// held (§6.4): its null is missing data, so it never joins a read of the
+// block sent before the pin, whose null is the nodes' answer (§7).
+func TestForward_FutureBlock_PinnedAboveLatestJoinsNoBandRead(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ids := []string{"fm1", "fm2", "fm3"}
+	heads := map[string]*atomic.Int64{}
+	var calls atomic.Int64
+	var nodesHold atomic.Bool
+	leaderOut, release := make(chan struct{}), make(chan struct{})
+	for _, id := range ids {
+		head := &atomic.Int64{}
+		head.Store(100)
+		heads[id] = head
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, head.Load())
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				result := "null"
+				if nodesHold.Load() {
+					result = futureBlockSentinel
+				}
+				if calls.Add(1) == 1 {
+					close(leaderOut)
+					<-release
+				}
+				body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+
+	network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "fm1", chainID: 123, latestBlock: 100},
+		{id: "fm2", chainID: 123, latestBlock: 100},
+		{id: "fm3", chainID: 123, latestBlock: 100},
+	})
+
+	// Use-Upstream fm1 forms no lane: its Latest is fm1's head, 100, while
+	// fm2 and fm3 make the network-wide view pin 0x65.
+	leader := forwardAsync(ctx, network, blockReq("0x65", "fm1"))
+	<-leaderOut
+	for _, u := range ups[1:] {
+		heads[u.Id()].Store(0x65)
+		voteHead(t, network, u, 0x65)
+	}
+	req := blockReq("0x65", "fm1")
+	require.Equal(t, int64(100), network.requestHead(ctx, req).Latest, "fm1's head")
+	require.True(t, network.EvmPinned("fm1", 0x65), "the view pins the block")
+	nodesHold.Store(true)
+	got := settleFollower(forwardAsync(ctx, network, req), &nodesHold, release)
+	require.NoError(t, got.err, "a block the view pins: never the null of a read sent before the pin")
+	jrr, err := got.resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0x270f", "the block, which fm1 holds")
+	got = <-leader
+	require.NoError(t, got.err)
+	jrr, err = got.resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", jrr.GetResultString(), "the leader's answer above its Latest, as fm1 gave it")
+}
+
+type blockAnswer struct {
+	resp *common.NormalizedResponse
+	err  error
+}
+
+// blockReq is an eth_getBlockByNumber of blockHex, for upstreams sel
+// ("" for all).
+func blockReq(blockHex, sel string) *common.NormalizedRequest {
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["` + blockHex + `",false]}`))
+	if sel != "" {
+		req.SetDirectives(&common.RequestDirectives{UseUpstream: sel})
+	}
+	return req
+}
+
+// forwardAsync forwards req as a client read does, its answer on the
+// returned channel.
+func forwardAsync(ctx context.Context, network *Network, req *common.NormalizedRequest) <-chan blockAnswer {
+	out := make(chan blockAnswer, 1)
+	go func() {
+		resp, err := network.Forward(ctx, req)
+		resp, err = evm.HandleNetworkPostForward(ctx, network, req, resp, err)
+		out <- blockAnswer{resp, err}
+	}()
+	return out
+}
+
+// settleFollower is follower's answer. Once it came, or after 3s, when a
+// follower that joined the held leader waits on it, the nodes stop
+// holding the block (nodesHold) and the leader's held attempt answers
+// (release).
+func settleFollower(follower <-chan blockAnswer, nodesHold *atomic.Bool, release chan struct{}) blockAnswer {
+	var got blockAnswer
+	received := false
+	select {
+	case got = <-follower:
+		received = true
+	case <-time.After(3 * time.Second):
+	}
+	nodesHold.Store(false)
+	close(release)
+	if !received {
+		got = <-follower
+	}
+	return got
 }
 
 // mockMethodAnswer makes every listed upstream answer method with result,

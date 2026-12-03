@@ -4699,12 +4699,12 @@ func (n *Network) multiplexKey(ctx context.Context, req *common.NormalizedReques
 	if read, _ := evm.LatestBlockRead(ctx, req); read {
 		key += "|latest"
 	}
-	// A null for a block above Latest is the nodes' answer, at or below
-	// it missing data (spec §6.4): a read shares only with reads on its
-	// side of their Heads' Latest, so a read whose Head reached the block
-	// never takes the null of one whose Head had not.
+	// A null for a block above Latest that the lane's view does not pin is
+	// the nodes' answer, else missing data (spec §6.4, DecideHeadRefusal):
+	// a read shares only with reads on its side, so a read whose Head or
+	// view reached the block never takes the null of one whose had not.
 	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
-		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && bn > n.requestHead(ctx, req).Latest {
+		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && bn > n.requestHead(ctx, req).Latest && !n.EvmPinned(selectorOf(req), bn) {
 			key += "|above-latest"
 		}
 	}
