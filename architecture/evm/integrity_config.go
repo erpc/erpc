@@ -103,6 +103,16 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.GetLogsEmptyGate).Enabled
 }
 
+// LogsProofOn reports whether a held header's proof may decide req's
+// empty eth_getLogs answer in a consensus round (Network.ProvesEmpty): the
+// logs gate is on (LogsGateOn) and the integrity settings are not
+// observeOnly. The proof is a verdict, it changes the round's result, and
+// observeOnly keeps every verdict off the response.
+func LogsProofOn(n common.Network, req *common.NormalizedRequest) bool {
+	cs, _, observeOnly, _ := resolveIntegrity(n, req.Directives())
+	return !observeOnly && cs.For(integrity.GetLogsEmptyGate).Enabled
+}
+
 // NullTxLookupOn reports whether req's transaction lookup takes a null from
 // every routed upstream as its answer (integrity.NullTxLookup): req is one
 // (NullTxLookup), and n's integrity config, with req's header selector,

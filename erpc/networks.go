@@ -1705,7 +1705,7 @@ func (n *Network) logsFilter(req *common.NormalizedRequest) (*evm.ChainTracker, 
 // never waits on a fetch; a verdict bloom trust decides can start the
 // tracker's background trust check (ChainTracker.provesEmpty).
 func (n *Network) ProvesEmpty(req *common.NormalizedRequest) bool {
-	if method, _ := req.Method(); method != "eth_getLogs" {
+	if method, _ := req.Method(); method != "eth_getLogs" || !evm.LogsProofOn(n, req) {
 		return false
 	}
 	t, f := n.logsFilter(req)

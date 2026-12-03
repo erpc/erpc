@@ -5,6 +5,7 @@ package chainsim
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -364,6 +365,16 @@ func header(chainID int64, parent *Block, number uint64, ts uint64, tag string, 
 		hdr.TxHash, hdr.ReceiptHash = gethcrypto.Keccak256Hash(), gethcrypto.Keccak256Hash()
 	}
 	hash := hdr.Hash()
+	if chainID == 1313161554 || chainID == 1313161555 {
+		// Aurora's block hash commits the chain id and number alone:
+		// sha256(0x00 ‖ chainID as 32 bytes ‖ "aurora" ‖ number as 8
+		// bytes) (aurora-engine engine/src/engine.rs compute_block_hash).
+		var buf [1 + 32 + 6 + 8]byte
+		binary.BigEndian.PutUint64(buf[25:33], uint64(chainID))
+		copy(buf[33:39], "aurora")
+		binary.BigEndian.PutUint64(buf[39:], number)
+		hash = sha256.Sum256(buf[:])
+	}
 	if foreign {
 		hash = sha256.Sum256(append([]byte("foreign/"), hash[:]...))
 	}

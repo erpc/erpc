@@ -167,11 +167,11 @@ func (g *bloomGate) checking() bool {
 }
 
 // trustable: h's bloom may be trusted for skipping once trust is earned:
-// the chain profile keeps the check and both skips, and h's hash
-// recomputes, so its bloom is the block's.
+// the chain profile keeps the check and both skips, and h's hash commits
+// its bloom (fieldsProven), so the bloom is the block's.
 func (g *bloomGate) trustable(h *chainHeader) bool {
 	p := g.prof()
-	return !p.checkOff && !p.skipsOff && h.hashRecomputes()
+	return !p.checkOff && !p.skipsOff && h.fieldsProven()
 }
 
 // bloomSkips: a block no registered MayMatch wants need not be fetched.
@@ -194,12 +194,12 @@ func (g *bloomGate) empty(h *chainHeader) bool {
 }
 
 // emptySkips: the block is empty, so its receipts are never fetched. On
-// Ethereum's roots only for a header whose hash recomputes and a profile
-// whose root lists every transaction; foreign roots prove nothing either
-// way, so gasUsed alone decides there.
+// Ethereum's roots only for a header whose hash commits its root
+// (fieldsProven) and a profile whose root lists every transaction; foreign
+// roots prove nothing either way, so gasUsed alone decides there.
 func (g *bloomGate) emptySkips(h *chainHeader) bool {
 	p := g.prof()
-	return !p.checkOff && g.empty(h) && (p.foreignRoots || !p.skipsOff && !p.emptyOff && h.hashRecomputes())
+	return !p.checkOff && g.empty(h) && (p.foreignRoots || !p.skipsOff && !p.emptyOff && h.fieldsProven())
 }
 
 // provesNoLogs reports whether block h's header proves that none of its
@@ -428,10 +428,10 @@ func isNullResult(result []byte) bool {
 }
 
 // judgedBloom is h's logsBloom when an answer's bloom may be judged
-// against it: held, on a header whose hash recomputes, so the bloom is the
-// block's. Otherwise nil: a mismatch may be the header's fault.
+// against it: held, on a header whose hash commits its bloom
+// (fieldsProven). Otherwise nil: a mismatch may be the header's fault.
 func judgedBloom(h *chainHeader) []byte {
-	if h == nil || h.bloom == nil || !h.hashRecomputes() {
+	if h == nil || h.bloom == nil || !h.fieldsProven() {
 		return nil
 	}
 	return h.bloom

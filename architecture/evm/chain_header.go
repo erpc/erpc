@@ -37,11 +37,14 @@ type chainHeader struct {
 	emptyTxs bool
 
 	// verified: a registered header format reproduces the hash, from this
-	// copy or another held copy of it; encodable: the chain's format
-	// encodes this copy (integrity.VerifyBlockHash). Set once by verify.
-	verifyOnce sync.Once
-	verified   atomic.Bool
-	encodable  bool
+	// copy or another held copy of it; fieldsCommitted: that format's hash
+	// commits the content fields (integrity.FormatCommitsFields); encodable:
+	// the chain's format encodes this copy (integrity.VerifyBlockHash). Set
+	// once by verify.
+	verifyOnce      sync.Once
+	verified        atomic.Bool
+	fieldsCommitted atomic.Bool
+	encodable       bool
 
 	// intakePassed: this header passed intake's header checks, so a source
 	// that sends the same hash is not validated again.
@@ -221,23 +224,27 @@ func (h *chainHeader) logsReady() time.Time {
 }
 
 // verify decides once whether a registered header format reproduces the
-// header's hash (integrity.VerifyBlockHash) for chain chainID.
+// header's hash (integrity.VerifyBlockHash) for chain chainID, and whether
+// that hash commits the header's content fields.
 func (h *chainHeader) verify(chainID int64) {
 	h.verifyOnce.Do(func() {
 		format, encodable := integrity.VerifyBlockHash(chainID, h.raw)
 		h.encodable = encodable
 		if format != "" {
+			h.fieldsCommitted.Store(integrity.FormatCommitsFields(format))
 			h.verified.Store(true)
 		}
 	})
 }
 
-// hashRecomputes reports whether a registered header format reproduces
-// the header's hash, so its fields (logsBloom, roots) are the block's.
-// The tracker verifies a header with its chain id when it holds it.
-func (h *chainHeader) hashRecomputes() bool {
+// fieldsProven reports whether a registered header format reproduces the
+// header's hash and that hash commits its content fields, so its
+// logsBloom, roots and gasUsed are the block's. A hash of the block's
+// identity alone (aurora, zksync) proves none of them. The tracker
+// verifies a header with its chain id when it holds it.
+func (h *chainHeader) fieldsProven() bool {
 	h.verify(0)
-	return h.verified.Load()
+	return h.fieldsCommitted.Load()
 }
 
 // headerProof is what h's hash proves (spec §6.5): verified when a

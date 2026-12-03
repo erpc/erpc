@@ -99,9 +99,11 @@ func TestWaitCap_KeepsReplyThatWaitedDuringAnalysis(t *testing.T) {
 // whose only vote at the empty cap is one `[]`, as from a vendor whose log
 // index trails its head, waits past the cap for a vote that can check it.
 // A transient missing-data answer (`header not found`) is no such vote,
-// before the cap or after it: its node lacks the block. Once a vote ends the
-// hold, the round takes every reply already delivered before it seals, so a
-// matching reply queued while the analyzer parsed the first still agrees.
+// before the cap or after it: its node lacks the block. Nor do two of them
+// that agree end the hold, though they meet the threshold: the votes still
+// in flight decide. Once a vote ends the hold, the round takes every reply
+// already delivered before it seals, so a matching reply queued while the
+// analyzer parsed the first still agrees.
 func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 	const emptyCap = 10 * time.Millisecond
 	headerNotFound := func() error {
@@ -126,25 +128,29 @@ func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 		after time.Duration
 		reply func() (*common.NormalizedResponse, error)
 	}
+	empty := slot{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }}
+	missing := func(after time.Duration) slot {
+		return slot{after, func() (*common.NormalizedResponse, error) { return nil, headerNotFound() }}
+	}
+	matching := func(after time.Duration) slot {
+		return slot{after, func() (*common.NormalizedResponse, error) { return logs(), nil }}
+	}
 	cases := []struct {
 		name    string
 		dispute common.ConsensusDisputeBehavior
+		low     common.ConsensusLowParticipantsBehavior
 		slots   []slot
 	}{
-		{"missing data before the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, []slot{
-			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
-			{0, func() (*common.NormalizedResponse, error) { return nil, headerNotFound() }},
-			{8 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
-		}},
-		{"missing data after the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, []slot{
-			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
-			{3 * emptyCap, func() (*common.NormalizedResponse, error) { return nil, headerNotFound() }},
-			{8 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
-		}},
-		{"replies queued while the analyzer parses", common.ConsensusDisputeBehaviorReturnError, []slot{
-			{0, func() (*common.NormalizedResponse, error) { return emptyLogsResponse(), nil }},
+		{"missing data before the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+			[]slot{empty, missing(0), matching(8 * emptyCap)}},
+		{"missing data after the cap", common.ConsensusDisputeBehaviorAcceptMostCommonValidResult, common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+			[]slot{empty, missing(3 * emptyCap), matching(8 * emptyCap)}},
+		{"agreed missing data after the cap", common.ConsensusDisputeBehaviorReturnError, common.ConsensusLowParticipantsBehaviorReturnError,
+			[]slot{empty, missing(3 * emptyCap), missing(3 * emptyCap), matching(8 * emptyCap), matching(8 * emptyCap), matching(8 * emptyCap)}},
+		{"replies queued while the analyzer parses", common.ConsensusDisputeBehaviorReturnError, common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult, []slot{
+			empty,
 			{3 * emptyCap, func() (*common.NormalizedResponse, error) { return slowParse(6 * emptyCap), nil }},
-			{5 * emptyCap, func() (*common.NormalizedResponse, error) { return logs(), nil }},
+			matching(5 * emptyCap),
 		}},
 	}
 	for _, tc := range cases {
@@ -152,11 +158,11 @@ func TestWaitCap_LoneEmptyWaitsForAVoteThatChecksIt(t *testing.T) {
 			logger := zerolog.New(zerolog.NewTestWriter(t))
 			pol := newBuilder().
 				WithLogger(&logger).
-				WithMaxParticipants(3).
+				WithMaxParticipants(len(tc.slots)).
 				WithAgreementThreshold(2).
 				WithDisputeBehavior(tc.dispute).
 				WithPreferNonEmpty(true).
-				WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult).
+				WithLowParticipantsBehavior(tc.low).
 				WithMaxWaitOnEmpty(common.NewStaticDuration(emptyCap)).
 				Build()
 

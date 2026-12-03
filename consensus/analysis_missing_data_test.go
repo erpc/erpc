@@ -253,7 +253,7 @@ func TestFilecoinNullRound_Consensus(t *testing.T) {
 		assert.Equal(t, common.JsonRpcErrorNumber(12), jre.NormalizedCode())
 		assert.Equal(t, fmt.Sprintf("requested epoch was a null round (%d)", epoch), jre.Message)
 
-		reason, ok := e.shouldShortCircuit(winner, analysis)
+		reason, ok := e.shouldShortCircuit(winner, analysis, false)
 		assert.True(t, ok, "agreed null round meeting threshold must short-circuit")
 		assert.Equal(t, "consensus_error_threshold", reason)
 	})

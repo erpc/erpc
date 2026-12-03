@@ -24,45 +24,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// BSC's shape: eth_getLogs votes 2-of-3 with a 50 ms empty cap, one vendor
-// fast and two slow, and a quota: one of vendors a and c (tag `checked`)
-// must agree; c, the faster slow vendor, casts the second vote. A lone empty
-// vote that the held headers prove (spec §6.4 logs gate, consensus proof)
-// ends the round at once; one they do not prove waits for a second vote,
-// which serves the logs the fast vendor's log index missed. Only a header
-// whose hash recomputes, at a height the view confirms, proves; through a
-// reorg the proof follows the block the request names: a dropped block's
-// hash by its own header, its height by the new block there. A proven vote
-// outside the quota still waits for the quota.
-func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
-	const (
-		bt       = 450 * time.Millisecond
-		slow     = 400 * time.Millisecond
-		emptyCap = 50 * time.Millisecond
-	)
-	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: bt, Seed: 29, History: 20})
+const (
+	logsProofBlockTime = 450 * time.Millisecond
+	logsProofSlow      = 400 * time.Millisecond
+	logsProofEmptyCap  = 50 * time.Millisecond
+)
+
+// logsProofRig is BSC's shape: eth_getLogs votes 2-of-3 with a 50 ms empty
+// cap, one vendor fast and two slow, and a quota: one of vendors a and c
+// (tag `checked`) must agree; c, the faster slow vendor, casts the second
+// vote. The network turns the logs gate on, with observeOnly as given.
+type logsProofRig struct {
+	chain   *chainsim.Chain
+	vendors map[string]*chainsim.Vendor
+	nw      *Network
+	addr    string
+	chainID int64
+}
+
+func newLogsProofRig(t *testing.T, chainID int64, observeOnly bool) *logsProofRig {
+	t.Helper()
+	chain := chainsim.NewChain(chainsim.Config{ChainID: chainID, BlockTime: logsProofBlockTime, Seed: 29, History: 20})
 	t.Cleanup(chain.Close)
-	faults := map[string]chainsim.Faults{"a": {}, "b": {SlowReceipts: 2 * slow}, "c": {SlowReceipts: slow}}
-	vendors := map[string]*chainsim.Vendor{}
+	faults := map[string]chainsim.Faults{"a": {}, "b": {SlowReceipts: 2 * logsProofSlow}, "c": {SlowReceipts: logsProofSlow}}
+	r := &logsProofRig{chain: chain, vendors: map[string]*chainsim.Vendor{}, chainID: chainID}
 	var ups []*common.UpstreamConfig
 	for _, id := range []string{"a", "b", "c"} {
 		v, err := chain.AddVendor(id, "vendor-"+id, false)
 		require.NoError(t, err)
 		v.SetFaults(faults[id])
 		up := sourceUpstream(v.ID, v.URL(), common.SubscriptionSourceAlways)
+		up.Evm.ChainId = chainID
 		// A full poll each block: on a halted chain no block clock turn
 		// re-asks a vendor that serves the tip late (HeadDelay).
-		up.Evm.StatePollerInterval = common.Duration(bt)
+		up.Evm.StatePollerInterval = common.Duration(logsProofBlockTime)
 		up.VendorName = v.Name // three vendors: one alone meets no evidence quorum
 		if id != "b" {
 			up.Tags = []string{"checked"}
 		}
 		ups = append(ups, up)
-		vendors[id] = v
+		r.vendors[id] = v
 	}
 	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.ChainId = chainID
 		nw.Integrity = &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
-			Checks: map[string]*common.IntegrityCheckConfig{integrity.GetLogsEmptyGate: {Enabled: util.BoolPtr(true)}},
+			ObserveOnly: util.BoolPtr(observeOnly),
+			Checks:      map[string]*common.IntegrityCheckConfig{integrity.GetLogsEmptyGate: {Enabled: util.BoolPtr(true)}},
 		}}
 		nw.Failsafe = []*common.FailsafeConfig{{
 			MatchMethod: "eth_getLogs",
@@ -72,85 +79,117 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 				AgreementThreshold:      2,
 				DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
 				LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
-				MaxWaitOnResult:         common.NewStaticDuration(emptyCap),
-				MaxWaitOnEmpty:          common.NewStaticDuration(emptyCap),
+				MaxWaitOnResult:         common.NewStaticDuration(logsProofEmptyCap),
+				MaxWaitOnEmpty:          common.NewStaticDuration(logsProofEmptyCap),
 				RequiredParticipants:    []*common.ConsensusRequiredParticipant{{Tag: "checked", MinAgreement: 1}},
 			},
 		}}
 	}, ups...)
 	cfg.Server.WaitBeforeShutdown = common.Duration(0).Ptr()
 	srv, addr, cancel := startTestERPCServer(t, cfg)
-	var nw *Network
+	r.addr = addr
 	t.Cleanup(func() {
 		_ = srv.Shutdown(&zerolog.Logger{})
 		cancel()
-		if nw != nil {
-			nw.wait()
+		if r.nw != nil {
+			r.nw.wait()
 		}
 	})
 	require.Eventually(t, func() bool {
-		got, err := srv.erpc.GetNetwork(context.Background(), "test_ws", "evm:123")
-		nw = got
+		got, err := srv.erpc.GetNetwork(context.Background(), "test_ws", fmt.Sprintf("evm:%d", chainID))
+		r.nw = got
 		return err == nil && got != nil
 	}, 15*time.Second, 20*time.Millisecond, "network initializes")
 	chain.Start()
 	chain.WaitTicks(12)
+	return r
+}
 
-	// call sends one request to eRPC: its result, its error and how long the
-	// answer took. It fails no test, so a require.Eventually condition may
-	// call it.
-	call := func(method string, params ...interface{}) (json.RawMessage, json.RawMessage, time.Duration) {
-		body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-		if err != nil {
-			return nil, json.RawMessage(err.Error()), 0
-		}
-		began := time.Now()
-		resp, err := http.Post(fmt.Sprintf("http://%s/test_ws/evm/123", addr), "application/json", bytes.NewReader(body))
-		if err != nil {
-			return nil, json.RawMessage(err.Error()), 0
-		}
-		defer resp.Body.Close()
-		raw, err := io.ReadAll(resp.Body)
-		took := time.Since(began)
-		var r struct {
-			Result json.RawMessage `json:"result"`
-			Error  json.RawMessage `json:"error"`
-		}
-		if err == nil {
-			err = json.Unmarshal(raw, &r)
-		}
-		if err != nil {
-			return nil, json.RawMessage(fmt.Sprintf("%v: %s", err, raw)), took
-		}
-		return r.Result, r.Error, took
+// call sends one request to eRPC: its result, its error and how long the
+// answer took. It fails no test, so a require.Eventually condition may call
+// it.
+func (r *logsProofRig) call(method string, params ...interface{}) (json.RawMessage, json.RawMessage, time.Duration) {
+	body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		return nil, json.RawMessage(err.Error()), 0
 	}
+	began := time.Now()
+	resp, err := http.Post(fmt.Sprintf("http://%s/test_ws/evm/%d", r.addr, r.chainID), "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, json.RawMessage(err.Error()), 0
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	took := time.Since(began)
+	var out struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
+	}
+	if err != nil {
+		return nil, json.RawMessage(fmt.Sprintf("%v: %s", err, raw)), took
+	}
+	return out.Result, out.Error, took
+}
+
+func (r *logsProofRig) getLogs(t *testing.T, filter map[string]interface{}) (json.RawMessage, time.Duration) {
+	t.Helper()
+	got, rpcErr, took := r.call("eth_getLogs", filter)
+	require.Empty(t, rpcErr)
+	return got, took
+}
+
+func (r *logsProofRig) proved() float64 {
+	return testutil.ToFloat64(telemetry.MetricLogsEmptyGateTotal.WithLabelValues("test_ws", r.nw.Label(), "proved"))
+}
+
+// head is eRPC's latest block two ticks on: every vendor holds it.
+func (r *logsProofRig) head(t *testing.T) uint64 {
+	t.Helper()
+	r.chain.WaitTicks(2)
+	got, rpcErr, _ := r.call("eth_blockNumber")
+	require.Empty(t, rpcErr)
+	var n hexutil.Uint64
+	require.NoError(t, json.Unmarshal(got, &n))
+	return uint64(n)
+}
+
+func logsProofRange(from, to uint64, address string, topic *chainsim.Hash) map[string]interface{} {
+	f := map[string]interface{}{"fromBlock": hexutil.EncodeUint64(from), "toBlock": hexutil.EncodeUint64(to), "address": address}
+	if topic != nil {
+		f["topics"] = []interface{}{topic.Hex()}
+	}
+	return f
+}
+
+// On logsProofRig, a lone empty vote that the held headers prove (spec §6.4
+// logs gate, consensus proof) ends the round at once; one they do not prove
+// waits for a second vote, which serves the logs the fast vendor's log
+// index missed. Only a header whose hash recomputes, at a height the view
+// confirms, proves; through a reorg the proof follows the block the request
+// names: a dropped block's hash by its own header, its height by the new
+// block there. A proven vote outside the quota still waits for the quota.
+func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
+	const (
+		bt       = logsProofBlockTime
+		slow     = logsProofSlow
+		emptyCap = logsProofEmptyCap
+	)
+	r := newLogsProofRig(t, 123, false)
+	chain, vendors, nw, call, proved := r.chain, r.vendors, r.nw, r.call, r.proved
 	getLogs := func(filter map[string]interface{}) (json.RawMessage, time.Duration) {
 		t.Helper()
-		got, rpcErr, took := call("eth_getLogs", filter)
-		require.Empty(t, rpcErr)
-		return got, took
+		return r.getLogs(t, filter)
 	}
-	proved := func() float64 {
-		return testutil.ToFloat64(telemetry.MetricLogsEmptyGateTotal.WithLabelValues("test_ws", nw.Label(), "proved"))
-	}
-	// head is eRPC's latest block two ticks on: every vendor holds it.
 	head := func() uint64 {
-		chain.WaitTicks(2)
-		got, rpcErr, _ := call("eth_blockNumber")
-		require.Empty(t, rpcErr)
-		var n hexutil.Uint64
-		require.NoError(t, json.Unmarshal(got, &n))
-		return uint64(n)
+		t.Helper()
+		return r.head(t)
 	}
 	// foreign matches no log of the chain: every header's bloom misses it.
 	foreign := hexutil.Encode(bytes.Repeat([]byte{0xde}, 20))
-	rng := func(from, to uint64, address string, topic *chainsim.Hash) map[string]interface{} {
-		f := map[string]interface{}{"fromBlock": hexutil.EncodeUint64(from), "toBlock": hexutil.EncodeUint64(to), "address": address}
-		if topic != nil {
-			f["topics"] = []interface{}{topic.Hex()}
-		}
-		return f
-	}
+	rng := logsProofRange
 
 	t.Run("an empty answer the headers prove ends the round at once", func(t *testing.T) {
 		// Bloom trust is earned in the background from the first reads.
@@ -292,4 +331,33 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 		assert.Equal(t, "[]", string(got))
 		assert.GreaterOrEqual(t, took, slow, "vendor b's proven empty waited for vendor a or c")
 	})
+}
+
+// A lone empty vote on an empty block waits for a second vote when no
+// proof may decide it: on Aurora, whose block hash commits the chain id
+// and number alone, a header that hashes right proves neither its empty
+// root nor its gasUsed; under observeOnly the proof is a verdict that must
+// not touch the response.
+func TestConsensusLogs_EmptyBlockUnprovenWaitsForSecondVote(t *testing.T) {
+	cases := []struct {
+		name        string
+		chainID     int64
+		observeOnly bool
+	}{
+		{"a hash that commits no field", 1313161554, false},
+		{"observeOnly", 123, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLogsProofRig(t, tc.chainID, tc.observeOnly)
+			r.chain.Plan(chainsim.KindEmpty)
+			n := r.head(t)
+			require.Equal(t, chainsim.KindEmpty, r.chain.CanonAt(n).Kind(), "block %d", n)
+			before := r.proved()
+			got, took := r.getLogs(t, logsProofRange(n, n, chainsim.Addrs[0].Hex(), &chainsim.Topics[1]))
+			assert.Equal(t, "[]", string(got))
+			assert.GreaterOrEqual(t, took, logsProofSlow, "the lone empty waited for vendor c's vote")
+			assert.Equal(t, before, r.proved())
+		})
+	}
 }

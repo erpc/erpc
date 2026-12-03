@@ -319,7 +319,7 @@ func TestMinAgreement_ShortCircuitDeferredWhileRemaining(t *testing.T) {
 	require.NotNil(t, provisional.Error)
 	require.True(t, common.HasErrorCode(provisional.Error, common.ErrCodeConsensusCompositionDispute))
 
-	reason, ok := e.shouldShortCircuit(provisional, partial)
+	reason, ok := e.shouldShortCircuit(provisional, partial, false)
 	assert.False(t, ok, "must not short-circuit a provisional composition dispute (reason=%s)", reason)
 
 	// Round 2: the internal response arrives and joins the winning group.

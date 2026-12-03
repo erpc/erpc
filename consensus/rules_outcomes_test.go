@@ -753,7 +753,7 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			lg := zerolog.Nop()
 			e := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: tt.cfg}}
 			winner := e.determineWinner(context.Background(), &lg, analysis)
-			reason, ok := e.shouldShortCircuit(winner, analysis)
+			reason, ok := e.shouldShortCircuit(winner, analysis, false)
 			assert.Equal(t, tt.wantReason != "", ok)
 			assert.Equal(t, tt.wantReason, reason)
 		})

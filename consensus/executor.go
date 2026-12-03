@@ -647,7 +647,7 @@ func (e *executor) runAnalyzer(
 		analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
-		if reason, ok := e.shouldShortCircuit(winner, analysis); ok {
+		if reason, ok := e.shouldShortCircuit(winner, analysis, loneEmptyHeld); ok {
 			shortCircuited = true
 			shortCircuitReason = reason
 
@@ -1068,8 +1068,9 @@ func (e *executor) provesLoneEmpty(req *common.NormalizedRequest, analysis *cons
 
 // shouldShortCircuit decides if remaining requests can be safely cancelled.
 // This happens if one group's lead over the second-place group is greater
-// than the number of remaining responses.
-func (e *executor) shouldShortCircuit(winner *slotResult, analysis *consensusAnalysis) (string, bool) {
+// than the number of remaining responses. held: the round's wait cap
+// passed on a lone empty vote (loneEmptyHeld).
+func (e *executor) shouldShortCircuit(winner *slotResult, analysis *consensusAnalysis, held bool) (string, bool) {
 	// A composition dispute is provisional while more responses can still
 	// arrive: a later response may join the leading group (or grow another
 	// group) and satisfy the minAgreement quota. Never cancel remaining
@@ -1077,6 +1078,16 @@ func (e *executor) shouldShortCircuit(winner *slotResult, analysis *consensusAna
 	if winner != nil && winner.Error != nil && analysis.hasRemaining() &&
 		common.HasErrorCode(winner.Error, common.ErrCodeConsensusCompositionDispute) {
 		return "", false
+	}
+	// A round held on a lone empty vote waits for votes that can check it,
+	// and transient missing-data answers abstain from that check
+	// (holdsLoneEmpty). Their agreement must not end the round and cancel
+	// the votes still in flight, which may agree on logs: the final pass
+	// classifies them as the rules do.
+	if held && analysis.hasRemaining() {
+		if best := analysis.getBestByCount(); best != nil && groupLacksBlock(best) {
+			return "", false
+		}
 	}
 	for _, rule := range shortCircuitRules {
 		if rule.Condition(winner, analysis) {
