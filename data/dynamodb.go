@@ -608,14 +608,23 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 	// The 'ttl' parameter defines how long the lock will be held if acquired.
 	// The overall acquisition timeout is governed by the parent 'ctx'.
 
+	// held: the last attempt found the lock held, so a context that ends
+	// after it ends on contention.
+	held := false
+	ctxDone := func(msg string) error {
+		err := fmt.Errorf("%s for key '%s': %w", msg, key, ctx.Err())
+		if held {
+			err = fmt.Errorf("%w: %w", ErrLockHeld, err)
+		}
+		common.SetTraceSpanError(span, err)
+		return err
+	}
 	for {
 		// Check if the parent context is already done (e.g., request cancelled or timed out)
 		// This check is done at the beginning of each attempt and before waiting for retry.
 		select {
 		case <-ctx.Done():
-			err := fmt.Errorf("lock acquisition cancelled or timed out for key '%s': %w", key, ctx.Err())
-			common.SetTraceSpanError(span, err)
-			return nil, err
+			return nil, ctxDone("lock acquisition cancelled or timed out")
 		default:
 			// Continue with lock acquisition attempt
 		}
@@ -666,6 +675,7 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 				d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
 					Msg("lock currently held or contention, will retry")
 				retryableError = true
+				held = true
 			case dynamodb.ErrCodeProvisionedThroughputExceededException,
 				dynamodb.ErrCodeInternalServerError,    // Often retryable for DynamoDB
 				dynamodb.ErrCodeLimitExceededException: // Covers various limits, potentially including some throttling
@@ -673,6 +683,7 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 					Dur("retryInterval", d.lockRetryInterval).
 					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
 				retryableError = true
+				held = false
 			default:
 				// Non-retryable AWS error for lock acquisition logic
 				d.logger.Error().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
@@ -686,9 +697,7 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 			case <-time.After(d.lockRetryInterval):
 				// Continue to the next iteration of the loop to retry
 			case <-ctx.Done(): // Parent context was cancelled/timed out while waiting
-				wrappedErr := fmt.Errorf("lock acquisition timed out while waiting to retry for key '%s': %w", key, ctx.Err())
-				common.SetTraceSpanError(span, wrappedErr)
-				return nil, wrappedErr
+				return nil, ctxDone("lock acquisition timed out while waiting to retry")
 			}
 		} else {
 			// An unexpected or non-retryable error occurred during the PutItem attempt

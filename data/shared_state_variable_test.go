@@ -2146,7 +2146,7 @@ func TestCounterInt64_BackgroundPush_AdoptsFarAheadRemote(t *testing.T) {
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).Return(lock, nil).Once()
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).
 		Run(func(mock.Arguments) { close(lockLost) }).
-		Return(nil, errors.New("lock already taken")).Once()
+		Return(nil, fmt.Errorf("lock test/far-ahead: %w", ErrLockHeld)).Once()
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).Return(lock, nil)
 	lock.On("Unlock", mock.Anything).Return(nil)
 	// Remote is 5000 ahead of local 100; gap > ignoreRollbackOf (1024).

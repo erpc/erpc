@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
@@ -40,6 +41,13 @@ type SharedStateRegistry interface {
 	GetLockTtl() time.Duration
 	GetFallbackTimeout() time.Duration
 	GetUpdateMaxWait() time.Duration
+	// TakeTurn reports whether this instance takes the turn at key: false
+	// when an instance took it within every, by the taker's clock, or holds
+	// the turn's lock now. The check and the claim run under the
+	// connector's lock, so two instances never both take one turn. Any
+	// other shared-state failure takes the turn: a call too many beats a
+	// missed one.
+	TakeTurn(ctx context.Context, key string, every time.Duration) bool
 	// Wait waits, once appCtx ended, until no counter refresh runs (each
 	// runs its caller's fetch, at most its fallback timeout); none starts
 	// after.
@@ -151,6 +159,57 @@ func (r *sharedStateRegistry) GetCounterInt64(key string, ignoreRollbackOf int64
 	}
 
 	return counter
+}
+
+// turnClaim is a TakeTurn claim: when the turn was taken, by the taker's
+// clock (unix ms), and by which instance.
+type turnClaim struct {
+	At int64  `json:"t"`
+	By string `json:"b,omitempty"`
+}
+
+func (r *sharedStateRegistry) TakeTurn(ctx context.Context, key string, every time.Duration) bool {
+	if every <= 0 {
+		return true
+	}
+	fkey := fmt.Sprintf("%s/%s", r.clusterKey, key)
+	lockCtx, lockCancel := context.WithTimeout(ctx, r.lockMaxWait)
+	lock, err := r.connector.Lock(lockCtx, fkey, r.lockTtl)
+	lockCancel()
+	if err != nil {
+		if errors.Is(err, ErrLockHeld) {
+			return false
+		}
+		r.logger.Debug().Err(err).Str("key", fkey).Msg("turn lock failed; taking the turn")
+		return true
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(r.appCtx, r.lockTtl)
+		defer cancel()
+		if err := lock.Unlock(unlockCtx); err != nil {
+			r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to unlock turn; it expires after its ttl")
+		}
+	}()
+
+	opCtx, opCancel := context.WithTimeout(ctx, r.fallbackTimeout)
+	defer opCancel()
+	now := time.Now()
+	if raw, err := r.connector.Get(opCtx, ConnectorMainIndex, fkey, "turn", nil); err == nil {
+		var last turnClaim
+		if common.SonicCfg.Unmarshal(raw, &last) == nil && now.Sub(time.UnixMilli(last.At)) < every {
+			return false
+		}
+	}
+	payload, err := common.SonicCfg.Marshal(turnClaim{At: now.UnixMilli(), By: r.instanceId})
+	if err == nil {
+		// The ttl only clears old claims; the claim's own time decides.
+		ttl := 2 * every
+		err = r.connector.Set(opCtx, fkey, "turn", payload, &ttl)
+	}
+	if err != nil {
+		r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to store turn claim; taking the turn")
+	}
+	return true
 }
 
 func (r *sharedStateRegistry) buildCounterSyncTask(counter *counterInt64) *util.BootstrapTask {

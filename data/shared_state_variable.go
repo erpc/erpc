@@ -910,7 +910,7 @@ func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
 	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl)
 	if err != nil {
 		// Log differently based on error type
-		if strings.Contains(err.Error(), "lock already taken") {
+		if errors.Is(err, ErrLockHeld) {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("lock held by another instance, proceeding with local lock")
 		} else if errors.Is(err, context.DeadlineExceeded) {
 			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock acquisition timed out waiting for other instance")

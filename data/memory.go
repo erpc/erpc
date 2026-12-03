@@ -222,7 +222,7 @@ func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl time.Duratio
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("lock %q: %w: %w", key, ErrLockHeld, ctx.Err())
 		case <-time.After(tryInterval):
 			// Back off and retry until ctx deadline
 			if tryInterval < 20*time.Millisecond {

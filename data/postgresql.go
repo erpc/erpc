@@ -726,7 +726,7 @@ func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl time.Dur
 
 	if !acquired {
 		go tx.Rollback(context.Background()) // #nosec G118 -- ctx may be cancelled; background is correct for cleanup rollback
-		err := fmt.Errorf("failed to acquire lock: already locked")
+		err := fmt.Errorf("failed to acquire lock %q: %w", key, ErrLockHeld)
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}

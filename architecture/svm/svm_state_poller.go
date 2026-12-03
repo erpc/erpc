@@ -112,9 +112,12 @@ type SvmStatePoller struct {
 	firstAvailableSlotPending atomic.Bool
 
 	// shredInsertSlotShared is the upstream's getMaxShredInsertSlot. Only
-	// polls report it, so its freshness also tells which instance's turn it
-	// is to poll (see Poll).
+	// polls report it, so its freshness tells that a peer polled within the
+	// debounce (see Poll).
 	shredInsertSlotShared data.CounterInt64SharedVariable
+	// sharedState takes the poll turns at turnKey (see Poll).
+	sharedState           data.SharedStateRegistry
+	turnKey               string
 	maxShredInsertSlotLag atomic.Int64
 	healthy               atomic.Bool
 
@@ -188,6 +191,7 @@ func NewSvmStatePoller(
 	latestKey := fmt.Sprintf("svm/latestSlot/%s", common.UniqueUpstreamKey(up))
 	finalizedKey := fmt.Sprintf("svm/finalizedSlot/%s", common.UniqueUpstreamKey(up))
 	shredInsertKey := fmt.Sprintf("svm/maxShredInsertSlot/%s", common.UniqueUpstreamKey(up))
+	turnKey := fmt.Sprintf("svm/pollTurn/%s", common.UniqueUpstreamKey(up))
 
 	firstAvailableKey := fmt.Sprintf("svm/firstAvailableSlot/%s", common.UniqueUpstreamKey(up))
 
@@ -213,6 +217,8 @@ func NewSvmStatePoller(
 		latestSlotShared:      latestShared,
 		finalizedSlotShared:   finalizedShared,
 		shredInsertSlotShared: shredInsertShared,
+		sharedState:           sharedState,
+		turnKey:               turnKey,
 
 		firstAvailableSlotShared: firstAvailableShared,
 	}
@@ -420,12 +426,16 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // outcomes plus the shred-lag cordon, and on a dead endpoint its failure
 // re-probe was the poller's most expensive path.
 //
-// Instances sharing state take turns: only polls report the shred-insert
-// slot, so a fresh one means another instance polled this upstream within
-// the debounce, and its pushes already fed the shared slot views. That
-// poll's answer is liveness evidence here too. An instance's first poll
-// does not wait its turn: a value loaded from shared state at boot reads
-// fresh however old it is.
+// Instances sharing state take turns. A fresh shred-insert slot means a peer
+// polled within the debounce, as only polls report it: its pushes already
+// fed the shared slot views, and its answer is liveness evidence here too.
+// Otherwise the poll first takes the upstream's turn
+// (SharedStateRegistry.TakeTurn), so two instances that tick before either
+// answer never both poll: the one that finds a peer's turn sends nothing and
+// holds its liveness verdict, as that peer's answer is not in yet. An
+// instance's first poll runs whatever a peer did: a value loaded from shared
+// state at boot reads fresh however old it is, and the instance gets its own
+// first answer.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	_, err := e.poll(ctx)
 	return err
@@ -443,6 +453,9 @@ func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 		return false, nil
 	}
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
+	if !peerPolled && !e.sharedState.TakeTurn(ctx, e.turnKey, d) && last > 0 {
+		return false, nil
+	}
 
 	skipSlots := false
 	if !peerPolled && d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {

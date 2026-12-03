@@ -550,6 +550,10 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl time.Dura
 	// but will stop early if ctx's deadline is met or ctx is cancelled.
 	if err := mutex.LockContext(ctx); err != nil {
 		common.SetTraceSpanError(span, err)
+		if _, ok := errors.AsType[*redsync.ErrTaken](err); ok {
+			r.logger.Debug().Err(err).Str("key", lockKey).Msg("lock held by another holder")
+			return nil, fmt.Errorf("failed to acquire lock for key '%s': %w: %w", lockKey, ErrLockHeld, err)
+		}
 		// Check if the error is due to the parent context being done
 		if ctx.Err() != nil { // Parent context was cancelled or timed out
 			r.logger.Warn().Err(err).Str("key", lockKey).Msgf("failed to acquire lock; parent context cancelled or deadline exceeded: %v", ctx.Err())

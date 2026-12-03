@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -49,6 +50,10 @@ func reverseIndexWildcardKey(ctx context.Context, _ string) (string, bool) {
 	}
 	return w, true
 }
+
+// ErrLockHeld is wrapped by a Lock error when another holder kept the lock
+// until the caller's context ended: contention, not a store failure.
+var ErrLockHeld = errors.New("lock held by another holder")
 
 type DistributedLock interface {
 	Unlock(ctx context.Context) error
