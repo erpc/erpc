@@ -463,8 +463,8 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 }
 
 // Lock takes lockKey with SET NX for ttl. While another holder has it, Lock
-// tries again every lockRetryInterval for up to wait; ctx bounds each try's
-// round trip and the whole call.
+// tries again every lockRetryInterval for up to wait; any other error ends it
+// at once. ctx bounds each try's round trip and the whole call.
 func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "RedisConnector.Lock",
 		trace.WithAttributes(
@@ -484,34 +484,45 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 	if r.cfg != nil && r.cfg.LockRetryInterval.Duration() > 0 {
 		retryInterval = r.cfg.LockRetryInterval.Duration()
 	}
-	tries := 1 + int(wait/retryInterval)
 
 	mutex := r.redsync.NewMutex(
 		fmt.Sprintf("lock:%s", lockKey),
 		redsync.WithExpiry(ttl),
-		redsync.WithRetryDelay(retryInterval),
-		redsync.WithTries(tries),
 		// redsync caps each try at 5% of ttl by default (200 ms of 4 s), below a
 		// slow backend's round trip: every try failed and dropped its connection.
 		// A try longer than ttl yields an expired lock, so ttl caps it; ctx bounds it.
 		redsync.WithTimeoutFactor(1),
 	)
 
-	r.logger.Debug().Str("key", lockKey).Dur("ttl", ttl).Dur("wait", wait).Dur("retryInterval", retryInterval).Int("tries", tries).Msg("attempting to acquire distributed lock")
+	r.logger.Debug().Str("key", lockKey).Dur("ttl", ttl).Dur("wait", wait).Dur("retryInterval", retryInterval).Msg("attempting to acquire distributed lock")
 
-	// LockContext will use the parent ctx. It will retry according to Tries and RetryDelay,
-	// but will stop early if ctx's deadline is met or ctx is cancelled.
-	if err := mutex.LockContext(ctx); err != nil {
+	// One try per TryLockContext: a try count would ignore the wall clock, as
+	// each failed try costs two round trips (SET NX, then release), and would
+	// retry errors other than a held lock.
+	giveUp := time.Now().Add(wait)
+	for {
+		err := mutex.TryLockContext(ctx)
+		if err == nil {
+			break
+		}
+		var taken *redsync.ErrTaken
+		if ctx.Err() == nil && errors.As(err, &taken) && !time.Now().Add(retryInterval).After(giveUp) {
+			select {
+			case <-time.After(retryInterval):
+				continue
+			case <-ctx.Done():
+			}
+		}
 		common.SetTraceSpanError(span, err)
-		// Check if the error is due to the parent context being done
-		if ctx.Err() != nil { // Parent context was cancelled or timed out
+		if ctx.Err() != nil {
 			r.logger.Warn().Err(err).Str("key", lockKey).Msgf("failed to acquire lock; parent context cancelled or deadline exceeded: %v", ctx.Err())
-			// Return the parent context's error, as it's the root cause for stopping.
-			// Redsync's error (err) might be a generic "context done" or more specific.
 			return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, ctx.Err())
 		}
-		// If ctx.Err() is nil, but LockContext failed, it's another redsync error (e.g. Tries exhausted before context, connection issue)
-		r.logger.Warn().Err(err).Str("key", lockKey).Msg("failed to acquire lock")
+		if taken != nil {
+			r.logger.Debug().Err(err).Str("key", lockKey).Dur("wait", wait).Msg("lock still held by another instance")
+		} else {
+			r.logger.Warn().Err(err).Str("key", lockKey).Msg("failed to acquire lock")
+		}
 		return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, err)
 	}
 

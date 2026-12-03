@@ -200,6 +200,31 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("a held lock is retried for wait, on the same connection", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "contended", 5*time.Second, 0)
+		require.NoError(t, err)
+		defer func() { _ = lock.Unlock(ctx) }()
+
+		dials := c.client.PoolStats().Misses
+		start := time.Now()
+		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "lock already taken")
+		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
+		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
+		assert.Equal(t, dials, c.client.PoolStats().Misses, "contention must not redial")
+	})
+
+	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {
+		// go-redis itself retries READONLY and LOADING; a plain ERR it does not.
+		s.SetError("ERR injected failure")
+		defer s.SetError("")
+		start := time.Now()
+		_, err := c.Lock(ctx, "erroring", 5*time.Second, 5*time.Second)
+		require.ErrorContains(t, err, "injected failure")
+		assert.Less(t, time.Since(start), 200*time.Millisecond, "no lock retry after a non-contention error")
+	})
+
 	t.Run("unlocking an expired lock reports an error", func(t *testing.T) {
 		lock, err := c.Lock(ctx, "expires", time.Second, 0)
 		require.NoError(t, err)
