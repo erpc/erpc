@@ -35,10 +35,6 @@ type chainHeader struct {
 	// emptyTxs: transactionsRoot is the empty-trie root, so the block has
 	// no transactions and no receipts.
 	emptyTxs bool
-	// emptyAgreed: copies of this hash from the evidence quorum of vendors
-	// say the block is empty (saysEmpty), and more vendors than say
-	// otherwise (node.fieldVote). The tracker sets it; any goroutine reads.
-	emptyAgreed atomic.Bool
 
 	// verified: a registered header format reproduces the hash, from this
 	// copy or another held copy of it; encodable: the chain's format

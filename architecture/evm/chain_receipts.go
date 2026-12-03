@@ -1397,11 +1397,7 @@ func (t *ChainTracker) prefetches(h *chainHeader, demanded bool) bool {
 // receiptsDemanded reports whether a client check read receipts through
 // the tracker within the last W (spec §11).
 func (t *ChainTracker) receiptsDemanded() bool {
-	return t.recent(t.receiptsReadAt.Load())
-}
-
-// recent reports whether at, in unix nanoseconds, lies within the last W.
-func (t *ChainTracker) recent(at int64) bool {
+	at := t.receiptsReadAt.Load()
 	return at != 0 && time.Since(time.Unix(0, at)) < t.W()
 }
 

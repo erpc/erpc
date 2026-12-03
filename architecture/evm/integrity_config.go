@@ -115,6 +115,27 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.NullTxLookup).Enabled
 }
 
+// blockHashRecomputeDisabled reports whether n's integrity config, with dirs'
+// header selector, explicitly disables blockHashRecompute (enabled: false).
+// An unset or level-off integrity config returns false, so standard chains keep
+// strict hash verification unless an operator explicitly opts out on a chain
+// whose block hash cannot be recomputed from RPC headers (e.g. Flow EVM).
+func blockHashRecomputeDisabled(n common.Network, dirs *common.RequestDirectives) bool {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return false
+	}
+	selector := ""
+	if dirs != nil {
+		selector = dirs.IntegritySelector
+	}
+	settings := resolveRequestSettings(n.Config().Integrity, selector)
+	if settings == nil {
+		return false
+	}
+	oc := settings.Checks["blockHashRecompute"]
+	return oc != nil && oc.Enabled != nil && !*oc.Enabled
+}
+
 // integrityReadsHistory reports whether a request on a network with cfg may
 // run a check that reads the tracker's history (CheckSet.ReadsHistory): by
 // the configured settings, or by a profile or level its header may select.
