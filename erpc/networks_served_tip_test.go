@@ -124,15 +124,16 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			Evm:           evmCfg,
 		})
 
-		gock.New(endpoint).
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return strings.Contains(body, `eth_chainId`)
-			}).
-			Reply(200).
-			JSON([]byte(`{"result":"0x7b"}`))
+		gockWhole(endpoint, func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return strings.Contains(body, `eth_chainId`)
+				}).
+				Reply(200).
+				JSON([]byte(`{"result":"0x7b"}`))
+		})
 	}
 
 	rateLimitersRegistry, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)

@@ -289,23 +289,24 @@ func TestForward_FutureBlock_LatestTag_Dispatches(t *testing.T) {
 // can be registered before the network is set up.
 func mockGetBlockByNumberAt(blockHex, result string, dispatched *atomic.Int64, ids ...string) {
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				// gock runs every mock's filter on each request.
-				if r.URL.Host != id+".localhost" {
-					return false
-				}
-				body := util.SafeReadBody(r)
-				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"`+blockHex+`"`) {
-					return false
-				}
-				dispatched.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					// gock runs every mock's filter on each request.
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"`+blockHex+`"`) {
+						return false
+					}
+					dispatched.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		})
 	}
 }
 
@@ -1231,24 +1232,25 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	// nodes answer, null before they hold it.
 	var farCalls atomic.Int64
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x6b"`) {
-					return false
-				}
-				farCalls.Add(1)
-				return true
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x6b", futureBlockSentinel) + `}`
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x6b"`) {
+						return false
+					}
+					farCalls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x6b", futureBlockSentinel) + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 	}
 	head.Store(0x68)
 	for _, u := range ups {
@@ -1312,21 +1314,22 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 // counting each dispatch.
 func mockMethodAnswer(method, result string, dispatched *atomic.Int64, ids ...string) {
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" {
-					return false
-				}
-				if !strings.Contains(util.SafeReadBody(r), `"`+method+`"`) {
-					return false
-				}
-				dispatched.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					if !strings.Contains(util.SafeReadBody(r), `"`+method+`"`) {
+						return false
+					}
+					dispatched.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		})
 	}
 }
 
