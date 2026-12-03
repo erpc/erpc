@@ -218,7 +218,7 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 		slow     = logsProofSlow
 		emptyCap = logsProofEmptyCap
 	)
-	r := newLogsProofRig(t, 123, false)
+	r := newLogsProofRig(t, 56, false)
 	chain, vendors, nw, call, proved := r.chain, r.vendors, r.nw, r.call, r.proved
 	getLogs := func(filter map[string]interface{}) (json.RawMessage, time.Duration) {
 		t.Helper()
@@ -367,8 +367,10 @@ func TestConsensusLogs_ProvenEmptyNeedsNoSecondVote(t *testing.T) {
 // A lone empty vote on an empty block waits for a second vote when no
 // proof may decide it: on Aurora, whose block hash commits the chain id
 // and number alone, a header that hashes right proves neither its empty
-// root nor its gasUsed; under observeOnly the proof is a verdict that must
-// not touch the response.
+// root nor its gasUsed; on Polygon PoS, whose state-sync logs before
+// PIP-74 enter neither bloom nor roots, a zero bloom proves no empty; a
+// chain no profile characterises proves nothing; under observeOnly the
+// proof is a verdict that must not touch the response.
 func TestConsensusLogs_EmptyBlockUnprovenWaitsForSecondVote(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -376,7 +378,9 @@ func TestConsensusLogs_EmptyBlockUnprovenWaitsForSecondVote(t *testing.T) {
 		observeOnly bool
 	}{
 		{"a hash that commits no field", 1313161554, false},
-		{"observeOnly", 123, true},
+		{"a bloom that misses state-sync logs", 137, false},
+		{"an uncharacterised chain", 123, false},
+		{"observeOnly", 56, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

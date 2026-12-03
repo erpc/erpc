@@ -114,6 +114,12 @@ type bloomProfile struct {
 	// roots are not Ethereum's trie (Hedera, Kaia), so gasUsed 0, not the
 	// empty-trie root, marks an empty block.
 	foreignRoots bool
+	// logsCovered: the chain runs a known architecture whose profile keeps
+	// receiptsRootRecompute, so its receipts root commits every receipt and
+	// eth_getLogs returns only those receipts' logs, all in logsBloom. Not
+	// so on Polygon PoS before PIP-74: bor returns state-sync logs that
+	// neither the bloom nor the roots hold. An unknown chain is not covered.
+	logsCovered bool
 	// agreeLogs: integrity validates responses (CheckSet.Validates), so
 	// logs from eth_getLogs by blockHash, which stand in for receipts that
 	// keep failing, are held only once vendors that meet the evidence
@@ -135,7 +141,9 @@ func (g *bloomGate) prof() *bloomProfile {
 			return
 		}
 		if cfg := n.Config(); cfg != nil && cfg.Evm != nil {
-			for _, id := range integrity.ChainProfileDisables(cfg.Evm.ChainId) {
+			chain := integrity.ProfileFor(cfg.Evm.ChainId)
+			g.profile.logsCovered = chain.Architecture != ""
+			for _, id := range chain.Disable {
 				switch id {
 				case "bloomMatch":
 					g.profile.checkOff = true
@@ -143,6 +151,8 @@ func (g *bloomGate) prof() *bloomProfile {
 					g.profile.skipsOff = true
 				case "transactionsRootRecompute":
 					g.profile.emptyOff = true
+				case "receiptsRootRecompute":
+					g.profile.logsCovered = false
 				}
 			}
 			if dd := cfg.DirectiveDefaults; dd != nil && dd.DeprecatedValidateTransactionsRoot != nil {

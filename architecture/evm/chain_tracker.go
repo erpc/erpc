@@ -4043,14 +4043,15 @@ func (t *ChainTracker) LogsProvenAt(f *logfilter.LogsFilter, hash string) bool {
 }
 
 // provesEmpty is the logs gate's test of h (provesNoLogs) for a verdict
-// that stands in for votes: only a header whose hash commits the fields
-// the test reads counts (fieldsProven), as the bloom and gasUsed of any
-// other need not be the block's. As in the gate, a verdict bloom trust
-// decides makes a trust check due: at most one block's receipts a minute
-// (bloomTrustCheck), in the background. Under consensus no other read
-// earns that trust, as the gate judges no vote.
+// that stands in for votes: only on a chain whose bloom holds every log
+// eth_getLogs returns (bloomProfile.logsCovered), and only a header whose
+// hash commits the fields the test reads counts (fieldsProven), as the
+// bloom and gasUsed of any other need not be the block's. As in the gate,
+// a verdict bloom trust decides makes a trust check due: at most one
+// block's receipts a minute (bloomTrustCheck), in the background. Under
+// consensus no other read earns that trust, as the gate judges no vote.
 func (t *ChainTracker) provesEmpty(h *chainHeader, may func([]byte) bool) bool {
-	return h.fieldsProven() && t.provesNoLogs(h, may)
+	return t.fetch.bloom.prof().logsCovered && h.fieldsProven() && t.provesNoLogs(h, may)
 }
 
 // settled reports whether h, as a pin, reached the view head w or more
