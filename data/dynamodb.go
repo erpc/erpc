@@ -659,26 +659,13 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 			}, nil
 		}
 
-		// If an error occurred, check if it's a known AWS error we should retry on
+		// Only a lock another holder has is retried; any other error (throttling
+		// included, which the SDK already retries) ends the call at once.
 		retryableError := false
-		if aerr, ok := err.(awserr.Error); ok {
-			switch aerr.Code() {
-			case dynamodb.ErrCodeConditionalCheckFailedException:
-				d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
-					Msg("lock currently held or contention, will retry")
-				retryableError = true
-			case dynamodb.ErrCodeProvisionedThroughputExceededException,
-				dynamodb.ErrCodeInternalServerError,    // Often retryable for DynamoDB
-				dynamodb.ErrCodeLimitExceededException: // Covers various limits, potentially including some throttling
-				d.logger.Warn().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
-					Dur("retryInterval", d.lockRetryInterval).
-					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
-				retryableError = true
-			default:
-				// Non-retryable AWS error for lock acquisition logic
-				d.logger.Error().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
-					Msg("non-retryable AWS error during lock acquisition attempt")
-			}
+		if aerr, ok := err.(awserr.Error); ok && aerr.Code() == dynamodb.ErrCodeConditionalCheckFailedException {
+			d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
+				Msg("lock currently held or contention, will retry")
+			retryableError = true
 		}
 
 		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
