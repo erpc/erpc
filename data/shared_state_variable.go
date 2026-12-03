@@ -60,6 +60,10 @@ type CounterInt64SharedVariable interface {
 	// a poll whose evidence came from traffic (TryUpdate publishes no
 	// unchanged value): one publish per poll at most, as Report.
 	Publish()
+	// Pull reads the counter's stored state now and applies it as the
+	// store's watch does, for a reader that needs a peer's report before
+	// the watch brings it (DynamoDB's watch reads every statePollInterval).
+	Pull(ctx context.Context)
 }
 
 type baseSharedVariable struct {
@@ -325,6 +329,12 @@ func (c *counterInt64) Reported() (int64, time.Time) {
 
 func (c *counterInt64) Publish() {
 	c.scheduleBackgroundPushCurrent()
+}
+
+func (c *counterInt64) Pull(ctx context.Context) {
+	if st, ok := c.tryGetRemoteState(ctx, c.registry.connector); ok {
+		c.processNewState(UpdateSourceRemoteSync, st)
+	}
 }
 
 // seen dates cur's value as reported again at at (counterState.seen); false

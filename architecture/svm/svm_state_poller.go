@@ -444,9 +444,10 @@ func (e *SvmStatePoller) refreshed(at time.Time) {
 // in claim order, and an instance that finds a peer's turn takes its
 // liveness verdict from that record: every instance counts the same dead
 // polls in a row, so one that never wins a turn still cordons a dead
-// upstream. An instance's first poll runs whatever a peer did, so the
-// instance gets its own first answer; with no claim of its own, its outcome
-// stays its own.
+// upstream. It also reads the peer's slot reports from the store, as a store
+// can watch them later than a debounce. An instance's first poll runs
+// whatever a peer did, so the instance gets its own first answer; with no
+// claim of its own, its outcome stays its own.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
@@ -466,6 +467,13 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 				e.healthy.Store(e.consecutiveDeadPolls < deadPollsBeforeUnhealthy)
 				e.applyHealthToRouting()
 			}
+			// DynamoDB's watch brings the peer's reports up to 5 s late, so a
+			// read this instance's wake holds would wait W for them. The
+			// shred-insert slot first: once fresh it skips polls on the
+			// peer's (peerPolled), and the peer published its views before it.
+			e.shredInsertSlotShared.Pull(ctx)
+			e.latestSlotShared.Pull(ctx)
+			e.finalizedSlotShared.Pull(ctx)
 			return nil
 		}
 		claim = turn.Claim

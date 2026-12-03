@@ -25,6 +25,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 // svmNet wires up a minimal Network + registry for a single SVM mainnet-beta
@@ -1152,13 +1154,29 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 }
 
 // TestSvm_PollDemand_QuietWakeTwoPods walks the Solana poll rule (spec §6.8
-// poll demand) through two pods that share redis, over HTTP: no poll without
+// poll demand) through two pods that share state, over HTTP: no poll without
 // a client, a read that ends the quiet spell answered once a woken poll's
 // processed slot left a view fresh (a probe answered with no slot releases
 // nothing, a slow finalized probe holds nothing), one poll per debounce
 // across both pods under demand, no poll once the cooldown after the last
 // client ends, and no wait on a wake while a busy peer keeps the view due.
+// Redis pushes a peer's report at once; DynamoDB's watch reads it every 5 s,
+// longer than W, so there a pod that skips its poll on a peer's turn reads
+// the peer's slots from the store.
 func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
+	t.Run("redis", func(t *testing.T) {
+		redis, err := miniredis.Run()
+		require.NoError(t, err)
+		t.Cleanup(redis.Close)
+		testSvmPollDemandTwoPods(t, func() *common.ConnectorConfig { return redisStore(redis.Addr()) })
+	})
+	t.Run("dynamodb", func(t *testing.T) {
+		endpoint := startDynamoLocal(t)
+		testSvmPollDemandTwoPods(t, func() *common.ConnectorConfig { return dynamoStore(endpoint, 5*time.Second) })
+	})
+}
+
+func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	const (
@@ -1259,9 +1277,6 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 		return out
 	}
 
-	redis, err := miniredis.Run()
-	require.NoError(t, err)
-	t.Cleanup(redis.Close)
 	client := &http.Client{}
 	project := func() *common.ProjectConfig {
 		return &common.ProjectConfig{
@@ -1292,8 +1307,8 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 
 	booted := time.Now()
 	pods := []svmPod{
-		startSvmPod(t, redis.Addr(), "pod-1", project()),
-		startSvmPod(t, redis.Addr(), "pod-2", project()),
+		startSvmPod(t, store(), "pod-1", project()),
+		startSvmPod(t, store(), "pod-2", project()),
 	}
 	pod1, pod2 := pods[0].url, pods[1].url
 
@@ -1459,7 +1474,7 @@ func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
 	// 1. The previous pod polls the upstream at slot 1000 and stores its
 	// shred-insert slot, then stops.
 	util.SetupMocksForSvmStatePoller(host, stored, stored-10)
-	previous := startSvmPod(t, redis.Addr(), "pod-1", project())
+	previous := startSvmPod(t, redisStore(redis.Addr()), "pod-1", project())
 	require.Eventually(t, func() bool {
 		for _, k := range redis.Keys() {
 			if v, err := redis.Get(k); err == nil && strings.Contains(k, "svm/maxShredInsertSlot/") && strings.Contains(v, fmt.Sprintf(`"v":%d`, stored)) {
@@ -1488,7 +1503,7 @@ func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
 	getBlock := svmCountedMock(host, "getBlock", 0, 200,
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"blockhash":"b","previousBlockhash":"a","parentSlot":%d,"transactions":[]}}`, asked-1))
 	util.SetupMocksForSvmStatePoller(host, asked, asked-10)
-	pod := startSvmPod(t, redis.Addr(), "pod-2", project())
+	pod := startSvmPod(t, redisStore(redis.Addr()), "pod-2", project())
 	prj, err := pod.erpc.GetProject("test_project")
 	require.NoError(t, err)
 	ups := prj.upstreamsRegistry.GetNetworkUpstreams(context.Background(), util.SvmNetworkId("", "mainnet-beta"))
@@ -1507,7 +1522,7 @@ func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
 	require.Positive(t, getBlock.Load(), "the read must reach the upstream")
 }
 
-// svmPod is one eRPC pod that shares state through redis, as in production.
+// svmPod is one eRPC pod that shares state through a store, as in production.
 type svmPod struct {
 	url   string
 	erpc  *ERPC
@@ -1516,9 +1531,74 @@ type svmPod struct {
 	stop func()
 }
 
+// redisStore is shared state in the redis at addr.
+func redisStore(addr string) *common.ConnectorConfig {
+	return &common.ConnectorConfig{
+		Driver: common.DriverRedis,
+		Redis: &common.RedisConnectorConfig{
+			Addr:         addr,
+			ConnPoolSize: 5,
+			InitTimeout:  common.Duration(2 * time.Second),
+			GetTimeout:   common.Duration(2 * time.Second),
+			SetTimeout:   common.Duration(2 * time.Second),
+		},
+	}
+}
+
+// dynamoStore is shared state in the DynamoDB at endpoint, whose counter
+// watch reads the table every watch.
+func dynamoStore(endpoint string, watch time.Duration) *common.ConnectorConfig {
+	return &common.ConnectorConfig{
+		Driver: common.DriverDynamoDB,
+		DynamoDB: &common.DynamoDBConnectorConfig{
+			Endpoint:          endpoint,
+			Region:            "us-west-2",
+			Table:             "svm_pods",
+			PartitionKeyName:  "pk",
+			RangeKeyName:      "rk",
+			ReverseIndexName:  "rk-pk-index",
+			TTLAttributeName:  "ttl",
+			InitTimeout:       common.Duration(5 * time.Second),
+			GetTimeout:        common.Duration(2 * time.Second),
+			SetTimeout:        common.Duration(2 * time.Second),
+			StatePollInterval: common.Duration(watch),
+			Auth: &common.AwsAuthConfig{
+				Mode:            "secret",
+				AccessKeyID:     "fakeKey",
+				SecretAccessKey: "fakeSecret",
+			},
+		},
+	}
+}
+
+// startDynamoLocal runs DynamoDB Local for the test and returns its endpoint.
+// A listening port is not readiness: docker's proxy accepts before the JVM
+// serves, so it waits for any HTTP answer.
+func startDynamoLocal(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "amazon/dynamodb-local",
+			ExposedPorts: []string{"8000/tcp"},
+			WaitingFor: wait.ForHTTP("/").WithPort("8000/tcp").
+				WithStatusCodeMatcher(func(int) bool { return true }).
+				WithStartupTimeout(2 * time.Minute),
+		},
+		Started: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Terminate(ctx) })
+	host, err := c.Host(ctx)
+	require.NoError(t, err)
+	port, err := c.MappedPort(ctx, "8000")
+	require.NoError(t, err)
+	return fmt.Sprintf("http://%s:%s", host, port.Port())
+}
+
 // startSvmPod boots the pod name: it serves project over HTTP and shares state
-// through the redis at redisAddr.
-func startSvmPod(t *testing.T, redisAddr, name string, project *common.ProjectConfig) svmPod {
+// through connector.
+func startSvmPod(t *testing.T, connector *common.ConnectorConfig, name string, project *common.ProjectConfig) svmPod {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Setenv("INSTANCE_ID", name)
@@ -1528,19 +1608,7 @@ func startSvmPod(t *testing.T, redisAddr, name string, project *common.ProjectCo
 		RateLimiters: &common.RateLimiterConfig{},
 	}
 	require.NoError(t, cfg.SetDefaults(nil))
-	ssrCfg := &common.SharedStateConfig{
-		ClusterKey: "svm-pods",
-		Connector: &common.ConnectorConfig{
-			Driver: common.DriverRedis,
-			Redis: &common.RedisConnectorConfig{
-				Addr:         redisAddr,
-				ConnPoolSize: 5,
-				InitTimeout:  common.Duration(2 * time.Second),
-				GetTimeout:   common.Duration(2 * time.Second),
-				SetTimeout:   common.Duration(2 * time.Second),
-			},
-		},
-	}
+	ssrCfg := &common.SharedStateConfig{ClusterKey: "svm-pods", Connector: connector}
 	require.NoError(t, ssrCfg.SetDefaults("svm-pods"))
 	logger := log.Logger
 	ssr, err := data.NewSharedStateRegistry(ctx, &logger, ssrCfg)
