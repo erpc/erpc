@@ -63,16 +63,14 @@ export declare const HeadNeedFork: HeadNeed;
  */
 export type AskReason = string;
 /**
- * AskClock: a lane's block clock (spec §6.8); every such fetch is a
- * fire erpc_head_clock_total counts by kind.
+ * AskFetcher: a lane's head fetcher (spec §6.8); every such fetch is
+ * one erpc_head_fetch_total counts by kind.
  */
-export declare const AskClock: AskReason;
+export declare const AskFetcher: AskReason;
 /**
- * AskPoll: the latest part of an upstream's full poll, every
- * statePollerInterval; a head the upstream pushed or a clock fetch
- * within the interval meets it, within the interval plus a block, at
- * most two intervals, while the clock has a turn of the upstream
- * planned (ClockTurn).
+ * AskPoll: the latest part of an upstream's health poll, every
+ * statePollerInterval; a head the upstream pushed or any local fetch
+ * within the interval meets it.
  */
 export declare const AskPoll: AskReason;
 export declare const AskRefusal: AskReason;
@@ -1157,11 +1155,9 @@ export interface EvmUpstreamConfig {
     chainId: number;
     statePollerInterval?: Duration;
     /**
-     * StatePollerDebounce overrides the debounce interval for the state poller.
-     * When 0 (default), the interval is dynamically inferred from the chain's
-     * observed block time; until that is known, the network-level
-     * FallbackStatePollerDebounce when set, else 0.7s (the 1s cold block
-     * time × dynamicBlockTimeDebounceMultiplier).
+     * StatePollerDebounce overrides the cadence of the upstream's head Ask
+     * (spec §6.8). When 0 (default) it is 0.7 of the chain's observed
+     * block time, of the 1s cold block time until that is known.
      */
     statePollerDebounce?: Duration;
     blockAvailability?: EvmBlockAvailabilityConfig;
@@ -1987,7 +1983,6 @@ export interface SvmAvailabilityBoundConfig {
 export interface EvmNetworkConfig {
     chainId: number;
     fallbackFinalityDepth?: number;
-    fallbackStatePollerDebounce?: Duration;
     integrity?: EvmIntegrityConfig;
     /**
      * ServedTip configures how the network derives the "latest"/"finalized"
@@ -2079,14 +2074,6 @@ export interface EvmNetworkConfig {
     localAnswers?: {
         [key: string]: boolean;
     };
-    /**
-     * DynamicBlockTimeDebounceMultiplier scales the EMA-estimated block time to derive
-     * the debounce interval for block polling. A value of 0.7 means debounce = 70% of
-     * the estimated block time, preferring fresher data at the cost of slightly more
-     * polling. Lower values reduce staleness risk; higher values reduce RPC calls.
-     * Default: 0.7 (30% under the estimated block time).
-     */
-    dynamicBlockTimeDebounceMultiplier?: number;
     /**
      * FinalizedDebounceDepthMultiplier sets how stale an upstream's finalized block may
      * get before the state poller fetches it again, as a fraction of the chain's
