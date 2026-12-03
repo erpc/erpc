@@ -106,20 +106,28 @@ const (
 	HeadStale
 )
 
+// Announces reports whether h announces block n: n ≤ Latest, or with no
+// view yet (cold start) n at most the ceiling, any n while it is unknown.
+// A node's null for an announced block is its missing data; for any
+// other, the refusal rule's band or future, the nodes' answer (spec §6.4).
+func (h EvmHead) Announces(n int64) bool {
+	if h.Latest <= 0 {
+		// No view yet (cold start): numbers reach upstreams unchanged,
+		// unless every counted upstream reported one below n.
+		return h.Ceiling <= 0 || n <= h.Ceiling
+	}
+	return n <= h.Latest
+}
+
 // Rule is the refusal rule's row for block n at now, bt the block time (> 0).
 func (h EvmHead) Rule(n int64, bt time.Duration, now time.Time) HeadRule {
 	switch {
-	case h.Latest <= 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
-		// No view yet (cold start): numbers reach upstreams unchanged,
-		// unless every counted upstream reported one below n.
-		return HeadServe
-	case h.Latest <= 0:
-	case n <= h.Latest:
-		if h.Firm <= 0 || n <= h.Firm {
+	case h.Announces(n):
+		if h.Latest <= 0 || h.Firm <= 0 || n <= h.Firm {
 			return HeadServe
 		}
 		return HeadThin
-	case h.Ceiling <= 0 || n <= h.Ceiling:
+	case h.Latest > 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
 		return HeadBand
 	}
 	switch {
@@ -195,6 +203,14 @@ func (r *HeadRefusal) Final() bool {
 // or missing answer may no longer be retried.
 func (r *HeadRefusal) Spent() bool {
 	return r != nil && r.answered.Load()
+}
+
+// Unannounced reports whether the request's block is above the Latest it
+// was decided against and not pinned: a block we never announced, whose
+// null is the nodes' answer (spec §6.4 band sweep). A pinned (Held) block
+// exists: a node's null for it is missing data.
+func (r *HeadRefusal) Unannounced() bool {
+	return r != nil && !r.Held && r.Latest > 0 && r.Block > r.Latest
 }
 
 // Miss records an empty or missing answer leg got for a block above Firm:

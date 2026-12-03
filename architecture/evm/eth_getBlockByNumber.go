@@ -176,10 +176,10 @@ func networkPostForward_eth_getBlockByNumber(ctx context.Context, network common
 }
 
 // unservedNull is the null answer of nq, a numbered eth_getBlockByNumber
-// of a block above its Latest, when re says its upstreams lacked the block
-// or were skipped for it: a node lacking a block answers null, and we
-// never announced it (spec §6.4 band sweep). That null is its answer
-// (Refuse), never cached.
+// of a block above its Latest that the view does not pin (Unannounced),
+// when re says its upstreams lacked the block or were skipped for it: a
+// node lacking a block answers null, and we never announced it (spec §6.4
+// band sweep). That null is its answer (Refuse), never cached.
 func unservedNull(ctx context.Context, nq *common.NormalizedRequest, re error) (*common.NormalizedResponse, bool) {
 	if RequestBlockTag(ctx, nq) != "" || !common.HasErrorCode(re, common.ErrCodeEndpointMissingData, common.ErrCodeUpstreamBlockUnavailable) {
 		return nil, false
@@ -194,7 +194,7 @@ func unservedNull(ctx context.Context, nq *common.NormalizedRequest, re error) (
 		return nil, false
 	}
 	v := HeadRefusalOf(ctx, nq)
-	if v == nil || v.Latest <= 0 || v.Block <= v.Latest {
+	if !v.Unannounced() {
 		return nil, false
 	}
 	out, ok := NullAnswer(nq, v.Block)
@@ -252,7 +252,7 @@ func enforceNonNullBlock(ctx context.Context, nq *common.NormalizedRequest, nr *
 	if EmptyResultBeyondConfidence(ctx, nq) {
 		return nr, nil
 	}
-	if v := HeadRefusalOf(ctx, nq); !isTag && v != nil && v.Latest > 0 && v.Block > v.Latest {
+	if v := HeadRefusalOf(ctx, nq); !isTag && v.Unannounced() {
 		v.Refuse()
 		return nr, nil
 	}
