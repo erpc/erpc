@@ -199,7 +199,9 @@ func (n *Network) pollQuiet() {
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
-	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, n.projectId, n.Label()).Set(0)
+	if n.chainTracker != nil {
+		n.chainTracker.Quieted()
+	}
 	zero := func(l *servedTipLane) {
 		l.mu.Lock()
 		defer l.mu.Unlock()

@@ -188,6 +188,9 @@ type ChainTracker struct {
 	// mark ended (readAheadStale).
 	readAhead   atomic.Uint64
 	readAheadAt atomic.Int64
+	// confirmLagMu orders the network-wide tracker's confirm lag writes
+	// (published) with the zero at a quiet spell's start (Quieted).
+	confirmLagMu sync.Mutex
 	// reached is, for a group tracker, when its view's Head first reached
 	// each of its recent numbers, ascending, at most window steps: a lane
 	// tap's block is deliverable from then (ReachedAt). reachedMu guards it.
@@ -2679,17 +2682,13 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		}
 		return
 	}
+	t.confirmLagMu.Lock()
 	lag := 0
 	if len(s.pins) > 0 && t.pollDemand() {
 		lag = len(s.pins) - 1 - s.view
 	}
-	g := telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel())
-	g.Set(float64(lag))
-	// A quiet spell that began between the read above and this write
-	// zeroed the gauge first; zero it again, or the lag holds all spell.
-	if lag != 0 && !t.pollDemand() {
-		g.Set(0)
-	}
+	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+	t.confirmLagMu.Unlock()
 	if h != nil && h != prev {
 		telemetry.GaugeHandle(telemetry.MetricNetworkSubscriptionLastHeadTimestamp, t.projectId(), t.networkLabel()).SetToCurrentTime()
 		// The state probes run on each change of the network-wide Head
@@ -2698,6 +2697,15 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			p.latestChanged()
 		}
 	}
+}
+
+// Quieted zeroes the network's confirm lag as a quiet spell begins (§17
+// erpc_network_poll_demand). Demand reads false before it runs, so a
+// write that read demand lands before the zero, and none after it.
+func (t *ChainTracker) Quieted() {
+	t.confirmLagMu.Lock()
+	defer t.confirmLagMu.Unlock()
+	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(0)
 }
 
 // laneLabel is the tracker's lane as metrics label it: "all" for the
