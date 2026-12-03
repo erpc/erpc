@@ -1038,13 +1038,46 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 	if c.ClusterKey == "" {
 		c.ClusterKey = defClusterKey
 	}
-	if err := c.Connector.SetDefaults(connectorScopeSharedState); err != nil {
-		return err
-	}
 	if c.FallbackTimeout == 0 {
 		// Default timeout for Redis operations (lock/get/set/publish)
 		// Allow sufficient time for network latency to cloud Redis while still failing fast
 		c.FallbackTimeout = Duration(3 * time.Second)
+	}
+	// Each remote call of a counter waits up to fallbackTimeout. The drivers' own
+	// get/set defaults (1s get) cut a slow backend's reconcile read short, and the
+	// push then wrote blind, so unset ones take fallbackTimeout here.
+	conn := c.Connector
+	switch conn.Driver {
+	case DriverRedis:
+		if conn.Redis == nil {
+			conn.Redis = &RedisConnectorConfig{}
+		}
+	case DriverPostgreSQL:
+		if conn.PostgreSQL == nil {
+			conn.PostgreSQL = &PostgreSQLConnectorConfig{}
+		}
+	case DriverDynamoDB:
+		if conn.DynamoDB == nil {
+			conn.DynamoDB = &DynamoDBConnectorConfig{}
+		}
+	}
+	var timeouts []*Duration
+	if r := conn.Redis; r != nil {
+		timeouts = append(timeouts, &r.GetTimeout, &r.SetTimeout)
+	}
+	if p := conn.PostgreSQL; p != nil {
+		timeouts = append(timeouts, &p.GetTimeout, &p.SetTimeout)
+	}
+	if d := conn.DynamoDB; d != nil {
+		timeouts = append(timeouts, &d.GetTimeout, &d.SetTimeout)
+	}
+	for _, t := range timeouts {
+		if *t == 0 {
+			*t = c.FallbackTimeout
+		}
+	}
+	if err := conn.SetDefaults(connectorScopeSharedState); err != nil {
+		return err
 	}
 	if c.LockTtl == 0 {
 		// Lock TTL should be long enough to complete remote operations

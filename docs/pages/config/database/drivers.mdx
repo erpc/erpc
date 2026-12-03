@@ -187,8 +187,8 @@ Each `FailsafeConfig` entry under `failsafeForGets` / `failsafeForSets`:
 | `redis.tls.insecureSkipVerify` | bool | `false` | Skip server certificate verification. |
 | `redis.connPoolSize` | int | `8` | go-redis connection pool size. |
 | `redis.initTimeout` | Duration | `5s` | Ping timeout per connection attempt. Falls back to `DialTimeout` from URI when zero. |
-| `redis.getTimeout` | Duration | `1s` | Per-Get deadline. Falls back to `ReadTimeout` from URI when zero. |
-| `redis.setTimeout` | Duration | `3s` | Per-Set/Delete deadline. Falls back to `WriteTimeout` from URI when zero. |
+| `redis.getTimeout` | Duration | `1s` (shared state: `fallbackTimeout`) | Per-Get deadline. Falls back to `ReadTimeout` from URI when zero. |
+| `redis.setTimeout` | Duration | `3s` (shared state: `fallbackTimeout`) | Per-Set/Delete deadline. Falls back to `WriteTimeout` from URI when zero. |
 | `redis.lockRetryInterval` | Duration | `500ms` | Sleep between redsync mutex acquisition retries. |
 | `redis.iamAuth.enabled` | bool | `false` | Enables AWS ElastiCache IAM auth. SetDefaults auto-enables TLS (promotes `addr` to `rediss://`); the connector sets `ConnMaxLifetime=11h` (±30m jitter) so connections rotate before AWS's 12h forced disconnect. Mutually exclusive with a static password — rejected at startup. — <SourceLink file="data/redis_iam_auth.go" lines="22-24" />, wiring <SourceLink file="data/redis.go" lines="187-201" /> |
 | `redis.iamAuth.cacheName` | string | — | ElastiCache replication-group ID. Required when enabled. Lowercased automatically (AWS lowercases cache names at creation). |
@@ -207,8 +207,8 @@ ElastiCache Serverless is **not** supported (it lacks `PSUBSCRIBE`, required by 
 | `postgresql.minConns` | int32 | `4` (non-auth), `1` (auth) | pgxpool `MinConns`. |
 | `postgresql.maxConns` | int32 | `32` (non-auth), `4` (auth) | pgxpool `MaxConns`. Pool lifecycle: `MaxConnLifetime=5h`, `MaxConnIdleTime=30m`; pgx v5 also pings a connection on acquire after it is idle for 1s. |
 | `postgresql.initTimeout` | Duration | `5s` | Context deadline for pool creation. **NOT read from URI** — always explicit. Connect fails fast: `minConns` connections (at least one, at most `maxConns`) must open within this deadline, else the attempt fails (bad password, unreachable host, unknown database) and the initializer retries in the background. — <SourceLink file="data/postgresql.go" lines="358-402" /> |
-| `postgresql.getTimeout` | Duration | `1s` | Per-Get/List query deadline. Never falls back to URI values. |
-| `postgresql.setTimeout` | Duration | `2s` | Per-Set/Delete query deadline. Never falls back to URI values. |
+| `postgresql.getTimeout` | Duration | `1s` (shared state: `fallbackTimeout`) | Per-Get/List query deadline. Never falls back to URI values. |
+| `postgresql.setTimeout` | Duration | `2s` (shared state: `fallbackTimeout`) | Per-Set/Delete query deadline. Never falls back to URI values. |
 | `postgresql.iamAuth.enabled` | bool | `false` | Enables AWS RDS IAM auth. Mints a fresh SigV4 token per new pool connection via pgx `BeforeConnect`; SetDefaults appends `sslmode=require` automatically. `connectionUri` must carry no password. RDS has no 12h cap, so `MaxConnLifetime` (5h) is unchanged. — <SourceLink file="data/postgresql_iam_auth.go" lines="21-38" />, wiring <SourceLink file="data/postgresql.go" lines="205-219" /> |
 | `postgresql.iamAuth.region` | string | derived | AWS region; derived from `AWS_REGION` / instance metadata when omitted. |
 | `postgresql.iamAuth.endpoint` | string | derived from `connectionUri` | `host:port` used to sign the token. Must include a port. — <SourceLink file="common/defaults.go" lines="1071-1090" /> |
@@ -232,8 +232,8 @@ ElastiCache Serverless is **not** supported (it lacks `PSUBSCRIBE`, required by 
 | `dynamodb.reverseIndexName` | string | `"idx_requestKey_groupKey"` | GSI name for reverse lookups. Added if absent. |
 | `dynamodb.ttlAttributeName` | string | `"ttl"` | Numeric attribute holding unix epoch seconds for TTL. |
 | `dynamodb.initTimeout` | Duration | `5s` | Session creation and table/index init timeout. |
-| `dynamodb.getTimeout` | Duration | `1s` | Per-Get deadline. |
-| `dynamodb.setTimeout` | Duration | `2s` | Per-Set/Delete/Lock deadline. |
+| `dynamodb.getTimeout` | Duration | `1s` (shared state: `fallbackTimeout`) | Per-Get deadline. |
+| `dynamodb.setTimeout` | Duration | `2s` (shared state: `fallbackTimeout`) | Per-Set/Delete/Lock deadline. |
 | `dynamodb.maxRetries` | int | `0` (SDK default) | AWS SDK retry count for transient errors. |
 | `dynamodb.statePollInterval` | Duration | `5s` | `WatchCounterInt64` polling interval. |
 | `dynamodb.lockRetryInterval` | Duration | **no default** (zero) | **Footgun**: zero duration → retry loop spins as fast as the API under lock contention. Always set to `100ms` in production. — <SourceLink file="data/dynamodb.go" lines="660-688" /> |

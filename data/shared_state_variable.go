@@ -954,7 +954,9 @@ func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State
 	return st, ok
 }
 
-func (c *counterInt64) updateRemoteState(ctx context.Context, st CounterInt64State) {
+// updateRemoteState writes st, then publishes it; each round trip waits up to
+// fallbackTimeout.
+func (c *counterInt64) updateRemoteState(st CounterInt64State) {
 	if st.UpdatedBy == "" {
 		st.UpdatedBy = c.registry.instanceId
 	}
@@ -967,9 +969,13 @@ func (c *counterInt64) updateRemoteState(ctx context.Context, st CounterInt64Sta
 		return
 	}
 
-	err = c.registry.connector.Set(ctx, c.key, "value", payload, nil)
+	setCtx, setCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+	err = c.registry.connector.Set(setCtx, c.key, "value", payload, nil)
+	setCancel()
 	if err == nil {
-		err = c.registry.connector.PublishCounterInt64(ctx, c.key, st)
+		pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+		err = c.registry.connector.PublishCounterInt64(pubCtx, c.key, st)
+		pubCancel()
 	}
 	if err != nil {
 		c.registry.logger.Debug().Err(err).
@@ -1077,9 +1083,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 				}
 
 				if !remoteOk || local.UpdatedAt > remote.UpdatedAt {
-					pctx, cancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-					c.updateRemoteState(pctx, local)
-					cancel()
+					c.updateRemoteState(local)
 				}
 			}()
 		}
