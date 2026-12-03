@@ -268,6 +268,10 @@ func NewSvmStatePoller(
 		})
 	}
 
+	// A latest report ends the wake's wait the moment it lands: this poll's
+	// processed answer, traffic, or a peer's push (refreshed).
+	latestShared.OnReport(e.refreshed)
+
 	// Start healthy — flipped to false only after deadPollsBeforeUnhealthy
 	// consecutive all-failed polls. "Not yet observed" must never read as
 	// unhealthy (see applyHealthToRouting).
@@ -387,16 +391,22 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 			if err := e.Poll(nctx); err != nil && !errors.Is(nctx.Err(), context.Canceled) {
 				e.logger.Warn().Err(err).Msg("svm state poll failed")
 			}
-			// A latest view's report stands until the next poll is due, a
-			// debounce on: one due at or after the wake is the woken poll's
-			// answer, fetched or reused (Poll), and ends the wait of reads
-			// sent since the wake. A probe that answers with no slot (a 429,
-			// a 5xx, a JSON-RPC error) leaves the view the quiet spell left,
-			// however fresh, and routing never reads a shadow's.
-			if d := e.demand.Load(); d != nil && !e.upstream.Config().IsShadow() {
-				d.Refreshed(e.latestSlotShared.ReportAt().Add(time.Duration(e.debounceInterval.Load())))
-			}
+			// The woken poll may reuse a view reported before the wake that
+			// is due after it (Poll): no report lands then. A probe that
+			// answers with no slot (a 429, a 5xx, a JSON-RPC error) leaves
+			// the view the quiet spell left, however fresh.
+			e.refreshed(e.latestSlotShared.ReportAt())
 		}()
+	}
+}
+
+// refreshed tells the network's poll demand that the latest view reported
+// at at stands until its next poll is due, a debounce on: a view due at or
+// after the wake ends the wait of reads sent since the wake (spec §6.8).
+// Routing never reads a shadow's view.
+func (e *SvmStatePoller) refreshed(at time.Time) {
+	if d := e.demand.Load(); d != nil && !e.upstream.Config().IsShadow() {
+		d.Refreshed(at.Add(time.Duration(e.debounceInterval.Load())))
 	}
 }
 
@@ -542,6 +552,13 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	}
 
 	wg.Wait()
+	if skipSlots {
+		// Traffic dated the slot views, and TryUpdate publishes no
+		// unchanged slot: publish them, so a peer that skips its poll on
+		// this one dates them as this instance does.
+		e.latestSlotShared.Publish()
+		e.finalizedSlotShared.Publish()
+	}
 	// Reported after the slot views: a peer that skips its poll on this
 	// report (peerPolled) finds them published first.
 	if shredSlot > 0 {
@@ -740,10 +757,11 @@ func (e *SvmStatePoller) viewFreshness() time.Duration {
 // poll whose finalized probe failed leaves the root as old as its last
 // answer, and a stalled replay still reads as its stale slot.
 func (e *SvmStatePoller) fresh(c data.CounterInt64SharedVariable) int64 {
-	if time.Since(c.ReportAt()) > e.viewFreshness() {
+	v, at := c.Reported()
+	if time.Since(at) > e.viewFreshness() {
 		return 0
 	}
-	return c.GetValue()
+	return v
 }
 
 func (e *SvmStatePoller) MaxShredInsertSlotLag() int64 {

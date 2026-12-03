@@ -1153,11 +1153,11 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 
 // TestSvm_PollDemand_QuietWakeTwoPods walks the Solana poll rule (spec §6.8
 // poll demand) through two pods that share redis, over HTTP: no poll without
-// a client, a read that ends the quiet spell answered once a woken poll left
-// a slot view fresh (a probe answered with no slot releases nothing), one
-// poll per debounce across both pods under demand, no poll once the
-// cooldown after the last client ends, and no wait on a wake while a busy
-// peer keeps the view due.
+// a client, a read that ends the quiet spell answered once a woken poll's
+// processed slot left a view fresh (a probe answered with no slot releases
+// nothing, a slow finalized probe holds nothing), one poll per debounce
+// across both pods under demand, no poll once the cooldown after the last
+// client ends, and no wait on a wake while a busy peer keeps the view due.
 func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -1215,6 +1215,19 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 		Reply(200).
 		Delay(slotDelay).
 		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
+	// While slowFinalized is set, rpc1's finalized slot lands W after its
+	// probe: a read the wake holds waits for the processed slot only.
+	var slowFinalized atomic.Bool
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return r.URL.Host == host && slowFinalized.Load() && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, "finalized")
+		}).
+		Reply(200).
+		Delay(w).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":990}`))
 	gock.New("http://" + host2).
 		Post("").
 		Persist().
@@ -1339,16 +1352,25 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	time.Sleep(4 * tick)
 	require.Empty(t, pollsSince(quietFrom), "a pod polled a cooldown after the last client")
 
-	// 5. A read on one pod ends its next quiet spell the same way.
+	// 5. A read on one pod ends its next quiet spell the same way. It waits
+	// for rpc1's processed slot, not for rpc1's finalized probe, slow this
+	// time: the processed report alone ends the wake's wait.
+	slowFinalized.Store(true)
 	sent = time.Now()
 	require.Contains(t, getBalance(pod2), `"value":42`)
+	tookOne := time.Since(sent)
+	slowFinalized.Store(false)
 	woke = pollsSince(sent)
 	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
 	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")
+	require.GreaterOrEqual(t, tookOne, slotDelay, "pod-2's read passed the wake before a slot view was fresh")
+	require.Less(t, tookOne, w/2, "pod-2's read waited for rpc1's slow finalized probe")
 
-	// 6. A pod whose peer stays busy wakes on the peer's slot view: the
-	// view's next poll is due after the wake, so the woken poll reuses it
-	// and the first read waits for no vendor fetch.
+	// 6. A pod whose peer stays busy wakes on the peer's slot view. The
+	// peer's traffic on rpc1 skips its slot probes (the traffic gate), and
+	// its poll publishes the views traffic dated, so a read just after that
+	// poll finds the view due after the wake: the woken poll reuses it and
+	// the read waits for no vendor fetch.
 	stopBusy := make(chan struct{})
 	busyDone := make(chan struct{})
 	go func() {
@@ -1358,15 +1380,22 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 			case <-stopBusy:
 				return
 			default:
-				getBalance(pod2)
+				getBalance(pod2 + "?use-upstream=rpc1")
 				time.Sleep(100 * time.Millisecond)
 			}
 		}
 	}()
 	time.Sleep(cooldown + 3*tick)
+	from := time.Now()
+	for len(pollsSince(from)) == 0 {
+		require.Less(t, time.Since(from), 2*debounce, "pod-2 stopped polling under demand")
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(tick / 4)
 	sent = time.Now()
 	require.Contains(t, getBalance(pod1), `"value":42`)
 	require.Less(t, time.Since(sent), slotDelay, "pod-1's read waited for a fetch while pod-2 kept the view due")
+	require.Empty(t, pollsSince(sent), "pod-1's woken poll fetched while pod-2 kept the view due")
 	close(stopBusy)
 	<-busyDone
 

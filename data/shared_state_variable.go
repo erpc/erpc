@@ -34,6 +34,9 @@ type CounterInt64SharedVariable interface {
 	// does. For a poll's own answers: one publish per poll at most.
 	Report(newValue int64, at time.Time) int64
 	OnValue(callback func(int64))
+	// OnReport fires with ReportAt after each new value, its OnValue first,
+	// and after each newer report of the same value, local or remote.
+	OnReport(callback func(at time.Time))
 	OnLargeRollback(callback func(currentVal, newVal int64))
 	// Rewind lowers a head counter to newValue, a hash-proven height (spec
 	// §14 rollback write): any drop, no OnLargeRollback, published with a
@@ -49,6 +52,14 @@ type CounterInt64SharedVariable interface {
 	// its own; the same value reported again never dates it back. Zero
 	// before any.
 	ReportAt() time.Time
+	// Reported is GetValue and ReportAt from one snapshot: the time dates
+	// that value, never one that replaced it between two reads.
+	Reported() (value int64, at time.Time)
+	// Publish publishes the counter's state as this instance holds it, its
+	// ReportAt included, so a peer dates the value as this instance does. For
+	// a poll whose evidence came from traffic (TryUpdate publishes no
+	// unchanged value): one publish per poll at most, as Report.
+	Publish()
 }
 
 type baseSharedVariable struct {
@@ -256,6 +267,7 @@ type counterInt64 struct {
 	// foreground wait lands; nil while none does. updateMu guards it.
 	refreshing             chan struct{}
 	valueCallbacks         []func(int64)
+	reportCallbacks        []func(time.Time)
 	ignoreRollbackOf       int64
 	largeRollbackCallbacks []func(localVal, newVal int64)
 	rewindCallbacks        []func(newVal int64)
@@ -299,17 +311,36 @@ func (c *counterInt64) IsStale(staleness time.Duration) bool {
 }
 
 func (c *counterInt64) ReportAt() time.Time {
-	if ms := c.state.Load().reportAt(); ms > 0 {
-		return time.UnixMilli(ms)
+	_, at := c.Reported()
+	return at
+}
+
+func (c *counterInt64) Reported() (int64, time.Time) {
+	s := c.state.Load()
+	if ms := s.reportAt(); ms > 0 {
+		return s.value(), time.UnixMilli(ms)
 	}
-	return time.Time{}
+	return s.value(), time.Time{}
+}
+
+func (c *counterInt64) Publish() {
+	c.scheduleBackgroundPushCurrent()
 }
 
 // seen dates cur's value as reported again at at (counterState.seen); false
 // when the CAS lost to another change.
 func (c *counterInt64) seen(cur *counterState, at int64) bool {
 	u := cur.seen(at)
-	return u == nil || c.state.CompareAndSwap(cur, u)
+	if u == nil {
+		return true
+	}
+	if !c.state.CompareAndSwap(cur, u) {
+		return false
+	}
+	if u.at > cur.reportAt() {
+		c.triggerReportCallback(u.at)
+	}
+	return true
 }
 
 // processNewState applies a remote state (pubsub, initial fetch, reconcile).
@@ -609,6 +640,20 @@ func (c *counterInt64) triggerValueCallback(val int64) {
 			cb(val)
 		}
 	}
+	c.triggerReportCallback(c.state.Load().reportAt())
+}
+
+func (c *counterInt64) triggerReportCallback(at int64) {
+	if at <= 0 {
+		return
+	}
+	c.callbackMu.RLock()
+	callbacks := make([]func(time.Time), len(c.reportCallbacks))
+	copy(callbacks, c.reportCallbacks)
+	c.callbackMu.RUnlock()
+	for _, cb := range callbacks {
+		cb(time.UnixMilli(at))
+	}
 }
 
 func (c *counterInt64) TryUpdate(ctx context.Context, newValue int64, at time.Time) int64 {
@@ -801,6 +846,12 @@ func (c *counterInt64) OnValue(cb func(int64)) {
 	c.callbackMu.Lock()
 	defer c.callbackMu.Unlock()
 	c.valueCallbacks = append(c.valueCallbacks, cb)
+}
+
+func (c *counterInt64) OnReport(cb func(time.Time)) {
+	c.callbackMu.Lock()
+	defer c.callbackMu.Unlock()
+	c.reportCallbacks = append(c.reportCallbacks, cb)
 }
 
 func (c *counterInt64) OnLargeRollback(cb func(currentVal, newVal int64)) {
