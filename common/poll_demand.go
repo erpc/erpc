@@ -37,9 +37,9 @@ type PollDemand struct {
 }
 
 // freshGate is armed at a wake that ends a quiet spell; the first poll
-// answer after it closes ch. A read waits on it until max after the wake
-// (at): a view no poll refreshed by then is stale under demand, and no
-// read waits on that.
+// that leaves a view reads use fresh closes ch. A read waits on it until
+// max after the wake (at): a view no poll refreshed by then is stale under
+// demand, and no read waits on that.
 type freshGate struct {
 	ch chan struct{}
 	at time.Time
@@ -154,16 +154,18 @@ func (d *PollDemand) Woken() <-chan struct{} {
 	return *d.woken.Load()
 }
 
-// Answered marks a poll answer: it ends the wait of reads sent since the
-// wake that ended a quiet spell.
-func (d *PollDemand) Answered() {
+// Refreshed marks a poll that left a view reads use fresh, not one that
+// only answered: it ends the wait of reads sent since the wake that ended
+// a quiet spell.
+func (d *PollDemand) Refreshed() {
 	if g := d.fresh.Swap(nil); g != nil {
 		close(g.ch)
 	}
 }
 
 // WaitFresh waits, after the wake that ended a quiet spell, for the first
-// poll answer, at most max after the wake or until ctx ends.
+// poll that refreshes a view (Refreshed), at most max after the wake or
+// until ctx ends.
 func (d *PollDemand) WaitFresh(ctx context.Context, max time.Duration) {
 	g := d.fresh.Load()
 	if g == nil {

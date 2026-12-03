@@ -1151,21 +1151,27 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 
 // TestSvm_PollDemand_QuietWakeTwoPods walks the Solana poll rule (spec §6.8
 // poll demand) through two pods that share redis, over HTTP: no poll without
-// a client, a read that ends the quiet spell answered after the wake's poll,
-// one poll per debounce across both pods under demand, and no poll once the
+// a client, a read that ends the quiet spell answered once a woken poll left
+// a slot view fresh (a probe answered with no slot releases nothing), one
+// poll per debounce across both pods under demand, and no poll once the
 // cooldown after the last client ends.
 func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	const (
 		host     = "svm-demand-rpc1.localhost"
+		host2    = "svm-demand-rpc2.localhost"
 		tick     = svm.DefaultPollInterval
 		cooldown = time.Second
 		debounce = 1500 * time.Millisecond
 		// A wake polls within ~3 ms; a wake left to the next tick polls
 		// ~200 ms after the read, its phase set by the boot.
 		atOnce = tick / 8
+		// rpc1's processed slot lands this long after its probe is sent.
+		slotDelay = 300 * time.Millisecond
 	)
+	// W: a read the wake holds waits at most this long (networks.go).
+	w := health.FreshnessWindow(tick)
 
 	// Every poll that sends sends one getMaxShredInsertSlot, so its sends are
 	// the vendor's poll count. Registered first, so it answers before the
@@ -1186,15 +1192,38 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 		}).
 		Reply(200).
 		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
-	util.SetupMocksForSvmStatePoller(host, 1000, 990)
+	// Registered before the poller mocks, so they answer first: rpc1's
+	// processed slot lands slotDelay after its probe, and rpc2 answers every
+	// slot probe at once with no slot, proof of liveness but no view.
 	gock.New("http://" + host).
 		Post("").
 		Persist().
 		Filter(func(r *http.Request) bool {
-			return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), `"method":"getBalance"`)
+			body := util.SafeReadBody(r)
+			return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, "processed")
 		}).
 		Reply(200).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":42}}`))
+		Delay(slotDelay).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
+	gock.New("http://" + host2).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			return r.URL.Host == host2 && strings.Contains(util.SafeReadBody(r), `"method":"getSlot"`)
+		}).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"busy"}`))
+	for _, h := range []string{host, host2} {
+		util.SetupMocksForSvmStatePoller(h, 1000, 990)
+		gock.New("http://" + h).
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return r.URL.Host == h && strings.Contains(util.SafeReadBody(r), `"method":"getBalance"`)
+			}).
+			Reply(200).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":42}}`))
+	}
 	pollsSince := func(from time.Time) []time.Time {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1224,7 +1253,7 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 					Svm:                &common.SvmNetworkConfig{Cluster: "mainnet-beta", StatePollerDebounce: common.Duration(debounce)},
 					PollDemandCooldown: common.Duration(cooldown),
 				}},
-				Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host)},
+				Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host), svmUpstreamConfig("rpc2", host2)},
 			}},
 			RateLimiters: &common.RateLimiterConfig{},
 		}
@@ -1286,30 +1315,36 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	pod2 := startPod("pod-2")
 
 	// 1. No client: each pod polls once at boot, then neither polls. Two
-	// ticks let the boot polls land.
+	// ticks let the boot polls land; the quiet then outlasts the slot
+	// views' freshness (debounce + W), so the wake finds no view to use.
 	time.Sleep(2 * tick)
 	quietFrom := time.Now()
 	require.GreaterOrEqual(t, len(pollsSince(booted)), 2, "each pod polls at boot")
-	time.Sleep(4 * tick)
+	time.Sleep(debounce + w)
 	require.Empty(t, pollsSince(quietFrom), "a pod polled with no client")
 
 	// 2. Reads that end the quiet spell on both pods at once pay the owed
 	// tick at once, and one pod takes the poll's turn
-	// (SharedStateRegistry.TakeTurn): the vendor sees one poll, sent before
-	// the reads are answered (§6.8 quiet spell).
+	// (SharedStateRegistry.TakeTurn): the vendor sees one poll. Each read
+	// waits for rpc1's slot, not for rpc2's slotless answer, and not for W
+	// (§6.8 quiet spell).
 	sent := time.Now()
 	answers := make([]string, 2)
+	took := make([]time.Duration, 2)
 	var wg sync.WaitGroup
 	for i, pod := range []string{pod1, pod2} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			answers[i] = getBalance(pod)
+			took[i] = time.Since(sent)
 		}()
 	}
 	wg.Wait()
-	for _, answer := range answers {
+	for i, answer := range answers {
 		require.Contains(t, answer, `"value":42`)
+		require.GreaterOrEqual(t, took[i], slotDelay, "pod-%d's read passed the wake before a slot view was fresh", i+1)
+		require.Less(t, took[i], w, "pod-%d's read waited out W", i+1)
 	}
 	woke := pollsSince(sent)
 	require.Len(t, woke, 1, "one wake poll for both pods: %v", woke)

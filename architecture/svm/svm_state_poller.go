@@ -382,14 +382,14 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 			defer e.recoverPanic("loop")
 			nctx, cancel := context.WithTimeout(e.appCtx, 15*time.Second)
 			defer cancel()
-			answered, err := e.poll(nctx)
-			if err != nil {
-				if !errors.Is(nctx.Err(), context.Canceled) {
-					e.logger.Warn().Err(err).Msg("svm state poll failed")
-				}
+			if err := e.Poll(nctx); err != nil && !errors.Is(nctx.Err(), context.Canceled) {
+				e.logger.Warn().Err(err).Msg("svm state poll failed")
 			}
-			if d := e.demand.Load(); answered && d != nil {
-				d.Answered()
+			// A probe that answers with no slot (a 429, a 5xx, a JSON-RPC
+			// error) proves liveness but refreshes no view: only a fresh
+			// latest view ends the wait of reads sent since the wake.
+			if d := e.demand.Load(); d != nil && e.LatestSlot() > 0 {
+				d.Refreshed()
 			}
 		}()
 	}
@@ -430,24 +430,17 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // state at boot reads fresh however old it is, and the instance gets its own
 // first answer.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
-	_, err := e.poll(ctx)
-	return err
-}
-
-// poll is Poll; answered reports whether a probe answered or a peer polled
-// within the debounce, either of which refreshed the views.
-func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
 
 	d := time.Duration(e.debounceInterval.Load())
 	last := e.lastPollAt.Load()
 	if d > 0 && last > 0 && time.Since(time.UnixMilli(last)) < d {
-		return false, nil
+		return nil
 	}
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
 	if !peerPolled && !e.sharedState.TakeTurn(ctx, e.turnKey, d) && last > 0 {
-		return false, nil
+		return nil
 	}
 
 	skipSlots := false
@@ -613,7 +606,7 @@ func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 	if !peerPolled {
 		e.lastPollAt.Store(time.Now().UnixMilli())
 	}
-	return anyAnswered || peerPolled, nil
+	return nil
 }
 
 // probeOutcome is the per-probe liveness signal.

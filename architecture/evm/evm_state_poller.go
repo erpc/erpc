@@ -362,7 +362,7 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 		}
 		if e.pollPass(interval, paid) {
 			if d := e.demand.Load(); d != nil {
-				d.Answered()
+				d.Refreshed()
 			}
 		}
 	}

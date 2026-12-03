@@ -77,8 +77,8 @@ func TestPollDemand(t *testing.T) {
 	require.True(t, closedWithin(woken, time.Second), "the wake closes Woken")
 	require.True(t, d.Active())
 	require.True(t, closedWithin(secondRequested, time.Second))
-	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a read passed the gate before a poll answered")
-	d.Answered()
+	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a read passed the gate before a poll refreshed a view")
+	d.Refreshed()
 	require.True(t, closedWithin(secondServed, time.Second))
 	hold.Store(false)
 
@@ -94,8 +94,8 @@ func TestPollDemand(t *testing.T) {
 	require.True(t, d.Active())
 	require.True(t, closedWithin(woken, time.Second), "the owed tick is paid")
 
-	// No poll answers: the read waits at most max after the wake, and the
-	// expired gate stops every later read from waiting.
+	// No poll refreshes a view: the read waits at most max after the wake,
+	// and the expired gate stops every later read from waiting.
 	start := time.Now()
 	d.WaitFresh(context.Background(), 100*time.Millisecond)
 	waited := time.Since(start)
