@@ -44,7 +44,8 @@ type CounterInt64SharedVariable interface {
 	// ReportAt is when the evidence for the counter's newest report was
 	// taken, by this instance's clock (spec §6.4, §14): a fetch's or a
 	// refresh's send time, since its answer can show no later value than
-	// the source had then; a push's or a remote value's receive time. A
+	// the source had then; a remote value's writer report time or its
+	// receive time, whichever is older, and none for an undated one. A
 	// later report never dates it back. Zero before any.
 	ReportAt() time.Time
 }
@@ -277,8 +278,12 @@ func (c *counterInt64) ReportAt() time.Time {
 }
 
 // markReported dates the counter's report at at, unless it already has a
-// newer one: heads only move on, so newer evidence stands.
+// newer one: heads only move on, so newer evidence stands. A zero at dates
+// nothing.
 func (c *counterInt64) markReported(at time.Time) {
+	if at.IsZero() {
+		return
+	}
 	ms := at.UnixMilli()
 	for {
 		cur := c.reportAtUnixMs.Load()
@@ -323,7 +328,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 			// concurrent change after the load takes a fresh key, so the key
 			// never dates a different local value by the remote's clock.
 			if isRemoteUpdate && c.updateUpdatedAtMs(st.UpdatedAt) {
-				c.markReported(time.Now())
+				c.markReported(remoteReportAt(st))
 				if c.GetValue() != newVal {
 					c.allocateUpdatedAtMs()
 				}
@@ -342,7 +347,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 			if isRemoteUpdate {
 				c.updateUpdatedAtMs(st.UpdatedAt)
 			}
-			c.markReported(time.Now())
+			c.markReported(remoteReportAt(st))
 			c.registry.logger.Trace().
 				Str("source", source).
 				Str("key", c.key).
@@ -387,7 +392,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 			if !c.state.CompareAndSwap(cur, c.dropTo(newVal, true, st.UpdatedAt)) {
 				continue
 			}
-			c.rewound(source, currentValue, newVal, st.UpdatedAt)
+			c.rewound(source, currentValue, newVal, st.UpdatedAt, remoteReportAt(st))
 			return true
 		}
 
@@ -441,7 +446,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 		if isRemoteUpdate {
 			c.updateUpdatedAtMs(st.UpdatedAt)
 		}
-		c.markReported(time.Now())
+		c.markReported(remoteReportAt(st))
 		c.registry.logger.Trace().
 			Str("source", source).
 			Str("key", c.key).
@@ -809,23 +814,23 @@ func (c *counterInt64) Rewind(newValue int64) bool {
 		if !c.state.CompareAndSwap(cur, c.dropTo(newValue, true, 0)) {
 			continue
 		}
-		c.rewound(UpdateSourceRewind, current, newValue, 0)
+		c.rewound(UpdateSourceRewind, current, newValue, 0, time.Now())
 		c.scheduleBackgroundPushCurrent()
 		return true
 	}
 }
 
 // rewound is the bookkeeping of a rewind its CAS applied; remoteTs is the
-// remote state's order key, 0 for a local rewind, which takes a fresh one.
-// OnRewind fires before OnValue, so the health tracker holds the rewound
-// head when OnValue's readers wake.
-func (c *counterInt64) rewound(source string, currentValue, newVal, remoteTs int64) {
+// remote state's order key, 0 for a local rewind, which takes a fresh one,
+// and reportAt dates it (markReported). OnRewind fires before OnValue, so
+// the health tracker holds the rewound head when OnValue's readers wake.
+func (c *counterInt64) rewound(source string, currentValue, newVal, remoteTs int64, reportAt time.Time) {
 	if remoteTs > 0 {
 		c.updateUpdatedAtMs(remoteTs)
 	} else {
 		c.allocateUpdatedAtMs()
 	}
-	c.markReported(time.Now())
+	c.markReported(reportAt)
 	c.registry.logger.Debug().
 		Str("source", source).
 		Str("key", c.key).
@@ -842,6 +847,16 @@ func (c *counterInt64) rewound(source string, currentValue, newVal, remoteTs int
 		}
 	}
 	c.triggerValueCallback(newVal)
+}
+
+// remoteReportAt dates a remote state by its writer's report, never later
+// than its arrival: a writer's clock can make a value read older, never
+// fresher (spec §14). Zero for an undated state.
+func remoteReportAt(st CounterInt64State) time.Time {
+	if st.ReportAt <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(min(st.ReportAt, time.Now().UnixMilli()))
 }
 
 func (c *counterInt64) markFreshAttempt() {
@@ -945,6 +960,7 @@ func (c *counterInt64) localState() CounterInt64State {
 		UpdatedAt: c.updatedAtMs(),
 		UpdatedBy: c.registry.instanceId,
 		Rewind:    s.rewound(),
+		ReportAt:  c.reportAtUnixMs.Load(),
 	}
 }
 

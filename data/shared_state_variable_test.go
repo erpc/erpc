@@ -612,16 +612,17 @@ func TestCounterInt64_IsStale(t *testing.T) {
 		})
 	}
 
-	// Freshness is this instance's clock (spec §14): a remote value
-	// stamped 5 min ahead is as fresh as its receipt, no longer.
+	// Freshness is this instance's clock (spec §14): a remote value whose
+	// writer reports 5 min ahead is as fresh as its receipt, no longer.
 	t.Run("skewed writer's clock does not keep a counter fresh", func(t *testing.T) {
 		counter := &counterInt64{
 			ignoreRollbackOf: 1024,
 			registry:         &sharedStateRegistry{logger: &log.Logger, instanceId: "test"},
 		}
 		counter.storeValue(100)
+		ahead := time.Now().Add(5 * time.Minute).UnixMilli()
 		assert.True(t, counter.processNewState(UpdateSourceRemoteSync, CounterInt64State{
-			Value: 110, UpdatedAt: time.Now().Add(5 * time.Minute).UnixMilli(), UpdatedBy: "skewed",
+			Value: 110, UpdatedAt: ahead, UpdatedBy: "skewed", ReportAt: ahead,
 		}))
 		assert.False(t, counter.IsStale(50*time.Millisecond))
 		time.Sleep(60 * time.Millisecond)
@@ -629,8 +630,9 @@ func TestCounterInt64_IsStale(t *testing.T) {
 
 		// A rejected small drop stamped ahead moves only the order key.
 		counter.reportAtUnixMs.Store(time.Now().Add(-time.Second).UnixMilli())
+		ahead = time.Now().Add(6 * time.Minute).UnixMilli()
 		assert.False(t, counter.processNewState(UpdateSourceRemoteSync, CounterInt64State{
-			Value: 105, UpdatedAt: time.Now().Add(6 * time.Minute).UnixMilli(), UpdatedBy: "skewed",
+			Value: 105, UpdatedAt: ahead, UpdatedBy: "skewed", ReportAt: ahead,
 		}))
 		assert.True(t, counter.IsStale(50*time.Millisecond))
 	})

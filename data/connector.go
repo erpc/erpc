@@ -80,6 +80,11 @@ type CounterInt64State struct {
 	// a lower value newer than the receiver's is taken whatever the drop,
 	// and counted against no upstream. Older readers ignore it.
 	Rewind bool `json:"r,omitempty"`
+	// ReportAt is the writer's ReportAt in unix ms, by its clock. A reader
+	// dates the value by it or by its own receive time, whichever is older
+	// (spec §14), so a stored record read at boot keeps its age; 0 (an
+	// older writer's record) dates nothing.
+	ReportAt int64 `json:"a,omitempty"`
 }
 
 // Reasons of erpc_shared_counter_remote_rejected_total.

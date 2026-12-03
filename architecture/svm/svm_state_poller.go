@@ -426,9 +426,8 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // (SharedStateRegistry.TakeTurn), so two instances that tick before either
 // answer never both poll: the one that finds a peer's turn sends nothing and
 // holds its liveness verdict, as that peer's answer is not in yet. An
-// instance's first poll runs whatever a peer did: a value loaded from shared
-// state at boot reads fresh however old it is, and the instance gets its own
-// first answer.
+// instance's first poll runs whatever a peer did, so the instance gets its
+// own first answer.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()

@@ -40,7 +40,7 @@ Decisions:
 | number vote | A voter's shared latest and finalized counters; they decide `Latest` and `Finalized` |
 | hash vote | A voter's newest header that this instance received by push or fetched with cache reads skipped (§6.3) |
 | hash voter | A voter whose hash age is at most W |
-| number age | How long the lag reference has stood above an upstream's shared counter, by local receive time |
+| number age | How long the lag reference has stood above an upstream's shared counter, by this instance's clock |
 | hash age | How long the lag reference has stood above an upstream's newest hash vote |
 | bench | An upstream whose number age passed its stall window leaves every ballot (§6.1) |
 | lag reference | Policy-free corroborated head: 2nd-highest non-benched upstream, latest and finalized (§6.6) |
@@ -335,7 +335,7 @@ Each concept answers one question and has one home. W (§1) is the one freshness
 ### 6.1 Freshness: is upstream U current?
 
 - Two ages, by evidence, against one reference: the lag reference (§6.6), never `Latest`, which would loop through the policy.
-  - Number age reads the shared counter, by local receive time (§14): how long U's counter, credited one fetch cadence, has stood below the reference, counted only while the reference rose within W.
+  - Number age reads the shared counter, by this instance's clock (§14): how long U's counter, credited one fetch cadence, has stood below the reference, counted only while the reference rose within W.
   - Hash age reads the newest hash vote (§6.3): how long since another voter's first local header above U's vote, at or below the reference, arrived.
 - Number age decides the bench: an upstream is benched after `max(30s, 3 × its backed-off cadence)` (§6.8), and readmitted once its counter reaches the lag reference. A wss source's cadence is its poll cadence, so it benches at the 30s floor. A benched upstream is no voter.
 - #1263's stall rules stay beside number age: a head frozen above peers whose newest blocks are a stall window younger is benched by block age, so a frozen pair above the chain never benches the honest pair below it.
@@ -787,7 +787,7 @@ Cost, measured 2026-10-14 on public RPCs, 5 consecutive blocks each:
 - Per-upstream latest and finalized counters are max-only on every path (pubsub, initial fetch, reconcile, background push): a remote value higher than the local one is accepted whatever its timestamp (#1243), unless it is stamped before the counter's last large drop or rewind (below). Earliest, cordon and SVM floor counters keep timestamp order.
 - Timestamps decide only large rollbacks (more than 1024 blocks below the current value); smaller drops are noise (#222). A counter keeps the time of its last such drop or rewind while it rises from there: a higher state stamped before that time never wins, however high, so an older state never undoes a drop, not even one whose publish was lost to another instance's lock (§19 C16).
 - A large rollback, local or remote, applies only once its lower side moved (#1362): a later proposal above the one held, with no reading within 1024 of the counter in between; lower readings alone for 5 minutes also apply. A provider whose load balancer now and then answers from a node stuck far behind repeats one value, and its readings at the real head clear the hold, so it never pulls latest or finalized back; a real deep reorg or a chain restarted lower applies one reading later. The held value lives in the counter's state beside the drop times, swapped in the same CAS. A rise whose evidence predates the last drop clears nothing. A rewind-marked state is never held. A held remote state moves the order key past it, as a small rollback does, and counts as `held_rollback`.
-- Freshness is this instance's clock, never the writer's: every number need reads the report time (a local report's send time, a remote value's receive time); `IsStale` also counts the end of each refresh attempt, an answer, an error or a timeout, so refreshes are debounced.
+- Freshness is this instance's clock: every number need reads the report time. A local report's is its send time. A remote value's is its writer's report time, carried in the record, or its receive time, whichever is older: a writer's clock can make a value read older, never fresher than its arrival, and a stored record read at boot keeps its age. A record with no report time dates nothing. `IsStale` also counts the end of each refresh attempt, an answer, an error or a timeout, so refreshes are debounced.
 - Connectors deliver every change of a counter's value or timestamp, and the counter decides; the DynamoDB watch no longer drops an older timestamp.
 - A rejected remote state is counted in `erpc_shared_counter_remote_rejected_total{reason}`.
 - Rollback write: when the pins move to a branch whose head is below the old pinned head (a reorg or re-anchor down, never a catch-up), each voter whose own fresh hash vote is on the new branch below its counter gets that lower number written with a rewind mark, at the switch or later when its fresh vote reaches the pins. A fresh vote here is one that arrived on this instance within W. Hash age cannot judge it: after a rewind on every upstream, hash age still runs from the old branch's higher headers, so no voter would count until the counters fell, and only this write lowers them. A vote from before a gap is no evidence. Another instance accepts a marked value newer than its own, as a large rollback, without counting it against the upstream; the health tracker's head follows it. So `Latest`, `eth_call(latest)` and `getBlockByNumber(latest)` follow a rewound chain within 2 bt on every instance (§19 C5).
@@ -820,7 +820,8 @@ Owner: `data/shared_state_variable.go`; the rollback write in `EvmStatePoller`.
 | Head | an upstream's report is older than 1 bt | `OldestReportAt` | Asked before any "future" answer | 1 Ask |
 | Head | cold start, or no voter (all syncing or excluded) | `Latest` unknown | tags pass through; taps wait for the first confirmed head | first voter report |
 | shared state | backend down | publish and watch errors | each instance runs on its own polls; no frozen tip after | backend back |
-| shared state | a writer's clock is skewed | — | higher values win whatever their timestamp; freshness by receive time | none needed |
+| shared state | a writer's clock is skewed | — | higher values win whatever their timestamp; a remote value never reads fresher than its receive time | none needed |
+| shared state | records outlive a restart | — | each record keeps its writer's report time; an old one reads stale, so guards fail open until a poll answers | none needed |
 | shared state | chain rewinds on every upstream | the pins move down, fresh votes below counters | rollback write (§14) | 2 bt |
 | tag-state gate | every upstream stale | §6.11 | route to the highest tag-state head; `-32603` past 60s | 60s |
 | scheduler | rate limits | a sweep fails on capacity everywhere | halve the lowest busy class's share, never below 1 slot; classes 1 and 2 keep taking permits as clients do | 10 successes per slot |

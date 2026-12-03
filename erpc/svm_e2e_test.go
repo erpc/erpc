@@ -1240,59 +1240,16 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(redis.Close)
 	client := &http.Client{}
-	startPod := func(name string) string {
-		t.Helper()
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Setenv("INSTANCE_ID", name)
-		cfg := &common.Config{
-			Server: &common.ServerConfig{ListenV4: util.BoolPtr(true)},
-			Projects: []*common.ProjectConfig{{
-				Id: "test_project",
-				Networks: []*common.NetworkConfig{{
-					Architecture:       common.ArchitectureSvm,
-					Svm:                &common.SvmNetworkConfig{Cluster: "mainnet-beta", StatePollerDebounce: common.Duration(debounce)},
-					PollDemandCooldown: common.Duration(cooldown),
-				}},
-				Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host), svmUpstreamConfig("rpc2", host2)},
+	project := func() *common.ProjectConfig {
+		return &common.ProjectConfig{
+			Id: "test_project",
+			Networks: []*common.NetworkConfig{{
+				Architecture:       common.ArchitectureSvm,
+				Svm:                &common.SvmNetworkConfig{Cluster: "mainnet-beta", StatePollerDebounce: common.Duration(debounce)},
+				PollDemandCooldown: common.Duration(cooldown),
 			}},
-			RateLimiters: &common.RateLimiterConfig{},
+			Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host), svmUpstreamConfig("rpc2", host2)},
 		}
-		require.NoError(t, cfg.SetDefaults(nil))
-		ssrCfg := &common.SharedStateConfig{
-			ClusterKey: "svm-poll-demand",
-			Connector: &common.ConnectorConfig{
-				Driver: common.DriverRedis,
-				Redis: &common.RedisConnectorConfig{
-					Addr:         redis.Addr(),
-					ConnPoolSize: 5,
-					InitTimeout:  common.Duration(2 * time.Second),
-					GetTimeout:   common.Duration(2 * time.Second),
-					SetTimeout:   common.Duration(2 * time.Second),
-				},
-			},
-		}
-		require.NoError(t, ssrCfg.SetDefaults("svm-poll-demand"))
-		logger := log.Logger
-		ssr, err := data.NewSharedStateRegistry(ctx, &logger, ssrCfg)
-		require.NoError(t, err)
-		instance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
-		stopERPCAtEnd(t, instance, ctx)
-		t.Cleanup(cancel)
-		require.NoError(t, err)
-		instance.Bootstrap(ctx)
-		srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, instance)
-		require.NoError(t, err)
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		go func() { _ = srv.serverV4.Serve(listener) }()
-		t.Cleanup(func() { _ = srv.serverV4.Shutdown(context.Background()) })
-		// The network binds its upstream's poller to its demand as it is
-		// prepared (Network.upstreamJoined); a poller with none polls each tick.
-		prj, err := instance.GetProject("test_project")
-		require.NoError(t, err)
-		_, err = prj.networksRegistry.GetNetwork(ctx, util.SvmNetworkId("", "mainnet-beta"))
-		require.NoError(t, err)
-		return fmt.Sprintf("http://%s/test_project/svm/mainnet-beta", listener.Addr())
 	}
 	// getBalance returns the pod's answer, or the error, for the test
 	// goroutine to check: reads also run from other goroutines.
@@ -1311,8 +1268,8 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	}
 
 	booted := time.Now()
-	pod1 := startPod("pod-1")
-	pod2 := startPod("pod-2")
+	pod1 := startSvmPod(t, redis.Addr(), "pod-1", project()).url
+	pod2 := startSvmPod(t, redis.Addr(), "pod-2", project()).url
 
 	// 1. No client: each pod polls once at boot, then neither polls. Two
 	// ticks let the boot polls land; the quiet then outlasts the slot
@@ -1375,4 +1332,154 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	woke = pollsSince(sent)
 	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
 	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")
+}
+
+// TestSvm_RestartOnOldSharedSlots restarts a pod on the slot reports the
+// previous pod left in redis (spec §14): each stored report keeps its age, so
+// one older than a debounce plus W bounds no routing. While the new pod's
+// boot poll is still out, a block the chain made since the stop reaches the
+// upstream, as on a cold pod, and is not answered "not available" from the
+// old shred-insert slot.
+func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	const (
+		host     = "svm-restart-rpc1.localhost"
+		debounce = time.Second
+		// stored is the slot the previous pod stored; the chain made slot
+		// asked since.
+		stored = int64(1000)
+		asked  = int64(4000)
+	)
+	w := health.FreshnessWindow(svm.DefaultPollInterval)
+	project := func() *common.ProjectConfig {
+		return &common.ProjectConfig{
+			Id: "test_project",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureSvm,
+				Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta", StatePollerDebounce: common.Duration(debounce)},
+			}},
+			Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host)},
+		}
+	}
+	redis, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(redis.Close)
+
+	// 1. The previous pod polls the upstream at slot 1000 and stores its
+	// shred-insert slot, then stops.
+	util.SetupMocksForSvmStatePoller(host, stored, stored-10)
+	previous := startSvmPod(t, redis.Addr(), "pod-1", project())
+	require.Eventually(t, func() bool {
+		for _, k := range redis.Keys() {
+			if v, err := redis.Get(k); err == nil && strings.Contains(k, "svm/maxShredInsertSlot/") && strings.Contains(v, fmt.Sprintf(`"v":%d`, stored)) {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond, "the previous pod never stored its shred-insert slot")
+	previous.stop()
+	// 2. The stored reports age past a debounce plus W.
+	time.Sleep(debounce + w + 500*time.Millisecond)
+
+	// 3. The upstream's slot probes hang, so the new pod's boot poll is still
+	// out when a client asks for a block made since the stop.
+	util.ResetGock()
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return r.URL.Host == host && (strings.Contains(body, `"method":"getSlot"`) || strings.Contains(body, "getMaxShredInsertSlot"))
+		}).
+		Reply(200).
+		Delay(time.Minute).
+		JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, asked)))
+	getBlock := svmCountedMock(host, "getBlock", 0, 200,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"blockhash":"b","previousBlockhash":"a","parentSlot":%d,"transactions":[]}}`, asked-1))
+	util.SetupMocksForSvmStatePoller(host, asked, asked-10)
+	pod := startSvmPod(t, redis.Addr(), "pod-2", project())
+	prj, err := pod.erpc.GetProject("test_project")
+	require.NoError(t, err)
+	ups := prj.upstreamsRegistry.GetNetworkUpstreams(context.Background(), util.SvmNetworkId("", "mainnet-beta"))
+	require.Len(t, ups, 1)
+	shred := pod.state.GetCounterInt64("svm/maxShredInsertSlot/"+common.UniqueUpstreamKey(ups[0]), svm.DefaultToleratedSlotRollback)
+	require.Eventually(t, func() bool { return shred.GetValue() == stored },
+		5*time.Second, 20*time.Millisecond, "the new pod never loaded the stored shred-insert slot")
+
+	resp, err := http.Post(pod.url, "application/json", strings.NewReader(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[%d,{"maxSupportedTransactionVersion":0}]}`, asked)))
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.Contains(t, string(body), fmt.Sprintf(`"parentSlot":%d`, asked-1))
+	require.Positive(t, getBlock.Load(), "the read must reach the upstream")
+}
+
+// svmPod is one eRPC pod that shares state through redis, as in production.
+type svmPod struct {
+	url   string
+	erpc  *ERPC
+	state data.SharedStateRegistry
+	// stop ends the pod as a restart does; the test's cleanup stops it too.
+	stop func()
+}
+
+// startSvmPod boots the pod name: it serves project over HTTP and shares state
+// through the redis at redisAddr.
+func startSvmPod(t *testing.T, redisAddr, name string, project *common.ProjectConfig) svmPod {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Setenv("INSTANCE_ID", name)
+	cfg := &common.Config{
+		Server:       &common.ServerConfig{ListenV4: util.BoolPtr(true)},
+		Projects:     []*common.ProjectConfig{project},
+		RateLimiters: &common.RateLimiterConfig{},
+	}
+	require.NoError(t, cfg.SetDefaults(nil))
+	ssrCfg := &common.SharedStateConfig{
+		ClusterKey: "svm-pods",
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverRedis,
+			Redis: &common.RedisConnectorConfig{
+				Addr:         redisAddr,
+				ConnPoolSize: 5,
+				InitTimeout:  common.Duration(2 * time.Second),
+				GetTimeout:   common.Duration(2 * time.Second),
+				SetTimeout:   common.Duration(2 * time.Second),
+			},
+		},
+	}
+	require.NoError(t, ssrCfg.SetDefaults("svm-pods"))
+	logger := log.Logger
+	ssr, err := data.NewSharedStateRegistry(ctx, &logger, ssrCfg)
+	require.NoError(t, err)
+	instance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+	stopERPCAtEnd(t, instance, ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, err)
+	instance.Bootstrap(ctx)
+	srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, instance)
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.serverV4.Serve(listener) }()
+	t.Cleanup(func() { _ = srv.serverV4.Shutdown(context.Background()) })
+	// The network binds its upstream's poller to its demand as it is
+	// prepared (Network.upstreamJoined); a poller with none polls each tick.
+	prj, err := instance.GetProject(project.Id)
+	require.NoError(t, err)
+	_, err = prj.networksRegistry.GetNetwork(ctx, util.SvmNetworkId("", "mainnet-beta"))
+	require.NoError(t, err)
+	return svmPod{
+		url:   fmt.Sprintf("http://%s/%s/svm/mainnet-beta", listener.Addr(), project.Id),
+		erpc:  instance,
+		state: ssr,
+		stop: func() {
+			_ = srv.serverV4.Shutdown(context.Background())
+			cancel()
+			waitStopped(t, name, ctx, instance.wait)
+		},
+	}
 }
