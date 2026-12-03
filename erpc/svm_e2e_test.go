@@ -3,11 +3,15 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
@@ -1143,4 +1147,197 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 	require.NoError(t, upstreamsRegistry.PrepareUpstreamsForNetwork(ctx, util.SvmNetworkId("", "mainnet-beta")))
 	time.Sleep(150 * time.Millisecond)
 	return network, upstreamsRegistry
+}
+
+// TestSvm_PollDemand_QuietWakeTwoPods walks the Solana poll rule (spec §6.8
+// poll demand) through two pods that share redis, over HTTP: no poll without
+// a client, a read that ends the quiet spell answered after the wake's poll,
+// one poll per debounce across both pods under demand, and no poll once the
+// cooldown after the last client ends.
+func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	const (
+		host     = "svm-demand-rpc1.localhost"
+		tick     = svm.DefaultPollInterval
+		cooldown = time.Second
+		debounce = 1500 * time.Millisecond
+		// A wake polls within ~3 ms; a wake left to the next tick polls
+		// ~200 ms after the read, its phase set by the boot.
+		atOnce = tick / 8
+	)
+
+	// Every poll that sends sends one getMaxShredInsertSlot, so its sends are
+	// the vendor's poll count. Registered first, so it answers before the
+	// poller mocks.
+	var mu sync.Mutex
+	var polls []time.Time
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), "getMaxShredInsertSlot") {
+				return false
+			}
+			mu.Lock()
+			polls = append(polls, time.Now())
+			mu.Unlock()
+			return true
+		}).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":1000}`))
+	util.SetupMocksForSvmStatePoller(host, 1000, 990)
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), `"method":"getBalance"`)
+		}).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":42}}`))
+	pollsSince := func(from time.Time) []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []time.Time
+		for _, at := range polls {
+			if !at.Before(from) {
+				out = append(out, at)
+			}
+		}
+		return out
+	}
+
+	redis, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(redis.Close)
+	client := &http.Client{}
+	startPod := func(name string) string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Setenv("INSTANCE_ID", name)
+		cfg := &common.Config{
+			Server: &common.ServerConfig{ListenV4: util.BoolPtr(true)},
+			Projects: []*common.ProjectConfig{{
+				Id: "test_project",
+				Networks: []*common.NetworkConfig{{
+					Architecture:       common.ArchitectureSvm,
+					Svm:                &common.SvmNetworkConfig{Cluster: "mainnet-beta", StatePollerDebounce: common.Duration(debounce)},
+					PollDemandCooldown: common.Duration(cooldown),
+				}},
+				Upstreams: []*common.UpstreamConfig{svmUpstreamConfig("rpc1", host)},
+			}},
+			RateLimiters: &common.RateLimiterConfig{},
+		}
+		require.NoError(t, cfg.SetDefaults(nil))
+		ssrCfg := &common.SharedStateConfig{
+			ClusterKey: "svm-poll-demand",
+			Connector: &common.ConnectorConfig{
+				Driver: common.DriverRedis,
+				Redis: &common.RedisConnectorConfig{
+					Addr:         redis.Addr(),
+					ConnPoolSize: 5,
+					InitTimeout:  common.Duration(2 * time.Second),
+					GetTimeout:   common.Duration(2 * time.Second),
+					SetTimeout:   common.Duration(2 * time.Second),
+				},
+			},
+		}
+		require.NoError(t, ssrCfg.SetDefaults("svm-poll-demand"))
+		logger := log.Logger
+		ssr, err := data.NewSharedStateRegistry(ctx, &logger, ssrCfg)
+		require.NoError(t, err)
+		instance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+		stopERPCAtEnd(t, instance, ctx)
+		t.Cleanup(cancel)
+		require.NoError(t, err)
+		instance.Bootstrap(ctx)
+		srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, instance)
+		require.NoError(t, err)
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		go func() { _ = srv.serverV4.Serve(listener) }()
+		t.Cleanup(func() { _ = srv.serverV4.Shutdown(context.Background()) })
+		// The network binds its upstream's poller to its demand as it is
+		// prepared (Network.upstreamJoined); a poller with none polls each tick.
+		prj, err := instance.GetProject("test_project")
+		require.NoError(t, err)
+		_, err = prj.networksRegistry.GetNetwork(ctx, util.SvmNetworkId("", "mainnet-beta"))
+		require.NoError(t, err)
+		return fmt.Sprintf("http://%s/test_project/svm/mainnet-beta", listener.Addr())
+	}
+	// getBalance returns the pod's answer, or the error, for the test
+	// goroutine to check: reads also run from other goroutines.
+	getBalance := func(url string) string {
+		resp, err := client.Post(url, "application/json",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["11111111111111111111111111111111"]}`))
+		if err != nil {
+			return err.Error()
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err.Error()
+		}
+		return string(body)
+	}
+
+	booted := time.Now()
+	pod1 := startPod("pod-1")
+	pod2 := startPod("pod-2")
+
+	// 1. No client: each pod polls once at boot, then neither polls. Two
+	// ticks let the boot polls land.
+	time.Sleep(2 * tick)
+	quietFrom := time.Now()
+	require.GreaterOrEqual(t, len(pollsSince(booted)), 2, "each pod polls at boot")
+	time.Sleep(4 * tick)
+	require.Empty(t, pollsSince(quietFrom), "a pod polled with no client")
+
+	// 2. Reads that end the quiet spell on both pods at once pay the owed
+	// tick at once, and one pod takes the poll's turn
+	// (SharedStateRegistry.TakeTurn): the vendor sees one poll, sent before
+	// the reads are answered (§6.8 quiet spell).
+	sent := time.Now()
+	answers := make([]string, 2)
+	var wg sync.WaitGroup
+	for i, pod := range []string{pod1, pod2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			answers[i] = getBalance(pod)
+		}()
+	}
+	wg.Wait()
+	for _, answer := range answers {
+		require.Contains(t, answer, `"value":42`)
+	}
+	woke := pollsSince(sent)
+	require.Len(t, woke, 1, "one wake poll for both pods: %v", woke)
+	require.Less(t, woke[0].Sub(sent), atOnce, "the wake polls at once, not at the next tick")
+
+	// 3. Under demand on both pods, the vendor sees at most one poll per
+	// debounce.
+	for end, i := time.Now().Add(3*debounce), 0; time.Now().Before(end); i++ {
+		require.Contains(t, getBalance([]string{pod1, pod2}[i%2]), `"value":42`)
+		time.Sleep(100 * time.Millisecond)
+	}
+	busy := pollsSince(woke[0])
+	require.GreaterOrEqual(t, len(busy), 3, "polls go on under demand: %v", busy)
+	for i := 1; i < len(busy); i++ {
+		require.GreaterOrEqual(t, busy[i].Sub(busy[i-1]), debounce-tick, "two polls within one debounce: %v", busy)
+	}
+
+	// 4. A cooldown after the last client, the next tick finds no demand
+	// and neither pod polls again.
+	time.Sleep(cooldown + 2*tick)
+	quietFrom = time.Now()
+	time.Sleep(4 * tick)
+	require.Empty(t, pollsSince(quietFrom), "a pod polled a cooldown after the last client")
+
+	// 5. A read on one pod ends its next quiet spell the same way.
+	sent = time.Now()
+	require.Contains(t, getBalance(pod2), `"value":42`)
+	woke = pollsSince(sent)
+	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
+	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")
 }
