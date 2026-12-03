@@ -2,12 +2,14 @@ package erpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1173,6 +1175,13 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	// W: a read the wake holds waits at most this long (networks.go).
 	w := health.FreshnessWindow(tick)
 
+	// From phase 6 rpc2 is dead: no request to it gets an answer.
+	var rpc2Dead atomic.Bool
+	gock.New("http://" + host2).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return r.URL.Host == host2 && rpc2Dead.Load() }).
+		ReplyError(errors.New("connection refused"))
 	// Every poll that sends sends one getMaxShredInsertSlot, so its sends are
 	// the vendor's poll count. Registered first, so it answers before the
 	// poller mocks.
@@ -1268,8 +1277,11 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	}
 
 	booted := time.Now()
-	pod1 := startSvmPod(t, redis.Addr(), "pod-1", project()).url
-	pod2 := startSvmPod(t, redis.Addr(), "pod-2", project()).url
+	pods := []svmPod{
+		startSvmPod(t, redis.Addr(), "pod-1", project()),
+		startSvmPod(t, redis.Addr(), "pod-2", project()),
+	}
+	pod1, pod2 := pods[0].url, pods[1].url
 
 	// 1. No client: each pod polls once at boot, then neither polls. Two
 	// ticks let the boot polls land; the quiet then outlasts the slot
@@ -1332,6 +1344,30 @@ func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	woke = pollsSince(sent)
 	require.Len(t, woke, 1, "pod-2's wake poll answers before the read: %v", woke)
 	require.Less(t, woke[0].Sub(sent), atOnce, "pod-2's wake polls at once, not at the next tick")
+
+	// 6. rpc2 dies under demand on both pods. One pod can win every poll
+	// turn, so the other never polls rpc2; both still cordon it after 2
+	// dead polls, counted in the turn's record, and every read answers
+	// from rpc1.
+	cordoned := func(pod svmPod) bool {
+		prj, err := pod.erpc.GetProject("test_project")
+		require.NoError(t, err)
+		for _, up := range prj.upstreamsRegistry.GetAllUpstreams() {
+			if up.Id() == "rpc2" {
+				reason, ok := up.CordonedReason("*")
+				return ok && strings.Contains(reason, "not answering state probes")
+			}
+		}
+		return false
+	}
+	require.False(t, cordoned(pods[0]) || cordoned(pods[1]), "rpc2 cordoned while alive")
+	rpc2Dead.Store(true)
+	died := time.Now()
+	for i := 0; !(cordoned(pods[0]) && cordoned(pods[1])); i++ {
+		require.Less(t, time.Since(died), 6*debounce, "pod-1 cordoned: %v, pod-2 cordoned: %v", cordoned(pods[0]), cordoned(pods[1]))
+		require.Contains(t, getBalance([]string{pod1, pod2}[i%2]), `"value":42`)
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // TestSvm_RestartOnOldSharedSlots restarts a pod on the slot reports the

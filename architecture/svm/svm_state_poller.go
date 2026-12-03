@@ -143,9 +143,11 @@ type SvmStatePoller struct {
 	lastExternalFinalizedAt atomic.Int64
 	// slotPollSkips counts consecutive traffic-gated skips; guarded by pollMu.
 	slotPollSkips int
-	// consecutiveDeadPolls counts consecutive polls with no probe answering
-	// (probeNoSignal polls move it neither way). healthy flips false at
-	// deadPollsBeforeUnhealthy, true on the first live poll. Guarded by pollMu.
+	// consecutiveDeadPolls counts the polls in a row with no probe
+	// answering, as the upstream's turn record holds it for every instance
+	// that shares state (SharedStateRegistry.EndTurn), else as this instance
+	// counted. probeNoSignal polls move it neither way. healthy is false
+	// from deadPollsBeforeUnhealthy on. Guarded by pollMu.
 	consecutiveDeadPolls int
 	pollMu               sync.Mutex
 
@@ -424,10 +426,12 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // fed the shared slot views, and its answer is liveness evidence here too.
 // Otherwise the poll first takes the upstream's turn
 // (SharedStateRegistry.TakeTurn), so two instances that tick before either
-// answer never both poll: the one that finds a peer's turn sends nothing and
-// holds its liveness verdict, as that peer's answer is not in yet. An
-// instance's first poll runs whatever a peer did, so the instance gets its
-// own first answer.
+// answer never both poll: the one that finds a peer's turn sends nothing.
+// Each poll records in the turn whether it found the upstream dead, and an
+// instance that finds a peer's turn takes its liveness verdict from that
+// record: every instance counts the same dead polls in a row, so one that
+// never wins a turn still cordons a dead upstream. An instance's first poll
+// runs whatever a peer did, so the instance gets its own first answer.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
@@ -438,8 +442,16 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		return nil
 	}
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
-	if !peerPolled && !e.sharedState.TakeTurn(ctx, e.turnKey, d) && last > 0 {
-		return nil
+	if !peerPolled {
+		turn := e.sharedState.TakeTurn(ctx, e.turnKey, d)
+		if !turn.Taken && last > 0 {
+			if turn.Known {
+				e.consecutiveDeadPolls = turn.FailedInARow
+				e.healthy.Store(e.consecutiveDeadPolls < deadPollsBeforeUnhealthy)
+				e.applyHealthToRouting()
+			}
+			return nil
+		}
 	}
 
 	skipSlots := false
@@ -534,22 +546,21 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	}
 
 	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
-	// probeNoSignal on every probe carries no evidence — the counter and the
+	// probeNoSignal on every probe carries no evidence — the count and the
 	// last verdict stand.
 	anyAnswered := outLatest == probeAnswered || outFinalized == probeAnswered || outShred == probeAnswered
 	anyDead := outLatest == probeDead || outFinalized == probeDead || outShred == probeDead
 	switch {
-	case peerPolled || skipSlots || anyAnswered:
+	case peerPolled:
+		// Only an answer reports the shred-insert slot: the peer's poll
+		// answered, and recorded so.
 		e.consecutiveDeadPolls = 0
-		e.healthy.Store(true)
+	case skipSlots || anyAnswered:
+		e.consecutiveDeadPolls = e.endTurn(d, false)
 	case anyDead:
-		e.consecutiveDeadPolls++
-		if e.consecutiveDeadPolls >= deadPollsBeforeUnhealthy {
-			e.healthy.Store(false)
-		}
-	default:
-		// probeNoSignal on every probe: hold.
+		e.consecutiveDeadPolls = e.endTurn(d, true)
 	}
+	e.healthy.Store(e.consecutiveDeadPolls < deadPollsBeforeUnhealthy)
 
 	// Safe to read the latest slot now — the processed-slot goroutine has
 	// joined (and on a skipped tick the shared value is traffic-fed and
@@ -606,6 +617,23 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		e.lastPollAt.Store(time.Now().UnixMilli())
 	}
 	return nil
+}
+
+// endTurn records whether this poll found the upstream dead in its turn
+// record and returns the dead polls in a row that every instance counts.
+// Without turns (no debounce), or with the record out of reach, it counts
+// from what this instance last knew.
+func (e *SvmStatePoller) endTurn(d time.Duration, dead bool) int {
+	if d > 0 {
+		// Not the poll's context: a dead poll can spend all of it.
+		if n, ok := e.sharedState.EndTurn(e.appCtx, e.turnKey, dead); ok {
+			return n
+		}
+	}
+	if dead {
+		return e.consecutiveDeadPolls + 1
+	}
+	return 0
 }
 
 // probeOutcome is the per-probe liveness signal.
