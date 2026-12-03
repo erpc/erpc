@@ -579,8 +579,13 @@ func (e *executor) runAnalyzer(
 	// idleCapped marks a round the wait cap ended before it fired: every
 	// slot still out was idle past the cap, so none could answer in time.
 	idleCapped := false
+	// capFired marks an expired wait cap. The loop then takes the replies
+	// already delivered and stops once none is left: select picks at random
+	// among ready cases, so the timer can beat a reply that arrived while
+	// the loop analysed an earlier one.
+	capFired := false
 	endIfIdle := func(received int) bool {
-		if shortCircuited || !pace.idleThrough(waitDeadline, received) {
+		if shortCircuited || capFired || !pace.idleThrough(waitDeadline, received) {
 			return false
 		}
 		if !sealAtCap() {
@@ -595,14 +600,26 @@ func (e *executor) runAnalyzer(
 	// recovery write; channel is buffered to maxToSpawn so writes never block).
 	for received := 0; received < maxToSpawn; {
 		var resp *execResult
-		select {
-		case resp = <-responseChan:
-			received++
-		case <-timerC():
-			// Wait cap fired — resolve with what we have.
-			sealAtCap()
-		case <-pace.wake:
-			endIfIdle(received)
+		if capFired {
+			select {
+			case resp = <-responseChan:
+				received++
+			default:
+				// Every delivered reply is in: resolve with what we have,
+				// or, on a lone empty vote, wait on for a second one.
+				if !sealAtCap() {
+					capFired = false
+				}
+			}
+		} else {
+			select {
+			case resp = <-responseChan:
+				received++
+			case <-timerC():
+				capFired = true
+			case <-pace.wake:
+				endIfIdle(received)
+			}
 		}
 		if waitCapped {
 			break
