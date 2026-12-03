@@ -32,14 +32,15 @@ import (
 // helper already.)
 func mockGetBlockByNumberNonNull(ids ...string) {
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber")
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","hash":"0xabc"}}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber")
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","hash":"0xabc"}}`))
+		})
 	}
 }
 
@@ -95,16 +96,17 @@ func TestForward_FutureBlock_ShortCircuitSurvivesSlowStaleAsk(t *testing.T) {
 	sampleBlockTime(t, network) // bt 1s
 	// fs2 and fs3 answer an Ask half a block time later.
 	for _, id := range []string{"fs2", "fs3"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Delay(500 * time.Millisecond).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x65","timestamp":"0x6702a8f0"}}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Delay(500 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x65","timestamp":"0x6702a8f0"}}`))
+		})
 	}
 	var dispatched atomic.Int64
 	mockGetBlockByNumberAt("0x44d", futureBlockSentinel, &dispatched, "fs1", "fs2", "fs3")
@@ -146,19 +148,20 @@ func TestForward_FutureBlock_HaltedChainFarBlockAsksNothing(t *testing.T) {
 	network.sources.start(ctx)
 	var polls atomic.Int64
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"latest"`) {
-					return false
-				}
-				polls.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 100)) + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"latest"`) {
+						return false
+					}
+					polls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 100)) + `}`))
+		})
 	}
 	var dispatched atomic.Int64
 	mockGetBlockByNumberAt("0x44d", futureBlockSentinel, &dispatched, ids...)
@@ -364,18 +367,19 @@ func TestForward_FutureBlock_OptInWithoutServedTip_OnlyMostAheadHasBlock_Dispatc
 	// Registered before the network starts, since building a gock mock
 	// while pollers match requests is a data race; armed only around the Ask.
 	var rateLimited atomic.Bool
-	gock.New("http://fb1.localhost").
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			if !rateLimited.Load() {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-		}).
-		Reply(429).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`))
+	gockWhole("http://fb1.localhost", func(req *gock.Request) {
+		req.Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				if !rateLimited.Load() {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(429).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`))
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -623,23 +627,24 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	}
 	var csReported, csBelow, csHolder atomic.Int64
 	for _, id := range []string{"cs1", "cs2", "cs3", "cs4"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				if id == "cs3" && csSlow.Load() {
-					time.Sleep(1500 * time.Millisecond)
-				}
-				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, heads[id]())
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					if id == "cs3" && csSlow.Load() {
+						time.Sleep(1500 * time.Millisecond)
+					}
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, heads[id]())
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 		result, calls := "null", &csBelow
 		switch id {
 		case "cs1":
@@ -647,19 +652,20 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		case "cs4":
 			result, calls = futureBlockSentinel, &csHolder
 		}
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
-					return false
-				}
-				calls.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		})
 	}
 	// Consensus (1 of 3) over three upstreams: cf1 reports 101 but lacks
 	// it, cf2 and cf3 do not support the method, a final answer.
@@ -669,34 +675,36 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		if id == "cf1" {
 			head = 101
 		}
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, head)))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, head)))
+		})
 		answer := `"result":null`
 		if id != "cf1" {
 			answer = `"error":{"code":-32601,"message":"the method eth_getBlockByNumber does not exist/is not available"}`
 		}
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
-					return false
-				}
-				if id != "cf1" {
-					finalAnswers.Add(1)
-				}
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,` + answer + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					if id != "cf1" {
+						finalAnswers.Add(1)
+					}
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,` + answer + `}`))
+		})
 	}
 	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "bh1", chainID: 123, latestBlock: 100},
@@ -716,42 +724,44 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	// lands on bh2 or bh3 and runs past the second hedge's start, and bh4
 	// answers long after both.
 	for i, id := range []string{"bh1", "bh2", "bh3"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					below.Add(1)
+					return true
+				}).
+				Reply(200).
+				Delay(time.Duration(min(i, 1)) * 60 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+	}
+	gockWhole("http://bh4.localhost", func(req *gock.Request) {
+		req.Post("").
 			Persist().
 			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" {
+				if r.URL.Host != "bh4.localhost" {
 					return false
 				}
 				body := util.SafeReadBody(r)
 				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
 					return false
 				}
-				below.Add(1)
+				holder.Add(1)
 				return true
 			}).
 			Reply(200).
-			Delay(time.Duration(min(i, 1)) * 60 * time.Millisecond).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
-	}
-	gock.New("http://bh4.localhost").
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			if r.URL.Host != "bh4.localhost" {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
-				return false
-			}
-			holder.Add(1)
-			return true
-		}).
-		Reply(200).
-		// Slow, within aboveLatestFloor: a holder that answers.
-		Delay(150 * time.Millisecond).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + futureBlockSentinel + `}`))
+			// Slow, within aboveLatestFloor: a holder that answers.
+			Delay(150 * time.Millisecond).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + futureBlockSentinel + `}`))
+	})
 
 	resp := forwardGetBlockByNumber(t, ctx, network, "0x65")
 	jrr, err := resp.JsonRpcResponse(ctx)
@@ -765,18 +775,19 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	// attempts each). It is served at once, with no retry.
 	var calls atomic.Int64
 	for _, id := range []string{"bh1", "bh2", "bh3", "bh4"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
-					return false
-				}
-				calls.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x"}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+						return false
+					}
+					calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x"}`))
+		})
 	}
 	callReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
 	resp, err = network.Forward(ctx, callReq)
@@ -856,20 +867,21 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		if id == "hn2" {
 			delay = 2 * time.Second
 		}
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
-					return false
-				}
-				calls.Add(1)
-				return true
-			}).
-			Reply(200).
-			Delay(delay).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Delay(delay).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
 	}
 	hedged, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "hn1", chainID: 123, latestBlock: 100},
@@ -914,23 +926,24 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 		if id == "cb2" {
 			delay = 2 * time.Second
 		}
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" {
-					return false
-				}
-				body := util.SafeReadBody(r)
-				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
-					return false
-				}
-				calls[id].Add(1)
-				return true
-			}).
-			Reply(200).
-			Delay(delay).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					calls[id].Add(1)
+					return true
+				}).
+				Reply(200).
+				Delay(delay).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		})
 	}
 	tip, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "cb1", chainID: 123, latestBlock: 100},
@@ -997,66 +1010,99 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	var belowCalls, noLogsCalls atomic.Int64
 	mockGetBlockByNumberAt("0x60", "null", &belowCalls, ids...)
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getLogs"`) || !strings.Contains(body, `"0x61"`) {
-					return false
-				}
-				noLogsCalls.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getLogs"`) || !strings.Contains(body, `"0x61"`) {
+						return false
+					}
+					noLogsCalls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
 	}
 	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, head.Load())
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
-					return false
-				}
-				nearCalls.Add(1)
-				return true
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x66", futureBlockSentinel) + `}`
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				return r.URL.Host == id+".localhost" && strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x67", `[{"blockNumber":"0x67","blockHash":"0x00000000000000000000000000000000000000000000000000000000000000c7","logIndex":"0x0"}]`) + `}`
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, head.Load())
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+						return false
+					}
+					nearCalls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x66", futureBlockSentinel) + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":` + held("0x67", `[{"blockNumber":"0x67","blockHash":"0x00000000000000000000000000000000000000000000000000000000000000c7","logIndex":"0x0"}]`) + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// The 0x65 reads below.
+	var aheadCalls atomic.Int64
+	var nodesHold atomic.Bool
+	retryOut, release := make(chan struct{}), make(chan struct{})
+	for _, id := range ids {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					result := "null"
+					if nodesHold.Load() {
+						result = futureBlockSentinel
+					}
+					if aheadCalls.Add(1) == 2 {
+						close(retryOut)
+						<-release
+					}
+					body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 	}
 
 	network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
@@ -1121,33 +1167,6 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	// and so do any attempts the leader sends after it (P23-slow: block
 	// not found 2ms after the Head moved, the leader's null judged as
 	// missing data).
-	var aheadCalls atomic.Int64
-	var nodesHold atomic.Bool
-	retryOut, release := make(chan struct{}), make(chan struct{})
-	for _, id := range ids {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x65"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				result := "null"
-				if nodesHold.Load() {
-					result = futureBlockSentinel
-				}
-				if aheadCalls.Add(1) == 2 {
-					close(retryOut)
-					<-release
-				}
-				body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
-	}
 	type answer struct {
 		resp *common.NormalizedResponse
 		err  error
@@ -1449,20 +1468,21 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	var head atomic.Int64
 	head.Store(100)
 	for _, id := range []string{"hf1", "hf2"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(head.Load())))
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(head.Load())))
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 	}
 	fresh, freshUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "hf1", chainID: 123, latestBlock: 100, debounce: time.Hour},
@@ -1545,23 +1565,24 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	var armed atomic.Bool
 	var firstFetch atomic.Int64
 	for _, id := range []string{"hp1", "hp2"} {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				if armed.Load() {
-					firstFetch.CompareAndSwap(0, time.Now().UnixNano())
-				}
-				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(proofHead.Load())))
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					if armed.Load() {
+						firstFetch.CompareAndSwap(0, time.Now().UnixNano())
+					}
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(proofHead.Load())))
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 	}
 	proof, proofUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "hp1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
@@ -1631,24 +1652,25 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		head  func() int64
 		count *atomic.Int64
 	}{{bdsHost, ownHead.Load, &ownFetches}, {"hq2.localhost", func() int64 { return 100 }, &otherFetches}} {
-		gock.New("http://" + m.host).
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return r.URL.Host == m.host && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
-			}).
-			Reply(200).
-			Map(func(res *http.Response) *http.Response {
-				if ownArmed.Load() {
-					m.count.Add(1)
-					firstProbed.CompareAndSwap(nil, m.host)
-				}
-				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(m.head())))
-				res.Body = io.NopCloser(strings.NewReader(body))
-				res.ContentLength = int64(len(body))
-				return res
-			})
+		gockWhole("http://"+m.host, func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == m.host && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					if ownArmed.Load() {
+						m.count.Add(1)
+						firstProbed.CompareAndSwap(nil, m.host)
+					}
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(m.head())))
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
 	}
 	own, ownUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "hq2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
