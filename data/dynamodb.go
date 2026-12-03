@@ -46,6 +46,8 @@ type DynamoDBConnector struct {
 	setTimeout        time.Duration
 	statePollInterval time.Duration
 	lockRetryInterval time.Duration
+	// consistentReads: see DynamoDBConnectorConfig.ConsistentReads.
+	consistentReads bool
 }
 
 var _ DistributedLock = &dynamoLock{}
@@ -105,6 +107,7 @@ func NewDynamoDBConnector(
 		setTimeout:        cfg.SetTimeout.Duration(),
 		statePollInterval: cfg.StatePollInterval.Duration(),
 		lockRetryInterval: cfg.LockRetryInterval.Duration(),
+		consistentReads:   cfg.ConsistentReads(),
 	}
 
 	// create an Initializer to handle (re)connecting
@@ -542,8 +545,9 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 		}
 		d.logger.Debug().Str("index", "n/a").Str("partitionKey", partitionKey).Str("rangeKey", rangeKey).Msg("getting item from dynamodb")
 		result, err := d.readClient.GetItemWithContext(ctx, &dynamodb.GetItemInput{
-			TableName: aws.String(d.table),
-			Key:       ky,
+			TableName:      aws.String(d.table),
+			Key:            ky,
+			ConsistentRead: aws.Bool(d.consistentReads),
 		})
 
 		if err != nil {
