@@ -529,9 +529,10 @@ func (e *SvmStatePoller) poll(ctx context.Context) (answered bool, err error) {
 	}
 
 	wg.Wait()
-	// Reported after the slot views: its report vouches for them (fresh).
+	// Reported after the slot views: a peer that skips its poll on this
+	// report (peerPolled) finds them published first.
 	if shredSlot > 0 {
-		e.shredInsertSlotShared.TryUpdate(e.appCtx, shredSlot, time.Now())
+		e.shredInsertSlotShared.Report(shredSlot, time.Now())
 	}
 
 	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
@@ -701,16 +702,13 @@ func (e *SvmStatePoller) viewFreshness() time.Duration {
 	return time.Duration(e.debounceInterval.Load()) + health.FreshnessWindow(DefaultPollInterval)
 }
 
-// fresh dates a view by its own report or the shred-insert slot's, whichever
-// is newer. Every poll, this instance's or a peer's, reports the shred slot
-// last, and a peer does not push a view its poll left unchanged: a stalled
-// replay must still read as its stale slot, not as unknown.
+// fresh dates a view by its own report: a poll's answer for that view, an
+// unchanged one included (Report publishes it, so a peer dates it too), or
+// a traffic observation. Another probe's answer never vouches for it: a
+// poll whose finalized probe failed leaves the root as old as its last
+// answer, and a stalled replay still reads as its stale slot.
 func (e *SvmStatePoller) fresh(c data.CounterInt64SharedVariable) int64 {
-	at := c.ReportAt()
-	if s := e.shredInsertSlotShared.ReportAt(); s.After(at) {
-		at = s
-	}
-	if time.Since(at) > e.viewFreshness() {
+	if time.Since(c.ReportAt()) > e.viewFreshness() {
 		return 0
 	}
 	return c.GetValue()
@@ -977,17 +975,19 @@ func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
 		return
 	}
 	e.lastExternalLatestAt.Store(time.Now().UnixMilli())
-	e.suggestLatestSlot(slot)
-}
-
-func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
-	if slot <= 0 {
-		return
-	}
 	e.latestSlotShared.TryUpdate(e.appCtx, slot, time.Now())
 	// Tracker feed lives in the counter's OnValue callback (NewSvmStatePoller):
 	// it also covers traffic-fed and cross-instance updates, and skips values
 	// the counter rejected.
+}
+
+// suggestLatestSlot reports a poll's own answer: Report publishes it unchanged
+// too, so a peer dates the view by this poll (fresh).
+func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
+	if slot <= 0 {
+		return
+	}
+	e.latestSlotShared.Report(slot, time.Now())
 }
 
 // SuggestFinalizedSlot is the finalized-commitment sibling of
@@ -997,13 +997,12 @@ func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
 		return
 	}
 	e.lastExternalFinalizedAt.Store(time.Now().UnixMilli())
-	e.suggestFinalizedSlot(slot)
+	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, time.Now())
 }
 
 func (e *SvmStatePoller) suggestFinalizedSlot(slot int64) {
 	if slot <= 0 {
 		return
 	}
-	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, time.Now())
-	// Tracker feed: see suggestLatestSlot.
+	e.finalizedSlotShared.Report(slot, time.Now())
 }

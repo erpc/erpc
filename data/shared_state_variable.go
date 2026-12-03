@@ -29,6 +29,10 @@ type CounterInt64SharedVariable interface {
 	UpdateIfStale(ctx context.Context, staleness time.Duration, getNewValue func(ctx context.Context) (int64, error)) int64
 	// TryUpdate reports newValue, its evidence taken at at (ReportAt).
 	TryUpdate(ctx context.Context, newValue int64, at time.Time) int64
+	// Report is TryUpdate that publishes an unchanged newValue too, so a
+	// peer dates the counter (ReportAt) by this report as this instance
+	// does. For a poll's own answers: one publish per poll at most.
+	Report(newValue int64, at time.Time) int64
 	OnValue(callback func(int64))
 	OnLargeRollback(callback func(currentVal, newVal int64))
 	// Rewind lowers a head counter to newValue, a hash-proven height (spec
@@ -609,6 +613,13 @@ func (c *counterInt64) TryUpdate(ctx context.Context, newValue int64, at time.Ti
 	// With unified semantics, all value changes are propagated to remote.
 	// Note: Value can be 0 for valid cases like earliest block = genesis.
 	if updated {
+		c.scheduleBackgroundPushCurrent()
+	}
+	return c.GetValue()
+}
+
+func (c *counterInt64) Report(newValue int64, at time.Time) int64 {
+	if c.processNewValue(UpdateSourceTryUpdate, newValue, at) || c.GetValue() == newValue {
 		c.scheduleBackgroundPushCurrent()
 	}
 	return c.GetValue()
