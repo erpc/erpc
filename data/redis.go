@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/common"
@@ -53,7 +54,7 @@ func (z *zerologAdapter) Printf(ctx context.Context, format string, v ...interfa
 type RedisConnector struct {
 	id            string
 	logger        *zerolog.Logger
-	client        *redis.Client
+	client        atomic.Pointer[redis.Client]
 	initializer   *util.Initializer
 	cfg           *common.RedisConnectorConfig
 	pubsubManager *RedisPubSubManager
@@ -111,9 +112,9 @@ func (r *RedisConnector) Id() string {
 // connectTask is the function that tries to establish a Redis connection (and pings to verify).
 func (r *RedisConnector) connectTask(ctx context.Context) error {
 	// First, check if existing connection is still healthy
-	if r.client != nil {
+	if old := r.client.Load(); old != nil {
 		healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := r.client.Ping(healthCtx).Result()
+		_, err := old.Ping(healthCtx).Result()
 		cancel()
 
 		if err == nil {
@@ -147,11 +148,12 @@ func (r *RedisConnector) connectTask(ctx context.Context) error {
 	if r.setTimeout == 0 && options.WriteTimeout > 0 {
 		r.setTimeout = options.WriteTimeout
 	}
-	// go-redis bounds every command by min(ctx deadline, ReadTimeout), and an
-	// unset ReadTimeout is 5s: it cut a longer getTimeout or setTimeout (shared
-	// state's default is fallbackTimeout). WriteTimeout follows it when unset.
+	// go-redis bounds every command by min(ctx deadline, ReadTimeout), 5s when
+	// unset: it cut a longer initTimeout, getTimeout or setTimeout (shared
+	// state's default is fallbackTimeout). Raise it to cover them, never lower
+	// it. WriteTimeout follows it when unset.
 	if options.ReadTimeout == 0 {
-		options.ReadTimeout = max(r.getTimeout, r.setTimeout)
+		options.ReadTimeout = max(5*time.Second, r.initTimeout, r.getTimeout, r.setTimeout)
 	}
 
 	// Honor context deadlines on in-flight commands. go-redis v9 defaults
@@ -243,10 +245,10 @@ func (r *RedisConnector) connectTask(ctx context.Context) error {
 		return err
 	}
 
-	if r.client != nil {
-		_ = r.client.Close()
+	// Readers load the client per call; a reconnect swaps it atomically.
+	if old := r.client.Swap(client); old != nil {
+		_ = old.Close()
 	}
-	r.client = client
 
 	// Handle pubsub manager - create once and let it handle reconnections
 	if r.pubsubManager == nil {
@@ -305,7 +307,7 @@ func (r *RedisConnector) checkReady() error {
 	if state != util.StateReady {
 		return fmt.Errorf("redis is not connected (state: %s), errors: %v", state.String(), r.initializer.Errors())
 	}
-	if r.client == nil {
+	if r.client.Load() == nil {
 		return fmt.Errorf("redis client not initialized yet")
 	}
 	return nil
@@ -344,7 +346,7 @@ func (r *RedisConnector) Set(ctx context.Context, partitionKey, rangeKey string,
 		duration = *ttl
 	}
 
-	if err := r.client.Set(ctx, key, value, duration).Err(); err != nil {
+	if err := r.client.Load().Set(ctx, key, value, duration).Err(); err != nil {
 		r.logger.Warn().Err(err).Str("key", key).Msg("failed to SET in Redis")
 		r.markConnectionAsLostIfNecessary(err)
 		common.SetTraceSpanError(span, err)
@@ -360,7 +362,7 @@ func (r *RedisConnector) Set(ctx context.Context, partitionKey, rangeKey string,
 		if wildcardPartitionKey, ok := reverseIndexWildcardKey(ctx, partitionKey); ok {
 			reverseKey := fmt.Sprintf("%s#%s#%s", redisReverseIndexPrefix, wildcardPartitionKey, rangeKey)
 			// Best-effort: log on error but do not fail the primary SET.
-			if err := r.client.Set(ctx, reverseKey, partitionKey, duration).Err(); err != nil {
+			if err := r.client.Load().Set(ctx, reverseKey, partitionKey, duration).Err(); err != nil {
 				r.logger.Warn().Err(err).Str("key", reverseKey).Msg("failed to SET reverse index in Redis")
 			}
 		}
@@ -390,7 +392,7 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 	if index == ConnectorReverseIndex && strings.HasSuffix(partitionKey, "*") {
 		revKey := fmt.Sprintf("%s#%s#%s", redisReverseIndexPrefix, partitionKey, rangeKey)
 		lookupCtx, lookupCancel := context.WithTimeout(ctx, r.getTimeout)
-		revPartitionKey, revErr := r.client.Get(lookupCtx, revKey).Result()
+		revPartitionKey, revErr := r.client.Load().Get(lookupCtx, revKey).Result()
 		lookupCancel()
 		if revErr != nil {
 			r.logger.Debug().Err(revErr).Str("key", revKey).Msg("failed to GET reverse index in Redis")
@@ -406,7 +408,7 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 			// This handles the edge case where reverse index points to an expired key
 			resolvedKey := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
 			ttlCtx, ttlCancel := context.WithTimeout(ctx, r.getTimeout)
-			ttl, ttlErr := r.client.TTL(ttlCtx, resolvedKey).Result()
+			ttl, ttlErr := r.client.Load().TTL(ttlCtx, resolvedKey).Result()
 			ttlCancel()
 
 			if ttlErr != nil {
@@ -434,7 +436,7 @@ func (r *RedisConnector) Get(ctx context.Context, index, partitionKey, rangeKey 
 	defer cancel()
 
 	r.logger.Trace().Str("key", key).Msg("getting item from Redis")
-	value, err := r.client.Get(ctx, key).Bytes()
+	value, err := r.client.Load().Get(ctx, key).Bytes()
 	if err == redis.Nil {
 		err = common.NewErrRecordNotFound(partitionKey, rangeKey, RedisDriverName)
 		common.SetTraceSpanError(span, err)
@@ -491,7 +493,7 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 	giveUp := time.Now().Add(wait)
 	for {
 		tryCtx, tryCancel := context.WithTimeout(ctx, r.setTimeout)
-		ok, err := r.client.SetNX(tryCtx, redisLockKey(lockKey), token, ttl).Result()
+		ok, err := r.client.Load().SetNX(tryCtx, redisLockKey(lockKey), token, ttl).Result()
 		tryCancel()
 		if err == nil && ok {
 			break
@@ -586,7 +588,7 @@ func (r *RedisConnector) PublishCounterInt64(ctx context.Context, key string, va
 		Str("updatedBy", value.UpdatedBy).
 		Msg("publishing counter update to redis")
 
-	err = r.client.Publish(ctx, "counter:"+key, payload).Err()
+	err = r.client.Load().Publish(ctx, "counter:"+key, payload).Err()
 	if err != nil {
 		common.SetTraceSpanError(span, err)
 	}
@@ -628,7 +630,7 @@ func (l *redisLock) Unlock(ctx context.Context) error {
 
 	ctx, cancel := context.WithTimeout(ctx, l.connector.setTimeout)
 	defer cancel()
-	status, err := redisUnlockScript.Run(ctx, l.connector.client, []string{redisLockKey(l.key)}, l.token).Int64()
+	status, err := redisUnlockScript.Run(ctx, l.connector.client.Load(), []string{redisLockKey(l.key)}, l.token).Int64()
 	switch {
 	case err != nil:
 		err = fmt.Errorf("error releasing lock: %w", err)
@@ -668,7 +670,7 @@ func (r *RedisConnector) Delete(ctx context.Context, partitionKey, rangeKey stri
 	defer cancel()
 
 	// Delete main key
-	if err := r.client.Del(ctx, key).Err(); err != nil {
+	if err := r.client.Load().Del(ctx, key).Err(); err != nil {
 		r.logger.Warn().Err(err).Str("key", key).Msg("failed to DELETE in Redis")
 		r.markConnectionAsLostIfNecessary(err)
 		common.SetTraceSpanError(span, err)
@@ -681,7 +683,7 @@ func (r *RedisConnector) Delete(ctx context.Context, partitionKey, rangeKey stri
 		if wildcardPartitionKey, ok := reverseIndexWildcardKey(ctx, partitionKey); ok {
 			reverseKey := fmt.Sprintf("%s#%s#%s", redisReverseIndexPrefix, wildcardPartitionKey, rangeKey)
 			// Best-effort: log on error but do not fail the primary DELETE
-			if err := r.client.Del(ctx, reverseKey).Err(); err != nil {
+			if err := r.client.Load().Del(ctx, reverseKey).Err(); err != nil {
 				r.logger.Warn().Err(err).Str("key", reverseKey).Msg("failed to DELETE reverse index in Redis")
 			}
 		}
@@ -725,7 +727,7 @@ func (r *RedisConnector) List(ctx context.Context, index string, limit int, pagi
 		pattern = redisReverseIndexPrefix + "#*"
 	}
 
-	keys, nextCursor, err := r.client.Scan(ctx, cursor, pattern, int64(limit)).Result()
+	keys, nextCursor, err := r.client.Load().Scan(ctx, cursor, pattern, int64(limit)).Result()
 	if err != nil {
 		r.logger.Warn().Err(err).Msg("failed to SCAN in Redis")
 		r.markConnectionAsLostIfNecessary(err)
@@ -736,7 +738,7 @@ func (r *RedisConnector) List(ctx context.Context, index string, limit int, pagi
 	results := make([]KeyValuePair, 0, len(keys))
 
 	// Get values for all keys in a pipeline for efficiency
-	pipe := r.client.Pipeline()
+	pipe := r.client.Load().Pipeline()
 	cmds := make([]*redis.StringCmd, len(keys))
 	for i, key := range keys {
 		cmds[i] = pipe.Get(ctx, key)
@@ -837,7 +839,7 @@ func (r *RedisConnector) scanUnlinkPattern(ctx context.Context, pattern string, 
 	var cursor uint64
 	scanPattern := escapeRedisScanPattern(pattern)
 	for {
-		keys, next, err := r.client.Scan(ctx, cursor, scanPattern, redisPurgeScanCount).Result()
+		keys, next, err := r.client.Load().Scan(ctx, cursor, scanPattern, redisPurgeScanCount).Result()
 		if err != nil {
 			r.markConnectionAsLostIfNecessary(err)
 			return matched, deleted, fmt.Errorf("redis SCAN %q: %w", scanPattern, err)
@@ -860,9 +862,9 @@ func (r *RedisConnector) scanUnlinkPattern(ctx context.Context, pattern string, 
 
 		if !opts.DryRun && len(batch) > 0 {
 			// UNLINK is non-blocking; fall back to DEL if unavailable.
-			n, err := r.client.Unlink(ctx, batch...).Result()
+			n, err := r.client.Load().Unlink(ctx, batch...).Result()
 			if err != nil {
-				n2, err2 := r.client.Del(ctx, batch...).Result()
+				n2, err2 := r.client.Load().Del(ctx, batch...).Result()
 				if err2 != nil {
 					r.markConnectionAsLostIfNecessary(err2)
 					return matched, deleted, fmt.Errorf("redis UNLINK/DEL: %w", err2)

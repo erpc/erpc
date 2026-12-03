@@ -205,14 +205,14 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = lock.Unlock(ctx) }()
 
-		dials, cmds := c.client.PoolStats().Misses, s.CommandCount()
+		dials, cmds := c.client.Load().PoolStats().Misses, s.CommandCount()
 		start := time.Now()
 		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
 		elapsed := time.Since(start)
 		require.ErrorContains(t, err, "lock already taken")
 		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
 		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
-		assert.Equal(t, dials, c.client.PoolStats().Misses, "contention must not redial")
+		assert.Equal(t, dials, c.client.Load().PoolStats().Misses, "contention must not redial")
 		assert.LessOrEqual(t, s.CommandCount()-cmds, 7, "one SET NX per try, nothing to undo")
 	})
 
@@ -276,8 +276,8 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
 		malformed := rejectedTotal(rejectMalformed)
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, "garbage").Err())
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, "garbage").Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
 		valid := CounterInt64State{Value: 7, UpdatedAt: 300}
 		require.NoError(t, c.PublishCounterInt64(ctx, key, valid))
 		select {
@@ -446,9 +446,9 @@ func TestRedisConnector_MarkConnectionLost(t *testing.T) {
 	assert.Error(t, c.checkReady())
 
 	// The retry finds the existing client healthy and keeps it.
-	client := c.client
+	client := c.client.Load()
 	require.Eventually(t, func() bool { return c.initializer.State() == util.StateReady }, 20*time.Second, 50*time.Millisecond)
-	assert.Same(t, client, c.client, "a healthy client must be reused, not replaced")
+	assert.Same(t, client, c.client.Load(), "a healthy client must be reused, not replaced")
 
 	(&RedisConnector{}).markConnectionAsLostIfNecessary(errors.New("connection refused")) // nil initializer is a no-op
 }
