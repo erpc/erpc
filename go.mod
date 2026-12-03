@@ -16,7 +16,6 @@ require (
 	github.com/ethereum/go-ethereum v1.17.5
 	github.com/evanw/esbuild v0.28.1
 	github.com/go-logr/zerologr v1.2.3
-	github.com/go-redsync/redsync/v4 v4.17.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/grafana/sobek v0.0.0-20241024150027-d91f02b05e9b

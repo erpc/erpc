@@ -205,7 +205,7 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = lock.Unlock(ctx) }()
 
-		dials := c.client.PoolStats().Misses
+		dials, cmds := c.client.PoolStats().Misses, s.CommandCount()
 		start := time.Now()
 		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
 		elapsed := time.Since(start)
@@ -213,6 +213,7 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
 		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
 		assert.Equal(t, dials, c.client.PoolStats().Misses, "contention must not redial")
+		assert.LessOrEqual(t, s.CommandCount()-cmds, 7, "one SET NX per try, nothing to undo")
 	})
 
 	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {
@@ -458,7 +459,6 @@ func TestRedisConnector_NotReadyEntryPoints(t *testing.T) {
 	cases := map[string]*RedisConnector{
 		"nil initializer": {logger: &lg},
 		"no client":       {logger: &lg, initializer: readyInitializer(t)},
-		"no redsync":      {logger: &lg, initializer: readyInitializer(t), client: redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
