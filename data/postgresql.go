@@ -697,6 +697,10 @@ func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl, _ time.
 	}
 	defer release()
 
+	// setTimeout bounds the try, as for every other write; the tx outlives it.
+	ctx, cancel := context.WithTimeout(ctx, p.setTimeout)
+	defer cancel()
+
 	// Generate consistent hash for the key as advisory lock ID
 	h := fnv.New64a()
 	if _, err := h.Write([]byte(key)); err != nil {
