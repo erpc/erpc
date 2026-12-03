@@ -1034,11 +1034,12 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 			_ = c.registry.connector.PublishCounterInt64(pubCtx, c.key, local)
 			pubCancel()
 
-			// Lock to reconcile. Each try is a remote round trip, so fallbackTimeout
-			// bounds the call: bounded by lockMaxWait, a backend slower than it failed
-			// every try and never reconciled. lockMaxWait only bounds how long a lock
-			// another instance holds delays the next publish.
-			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+			// Lock to reconcile. Each try is a remote round trip of up to
+			// fallbackTimeout (the connector's setTimeout): bounded by lockMaxWait, a
+			// backend slower than it failed every try and never reconciled.
+			// lockMaxWait only bounds how long a lock another instance holds delays
+			// the next publish; a try that starts by then still gets fallbackTimeout.
+			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait+c.registry.fallbackTimeout)
 			unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
