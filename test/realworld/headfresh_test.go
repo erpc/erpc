@@ -3,6 +3,7 @@ package realworld
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -470,6 +471,12 @@ const (
 	// block.
 	p16SparseDelay  = 200 * time.Millisecond
 	p16SparseJitter = 300 * time.Millisecond
+	// p16SparseHalt, p16SparseHaltRead: then the chain halts this long,
+	// each pod reading eth_blockNumber once per p16SparseHaltRead, past
+	// 2 W (12 s), so each read meets an idle lane, as a production lane
+	// read about once a minute on a chain halted 12 h.
+	p16SparseHalt     = 8 * time.Minute
+	p16SparseHaltRead = 15 * time.Second
 )
 
 // p16SparseUps are worldchain-sepolia's two voters, each polled every
@@ -486,7 +493,7 @@ var p16SparseUps = []freshUp{
 // latency at most P16's slacks on Ethereum's clock (0.48 s p50, 0.96 s
 // p90) above the old image's, its latency no slower,
 // at most max(1, 0.4) + 0.05 head fetches per new block, no more upstream
-// requests.
+// requests. Then the halt stage (haltFetches).
 func p16Sparse() spec {
 	sim := chainsim.Config{BlockTime: p16SparseBlockTime}
 	return freshSpec("P16-sparse", 1, p16SparseUps, sim, chainsim.Faults{HeadJitter: p16SparseJitter}, func(s *scenario) {
@@ -502,7 +509,61 @@ func p16Sparse() spec {
 		s.judgeFetches(&b, "over the run", all, turnBound(p16SparseUps, 1, s.chain.BlockTime()))
 		s.judgeRequests(&b, all)
 		s.logf("%s", b.String())
+		s.haltFetches(p16SparseUps, p16SparseHalt, p16SparseHaltRead)
 	})
+}
+
+// haltFetches halts the chain for halt while each pod reads eth_blockNumber
+// once per gap, then lets it run again. A new-image pod's head fetches
+// over the halt stay within spec §6.8's halt bound: one a block, plus the
+// idle edge's q fetches and a probe per read, plus each voter's health
+// polls. Its old fetcher, a slot laid from the halted top's sight caught
+// up a step of at most W per fetch, (time halted)/W fetches per read.
+func (s *scenario) haltFetches(ups []freshUp, halt, gap time.Duration) {
+	bt := s.chain.BlockTime()
+	s.chain.Halt(true)
+	tip := s.chain.Tip().Number
+	a := s.fetchMark()
+	reads := 0
+	for at := time.Now(); time.Since(at) < halt; {
+		time.Sleep(gap)
+		for pod := range s.h.pods {
+			if _, err := freshHead(s, pod); err != nil {
+				s.violate(s.name, "pod-%d: eth_blockNumber on a halted chain: %v", pod+1, err)
+			}
+		}
+		reads++
+	}
+	var fs fetchSpan
+	fs.add(a, s.fetchMark())
+	s.chain.Halt(false)
+	const q = 2
+	limit := halt.Seconds() / bt.Seconds()
+	limit += float64(reads * (q + 1))
+	for _, u := range ups {
+		limit += halt.Seconds() / u.interval.Seconds()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "halted at %d for %s, %d eth_blockNumber reads per pod %s apart; bound %.0f head fetches per pod\n", tip, halt, reads, gap, limit)
+	for _, p := range s.h.pods {
+		n := fs.fetches[p.idx]
+		fmt.Fprintf(&b, "pod-%d (%s image) over the halt: %.0f head fetches, %.3f/s, %.3f/s per upstream\n",
+			p.idx+1, s.image(p.idx), n, n/fs.dur.Seconds(), n/fs.dur.Seconds()/float64(len(ups)))
+		if m := fs.mix[p.idx]; m != nil {
+			fmt.Fprintf(&b, "pod-%d head fetches by cause over the halt:", p.idx+1)
+			for _, k := range slices.Sorted(maps.Keys(m)) {
+				if m[k] > 0 {
+					fmt.Fprintf(&b, " %s %.0f;", k, m[k])
+				}
+			}
+			b.WriteString("\n")
+		}
+		if !p.old && n > limit {
+			s.violate(s.name, "pod-%d: %.0f head fetches over a %s halt (%.3f/s per upstream), bound %.0f", p.idx+1, n, halt, n/fs.dur.Seconds()/float64(len(ups)), limit)
+		}
+	}
+	s.logf("%s", b.String())
+	s.blocks(2)
 }
 
 const (

@@ -865,6 +865,12 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 // went unanswered past its hedge time (loop). A cache-fed lane's fetch
 // only hedges a stalled cache, whose poll brings the block: it retries
 // nothing (P21-avax: hedges and their retries 9% early, main's clock 3%).
+// A missed slot moves the slot a step on; a slot still past then is
+// missed unfetched, and the slot moves on by whole steps to the first
+// after now, so a halt costs one fetch per step. Moved a step per fetch,
+// a slot laid from a top sighted hours before (demand back after an idle
+// 2 W) caught up at one fetch per round trip: 19 a second per voter on a
+// chain halted 12 h.
 func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	rtt := c.bestRTT(cands)
@@ -882,7 +888,11 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 	}
 	c.misses++
 	c.tries = 0
-	c.slotAt = c.slotAt.Add(min(bt<<min(c.misses-1, 16), t.W()))
+	step := min(bt<<min(c.misses-1, 16), t.W())
+	c.slotAt = c.slotAt.Add(step)
+	if late := now.Sub(c.slotAt); late > 0 {
+		c.slotAt = c.slotAt.Add((late/step + 1) * step)
+	}
 	c.dueAt = c.slotAt.Add(-rtt)
 	for _, at := range []time.Time{c.lastAsk.Add(pace), now} {
 		if at.After(c.dueAt) {
