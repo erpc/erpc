@@ -1383,11 +1383,11 @@ var byHashFamily = map[string][]interface{}{
 // optimism flashblocks upstream's receipts), so a wait for the view to
 // include it ended null for a receipt that exists, and a cached copy
 // would outlive the hash. It is the head fetcher's trigger for that block
-// (ChainTracker.Proven): an eth_getBlockByHash answer is its upstream's
-// held header at no call; else the voter that answered gets the fetch of
-// that block by number (held), once per block, else the cache's own voter
+// (ChainTracker.Proven): the voter that answered gets the fetch of that
+// block by number (held), once per block, else the cache's own voter
 // (cacheVoter), else the lane's first voter whose counter holds it, gets
-// the fetch of its head. No read waits on either.
+// the fetch of its head. No read waits on either. The answer itself is no
+// vote: by hash a node also answers a side block it saw.
 func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) bool {
 	bn := byHashBlock(ctx, req, resp)
 	if bn <= 0 {
@@ -1407,11 +1407,6 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 	by, held := "", false
 	if u, ok := resp.Upstream().(common.EvmUpstream); ok && u != nil && !resp.SentAt().IsZero() {
 		by, held = u.Id(), true
-		// A block by hash is its upstream's held header, a vote at no
-		// call (spec §6.8 trigger): the node holds it.
-		if sh, err := evm.ByHashHeader(ctx, req, resp); err == nil {
-			n.intake.Observe(evm.Observation{Upstream: by, Header: sh, Kind: evm.HeaderHeld, SentAt: resp.SentAt(), RecvAt: time.Now()})
-		}
 	} else if by = n.cacheVoter(sel); by == "" {
 		by = n.firstHolder(sel, bn)
 	}

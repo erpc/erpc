@@ -159,12 +159,14 @@ type EvmStatePoller struct {
 	// chainIdRecheck is the pending eth_chainId check of a chain-identity
 	// cordon, nil while none; chainIdRecheckUnwatch stops watching appCtx
 	// for it; chainIdMatches counts its matching checks in a row.
-	// chainIdCordonReason is the cordon's reason.
+	// chainIdCordonReason is the cordon's reason; chainIdLifting: the
+	// lift's head read runs (headsGated).
 	chainIdRecheckMu      sync.Mutex
 	chainIdRecheck        *time.Timer
 	chainIdRecheckUnwatch func() bool
 	chainIdMatches        int
 	chainIdCordonReason   atomic.Value // string
+	chainIdLifting        atomic.Bool
 	cordonHooksMu         sync.Mutex
 	cordonHooks           []func()
 
@@ -1310,7 +1312,7 @@ func (e *EvmStatePoller) SuggestLatestBlock(blockNumber int64, at time.Time) {
 	// A cross-wired endpoint never moves a counter (spec §5): while its
 	// chain-identity cordon holds, every head it reports is dropped; only
 	// the recheck lifts the cordon.
-	if e.ChainIdCordoned() {
+	if e.headsGated() {
 		return
 	}
 	currentValue := e.latestBlockShared.GetValue()
@@ -1707,7 +1709,7 @@ func (e *EvmStatePoller) majorHeadMoveThreshold() int64 {
 // counter: never while the chain-identity cordon holds, and a major move
 // only after a fresh eth_chainId check.
 func (e *EvmStatePoller) verifyChainIdOnMajorHeadMove(ctx context.Context, tag string, current, polled int64) bool {
-	if e.ChainIdCordoned() {
+	if e.headsGated() {
 		return false
 	}
 	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThreshold() {
@@ -1801,6 +1803,13 @@ func (e *EvmStatePoller) ChainIdCordoned() bool {
 	return reason != ""
 }
 
+// headsGated reports whether the chain-identity cordon drops every head
+// the upstream reports: while it holds, but for its lift's own head read
+// (recheckChainIdCordon), which readers still see cordoned.
+func (e *EvmStatePoller) headsGated() bool {
+	return e.ChainIdCordoned() && !e.chainIdLifting.Load()
+}
+
 func (e *EvmStatePoller) chainIdCordonHeld() bool {
 	if e.tracker == nil {
 		return false
@@ -1857,20 +1866,25 @@ func (e *EvmStatePoller) recheckChainIdCordon() {
 	e.chainIdMatches = 0
 	e.chainIdRecheck = nil
 	e.chainIdRecheckUnwatch()
-	e.chainIdCordonReason.Store("")
+	e.chainIdLifting.Store(true)
 	e.chainIdRecheckMu.Unlock()
-	if !cordoned {
-		return
-	}
-	// Unlocked: the head's own identity check may cordon again.
+	// Unlocked: the head's own identity check may cordon again, which
+	// starts a new recheck. Until the head is in, the voter set and the
+	// ceiling still leave the upstream out, its counter from before the
+	// cordon.
 	e.Ask(e.appCtx, common.HeadNeedHash, 0, time.Now(), common.AskPoll)
 	e.chainIdRecheckMu.Lock()
 	defer e.chainIdRecheckMu.Unlock()
-	if !e.ChainIdCordoned() {
+	e.chainIdLifting.Store(false)
+	if e.chainIdRecheck != nil {
+		return
+	}
+	e.chainIdCordonReason.Store("")
+	if cordoned {
 		common.UncordonClassed(e.upstream, "*", "evm state poller: chain identity re-validated after mismatch", common.CordonClassAvailability)
-		e.chainIdCordonChanged()
 		e.logger.Info().Msg("upstream answers for its configured chain again, uncordoned")
 	}
+	e.chainIdCordonChanged()
 }
 
 func absInt64(v int64) int64 {
@@ -1975,7 +1989,7 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 // SuggestFinalizedBlock reports blockNumber as the upstream's finalized
 // block, its evidence taken at at (a request's send time).
 func (e *EvmStatePoller) SuggestFinalizedBlock(blockNumber int64, at time.Time) {
-	if e.ChainIdCordoned() {
+	if e.headsGated() {
 		return
 	}
 	// Best-effort, non-blocking update to avoid goroutine pile-up

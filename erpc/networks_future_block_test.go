@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -1498,6 +1499,41 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	assert.Contains(t, jrr.GetResultString(), `"0x65"`, "never null once the view pins another hash there")
 	assert.Equal(t, int64(2), freshCalls.Load(), "each read asked an upstream: nothing was cached")
 
+	// A block by hash above Latest is no vote: by hash a node also answers
+	// a side block it saw. hf1 answers a side block 102 (hash b2) on the
+	// view's 101; the view never takes it, and the trigger fetches 102 by
+	// number from hf1, its canonical block (spec §6.8 trigger, held).
+	sideHash := "0x00000000000000000000000000000000000000000000000000000000000000b2"
+	side, err := json.Marshal(fakeHeader(102, sideHash, tipHash("a", 101), 1_700_000_102))
+	require.NoError(t, err)
+	var byHashCalls, heldFetches atomic.Int64
+	mockMethodAnswer("eth_getBlockByHash", string(side), &byHashCalls, "hf1")
+	gock.New("http://hf1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			if r.URL.Host != "hf1.localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+				return false
+			}
+			heldFetches.Add(1)
+			return true
+		}).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 102)) + `}`))
+	const sideReq = `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["` + "0x00000000000000000000000000000000000000000000000000000000000000b2" + `",false]}`
+	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(sideReq)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), sideHash, "the side block, as returned")
+	require.Eventually(t, func() bool { return heldFetches.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
+		"the by-hash answer has its upstream's block 102 fetched by number")
+	assert.Never(t, func() bool {
+		c, ok := fresh.chainTracker.View().PinAt(102)
+		return ok && fmt.Sprintf("0x%x", c.Hash) == sideHash
+	}, 200*time.Millisecond, 10*time.Millisecond, "the view never pins the side block")
+
 	// Instance 5: its voters reported 100 at boot, poll once an hour and
 	// hold 101 by the time the request comes; only the cache holds the
 	// receipt of transaction a5 in block 101.
@@ -1659,4 +1695,99 @@ func sampleBlockTime(t *testing.T, network *Network) {
 		network.metricsTracker.SampleConfirmedHeaderTime(network.networkId, network.Label(), 1000+i, time.Now().Unix()+100+i)
 	}
 	require.Positive(t, network.EvmBlockTime())
+}
+
+// The idle edge waits on each of its fetches (spec §6.8 idle edge): the
+// first read of latest fetches q voters at once; the fastest by score,
+// ie1 (equal scores keep the voters' order), fails its latest, and ie2
+// brings block 101, a header that verifies, a moment later. The read's
+// Head is 101: ended by the first answer alone, the read took the view
+// from before the edge, 100. At q = 1 the edge fetches ih1 alone, which
+// holds its answer: the fetch is hedged at its hedge time, on a lane no
+// other message wakes, and ih2 brings 101 (spec §6.8 (4)).
+func TestNetwork_IdleEdgeWaitsForEachFetch(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	verifyTipAt(t, "a", 101)
+	var head atomic.Int64
+	head.Store(100)
+	var armed atomic.Bool
+	for _, id := range []string{"ie1", "ie2"} {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(head.Load())))
+				switch {
+				case !armed.Load():
+				case id == "ie1":
+					res.StatusCode = http.StatusInternalServerError
+					body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`
+				default:
+					time.Sleep(200 * time.Millisecond)
+				}
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "ie1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ie2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+	})
+	network.sources.start(ctx)
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+
+	head.Store(101)
+	armed.Store(true)
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+	req.SetNetwork(network)
+	h := network.EvmHead(ctx, req)
+	assert.Equal(t, int64(101), h.Latest, "the read waits for the edge fetch that brought the head, not the first that failed")
+
+	var hung atomic.Bool
+	for _, id := range []string{"ih1", "ih2"} {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				n := uint64(100)
+				if hung.Load() {
+					n = 101
+					if id == "ih1" {
+						time.Sleep(5 * time.Second)
+					}
+				}
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", n))
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	lone, _ := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
+		{id: "ih1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ih2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(1)})
+	lone.sources.start(ctx)
+	require.Equal(t, int64(100), servedHead(lone, ctx).Latest)
+	hung.Store(true)
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+	req.SetNetwork(lone)
+	h = lone.EvmHead(ctx, req)
+	assert.Equal(t, int64(101), h.Latest, "the hung edge fetch is hedged to the next voter within the read's wait")
 }

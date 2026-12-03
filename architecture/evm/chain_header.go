@@ -2,7 +2,6 @@ package evm
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -348,30 +347,6 @@ var newHeadsDropped = append(slices.Clone(blockBody), "size")
 // without transactions, uncles, withdrawals and size, other fields in order.
 func NewHeadsPayload(block json.RawMessage) (json.RawMessage, error) {
 	return withoutFields(block, newHeadsDropped)
-}
-
-var errNoByHashHeader = errors.New("answer is no eth_getBlockByHash(hash, false) block")
-
-// ByHashHeader is the block of resp, an answer to req when req is
-// eth_getBlockByHash with transaction hashes only, past intake check 0:
-// its upstream's held header, as a fetch by number would bring it (spec
-// §6.8 trigger).
-func ByHashHeader(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) (SourceHeader, error) {
-	jrq, err := req.JsonRpcRequest(ctx)
-	if err != nil || jrq == nil {
-		return SourceHeader{}, errNoByHashHeader
-	}
-	jrq.RLock()
-	ok := jrq.Method == "eth_getBlockByHash" && len(jrq.Params) > 1 && jrq.Params[1] == false
-	jrq.RUnlock()
-	if !ok {
-		return SourceHeader{}, errNoByHashHeader
-	}
-	jrr, err := resp.JsonRpcResponse(ctx)
-	if err != nil || jrr == nil {
-		return SourceHeader{}, errNoByHashHeader
-	}
-	return ParseSourceHeader(bytes.Clone(jrr.GetResultBytes()))
 }
 
 // headerOf is a block's JSON without its body (blockBody), other fields in
