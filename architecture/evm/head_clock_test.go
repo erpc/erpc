@@ -455,4 +455,17 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	}
 	assert.Equal(t, uint64(10), n.c.state.Load().viewHead().number, "the view the reads serve")
 	assert.False(t, n.c.woke.Load(), "the edge's close ends the wake")
+
+	// A wake within readDemand of the last read, as a cooldown shorter than
+	// 2 W gives: the quiet spell fetched nothing, so the recent read is no
+	// running clock, and the head number waits for the edge all the same.
+	soon := newEdgeNet(t)
+	soon.c.latestReadAt.Store(time.Now().UnixNano())
+	soon.c.woke.Store(true)
+	time.AfterFunc(answer, func() { close(soon.answer) })
+	start = time.Now()
+	soon.c.LatestRead(t.Context(), true)
+	assert.GreaterOrEqual(t, time.Since(start), answer, "a head number read right after a wake served the view the quiet spell left")
+	assert.Equal(t, uint64(10), soon.c.state.Load().viewHead().number, "the view the read serves")
+	assert.False(t, soon.c.woke.Load(), "the edge's close ends the wake")
 }
