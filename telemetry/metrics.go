@@ -1480,6 +1480,15 @@ var (
 		Help:      "Duration of requests for a network.",
 	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
 
+	// The labels and buckets match network_request_duration_seconds so the two
+	// compare series by series: the gap between them is time spent on earlier
+	// failed tries, retries and eRPC itself.
+	MetricNetworkAnswerDuration = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "network_answer_duration_seconds",
+		Help:      "Duration of the upstream try that answered a successful network request, from its send to its response; excludes earlier failed tries, and answers no upstream sent (cache hits, multiplexed copies).",
+	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
+
 	// Per-request integrity latency overhead — the time a request waited on
 	// integrity data-checks plus aux force-fetches (canonical header/receipts),
 	// summed across attempts; excludes failover latency from rejections. Uses the

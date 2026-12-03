@@ -110,6 +110,7 @@ All fields are under `metrics.` in the root YAML config. Source: <SourceLink fil
 | `metrics.customizations[].subject` | `string` | required | Selects metric families: an exact name (`"upstream_request_total"`), a prefix ending in `*` (`"consensus_*"`), or `*` for every family. The `erpc_` prefix is optional. Stock collectors are named in full (`"go_goroutines"`, `"process_cpu_seconds_total"`, `"promhttp_metric_handler_requests_total"`) and obey the same rules, so `subject: "*"` with `action: drop` drops them too. `*` is only legal as the final character, and the same subject may not appear twice. |
 | `metrics.customizations[].action` | `"keep"` \| `"drop"` | none (exposure untouched) | `drop` removes the matched families from `/metrics`; `keep` spares them from a broader `drop`. Omit it to customize labels or buckets without touching exposure. A dropped eRPC family is never registered, so it costs no series, no collection time and no scrape bytes; a dropped stock collector is filtered out of the scrape response instead, which shrinks the page but not collection. |
 | `metrics.customizations[].labels` | `[]object` | `nil` (full label set) | A list of `{subject, action}` entries projecting the matched families' label sets, with the same precedence rules applied to label names — `agent_*: drop` then `agent_name: keep` drops the group and spares the one label. Counters and histograms are projected; gauges are not. |
+| `metrics.customizations[].labels[].when` | `map[string][]string` | `nil` (rule applies to every series) | Narrows a label rule to the series whose value of each named label is one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`. Values match exactly against the label's full value before any rule drops it, so a key may name a dropped label. A label some series keep stays in the family's label set; series whose decision is drop carry it as `""` and collapse together, as an unconditional drop collapses them. An empty map, a blank key or an empty value list fails config load. On equal label subjects a `when` rule follows the unconditional one. |
 | `metrics.customizations[].buckets` | `[]float64` | `nil` | Replaces the bucket boundaries of the matched histograms, overriding both `metrics.histogramBuckets` and what the metric declares in code. Must be strictly increasing. Ignored (with a startup warning) if an exact subject names something that is not a histogram. |
 | `metrics.histogramDropLabels` | `[]string` | `nil` | **Deprecated** — use a `customizations` entry with `subject: "*"` and a `labels` list. Still honored: desugared into an every-histogram label drop on the same rule engine. Source: <SourceLink file="common/config.go" lines="2928-2944" /> |
 | `metrics.histogramLabelOverrides` | `map[string][]string` | `nil` | **Deprecated** — use a `customizations` entry with the exact `subject` and a `labels` list keeping what that metric needs. Source: <SourceLink file="common/config.go" lines="2928-2944" /> |
@@ -132,7 +133,7 @@ so migrating a field off them takes effect immediately.
 - `ReadHeaderTimeout`: 10 seconds
 - Graceful shutdown budget: 5 seconds
 
-**Histograms affected by `metrics.histogramBuckets`:** `erpc_upstream_request_duration_seconds`, `erpc_network_request_duration_seconds`, `erpc_consensus_duration_seconds`, `erpc_cache_set_success_duration_seconds`, `erpc_cache_set_error_duration_seconds`, `erpc_cache_get_success_hit_duration_seconds`, `erpc_cache_get_success_miss_duration_seconds`, `erpc_cache_get_error_duration_seconds`.
+**Histograms affected by `metrics.histogramBuckets`:** `erpc_upstream_request_duration_seconds`, `erpc_network_request_duration_seconds`, `erpc_network_answer_duration_seconds`, `erpc_consensus_duration_seconds`, `erpc_cache_set_success_duration_seconds`, `erpc_cache_set_error_duration_seconds`, `erpc_cache_get_success_hit_duration_seconds`, `erpc_cache_get_success_miss_duration_seconds`, `erpc_cache_get_error_duration_seconds`.
 
 **Histograms NOT affected by `metrics.histogramBuckets`:** all remaining histograms declare dedicated inline bucket arrays, and the global list deliberately leaves those alone. They are still reachable via a `customizations` entry with `buckets`, which overrides the compiled-in array.
 
@@ -224,6 +225,26 @@ metrics:
   errorLabelMode: verbose
 ```
 
+**8. Per-user detail on a few method and network combinations only.** `when` keeps a label only on the series that match, and every other series carries it as `""`, so the extra cardinality is bounded by the listed values:
+
+```yaml
+metrics:
+  customizations:
+    - subject: network_request_duration_seconds
+      labels:
+        - subject: "*"
+          action: drop
+        - subject: finality
+          action: keep
+        # Real values only on eth_call to these networks; "" everywhere else.
+        - subject: user
+          action: keep
+          when: { category: [eth_call], network: [evm-a, evm-b] }
+        - subject: network
+          action: keep
+          when: { category: [eth_call], network: [evm-a, evm-b] }
+```
+
 ---
 
 ### Behavioral invariants
@@ -280,6 +301,8 @@ metrics:
 23. **`erpc_upstream_response_size_bytes` is intentionally tight-cardinality.** Its label set is `project, network, category, finality` — no `user` or `upstream` — because per-user response-size breakdown is not operationally actionable. If you need per-user latency analysis, retain `user` on `erpc_upstream_request_duration_seconds` with an exact-subject `labels: [{subject: user, action: keep}]` customization instead of not dropping it globally. [<SourceLink file="telemetry/metrics.go" lines="1125-1130" />]
 24. **`erpc_upstream_request_duration_seconds` has two high-cardinality labels: `user` and `composite`.** The `composite` label carries the composite-request type (e.g. `"logs-split-on-error"`, `"query-logs-shim"`) and, combined with `user`, can produce many series in high-traffic deployments. Both are candidates for a `labels: [{subject: ..., action: drop}]` customization; the idle sweep (`DefaultIdleEvictionAfter = 30 min`) provides a safety valve. [<SourceLink file="health/tracker.go" lines="333-358" />]
 25. **`ErrEndpointServerSideException` HTTP status code is not exposed as a Prometheus label.** When an upstream returns an HTTP 5xx that does not match a known pattern, eRPC wraps it in `ErrEndpointServerSideException` and echoes the upstream's status code back to the caller via `ErrorStatusCode()`. The raw numeric code surfaces in `erpc_upstream_request_errors_total{error="ErrEndpointServerSideException"}` in compact mode (no code number) or in the full message in verbose mode, but no label carries it. For debugging, use OTel traces: `SetTraceSpanError` attaches `attribute.String("error.code", stdErr.CodeChain())` and the serialised `StandardError` JSON to the span — though `originalStatusCode` is a private field and is not in the JSON output. The only way to retrieve the exact upstream HTTP status is from structured logs (logged at DEBUG level before wrapping). [<SourceLink file="common/errors.go" lines="1951-1979" />]
+26. **A `when` condition on a label the family does not carry never holds.** The rule is skipped for that family. `Init` warns only when an *exact* subject names the family (`label rules conditioned on "<label>" never apply`); under a prefix subject the rule silently applies only to the families that carry the label. (<SourceLink file="telemetry/policy.go" />)
+27. **A `when` rule that changes no series' decision does nothing.** `user: keep` with a `when` but nothing dropping `user` keeps `user` on every series, the unbounded outcome `when` exists to avoid. `Init` warns for exactly named families (`when rules on "<label>" change nothing, every series keeps it regardless`); add the unconditional drop the `when` keep is meant to override. (<SourceLink file="telemetry/policy.go" />)
 
 ---
 
@@ -331,6 +354,7 @@ All metric names carry the `erpc_` prefix. Full definitions: <SourceLink file="t
 | `erpc_network_timeout_fired_total` | counter | project, network, category, finality, scope | Timeout policy killed a request. `scope` ∈ `"network"`, `"upstream"`. Suppressed when retry-exhausted error wins. |
 | `erpc_network_retry_attempt_total` | counter | project, network, category, reason, finality | Network-scope retry. `reason` ∈ `"empty_result"`, `"pending_tx"`, `"retryable_error"`, `"block_unavailable"`, `"missing_data"`. |
 | `erpc_network_request_duration_seconds` | LabeledHistogram | project, network, vendor, upstream, category, finality, user | End-to-end network request duration. `vendor`/`upstream` as in `erpc_network_successful_request_total`; `"<error>"` on failure. |
+| `erpc_network_answer_duration_seconds` | LabeledHistogram | project, network, vendor, upstream, category, finality, user | Duration of the one upstream try that answered a successful request, from its send to its response, with the same label values as `erpc_network_request_duration_seconds`. Excludes earlier failed tries and retry waits. Not observed for answers no upstream sent now: cache hits, local and static answers, multiplexed followers (they share the leader's try, which the leader already counts). Keep `user` on a few `category`/`network` values with `labels[].when`. [<SourceLink file="erpc/projects.go" />] |
 | `erpc_network_data_unavailable_wait_seconds` | LabeledHistogram | project, network, category, reason, finality | Wall-clock catch-up delay before data-not-yet-available retry. Buckets: 0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64 s. |
 | `erpc_network_timeout_duration_seconds` | LabeledHistogram | project, network, category, finality | Computed dynamic timeout per request. Buckets: 0.05, 0.1, 0.3, 0.5, 1, 3, 5, 10, 30 s. |
 
@@ -552,7 +576,7 @@ One chain tracker per network follows the canonical chain from source headers an
 
 | Bucket set | Values | Applies to |
 |---|---|---|
-| `DefaultHistogramBuckets` (overridable via `metrics.histogramBuckets`) | 0.05, 0.5, 5, 30 s | `upstream_request_duration_seconds`, `network_request_duration_seconds`, `consensus_duration_seconds`, all 5 cache duration histograms (8 total) |
+| `DefaultHistogramBuckets` (overridable via `metrics.histogramBuckets`) | 0.05, 0.5, 5, 30 s | `upstream_request_duration_seconds`, `network_request_duration_seconds`, `network_answer_duration_seconds`, `consensus_duration_seconds`, all 5 cache duration histograms (9 total) |
 | `EvmGetLogsRangeHistogramBuckets` | 1, 10, 100, 500, 1000, 5000, 10000, 30000 blocks | `network_evm_get_logs_range_requested`, `network_evm_trace_filter_range_requested` |
 | `CatchUpWaitHistogramBuckets` | 0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64 s | `network_data_unavailable_wait_seconds` |
 | hedge delay (hard-coded) | 0.01, 0.03, 0.05, 0.2, 0.3, 0.5, 0.7, 1, 3 s | `network_hedge_delay_seconds` (dormant) |

@@ -1,0 +1,118 @@
+name: PR AI Metadata
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-ai-metadata:
+    name: Require AI Usage Metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40 # v2.20.1
+        with:
+          egress-policy: audit
+
+      - name: Validate Model, Harness, and Thinking level
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user?.login ?? "";
+
+            const ALLOWED_BOTS = new Set([
+              "dependabot[bot]",
+              "renovate[bot]",
+            ]);
+            if (ALLOWED_BOTS.has(author)) {
+              core.info(`Skipping AI metadata check for allowed bot: ${author}`);
+              return;
+            }
+
+            // Strip HTML comments and fenced code blocks so template hints
+            // or example snippets don't falsely satisfy required fields.
+            const rawBody = (pr.body ?? "").replace(/\r\n?/g, "\n");
+            const body = rawBody
+              .replace(/<!--[\s\S]*?-->/g, "")
+              .replace(/^```[\s\S]*?^```[ \t]*$/gm, "");
+
+            function extractField(text, labelPattern) {
+              const re = new RegExp(
+                `^[ \\t]*(?:[-*]\\s*)?(?:\\*\\*)?(?:${labelPattern})(?:\\*\\*)?\\s*:(?:\\*\\*)?[ \\t]*(.*)$`,
+                "im"
+              );
+              const match = text.match(re);
+              if (!match) return null;
+              return match[1]
+                .trim()
+                .replace(/^[*_`]+|[*_`]+$/g, "")
+                .trim();
+            }
+
+            const PLACEHOLDER_RE =
+              /^(tbd|todo|placeholder|fill me|xxx|\?+|-+|\.+|<.*>|\[.*\])$/i;
+            const HUMAN_ONLY_RE =
+              /^(none|human|human-only|no ai)(\s*\(.*\))?$/i;
+            const NONE_OR_NA_RE = /^(none|n\/a)(\s*\(.*\))?$/i;
+            const NA_RE = /^n\/a(\s*\(.*\))?$/i;
+
+            const model = extractField(body, "Model");
+            const harness = extractField(body, "Harness(?:\\s*\\/\\s*skills)?");
+            const thinking = extractField(body, "Thinking(?:\\s+level)?");
+
+            const errors = [];
+
+            if (!model || PLACEHOLDER_RE.test(model) || NA_RE.test(model)) {
+              errors.push(
+                "`Model` is missing or invalid (specify the model(s) used, or `None (human-only)`)."
+              );
+            }
+
+            const isHumanOnly = Boolean(model && HUMAN_ONLY_RE.test(model));
+
+            if (!harness || PLACEHOLDER_RE.test(harness)) {
+              errors.push(
+                "`Harness / skills` is missing or invalid (e.g. `Claude Code`, `Codex`, `Cursor`, `T3 Code`, `Web UI`, or `None` for human-only PRs)."
+              );
+            } else if (!isHumanOnly && NONE_OR_NA_RE.test(harness)) {
+              errors.push(
+                "`Harness / skills` cannot be `None` or `N/A` when an AI model is specified (use `Web UI` or `API` if no coding harness was used)."
+              );
+            }
+
+            if (!thinking || PLACEHOLDER_RE.test(thinking)) {
+              errors.push(
+                "`Thinking level` is missing or invalid (e.g. `none`, `off`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`)."
+              );
+            } else if (!isHumanOnly && NA_RE.test(thinking)) {
+              errors.push(
+                "`Thinking level` cannot be `N/A` when an AI model is specified (use `none` or `off` if thinking/reasoning was disabled)."
+              );
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(
+                [
+                  "PR description is missing required AI assistance metadata:",
+                  ...errors.map((e) => `- ${e}`),
+                  "",
+                  "Add an `## AI assistance` section to the PR description (for human-only PRs, set all three to `None`):",
+                  "- **Model:** <model name(s) or None (human-only)>",
+                  "- **Harness / skills:** <harness name(s) or None>",
+                  "- **Thinking level:** <e.g. none, low, medium, high, max, auto>",
+                ].join("\n")
+              );
+              return;
+            }
+
+            core.info(
+              `AI metadata validated — Model: "${model}" | Harness / skills: "${harness}" | Thinking level: "${thinking}"`
+            );
