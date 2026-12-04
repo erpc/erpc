@@ -128,6 +128,47 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 		assert.Equal(t, "0x08c379a0", r.Error.Data)
 		assert.Equal(t, `{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"execution reverted","data":"0x08c379a0"}}`, covJsonrpcWrite(t, r))
 	})
+
+	t.Run("blank bytes before the object", func(t *testing.T) {
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.ParseFromStream(nil, strings.NewReader(" \t\r\n{\"id\":1,\"result\":\"0x1\"}"), 0))
+		assert.Equal(t, `"0x1"`, r.GetResultString())
+	})
+
+	t.Run("invalid escape anywhere is a parse error", func(t *testing.T) {
+		for _, body := range []string{
+			`{"id":1,"result":"\q"}`,
+			`{"id":1,"result":["\u12"]}`,
+			`{"id":1,"error":{"code":1,"message":"\x00"}}`,
+			`{"id":1,"result":"0x1","extra":"\q"}`,
+		} {
+			r := &JsonRpcResponse{}
+			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
+		}
+	})
+
+	t.Run("member lookup edge cases", func(t *testing.T) {
+		for _, tc := range []struct{ body, id, result string }{
+			{`{"id":1,"result":"0x1","result":"0x2"}`, "1", `"0x1"`},
+			{`{"id":1,"id":2,"result":"0x1"}`, "1", `"0x1"`},
+			{`{"id":1,"Result":"0x1"}`, "1", ""},
+			{`{"id":1,"res\u0075lt":"0x1"}`, "1", `"0x1"`},
+			{`{"id":1,"result":"\\\u0041"}`, "1", `"\\\u0041"`},
+			{`{"id":1}`, "1", ""},
+		} {
+			r := &JsonRpcResponse{}
+			require.NoError(t, r.ParseFromStream(nil, strings.NewReader(tc.body), 0), tc.body)
+			assert.Equal(t, tc.id, string(r.idBytes), tc.body)
+			assert.Equal(t, tc.result, r.GetResultString(), tc.body)
+		}
+		for _, body := range []string{``, ` `, `{`, `{"id":1`, `null`, `[{"id":1,"result":"0x1"}]`, `{"id":1,"result":"0x1"} x`} {
+			r := &JsonRpcResponse{}
+			assert.LessOrEqual(t, invalidJSONObjectAt([]byte(body)), len(body), body)
+			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
+		}
+		assert.Contains(t, jsonSyntaxError([]byte("{"), 100).Error(), "at index 1 near")
+		assert.Contains(t, jsonSyntaxError([]byte("{"), -100).Error(), "at index 0 near")
+	})
 }
 
 func TestCovJsonrpc_ParseError_Shapes(t *testing.T) {

@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,10 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 	const largeSize = 1 * 1024 * 1024 // well above
 
 	type expected struct {
-		resultB []byte
+		resultB  []byte
+		errMsg   string
+		parseErr error
+		errText  string
 	}
 
 	parsed := make([]*JsonRpcResponse, numResponses)
@@ -52,21 +56,32 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 		contentRune := byte('a' + (i % 26))
 		body := bytes.Repeat([]byte{contentRune}, size)
 
-		// Build a JSON-RPC envelope: {"jsonrpc":"2.0","id":N,"result":"<body>"}
-		// using a string so the bytes are JSON-quoted (no need to escape since
-		// our content alphabet is all letters).
-		envelope := []byte(fmt.Sprintf(
-			`{"jsonrpc":"2.0","id":%d,"result":%q}`,
-			i, string(body),
-		))
+		// Results, error objects and unparseable bodies, so every member
+		// and the parse error are checked after the pool reuses buffers.
+		var envelope []byte
+		switch i % 4 {
+		case 1:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":%q}}`, i, string(body)))
+		case 2:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%q} %c`, i, string(body), contentRune))
+		default:
+			envelope = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%q}`, i, string(body)))
+		}
 
 		r := &JsonRpcResponse{}
 		err := r.ParseFromStream(nil, bytes.NewReader(envelope), len(envelope))
-		require.NoErrorf(t, err, "response %d failed to parse", i)
-
 		parsed[i] = r
-		want[i] = expected{
-			resultB: append([]byte(nil), body...),
+		switch i % 4 {
+		case 1:
+			require.NoErrorf(t, err, "response %d failed to parse", i)
+			require.NotNilf(t, r.Error, "response %d has no error", i)
+			want[i] = expected{errMsg: string(body)}
+		case 2:
+			require.Errorf(t, err, "response %d parsed trailing junk", i)
+			want[i] = expected{parseErr: err, errText: err.Error()}
+		default:
+			require.NoErrorf(t, err, "response %d failed to parse", i)
+			want[i] = expected{resultB: append([]byte(nil), body...)}
 		}
 	}
 
@@ -74,6 +89,15 @@ func TestParseFromStream_BufferPoolSafety(t *testing.T) {
 	// their original content. If the buffer-pool safety guarantee was broken,
 	// some r.result would now reflect a later response's content.
 	for i, r := range parsed {
+		switch i % 4 {
+		case 1:
+			assert.Equalf(t, want[i].errMsg, r.Error.Message, "response %d error message corrupted", i)
+			assert.EqualValuesf(t, i, r.ID(), "response %d id corrupted", i)
+			continue
+		case 2:
+			assert.Equalf(t, want[i].errText, want[i].parseErr.Error(), "response %d parse error corrupted", i)
+			continue
+		}
 		gotResult := r.GetResultBytes()
 
 		// r.result is the JSON-encoded result, which for our envelope is the
@@ -145,41 +169,45 @@ func TestParseFromStream_ConcurrentBufferPoolSafety(t *testing.T) {
 	}
 }
 
-// TestParseFromStream_LargeResultZeroCopy verifies the zero-copy path is
-// actually taken for large responses, by counting allocations.
-//
-// Pre-fix: every parse allocated at least 2× the result size (std-lib
-// RawMessage copy + explicit resultCopy). Post-fix for large bodies: the
-// big allocation is the buffer itself (driven by io.Copy), and r.result
-// references into it without an extra copy.
-//
-// We assert the parse allocates strictly less than 1 MiB total when given
-// a 1 MiB result body — proving the >1 MiB result-bytes copy was eliminated.
-func TestParseFromStream_LargeResultZeroCopy(t *testing.T) {
-	const resultSize = 1024 * 1024 // 1 MiB
-	body := strings.Repeat("Y", resultSize)
-	envelope := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, body))
-	envelopeLen := len(envelope)
-
-	parse := func() {
-		r := &JsonRpcResponse{}
-		if err := r.ParseFromStream(nil, bytes.NewReader(envelope), envelopeLen); err != nil {
-			t.Fatal(err)
+// A large result must cost about one copy of the body, whatever its shape.
+// An eth_getLogs result is an array of small objects; decoding the envelope
+// into a struct used to allocate 9-13x the body on arm64 while it skipped
+// that array, so one large response could exhaust a pod's memory.
+func TestParseFromStream_LargeResultMemory(t *testing.T) {
+	maxRatio := 1.5
+	if raceEnabled {
+		// -race doubles util.ReadAll's allocation (~2.01x vs 1.01x), so relax
+		// the bound instead of skipping — CI still catches an extra body copy.
+		maxRatio = 2.5
+	}
+	const logs = 20_000
+	var b bytes.Buffer
+	b.WriteString(`{"jsonrpc":"2.0","id":1,"result":[`)
+	for i := range logs {
+		if i > 0 {
+			b.WriteByte(',')
 		}
-		// Touch the result so the compiler can't optimize anything away.
-		_ = len(r.GetResultBytes())
+		fmt.Fprintf(&b, `{"address":"0x%040x","topics":["0x%064x","0x%064x"],"data":"0x%0128x","blockNumber":"0x%x","logIndex":"0x%x","removed":false}`, i, i, i+1, i, 1000+i, i)
 	}
+	b.WriteString(`]}`)
+	envelope := b.Bytes()
 
-	// Warm up to avoid measuring init paths.
-	for i := 0; i < 5; i++ {
-		parse()
+	parse := func() *JsonRpcResponse {
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.ParseFromStream(nil, bytes.NewReader(envelope), len(envelope)))
+		return r
 	}
+	parse() // warm-up: first-use init allocates
 
-	avgBytes := testing.AllocsPerRun(20, parse)
-	// Pre-fix this would have been very high — a fresh ~1 MiB allocation
-	// for resultCopy on every call, plus internal Sonic alloc. Post-fix
-	// the result-bytes are zero-copied.
-	t.Logf("AllocsPerRun=%v for 1 MiB result", avgBytes)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := parse()
+	runtime.ReadMemStats(&after)
+
+	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(envelope))
+	t.Logf("parse of a %d-byte body allocated %.3fx the body", len(envelope), ratio)
+	assert.Less(t, ratio, maxRatio)
+	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
 }
 
 func peek(b []byte, n int) string {

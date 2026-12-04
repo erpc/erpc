@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/bytedance/sonic"
 	"github.com/bytedance/sonic/ast"
+	"github.com/bytedance/sonic/encoder"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -296,21 +296,16 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		return err
 	}
 
-	// Use sonic.NoCopyRawMessage instead of std json.RawMessage so the
-	// unmarshaler skips the std-lib `*m = append((*m)[0:0], data...)` copy
-	// and just stores a slice into `data` (= buf.Bytes()). We then choose
-	// per-field whether to copy out so the buffer can be released, or hold
-	// the slice and keep the buffer alive (large-result fast path).
+	// Members are located in place instead of unmarshalled into a struct:
+	// sonic's struct decoder on arm64 (optdec) allocates 9-13x the body while
+	// it skips a large result (amd64: 2x), enough for one big eth_getLogs
+	// response to exhaust memory.
+	// The searcher does not reject malformed bytes outside the member it
+	// returns, so the whole document is validated first.
 	//
-	// ID and Error stay copy-on-parse because they're small (typically
-	// <100 bytes) — the copy is essentially free, and stashing them as
-	// slices into the buffer would prevent the pool reuse for every
-	// response, large or small.
-	var temp struct {
-		ID     json.RawMessage        `json:"id"`
-		Result sonic.NoCopyRawMessage `json:"result"`
-		Error  json.RawMessage        `json:"error"`
-	}
+	// ID and Error are copied because they are small, and a slice into the
+	// buffer would keep every buffer out of the pool.
+	src := util.B2Str(data)
 
 	// Whether to release the buffer back to sync.Pool when this function
 	// returns. We default to true and flip it off only when we keep a
@@ -324,8 +319,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		}
 	}()
 
-	// Use Sonic's Unmarshal which works directly with bytes
-	if err := SonicCfg.Unmarshal(data, &temp); err != nil {
+	if pos := invalidJSONObjectAt(data); pos >= 0 {
 		// Parse error: copy data before stashing it for diagnostics so the
 		// buffer can return to the pool. Exceptional path, not hot.
 		dataCopy := make([]byte, len(data))
@@ -333,19 +327,29 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		r.resultMu.Lock()
 		r.result = dataCopy
 		r.resultMu.Unlock()
+		return jsonSyntaxError(data, pos)
+	}
+	idRaw, err := rawJSONMember(src, "id")
+	if err != nil {
+		return err
+	}
+	resultRaw, err := rawJSONMember(src, "result")
+	if err != nil {
+		return err
+	}
+	errorRaw, err := rawJSONMember(src, "error")
+	if err != nil {
 		return err
 	}
 
-	if len(temp.ID) > 0 {
-		idCopy := make([]byte, len(temp.ID))
-		copy(idCopy, temp.ID)
+	if len(idRaw) > 0 {
 		r.idMu.Lock()
-		r.idBytes = idCopy
+		r.idBytes = []byte(idRaw)
 		r.idMu.Unlock()
 	}
 
-	if len(temp.Result) > 0 {
-		if len(temp.Result) > largeResultZeroCopyThreshold {
+	if len(resultRaw) > 0 {
+		if len(resultRaw) > largeResultZeroCopyThreshold {
 			// Large result: zero-copy. r.result becomes a slice into the
 			// buffer's backing array. We MUST NOT return the buffer to the
 			// pool because a future BorrowBuf caller would Reset() and
@@ -356,25 +360,19 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 			// buffer anyway (cap > 256 KiB), so this is purely deferring
 			// when the underlying byte array gets GC'd.
 			r.resultMu.Lock()
-			r.result = []byte(temp.Result)
+			r.result = util.S2Bytes(resultRaw)
 			r.resultMu.Unlock()
 			keepBuffer = true
 		} else {
 			// Small result: copy so the buffer can return to the pool now.
-			// Single fresh allocation — vs the previous code's two copies
-			// (one inside std-lib RawMessage.UnmarshalJSON, one explicit
-			// resultCopy). NoCopyRawMessage on `temp.Result` skipped the
-			// first; the explicit copy here is the only one that runs.
-			resultCopy := make([]byte, len(temp.Result))
-			copy(resultCopy, temp.Result)
 			r.resultMu.Lock()
-			r.result = resultCopy
+			r.result = []byte(resultRaw)
 			r.resultMu.Unlock()
 		}
 	}
 
-	if len(temp.Error) > 0 {
-		if err := r.ParseError(string(temp.Error)); err != nil {
+	if len(errorRaw) > 0 {
+		if err := r.ParseError(strings.Clone(errorRaw)); err != nil {
 			return err
 		}
 	}
@@ -387,6 +385,79 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 	}
 
 	return nil
+}
+
+// invalidJSONObjectAt returns the index of the first byte that keeps data
+// from being one JSON object, or -1 when it is one.
+func invalidJSONObjectAt(data []byte) int {
+	ok, pos := encoder.Valid(data)
+	if !ok {
+		return min(max(pos, 0), len(data))
+	}
+	// sonic's compat Valid (go1.27+, other arches) reports pos 0 on success,
+	// so locate the first non-blank byte here.
+	if pos := len(data) - len(bytes.TrimLeft(data, " \t\r\n")); data[pos] != '{' {
+		return pos
+	}
+	return invalidJSONEscapeAt(data)
+}
+
+// invalidJSONEscapeAt finds escapes that encoder.Valid lets through (`\q`,
+// `\u12`), or returns -1. data MUST pass encoder.Valid, so every backslash is
+// inside a string.
+func invalidJSONEscapeAt(data []byte) int {
+	for i := 0; ; {
+		j := bytes.IndexByte(data[i:], '\\')
+		if j < 0 {
+			return -1
+		}
+		i += j + 1
+		if i >= len(data) {
+			return i - 1
+		}
+		switch data[i] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			i++
+		case 'u':
+			if i+5 > len(data) {
+				return i
+			}
+			for _, c := range data[i+1 : i+5] {
+				if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+					return i
+				}
+			}
+			i += 5
+		default:
+			return i
+		}
+	}
+}
+
+// jsonSyntaxError quotes the body around pos: a text/HTML error page from an
+// upstream is only diagnosable from its words.
+func jsonSyntaxError(data []byte, pos int) error {
+	pos = min(max(pos, 0), len(data))
+	return fmt.Errorf("invalid JSON object at index %d near %q", pos, data[max(pos-32, 0):min(pos+32, len(data))])
+}
+
+// rawJSONMember returns the raw bytes of a top-level member of an already
+// validated JSON object as a substring of src, or "" when it is absent.
+// src may alias a pooled buffer, so an error never keeps a reference to it.
+func rawJSONMember(src, key string) (string, error) {
+	s := ast.NewSearcher(src)
+	s.ValidateJSON = false
+	n, err := s.GetByPath(key)
+	if err == ast.ErrNotExist {
+		return "", nil
+	}
+	if err == nil {
+		var raw string
+		if raw, err = n.Raw(); err == nil {
+			return raw, nil
+		}
+	}
+	return "", fmt.Errorf("cannot read json-rpc member %q: %s", key, err.Error())
 }
 
 func (r *JsonRpcResponse) SetResultWriter(w util.ByteWriter) {
