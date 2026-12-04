@@ -447,7 +447,9 @@ func (e *SvmStatePoller) refreshed(at time.Time) {
 // upstream. It also reads the peer's slot reports from the store, as a store
 // can watch them later than a debounce. An instance's first poll runs
 // whatever a peer did, so the instance gets its own first answer; with no
-// claim of its own, its outcome stays its own.
+// claim of its own, its outcome stays its own. Each store exchange of the
+// turn waits at most turnWait: a slow store costs the turn, never the
+// poll's pace.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
@@ -460,7 +462,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	peerPolled := d > 0 && last > 0 && !e.shredInsertSlotShared.IsStale(d)
 	var claim int64
 	if !peerPolled {
-		turn := e.sharedState.TakeTurn(ctx, e.turnKey, d)
+		tctx, cancel := context.WithTimeout(ctx, turnWait(d))
+		defer cancel()
+		turn := e.sharedState.TakeTurn(tctx, e.turnKey, d)
 		if !turn.Taken && last > 0 {
 			if turn.Known {
 				e.consecutiveDeadPolls = turn.FailedInARow
@@ -471,9 +475,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			// read this instance's wake holds would wait W for them. The
 			// shred-insert slot first: once fresh it skips polls on the
 			// peer's (peerPolled), and the peer published its views before it.
-			e.shredInsertSlotShared.Pull(ctx)
-			e.latestSlotShared.Pull(ctx)
-			e.finalizedSlotShared.Pull(ctx)
+			e.shredInsertSlotShared.Pull(tctx)
+			e.latestSlotShared.Pull(tctx)
+			e.finalizedSlotShared.Pull(tctx)
 			return nil
 		}
 		claim = turn.Claim
@@ -588,9 +592,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		// answered, and recorded so.
 		e.consecutiveDeadPolls = 0
 	case skipSlots || anyAnswered:
-		e.consecutiveDeadPolls = e.endTurn(claim, false)
+		e.consecutiveDeadPolls = e.endTurn(claim, false, d)
 	case anyDead:
-		e.consecutiveDeadPolls = e.endTurn(claim, true)
+		e.consecutiveDeadPolls = e.endTurn(claim, true, d)
 	}
 	e.healthy.Store(e.consecutiveDeadPolls < deadPollsBeforeUnhealthy)
 
@@ -651,13 +655,21 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	return nil
 }
 
+// turnWait bounds each store exchange of a poll's turn (TakeTurn and its
+// reads of the peer's reports, EndTurn) at a quarter of the debounce d, so
+// the two exchanges of a poll add at most half a debounce to it. A slower
+// store answers as a failed one: the poll goes on without the turn.
+func turnWait(d time.Duration) time.Duration { return d / 4 }
+
 // endTurn records whether this poll found the upstream dead in its turn
 // record and returns the dead polls in a row that every instance counts.
-// Without a claim, or with the record out of reach, it counts from what
-// this instance last knew.
-func (e *SvmStatePoller) endTurn(claim int64, dead bool) int {
+// Without a claim, or with the record out of reach within turnWait(d), it
+// counts from what this instance last knew.
+func (e *SvmStatePoller) endTurn(claim int64, dead bool, d time.Duration) int {
 	// Not the poll's context: a dead poll can spend all of it.
-	if n, ok := e.sharedState.EndTurn(e.appCtx, e.turnKey, claim, dead); ok {
+	ctx, cancel := context.WithTimeout(e.appCtx, turnWait(d))
+	defer cancel()
+	if n, ok := e.sharedState.EndTurn(ctx, e.turnKey, claim, dead); ok {
 		return n
 	}
 	if dead {

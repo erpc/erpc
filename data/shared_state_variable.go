@@ -810,7 +810,7 @@ func (c *counterInt64) startRefresh(ctx context.Context, executeNewValueFn func(
 	}
 
 	resultCh := make(chan refreshResult, 1)
-	if !c.registry.refreshes.Go(func() {
+	if !c.registry.background.Go(func() {
 		fnCtx, fnCancel := context.WithTimeout(c.registry.appCtx, fnTimeout)
 		defer fnCancel()
 
@@ -958,7 +958,7 @@ func (c *counterInt64) applyRefreshResult(initialVal int64, r refreshResult) (in
 // continueAsyncRefresh applies the refresh's result when it lands, then
 // closes done, which c.refreshing holds until then. Caller holds updateMu.
 func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTimeout time.Duration, done chan struct{}) {
-	if !c.registry.refreshes.Go(func() {
+	if !c.registry.background.Go(func() {
 		defer func() {
 			c.updateMu.Lock()
 			if c.refreshing == done {

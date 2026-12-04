@@ -55,9 +55,9 @@ type SharedStateRegistry interface {
 	// turn never lands after a newer turn's success. ok is false when claim
 	// is 0 or the record was not read or not stored.
 	EndTurn(ctx context.Context, key string, claim int64, failed bool) (failedInARow int, ok bool)
-	// Wait waits, once appCtx ended, until no counter refresh runs (each
-	// runs its caller's fetch, at most its fallback timeout); none starts
-	// after.
+	// Wait waits, once appCtx ended, until no background work runs: a
+	// counter refresh (its caller's fetch, at most its fallback timeout) or
+	// a turn's unlock (one store call); none starts after.
 	Wait()
 }
 
@@ -73,11 +73,16 @@ type sharedStateRegistry struct {
 	lockMaxWait     time.Duration
 	updateMaxWait   time.Duration
 	initializer     *util.Initializer
-	refreshes       util.Goroutines
+	// background runs the store calls no caller waits for.
+	background util.Goroutines
+	// unlocking holds, per turn key, a channel that closes once this
+	// instance's background unlock of the key ends: its next lock of the
+	// key waits for it, so its own release never holds that lock off.
+	unlocking sync.Map // map[string]chan struct{}
 }
 
 func (r *sharedStateRegistry) Wait() {
-	r.refreshes.Wait()
+	r.background.Wait()
 }
 
 func NewSharedStateRegistry(
@@ -269,7 +274,17 @@ func (r *sharedStateRegistry) EndTurn(ctx context.Context, key string, claim int
 // lockTurn takes the lock of the turns at fkey, waiting at most lockMaxWait
 // for another holder, and returns where its holder reads and writes the turn
 // record. Each try is a round trip of up to fallbackTimeout, as for a counter.
+// unlock releases the lock in the background, also a round trip of up to
+// fallbackTimeout: the turn's caller never waits for it, and a lock whose
+// release fails expires after its ttl.
 func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (store lockedStore, unlock func(), err error) {
+	if prev, ok := r.unlocking.Load(fkey); ok {
+		select {
+		case <-prev.(chan struct{}):
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
 	lockCtx, cancel := context.WithTimeout(ctx, r.lockMaxWait+r.fallbackTimeout)
 	lock, err := r.connector.Lock(lockCtx, fkey, r.lockTtl, r.lockMaxWait)
 	cancel()
@@ -277,10 +292,19 @@ func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (store 
 		return nil, nil, err
 	}
 	return storeUnder(lock, r.connector), func() {
-		unlockCtx, cancel := context.WithTimeout(r.appCtx, r.lockTtl)
-		defer cancel()
-		if err := lock.Unlock(unlockCtx); err != nil {
-			r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to unlock turn; it expires after its ttl")
+		done := make(chan struct{})
+		r.unlocking.Store(fkey, done)
+		if !r.background.Go(func() {
+			defer close(done)
+			unlockCtx, cancel := context.WithTimeout(r.appCtx, r.fallbackTimeout)
+			defer cancel()
+			if err := lock.Unlock(unlockCtx); err != nil {
+				r.logger.Debug().Err(err).Str("key", fkey).Msg("failed to unlock turn; it expires after its ttl")
+			}
+			r.unlocking.CompareAndDelete(fkey, done)
+		}) {
+			r.unlocking.CompareAndDelete(fkey, done)
+			close(done)
 		}
 	}, nil
 }
