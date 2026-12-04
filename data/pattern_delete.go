@@ -159,9 +159,13 @@ func PurgeConnectors(ctx context.Context, policies []*CachePolicy, scope common.
 		lockKey := "cache-purge/" + scope.NetworkId
 		var held DistributedLock
 		if holdPurgeDistributedLock(inner) {
-			if lock, err := conn.Lock(ctx, lockKey, cachePurgeLockTTL, cachePurgeLockTTL); err == nil && lock != nil && !lock.IsNil() {
+			// ctx is the whole request's; a hanging backend must not spend it all on
+			// a best-effort lock before the other connectors purge.
+			lockCtx, lockCancel := context.WithTimeout(ctx, cachePurgeLockTTL)
+			if lock, err := conn.Lock(lockCtx, lockKey, cachePurgeLockTTL, cachePurgeLockTTL); err == nil && lock != nil && !lock.IsNil() {
 				held = lock
 			}
+			lockCancel()
 		}
 
 		deleter, ok := inner.(PatternDeleter)

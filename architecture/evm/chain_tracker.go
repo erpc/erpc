@@ -1015,8 +1015,6 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	}
 	if near {
 		t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
-	} else {
-		t.fetcher.sawFar(h.number, now)
 	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {

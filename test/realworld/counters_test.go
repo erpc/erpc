@@ -235,7 +235,9 @@ func n6() spec {
 				s.violate(s.name, "pod-%d: process %d is now %d: it restarted", pod+1, pids[pod], pid)
 			}
 			s.logf("pod-%d goroutines: healthy %.0f, after every stage %.0f", pod+1, g0[pod], g1[pod])
-			if g0[pod] <= 0 || g1[pod] > g0[pod]+n6GoroutineSlack {
+			if g0[pod] <= 0 || g1[pod] <= 0 {
+				s.violate(s.name, "pod-%d: goroutine scrape failed (healthy %.0f, after every stage %.0f)", pod+1, g0[pod], g1[pod])
+			} else if g1[pod] > g0[pod]+n6GoroutineSlack {
 				s.violate(s.name, "pod-%d: %.0f goroutines after every stage, %.0f healthy (bound +%d): a leak", pod+1, g1[pod], g0[pod], n6GoroutineSlack)
 			}
 		}

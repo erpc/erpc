@@ -200,6 +200,33 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("a held lock is retried for wait, on the same connection", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "contended", 5*time.Second, 0)
+		require.NoError(t, err)
+		defer func() { _ = lock.Unlock(ctx) }()
+
+		dials, cmds := c.client.Load().PoolStats().Misses, s.CommandCount()
+		start := time.Now()
+		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "lock already taken")
+		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
+		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
+		assert.Equal(t, dials, c.client.Load().PoolStats().Misses, "contention must not redial")
+		// Up to 7 tries; miniredis counts each script call and its SET and GET.
+		assert.LessOrEqual(t, s.CommandCount()-cmds, 7*3, "one lock script call per try, nothing to undo")
+	})
+
+	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {
+		// go-redis itself retries READONLY and LOADING; a plain ERR it does not.
+		s.SetError("ERR injected failure")
+		defer s.SetError("")
+		start := time.Now()
+		_, err := c.Lock(ctx, "erroring", 5*time.Second, 5*time.Second)
+		require.ErrorContains(t, err, "injected failure")
+		assert.Less(t, time.Since(start), 200*time.Millisecond, "no lock retry after a non-contention error")
+	})
+
 	t.Run("unlocking an expired lock reports an error", func(t *testing.T) {
 		lock, err := c.Lock(ctx, "expires", time.Second, 0)
 		require.NoError(t, err)
@@ -250,8 +277,8 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
 		malformed := rejectedTotal(rejectMalformed)
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, "garbage").Err())
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, "garbage").Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
 		valid := CounterInt64State{Value: 7, UpdatedAt: 300}
 		require.NoError(t, c.PublishCounterInt64(ctx, key, valid))
 		select {
@@ -420,9 +447,9 @@ func TestRedisConnector_MarkConnectionLost(t *testing.T) {
 	assert.Error(t, c.checkReady())
 
 	// The retry finds the existing client healthy and keeps it.
-	client := c.client
+	client := c.client.Load()
 	require.Eventually(t, func() bool { return c.initializer.State() == util.StateReady }, 20*time.Second, 50*time.Millisecond)
-	assert.Same(t, client, c.client, "a healthy client must be reused, not replaced")
+	assert.Same(t, client, c.client.Load(), "a healthy client must be reused, not replaced")
 
 	(&RedisConnector{}).markConnectionAsLostIfNecessary(errors.New("connection refused")) // nil initializer is a no-op
 }
@@ -433,7 +460,6 @@ func TestRedisConnector_NotReadyEntryPoints(t *testing.T) {
 	cases := map[string]*RedisConnector{
 		"nil initializer": {logger: &lg},
 		"no client":       {logger: &lg, initializer: readyInitializer(t)},
-		"no redsync":      {logger: &lg, initializer: readyInitializer(t), client: redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

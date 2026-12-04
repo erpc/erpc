@@ -264,8 +264,9 @@ type EvmStatePoller interface {
 	// latest, zero before any: the Ask half of EvidenceAt.
 	LatestAskAt() time.Time
 	// NextPollAt is when the upstream's next health poll is due, zero
-	// while none runs: the head fetcher spends a voter's turn before it,
-	// so the poll's latest part fetches nothing (spec §6.8 turns).
+	// while none runs or while pushes meet its latest part: the head
+	// fetcher spends a voter's turn before it, so the poll's latest part
+	// fetches nothing (spec §6.8 turns).
 	NextPollAt() time.Time
 	// HeadBackingOff reports whether the upstream's head fetches back off
 	// after node failures in a row, or answers in a row that brought a
