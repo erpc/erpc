@@ -213,7 +213,8 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
 		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
 		assert.Equal(t, dials, c.client.Load().PoolStats().Misses, "contention must not redial")
-		assert.LessOrEqual(t, s.CommandCount()-cmds, 7, "one SET NX per try, nothing to undo")
+		// Up to 7 tries; miniredis counts each script call and its SET and GET.
+		assert.LessOrEqual(t, s.CommandCount()-cmds, 7*3, "one lock script call per try, nothing to undo")
 	})
 
 	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {

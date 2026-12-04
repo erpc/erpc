@@ -487,15 +487,17 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 
 	r.logger.Debug().Str("key", lockKey).Dur("ttl", ttl).Dur("wait", wait).Dur("retryInterval", retryInterval).Msg("attempting to acquire distributed lock")
 
-	// One SET NX per try, each bounded by setTimeout: a held lock costs one
-	// round trip and nothing to undo. One client, so no quorum to reach.
+	// One idempotent SET NX per try, each bounded by setTimeout: a held lock
+	// costs one round trip and nothing to undo; a go-redis retry of a try
+	// whose reply was lost finds our own token and holds the lock. One client,
+	// so no quorum to reach.
 	token := rand.Text()
 	giveUp := time.Now().Add(wait)
 	for {
 		tryCtx, tryCancel := context.WithTimeout(ctx, r.setTimeout)
-		ok, err := r.client.Load().SetNX(tryCtx, redisLockKey(lockKey), token, ttl).Result()
+		got, err := redisLockScript.Run(tryCtx, r.client.Load(), []string{redisLockKey(lockKey)}, token, ttl.Milliseconds()).Int64()
 		tryCancel()
-		if err == nil && ok {
+		if err == nil && got == 1 {
 			break
 		}
 		taken := err == nil
@@ -508,6 +510,12 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 				case <-ctx.Done():
 				}
 			}
+		} else {
+			// The server may have set the key before the reply was lost; release
+			// it off the caller's clock, by token, so it never waits out ttl.
+			go func() {
+				_ = (&redisLock{connector: r, key: lockKey, token: token}).Unlock(context.WithoutCancel(ctx))
+			}()
 		}
 		common.SetTraceSpanError(span, err)
 		if ctx.Err() != nil {
@@ -535,6 +543,18 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 func redisLockKey(lockKey string) string {
 	return "lock:" + lockKey
 }
+
+// redisLockScript sets the lock to this holder's token unless another holder
+// has it: 1 when the key holds the token, 0 when it holds another.
+var redisLockScript = redis.NewScript(`
+if redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2], "NX") then
+	return 1
+end
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return 1
+end
+return 0
+`)
 
 // WatchCounterInt64 watches a counter in Redis. Returns a channel of updates and a cleanup function.
 // Callers of this method are responsible to re-try the operation if "values" channel is closed.
