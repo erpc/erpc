@@ -463,8 +463,8 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	var claim int64
 	if !peerPolled {
 		tctx, cancel := context.WithTimeout(ctx, turnWait(d))
-		defer cancel()
 		turn := e.sharedState.TakeTurn(tctx, e.turnKey, d)
+		cancel()
 		if !turn.Taken && last > 0 {
 			if turn.Known {
 				e.consecutiveDeadPolls = turn.FailedInARow
@@ -475,9 +475,12 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			// read this instance's wake holds would wait W for them. The
 			// shred-insert slot first: once fresh it skips polls on the
 			// peer's (peerPolled), and the peer published its views before it.
-			e.shredInsertSlotShared.Pull(tctx)
-			e.latestSlotShared.Pull(tctx)
-			e.finalizedSlotShared.Pull(tctx)
+			// A wait of their own: a peer's held turn lock spends the turn's.
+			pctx, pcancel := context.WithTimeout(ctx, turnWait(d))
+			defer pcancel()
+			e.shredInsertSlotShared.Pull(pctx)
+			e.latestSlotShared.Pull(pctx)
+			e.finalizedSlotShared.Pull(pctx)
 			return nil
 		}
 		claim = turn.Claim

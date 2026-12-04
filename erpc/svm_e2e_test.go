@@ -1162,7 +1162,8 @@ func setupTestSvmNetworkFromConfig(t *testing.T, ctx context.Context, networkCon
 // client ends, and no wait on a wake while a busy peer keeps the view due.
 // Redis pushes a peer's report at once; DynamoDB's watch reads it every 5 s,
 // longer than W, so there a pod that skips its poll on a peer's turn reads
-// the peer's slots from the store.
+// the peer's slots from the store, a turn lock held past the turn's wait
+// included.
 func TestSvm_PollDemand_QuietWakeTwoPods(t *testing.T) {
 	t.Run("redis", func(t *testing.T) {
 		redis, err := miniredis.Run()
@@ -1190,6 +1191,10 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 		atOnce = tick / 8
 		// rpc1's processed slot lands this long after its probe is sent.
 		slotDelay = 300 * time.Millisecond
+		// The store's lock wait outlasts a turn's wait, a quarter of the
+		// debounce, as at the defaults, where both are 100 ms: a turn lock
+		// held past it spends the turn's whole wait.
+		lockWait = debounce
 	)
 	// W: a read the wake holds waits at most this long (networks.go).
 	w := health.FreshnessWindow(tick)
@@ -1343,8 +1348,8 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 
 	booted := time.Now()
 	pods := []svmPod{
-		startSvmPod(t, store(), "pod-1", project()),
-		startSvmPod(t, store(), "pod-2", project()),
+		startSvmPod(t, store(), lockWait, "pod-1", project()),
+		startSvmPod(t, store(), lockWait, "pod-2", project()),
 	}
 	pod1, pod2 := pods[0].url, pods[1].url
 
@@ -1492,6 +1497,48 @@ func testSvmPollDemandTwoPods(t *testing.T, store func() *common.ConnectorConfig
 		require.Contains(t, getBalance([]string{pod1, pod2}[i%2]), `"value":42`)
 		time.Sleep(100 * time.Millisecond)
 	}
+
+	// 8. A turn lock held past the turn's wait, as a peer's slow store
+	// exchange holds it, costs a pod its poll turn, never the peer's
+	// slots: the pod reads them with a wait of its own. Pod-1 wakes and
+	// polls rpc1; with rpc1's turn lock held, pod-2's wake neither polls
+	// nor waits past its turn's two store exchanges, half a debounce.
+	// DynamoDB's watch is slower than W, so there only that read brings
+	// pod-1's slots.
+	time.Sleep(cooldown + 2*tick + debounce + w)
+	sent = time.Now()
+	require.Contains(t, getBalance(pod1), `"value":42`)
+	require.Len(t, pollsSince(sent), 1, "pod-1's wake polls rpc1")
+	release := holdTurnLock(t, store(), pods[0], "rpc1")
+	sent = time.Now()
+	require.Contains(t, getBalance(pod2), `"value":42`)
+	tookHeld := time.Since(sent)
+	require.Empty(t, pollsSince(sent), "pod-2 polled rpc1 while its turn lock was held")
+	require.Less(t, tookHeld, debounce/2, "pod-2's read waited past its turn's two store exchanges")
+	release()
+}
+
+// holdTurnLock takes upstream id's poll turn lock
+// (SharedStateRegistry.TakeTurn) in connector's store, as a third holder
+// would, until the returned func lets it go.
+func holdTurnLock(t *testing.T, connector *common.ConnectorConfig, pod svmPod, id string) func() {
+	t.Helper()
+	prj, err := pod.erpc.GetProject("test_project")
+	require.NoError(t, err)
+	var key string
+	for _, up := range prj.upstreamsRegistry.GetAllUpstreams() {
+		if up.Id() == id {
+			key = "svm-pods/svm/pollTurn/" + common.UniqueUpstreamKey(up)
+		}
+	}
+	require.NotEmpty(t, key, "no upstream %s", id)
+	ssrCfg := &common.SharedStateConfig{ClusterKey: "svm-pods", Connector: connector}
+	require.NoError(t, ssrCfg.SetDefaults("svm-pods"))
+	c, err := data.NewConnector(t.Context(), &log.Logger, ssrCfg.Connector)
+	require.NoError(t, err)
+	lock, err := c.Lock(t.Context(), key, time.Minute, time.Second)
+	require.NoError(t, err)
+	return func() { require.NoError(t, lock.Unlock(context.Background())) }
 }
 
 // TestSvm_RestartOnOldSharedSlots restarts a pod on the slot reports the
@@ -1529,7 +1576,7 @@ func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
 	// 1. The previous pod polls the upstream at slot 1000 and stores its
 	// shred-insert slot, then stops.
 	util.SetupMocksForSvmStatePoller(host, stored, stored-10)
-	previous := startSvmPod(t, redisStore(redis.Addr()), "pod-1", project())
+	previous := startSvmPod(t, redisStore(redis.Addr()), 0, "pod-1", project())
 	require.Eventually(t, func() bool {
 		for _, k := range redis.Keys() {
 			if v, err := redis.Get(k); err == nil && strings.Contains(k, "svm/maxShredInsertSlot/") && strings.Contains(v, fmt.Sprintf(`"v":%d`, stored)) {
@@ -1558,7 +1605,7 @@ func TestSvm_RestartOnOldSharedSlots(t *testing.T) {
 	getBlock := svmCountedMock(host, "getBlock", 0, 200,
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"blockhash":"b","previousBlockhash":"a","parentSlot":%d,"transactions":[]}}`, asked-1))
 	util.SetupMocksForSvmStatePoller(host, asked, asked-10)
-	pod := startSvmPod(t, redisStore(redis.Addr()), "pod-2", project())
+	pod := startSvmPod(t, redisStore(redis.Addr()), 0, "pod-2", project())
 	prj, err := pod.erpc.GetProject("test_project")
 	require.NoError(t, err)
 	ups := prj.upstreamsRegistry.GetNetworkUpstreams(context.Background(), util.SvmNetworkId("", "mainnet-beta"))
@@ -1652,8 +1699,8 @@ func startDynamoLocal(t *testing.T) string {
 }
 
 // startSvmPod boots the pod name: it serves project over HTTP and shares state
-// through connector.
-func startSvmPod(t *testing.T, connector *common.ConnectorConfig, name string, project *common.ProjectConfig) svmPod {
+// through connector, whose lock waits lockMaxWait, or the default when 0.
+func startSvmPod(t *testing.T, connector *common.ConnectorConfig, lockMaxWait time.Duration, name string, project *common.ProjectConfig) svmPod {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Setenv("INSTANCE_ID", name)
@@ -1663,7 +1710,7 @@ func startSvmPod(t *testing.T, connector *common.ConnectorConfig, name string, p
 		RateLimiters: &common.RateLimiterConfig{},
 	}
 	require.NoError(t, cfg.SetDefaults(nil))
-	ssrCfg := &common.SharedStateConfig{ClusterKey: "svm-pods", Connector: connector}
+	ssrCfg := &common.SharedStateConfig{ClusterKey: "svm-pods", Connector: connector, LockMaxWait: common.Duration(lockMaxWait)}
 	require.NoError(t, ssrCfg.SetDefaults("svm-pods"))
 	logger := log.Logger
 	ssr, err := data.NewSharedStateRegistry(ctx, &logger, ssrCfg)

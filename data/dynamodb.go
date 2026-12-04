@@ -671,6 +671,11 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 				lockKey:   lockKey,
 			}, nil
 		}
+		// An attempt the caller's context cut ends the call as a cut wait
+		// does: on contention when an earlier attempt found the lock held.
+		if ctx.Err() != nil {
+			return nil, ctxDone("lock acquisition cancelled or timed out during an attempt")
+		}
 
 		// A held lock, or a store asking to slow down (throttling, a transient
 		// server error), is retried until wait: the SDK retries nothing at the
