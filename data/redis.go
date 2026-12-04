@@ -489,8 +489,9 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 
 	// One idempotent SET NX per try, each bounded by setTimeout: a held lock
 	// costs one round trip and nothing to undo; a go-redis retry of a try
-	// whose reply was lost finds our own token and holds the lock. One client,
-	// so no quorum to reach.
+	// whose reply was lost finds our own token and holds the lock. A try that
+	// errors after the server set the key leaves it to expire at ttl. One
+	// client, so no quorum to reach.
 	token := rand.Text()
 	giveUp := time.Now().Add(wait)
 	for {
@@ -510,12 +511,6 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 				case <-ctx.Done():
 				}
 			}
-		} else {
-			// The server may have set the key before the reply was lost; release
-			// it off the caller's clock, by token, so it never waits out ttl.
-			go func() {
-				_ = (&redisLock{connector: r, key: lockKey, token: token}).Unlock(context.WithoutCancel(ctx))
-			}()
 		}
 		common.SetTraceSpanError(span, err)
 		if ctx.Err() != nil {
