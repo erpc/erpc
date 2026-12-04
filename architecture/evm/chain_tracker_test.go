@@ -860,6 +860,16 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Empty(t, out(f))
 			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 100*time.Millisecond, "the next tick is a period on")
 		}},
+		{"a pushed top sight holds the ticks until the next push is overdue", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			f.saw(11, time.Now().Add(-time.Second), time.Now().Add(-time.Second), HeaderStreamed)
+			c.runFetcher()
+			assert.Empty(t, out(f), "1 s after a push on 1 s blocks: the next push is not overdue (bt + max(bt/4, 2 RTT) = 1.3 s)")
+			f.sights[len(f.sights)-1].at = time.Now().Add(-1400 * time.Millisecond)
+			f.nextAt = time.Time{}
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "an overdue push: the loop fills the silence")
+		}},
 		{"a tick fetches one voter, and nothing until the next tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
@@ -932,7 +942,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				defer close(done)
 				c.endFresh()
 				c.fetcher.reset()
-				c.fetcher.saw(10, time.Now(), time.Now(), false)
+				c.fetcher.saw(10, time.Now(), time.Now(), HeaderPolled)
 				tc.run(t, c, &c.fetcher)
 			}})
 			<-done

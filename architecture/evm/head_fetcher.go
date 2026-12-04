@@ -55,10 +55,10 @@ func (c *headFetcher) reset() {
 }
 
 // saw records the first local sight of number at at, its evidence taken
-// at from; cached: the cache's poll brought it. Each open fetch answer
-// below number is decided (answered).
-func (c *headFetcher) saw(number uint64, at, from time.Time, cached bool) {
-	if cached {
+// at from, come via. Each open fetch answer below number is decided
+// (answered).
+func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
+	if via == HeaderCached {
 		if number > c.top() && !c.cacheFed() {
 			// The cache sights blocks before any vendor holds them: a bound
 			// taken against a vendor's own first sight reads its lag as 0.
@@ -71,7 +71,7 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, cached bool) {
 	if number <= c.top() {
 		return
 	}
-	c.sights = appendSight(c.sights, headSight{number: number, at: at, from: from})
+	c.sights = appendSight(c.sights, headSight{number: number, at: at, from: from, pushed: via.pushed()})
 	for id, v := range c.ups {
 		if v.open && v.asked < number {
 			v.open = false
@@ -144,9 +144,9 @@ func (c *headFetcher) sampleRTT(id string, rtt time.Duration) {
 	v.samples++
 }
 
-// period is the loop's tick, max(bt/2, the lowest round trip measured):
-// one or two fetches per block, never more than one per round trip.
-func (c *headFetcher) period(bt time.Duration) time.Duration {
+// bestRTT is the lowest voter round trip measured, fetchUnknownRTT before
+// any.
+func (c *headFetcher) bestRTT() time.Duration {
 	best := time.Duration(0)
 	for _, v := range c.ups {
 		if v.samples > 0 && (best == 0 || v.rtt < best) {
@@ -154,9 +154,26 @@ func (c *headFetcher) period(bt time.Duration) time.Duration {
 		}
 	}
 	if best == 0 {
-		best = fetchUnknownRTT
+		return fetchUnknownRTT
 	}
-	return max(bt/2, best)
+	return best
+}
+
+// period is the loop's tick, max(bt/2, bestRTT): one or two fetches per
+// block, never more than one per round trip.
+func (c *headFetcher) period(bt time.Duration) time.Duration {
+	return max(bt/2, c.bestRTT())
+}
+
+// quiet is how old the top sight must be before a tick fetches: the
+// period p after a fetched one; after a pushed one (a push, the cache's
+// poll) until the next push is overdue, bt + max(bt/4, 2 bestRTT): pushes
+// lead, the loop fills only their silence.
+func (c *headFetcher) quiet(p, bt time.Duration) time.Duration {
+	if n := len(c.sights); n > 0 && c.sights[n-1].pushed {
+		return bt + max(bt/4, 2*c.bestRTT())
+	}
+	return p
 }
 
 // fetchDue is when the tracker must run the loop again: its next tick, or
@@ -272,9 +289,10 @@ func (t *ChainTracker) runFetcher() {
 	if now.Before(c.nextAt) {
 		return
 	}
-	p := max(c.period(t.BlockTime()), pace)
+	bt := t.BlockTime()
+	p := max(c.period(bt), pace)
 	c.nextAt = now.Add(p)
-	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < p {
+	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) {
 		return
 	}
 	if cand, ok := c.next(t.fetchCandidates(), now); ok {

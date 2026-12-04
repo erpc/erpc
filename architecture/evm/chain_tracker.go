@@ -1005,7 +1005,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		t.observeDelays(msg, h)
 	}
 	if near {
-		t.fetcher.saw(h.number, now, from, msg.via == HeaderCached)
+		t.fetcher.saw(h.number, now, from, msg.via)
 	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {

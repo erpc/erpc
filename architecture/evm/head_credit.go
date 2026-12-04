@@ -12,12 +12,14 @@ import (
 const creditFit = 8
 
 // headSight is the first local sight of a number: when it reached this
-// instance (at) and when its evidence was taken (from: a fetch's send, a
-// push's receipt).
+// instance (at), when its evidence was taken (from: a fetch's send, a
+// push's receipt), and whether a push or the cache's poll, not a fetch,
+// brought it.
 type headSight struct {
 	number uint64
 	at     time.Time
 	from   time.Time
+	pushed bool
 }
 
 // appendSight appends s to sights, keeping the newest creditFit.
