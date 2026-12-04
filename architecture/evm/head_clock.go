@@ -854,7 +854,7 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if edge != nil && c.edgeDone {
-		t.woke.Store(false)
+		t.woke.Store(0)
 		close(*edge)
 		t.edge.Store(nil)
 		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
@@ -1643,17 +1643,19 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // edge's fetch moves the view for the next read (§7), except on the edge
 // a wake opened (Woke): a quiet spell left the view as old as the spell,
 // so a head number waits for the fetch like a tag (§6.8 poll demand). A
-// wake that met a running clock has nothing to wait for. A wake opens the
+// wake that met a running clock has nothing to wait for, nor one whose
+// view a vote taken after it reached (published). A wake opens the
 // edge whatever the last read: a quiet spell fetched nothing, so a read
-// within readDemand before it is no running clock. Only a read that saw the
-// wake ends it, so a read that began before the wake never drops it. The
-// read is marked after its edge opens: a read that finds the mark finds the
-// edge too, so it never takes an edge still opening for a running clock and
-// ends the wake before that edge's head comes.
+// within readDemand before it is no running clock. Of the reads, only one
+// that saw the wake ends it, so a read that began before the wake never
+// drops it. The read is marked after its edge opens: a read that finds the
+// mark finds the edge too, so it never takes an edge still opening for a
+// running clock and ends the wake before that edge's head comes.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Load()
-	woke := t.woke.Load()
+	wokeAt := t.woke.Load()
+	woke := wokeAt != 0
 	edge := t.edge.Load()
 	opened := false
 	if edge == nil && (woke || prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
@@ -1669,7 +1671,7 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	}
 	if woke {
 		if edge == nil {
-			t.woke.Store(false)
+			t.woke.CompareAndSwap(wokeAt, 0)
 		} else {
 			number = false
 		}

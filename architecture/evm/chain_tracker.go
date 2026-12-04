@@ -179,9 +179,11 @@ type ChainTracker struct {
 	// idle W answered.
 	latestReadAt atomic.Int64
 	edge         atomic.Pointer[chan struct{}]
-	// woke is set at a wake that ended the network's quiet spell (Woke):
-	// until the edge it meets closes, a head number read waits on it too.
-	woke atomic.Bool
+	// woke is when a wake ended the network's quiet spell (Woke), in unix
+	// nanoseconds; 0 when no wake stands. Until the edge it meets closes,
+	// or a vote taken after it reaches the view (published), a head number
+	// read waits on that edge too.
+	woke atomic.Int64
 	// readAhead is the highest block a read waits for above the view
 	// (ReadAhead), so many reads of one block send the clock one message;
 	// readAheadAt when such a read last came, unix nanoseconds, 0 once the
@@ -1072,6 +1074,17 @@ func (t *ChainTracker) promote() {
 // alive reports whether n is still held.
 func (t *ChainTracker) alive(n *node) bool {
 	return n != nil && t.nodes[n.h.hash] == n
+}
+
+// votedSince reports whether a vote taken after at holds block number or a
+// block above it.
+func (t *ChainTracker) votedSince(number uint64, at time.Time) bool {
+	for u, nd := range t.votes {
+		if t.alive(nd) && nd.h.number >= number && t.voteAt[u].After(at) {
+			return true
+		}
+	}
+	return false
 }
 
 // head is the highest pin, nil while nothing is pinned.
@@ -2665,6 +2678,11 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		if seen := t.clock.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
 			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen).Seconds())
 		}
+	}
+	// A vote taken after the wake that reaches the view shows the view is
+	// no longer the one the quiet spell left: the wake ends (Woke).
+	if at := t.woke.Load(); at != 0 && h != nil && t.votedSince(h.number, time.Unix(0, at)) {
+		t.woke.CompareAndSwap(at, 0)
 	}
 	t.sampleView(s)
 	if t.selector != "" {
@@ -4897,10 +4915,11 @@ func Woke(n common.Network) {
 	if nt == nil {
 		return
 	}
+	now := time.Now().UnixNano()
 	nt.mu.Lock()
 	defer nt.mu.Unlock()
 	for _, t := range nt.groups {
-		t.woke.Store(true)
+		t.woke.Store(now)
 	}
 }
 

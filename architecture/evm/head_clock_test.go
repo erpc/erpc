@@ -437,7 +437,7 @@ func newEdgeNet(t *testing.T) *edgeNet {
 func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	const answer = 300 * time.Millisecond
 	n := newEdgeNet(t)
-	n.c.woke.Store(true)
+	n.c.woke.Store(time.Now().UnixNano())
 	pause := make(chan struct{})
 	n.pause.Store(&pause)
 	time.AfterFunc(answer, func() { close(n.answer) })
@@ -461,20 +461,20 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 		assert.GreaterOrEqual(t, d, answer, "head number read %d served the view the quiet spell left", i)
 	}
 	assert.Equal(t, uint64(10), n.c.state.Load().viewHead().number, "the view the reads serve")
-	assert.False(t, n.c.woke.Load(), "the edge's close ends the wake")
+	assert.Zero(t, n.c.woke.Load(), "the edge's close ends the wake")
 
 	// A wake within readDemand of the last read, as a cooldown shorter than
 	// 2 W gives: the quiet spell fetched nothing, so the recent read is no
 	// running clock, and the head number waits for the edge all the same.
 	soon := newEdgeNet(t)
 	soon.c.latestReadAt.Store(time.Now().UnixNano())
-	soon.c.woke.Store(true)
+	soon.c.woke.Store(time.Now().UnixNano())
 	time.AfterFunc(answer, func() { close(soon.answer) })
 	start = time.Now()
 	soon.c.LatestRead(t.Context(), true)
 	assert.GreaterOrEqual(t, time.Since(start), answer, "a head number read right after a wake served the view the quiet spell left")
 	assert.Equal(t, uint64(10), soon.c.state.Load().viewHead().number, "the view the read serves")
-	assert.False(t, soon.c.woke.Load(), "the edge's close ends the wake")
+	assert.Zero(t, soon.c.woke.Load(), "the edge's close ends the wake")
 
 	// A lane the waking request makes after the wake: its seed is the view
 	// the quiet spell left, so its first head number read waits for its
@@ -494,5 +494,20 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	g.LatestRead(t.Context(), true)
 	assert.GreaterOrEqual(t, time.Since(start), answer, "a new lane's head number read after a wake served the view the quiet spell left")
 	assert.Equal(t, uint64(10), g.state.Load().viewHead().number, "the view the lane's read serves")
-	assert.False(t, g.woke.Load(), "the lane's edge close ends its wake")
+	assert.Zero(t, g.woke.Load(), "the lane's edge close ends its wake")
+
+	// A vote taken after the wake that reaches the view ends the wake: the
+	// view is no longer the one the quiet spell left, so a head number
+	// answers from it at once, with no edge to wait for.
+	moved := newEdgeNet(t)
+	moved.c.woke.Store(time.Now().Add(-time.Second).UnixNano())
+	h, err := parseChainHeader(testHeader(6, testHash("c", 6), testHash("c", 5)))
+	require.NoError(t, err)
+	moved.c.observeSource("node-a", h, time.Now(), HeaderPolled)
+	moved.c.Sync(t.Context())
+	require.Equal(t, uint64(6), moved.c.state.Load().viewHead().number, "the vote moved the view")
+	assert.Zero(t, moved.c.woke.Load(), "a vote taken after the wake ends it")
+	start = time.Now()
+	moved.c.LatestRead(t.Context(), true)
+	assert.Less(t, time.Since(start), answer, "a head number read after the view moved answers at once")
 }
