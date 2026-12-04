@@ -387,6 +387,11 @@ var p23ProdUps = []freshUp{
 func p23(sh p23Shape) spec {
 	sp := freshSpec(sh.name, 1, sh.ups, chainsim.Config{BlockTime: sh.bt, MintJitter: sh.jitter, ThinBloom: sh.thin}, sh.faults, func(s *scenario) { p23Body(s, sh) })
 	sp.pods, sp.oldPods = 1, nil
+	// The default policy's sticky primary keeps its startup pick while the
+	// vendors' latencies sit inside its hysteresis; a vendor-b primary sent
+	// by-hash reads ahead of the view to a node lacking the block, 2 extra
+	// eth_getLogs asks per read on either image, whatever the gate asks.
+	sp.network = map[string]interface{}{"selectionPolicy": rankFirst("http-a")}
 	if !sh.off {
 		sp.checks = []string{integrity.GetLogsEmptyGate}
 	}
