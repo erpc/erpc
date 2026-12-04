@@ -963,14 +963,30 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				}
 				c.publishCredit()
 			}
-			observe(700 * time.Millisecond)
-			observe(600 * time.Millisecond)
-			assert.Len(t, f.ups["b"].bounds, 4, "a request's held answer at or past the held wait adds no bound: it waited for that wait (P21-celo)")
+			for range 4 {
+				observe(600 * time.Millisecond)
+			}
+			for range 4 {
+				f.bound("b", 900*time.Millisecond, true)
+			}
+			c.publishCredit()
+			at, _ = c.HeldAt("b", 10, false)
+			assert.Equal(t, from.Add(600*time.Millisecond), at, "requests held at the wait keep it against the ticks' late bounds (P21-celo: 334 ms rose to 888 ms)")
 			observe(550 * time.Millisecond)
 			at, _ = c.HeldAt("b", 10, false)
 			assert.Equal(t, from.Add(550*time.Millisecond), at, "one sent before the wait lowers it")
 			_, ok = c.HeldAt("c", 10, false)
 			assert.False(t, ok, "no bound held a block")
+		}},
+		{"the cache's first poll clears the hold bounds, once", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			f.bound("b", 0, true)
+			f.saw(11, time.Now(), time.Now(), HeaderCached)
+			assert.Empty(t, f.ups["b"].bounds, "bounds against b's own first sight read its lag as 0")
+			f.bound("b", 120*time.Millisecond, true)
+			f.saw(12, time.Now(), time.Now(), HeaderPolled)
+			f.saw(13, time.Now(), time.Now(), HeaderPolled)
+			f.saw(14, time.Now(), time.Now(), HeaderCached)
+			assert.Len(t, f.ups["b"].bounds, 1, "the cache taking the lead back after a missed poll keeps them (P21-celo: a 0.97 s wait from the one bound after)")
 		}},
 		{"a fresh read fetches q voters and ends on the view, its answers or W", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()

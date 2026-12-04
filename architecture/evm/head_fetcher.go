@@ -30,10 +30,8 @@ type headFetcher struct {
 	// which its explicit statePollerDebounce floors (eligible); proofAt
 	// the send of its last proof fetch (prove).
 	lastFetch, proofAt map[string]time.Time
-	// cachedTo is the highest number the cache's poll brought, first or
-	// not: the lane is cache-fed while it reaches the top's parent
-	// (cacheFed).
-	cachedTo uint64
+	// cached is whether the cache's poll brought a block since reset.
+	cached bool
 	// fetchedAt is the send of the newest fetched answer of any voter,
 	// the loop's, a health poll's or a client read's (answered): a tick
 	// within P of it fetches nothing.
@@ -64,15 +62,17 @@ func (c *headFetcher) reset() {
 // at from, come via. Each open fetch answer below number is decided
 // (answered).
 func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
-	if via == HeaderCached {
-		if number > c.top() && !c.cacheFed() {
-			// The cache sights blocks before any vendor holds them: a bound
-			// taken against a vendor's own first sight reads its lag as 0.
-			for _, v := range c.ups {
-				v.bounds = nil
-			}
+	if via == HeaderCached && !c.cached {
+		// The cache sights blocks before any vendor holds them: a bound
+		// taken against a vendor's own first sight reads its lag as 0. Once
+		// only: cleared again each time the cache took the lead back after
+		// a poll that missed a block, a vendor's bounds restarted from the
+		// one taken next, a late tick's 0.97 s, its held wait for blocks
+		// on (§19 P21-celo: 17 clears in 5 minutes, eth_call p90 428 ms).
+		c.cached = true
+		for _, v := range c.ups {
+			v.bounds = nil
 		}
-		c.cachedTo = max(c.cachedTo, number)
 	}
 	if number <= c.top() {
 		return
@@ -92,12 +92,6 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
 	}
 }
 
-// cacheFed reports whether the cache's poll feeds the lane: it brought
-// the top block or its parent.
-func (c *headFetcher) cacheFed() bool {
-	return c.cachedTo > 0 && c.cachedTo+1 >= c.top()
-}
-
 // rewindFetcher drops the sights above number (apply): the view's head
 // after the pins moved down (a rewind, a chain restarted lower), or the
 // window above it at the first pins, over a voter's head far ahead
@@ -111,7 +105,6 @@ func (t *ChainTracker) rewindFetcher(number uint64) {
 		return
 	}
 	c.sights = slices.DeleteFunc(c.sights, func(s headSight) bool { return s.number > number })
-	c.cachedTo = min(c.cachedTo, number)
 }
 
 // top is the highest number sighted, 0 before any.
