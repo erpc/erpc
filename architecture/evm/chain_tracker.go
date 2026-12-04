@@ -971,14 +971,17 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		}
 		nd = t.hold(h)
 	}
-	// The fetcher's sights: the first local sight of each new number, on
-	// any channel. A pushing voter that reports often (within a block)
-	// and newly reaches a number another channel brought first lags by the
-	// gap; a fetch lags as headFetcher.answered says. A header more than
-	// the window above the pins is no block of the lane's chain until the
-	// pins reach it: one voter's head far ahead (§19 U12), taken as a
-	// sight, stood as the highest block a voter likely holds (LikelyHeld)
-	// and stopped every lower sight.
+	// The fetcher's sights: the first local sight of each new number, by
+	// any voter's channel. A pushing voter that reports often (within a
+	// block) and newly reaches a number another channel brought first lags
+	// by the gap; a fetch lags as headFetcher.answered says. A client's or
+	// integrity's answer is no vote: as a sight it moved the top while the
+	// view stood, so a proof of that block fetched nothing and the ticks
+	// held off a period. A header more than the window above the pins is
+	// no block of the lane's chain until the pins reach it: one voter's
+	// head far ahead (§19 U12), taken as a sight, stood as the highest
+	// block a voter likely holds (LikelyHeld) and stopped every lower
+	// sight.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {
@@ -1004,7 +1007,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
-	if near {
+	if near && msg.vote == voteSource {
 		t.fetcher.saw(h.number, now, from, msg.via)
 	}
 	if msg.vote != voteSource {
@@ -1124,9 +1127,11 @@ type HashVoters struct {
 	// selection order: a tie's settle Asks them after the voters.
 	Others []string
 	// Hash are the hash voters: voters whose hash age is at most W. Need
-	// is q.Of(len(Hash)).
-	Hash []string
-	Need int
+	// is q.Of(len(Hash)); Quorum is q.Of(len(Voters)), how many voters a
+	// fresh read fetches: after an idle spell the hash votes have aged.
+	Hash   []string
+	Need   int
+	Quorum int
 	// Holders is the q-th highest block the lane's number voters hold by
 	// their shared counters or this instance's answers from them (spec
 	// §6.5 Firm); 0 while unknown.
@@ -1157,7 +1162,7 @@ func (t *ChainTracker) readVoters() {
 	if !ok {
 		// Without intake the vendors are unknown: no vote alone is evidence
 		// enough for PinFresh, which then needs a settle.
-		t.voters = HashVoters{Need: 1, all: true}
+		t.voters = HashVoters{Need: 1, Quorum: 1, all: true}
 		return
 	}
 	old := t.voters.Hash

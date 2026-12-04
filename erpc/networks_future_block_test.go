@@ -1796,8 +1796,8 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		})
 	}
 	proof, proofUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
-		{id: "hp1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "hp2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "hp1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "hp2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
 	})
 	proof.sources.start(ctx)
 	for _, u := range proofUps {
@@ -1884,8 +1884,8 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		})
 	}
 	own, ownUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
-		{id: "hq2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "hq9", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour, endpoint: "http://" + bdsHost},
+		{id: "hq2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "hq9", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour, endpoint: "http://" + bdsHost},
 	})
 	own.sources.start(ctx)
 	for _, u := range ownUps {
@@ -1939,9 +1939,10 @@ func sampleBlockTime(t *testing.T, network *Network) {
 // moment later. The read's Head is 101: ended by the first answer alone,
 // the read took the view from before, 100. At q = 1 the read fetches ih1
 // alone, which holds its answer: the loop's next tick fetches ih2, which
-// brings 101 within the read's W. On a halted chain ia1 answers the same
-// head at once while ia2 hangs: ia1's 1 h statePollerDebounce keeps the
-// ticks off it, so the read ends at W with the view and ia1 is asked once.
+// brings 101 within the read's W. On a halted chain ia2 hangs while ia1's
+// 1 h statePollerDebounce, which its bootstrap fetch started, keeps every
+// loop fetch off it (#790), so the read ends at W with the view and ia1 is
+// never asked.
 func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -2028,8 +2029,8 @@ func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 			})
 	}
 	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
-		{id: "ie1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "ie2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ie1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "ie2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
 	})
 	network.sources.start(ctx)
 	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
@@ -2042,8 +2043,8 @@ func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 	assert.Equal(t, int64(101), h.Latest, "the read waits for the fresh fetch that brought the head, not the first that failed")
 
 	lone, _ := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
-		{id: "ih1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "ih2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ih1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "ih2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
 	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(1)})
 	lone.sources.start(ctx)
 	require.Equal(t, int64(100), servedHead(lone, ctx).Latest)
@@ -2055,7 +2056,7 @@ func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 
 	halt, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "ia1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "ia2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ia2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
 	})
 	halt.sources.start(ctx)
 	require.Equal(t, int64(100), servedHead(halt, ctx).Latest)
@@ -2065,5 +2066,5 @@ func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 	h = halt.EvmHead(ctx, req)
 	asked := fastAsked.Load()
 	assert.Equal(t, int64(100), h.Latest)
-	assert.LessOrEqual(t, asked, int64(1), "a debounced voter that answered the fresh read is not asked again while another hangs")
+	assert.Zero(t, asked, "a voter within its explicit debounce of its last fetch, any caller's, is not asked")
 }

@@ -308,9 +308,11 @@ func (e *EvmStatePoller) Wait() {
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
 // part is met by any local fetch sent within its pace (latestPace). A
-// latest part met by evidence taken at at runs again at at plus the pace,
-// alone: a fetch sent just after a pass met the next pass too, and the
-// upstream's report then aged up to two paces (§19 U12).
+// latest part met by evidence taken at at runs again at at plus the pace
+// (the Ask's, at least its cadence), alone, at once when the pass ended
+// past that: a fetch sent just after a pass met the next pass too, and
+// the upstream's report then aged up to two paces (§19 U12); a pass whose
+// finalized or syncing part outlasted the slack waited an interval more.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -331,8 +333,8 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 			at = e.pollLatestPass(pace)
 		}
 		next := interval
-		if d := time.Until(at.Add(pace)); !at.IsZero() && d > 0 {
-			next = d
+		if !at.IsZero() {
+			next = max(time.Until(at.Add(max(pace, e.pollCadence()))), 0)
 		}
 		latest.Reset(next)
 	}
@@ -347,8 +349,10 @@ type loopNote struct {
 }
 
 // LoopRuns notes that a lane's head loop rotates over the upstream until
-// until, one fetch of each voter per rotation (latestPace). The note that
-// runs longest stands.
+// until, one fetch of each voter per rotation (latestPace). A running
+// note with a tighter rotation stands: the faster lane visits the
+// upstream sooner, and a slow or paced lane's longer note held its polls
+// a looser rotation back.
 func (e *EvmStatePoller) LoopRuns(rotation time.Duration, until time.Time) {
 	if e.IsObjectNull() {
 		return
@@ -356,7 +360,7 @@ func (e *EvmStatePoller) LoopRuns(rotation time.Duration, until time.Time) {
 	n := &loopNote{until: until, rotation: rotation}
 	for {
 		cur := e.loopNote.Load()
-		if cur != nil && cur.until.After(until) || e.loopNote.CompareAndSwap(cur, n) {
+		if cur != nil && time.Now().Before(cur.until) && cur.rotation < rotation || e.loopNote.CompareAndSwap(cur, n) {
 			return
 		}
 	}

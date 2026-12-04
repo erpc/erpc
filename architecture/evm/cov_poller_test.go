@@ -942,6 +942,30 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval after the fetch that met the pass")
 	})
 
+	t.Run("a met poll whose other parts outlast its pace fetches latest at once", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-slow", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			switch {
+			case method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest":
+				latest.Add(1)
+			case method == "eth_syncing":
+				time.Sleep(150 * time.Millisecond)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval = 300 * time.Millisecond
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		// The pass at 300 ms is met by the fetch at 30 ms, due again at 330
+		// ms; its syncing part ends it at 450 ms, past that.
+		time.Sleep(time.Until(start.Add(interval + interval*5/6)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched when the pass ended, not an interval later")
+	})
+
 	t.Run("while a head loop rotates over the upstream a met poll waits a rotation more", func(t *testing.T) {
 		var latest atomic.Int64
 		blocks := covPollerBlocks(42, 1)
@@ -962,6 +986,11 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(1), latest.Load(), "the loop's next visit may still meet the poll")
 		time.Sleep(time.Until(start.Add(interval + rotation + interval/2)))
 		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval and a rotation after the fetch that met the pass")
+
+		// Another lane's loop over the upstream: the tighter rotation
+		// stands, whichever note runs longer.
+		p.LoopRuns(50*time.Millisecond, time.Now().Add(time.Minute))
+		assert.Equal(t, interval+50*time.Millisecond, p.latestPace(interval, time.Now()), "a slow lane's long note never holds a fast lane's poll")
 	})
 
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {

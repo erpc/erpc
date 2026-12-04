@@ -26,10 +26,10 @@ type headFetcher struct {
 	// taken is, per voter, the At of the last answer the loop took from
 	// it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
-	// lastFetch is, per voter, the send of the loop's last fetch of it,
-	// which its explicit statePollerDebounce floors (eligible); proofAt
-	// the send of its last proof fetch (prove).
-	lastFetch, proofAt map[string]time.Time
+	// proofAt is, per voter, the send of its last proof fetch; proved the
+	// highest block a proof fetch went for (prove).
+	proofAt map[string]time.Time
+	proved  uint64
 	// cached is whether the cache's poll brought a block since reset.
 	cached bool
 	// fetchedAt is the send of the newest fetched answer of any voter,
@@ -54,8 +54,7 @@ type fetchAsk struct {
 }
 
 func (c *headFetcher) reset() {
-	*c = headFetcher{ups: make(map[string]*fetchVoter), taken: make(map[string]time.Time),
-		lastFetch: make(map[string]time.Time), proofAt: make(map[string]time.Time)}
+	*c = headFetcher{ups: make(map[string]*fetchVoter), taken: make(map[string]time.Time), proofAt: make(map[string]time.Time)}
 }
 
 // saw records the first local sight of number at at, its evidence taken
@@ -101,6 +100,7 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
 // stalled until the chain climbed past them.
 func (t *ChainTracker) rewindFetcher(number uint64) {
 	c := &t.fetcher
+	c.proved = min(c.proved, number)
 	if c.top() <= number {
 		return
 	}
@@ -241,13 +241,14 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 }
 
 // eligible reports whether the loop may fetch cand now: no fetch of the
-// loop's out to it, and its explicit statePollerDebounce passed since the
-// last (#790).
+// loop's out to it, and its explicit statePollerDebounce passed since its
+// last fetch of latest, any caller's (#790): a health poll's, a client
+// read's or another lane's too.
 func (c *headFetcher) eligible(cand fetchCandidate, now time.Time) bool {
 	if v := c.ups[cand.id]; v != nil && v.out != nil {
 		return false
 	}
-	return cand.debounce <= 0 || !now.Before(c.lastFetch[cand.id].Add(cand.debounce))
+	return cand.debounce <= 0 || !now.Before(cand.poller.LatestAskAt().Add(cand.debounce))
 }
 
 // next is the rotation's next eligible voter of cands; false with none.
@@ -288,11 +289,14 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // the next tick a period on (the pace, when paced demand alone is
 // slower; on a halt, the top sight older than 2 bt, a gap doubled each
 // tick, at most W), a note to each candidate's health poll that the loop
-// rotates over it (LoopRuns), and a fetch of the rotation's next eligible
-// voter unless the top sight is too young (quiet) or a fetch of any voter
-// was sent within the period (fetchedAt): a health poll or a client read
-// of latest is the tick's sample. A tick is the loop's only periodic
-// fetch.
+// rotates over it (LoopRuns) while the loop leads the lane, and a fetch
+// of the rotation's next eligible voter unless the top sight is too young
+// (quiet) or a fetch of any voter was sent within the period (fetchedAt):
+// a health poll or a client read of latest is the tick's sample. A tick
+// is the loop's only periodic fetch. A pushed or cached top sight leads
+// instead, and a halt backs the ticks off: then no note, since no loop
+// fetch takes the poll's place (a held poll aged its upstream's presumed
+// head past its interval).
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -308,7 +312,8 @@ func (t *ChainTracker) runFetcher() {
 	}
 	bt := t.BlockTime()
 	p := max(c.period(bt), pace)
-	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) > 2*bt {
+	n := len(c.sights)
+	if n > 0 && now.Sub(c.sights[n-1].at) > 2*bt {
 		c.halt = min(max(2*c.halt, 2*p), t.W())
 	} else {
 		c.halt = 0
@@ -316,12 +321,14 @@ func (t *ChainTracker) runFetcher() {
 	gap := max(p, c.halt)
 	c.nextAt = now.Add(gap)
 	cands := t.fetchCandidates()
-	for _, cand := range cands {
-		if ep, ok := cand.poller.(*EvmStatePoller); ok {
-			ep.LoopRuns(time.Duration(len(cands))*gap, now.Add(2*gap))
+	if c.halt == 0 && (n == 0 || !c.sights[n-1].pushed) {
+		for _, cand := range cands {
+			if ep, ok := cand.poller.(*EvmStatePoller); ok {
+				ep.LoopRuns(time.Duration(len(cands))*p, now.Add(2*p))
+			}
 		}
 	}
-	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) || now.Sub(c.fetchedAt) < p {
+	if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) || now.Sub(c.fetchedAt) < p {
 		return
 	}
 	if cand, ok := c.next(cands, now); ok {
@@ -343,8 +350,10 @@ type freshRead struct {
 	by   time.Time
 }
 
-// runFresh sends a new fresh read's fetches, latest from up to q eligible
-// voters in rotation order, and ends it once over (freshOver).
+// runFresh sends a new fresh read's fetches, latest from up to q of the
+// lane's voters (Quorum: after an idle spell their hash votes aged, and q
+// of the fresh ones was one), eligible, in rotation order, and ends it
+// once over (freshOver).
 func (t *ChainTracker) runFresh(now time.Time) {
 	fr := t.fresh.Load()
 	if fr == nil {
@@ -355,7 +364,7 @@ func (t *ChainTracker) runFresh(now time.Time) {
 		fr.sent, fr.by = true, now.Add(t.W())
 		cands := t.fetchCandidates()
 		for range cands {
-			if len(fr.asks) >= max(t.voters.Need, 1) {
+			if len(fr.asks) >= max(t.voters.Quorum, 1) {
 				break
 			}
 			cand, ok := c.next(cands, now)
@@ -376,23 +385,23 @@ func (t *ChainTracker) runFresh(now time.Time) {
 }
 
 // freshOver reports whether fresh read fr is served: the view's head rose
-// above fr.from and reached the highest number its fetches answered (or
-// rose at all, when none answered above from or that number is more than
-// the window above the pins' head, §19 U12); or every fetch answered with
-// nothing above from; or W passed.
+// above fr.from and reached the highest number its fetches answered, or
+// rose at all when none answered above from, that number is more than
+// the window above the pins' head (§19 U12), or every fetch answered and
+// no vote still walks: a guarantee cap or a minority fork's answer keeps
+// the view below that number, and the reads waited all of W; or every
+// fetch answered with nothing above from; or W passed.
 func (t *ChainTracker) freshOver(fr *freshRead, now time.Time) bool {
 	if !now.Before(fr.by) {
 		return true
 	}
+	answered := !slices.ContainsFunc(fr.asks, func(f *fetchAsk) bool { return !f.done })
 	if view := t.state.Load().viewHead(); view != nil && view.number > fr.from {
-		if head := t.head(); view.number >= fr.to || head != nil && fr.to > head.number+uint64(t.window) {
+		if head := t.head(); view.number >= fr.to || head != nil && fr.to > head.number+uint64(t.window) || answered && !t.anyWalking(t.pending) {
 			return true
 		}
 	}
-	if fr.to > fr.from {
-		return false
-	}
-	return !slices.ContainsFunc(fr.asks, func(f *fetchAsk) bool { return !f.done })
+	return fr.to <= fr.from && answered
 }
 
 // endFresh ends the fresh read: its reads take the view.
@@ -419,7 +428,6 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Ti
 		return nil
 	}
 	c.voter(id).out = f
-	c.lastFetch[id] = now
 	return f
 }
 
@@ -466,10 +474,13 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 // opens a fresh read (runFresh); every tag read while it runs waits for it,
 // at most W or until ctx ends; with no pins yet nothing waits. A head
 // number (number) never waits: it answers from the view at once, and the
-// fresh read moves the view for the next read.
+// fresh read moves the view for the next read. The read is marked only
+// once its fresh read is published: marked first, a read racing in
+// between saw demand and no fresh read, and served the view from before
+// the idle spell.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
-	prev := t.latestReadAt.Swap(now.UnixNano())
+	prev := t.latestReadAt.Load()
 	fr := t.fresh.Load()
 	view := t.state.Load().viewHead()
 	if fr == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
@@ -484,6 +495,7 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 			fr = t.fresh.Load()
 		}
 	}
+	t.latestReadAt.Store(now.UnixNano())
 	if number || fr == nil || view == nil {
 		return
 	}
@@ -515,13 +527,16 @@ func (t *ChainTracker) Proven(n uint64, by string) {
 }
 
 // prove fetches a voter's latest now (proof) while n is above the top
-// sight: by when it is eligible, else the rotation's next eligible voter
-// (by is "" when no voter is known to hold n); at most once per period
-// per voter.
+// sight and above every block a proof went for: by when it is eligible,
+// else the rotation's next eligible voter (by is "" when no voter is
+// known to hold n); at most once per period per voter. Many by-hash
+// answers of one block (its receipts, its logs) prove it once: each sent
+// its own proof to the next voter while by's was out, every voter a
+// block.
 func (t *ChainTracker) prove(n uint64, by string) {
 	c := &t.fetcher
 	now := time.Now()
-	if n <= c.top() {
+	if n <= max(c.top(), c.proved) {
 		return
 	}
 	cands := t.fetchCandidates()
@@ -539,6 +554,6 @@ func (t *ChainTracker) prove(n uint64, by string) {
 	// predates the block: met by it, every proof fetched nothing (P23-band:
 	// 0.75 proofs a block, all joined).
 	if t.fire(cand.id, now, "proof", now) != nil {
-		c.proofAt[cand.id] = now
+		c.proofAt[cand.id], c.proved = now, n
 	}
 }

@@ -172,7 +172,7 @@ type forkedChain struct {
 
 func (n *forkedChain) EvmHashVoters(string, time.Duration) HashVoters {
 	ids := []string{"a", "b", "c", "d"}
-	return HashVoters{Voters: ids, Hash: ids, Need: 2,
+	return HashVoters{Voters: ids, Hash: ids, Need: 2, Quorum: 2,
 		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a", "b": "vendor-b", "c": "vendor-c", "d": "vendor-d"}, Distinct: 4}}
 }
 
@@ -782,15 +782,25 @@ func TestChainTracker(t *testing.T) {
 		require.Equal(t, testHash("b", 5), v, "the pins moved down to 5")
 		assert.Equal(t, uint64(5), top(), "the sights above the rewound head are dropped")
 
-		// Before any pins no window bounds a sight: a client's answer far
-		// ahead (no vote, so never pinned) became the top.
+		// Before any pins no window bounds a sight: a vote far ahead (one
+		// voter's own head, never pinned) became the top.
 		c = newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
-		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), false)
+		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), true)
 		c.Sync(context.Background())
 		require.Equal(t, uint64(30_000_010), top())
 		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
 		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
 		assert.LessOrEqual(t, top(), uint64(10+32), "a far head sighted before the first pins goes once they come")
+
+		// A client's answer is no vote, so no sight: a by-hash answer of
+		// block 11 left the view at 10 while the top read 11, so the proof
+		// of 11 fetched nothing and the ticks held off a period.
+		c = newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+		c.Observe("c", testHeader(11, testHash("a", 11), testHash("a", 10)), false)
+		c.Sync(context.Background())
+		assert.Equal(t, uint64(10), top(), "an answer that moves no view moves no top")
 	})
 }
 
@@ -816,6 +826,14 @@ func (n *fetchNet) EvmAskHead(ctx context.Context, _ string, _ common.HeadNeed, 
 	<-ctx.Done()
 	return common.HeadAnswer{Err: ctx.Err()}
 }
+
+// askedPoller is a poller whose last fetch of latest went at at.
+type askedPoller struct {
+	common.EvmStatePoller
+	at time.Time
+}
+
+func (p *askedPoller) LatestAskAt() time.Time { return p.at }
 
 // The head loop's rules (spec §6.8), each checked on the tracker's
 // goroutine against a lane of four voters at block 10, block time 1 s
@@ -886,6 +904,24 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "an overdue push: the loop fills the silence")
 		}},
+		{"only a loop that fetches holds its voters' health polls back", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			p, _, _ := covPollerNew(t, "a", covPollerBlocks(10, 1))
+			c.network.(*fetchNet).ups[0] = common.NewFakeUpstream("a", common.WithEvmStatePoller(p))
+			const interval = time.Minute
+			c.latestReadAt.Store(time.Now().UnixNano())
+			f.saw(11, time.Now(), time.Now(), HeaderStreamed)
+			c.runFetcher()
+			assert.Equal(t, interval, p.latestPace(interval, time.Now()), "pushes lead: no loop fetch takes the poll's place (its presumed head aged past its interval)")
+			f.sights[len(f.sights)-1].at = time.Now().Add(-5 * time.Second)
+			f.nextAt = time.Time{}
+			c.runFetcher()
+			require.Positive(t, f.halt)
+			assert.Equal(t, interval, p.latestPace(interval, time.Now()), "a halt's backed-off ticks hold no poll back")
+			f.saw(12, time.Now(), time.Now(), HeaderPolled)
+			aged(f)
+			c.runFetcher()
+			assert.Greater(t, p.latestPace(interval, time.Now()), interval, "a loop that fetches every tick visits the voter")
+		}},
 		{"a tick fetches one voter, and nothing until the next tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
@@ -910,9 +946,11 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		}},
 		{"the rotation passes busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
-			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", debounce: time.Minute}, {id: "d"}}
+			// c's last fetch of latest, any caller's (a health poll, a
+			// client read, another lane), floors its explicit debounce.
+			asked := &askedPoller{at: now.Add(-30 * time.Second)}
+			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", poller: asked, debounce: time.Minute}, {id: "d"}}
 			f.voter("b").out = &fetchAsk{id: "b"}
-			f.lastFetch["c"] = now.Add(-30 * time.Second)
 			var got []string
 			for range 4 {
 				cand, ok := f.next(cands, now)
@@ -920,7 +958,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				got = append(got, cand.id)
 			}
 			assert.Equal(t, []string{"a", "d", "a", "d"}, got)
-			f.lastFetch["c"] = now.Add(-time.Minute)
+			asked.at = now.Add(-time.Minute)
 			first, _ := f.next(cands, now)
 			cand, _ := f.next(cands, now)
 			assert.Equal(t, "a", first.id)
@@ -931,6 +969,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Empty(t, out(f), "a block the top sight holds proves nothing")
 			c.prove(11, "c")
 			assert.Equal(t, []string{"c:proof"}, out(f))
+			c.prove(11, "c")
+			c.prove(11, "d")
+			assert.Equal(t, []string{"c:proof"}, out(f), "one proof a block: answers for a block already proven send none (a by-hash burst fetched every voter)")
 			f.ups["c"].out = nil
 			c.prove(12, "c")
 			assert.Empty(t, out(f), "one proof fetch per voter a period")
@@ -981,6 +1022,12 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Equal(t, from.Add(550*time.Millisecond), at, "one sent before the wait lowers it")
 			_, ok = c.HeldAt("c", 10, false)
 			assert.False(t, ok, "no bound held a block")
+			f.bound("d", 10, 200*time.Millisecond, true)
+			f.bound("d", 10, 300*time.Millisecond, false)
+			c.publishCredit()
+			at, ok = c.HeldAt("d", 10, false)
+			assert.True(t, ok, "a lack past every held bound keeps the voter's wait: without one it went first, at once")
+			assert.Equal(t, from.Add(300*time.Millisecond), at, "at its lack")
 		}},
 		{"the cache's first poll clears the hold bounds, once", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			f.bound("b", 10, 0, true)
@@ -998,17 +1045,19 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.fresh.Store(fr)
 			c.latestReadAt.Store(now.UnixNano())
 			aged(f)
+			c.voters.Need = 1
 			c.runFetcher()
-			assert.Equal(t, []string{"a:fresh", "b:fresh"}, out(f), "q = 2 voters, and no tick beside them")
+			assert.Equal(t, []string{"a:fresh", "b:fresh"}, out(f), "q of all voters, not of those whose hash vote is fresh after the idle spell, and no tick beside them")
 			assert.False(t, c.freshOver(fr, now), "asks out, the view at from")
 			fr.to = 12
-			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by}, now), "the view rose but not to the answered 12")
+			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by, asks: fr.asks}, now), "the view rose but not to the answered 12, asks out")
 			assert.True(t, c.freshOver(&freshRead{from: 9, to: 10_000, by: fr.by}, now), "an answer beyond the window: the view rising is enough")
 			assert.True(t, c.freshOver(&freshRead{from: 9, by: fr.by, asks: fr.asks}, now), "no answer above from: the view rising ends it")
 			for _, a := range fr.asks {
 				a.done = true
 			}
 			assert.True(t, c.freshOver(&freshRead{from: 10, by: fr.by, asks: fr.asks}, now), "every ask answered, none above from")
+			assert.True(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by, asks: fr.asks}, now), "every ask answered and the view rose: a guarantee cap or a minority fork's 12 kept it below")
 			assert.True(t, c.freshOver(&freshRead{from: 10, to: 12, by: now}, now), "W passed")
 		}},
 	} {

@@ -931,7 +931,7 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 	}
 	var hv evm.HashVoters
 	if n.intake == nil || n.upstreamsRegistry == nil {
-		hv.Need = q.Of(0)
+		hv.Need, hv.Quorum = q.Of(0), q.Of(0)
 		return hv
 	}
 	hv.Vendors = n.intake.vendorsOf(n.upstreamsRegistry.GetNetworkUpstreams(context.Background(), n.networkId))
@@ -992,7 +992,7 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 			hv.Others = append(hv.Others, c.Id())
 		}
 	}
-	hv.Need = q.Of(len(hv.Hash))
+	hv.Need, hv.Quorum = q.Of(len(hv.Hash)), q.Of(len(hv.Voters))
 	hv.Holders, hv.Guarantee = n.laneHolders(tipScope{sel: selector})
 	return hv
 }

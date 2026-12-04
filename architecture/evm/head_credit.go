@@ -98,12 +98,14 @@ func (v *fetchVoter) holdAfter() (time.Duration, bool) {
 
 // heldWait is how long after a block's first sight v holds it (spec §6.4
 // held): of its current bounds, the shortest held bound at or past its
-// longest lack; held is false with none, and the wait is then that lack.
-// Only a lack shows how far the voter trails: a held bound shows it held
-// that block by then, and a later one adds nothing. The longest bound
-// stood in, and a tick or poll that found a block held a second after
-// its sight kept a vendor 300 ms behind out of every thin read for 8
-// bounds (§19 P21-celo: eth_call p50 103 ms against 3 ms).
+// longest lack, else that lack; held is false while none of them saw it
+// hold a block. Only a lack shows how far the voter trails: a held bound
+// shows it held that block by then, and a later one adds nothing. The
+// longest bound stood in, and a tick or poll that found a block held a
+// second after its sight kept a vendor 300 ms behind out of every thin
+// read for 8 bounds (§19 P21-celo: eth_call p50 103 ms against 3 ms). A
+// lack past every held bound keeps the voter at that lack: dropped, it
+// had no wait, and a held read went to it first, at once.
 func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 	bounds := v.current()
 	var lack time.Duration
@@ -113,9 +115,14 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 		}
 	}
 	wait = lack
+	found := false
 	for _, b := range bounds {
-		if b.held && b.d >= lack && (!held || b.d < wait) {
-			wait, held = b.d, true
+		if !b.held {
+			continue
+		}
+		held = true
+		if b.d >= lack && (!found || b.d < wait) {
+			wait, found = b.d, true
 		}
 	}
 	return wait, held
