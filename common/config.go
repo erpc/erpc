@@ -316,14 +316,14 @@ type SharedStateConfig struct {
 	ClusterKey string `yaml:"clusterKey,omitempty" json:"clusterKey"`
 	// Connector contains the storage driver configuration (redis, postgresql, dynamodb, memory)
 	Connector *ConnectorConfig `yaml:"connector,omitempty" json:"connector"`
-	// FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+	// FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
 	// It is a seconds-scale network timeout and NOT a foreground latency budget.
 	FallbackTimeout Duration `yaml:"fallbackTimeout,omitempty" json:"fallbackTimeout" tstype:"Duration"`
 	// LockTtl is the expiration for the distributed lock key in the backing store.
 	// Should comfortably exceed the expected duration of remote writes.
 	LockTtl Duration `yaml:"lockTtl,omitempty" json:"lockTtl" tstype:"Duration"`
-	// LockMaxWait caps how long the foreground path will wait to acquire the lock
-	// before proceeding locally and deferring the remote write to background.
+	// LockMaxWait caps how long a background counter push waits for a lock another
+	// instance holds (retrying every lockRetryInterval) before it relies on its publish.
 	LockMaxWait Duration `yaml:"lockMaxWait,omitempty" json:"lockMaxWait" tstype:"Duration"`
 	// UpdateMaxWait caps how long the foreground path will spend computing a new value
 	// (e.g., polling latest block) before returning the current local value.

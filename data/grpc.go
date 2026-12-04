@@ -589,7 +589,7 @@ func (g *GrpcConnector) List(ctx context.Context, index string, limit int, pagin
 	return nil, "", fmt.Errorf("grpc connector is does not support List")
 }
 
-func (g *GrpcConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (g *GrpcConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	return nil, fmt.Errorf("grpc connector is read-only")
 }
 

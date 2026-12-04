@@ -308,7 +308,7 @@ func TestGrpcConnector_WriteSideIsUnsupported(t *testing.T) {
 	assert.Equal(t, "g", g.Id())
 	assert.ErrorContains(t, g.Set(ctx, "pk", "rk", nil, nil), "read-only")
 	assert.ErrorContains(t, g.Delete(ctx, "pk", "rk"), "read-only")
-	_, err := g.Lock(ctx, "k", time.Second)
+	_, err := g.Lock(ctx, "k", time.Second, 0)
 	assert.ErrorContains(t, err, "read-only")
 	_, _, err = g.List(ctx, ConnectorMainIndex, 1, "")
 	assert.ErrorContains(t, err, "List")

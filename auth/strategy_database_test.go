@@ -39,7 +39,7 @@ func (notImplementedConnector) Delete(context.Context, string, string) error {
 func (notImplementedConnector) List(context.Context, string, int, string) ([]data.KeyValuePair, string, error) {
 	panic("notImplementedConnector: List")
 }
-func (notImplementedConnector) Lock(context.Context, string, time.Duration) (data.DistributedLock, error) {
+func (notImplementedConnector) Lock(context.Context, string, time.Duration, time.Duration) (data.DistributedLock, error) {
 	panic("notImplementedConnector: Lock")
 }
 func (notImplementedConnector) WatchCounterInt64(context.Context, string) (<-chan data.CounterInt64State, func(), error) {

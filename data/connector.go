@@ -120,7 +120,11 @@ type Connector interface {
 	Set(ctx context.Context, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error
 	Delete(ctx context.Context, partitionKey, rangeKey string) error
 	List(ctx context.Context, index string, limit int, paginationToken string) ([]KeyValuePair, string, error)
-	Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error)
+	// Lock takes key for ttl. While another holder has it, or the store asks
+	// to slow down (throttling, a transient server error), Lock tries again for
+	// up to wait (0: one try); any other error ends it at once. ctx bounds each
+	// try's round trip and the call.
+	Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error)
 	WatchCounterInt64(ctx context.Context, key string) (<-chan CounterInt64State, func(), error)
 	PublishCounterInt64(ctx context.Context, key string, value CounterInt64State) error
 }

@@ -50,7 +50,7 @@ func headBenchNetwork(b *testing.B, lanes, ups int) (*Network, []*upstream.Upstr
 		}
 	}
 	n, ordered := setupServedTipNetworkEvery(b, context.Background(), fx,
-		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, time.Hour)
+		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, time.Hour, nil)
 	ls := make([]*servedTipLane, lanes)
 	for k := range ls {
 		ls[k] = n.laneFor(fmt.Sprintf("lane%d", k))
