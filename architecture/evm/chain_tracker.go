@@ -153,15 +153,18 @@ type ChainTracker struct {
 	// fresh vote of its reaches the pins (spec §14).
 	rewindDue map[string]bool
 	pending   map[string]*node // source upstream id -> a vote its walk holds back
-	// voteAt and pendingAt are the evidence times of votes and pending
-	// votes: a poll's send time, a push's receive time (spec §6.4).
-	voteAt    map[string]time.Time
-	pendingAt map[string]time.Time
-	settle    *settleState // §6 rule 5; nil until the first round
-	pins      []*node      // root..head, parentHash-linked
-	maxHeld   *chainHeader
-	wakeAt    time.Time
-	wake      *time.Timer
+	// voteAt and pendingEvidence date votes and pending votes: a poll's
+	// send time, a push's receive time (spec §6.4). headAt dates the newest
+	// evidence behind each vote that reported its voter's head: a held
+	// block (HeaderHeld) says only that its voter holds it.
+	voteAt          map[string]time.Time
+	headAt          map[string]time.Time
+	pendingEvidence map[string]voteEvidence
+	settle          *settleState // §6 rule 5; nil until the first round
+	pins            []*node      // root..head, parentHash-linked
+	maxHeld         *chainHeader
+	wakeAt          time.Time
+	wake            *time.Timer
 	// clock is the lane's block clock (spec §6.8): it fetches the next
 	// block's head when no push brings it.
 	clock headClock
@@ -640,7 +643,8 @@ func (t *ChainTracker) clear() {
 	t.rewindDue = nil
 	t.pending = make(map[string]*node)
 	t.voteAt = make(map[string]time.Time)
-	t.pendingAt = make(map[string]time.Time)
+	t.headAt = make(map[string]time.Time)
+	t.pendingEvidence = make(map[string]voteEvidence)
 	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
 	t.readAhead.Store(0)
@@ -1037,7 +1041,20 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	}
 	// Rule 3: the vote moves once its walk ends; until then the previous
 	// one stays.
-	t.pending[msg.upstream], t.pendingAt[msg.upstream] = nd, msg.at
+	ev := voteEvidence{at: msg.at}
+	if msg.via != HeaderHeld {
+		ev.head = msg.at
+	}
+	if t.pending[msg.upstream] == nd {
+		ev.head = maxTime(ev.head, t.pendingEvidence[msg.upstream].head)
+	}
+	t.pending[msg.upstream], t.pendingEvidence[msg.upstream] = nd, ev
+}
+
+// voteEvidence dates a pending vote: at its evidence, head the newest of it
+// that reported its voter's head (zero when held blocks only).
+type voteEvidence struct {
+	at, head time.Time
 }
 
 // moveVotes ends the walks nothing waits on and moves the votes whose walks
@@ -1053,20 +1070,21 @@ func (t *ChainTracker) promote() {
 	for u, nd := range t.pending {
 		if !t.alive(nd) {
 			delete(t.pending, u)
-			delete(t.pendingAt, u)
+			delete(t.pendingEvidence, u)
 			continue
 		}
 		if t.walking(nd) {
 			continue
 		}
-		at := t.pendingAt[u]
+		ev := t.pendingEvidence[u]
 		delete(t.pending, u)
-		delete(t.pendingAt, u)
+		delete(t.pendingEvidence, u)
 		switch cur := t.votes[u]; {
 		case cur == nd:
-			t.voteAt[u] = maxTime(t.voteAt[u], at)
+			t.voteAt[u] = maxTime(t.voteAt[u], ev.at)
+			t.headAt[u] = maxTime(t.headAt[u], ev.head)
 		case cur == nil || !t.alive(cur) || !isAncestor(nd, cur):
-			t.votes[u], t.voteAt[u] = nd, at
+			t.votes[u], t.voteAt[u], t.headAt[u] = nd, ev.at, ev.head
 		}
 	}
 }
@@ -1076,11 +1094,11 @@ func (t *ChainTracker) alive(n *node) bool {
 	return n != nil && t.nodes[n.h.hash] == n
 }
 
-// votedSince reports whether a vote taken after at holds block number or a
-// block above it.
+// votedSince reports whether a vote whose voter reported its head after at
+// holds block number or a block above it. A held block reports no head.
 func (t *ChainTracker) votedSince(number uint64, at time.Time) bool {
 	for u, nd := range t.votes {
-		if t.alive(nd) && nd.h.number >= number && t.voteAt[u].After(at) {
+		if t.alive(nd) && nd.h.number >= number && t.headAt[u].After(at) {
 			return true
 		}
 	}
@@ -1487,6 +1505,7 @@ func (t *ChainTracker) drop(n *node, base bool) {
 		if v == n {
 			delete(t.votes, u)
 			delete(t.voteAt, u)
+			delete(t.headAt, u)
 		}
 	}
 }
@@ -2679,8 +2698,9 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen).Seconds())
 		}
 	}
-	// A vote taken after the wake that reaches the view shows the view is
-	// no longer the one the quiet spell left: the wake ends (Woke).
+	// A head report taken after the wake whose vote reaches the view shows
+	// the view is no longer the one the quiet spell left: the wake ends
+	// (Woke). A held block reports no head (headAt).
 	if at := t.woke.Load(); at != 0 && h != nil && t.votedSince(h.number, time.Unix(0, at)) {
 		t.woke.CompareAndSwap(at, 0)
 	}
@@ -4718,9 +4738,18 @@ func seedLane(ctx context.Context, wide, t *ChainTracker) {
 				}
 			}
 		}})
+		// A vote is seeded as the evidence wide has: a head report at
+		// headAt, then a held block at voteAt when that is newer.
 		for id, nd := range wide.votes {
-			if wide.alive(nd) {
-				t.observeSource(id, nd.h, wide.voteAt[id], HeaderPolled)
+			if !wide.alive(nd) {
+				continue
+			}
+			head, at := wide.headAt[id], wide.voteAt[id]
+			if !head.IsZero() {
+				t.observeSource(id, nd.h, head, HeaderPolled)
+			}
+			if at.After(head) {
+				t.observeSource(id, nd.h, at, HeaderHeld)
 			}
 		}
 	}})

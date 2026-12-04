@@ -496,7 +496,7 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	assert.Equal(t, uint64(10), g.state.Load().viewHead().number, "the view the lane's read serves")
 	assert.Zero(t, g.woke.Load(), "the lane's edge close ends its wake")
 
-	// A vote taken after the wake that reaches the view ends the wake: the
+	// A head report taken after the wake that reaches the view ends the wake: the
 	// view is no longer the one the quiet spell left, so a head number
 	// answers from it at once, with no edge to wait for.
 	moved := newEdgeNet(t)
@@ -506,8 +506,25 @@ func TestWokeHeadNumberReadsWaitForTheEdge(t *testing.T) {
 	moved.c.observeSource("node-a", h, time.Now(), HeaderPolled)
 	moved.c.Sync(t.Context())
 	require.Equal(t, uint64(6), moved.c.state.Load().viewHead().number, "the vote moved the view")
-	assert.Zero(t, moved.c.woke.Load(), "a vote taken after the wake ends it")
+	assert.Zero(t, moved.c.woke.Load(), "a head report taken after the wake ends it")
 	start = time.Now()
 	moved.c.LatestRead(t.Context(), true)
 	assert.Less(t, time.Since(start), answer, "a head number read after the view moved answers at once")
+
+	// A held block taken after the wake (a read ahead's fetch by number)
+	// moves the view but proves no head: the wake stands, and a head
+	// number read waits for the edge.
+	ahead := newEdgeNet(t)
+	ahead.c.woke.Store(time.Now().Add(-time.Second).UnixNano())
+	h, err = parseChainHeader(testHeader(6, testHash("c", 6), testHash("c", 5)))
+	require.NoError(t, err)
+	ahead.c.observeSource("node-a", h, time.Now(), HeaderHeld)
+	ahead.c.Sync(t.Context())
+	require.Equal(t, uint64(6), ahead.c.state.Load().viewHead().number, "the held block moved the view")
+	assert.NotZero(t, ahead.c.woke.Load(), "a held block taken after the wake ended it")
+	time.AfterFunc(answer, func() { close(ahead.answer) })
+	start = time.Now()
+	ahead.c.LatestRead(t.Context(), true)
+	assert.GreaterOrEqual(t, time.Since(start), answer, "a head number read served the held block's view at once")
+	assert.Equal(t, uint64(10), ahead.c.state.Load().viewHead().number, "the view the read serves")
 }

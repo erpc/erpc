@@ -874,6 +874,7 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 	s.answers[id] = nd
 	if t.votes[id] == nd {
 		t.voteAt[id] = maxTime(t.voteAt[id], a.At)
+		t.headAt[id] = maxTime(t.headAt[id], a.At)
 	}
 	t.walkFrom(nd, id)
 }
