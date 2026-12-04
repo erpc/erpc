@@ -984,9 +984,9 @@ const (
 	// may sight a block first, as on zora, not votes after vendor-a's
 	// probe sighted it.
 	p20AsymBlockTime = 2 * time.Second
-	// p20AsymFetchBound: P19's voters' turns on 2 s blocks, Σ min(1,
-	// bt/I) = 2.23, plus 5%: what their polls pay for (liveFetchBound).
-	p20AsymFetchBound = 2.35
+	// p20AsymFetchBound: origin/main's measured head fetches per new block
+	// on P20-asym-slow, at most 2.26 in 5 runs beside this image, plus 5%.
+	p20AsymFetchBound = 2.37
 	// p20Lead: P20-flash's vendor-a serves each block this long before the
 	// others, as a flashblocks node does.
 	p20Lead = 200 * time.Millisecond
