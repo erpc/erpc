@@ -64,12 +64,12 @@ type headFetcher struct {
 	// early once it answered below target; earlyAt the evidence time of
 	// the slot's last fetch that answered below target, which bounds the
 	// block's arrival from below (saw); aimed: the slot's first fetch is
-	// a probe whose answer moves the aim; again: the next fetch repeats
-	// one another fetch met (joined).
-	out, probe          *fetchAsk
-	aimed, early, again bool
-	earlyAt             time.Time
-	lastAsk, lastDone   time.Time
+	// a probe whose answer moves the aim; again: the loop fetch another
+	// fetch met (joined), which the next fetch repeats.
+	out, probe, again *fetchAsk
+	aimed, early      bool
+	earlyAt           time.Time
+	lastAsk, lastDone time.Time
 	// turns are the slot's due turns not sent yet (newSlot): a rung goes
 	// at its time, before the probe; one with no time (the probe's own, a
 	// laggard's) votes at target's sight, as does an unsent rung (vote).
@@ -718,7 +718,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		t.vote(cands, now, bt)
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo, c.turns = target, true, 0, 0, "", nil
-	c.out, c.probe, c.aimed, c.early, c.again, c.earlyAt = nil, nil, false, false, false, time.Time{}
+	c.out, c.probe, c.again, c.aimed, c.early, c.earlyAt = nil, nil, nil, false, false, time.Time{}
 	// The probe's voter is ranked with the voters whose fetch is out: the
 	// sight that lays the slot is often the fastest voter's own answer,
 	// whose fetch ends just after its observation. Ranked without it, a
@@ -947,12 +947,12 @@ func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 // voter by score; then the next slot, backing off ×2 up to W. A fast
 // chain or paced demand retries nothing: its next fetch is a period or a
 // slot on. A fetch unanswered past its hedge time sends the next now.
-// While a read waits for target (ReadAhead) the slot's first fetch asks
-// the read's block by number, at its time, and at most a block after the
-// read raised the mark when no fetch went since: sent at once, before the
-// block existed, it answered null and its retries came on top (P23: 1.36
-// head fetches per block, P23-slow 4.5; main's shared early fetch, at the
-// predicted sight, 0.97 and 1.03).
+// While a read waits for target (ReadAhead) the first fetch of a slot that
+// retries asks the read's block by number, at its time, and at most a
+// block after the read raised the mark when no fetch went since: sent at
+// once, before the block existed, it answered null and its retries came
+// on top (P23: 1.36 head fetches per block, P23-slow 4.5; main's shared
+// early fetch, at the predicted sight, 0.97 and 1.03).
 func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	if c.out != nil {
@@ -994,21 +994,33 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 		id = free[c.tries%len(free)].id
 	}
 	var f *fetchAsk
-	if c.ahead >= c.target && c.tries == 0 {
+	switch r := c.again; {
+	case r != nil && r.number > 0:
+		f = t.fireBlock(id, r.kind, r.number, now)
+	case r != nil:
+		f = t.fire(id, now, r.kind)
+	case c.ahead >= c.target && c.tries == 0 && c.retries(cands, bt, pace):
 		// The read's own block, once a slot: a node that reached it
 		// answers it at once, where fetching the blocks between took a
 		// slot each; the retries read the tag, which moves an unbound
-		// counter too.
+		// counter too. A slot with no retries reads the tag: by number
+		// alone, it never sighted the blocks below the read's.
 		f = t.fireBlock(id, "ahead", c.ahead, now)
-	} else {
+	default:
 		f = t.fire(id, now, kind)
 	}
 	if f == nil {
 		c.wake(now.Add(bt))
 		return
 	}
-	f.again, c.again = c.again, false
-	if kind == "probe" && c.aimed && f.ofTarget() {
+	if r := c.again; r != nil {
+		// The repeat of a joined fetch keeps its kind and its role: a
+		// proof's repeat is no early probe that moves the aim.
+		f.again, c.again = true, nil
+		if c.probe == r {
+			c.probe = f
+		}
+	} else if kind == "probe" && c.aimed && f.ofTarget() {
 		c.probe = f
 	}
 	c.out, c.tries, c.lastAsk, c.dueAt = f, c.tries+1, now, time.Time{}
@@ -1033,7 +1045,7 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 		return
 	}
 	win := c.window(cands, bt)
-	if pace == 0 && !c.cacheFed() && c.tries <= fetchRetries && c.misses <= 1 {
+	if c.retries(cands, bt, pace) && c.tries <= fetchRetries {
 		if at := c.lastDone.Add(max(2*rtt, win/7) << max(c.tries-1, 0)); !at.After(c.slotAt.Add(win)) {
 			c.dueAt = at
 			return
@@ -1052,6 +1064,13 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 			c.dueAt = at
 		}
 	}
+}
+
+// retries reports whether a slot fetch that answers below target is
+// retried within the slot (next): never on a fast chain, under paced
+// demand, on a cache-fed lane, or after a missed slot.
+func (c *headFetcher) retries(cands []fetchCandidate, bt, pace time.Duration) bool {
+	return !c.fast(cands, bt) && pace == 0 && !c.cacheFed() && c.misses <= 1
 }
 
 // fire sends the fetcher's fetch of kind to voter id: a hash Ask newer
@@ -1137,7 +1156,7 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 	case sh.h.number > f.top:
 		outcome = "new"
 	case a.Outcome != common.AskFetched && loop && current && !f.again:
-		c.dueAt, c.dueTo, c.again, c.tries = now, f.id, true, c.tries-1
+		c.dueAt, c.dueTo, c.again, c.tries = now, f.id, f, c.tries-1
 		t.countFetch(f, a, "early")
 		return
 	case !current:
