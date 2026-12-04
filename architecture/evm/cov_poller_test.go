@@ -1136,10 +1136,10 @@ type covPollerIntake struct {
 	malformed      error
 }
 
-func (i *covPollerIntake) Polled(_ string, sh SourceHeader, malformed error, _ HeaderKind, _ time.Time) bool {
+func (i *covPollerIntake) Observe(o Observation) bool {
 	i.polled.Add(1)
 	i.mu.Lock()
-	i.header, i.malformed = sh, malformed
+	i.header, i.malformed = o.Header, o.Malformed
 	i.mu.Unlock()
 	return true
 }

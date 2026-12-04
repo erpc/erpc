@@ -91,24 +91,13 @@ func newNetworkIntake(nw *Network) *networkIntake {
 }
 
 // pushIntake is a push source's channel into intake: its headers are the
-// source's stream (spec §6.2).
+// source's stream (spec §6.2), each an observation received now.
 type pushIntake struct{ *networkIntake }
 
 func (p pushIntake) Header(upstreamId string, raw json.RawMessage) {
 	sh, err := evm.ParseSourceHeader(raw)
-	if err != nil {
-		p.count(upstreamId, "malformed")
-		return
-	}
 	at := time.Now()
-	if !p.header(upstreamId, sh, evm.HeaderStreamed, false, at) {
-		return
-	}
-	if u := p.upstream(upstreamId); u != nil {
-		if poller, ok := u.EvmStatePoller().(*evm.EvmStatePoller); ok {
-			poller.Pushed(at)
-		}
-	}
+	p.Observe(evm.Observation{Upstream: upstreamId, Header: sh, Malformed: err, Kind: evm.HeaderStreamed, SentAt: at, RecvAt: at})
 }
 
 // PushSource is evm.PollIntake's: whether upstreamId pushes its heads now
@@ -141,37 +130,48 @@ func (in *networkIntake) PendingTx(upstreamId, variant string, raw json.RawMessa
 	in.nw.mempool.Add(variant, raw)
 }
 
-// Polled takes the header a poll of upstreamId's latest, sent at sent,
-// fetched, or a held fetch of a block by number (evm.HeaderHeld);
-// malformed: it failed intake check 0. A poll's success ends its failing
-// polls and renews the hash vote they expired (PollFailed); a held fetch
-// leaves them: a block read says nothing of the node's latest, and it
-// brought back a failing upstream's stale report. passed: the header
-// passed intake's checks (header). A header that passed seeds the cache,
-// unless it lacks the block's transaction hashes (HeaderReadFull).
-func (in *networkIntake) Polled(upstreamId string, sh evm.SourceHeader, malformed error, kind evm.HeaderKind, sent time.Time) (passed bool) {
-	if kind != evm.HeaderHeld {
+// Observe takes one head observation of o.Upstream (spec §6.3), the one
+// way a fetched or pushed head enters intake; Malformed: it failed intake
+// check 0. A poll's success ends its failing polls and renews the hash
+// vote they expired (PollFailed); a held fetch leaves them: a block read
+// says nothing of the node's latest, and it brought back a failing
+// upstream's stale report; a push is its socket's, never a poll. passed:
+// the header passed intake's checks (header). A polled header that passed
+// seeds the cache, unless it lacks the block's transaction hashes
+// (HeaderReadFull); a pushed one meets the upstream's next poll
+// (EvmStatePoller.Pushed).
+func (in *networkIntake) Observe(o evm.Observation) (passed bool) {
+	if o.Kind != evm.HeaderHeld && o.Kind != evm.HeaderStreamed {
 		in.mu.Lock()
-		failing := in.polls[upstreamId].failing
-		in.polls[upstreamId] = pollRecord{ok: sent}
+		failing := in.polls[o.Upstream].failing
+		in.polls[o.Upstream] = pollRecord{ok: o.SentAt}
 		in.mu.Unlock()
 		if failing {
 			in.nw.headsChanged()
-			if u := in.upstream(upstreamId); !in.nw.sources.pushSource(upstreamId) && u != nil && in.nw.metricsTracker != nil && in.nw.metricsTracker.RenewHashVote(u) {
+			if u := in.upstream(o.Upstream); !in.nw.sources.pushSource(o.Upstream) && u != nil && in.nw.metricsTracker != nil && in.nw.metricsTracker.RenewHashVote(u) {
 				evm.VotersChanged(in.nw)
 				in.nw.sources.wake()
 			}
 		}
 	}
-	if malformed != nil {
-		in.count(upstreamId, "malformed")
+	if o.Malformed != nil {
+		in.count(o.Upstream, "malformed")
 		return false
 	}
-	passed = in.header(upstreamId, sh, kind, false, sent)
-	if u := in.upstream(upstreamId); passed && u != nil && kind != evm.HeaderReadFull {
-		in.nw.seedHeadBlock(u, sh)
+	if !in.header(o.Upstream, o.Header, o.Kind, false, o.SentAt) {
+		return false
 	}
-	return passed
+	u := in.upstream(o.Upstream)
+	switch {
+	case u == nil, o.Kind == evm.HeaderReadFull:
+	case o.Kind == evm.HeaderStreamed:
+		if poller, ok := u.EvmStatePoller().(*evm.EvmStatePoller); ok {
+			poller.Pushed(o.RecvAt)
+		}
+	default:
+		in.nw.seedHeadBlock(u, o.Header)
+	}
+	return true
 }
 
 // PollFailed notes a poll of upstreamId's latest, sent at started, that its

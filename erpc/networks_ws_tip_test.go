@@ -485,14 +485,14 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	}
 	require.Equal(t, int64(1000), servedHead(network, ctx).Latest)
 
-	network.intake.Polled("unknown", polledHead(t, "a", 1020), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "unknown", Header: polledHead(t, "a", 1020), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	time.Sleep(100 * time.Millisecond)
 	assert.Equal(t, int64(1000), servedHead(network, ctx).Latest, "an unknown source must not lift latest")
 
-	network.intake.Polled("primary-1", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyPinned(t, network, 1001, "an eligible source's head votes")
 	assert.Equal(t, int64(1000), servedHead(network, ctx).Latest, "one eligible source alone must not lift latest")
-	network.intake.Polled("primary-2", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyLatest(t, ctx, network, 1001, "a quorum of eligible sources lifts latest")
 }
 
@@ -525,11 +525,11 @@ func TestNetworkIntake_PolicyExcludedUpstreamNeverReachesClients(t *testing.T) {
 			})
 	}()
 
-	network.intake.Polled("fallback-1", polledHead(t, "b", 1010), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "b", 1010), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	assert.Equal(t, int64(1010), byId["fallback-1"].EvmStatePoller().LatestBlock(), "its own poller still sees the head")
 	for _, id := range []string{"primary-1", "primary-2"} {
-		network.intake.Polled(id, polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
-		network.intake.Polled(id, polledHead(t, "a", 1002), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: id, Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+		network.intake.Observe(evm.Observation{Upstream: id, Header: polledHead(t, "a", 1002), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	}
 
 	for _, want := range []uint64{1001, 1002} {
@@ -580,9 +580,9 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 		// The primary's head is pinned in a batch of its own: in one batch
 		// with the fallback's, the two tie with nothing pinned, and rule 4
 		// takes the higher root.
-		network.intake.Polled("primary-2", polledHead(t, "a", 1000), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		eventuallyPinned(t, network, 1000, "the primary's head pins")
-		network.intake.Polled("fallback-1", polledHead(t, "b", 1010), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "b", 1010), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		assert.Equal(t, int64(1010), ups["fallback-1"].EvmStatePoller().LatestBlock(),
 			"the fallback's poller still sees its head")
 		time.Sleep(100 * time.Millisecond)
@@ -592,7 +592,7 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 		assert.True(t, network.intake.admits("primary-2"), "the primary's topics are admitted")
 		assert.False(t, network.intake.admits("fallback-1"), "the fallback's topics stay held while the primary streams")
 
-		network.intake.Polled("primary-2", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		// One vote serves only a hash that recomputes (spec §19 U8): the
 		// test headers' do not, so the primary's vote shows in the pins.
 		eventuallyPinned(t, network, 1001, "the primary's head votes")
@@ -604,7 +604,7 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 		defer cancel()
 		network, _ := setup(t, ctx, true)
 
-		network.intake.Polled("fallback-1", polledHead(t, "b", 1010), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "b", 1010), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		eventuallyPinned(t, network, 1010, "with no primary source, the fallback votes")
 	})
 
@@ -614,9 +614,9 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 		defer cancel()
 		network, ups := setup(t, ctx, false)
 
-		network.intake.Polled("primary-1", polledHead(t, "a", 1000), nil, evm.HeaderStreamed, time.Now())
-		network.intake.Polled("primary-2", polledHead(t, "a", 1000), nil, evm.HeaderStreamed, time.Now())
-		network.intake.Polled("fallback-1", polledHead(t, "b", 1010), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+		network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+		network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "b", 1010), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		time.Sleep(100 * time.Millisecond)
 		require.Less(t, pinned(network), int64(1010))
 
@@ -624,7 +624,7 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 		ups["primary-2"].Cordon("*", "test")
 		policy.TickForTest(network.policyEngine, network.networkId, "*")
 
-		network.intake.Polled("fallback-1", polledHead(t, "b", 1011), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "b", 1011), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		eventuallyPinned(t, network, 1011, "excluded primaries no longer hold the fallback back")
 	})
 
@@ -638,8 +638,8 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 			noPolicy:       true,
 		})
 
-		network.intake.Polled("primary-1", polledHead(t, "a", 1000), nil, evm.HeaderStreamed, time.Now())
-		network.intake.Polled("fallback-1", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+		network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+		network.intake.Observe(evm.Observation{Upstream: "fallback-1", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 		eventuallyPinned(t, network, 1001, "without failover every eligible source votes")
 	})
 }
@@ -679,13 +679,13 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 		}).
 		Reply(200).JSON([]byte(`{"result":"0x7b"}`))
 
-	network.intake.Polled("rpc2", polledHead(t, "e", 5_000_000), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "e", 5_000_000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	time.Sleep(300 * time.Millisecond) // let the async verification finish (and fail / cordon)
 	assert.Equal(t, int64(1000), u.EvmStatePoller().LatestBlock())
 	assert.Less(t, pinned(network), int64(5_000_000))
 
 	// Still cross-wired: small advances must not move the counter or vote.
-	network.intake.Polled("rpc2", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	u.EvmStatePoller().SuggestLatestBlock(1001, time.Now())
 	require.Never(t, func() bool {
 		return u.EvmStatePoller().LatestBlock() != 1000 || pinned(network) > 1000
@@ -696,8 +696,8 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return !u.EvmStatePoller().(interface{ ChainIdCordoned() bool }).ChainIdCordoned()
 	}, 5*time.Second, 20*time.Millisecond, "2 matching rechecks lift the cordon")
-	network.intake.Polled("rpc2", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
-	network.intake.Polled("rpc2", polledHead(t, "a", 1002), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "a", 1002), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyPinned(t, network, 1002, "the next heads of the right chain vote after the lift")
 }
 
@@ -714,7 +714,7 @@ func TestNetworkIntake_VoteBehindClientAnswersWaitsOneBatch(t *testing.T) {
 
 	network, u := setupWsTipNetwork(t, ctx, "rpc5", "http://rpc5.localhost")
 	u.EvmStatePoller().SuggestLatestBlock(1000, time.Now())
-	network.intake.Polled("rpc5", polledHead(t, "a", 1000), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc5", Header: polledHead(t, "a", 1000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyPinned(t, network, 1000, "the source pins 1000")
 	tracker := network.chainTracker
 
@@ -769,7 +769,7 @@ func TestNetworkIntake_VoteBehindClientAnswersWaitsOneBatch(t *testing.T) {
 	for i := range mailboxMessages {
 		tracker.Observe("client", answer(mailboxMessages+i), false)
 	}
-	network.intake.Polled("rpc5", polledHead(t, "a", 1001), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc5", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	releasedAt = time.Now()
 	released.Store(true)
 	close(releases["stall-2"])
@@ -796,7 +796,7 @@ func TestNetworkIntake_WithholdsUnverifiableSource(t *testing.T) {
 	network, _ := setupWsTipNetwork(t, ctx, "rpc3", "http://rpc3.localhost")
 	before := pinned(network)
 
-	network.intake.Polled("not-in-this-network", polledHead(t, "a", 5_000_000), nil, evm.HeaderStreamed, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "not-in-this-network", Header: polledHead(t, "a", 5_000_000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	time.Sleep(100 * time.Millisecond)
 	assert.Equal(t, before, pinned(network))
 }
