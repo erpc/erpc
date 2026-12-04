@@ -197,10 +197,11 @@ func (t *ChainTracker) fetchDue() time.Time {
 	return at
 }
 
-// fetchCandidate is one voter the loop may fetch, with its explicit
-// statePollerDebounce (0: none).
+// fetchCandidate is one voter the loop may fetch, its poller, and its
+// explicit statePollerDebounce (0: none).
 type fetchCandidate struct {
 	id       string
+	poller   common.EvmStatePoller
 	debounce time.Duration
 }
 
@@ -228,7 +229,7 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 			continue
 		}
 		if p := eu.EvmStatePoller(); p != nil && !p.IsObjectNull() && !p.HeadBackingOff() {
-			cand := fetchCandidate{id: id}
+			cand := fetchCandidate{id: id, poller: p}
 			if cfg := ups[i].Config(); cfg != nil && cfg.Evm != nil {
 				cand.debounce = cfg.Evm.StatePollerDebounce.Duration()
 			}
@@ -286,10 +287,12 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // (runFresh), then, while the lane has demand and the tick is due, ticks:
 // the next tick a period on (the pace, when paced demand alone is
 // slower; on a halt, the top sight older than 2 bt, a gap doubled each
-// tick, at most W), and a fetch of the rotation's next eligible voter
-// unless the top sight is too young (quiet) or a fetch of any voter was
-// sent within the period (fetchedAt): a health poll or a client read of
-// latest is the tick's sample. A tick is the loop's only periodic fetch.
+// tick, at most W), a note to each candidate's health poll that the loop
+// rotates over it (LoopRuns), and a fetch of the rotation's next eligible
+// voter unless the top sight is too young (quiet) or a fetch of any voter
+// was sent within the period (fetchedAt): a health poll or a client read
+// of latest is the tick's sample. A tick is the loop's only periodic
+// fetch.
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -310,11 +313,18 @@ func (t *ChainTracker) runFetcher() {
 	} else {
 		c.halt = 0
 	}
-	c.nextAt = now.Add(max(p, c.halt))
+	gap := max(p, c.halt)
+	c.nextAt = now.Add(gap)
+	cands := t.fetchCandidates()
+	for _, cand := range cands {
+		if ep, ok := cand.poller.(*EvmStatePoller); ok {
+			ep.LoopRuns(time.Duration(len(cands))*gap, now.Add(2*gap))
+		}
+	}
 	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) || now.Sub(c.fetchedAt) < p {
 		return
 	}
-	if cand, ok := c.next(t.fetchCandidates(), now); ok {
+	if cand, ok := c.next(cands, now); ok {
 		t.fire(cand.id, now, "tick", time.Time{})
 	}
 }

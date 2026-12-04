@@ -928,6 +928,28 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval after the fetch that met the pass")
 	})
 
+	t.Run("while a head loop rotates over the upstream a met poll waits a rotation more", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-loop", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				latest.Add(1)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval, rotation = 300 * time.Millisecond, 200 * time.Millisecond
+		p.LoopRuns(rotation, time.Now().Add(time.Hour))
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		time.Sleep(time.Until(start.Add(interval + interval/2)))
+		assert.Equal(t, int64(1), latest.Load(), "the loop's next visit may still meet the poll")
+		time.Sleep(time.Until(start.Add(interval + rotation + interval/2)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval and a rotation after the fetch that met the pass")
+	})
+
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {
 		var failing sync.Mutex
 		fail := true

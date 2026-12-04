@@ -143,6 +143,9 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
+	// loopNote is the last note of a lane's head loop that rotates over
+	// the upstream (LoopRuns); nil before any.
+	loopNote atomic.Pointer[loopNote]
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -306,10 +309,10 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within the interval. A latest part
-// met by evidence taken at at runs again at at plus the interval, alone:
-// a fetch sent just after a pass met the next pass too, and the
-// upstream's report then aged up to two intervals (§19 U12).
+// part is met by any local fetch sent within its pace (latestPace). A
+// latest part met by evidence taken at at runs again at at plus the pace,
+// alone: a fetch sent just after a pass met the next pass too, and the
+// upstream's report then aged up to two paces (§19 U12).
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -317,25 +320,63 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	defer latest.Stop()
 	for {
 		var at time.Time
+		var pace time.Duration
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
 		case <-ticker.C:
-			at = e.pollPass(interval)
+			pace = e.latestPace(interval, time.Now())
+			at = e.pollPass(pace)
 		case <-latest.C:
-			at = e.pollLatestPass(interval)
+			pace = e.latestPace(interval, time.Now())
+			at = e.pollLatestPass(pace)
 		}
 		next := interval
-		if d := time.Until(at.Add(interval)); !at.IsZero() && d > 0 {
+		if d := time.Until(at.Add(pace)); !at.IsZero() && d > 0 {
 			next = d
 		}
 		latest.Reset(next)
 	}
 }
 
-// pollInterval is the upstream's statePollerInterval, its health poll's
-// latest pace (pollPass); 0 with none.
+// loopNote is a lane's head loop's note on an upstream it rotates over:
+// the loop runs until until and fetches each voter once per rotation
+// when it fetches at every tick.
+type loopNote struct {
+	until    time.Time
+	rotation time.Duration
+}
+
+// LoopRuns notes that a lane's head loop rotates over the upstream until
+// until, one fetch of each voter per rotation (latestPace). The note that
+// runs longest stands.
+func (e *EvmStatePoller) LoopRuns(rotation time.Duration, until time.Time) {
+	if e.IsObjectNull() {
+		return
+	}
+	n := &loopNote{until: until, rotation: rotation}
+	for {
+		cur := e.loopNote.Load()
+		if cur != nil && cur.until.After(until) || e.loopNote.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// latestPace is how old a local fetch may be and still meet the health
+// poll's latest part at now: the interval; while a lane's head loop
+// rotates over the upstream (LoopRuns), the interval plus a rotation, at
+// most two intervals: the poll leaves the upstream to the loop's next
+// visit and fetches only when that visit did not come.
+func (e *EvmStatePoller) latestPace(interval time.Duration, now time.Time) time.Duration {
+	if n := e.loopNote.Load(); n != nil && now.Before(n.until) {
+		return interval + min(n.rotation, interval)
+	}
+	return interval
+}
+
+// pollInterval is the upstream's statePollerInterval; 0 with none.
 func (e *EvmStatePoller) pollInterval() time.Duration {
 	if c := e.upstream.Config(); c != nil && c.Evm != nil {
 		return c.Evm.StatePollerInterval.Duration()
@@ -344,9 +385,9 @@ func (e *EvmStatePoller) pollInterval() time.Duration {
 }
 
 // pollPass is one health poll, its latest part met by any local fetch
-// sent within interval: the time of the latest part's evidence, zero for
+// sent within pace: the time of the latest part's evidence, zero for
 // none. A panic ends the pass, never the loop.
-func (e *EvmStatePoller) pollPass(interval time.Duration) (at time.Time) {
+func (e *EvmStatePoller) pollPass(pace time.Duration) (at time.Time) {
 	defer e.recoverHeadPanic("poll-loop")
 	// Calculate timeout based on shared state config:
 	// 1. Wait for distributed lock (up to lockTtl)
@@ -367,7 +408,7 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) (at time.Time) {
 
 	nctx, cancel := context.WithTimeout(e.appCtx, timeout)
 	defer cancel()
-	at, err := e.poll(nctx, interval)
+	at, err := e.poll(nctx, pace)
 	if err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
@@ -381,9 +422,9 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) (at time.Time) {
 
 // pollLatestPass is a health poll's latest part alone (pollLoop): the
 // time of its evidence, zero for none.
-func (e *EvmStatePoller) pollLatestPass(interval time.Duration) (at time.Time) {
+func (e *EvmStatePoller) pollLatestPass(pace time.Duration) (at time.Time) {
 	defer e.recoverHeadPanic("poll-loop")
-	at, err := e.pollLatest(e.appCtx, interval)
+	at, err := e.pollLatest(e.appCtx, pace)
 	if err != nil {
 		e.logger.Debug().Err(err).Msg("failed to get latest block number in evm state poller")
 	}
