@@ -392,7 +392,7 @@ func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan,
 				sel = d.UseUpstream
 			}
 		}
-		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, sel, int64(hi), true)
+		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, sel, int64(hi), true, nil)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
