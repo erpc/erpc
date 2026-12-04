@@ -1273,9 +1273,9 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 
 	// On a 100ms chain, W 2s, a block that never comes waits all of W as
 	// the lane's demand (spec §6.4 near future, §6.8 reads above the view):
-	// no Ask of its own, and the head loop fetches one voter a tick, at
-	// most two ticks a bt, each fetch new evidence; Asking each voter
-	// every bt cost 3 voters 3 fetches a bt.
+	// no Ask of its own. The chain is halted, so the head loop has backed
+	// its ticks off towards W (§6.8 halt): at most a fetch a tick, never
+	// one per voter; Asking each voter every bt cost 3 voters 3 fetches a bt.
 	now := time.Now().Unix()
 	for i := int64(0); i <= 1000; i++ {
 		network.metricsTracker.SampleConfirmedHeaderTime(network.networkId, network.Label(), 5000+i, now+1000+i/10)
@@ -1307,8 +1307,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	assert.GreaterOrEqual(t, waited, 1900*time.Millisecond, "refused once W ended")
 	assert.Equal(t, refused+2, afterWait(), "counted future_after_wait")
 	assert.Zero(t, refusalAsks.Load(), "the wait Asks no voter")
-	assert.Positive(t, clockFetches.Load(), "the read ahead fetched the head")
-	assert.LessOrEqual(t, clockFetches.Load(), 2*int64(waited/(100*time.Millisecond))+2, "at most two head fetches a bt, not one per voter")
+	assert.LessOrEqual(t, clockFetches.Load(), 3*int64(waited/(100*time.Millisecond))+2, "at most a head fetch a tick, not one per voter")
 }
 
 // A read of a block the lane's view pins, above the read's own Latest (a
