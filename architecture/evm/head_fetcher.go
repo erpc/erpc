@@ -464,19 +464,28 @@ func (t *ChainTracker) Proven(n uint64, by string) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.prove(n, by) }})
 }
 
-// prove fetches by's latest now (proof) while n is above the top sight,
-// by is eligible and had no proof fetch within the period.
+// prove fetches a voter's latest now (proof) while n is above the top
+// sight: by when it is eligible, else the rotation's next eligible voter
+// (by is "" when no voter is known to hold n); at most once per period
+// per voter.
 func (t *ChainTracker) prove(n uint64, by string) {
 	c := &t.fetcher
 	now := time.Now()
-	if n <= c.top() || by == "" || now.Before(c.proofAt[by].Add(c.period(t.BlockTime()))) {
+	if n <= c.top() {
 		return
 	}
 	cands := t.fetchCandidates()
-	if i := slices.IndexFunc(cands, func(cand fetchCandidate) bool { return cand.id == by }); i < 0 || !c.eligible(cands[i], now) {
+	i := slices.IndexFunc(cands, func(cand fetchCandidate) bool { return cand.id == by })
+	cand, ok := fetchCandidate{}, i >= 0 && c.eligible(cands[i], now)
+	if ok {
+		cand = cands[i]
+	} else {
+		cand, ok = c.next(cands, now)
+	}
+	if !ok || now.Before(c.proofAt[cand.id].Add(c.period(t.BlockTime()))) {
 		return
 	}
-	if t.fire(by, now, "proof") != nil {
-		c.proofAt[by] = now
+	if t.fire(cand.id, now, "proof") != nil {
+		c.proofAt[cand.id] = now
 	}
 }

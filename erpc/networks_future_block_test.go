@@ -1272,9 +1272,9 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	time.Sleep(time.Second)
 
 	// On a 100ms chain, W 2s, a block that never comes waits all of W as
-	// the lane's read ahead (spec §6.4 near future, §6.8 shared early
-	// fetch): no Ask of its own, and the clock fetches one voter at a
-	// time, about once a bt, each fetch new evidence; Asking each voter
+	// the lane's demand (spec §6.4 near future, §6.8 reads above the view):
+	// no Ask of its own, and the head loop fetches one voter a tick, at
+	// most two ticks a bt, each fetch new evidence; Asking each voter
 	// every bt cost 3 voters 3 fetches a bt.
 	now := time.Now().Unix()
 	for i := int64(0); i <= 1000; i++ {
@@ -1308,7 +1308,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	assert.Equal(t, refused+2, afterWait(), "counted future_after_wait")
 	assert.Zero(t, refusalAsks.Load(), "the wait Asks no voter")
 	assert.Positive(t, clockFetches.Load(), "the read ahead fetched the head")
-	assert.LessOrEqual(t, clockFetches.Load(), int64(waited/(100*time.Millisecond))+2, "about one head fetch a bt, not one per voter")
+	assert.LessOrEqual(t, clockFetches.Load(), 2*int64(waited/(100*time.Millisecond))+2, "at most two head fetches a bt, not one per voter")
 }
 
 // A read of a block the lane's view pins, above the read's own Latest (a
@@ -1751,35 +1751,19 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 
 	// A block by hash above Latest is no vote: by hash a node also answers
 	// a side block it saw. hf1 answers a side block 102 (hash b2) on the
-	// view's 101; the view never takes it, and the trigger fetches 102 by
-	// number from hf1, its canonical block (spec §6.8 trigger, held).
+	// view's 101; the view never takes it (spec §6.8 proof: no fetch by
+	// number, the answer only has its upstream's head fetched).
 	sideHash := "0x00000000000000000000000000000000000000000000000000000000000000b2"
 	side, err := json.Marshal(fakeHeader(102, sideHash, tipHash("a", 101), 1_700_000_102))
 	require.NoError(t, err)
-	var byHashCalls, heldFetches atomic.Int64
+	var byHashCalls atomic.Int64
 	mockMethodAnswer("eth_getBlockByHash", string(side), &byHashCalls, "hf1")
-	gockWhole("http://hf1.localhost", func(req *gock.Request) {
-		req.Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				if r.URL.Host != "hf1.localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
-					return false
-				}
-				heldFetches.Add(1)
-				return true
-			}).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 102)) + `}`))
-	})
 	const sideReq = `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["` + "0x00000000000000000000000000000000000000000000000000000000000000b2" + `",false]}`
 	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(sideReq)))
 	require.NoError(t, err)
 	jrr, err = resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	assert.Contains(t, jrr.GetResultString(), sideHash, "the side block, as returned")
-	require.Eventually(t, func() bool { return heldFetches.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
-		"the by-hash answer has its upstream's block 102 fetched by number")
 	assert.Never(t, func() bool {
 		c, ok := fresh.chainTracker.View().PinAt(102)
 		return ok && fmt.Sprintf("0x%x", c.Hash) == sideHash
