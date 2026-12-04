@@ -109,7 +109,11 @@ func (v *fetchVoter) heldWait() time.Duration {
 // fetch sent before it that brought a higher number shows the voter
 // lagged by at least the gap. A first sight above number decides it now
 // if there is one, else when it comes (saw); each answer is decided once.
+// Its send is the loop's newest fetched sample (fetchedAt).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
+	if sent.After(c.fetchedAt) {
+		c.fetchedAt = sent
+	}
 	v := c.voter(id)
 	if v.asked == number && v.askedAt.Equal(sent) {
 		return

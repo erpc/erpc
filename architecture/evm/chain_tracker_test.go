@@ -897,6 +897,17 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick", "b:tick"}, out(f), "the next tick fetches the next voter")
 		}},
+		{"any voter's fetched answer sent within the period is the tick's sample", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			aged(f)
+			f.answered("c", 10, time.Now().Add(-100*time.Millisecond))
+			c.runFetcher()
+			assert.Empty(t, out(f), "a health poll of c 100 ms ago: no tick fetch (P20-asym-slow paid both)")
+			f.fetchedAt = time.Now().Add(-time.Second)
+			f.nextAt = time.Time{}
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "the poll a period old: the tick fetches")
+		}},
 		{"the rotation passes busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
 			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", debounce: time.Minute}, {id: "d"}}

@@ -34,6 +34,10 @@ type headFetcher struct {
 	// not: the lane is cache-fed while it reaches the top's parent
 	// (cacheFed).
 	cachedTo uint64
+	// fetchedAt is the send of the newest fetched answer of any voter,
+	// the loop's, a health poll's or a client read's (answered): a tick
+	// within P of it fetches nothing.
+	fetchedAt time.Time
 	// nextAt is the loop's next tick; rot the rotation's next voter; halt
 	// the gap a halt backed the ticks off to, 0 while blocks come.
 	nextAt time.Time
@@ -290,8 +294,9 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // the next tick a period on (the pace, when paced demand alone is
 // slower; on a halt, the top sight older than 2 bt, a gap doubled each
 // tick, at most W), and a fetch of the rotation's next eligible voter
-// unless the top sight is too young (quiet). A tick is the loop's only
-// periodic fetch.
+// unless the top sight is too young (quiet) or a fetch of any voter was
+// sent within the period (fetchedAt): a health poll or a client read of
+// latest is the tick's sample. A tick is the loop's only periodic fetch.
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -313,7 +318,7 @@ func (t *ChainTracker) runFetcher() {
 		c.halt = 0
 	}
 	c.nextAt = now.Add(max(p, c.halt))
-	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) {
+	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) || now.Sub(c.fetchedAt) < p {
 		return
 	}
 	if cand, ok := c.next(t.fetchCandidates(), now); ok {
