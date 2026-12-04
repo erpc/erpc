@@ -580,8 +580,9 @@ func (t *ChainTracker) endEdge() {
 }
 
 // runEdge runs the idle edge until an answer above the view it came to
-// (spec §6.8). A fetch already out (the paced loop's, a fix, a vote)
-// brings a head as soon as one the edge would send: it waits on those.
+// (spec §6.8). A head fetch already out and not hedged (the paced loop's,
+// a fix, a vote) brings a head as soon as one the edge would send: it
+// waits on those.
 // With none, it sends the fixes a stuck view needs (fixUp), else fetches
 // q voters' heads: after an idle 2 W the answer jumps over blocks the
 // pins lack, and q answers link it in one round trip. Each fetch
@@ -591,8 +592,11 @@ func (t *ChainTracker) endEdge() {
 func (t *ChainTracker) runEdge(cands []fetchCandidate, now time.Time, bt time.Duration) {
 	c := &t.fetcher
 	if len(c.edge) == 0 {
+		// A hedged fetch already has a successor, and a block's by-number
+		// fetch brings no head: adopted, the edge waited on a hung fetch
+		// and sent none, or ended on a null with no head fetched.
 		for _, v := range c.ups {
-			if v.out != nil {
+			if v.out != nil && !v.out.hedged && v.out.number == 0 {
 				c.edge = append(c.edge, v.out)
 			}
 		}
@@ -1138,11 +1142,13 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		}
 	}
 	sh, ok := a.Header.(SourceHeader)
-	if e := t.edge.Load(); e != nil && c.edgeTo == 0 && a.Err == nil && ok && sh.h != nil && sh.h.number > e.from && slices.Contains(c.edge, f) {
+	if e := t.edge.Load(); e != nil && c.edgeTo == 0 && a.Err == nil && ok && sh.h != nil && sh.h.number > e.from && sh.h.number <= c.top() && slices.Contains(c.edge, f) {
 		// The edge waits for the view to reach what a fetch of it brought:
 		// a jump over blocks the pins lack reaches it only once linked.
 		// Taken against the view the read came to, not the view now: the
-		// fetch's header can move the view before its answer comes.
+		// fetch's header can move the view before its answer comes. A head
+		// more than the window above the pins is no sight (handleHeader):
+		// one voter's far head (§19 U12) held every read for W.
 		c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
 	}
 	if a.Err == nil && ok && sh.h != nil && !a.At.IsZero() && f.number == 0 {
