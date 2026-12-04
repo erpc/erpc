@@ -963,10 +963,8 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				}
 				c.publishCredit()
 			}
-			for range 4 {
+			for range creditFit {
 				observe(600 * time.Millisecond)
-			}
-			for range 4 {
 				f.bound("b", 900*time.Millisecond, true)
 			}
 			c.publishCredit()
