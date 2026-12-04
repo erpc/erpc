@@ -1531,19 +1531,20 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	require.NoError(t, err)
 	var byHashCalls, heldFetches atomic.Int64
 	mockMethodAnswer("eth_getBlockByHash", string(side), &byHashCalls, "hf1")
-	gock.New("http://hf1.localhost").
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			body := util.SafeReadBody(r)
-			if r.URL.Host != "hf1.localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
-				return false
-			}
-			heldFetches.Add(1)
-			return true
-		}).
-		Reply(200).
-		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 102)) + `}`))
+	gockWhole("http://hf1.localhost", func(req *gock.Request) {
+		req.Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				if r.URL.Host != "hf1.localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+					return false
+				}
+				heldFetches.Add(1)
+				return true
+			}).
+			Reply(200).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 102)) + `}`))
+	})
 	const sideReq = `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["` + "0x00000000000000000000000000000000000000000000000000000000000000b2" + `",false]}`
 	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(sideReq)))
 	require.NoError(t, err)
