@@ -547,7 +547,7 @@ export interface SharedStateConfig {
    */
   connector?: ConnectorConfig;
   /**
-   * FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+   * FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
    * It is a seconds-scale network timeout and NOT a foreground latency budget.
    */
   fallbackTimeout?: Duration;
@@ -557,8 +557,8 @@ export interface SharedStateConfig {
    */
   lockTtl?: Duration;
   /**
-   * LockMaxWait caps how long the foreground path will wait to acquire the lock
-   * before proceeding locally and deferring the remote write to background.
+   * LockMaxWait caps how long a background counter push waits for a lock another
+   * instance holds (retrying every lockRetryInterval) before it relies on its publish.
    */
   lockMaxWait?: Duration;
   /**

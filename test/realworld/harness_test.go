@@ -131,6 +131,7 @@ func newHarness(t *testing.T, dir string, withRedis bool) *harness {
 		latests: make(map[int]map[hash]time.Time)}
 	if withRedis {
 		h.redis = startRedis(t, dir)
+		h.redis.px = h.newProxy("redis", fmt.Sprintf("127.0.0.1:%d", h.redis.port), false)
 	}
 	t.Cleanup(h.stop)
 	return h
@@ -823,9 +824,13 @@ func sumOf(ss []series, name string, match map[string]string) (float64, bool) {
 // --- redis ---
 //
 
+// redisServer is the phase's redis-server. Pods reach it through px, a
+// fault proxy (§19 N6: slow, black-holed, flapping); the harness's own
+// commands (do) go to port directly.
 type redisServer struct {
 	port   int
 	dir    string
+	px     *proxy
 	cmd    *exec.Cmd
 	exited chan struct{}
 }
@@ -1157,7 +1162,7 @@ func podConfig(p *pod, redis *redisServer, nets []*netSpec) []byte {
 		db["sharedState"] = m{
 			"clusterKey": key,
 			"connector": m{"id": "shared", "driver": "redis", "redis": m{
-				"uri": fmt.Sprintf("redis://127.0.0.1:%d/0", redis.port),
+				"uri": fmt.Sprintf("redis://%s/0", redis.px.ln.Addr()),
 			}},
 		}
 	}

@@ -97,7 +97,7 @@ func NewSharedStateRegistry(
 	}
 	lockTtl := cfg.LockTtl.Duration()
 	if lockTtl <= 0 {
-		lockTtl = 4 * time.Second
+		lockTtl = 2*fallbackTimeout + time.Second
 	}
 	lockMaxWait := cfg.LockMaxWait.Duration()
 	if lockMaxWait <= 0 {
@@ -266,11 +266,12 @@ func (r *sharedStateRegistry) EndTurn(ctx context.Context, key string, claim int
 	return rec.FailedInARow, true
 }
 
-// lockTurn takes the lock of the turns at fkey, waiting at most lockMaxWait,
-// and returns where its holder reads and writes the turn record.
+// lockTurn takes the lock of the turns at fkey, waiting at most lockMaxWait
+// for another holder, and returns where its holder reads and writes the turn
+// record. Each try is a round trip of up to fallbackTimeout, as for a counter.
 func (r *sharedStateRegistry) lockTurn(ctx context.Context, fkey string) (store lockedStore, unlock func(), err error) {
-	lockCtx, cancel := context.WithTimeout(ctx, r.lockMaxWait)
-	lock, err := r.connector.Lock(lockCtx, fkey, r.lockTtl)
+	lockCtx, cancel := context.WithTimeout(ctx, r.lockMaxWait+r.fallbackTimeout)
+	lock, err := r.connector.Lock(lockCtx, fkey, r.lockTtl, r.lockMaxWait)
 	cancel()
 	if err != nil {
 		return nil, nil, err

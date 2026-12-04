@@ -692,7 +692,9 @@ func (p *PostgreSQLConnector) get(ctx context.Context, q pgQuerier, span trace.S
 	return value, err
 }
 
-func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+// Lock tries once, whatever wait: a held advisory lock attempt keeps a pooled
+// connection checked out, so it is not retried.
+func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl, _ time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "PostgreSQLConnector.Lock")
 	defer span.End()
 
@@ -708,6 +710,10 @@ func (p *PostgreSQLConnector) Lock(ctx context.Context, key string, ttl time.Dur
 		return nil, err
 	}
 	defer release()
+
+	// setTimeout bounds the try, as for every other write; the tx outlives it.
+	ctx, cancel := context.WithTimeout(ctx, p.setTimeout)
+	defer cancel()
 
 	// Generate consistent hash for the key as advisory lock ID
 	h := fnv.New64a()
@@ -788,9 +794,8 @@ func (l *postgresLock) Unlock(ctx context.Context) error {
 	return nil
 }
 
-// Get, Set and PublishCounterInt64 run in the lock's transaction, on the
-// connection the lock holds: see storeUnder. A write shows to others, and a
-// notify reaches them, when Unlock commits.
+// Get and Set run in the lock's transaction, on the connection the lock
+// holds: see storeUnder. A write shows to others when Unlock commits.
 func (l *postgresLock) Get(ctx context.Context, index, partitionKey, rangeKey string, _ interface{}) ([]byte, error) {
 	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.Get")
 	defer span.End()
@@ -801,12 +806,6 @@ func (l *postgresLock) Set(ctx context.Context, partitionKey, rangeKey string, v
 	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.Set")
 	defer span.End()
 	return l.connector.set(ctx, l.tx, span, partitionKey, rangeKey, value, ttl)
-}
-
-func (l *postgresLock) PublishCounterInt64(ctx context.Context, key string, value CounterInt64State) error {
-	ctx, span := common.StartSpan(ctx, "PostgreSQLLock.PublishCounterInt64")
-	defer span.End()
-	return l.connector.publish(ctx, l.tx, span, key, value)
 }
 
 func (p *PostgreSQLConnector) WatchCounterInt64(ctx context.Context, key string) (<-chan CounterInt64State, func(), error) {
@@ -893,10 +892,6 @@ func (p *PostgreSQLConnector) PublishCounterInt64(ctx context.Context, key strin
 	}
 	defer release()
 
-	return p.publish(ctx, pool, span, key, value)
-}
-
-func (p *PostgreSQLConnector) publish(ctx context.Context, q pgQuerier, span trace.Span, key string, value CounterInt64State) error {
 	p.logger.Debug().Str("key", key).Int64("value", value.Value).Msg("publishing counter update to postgres")
 
 	channel := sanitizeChannelName(fmt.Sprintf("counter_%s", key))
@@ -905,7 +900,7 @@ func (p *PostgreSQLConnector) publish(ctx context.Context, q pgQuerier, span tra
 		common.SetTraceSpanError(span, err)
 		return err
 	}
-	_, err = q.Exec(ctx, "SELECT pg_notify($1, $2)", channel, string(payload))
+	_, err = pool.Exec(ctx, "SELECT pg_notify($1, $2)", channel, string(payload))
 
 	if err != nil {
 		common.SetTraceSpanError(span, err)

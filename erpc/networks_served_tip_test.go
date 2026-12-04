@@ -73,12 +73,13 @@ func setupServedTipNetwork(t testing.TB, ctx context.Context, fixtures []servedT
 
 func setupServedTipNetworkWith(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig) (*Network, []*upstream.Upstream) {
 	t.Helper()
-	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval)
+	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval, nil)
 }
 
 // setupServedTipNetworkEvery is setupServedTipNetworkWith whose head loop
-// computes on its timer every headRefresh, besides every wake.
-func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration) (*Network, []*upstream.Upstream) {
+// computes on its timer every headRefresh, besides every wake; configure,
+// when set, edits the network's config before the network runs.
+func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration, configure func(*common.NetworkConfig)) (*Network, []*upstream.Upstream) {
 	t.Helper()
 	// The network's goroutines read package variables later tests swap.
 	ctx, cancel := context.WithCancel(ctx)
@@ -124,15 +125,16 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			Evm:           evmCfg,
 		})
 
-		gock.New(endpoint).
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return strings.Contains(body, `eth_chainId`)
-			}).
-			Reply(200).
-			JSON([]byte(`{"result":"0x7b"}`))
+		gockWhole(endpoint, func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return strings.Contains(body, `eth_chainId`)
+				}).
+				Reply(200).
+				JSON([]byte(`{"result":"0x7b"}`))
+		})
 	}
 
 	rateLimitersRegistry, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
@@ -180,6 +182,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			ChainId:   chainID,
 			ServedTip: stCfg,
 		},
+	}
+	if configure != nil {
+		configure(networkConfig)
 	}
 
 	network, err := NewNetwork(
@@ -547,12 +552,13 @@ func TestServedTip_GuaranteedMethodClampsTip(t *testing.T) {
 		"trace_block latest pins to its one voter u3 (90)")
 
 	for _, host := range []string{"call-1", "call-2"} {
-		gock.New("http://" + host + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_call") }).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x01"}`))
+		gockWhole("http://"+host+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_call") }).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x01"}`))
+		})
 	}
 	nwC, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "call-1", chainID: 123, latestBlock: 100},
@@ -1974,22 +1980,23 @@ func TestServedTip_FinalizedRefreshPassesOverTaglessVoters(t *testing.T) {
 	var stage atomic.Int32
 	polls := map[string]int{}
 	finalizedMock := func(id string, when func() bool, delay time.Duration, reply string) {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			// gock runs filters before it matches the host: count only this vendor's.
-			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
-					return false
-				}
-				mu.Lock()
-				polls[id]++
-				mu.Unlock()
-				return true
-			}).
-			Reply(200).
-			Delay(delay).
-			JSON([]byte(reply))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				// gock runs filters before it matches the host: count only this vendor's.
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
+						return false
+					}
+					mu.Lock()
+					polls[id]++
+					mu.Unlock()
+					return true
+				}).
+				Reply(200).
+				Delay(delay).
+				JSON([]byte(reply))
+		})
 	}
 	always := func() bool { return true }
 	at := func(s int32) func() bool { return func() bool { return stage.Load() == s } }

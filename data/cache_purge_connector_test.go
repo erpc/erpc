@@ -11,6 +11,7 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -234,7 +235,12 @@ func TestPurgeConnectors_UnsupportedReported(t *testing.T) {
 	polMem, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "mem", Network: "*", Method: "*"}, mem)
 	require.NoError(t, err)
 	stub := NewMockConnector("no-purge")
-	stub.On("Lock", ctx, "cache-purge/evm:1", cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
+	// The best-effort lock gets its own deadline, not the whole request's.
+	lockCtx := mock.MatchedBy(func(c context.Context) bool {
+		d, ok := c.Deadline()
+		return ok && time.Until(d) <= cachePurgeLockTTL
+	})
+	stub.On("Lock", lockCtx, "cache-purge/evm:1", cachePurgeLockTTL, cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
 	polStub, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "no-purge", Network: "*", Method: "*"}, stub)
 	require.NoError(t, err)
 

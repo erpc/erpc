@@ -139,7 +139,7 @@ func (n *Network) cacheHeadPolled(block []byte, sent time.Time, number int64) {
 	}
 	if id := n.cacheVoter(""); id != "" {
 		sh, err := evm.ParseSourceHeader(block)
-		n.intake.Polled(id, sh, err, evm.HeaderCached, sent)
+		n.intake.Observe(evm.Observation{Upstream: id, Header: sh, Malformed: err, Kind: evm.HeaderCached, SentAt: sent, RecvAt: time.Now()})
 		return
 	}
 	t.Sighted(uint64(number))
@@ -1085,17 +1085,18 @@ const aboveLatestFloor = 200 * time.Millisecond
 var errAboveLatestBound = errors.New("attempt above Latest passed its bound")
 
 // aboveLatestBound is how long u may take to answer req, an
-// eth_getBlockByNumber above req's Latest (spec §6.4 band): twice its
-// median round trip for that method, at least aboveLatestFloor; 0 for any
-// other request. Some vendors hold such a read until the block exists, for
-// seconds; past its usual answer the attempt is a miss. The median, not a
-// high quantile: the held reads themselves fill a vendor's tail. No bound
-// when u's own head is past the block: the block exists there, and its
-// read is a history read, slower than a tip read (cut at 200 ms, four
-// holders' 400 ms answers ended null in the chain feed's slow reorg walk).
+// eth_getBlockByNumber above req's Latest that the view does not pin
+// (spec §6.4 band): twice its median round trip for that method, at least
+// aboveLatestFloor; 0 for any other request. Some vendors hold such a read
+// until the block exists, for seconds; past its usual answer the attempt
+// is a miss. The median, not a high quantile: the held reads themselves
+// fill a vendor's tail. No bound when the block exists: pinned (Held), or
+// u's own head is past it; its read is then a history read, slower than a
+// tip read (cut at 200 ms, four holders' 400 ms answers ended null in the
+// chain feed's slow reorg walk).
 func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstream) time.Duration {
 	v := req.HeadRefusal()
-	if v == nil || v.Latest <= 0 || v.Block <= v.Latest || !evm.AnswersAtOnce(req) {
+	if !v.Unannounced() || !evm.AnswersAtOnce(req) {
 		return 0
 	}
 	// A credit never lifts a head above Latest, so Latest as the cap

@@ -998,13 +998,13 @@ func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTim
 // tryAcquireLock takes the counter's remote lock and returns where its
 // holder reads and writes the counter (storeUnder); nil when not taken.
 func (c *counterInt64) tryAcquireLock(ctx context.Context) (lockedStore, func()) {
-	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl)
+	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl, c.registry.lockMaxWait)
 	if err != nil {
 		// Log differently based on error type
 		if errors.Is(err, ErrLockHeld) {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("lock held by another instance, proceeding with local lock")
 		} else if errors.Is(err, context.DeadlineExceeded) {
-			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock acquisition timed out waiting for other instance")
+			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock attempt timed out")
 		} else {
 			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("failed to remotely lock counter will only use local lock")
 		}
@@ -1057,7 +1057,9 @@ func (c *counterInt64) tryGetRemoteState(ctx context.Context, store lockedStore)
 	return st, ok
 }
 
-func (c *counterInt64) updateRemoteState(ctx context.Context, store lockedStore, st CounterInt64State) {
+// storeRemoteState writes st to store under the caller's lock, within
+// fallbackTimeout, and returns the state it stored.
+func (c *counterInt64) storeRemoteState(store lockedStore, st CounterInt64State) (CounterInt64State, bool) {
 	if st.UpdatedBy == "" {
 		st.UpdatedBy = c.registry.instanceId
 	}
@@ -1067,26 +1069,41 @@ func (c *counterInt64) updateRemoteState(ctx context.Context, store lockedStore,
 			Str("key", c.key).
 			Int64("value", st.Value).
 			Msg("failed to marshal counter state for remote update")
-		return
+		return st, false
 	}
 
-	err = store.Set(ctx, c.key, "value", payload, nil)
-	if err == nil {
-		err = store.PublishCounterInt64(ctx, c.key, st)
-	}
+	setCtx, setCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+	err = store.Set(setCtx, c.key, "value", payload, nil)
+	setCancel()
 	if err != nil {
 		c.registry.logger.Debug().Err(err).
 			Str("key", c.key).
 			Int64("value", st.Value).
 			Msg("failed to update remote counter value")
-	} else {
-		c.registry.logger.Debug().
+		return st, false
+	}
+	return st, true
+}
+
+// publishStoredState tells other instances about a stored state, within
+// fallbackTimeout.
+func (c *counterInt64) publishStoredState(st CounterInt64State) {
+	pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+	err := c.registry.connector.PublishCounterInt64(pubCtx, c.key, st)
+	pubCancel()
+	if err != nil {
+		c.registry.logger.Debug().Err(err).
 			Str("key", c.key).
 			Int64("value", st.Value).
-			Int64("updatedAt", st.UpdatedAt).
-			Str("updatedBy", st.UpdatedBy).
-			Msg("published counter value to remote")
+			Msg("failed to publish stored counter value")
+		return
 	}
+	c.registry.logger.Debug().
+		Str("key", c.key).
+		Int64("value", st.Value).
+		Int64("updatedAt", st.UpdatedAt).
+		Str("updatedBy", st.UpdatedBy).
+		Msg("published counter value to remote")
 }
 
 // scheduleBackgroundPushCurrent dedupes and pushes the current local value to the
@@ -1125,22 +1142,28 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 
 			// Best-effort fast propagation (no distributed lock): publish the latest state so
 			// other instances can update their local counters quickly via WatchCounterInt64.
-			pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait)
+			// A remote round trip, so fallbackTimeout bounds it: lockMaxWait (a lock
+			// wait) failed every publish once a round trip took longer, and stopped sharing.
+			pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
 			_ = c.registry.connector.PublishCounterInt64(pubCtx, c.key, local)
 			pubCancel()
 
-			// Acquire distributed lock with a bounded wait budget.
-			// NOTE: This is a background operation and MUST NOT block request flow.
-			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait)
+			// Lock to reconcile. Each try is a remote round trip of up to
+			// fallbackTimeout (the connector's setTimeout): bounded by lockMaxWait, a
+			// backend slower than it failed every try and never reconciled.
+			// lockMaxWait only bounds how long a lock another instance holds delays
+			// the next publish; a try that starts by then still gets fallbackTimeout.
+			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait+c.registry.fallbackTimeout)
 			store, unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
-				// Could not acquire lock quickly; rely on publish-only propagation for now.
-				// If newer updates arrive, scheduleBackgroundPushCurrent() will set bgPushRequested
-				// and this loop will run again.
+				// Held elsewhere or failed: the publish above carries this value; a newer
+				// one sets bgPushRequested and runs this loop again.
 				continue
 			}
 
+			var stored CounterInt64State
+			storedOk := false
 			func() {
 				defer unlock()
 
@@ -1177,11 +1200,15 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 				}
 
 				if !remoteOk || local.UpdatedAt > remote.UpdatedAt {
-					pctx, cancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-					c.updateRemoteState(pctx, store, local)
-					cancel()
+					stored, storedOk = c.storeRemoteState(store, local)
 				}
 			}()
+
+			// Publish after unlock: the lock guards the store, not the broadcast,
+			// and lockTtl covers only the read and the write.
+			if storedOk {
+				c.publishStoredState(stored)
+			}
 		}
 	}()
 }

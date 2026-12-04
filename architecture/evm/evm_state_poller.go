@@ -689,6 +689,8 @@ func (e *EvmStatePoller) headBenched() bool {
 // guarded by headAsk.mu; header and err are final once done is closed.
 type headFetch struct {
 	sent time.Time
+	// recv: when its answer came; set by the fetch before it ends.
+	recv time.Time
 	done chan struct{}
 	// fork: a fork Ask started it, so its header goes to intake as
 	// HeaderForkPolled; set before it starts, never after.
@@ -864,7 +866,7 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		if err == nil {
 			sh = SourceHeader{ch}
 		}
-		if !bound.intake.Polled(e.upstream.Id(), sh, err, kind, sent) {
+		if !e.observe(bound, sh, err, kind, sent, time.Now()) {
 			return nil
 		}
 		if e.tracker != nil && e.latestBlockShared.GetValue() >= int64(ch.number) {
@@ -903,7 +905,7 @@ func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.He
 		a.Err = errHeldNotFound
 	case uint64(b.number) != number:
 		a.Err = fmt.Errorf("node answered block %d for number %d", b.number, number)
-	case bound.intake.Polled(e.upstream.Id(), b.header, b.malformed, HeaderHeld, sent):
+	case e.observe(bound, b.header, b.malformed, HeaderHeld, sent, time.Now()):
 		a.Header = b.header
 	}
 	a.Block = e.LatestBlock()
@@ -1103,7 +1105,7 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 	sh, late := takeUnbound(f, src)
 	a.mu.Unlock()
 	if late {
-		src.intake.Polled(e.upstream.Id(), sh, nil, HeaderPolled, f.sent)
+		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
 	}
 	close(f.done)
 	if next != nil {
@@ -1164,6 +1166,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	polled.Inc()
 	bound := e.pollSrc.Load()
 	b, err := e.fetchBlock(ctx, "latest", common.UpstreamPoliciesHeadAsk)
+	f.recv = time.Now()
 	if err != nil || b.number == 0 {
 		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
 			e.logger.Debug().Err(err).Msg("upstream holds no latest block yet in evm state poller")
@@ -1193,9 +1196,14 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		// Intake checks the header once (spec §13), verifies a major jump
 		// and moves the counter through ObserveHead; the fetch itself must
 		// not move it. The Ask answer carries the header only once it
-		// passed, so no tracker holds a header intake dropped.
+		// passed, so no tracker holds a header intake dropped. A fork
+		// Ask's fetch is a fork poll (fork is set before the fetch starts).
 		f.toIntake = true
-		if e.deliverFetched(bound, f, b) {
+		kind := HeaderPolled
+		if f.fork {
+			kind = HeaderForkPolled
+		}
+		if e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
 			header = b.header
 		}
 		counter := e.latestBlockShared.GetValue()
@@ -1229,19 +1237,6 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		Int64("blockTimestamp", b.timestamp).
 		Msg("fetched latest block from upstream")
 	return header, b.number, nil
-}
-
-// deliverFetched sends f's header to the bound intake: a fork poll's
-// answer when a fork Ask waits on f, else a poll's. passed: the header
-// passed intake's checks.
-func (e *EvmStatePoller) deliverFetched(bound *pollSource, f *headFetch, b polledBlock) (passed bool) {
-	kind := HeaderPolled
-	e.headAsk.mu.Lock()
-	if f.fork {
-		kind = HeaderForkPolled
-	}
-	e.headAsk.mu.Unlock()
-	return bound.intake.Polled(e.upstream.Id(), b.header, b.malformed, kind, f.sent)
 }
 
 // backoffDelay is how long after a fetch's send the next one may start:
@@ -1509,12 +1504,25 @@ func (k HeaderKind) label() string {
 	return "unknown"
 }
 
-// PollIntake takes a bound poller's latest and finalized headers.
+// Observation is the result of one head fetch or push of an upstream
+// (spec §6.3): the header its node answered, or why it failed intake check
+// 0 (Malformed, Header then unset); how it came (Kind); when the request
+// was sent and its answer received. A push is sent as it is received.
+// Every head result of a pod reaches intake as one (PollIntake.Observe).
+type Observation struct {
+	Upstream  string
+	Header    SourceHeader
+	Malformed error
+	Kind      HeaderKind
+	SentAt    time.Time
+	RecvAt    time.Time
+}
+
+// PollIntake takes a bound poller's observations and finalized headers.
 type PollIntake interface {
-	// Polled takes the header a poll of latest, sent at sent, fetched;
-	// malformed: why it failed intake check 0, h then unset. passed: h
-	// passed intake's header checks (spec §5.3, §13).
-	Polled(upstreamId string, h SourceHeader, malformed error, kind HeaderKind, sent time.Time) (passed bool)
+	// Observe takes one head observation. passed: its header passed
+	// intake's header checks (spec §5.3, §13).
+	Observe(o Observation) (passed bool)
 	// PollFailed notes a poll of latest, sent at started, that the node
 	// failed (spec §6.1).
 	PollFailed(upstreamId string, started time.Time)
@@ -1522,6 +1530,12 @@ type PollIntake interface {
 	PolledFinalized(upstreamId string, h SourceHeader)
 	// PushSource reports whether upstreamId pushes its heads now.
 	PushSource(upstreamId string) bool
+}
+
+// observe hands one of the poller's fetch results to intake: its request
+// was sent at sent and its answer received at recv.
+func (e *EvmStatePoller) observe(src *pollSource, h SourceHeader, malformed error, kind HeaderKind, sent, recv time.Time) bool {
+	return src.intake.Observe(Observation{Upstream: e.upstream.Id(), Header: h, Malformed: malformed, Kind: kind, SentAt: sent, RecvAt: recv})
 }
 
 // BindIntake sends this poller's latest headers to intake. An upstream
@@ -1537,7 +1551,7 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	sh, late := takeUnbound(f, src)
 	a.mu.Unlock()
 	if late {
-		src.intake.Polled(e.upstream.Id(), sh, nil, HeaderPolled, f.sent)
+		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
 	}
 }
 

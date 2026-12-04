@@ -44,7 +44,7 @@ func HeadRefusalOf(ctx context.Context, rq *common.NormalizedRequest) *common.He
 	if d := rq.Directives(); d != nil {
 		sel = d.UseUpstream
 	}
-	return rq.TakeHeadRefusal(DecideHeadRefusal(ctx, nw, common.EvmHeadOf(nw, ctx, rq), sel, bn, !AnswersAtOnce(rq)))
+	return rq.TakeHeadRefusal(DecideHeadRefusal(ctx, nw, common.EvmHeadOf(nw, ctx, rq), sel, bn, !AnswersAtOnce(rq), rq))
 }
 
 // AnswersAtOnce reports whether rq is a numbered eth_getBlockByNumber,
@@ -127,7 +127,9 @@ func IsRangeQuery(method string) bool {
 // request's own (spec §7). Without wait, a near n above a report 1 bt old
 // or older, or at most 2 above the ceiling, is in the band, the cheaper way
 // to be wrong. A band block is the lane's read ahead too, in the background.
-func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool) *common.HeadRefusal {
+// rq, the request whose block n is, reads the pin once for all its readers
+// (NormalizedRequest.EvmPinned); nil for a range's bound.
+func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool, rq *common.NormalizedRequest) *common.HeadRefusal {
 	net, _ := nw.(headRefuser)
 	bt, cold := health.ColdBlockTime, true
 	if net != nil {
@@ -140,7 +142,7 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 	}
 	now := time.Now()
 	v := &common.HeadRefusal{Block: n, Latest: h.Latest, Rule: h.Rule(n, bt, now)}
-	if v.Rule != common.HeadServe && net != nil && net.EvmPinned(sel, n) {
+	if v.Rule != common.HeadServe && net != nil && rq.EvmPinned(func() bool { return net.EvmPinned(sel, n) }) {
 		v.Rule, v.Held, v.Ceiling = common.HeadThin, true, h.Ceiling
 		return v
 	}
@@ -196,13 +198,17 @@ func nearFuture(h common.EvmHead, bt time.Duration, n int64, now time.Time) bool
 // the head is unknown.
 func EmptyResultBeyondConfidence(ctx context.Context, rq *common.NormalizedRequest) bool {
 	v := HeadRefusalOf(ctx, rq)
-	if v == nil {
+	return v != nil && (aboveEmptyConfidence(ctx, rq, v) || v.Final())
+}
+
+// aboveEmptyConfidence reports whether rq's block, v's, is above
+// Head.Finalized under emptyResultConfidence finalizedBlock: there the
+// operator takes an empty answer as the answer.
+func aboveEmptyConfidence(ctx context.Context, rq *common.NormalizedRequest, v *common.HeadRefusal) bool {
+	cfg := rq.Network().Config()
+	if cfg == nil || cfg.Evm == nil || cfg.Evm.EmptyResultConfidence != common.AvailbilityConfidenceFinalized {
 		return false
 	}
-	if cfg := rq.Network().Config(); cfg != nil && cfg.Evm != nil && cfg.Evm.EmptyResultConfidence == common.AvailbilityConfidenceFinalized {
-		if f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized; f > 0 && v.Block > f {
-			return true
-		}
-	}
-	return v.Final()
+	f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized
+	return f > 0 && v.Block > f
 }

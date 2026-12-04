@@ -4755,14 +4755,25 @@ func (n *Network) multiplexKey(ctx context.Context, req *common.NormalizedReques
 	if err != nil || key == "" {
 		return key, err
 	}
-	if d := req.Directives(); d != nil && d.UseUpstream != "" {
-		key += "|use-upstream:" + d.UseUpstream
-	}
 	// A client read of latest may serve a block above its Head's (spec
 	// §6.4 client read): it shares only with reads of latest, never with
 	// a read of its Head's number.
 	if read, _ := evm.LatestBlockRead(ctx, req); read {
 		key += "|latest"
+	}
+	// A null for a block its Head does not announce (EvmHead.Announces, as
+	// the refusal rule reads it) and the lane's view does not pin is the
+	// nodes' answer, else missing data (spec §6.4): a read shares only with
+	// reads on its side, so a read whose Head or view reached the block
+	// never takes the null of one whose had not.
+	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
+		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && !n.requestHead(ctx, req).Announces(bn) && !req.EvmPinned(func() bool { return n.EvmPinned(selectorOf(req), bn) }) {
+			key += "|unannounced"
+		}
+	}
+	// Last: a selector may hold "|", its OR, so nothing may follow it.
+	if d := req.Directives(); d != nil && d.UseUpstream != "" {
+		key += "|use-upstream:" + d.UseUpstream
 	}
 	return key, nil
 }
