@@ -292,7 +292,7 @@ func TestCounterInt64_TryUpdate_LocalFallback(t *testing.T) {
 		{
 			name: "lock failure falls back to local",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).
 					Return(nil, errors.New("lock failed"))
 				// Background push now publishes the local snapshot best-effort even when lock acquisition fails.
 				c.On("PublishCounterInt64", mock.Anything, "test", mock.Anything).Return(nil)
@@ -306,7 +306,7 @@ func TestCounterInt64_TryUpdate_LocalFallback(t *testing.T) {
 		{
 			name: "get failure falls back to local",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).Return(l, nil)
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(l, nil)
 				l.On("Unlock", mock.Anything).Return(nil)
 				c.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 					Return([]byte(""), errors.New("get failed"))
@@ -324,7 +324,7 @@ func TestCounterInt64_TryUpdate_LocalFallback(t *testing.T) {
 		{
 			name: "remote value higher than update",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).Return(l, nil)
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(l, nil)
 				l.On("Unlock", mock.Anything).Return(nil)
 				remoteUpdatedAt := time.Now().UnixMilli() + 60_000
 				c.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
@@ -344,7 +344,7 @@ func TestCounterInt64_TryUpdate_LocalFallback(t *testing.T) {
 		{
 			name: "successful remote update",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).Return(l, nil)
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(l, nil)
 				l.On("Unlock", mock.Anything).Return(nil)
 				c.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 					Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
@@ -432,7 +432,7 @@ func TestCounterInt64_TryUpdateIfStale(t *testing.T) {
 		{
 			name: "stale value updates successfully",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).Return(l, nil)
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(l, nil)
 				l.On("Unlock", mock.Anything).Return(nil)
 				c.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 					Return([]byte(`{"v":4,"t":1,"b":"test"}`), nil)
@@ -450,7 +450,7 @@ func TestCounterInt64_TryUpdateIfStale(t *testing.T) {
 		{
 			name: "stale value with remote higher",
 			setupMocks: func(c *MockConnector, l *MockLock) {
-				c.On("Lock", mock.Anything, "test", mock.Anything).Return(l, nil)
+				c.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(l, nil)
 				l.On("Unlock", mock.Anything).Return(nil)
 				remoteUpdatedAt := time.Now().UnixMilli() + 60_000
 				c.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
@@ -538,7 +538,7 @@ func TestCounterInt64_Concurrency(t *testing.T) {
 
 	// Remote reconciliation/push is best-effort and deduped; this test focuses on local correctness.
 	// Allow background remote activity without asserting exact call counts (which are nondeterministic under coalescing).
-	connector.On("Lock", mock.Anything, "test", mock.Anything).Return(lock, nil).Maybe()
+	connector.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(lock, nil).Maybe()
 	lock.On("Unlock", mock.Anything).Return(nil).Maybe()
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil).Maybe()
@@ -674,7 +674,7 @@ func TestCounterInt64_TryUpdate_RollbackLogic(t *testing.T) {
 			name: "remote lock fails, fallback local, higher update => update",
 			setupMocks: func(conn *MockConnector, lock *MockLock) {
 				// No Set call is expected because we fail to lock remotely
-				conn.On("Lock", mock.Anything, "test", mock.Anything).
+				conn.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).
 					Return(nil, errors.New("lock failed"))
 				// Background push publishes best-effort even when the lock cannot be acquired.
 				conn.On("PublishCounterInt64", mock.Anything, "test", mock.Anything).Return(nil)
@@ -698,7 +698,7 @@ func TestCounterInt64_TryUpdate_RollbackLogic(t *testing.T) {
 			name: "remote lock fails, fallback local, lower update exceeds rollback range and moved => applied",
 			setupMocks: func(conn *MockConnector, lock *MockLock) {
 				// Large rollback exceeding ignoreRollbackOf is APPLIED once it moved
-				conn.On("Lock", mock.Anything, "test", mock.Anything).
+				conn.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).
 					Return(nil, errors.New("lock failed"))
 				conn.On("PublishCounterInt64", mock.Anything, "test", mock.Anything).Return(nil)
 			},
@@ -721,7 +721,7 @@ func TestCounterInt64_TryUpdate_RollbackLogic(t *testing.T) {
 		{
 			name: "remote lock succeeds, remote higher => override local; push reconciled value",
 			setupMocks: func(conn *MockConnector, lock *MockLock) {
-				conn.On("Lock", mock.Anything, "test", mock.Anything).Return(lock, nil)
+				conn.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(lock, nil)
 				lock.On("Unlock", mock.Anything).Return(nil)
 				conn.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 					Return([]byte(fmt.Sprintf(`{"v":200,"t":%d,"b":"test"}`, time.Now().UnixMilli()+60_000)), nil)
@@ -739,7 +739,7 @@ func TestCounterInt64_TryUpdate_RollbackLogic(t *testing.T) {
 		{
 			name: "remote lock succeeds, remote is lower, new update is higher => triggers Set + Publish",
 			setupMocks: func(conn *MockConnector, lock *MockLock) {
-				conn.On("Lock", mock.Anything, "test", mock.Anything).Return(lock, nil)
+				conn.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(lock, nil)
 				lock.On("Unlock", mock.Anything).Return(nil)
 				// Remote has 100, local has 100, newValue=150 => we do an update
 				conn.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
@@ -770,7 +770,7 @@ func TestCounterInt64_TryUpdate_RollbackLogic(t *testing.T) {
 			name: "remote lock succeeds, remote is lower, newValue exceeds rollback range and moved => applied",
 			setupMocks: func(conn *MockConnector, lock *MockLock) {
 				// Large rollback exceeding ignoreRollbackOf is APPLIED once it moved
-				conn.On("Lock", mock.Anything, "test", mock.Anything).Return(lock, nil)
+				conn.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(lock, nil)
 				lock.On("Unlock", mock.Anything).Return(nil)
 				conn.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 					Return([]byte(`{"v":100,"t":1,"b":"test"}`), nil)
@@ -1149,7 +1149,7 @@ func TestSharedVariableTimeoutHandling(t *testing.T) {
 		}
 
 		// Setup mock to simulate timeout on Lock
-		connector.On("Lock", mock.Anything, mock.Anything, mock.Anything).
+		connector.On("Lock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Run(func(args mock.Arguments) {
 				ctx := args.Get(0).(context.Context)
 				// Wait for context to timeout
@@ -1218,7 +1218,7 @@ func TestSharedVariableTimeoutHandling(t *testing.T) {
 		}
 
 		// Setup mock to simulate timeout on Lock
-		connector.On("Lock", mock.Anything, mock.Anything, mock.Anything).
+		connector.On("Lock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Run(func(args mock.Arguments) {
 				ctx := args.Get(0).(context.Context)
 				// Wait for context to timeout
@@ -1697,7 +1697,7 @@ func TestCounterInt64_BackgroundPushCoalescing(t *testing.T) {
 			}).Return(nil).Maybe()
 
 		// Allow lock acquisition
-		connector.On("Lock", mock.Anything, "test/coalesce-counter", mock.Anything).
+		connector.On("Lock", mock.Anything, "test/coalesce-counter", mock.Anything, mock.Anything).
 			Return(lock, nil).Maybe()
 		lock.On("Unlock", mock.Anything).Return(nil).Maybe()
 		connector.On("Get", mock.Anything, ConnectorMainIndex, "test/coalesce-counter", "value", nil).
@@ -1764,7 +1764,7 @@ func TestCounterInt64_SmallRollbackReconciliation(t *testing.T) {
 				pushedMu.Unlock()
 			}).Return(nil).Maybe()
 
-		connector.On("Lock", mock.Anything, "test/rollback-counter", mock.Anything).
+		connector.On("Lock", mock.Anything, "test/rollback-counter", mock.Anything, mock.Anything).
 			Return(lock, nil)
 		lock.On("Unlock", mock.Anything).Return(nil)
 
@@ -1854,7 +1854,7 @@ func TestCounterInt64_FresherLocalPushesToStaleRemote(t *testing.T) {
 
 		connector.On("PublishCounterInt64", mock.Anything, "test/fresher-counter", mock.Anything).
 			Return(nil).Maybe()
-		connector.On("Lock", mock.Anything, "test/fresher-counter", mock.Anything).
+		connector.On("Lock", mock.Anything, "test/fresher-counter", mock.Anything, mock.Anything).
 			Return(lock, nil)
 		lock.On("Unlock", mock.Anything).Return(nil)
 
@@ -1922,7 +1922,7 @@ func TestCounterInt64_BackgroundPush_DoesNotRegressHigherRemote(t *testing.T) {
 
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
-	connector.On("Lock", mock.Anything, "test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("PublishCounterInt64", mock.Anything, "test", mock.Anything).Return(nil).Maybe()
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "test", "value", nil).
 		Return([]byte(`{"v":105,"t":1,"b":"other-instance"}`), nil)
@@ -2088,7 +2088,7 @@ func TestCounterInt64_TryUpdateIfStale_AsyncResultWithinExtendedTimeoutIsApplied
 	registry.fallbackTimeout = 200 * time.Millisecond
 	registry.updateMaxWait = 20 * time.Millisecond
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test-async-extended", mock.Anything).Return(nil).Maybe()
-	connector.On("Lock", mock.Anything, "my-dev/test-async-extended", mock.Anything).Return(nil, errors.New("not acquired")).Maybe()
+	connector.On("Lock", mock.Anything, "my-dev/test-async-extended", mock.Anything, mock.Anything).Return(nil, errors.New("not acquired")).Maybe()
 
 	counter := &counterInt64{registry: registry, key: "my-dev/test-async-extended", ignoreRollbackOf: 1024}
 	counter.storeValue(5)
@@ -2143,11 +2143,11 @@ func TestCounterInt64_BackgroundPush_AdoptsFarAheadRemote(t *testing.T) {
 	var stored atomic.Value
 	lockLost := make(chan struct{})
 	connector.On("PublishCounterInt64", mock.Anything, "test/far-ahead", mock.Anything).Return(nil).Maybe()
-	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).Return(lock, nil).Once()
-	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).
+	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).Return(lock, nil).Once()
+	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).
 		Run(func(mock.Arguments) { close(lockLost) }).
 		Return(nil, errors.New("lock already taken")).Once()
-	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).Return(lock, nil)
 	lock.On("Unlock", mock.Anything).Return(nil)
 	// Remote is 5000 ahead of local 100; gap > ignoreRollbackOf (1024).
 	// Older remote timestamp: the stale-writer case the upper-bound used to miss.
@@ -2258,7 +2258,7 @@ func TestCounterInt64_RewindMark(t *testing.T) {
 		registry, connector, _ := setupTest("my-dev")
 		lock := &MockLock{}
 		lock.On("Unlock", mock.Anything).Return(nil)
-		connector.On("Lock", mock.Anything, "rw", mock.Anything).Return(lock, nil)
+		connector.On("Lock", mock.Anything, "rw", mock.Anything, mock.Anything).Return(lock, nil)
 		connector.On("PublishCounterInt64", mock.Anything, "rw", mock.Anything).Return(nil)
 		connector.On("Get", mock.Anything, ConnectorMainIndex, "rw", "value", nil).
 			Return([]byte(`{"v":5000,"t":1,"b":"peer"}`), nil)
@@ -2331,7 +2331,7 @@ func TestCounterInt64_RewindMark(t *testing.T) {
 	t.Run("a poll sent before the rewind does not undo it", func(t *testing.T) {
 		registry, connector, _ := setupTest("my-dev")
 		connector.On("PublishCounterInt64", mock.Anything, "rw-inflight", mock.Anything).Return(nil).Maybe()
-		connector.On("Lock", mock.Anything, "rw-inflight", mock.Anything).Return(nil, errors.New("lock taken")).Maybe()
+		connector.On("Lock", mock.Anything, "rw-inflight", mock.Anything, mock.Anything).Return(nil, errors.New("lock taken")).Maybe()
 		counter := &counterInt64{registry: registry, key: "rw-inflight", ignoreRollbackOf: 1024}
 		counter.storeValue(5000)
 		sent := time.Now().Add(-time.Second) // the poll left before the switch

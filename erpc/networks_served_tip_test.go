@@ -73,12 +73,13 @@ func setupServedTipNetwork(t testing.TB, ctx context.Context, fixtures []servedT
 
 func setupServedTipNetworkWith(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig) (*Network, []*upstream.Upstream) {
 	t.Helper()
-	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval)
+	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval, nil)
 }
 
 // setupServedTipNetworkEvery is setupServedTipNetworkWith whose head loop
-// computes on its timer every headRefresh, besides every wake.
-func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration) (*Network, []*upstream.Upstream) {
+// computes on its timer every headRefresh, besides every wake; configure,
+// when set, edits the network's config before the network runs.
+func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration, configure func(*common.NetworkConfig)) (*Network, []*upstream.Upstream) {
 	t.Helper()
 	// The network's goroutines read package variables later tests swap.
 	ctx, cancel := context.WithCancel(ctx)
@@ -181,6 +182,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			ChainId:   chainID,
 			ServedTip: stCfg,
 		},
+	}
+	if configure != nil {
+		configure(networkConfig)
 	}
 
 	network, err := NewNetwork(
