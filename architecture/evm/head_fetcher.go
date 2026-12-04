@@ -1372,16 +1372,22 @@ func (t *ChainTracker) MarkRead() {
 // §6.4 near future, band verdict, gate skip): it is the lane's demand, and
 // while n is at or above the fetcher's target, the slot's first fetch asks
 // n by number, at most a block after the read (loop). The mark holds W
-// after the last such read (readAheadStale).
+// after the last read of its block or above (readAheadStale): a read
+// below it waits for a block the loop reaches first, and its refresh kept
+// a higher read's block, gone with its read, asked by number each slot.
 func (t *ChainTracker) ReadAhead(n uint64) {
 	t.MarkRead()
-	fresh := t.readAheadAt.Swap(time.Now().UnixNano()) == 0
+	now := time.Now().UnixNano()
 	for {
-		prev := t.readAhead.Load()
-		if n <= prev && !fresh {
+		prev, at := t.readAhead.Load(), t.readAheadAt.Load()
+		switch {
+		case at != 0 && n < prev:
+			return
+		case at != 0 && n == prev:
+			t.readAheadAt.Store(now)
 			return
 		}
-		if n <= prev || t.readAhead.CompareAndSwap(prev, n) {
+		if t.readAhead.CompareAndSwap(prev, n) {
 			break
 		}
 	}
@@ -1394,6 +1400,7 @@ func (t *ChainTracker) ReadAhead(n uint64) {
 
 // readAheadStale reports whether the read-ahead mark ended: W passed since
 // the last read that waited above the view (ReadAhead). A read waits at
+	t.readAheadAt.Store(now)
 // most W, so an older mark is no read's.
 func (t *ChainTracker) readAheadStale(now time.Time) bool {
 	at := t.readAheadAt.Load()
