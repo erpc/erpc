@@ -431,12 +431,13 @@ func (c *headFetcher) due() time.Time {
 	return c.nextAt
 }
 
-// fetchCandidate is one voter the fetcher may fetch, and its
-// statePollerInterval (0: none), the turns its operator pays for.
+// fetchCandidate is one voter the fetcher may fetch: its
+// statePollerInterval (0: none), the turns its operator pays for, and an
+// explicit statePollerDebounce (0: none), its retries' gap (next).
 type fetchCandidate struct {
-	id       string
-	poller   common.EvmStatePoller
-	interval time.Duration
+	id                 string
+	poller             common.EvmStatePoller
+	interval, debounce time.Duration
 }
 
 // fetchCandidates are the lane's voters the fetcher may fetch now, in
@@ -452,6 +453,7 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 	var ups []common.Upstream
 	t.callNetwork("fetch-upstreams", func() { ups = n.EvmAllUpstreams(t.ctx) })
 	out := make([]fetchCandidate, 0, len(t.voters.Voters))
+				cand.debounce = cfg.Evm.StatePollerDebounce.Duration()
 	for _, id := range t.voters.Voters {
 		i := slices.IndexFunc(ups, func(u common.Upstream) bool { return u.Id() == id })
 		if i < 0 {
@@ -948,15 +950,20 @@ func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 // at the expected arrival, then, while it answers below target, up to
 // fetchRetries quick retries within the slot window, 1, 2 and 4 gaps
 // after the last answer, the gap max(2 RTT, window/7), each to the next
-// voter by score; then the next slot, backing off ×2 up to W. A fast
-// chain or paced demand retries nothing: its next fetch is a period or a
-// slot on. A fetch unanswered past its hedge time sends the next now.
-// While a read waits for target (ReadAhead) the first fetch of a slot that
-// retries asks the read's block by number, at its time, and at most a
-// block after the read raised the mark when no fetch went since: sent at
-// once, before the block existed, it answered null and its retries came
-// on top (P23: 1.36 head fetches per block, P23-slow 4.5; main's shared
-// early fetch, at the predicted sight, 0.97 and 1.03).
+// voter by score, no sooner than that voter's explicit
+// statePollerDebounce after the last answer (#790); then the next slot,
+// backing off ×2 up to W. A fast chain or paced demand retries nothing:
+// its next fetch is a period or a slot on. A fetch unanswered past its
+// hedge time sends the next now. While a read waits for target
+// (ReadAhead) the first fetch of a slot that retries asks the read's
+// block by number, at its time, and after a missed slot at most a block
+// after the read raised the mark when no fetch went since: sent at once,
+// before the block existed, it answered null and its retries came on top
+// (P23: 1.36 head fetches per block, P23-slow 4.5; main's shared early
+// fetch, at the predicted sight, 0.97 and 1.03). Before a miss the slot's
+// own time stands: pulled to a block after the read, a pushed or
+// cache-fed lane's hedge went before the push or the cache's poll it
+// hedges.
 func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	if c.out != nil {
@@ -1050,8 +1057,15 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 	}
 	win := c.window(cands, bt)
 	if c.retries(cands, bt, pace) && c.tries <= fetchRetries {
-		if at := c.lastDone.Add(max(2*rtt, win/7) << max(c.tries-1, 0)); !at.After(c.slotAt.Add(win)) {
-			c.dueAt = at
+		// The retry's voter, as loop picks it: its explicit debounce is
+		// its gap's floor, as main's clock's tail rungs took it.
+		gap, to := max(2*rtt, win/7)<<max(c.tries-1, 0), ""
+		if free := c.byScore(cands); len(free) > 0 {
+			cand := free[c.tries%len(free)]
+			gap, to = max(gap, cand.debounce), cand.id
+		}
+		if at := c.lastDone.Add(gap); !at.After(c.slotAt.Add(win)) {
+			c.dueAt, c.dueTo = at, to
 			return
 		}
 	}
