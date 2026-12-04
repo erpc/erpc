@@ -954,6 +954,21 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.publishCredit()
 			at, _ = c.HeldAt("b", 10, false)
 			assert.Equal(t, from.Add(600*time.Millisecond), at)
+			observe := func(sent time.Duration) {
+				c.ObserveHold("b", 10, from.Add(sent), true)
+				for _, m := range c.mb.take() {
+					if m.kind == msgCall {
+						m.fn()
+					}
+				}
+				c.publishCredit()
+			}
+			observe(700 * time.Millisecond)
+			observe(600 * time.Millisecond)
+			assert.Len(t, f.ups["b"].bounds, 4, "a request's held answer at or past the held wait adds no bound: it waited for that wait (P21-celo)")
+			observe(550 * time.Millisecond)
+			at, _ = c.HeldAt("b", 10, false)
+			assert.Equal(t, from.Add(550*time.Millisecond), at, "one sent before the wait lowers it")
 			_, ok = c.HeldAt("c", 10, false)
 			assert.False(t, ok, "no bound held a block")
 		}},

@@ -302,18 +302,30 @@ func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool
 
 // ObserveHold takes a request's answer from voter id for block n, sent at
 // sent, that served it (held) or lacked it (spec §6.4 held): a hold bound
-// of id, as a fetch's answer is. Free evidence: no fetch is sent for it.
+// of id, as a fetch's answer is. Free evidence: no fetch is sent for it. A
+// held answer sent at or past id's held wait adds nothing: such a request
+// most often waited for that wait (awaitHolder), so its bound only
+// restated it, and kept, those bounds crowded the fetches' earlier ones
+// out of the window, and the wait could rise but never fall (§19
+// P21-celo: every bound of the vendor held, its wait 175-228 ms, eth_call
+// p90 298-401 ms against main's 160-215 ms).
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.fetcher
-		if c.ups[id] == nil {
+		v := c.ups[id]
+		if v == nil {
 			return
 		}
 		for _, s := range c.sights {
-			if s.number == n {
-				c.bound(id, max(sent.Sub(s.from), 0), held)
+			if s.number != n {
+				continue
+			}
+			d := max(sent.Sub(s.from), 0)
+			if wait, ok := v.heldWait(); held && ok && d >= wait {
 				return
 			}
+			c.bound(id, d, held)
+			return
 		}
 	}})
 }
