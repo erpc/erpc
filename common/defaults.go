@@ -1080,9 +1080,9 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 		return err
 	}
 	if c.LockTtl == 0 {
-		// Lock TTL should be long enough to complete remote operations
-		// Provides 1s buffer beyond FallbackTimeout for get+set operations
-		c.LockTtl = Duration(4 * time.Second)
+		// The lock covers the reconcile read and write, each up to fallbackTimeout,
+		// plus a 1s margin
+		c.LockTtl = 2*c.FallbackTimeout + Duration(time.Second)
 	}
 	if c.LockMaxWait == 0 {
 		// Below the default lockRetryInterval (500ms): a held lock gets one try

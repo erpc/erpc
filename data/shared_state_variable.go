@@ -954,9 +954,9 @@ func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State
 	return st, ok
 }
 
-// updateRemoteState writes st, then publishes it; each round trip waits up to
-// fallbackTimeout.
-func (c *counterInt64) updateRemoteState(st CounterInt64State) {
+// storeRemoteState writes st under the caller's lock, within fallbackTimeout,
+// and returns the state it stored.
+func (c *counterInt64) storeRemoteState(st CounterInt64State) (CounterInt64State, bool) {
 	if st.UpdatedBy == "" {
 		st.UpdatedBy = c.registry.instanceId
 	}
@@ -966,30 +966,41 @@ func (c *counterInt64) updateRemoteState(st CounterInt64State) {
 			Str("key", c.key).
 			Int64("value", st.Value).
 			Msg("failed to marshal counter state for remote update")
-		return
+		return st, false
 	}
 
 	setCtx, setCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
 	err = c.registry.connector.Set(setCtx, c.key, "value", payload, nil)
 	setCancel()
-	if err == nil {
-		pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-		err = c.registry.connector.PublishCounterInt64(pubCtx, c.key, st)
-		pubCancel()
-	}
 	if err != nil {
 		c.registry.logger.Debug().Err(err).
 			Str("key", c.key).
 			Int64("value", st.Value).
 			Msg("failed to update remote counter value")
-	} else {
-		c.registry.logger.Debug().
+		return st, false
+	}
+	return st, true
+}
+
+// publishStoredState tells other instances about a stored state, within
+// fallbackTimeout.
+func (c *counterInt64) publishStoredState(st CounterInt64State) {
+	pubCtx, pubCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
+	err := c.registry.connector.PublishCounterInt64(pubCtx, c.key, st)
+	pubCancel()
+	if err != nil {
+		c.registry.logger.Debug().Err(err).
 			Str("key", c.key).
 			Int64("value", st.Value).
-			Int64("updatedAt", st.UpdatedAt).
-			Str("updatedBy", st.UpdatedBy).
-			Msg("published counter value to remote")
+			Msg("failed to publish stored counter value")
+		return
 	}
+	c.registry.logger.Debug().
+		Str("key", c.key).
+		Int64("value", st.Value).
+		Int64("updatedAt", st.UpdatedAt).
+		Str("updatedBy", st.UpdatedBy).
+		Msg("published counter value to remote")
 }
 
 // scheduleBackgroundPushCurrent dedupes and pushes the current local value to the
@@ -1048,6 +1059,8 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 				continue
 			}
 
+			var stored CounterInt64State
+			storedOk := false
 			func() {
 				defer unlock()
 
@@ -1084,9 +1097,15 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 				}
 
 				if !remoteOk || local.UpdatedAt > remote.UpdatedAt {
-					c.updateRemoteState(local)
+					stored, storedOk = c.storeRemoteState(local)
 				}
 			}()
+
+			// Publish after unlock: the lock guards the store, not the broadcast,
+			// and lockTtl covers only the read and the write.
+			if storedOk {
+				c.publishStoredState(stored)
+			}
 		}
 	}()
 }
