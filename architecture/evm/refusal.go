@@ -198,13 +198,17 @@ func nearFuture(h common.EvmHead, bt time.Duration, n int64, now time.Time) bool
 // the head is unknown.
 func EmptyResultBeyondConfidence(ctx context.Context, rq *common.NormalizedRequest) bool {
 	v := HeadRefusalOf(ctx, rq)
-	if v == nil {
+	return v != nil && (aboveEmptyConfidence(ctx, rq, v) || v.Final())
+}
+
+// aboveEmptyConfidence reports whether rq's block, v's, is above
+// Head.Finalized under emptyResultConfidence finalizedBlock: there the
+// operator takes an empty answer as the answer.
+func aboveEmptyConfidence(ctx context.Context, rq *common.NormalizedRequest, v *common.HeadRefusal) bool {
+	cfg := rq.Network().Config()
+	if cfg == nil || cfg.Evm == nil || cfg.Evm.EmptyResultConfidence != common.AvailbilityConfidenceFinalized {
 		return false
 	}
-	if cfg := rq.Network().Config(); cfg != nil && cfg.Evm != nil && cfg.Evm.EmptyResultConfidence == common.AvailbilityConfidenceFinalized {
-		if f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized; f > 0 && v.Block > f {
-			return true
-		}
-	}
-	return v.Final()
+	f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized
+	return f > 0 && v.Block > f
 }

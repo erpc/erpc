@@ -1347,13 +1347,17 @@ func TestForward_FutureBlock_PinnedAboveLatestJoinsNoBandRead(t *testing.T) {
 	}
 	var nodesHold atomic.Bool
 	leaderOut, release := heldBlockMock("0x65", &nodesHold, ids...)
-	var lackCalls atomic.Int64
-	mockGetBlockByNumberAt("0x66", "null", &lackCalls, ids...)
+	var lackHold atomic.Bool
+	lackOut, lackRelease := heldBlockMock("0x66", &lackHold, ids...)
 
-	network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+	// The network's defaults: eth_getBlockByNumber marks an empty answer
+	// as an error, so a null attempt stays the request's last answer.
+	network, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
 		{id: "fm1", chainID: 123, latestBlock: 100},
 		{id: "fm2", chainID: 123, latestBlock: 100},
 		{id: "fm3", chainID: 123, latestBlock: 100},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(c *common.NetworkConfig) {
+		require.NoError(t, c.SetDefaults(nil, nil))
 	})
 
 	// Use-Upstream fm1 forms no lane: its Latest is fm1's head, 100, while
@@ -1389,18 +1393,28 @@ func TestForward_FutureBlock_PinnedAboveLatestJoinsNoBandRead(t *testing.T) {
 	}
 
 	// fm1 lacks 0x66 past W, which the view pins above fm1's Latest: its
-	// null is missing data, never an answer that the block does not exist.
+	// null is missing data, never an answer that the block does not exist,
+	// for a read and the read that joins it alike, whose retry-empty
+	// directive marks each null attempt.
 	for _, u := range ups[1:] {
 		heads[u.Id()].Store(0x66)
 		voteHead(t, network, u, 0x66)
 	}
-	req = blockReq("0x66", "fm1")
+	lackReq := func() *common.NormalizedRequest {
+		req := blockReq("0x66", "fm1")
+		req.Directives().RetryEmpty = true
+		return req
+	}
+	req = lackReq()
 	require.Less(t, network.requestHead(ctx, req).Latest, int64(0x66), "fm1's head")
 	require.True(t, network.EvmPinned("fm1", 0x66), "the view pins the block")
-	got = <-forwardAsync(ctx, network, req)
-	require.Error(t, got.err, "a pinned block's null: missing data")
-	assert.True(t, common.HasErrorCode(got.err, common.ErrCodeEndpointMissingData), "got %v", got.err)
-	assert.Positive(t, lackCalls.Load())
+	leader = forwardAsync(ctx, network, req)
+	<-lackOut
+	follower := settleFollower(forwardAsync(ctx, network, lackReq()), &lackHold, lackRelease)
+	for name, got := range map[string]blockAnswer{"leader": <-leader, "follower": follower} {
+		require.Error(t, got.err, "%s: a pinned block's null is missing data", name)
+		assert.True(t, common.HasErrorCode(got.err, common.ErrCodeEndpointMissingData), "%s: got %v", name, got.err)
+	}
 }
 
 // A read at cold start (no Latest yet) of a block at or below the

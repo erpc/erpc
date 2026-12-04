@@ -243,18 +243,21 @@ func enforceNonNullBlock(ctx context.Context, nq *common.NormalizedRequest, nr *
 		}
 	}
 
-	// A null the refusal rule calls final (a future block, or a band block
-	// after its first miss) is the truthful answer, not missing data, and
-	// so is a numbered block's above Latest, which we never announced
-	// (spec §6.4 band sweep): a multiplexed follower's request missed
-	// nothing itself. Mirrors the upstream-level markUnexpectedEmpty guard
-	// so the two layers agree.
-	if EmptyResultBeyondConfidence(ctx, nq) {
-		return nr, nil
-	}
-	if v := HeadRefusalOf(ctx, nq); !isTag && v.Unannounced() {
-		v.Refuse()
-		return nr, nil
+	// A null is the answer only for a block we never announced (spec §6.4
+	// band sweep), the refusal rule's band or future: a multiplexed
+	// follower's request missed nothing itself, yet takes it. A block
+	// announced or pinned exists: its null is missing data even after a
+	// miss, never the request's answer, so a leader and its followers
+	// agree. Only emptyResultConfidence finalizedBlock lets a null above
+	// Head.Finalized pass.
+	if v := HeadRefusalOf(ctx, nq); v != nil {
+		if aboveEmptyConfidence(ctx, nq, v) {
+			return nr, nil
+		}
+		if !isTag && v.Unannounced() {
+			v.Refuse()
+			return nr, nil
+		}
 	}
 
 	// Create error for:
