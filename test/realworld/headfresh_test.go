@@ -647,7 +647,7 @@ func p16SpreadBody(s *scenario, ups []freshUp, blip bool) {
 // turnBound is spec §6.8's head fetch budget per new block of a lane
 // whose voters ups are polled every interval, divided by scale, on a
 // chain of block time bt: each voter's poll at most once a block and
-// once an interval, at least the head loop's two ticks a block, plus 5%.
+// once an interval, at least liveFetchBound, the head loop's budget.
 func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 	var turns float64
 	for _, u := range ups {

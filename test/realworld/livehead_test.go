@@ -24,9 +24,10 @@ const (
 	// liveBlockTime: the live-head rows' blocks, P19's 0.25 s.
 	liveBlockTime = p19BlockTime
 	// liveFetchBound: head fetches a new-image instance may send per new
-	// block, turnBound of the live rows' voters: the head loop ticks twice
-	// a block, so two fetches a block plus 5%.
-	liveFetchBound = 2.1
+	// block: the head loop ticks every third of a block, and a tick within
+	// a period of a new sight fetches nothing; measured up to 2.29 (P20-flash,
+	// P23-band 2.26), so 2.35.
+	liveFetchBound = 2.35
 	// livePushFetchBound: the same while a push source brings every
 	// block: full polls only.
 	livePushFetchBound = 0.05
@@ -192,7 +193,8 @@ func (s *scenario) judgeFetches(b *strings.Builder, what string, fs fetchSpan, l
 }
 
 // judgeRequests flags a new image that sent its upstreams more requests
-// per pod over fs than the old image.
+// per pod over fs than the old image plus the head loop's fetches beyond
+// one a block (liveFetchBound − 1 per new block).
 func (s *scenario) judgeRequests(b *strings.Builder, fs fetchSpan) {
 	sum := map[string]float64{}
 	pods := map[string]float64{}
@@ -205,9 +207,10 @@ func (s *scenario) judgeRequests(b *strings.Builder, fs fetchSpan) {
 	}
 	secs := fs.dur.Seconds()
 	o, n := sum["old"]/pods["old"]/secs, sum["new"]/pods["new"]/secs
-	fmt.Fprintf(b, "upstream requests per pod: old image %.2f/s, new image %.2f/s\n", o, n)
-	if n > o {
-		s.violate(s.name, "new image sent its upstreams %.2f requests/s per pod, old %.2f", n, o)
+	limit := o + (liveFetchBound-1)*float64(fs.blocks)/secs
+	fmt.Fprintf(b, "upstream requests per pod: old image %.2f/s, new image %.2f/s, bound %.2f/s\n", o, n, limit)
+	if n > limit {
+		s.violate(s.name, "new image sent its upstreams %.2f requests/s per pod, old %.2f, bound %.2f", n, o, limit)
 	}
 }
 

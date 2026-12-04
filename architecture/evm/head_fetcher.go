@@ -34,9 +34,11 @@ type headFetcher struct {
 	// not: the lane is cache-fed while it reaches the top's parent
 	// (cacheFed).
 	cachedTo uint64
-	// nextAt is the loop's next tick; rot the rotation's next voter.
+	// nextAt is the loop's next tick; rot the rotation's next voter; halt
+	// the gap a halt backed the ticks off to, 0 while blocks come.
 	nextAt time.Time
 	rot    int
+	halt   time.Duration
 }
 
 // fetchAsk is one fetch the loop sent: to voter id at sent, when top was
@@ -72,6 +74,10 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
 		return
 	}
 	c.sights = appendSight(c.sights, headSight{number: number, at: at, from: from, pushed: via.pushed()})
+	if c.halt > 0 {
+		// A new block ends the halt's back-off: the next tick goes now.
+		c.halt, c.nextAt = 0, time.Time{}
+	}
 	for id, v := range c.ups {
 		if v.open && v.asked < number {
 			v.open = false
@@ -159,10 +165,18 @@ func (c *headFetcher) bestRTT() time.Duration {
 	return best
 }
 
-// period is the loop's tick, max(bt/2, bestRTT): one or two fetches per
-// block, never more than one per round trip.
+// period is the loop's tick, max(bt/3, bestRTT): two or three fetches per
+// block at most, never more than one per round trip.
 func (c *headFetcher) period(bt time.Duration) time.Duration {
-	return max(bt/2, c.bestRTT())
+	return max(bt/3, c.bestRTT())
+}
+
+// topAt is when the top sight came, zero before any.
+func (c *headFetcher) topAt() time.Time {
+	if n := len(c.sights); n > 0 {
+		return c.sights[n-1].at
+	}
+	return time.Time{}
 }
 
 // quiet is how old the top sight must be before a tick fetches: the
@@ -274,8 +288,10 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // runFetcher runs after every batch (spec §6.8): it runs the fresh read
 // (runFresh), then, while the lane has demand and the tick is due, ticks:
 // the next tick a period on (the pace, when paced demand alone is
-// slower), and a fetch of the rotation's next eligible voter unless the
-// top sight moved within the period. A tick is the loop's only fetch.
+// slower; on a halt, the top sight older than 2 bt, a gap doubled each
+// tick, at most W), and a fetch of the rotation's next eligible voter
+// unless the top sight is too young (quiet). A tick is the loop's only
+// periodic fetch.
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -291,12 +307,17 @@ func (t *ChainTracker) runFetcher() {
 	}
 	bt := t.BlockTime()
 	p := max(c.period(bt), pace)
-	c.nextAt = now.Add(p)
+	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) > 2*bt {
+		c.halt = min(max(2*c.halt, 2*p), t.W())
+	} else {
+		c.halt = 0
+	}
+	c.nextAt = now.Add(max(p, c.halt))
 	if n := len(c.sights); n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) {
 		return
 	}
 	if cand, ok := c.next(t.fetchCandidates(), now); ok {
-		t.fire(cand.id, now, "tick")
+		t.fire(cand.id, now, "tick", time.Time{})
 	}
 }
 
@@ -333,7 +354,7 @@ func (t *ChainTracker) runFresh(now time.Time) {
 			if !ok {
 				break
 			}
-			if f := t.fire(cand.id, now, "fresh"); f != nil {
+			if f := t.fire(cand.id, now, "fresh", time.Time{}); f != nil {
 				fr.asks = append(fr.asks, f)
 			}
 		}
@@ -374,14 +395,17 @@ func (t *ChainTracker) endFresh() {
 }
 
 // fire sends the loop's fetch of kind to voter id: a hash Ask newer than
-// the last answer taken from it and than the top sight, so neither a
-// fetch already read nor one sent before the top block was seen meets it.
-func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
+// the last answer taken from it, than the top sight and than floor, so
+// neither a fetch already read nor one sent before the top block was seen
+// (or, for a proof, before the proof came) meets it.
+func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Time) *fetchAsk {
 	c := &t.fetcher
 	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind}
 	after := c.taken[id]
-	if n := len(c.sights); n > 0 && c.sights[n-1].at.After(after) {
-		after = c.sights[n-1].at
+	for _, at := range []time.Time{floor, c.topAt()} {
+		if at.After(after) {
+			after = at
+		}
 	}
 	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
 		return nil
@@ -503,7 +527,10 @@ func (t *ChainTracker) prove(n uint64, by string) {
 	if !ok || now.Before(c.proofAt[cand.id].Add(c.period(t.BlockTime()))) {
 		return
 	}
-	if t.fire(cand.id, now, "proof") != nil {
+	// Evidence from before the proof came, a client read's or a tick's,
+	// predates the block: met by it, every proof fetched nothing (P23-band:
+	// 0.75 proofs a block, all joined).
+	if t.fire(cand.id, now, "proof", now) != nil {
 		c.proofAt[cand.id] = now
 	}
 }

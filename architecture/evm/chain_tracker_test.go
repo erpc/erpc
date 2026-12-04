@@ -819,8 +819,9 @@ func (n *fetchNet) EvmAskHead(ctx context.Context, _ string, _ common.HeadNeed, 
 
 // The head loop's rules (spec §6.8), each checked on the tracker's
 // goroutine against a lane of four voters at block 10, block time 1 s
-// (period 500 ms): a tick is the loop's only fetch, skipped while the top
-// sight is younger than the period; each fetch goes to the next eligible
+// (period 333 ms): a tick is the loop's only periodic fetch, skipped while
+// the top sight is younger than the period; a halt doubles the tick gap up
+// to W, and a new block ends it; each fetch goes to the next eligible
 // voter of a fixed rotation by id, past a busy one and one within its
 // explicit statePollerDebounce (#790); a proof fetches its voter at most
 // once a period; a fresh read ends on the view, on its answers, or at W.
@@ -840,8 +841,8 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		name string
 		run  func(t *testing.T, c *ChainTracker, f *headFetcher)
 	}{
-		{"the period is half a block, at least the fastest round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
-			assert.Equal(t, bt/2, f.period(bt))
+		{"the period is a third of a block, at least the fastest round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			assert.Equal(t, bt/3, f.period(bt))
 			f.sampleRTT("a", 800*time.Millisecond)
 			f.sampleRTT("b", 700*time.Millisecond)
 			assert.Equal(t, 700*time.Millisecond, f.period(bt))
@@ -858,7 +859,22 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.sights[len(f.sights)-1].at = time.Now()
 			c.runFetcher()
 			assert.Empty(t, out(f))
-			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 100*time.Millisecond, "the next tick is a period on")
+			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 100*time.Millisecond, "the next tick is a period on")
+		}},
+		{"a halt doubles the tick gap up to W, and a new block ends it", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			f.sights[len(f.sights)-1].at = time.Now().Add(-5 * time.Second)
+			var gaps []time.Duration
+			for range 4 {
+				f.nextAt = time.Time{}
+				c.runFetcher()
+				gaps = append(gaps, f.halt)
+			}
+			p := bt / 3
+			assert.Equal(t, []time.Duration{2 * p, 4 * p, 8 * p, c.W()}, gaps)
+			f.saw(11, time.Now(), time.Now(), HeaderPolled)
+			assert.Zero(t, f.halt)
+			assert.True(t, f.nextAt.IsZero(), "the next tick goes at once")
 		}},
 		{"a pushed top sight holds the ticks until the next push is overdue", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())

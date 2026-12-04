@@ -31,7 +31,7 @@ const (
 	// vendor's round trip through the pod with no wait.
 	p23Back = 20
 	// p23FetchBudget: the read-ahead run's head fetches per new block,
-	// polls left out, at most this: the head loop's two ticks a block.
+	// polls left out, at most this: the head loop's budget.
 	p23FetchBudget = liveFetchBound
 	// p23Noise is harness, not spec: the spread of a loopback round trip
 	// and a -race pod's scheduling between a p99 and a p50.
@@ -272,7 +272,7 @@ var p23Slow = p23Shape{name: "P23-slow", bt: 2 * time.Second, jitter: 200 * time
 // main's 23-24 ms, which served the wrong empty answers.
 var p23Band = p23Shape{name: "P23-band", bt: 2 * time.Second, jitter: 200 * time.Millisecond, warm: 25,
 	base: 2 * time.Minute, hash: 2 * time.Minute, ahead: 3 * time.Minute,
-	blockLag: 300 * time.Millisecond, logsLag: 500 * time.Millisecond, budget: 2.00, old: true, peer: true,
+	blockLag: 300 * time.Millisecond, logsLag: 500 * time.Millisecond, old: true, peer: true,
 	pre:  &p23Pre{p99: 683 * time.Millisecond, failed: 0.0463, servedMissing: 70},
 	gate: &p23Gate{logsP99: 759 * time.Millisecond},
 	ups: []freshUp{
@@ -302,7 +302,7 @@ var p23BandTol = func() p23Shape {
 // 1.811, 1.922; this branch 2.000, 1.922, 1.944; bar 1.922 x 1.05.
 var p23BandProd = p23Shape{name: "P23-band-prod", bt: 2 * time.Second, jitter: 200 * time.Millisecond, warm: 25,
 	base: 2 * time.Minute, hash: 2 * time.Minute, ahead: 3 * time.Minute,
-	blockLag: 300 * time.Millisecond, budget: 2.02, old: true, peer: true, slack: 1,
+	blockLag: 300 * time.Millisecond, old: true, peer: true, slack: 1,
 	ups: p23ProdUps}
 
 // p23BandAhead: P23-band-prod's chain read a block ahead of each pod's own
@@ -313,7 +313,7 @@ var p23BandProd = p23Shape{name: "P23-band-prod", bt: 2 * time.Second, jitter: 2
 // image 14% null; 1.89-1.96 head fetches per new block.
 var p23BandAhead = p23Shape{name: "P23-band-ahead", bt: 2 * time.Second, jitter: 200 * time.Millisecond, warm: 25,
 	base: 2 * time.Minute, hash: 2 * time.Minute, ahead: 3 * time.Minute,
-	blockLag: 300 * time.Millisecond, budget: 1.96, old: true,
+	blockLag: 300 * time.Millisecond, old: true,
 	ups: p23ProdUps}
 
 // p23Busy: P23-band's chain and vendors, vendor-a's log index trailing its
@@ -565,7 +565,7 @@ func p23Body(s *scenario, sh p23Shape) {
 	for _, p := range s.h.pods {
 		fmt.Fprintf(&b, "pod-%d refusal Asks clock only: %s; by-hash reads: %s; read-ahead: %s\n", p.idx+1,
 			p23AskLine(ask0[p.idx], ask1[p.idx], base.blocks), p23AskLine(ask1[p.idx], ask2[p.idx], byHash.blocks), p23AskLine(ask2[p.idx], ask3[p.idx], ahead.blocks))
-		// The rule's budget is the head loop's two ticks a block. Polls are
+		// The rule's budget is the head loop's (liveFetchBound). Polls are
 		// background, the same with or without readers, and stay out:
 		// with no fetch of latest left to meet them, the 10 s polls of a
 		// 2 s chain's 4 vendors cost 0.37 a block (P23-slow).
