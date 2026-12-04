@@ -38,9 +38,9 @@ func cuReq(t *testing.T, method string) *common.NormalizedRequest {
 }
 
 // A representative slice of the compute-unit-costs Markdown: two allowlisted
-// EVM sections, one ignored (Solana) section, plus header/separator/blank-CU
-// rows and a backticked method name. Underscores are backslash-escaped, as
-// the live docs write them.
+// EVM sections, the Solana section, plus header/separator/blank-CU rows and a
+// backticked method name. Underscores are backslash-escaped, as the live docs
+// write them.
 const alchemyCUMarkdownSample = `# EVM: Standard JSON-RPC Methods
 
 | Method | CU | Throughput CU |
@@ -65,19 +65,20 @@ const alchemyCUMarkdownSample = `# EVM: Standard JSON-RPC Methods
 func TestParseAlchemyCreditUnits(t *testing.T) {
 	out := parseAlchemyCreditUnits(alchemyCUMarkdownSample)
 
-	assert.Equal(t, int64(0), out["eth_chainId"], "0-CU method parsed")
-	assert.Equal(t, int64(99), out["eth_call"])
-	assert.Equal(t, int64(60), out["eth_getLogs"])
-	assert.Equal(t, int64(20), out["eth_getBalance"], "backticks stripped")
-	assert.Equal(t, int64(40), out["debug_traceTransaction"], "Debug API section is allowlisted")
+	assert.Equal(t, int64(0), out.evm["eth_chainId"], "0-CU method parsed")
+	assert.Equal(t, int64(99), out.evm["eth_call"])
+	assert.Equal(t, int64(60), out.evm["eth_getLogs"])
+	assert.Equal(t, int64(20), out.evm["eth_getBalance"], "backticks stripped")
+	assert.Equal(t, int64(40), out.evm["debug_traceTransaction"], "Debug API section is allowlisted")
 
-	_, hasBlank := out["eth_subscribe"]
+	_, hasBlank := out.evm["eth_subscribe"]
 	assert.False(t, hasBlank, "blank/non-numeric CU cell is skipped")
-	_, hasSolana := out["getAccountInfo"]
-	assert.False(t, hasSolana, "non-allowlisted (Solana) section is ignored")
-	_, hasHeader := out["Method"]
+	_, solanaInEvm := out.evm["getAccountInfo"]
+	assert.False(t, solanaInEvm, "Solana section never prices EVM calls")
+	assert.Equal(t, map[string]int64{"getAccountInfo": 10}, out.svm, "Solana section prices SVM calls")
+	_, hasHeader := out.evm["Method"]
 	assert.False(t, hasHeader, "table header row is skipped")
-	assert.Len(t, out, 5)
+	assert.Len(t, out.evm, 5)
 }
 
 // The fetcher parses the live table and merges it over the built-in map:
@@ -94,10 +95,13 @@ func TestFetchAlchemyCreditUnits_MergesOverBuiltin(t *testing.T) {
 	table, err := fetchAlchemyCreditUnits(context.Background())
 	require.NoError(t, err)
 
-	assert.Equal(t, int64(99), table["eth_call"], "fetched value wins over built-in 26")
-	assert.Equal(t, int64(60), table["eth_getLogs"])
-	assert.Equal(t, int64(20), table["*"], "built-in '*' fallback survives the merge")
-	assert.Equal(t, int64(40), table["eth_sendRawTransaction"], "built-in-only method (not in sample) survives")
+	assert.Equal(t, int64(99), table.evm["eth_call"], "fetched value wins over built-in 26")
+	assert.Equal(t, int64(60), table.evm["eth_getLogs"])
+	assert.Equal(t, int64(20), table.evm["*"], "built-in '*' fallback survives the merge")
+	assert.Equal(t, int64(40), table.evm["eth_sendRawTransaction"], "built-in-only method (not in sample) survives")
+	assert.Equal(t, int64(10), table.svm["getAccountInfo"], "fetched Solana value")
+	assert.Equal(t, int64(40), table.svm["getBlock"], "built-in-only Solana method survives")
+	assert.Equal(t, int64(20), table.svm["*"], "built-in Solana '*' survives")
 }
 
 func TestFetchAlchemyCreditUnits_Errors(t *testing.T) {
@@ -132,6 +136,10 @@ func TestAlchemyCreditUnits_ColdStartFallback(t *testing.T) {
 	assert.Equal(t, int64(26), vendor.CreditUnits(cuReq(t, "eth_call"), nil), "built-in eth_call cost")
 	assert.Equal(t, int64(60), vendor.CreditUnits(cuReq(t, "eth_getLogs"), nil))
 	assert.Equal(t, int64(20), vendor.CreditUnits(cuReq(t, "erpc_unlisted"), nil), "built-in '*' fallback")
+
+	svm := &common.UpstreamConfig{Type: common.UpstreamTypeSvm}
+	assert.Equal(t, int64(40), vendor.CreditUnits(cuReq(t, "getBlock"), svm), "SVM upstream uses the Solana table")
+	assert.Equal(t, int64(20), vendor.CreditUnits(cuReq(t, "getSlot"), svm), "Solana '*' fallback")
 }
 
 // After the async refresh publishes, CreditUnits reflects the fetched table.
