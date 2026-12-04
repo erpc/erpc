@@ -850,7 +850,9 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 	} else {
 		acrossMethods = make(map[string]UpstreamMetrics, len(ups))
 		for _, u := range ups {
-			acrossMethods[u.Id()] = readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			across := readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			acrossMethods[u.Id()] = across
+			local[u.Id()] = withUpstreamLag(local[u.Id()], across)
 		}
 	}
 	byMethod = make(map[string]map[string]UpstreamMetrics, len(ups))
@@ -866,7 +868,7 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 			if m == "*" || tm == nil {
 				continue
 			}
-			um := convertTrackedMetrics(tr, u, m, tm)
+			um := withUpstreamLag(convertTrackedMetrics(tr, u, m, tm), acrossMethods[u.Id()])
 			if um.RequestsTotal == 0 {
 				continue
 			}
@@ -875,6 +877,17 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 		byMethod[u.Id()] = perMethod
 	}
 	return local, acrossMethods, byMethod
+}
+
+// withUpstreamLag copies the four lag fields of across, the {*, All}
+// bucket, into um. Lag is a property of the upstream, and the tracker
+// writes it to {*, All} for every upstream; other buckets get it only when
+// the (upstream, method) index holds their key, so a per-finality bucket
+// would read 0 for an upstream that is far behind.
+func withUpstreamLag(um, across UpstreamMetrics) UpstreamMetrics {
+	um.BlockHeadLag, um.FinalizationLag = across.BlockHeadLag, across.FinalizationLag
+	um.BlockHeadLagSeconds, um.FinalizationLagSeconds = across.BlockHeadLagSeconds, across.FinalizationLagSeconds
+	return um
 }
 
 // parseFinality maps a slot's string finality (the canonical
