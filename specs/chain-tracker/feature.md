@@ -324,7 +324,7 @@ push u:  newPendingTransactions:<v>     while demand has it and admitted(u)
 - Hashes compare as bytes: `0xAB…` and `0xab…` are one block.
 - Client answers to `eth_getBlockByNumber(latest)` move the head counter where the tag still reaches upstreams (`translateLatestTag: false`, `skip-interpolation`), best-effort and non-blocking (#450), and reach the trackers without a vote.
 - The chain-identity cordon (`cordonForChainIdMismatch`) expires: the poller checks `eth_chainId` every 5 min and uncordons after 2 matching checks in a row; a mismatched major jump cordons again (#997).
-- While an upstream is cordoned for chain identity, every head it reports — poll, push or client answer — is dropped before its counter, so a cross-wired endpoint never moves a counter; only the 5-minute recheck (2 matches) lifts the cordon. The lift reads the upstream's head first, still cordoned, and then uncordons it, so it rejoins the ceiling with its head now, not the one from before the cordon (§19 U13: a read inside its claim right after the lift was refused until its next poll). A failed read keeps the cordon until the next check. The head goes to intake only after the lift, once the voter set holds the upstream again: a vote taken while cordoned was dropped, and intake held its header as seen.
+- While an upstream is cordoned for chain identity, every head it reports — poll, push or client answer — is dropped before its counter, so a cross-wired endpoint never moves a counter; only the 5-minute recheck (2 matches) lifts the cordon.
 - Pending transactions pass check 4 and topic admission, then enter the mempool feed.
 
 ## 6. Head model: eleven concepts
@@ -494,9 +494,9 @@ Owner: `health/tracker.go`. Readers: freshness (§6.1), routing lag (`blockNumbe
 
 - The network EMA (`GetNetworkBlockTime`), sampled from poller timestamps and from the timestamps of source headers the confirmed head reached. Both are local samples (#1208). A sample above 3× the EMA counts as 3× the EMA, so one span across a halt never sets W to its 60s cap; a sample over more than 3× the EMA's blocks per sample (downtime, a bogus head) weighs as 3× them, at its own seconds per block.
 - A sample spans two observations whose timestamps differ: seconds elapsed over blocks elapsed. Equal timestamps extend the span, so integer-second timestamps need no special case: on a 0.4s chain each sample spans 2 or 3 blocks; on a chain with blocks of 1s or more, each block is one sample. The EMA is the EMA of the samples' seconds over the EMA of their blocks, never an EMA of each sample's ratio: that weighs a 3-block span as much as a 4-block one, and on a 0.3s chain polled every 0.21s it read 2–8% long (P12's runs: 311–324ms median, 330–353ms p90).
-- Until the first sample, bt = 1s for every reader, the poll cadence (0.7s) and the head fetcher's included; the first sample seeds the EMA. A seed is one span, and one across a pause overstates bt by the pause (linea seeded 62 s on 9 s blocks): a second sample of blocks made 3× faster seeds the EMA again, as the halt cap clips a later span.
+- Until the first sample, bt = 1s for every reader, the poll cadence (0.7s) and the head loop's included; the first sample seeds the EMA. A seed is one span, and one across a pause overstates bt by the pause (linea seeded 62 s on 9 s blocks): a second sample of blocks made 3× faster seeds the EMA again, as the halt cap clips a later span. `fallbackStatePollerDebounce` has no default any more: set, it overrides that cold-start cadence.
 - The floor (`GetNetworkBlockTimeFloor`): the shorter of the EMA and (Δts − 1s) / Δblocks from the timestamp change the spans start at to the newest one, as integer timestamps truncate each end by under 1s; a span the halt cap clips restarts it. The derived finality depth reads it, since it promises at least 30 min of chain (§6.4): a cold seed one block late runs the EMA 25% long on a 0.2s chain.
-- The poll cadence is the poller's debounce: 0.7 bt, at most 12s; `statePollerDebounce` overrides (#790).
+- The poll cadence is the poller's debounce: bt × `dynamicBlockTimeDebounceMultiplier` (0.7), at most 12s; `statePollerDebounce` overrides (#790).
 
 Owner: `health/tracker.go`. Readers: W, the fetch schedule, the refusal band, the window; the floor: the derived finality depth. Bounds: on a halt or a restart the caps hold (cadence 12s, W 60s). Keeps: #790, #1208.
 
@@ -908,7 +908,7 @@ networks:
 | `indexer` (`canonicalChainDepth`, `dedupWindowSize`) | deleted: the mempool bounds in §15.2 replace `dedupWindowSize` |
 | `translateLatestTag` default for `eth_getBlockByNumber` | now on, as for every method; `enforceHighestBlock` for it is deleted |
 | `translateLatestTag` default for `arbtrace_*` | off: classic nodes serve them (§7) |
-| `networks[].evm.fallbackStatePollerDebounce`, `networks[].evm.dynamicBlockTimeDebounceMultiplier` | removed: the cold-start cadence follows bt's 1s default (§6.7), the cadence is 0.7 bt |
+| `networks[].evm.fallbackStatePollerDebounce` | default removed (was 5s): unset, the cold-start cadence follows bt's 1s default (§6.7) |
 
 Strict decoding rejects the deleted keys and names the key: a breaking config change, no aliases. The one-view head model (§6.5, §6.8) adds and removes no config key.
 

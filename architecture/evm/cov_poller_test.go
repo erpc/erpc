@@ -685,6 +685,20 @@ func TestCovPoller_PollFinalized_MajorJumpFromAnotherChainIsRejected(t *testing.
 // Debounce resolution
 // ---------------------------------------------------------------------------
 
+func TestCovPoller_ResolveDebounce_DynamicMultiplierScalesBlockTime(t *testing.T) {
+	p, up, _ := covPollerNew(t, "cov-debounce-mult", covPollerBlocks(1, 1))
+	feedBlockTime(t, p, up, 1, 12) // 12s blocks
+
+	half := 0.5
+	bt := p.tracker.GetNetworkBlockTime(up.NetworkId())
+	assert.Equal(t, time.Duration(float64(bt)*half), p.resolveDebounce(&common.EvmNetworkConfig{DynamicBlockTimeDebounceMultiplier: &half}))
+
+	zero := 0.0
+	assert.Equal(t, time.Duration(float64(bt)*common.DefaultDynamicBlockTimeDebounceMultiplier),
+		p.resolveDebounce(&common.EvmNetworkConfig{DynamicBlockTimeDebounceMultiplier: &zero}),
+		"a non-positive multiplier falls back to the default")
+}
+
 func TestCovPoller_ResolveFinalizedDebounce(t *testing.T) {
 	const base = 2 * time.Second
 	half := 0.5

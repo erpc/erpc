@@ -38,10 +38,6 @@ type suggestGateUpstream struct {
 	mu       sync.Mutex
 	chainId  string
 	chainErr error
-	// heads, while open, holds every head read, as a slow node does.
-	heads chan struct{}
-	// head is the block a head read answers; none (no answer) while nil.
-	head []byte
 }
 
 func newSuggestGateUpstream(configuredChainId int64, detected string, detectErr error) *suggestGateUpstream {
@@ -88,29 +84,9 @@ func (u *suggestGateUpstream) UncordonClass(method, reason string, class common.
 func (u *suggestGateUpstream) ShouldHandleMethod(string) (bool, error) {
 	return true, nil
 }
-func (u *suggestGateUpstream) Forward(ctx context.Context, _ *common.NormalizedRequest, _, _ bool) (*common.NormalizedResponse, error) {
-	u.mu.Lock()
-	heads, head := u.heads, u.head
-	u.mu.Unlock()
-	if heads != nil {
-		select {
-		case <-heads:
-		case <-ctx.Done():
-		}
-	}
-	if head == nil {
-		return nil, nil
-	}
-	return common.NewNormalizedResponse().WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), head, nil)), nil
+func (u *suggestGateUpstream) Forward(context.Context, *common.NormalizedRequest, bool, bool) (*common.NormalizedResponse, error) {
+	return nil, nil
 }
-
-// setHead makes head reads answer block n.
-func (u *suggestGateUpstream) setHead(n uint64) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.head = testHeader(n, testHash("a", n), testHash("a", n-1))
-}
-
 func (u *suggestGateUpstream) Cordon(method, reason string) {
 	u.CordonClass(method, reason, common.CordonClassOperator)
 }
@@ -210,10 +186,7 @@ func chainIdRecheckFast(t *testing.T) {
 
 // A fixed endpoint recovers without any further head move: the recheck lifts
 // the availability class it set, and only that class, so an operator cordon
-// placed meanwhile stays. The lift reads the head first, then lifts the
-// class: while that read is out, readers still see the cordon, so neither
-// the ceiling nor the voter set takes the counter from before it. A read
-// that fails keeps the cordon; the head a read brought goes in.
+// placed meanwhile stays.
 func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	chainIdRecheckFast(t)
 	up := newSuggestGateUpstream(123, "999", nil)
@@ -230,22 +203,11 @@ func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 
 	up.Cordon("*", "ops maintenance")
 	up.setChainId("123", nil)
-	assert.Never(t, func() bool { return !p.ChainIdCordoned() }, 300*time.Millisecond, 5*time.Millisecond,
-		"a lift whose head read failed keeps the cordon")
-	heads := make(chan struct{})
-	up.mu.Lock()
-	up.heads = heads
-	up.mu.Unlock()
-	up.setHead(1005)
-	assert.Never(t, func() bool { return !p.ChainIdCordoned() }, 300*time.Millisecond, 5*time.Millisecond,
-		"the cordon shows until the lift's head read answers")
-	close(heads)
-	require.Eventually(t, func() bool {
-		return slices.Equal([]common.CordonClass{common.CordonClassOperator}, up.cordonClasses())
-	}, 2*time.Second, 10*time.Millisecond, "matching chainId must lift only the availability class")
-	assert.False(t, p.ChainIdCordoned())
-	require.Eventually(t, func() bool { return p.LatestBlock() == 1005 }, 2*time.Second, 10*time.Millisecond,
-		"the lift's head goes in")
+	require.Eventually(t, func() bool { return !p.ChainIdCordoned() }, 2*time.Second, 10*time.Millisecond,
+		"matching chainId must lift the chain-identity cordon with no head move")
+	assert.Equal(t, []common.CordonClass{common.CordonClassOperator}, up.cordonClasses(),
+		"recovery must clear only the availability class")
+	assert.Equal(t, int64(1000), p.LatestBlock())
 }
 
 // After an operator UncordonAdmin clears every class, an endpoint that still
@@ -293,7 +255,6 @@ func TestSuggestLatestBlock_CordonedNonMajorAdvanceRejectedUntilRecovered(t *tes
 	}, 300*time.Millisecond, 20*time.Millisecond, "cordoned non-major reports must be rejected while chainId still mismatches")
 	assert.True(t, up.isCordoned())
 
-	up.setHead(1000)
 	up.setChainId("123", nil)
 	require.Eventually(t, func() bool { return !p.ChainIdCordoned() }, 2*time.Second, 10*time.Millisecond,
 		"the recheck lifts the cordon")
