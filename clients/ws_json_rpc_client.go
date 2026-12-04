@@ -34,6 +34,12 @@ const (
 	wsReconnectMin    = 1 * time.Second
 	wsReconnectMax    = 30 * time.Second
 	wsReconnectFactor = 2.0
+
+	// wsNotificationQueueCap bounds the notifications read but not yet
+	// handled. Below it the read loop never waits on a handler; at it the
+	// read loop waits for room, so a stalled handler backs up into the
+	// socket and the liveness deadline, as if handlers ran inline.
+	wsNotificationQueueCap = 4096
 )
 
 // Liveness windows: a connection with no pong or data frame for wsPongWait
@@ -90,6 +96,12 @@ type WsJsonRpcClient struct {
 	// the current connection only (ids are connection-scoped).
 	subHandlersMu sync.RWMutex
 	subHandlers   map[string]func(params []byte)
+
+	// notifications carries subscription notifications from readLoop to
+	// dispatchLoop, in wire order. Handlers run there, never on readLoop:
+	// a handler may send a request on this connection, and only readLoop
+	// reads its answer.
+	notifications chan wsNotification
 
 	// Disconnect/reconnect callbacks, keyed by caller-supplied id so a
 	// caller registering again replaces its callback.
@@ -158,6 +170,15 @@ type wsMessage struct {
 	Params json.RawMessage `json:"params,omitempty"`
 }
 
+// wsNotification is a notification readLoop resolved to its handler. One
+// with done set and no handler is a drain marker: dispatchLoop closes done
+// once everything queued before it was handled.
+type wsNotification struct {
+	handler func(params []byte)
+	params  []byte
+	done    chan struct{}
+}
+
 type wsNotificationParams struct {
 	Subscription string          `json:"subscription"`
 	Result       json.RawMessage `json:"result"`
@@ -172,6 +193,19 @@ func NewWsJsonRpcClient(
 	jsonRpcCfg *common.JsonRpcUpstreamConfig,
 	extractor common.JsonRpcErrorExtractor,
 ) (ClientInterface, error) {
+	return newWsJsonRpcClient(appCtx, logger, projectId, upstream, parsedUrl, jsonRpcCfg, extractor, wsNotificationQueueCap)
+}
+
+func newWsJsonRpcClient(
+	appCtx context.Context,
+	logger *zerolog.Logger,
+	projectId string,
+	upstream common.Upstream,
+	parsedUrl *url.URL,
+	jsonRpcCfg *common.JsonRpcUpstreamConfig,
+	extractor common.JsonRpcErrorExtractor,
+	notificationQueueCap int,
+) (*WsJsonRpcClient, error) {
 	headers := http.Header{}
 	if jsonRpcCfg != nil {
 		for k, v := range jsonRpcCfg.Headers {
@@ -191,6 +225,7 @@ func NewWsJsonRpcClient(
 		logger:          logger,
 		pending:         make(map[string]*wsPending),
 		subHandlers:     make(map[string]func(params []byte)),
+		notifications:   make(chan wsNotification, notificationQueueCap),
 		onDisconnectCbs: make(map[string]func()),
 		onReconnectCbs:  make(map[string]func()),
 		errorExtractor:  extractor,
@@ -202,6 +237,7 @@ func NewWsJsonRpcClient(
 	}
 
 	go client.readLoop()
+	go client.dispatchLoop()
 	go client.pingLoop()
 	go func() {
 		<-appCtx.Done()
@@ -567,6 +603,10 @@ func (c *WsJsonRpcClient) readLoop() {
 				backoff = wsReconnectMin
 			}
 			c.teardownConn(conn, common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err)))
+			// Disconnect callbacks still follow every notification of
+			// the dead connection. Its pending requests have just failed,
+			// so a handler waiting on one returns.
+			c.drainNotifications()
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}
@@ -692,7 +732,56 @@ func (c *WsJsonRpcClient) handleNotification(method string, params []byte, epoch
 		return
 	}
 
+	// Handled in order on dispatchLoop, possibly after the subscription is
+	// unregistered or its connection is gone (a request it sends then fails
+	// fast), and dated by the handler when it runs, not when read.
+	c.enqueue(wsNotification{handler: handler, params: params})
+}
+
+// enqueue hands n to dispatchLoop, waiting for room while the queue is
+// full. false: the client is shutting down.
+func (c *WsJsonRpcClient) enqueue(n wsNotification) bool {
+	select {
+	case c.notifications <- n:
+		return true
+	case <-c.appCtx.Done():
+		return false
+	}
+}
+
+// dispatchLoop runs subscription handlers in the order readLoop read their
+// notifications.
+func (c *WsJsonRpcClient) dispatchLoop() {
+	for {
+		select {
+		case n := <-c.notifications:
+			if n.done != nil {
+				close(n.done)
+				continue
+			}
+			c.runHandler(n.handler, n.params)
+		case <-c.appCtx.Done():
+			return
+		}
+	}
+}
+
+func (c *WsJsonRpcClient) runHandler(handler func(params []byte), params []byte) {
+	defer c.recoverPanic("ws-upstream-message")
 	handler(params)
+}
+
+// drainNotifications returns once dispatchLoop has handled every
+// notification queued before the call, or the client is shutting down.
+func (c *WsJsonRpcClient) drainNotifications() {
+	done := make(chan struct{})
+	if !c.enqueue(wsNotification{done: done}) {
+		return
+	}
+	select {
+	case <-done:
+	case <-c.appCtx.Done():
+	}
 }
 
 // subscribeInFlight reports whether an eth_subscribe still has a caller
