@@ -759,9 +759,11 @@ func TestChainTracker(t *testing.T) {
 
 	// The head fetcher's top sight follows the chain the pins follow (spec
 	// §6.8 top sight): one voter's head 30M ahead on a parent nobody holds
-	// is no sight, and pins that move down drop the sights above them. As
-	// the top, either made every fetch answer below the target, so the
-	// loop backed off to W.
+	// is no sight, before the first pins too, and pins that move down drop
+	// the sights above them. As the top, either made every fetch answer
+	// below the target, so the loop backed off to W. The far head's first
+	// sight still sends the catch-up of the voters on the pins: with no
+	// sight of it, the catch-up waited for their health polls.
 	t.Run("the fetcher's top sight follows the pins", func(t *testing.T) {
 		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
 		top := func() uint64 {
@@ -775,12 +777,31 @@ func TestChainTracker(t *testing.T) {
 		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), true)
 		c.Sync(context.Background())
 		assert.Equal(t, uint64(10), top(), "a head far above the pins is no sight")
+		stale := make(chan []string, 1)
+		c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			var ids []string
+			for _, cand := range c.staleVoters([]fetchCandidate{{id: "a"}, {id: "b"}}) {
+				ids = append(ids, cand.id)
+			}
+			stale <- ids
+		}})
+		assert.NotEmpty(t, <-stale, "the far head's vote sends the catch-up of the voters on the pins")
 		voteChain(t, c, "a", "b", 5, 5, testHash("a", 4))
 		voteChain(t, c, "b", "b", 5, 5, testHash("a", 4))
 		v, ok := c.HashAt(5)
 		require.True(t, ok)
 		require.Equal(t, testHash("b", 5), v, "the pins moved down to 5")
 		assert.Equal(t, uint64(5), top(), "the sights above the rewound head are dropped")
+
+		// Before any pins no window bounds a sight: a client's answer far
+		// ahead (no vote, so never pinned) became the top.
+		c = newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), false)
+		c.Sync(context.Background())
+		require.Equal(t, uint64(30_000_010), top())
+		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+		assert.LessOrEqual(t, top(), uint64(10+32), "a far head sighted before the first pins goes once they come")
 	})
 }
 

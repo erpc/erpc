@@ -29,7 +29,11 @@ const fetchRetries = 3
 type headFetcher struct {
 	// sights are the first local sights of the newest numbers, ascending.
 	sights []headSight
-	ups    map[string]*fetchVoter
+	// far is the first sight of the highest number seen more than the
+	// window above the pins (sawFar): no sight of the lane's chain, yet
+	// the vote a catch-up answers (staleVoters).
+	far headSight
+	ups map[string]*fetchVoter
 	// taken is, per voter, the At of the last answer the fetcher took
 	// from it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
@@ -202,11 +206,17 @@ func (c *headFetcher) cacheFed() bool {
 	return c.cachedTo > 0 && c.cachedTo+1 >= c.top()
 }
 
-// rewind drops the sights above number, the view's head after the pins
-// moved down (a rewind, a chain restarted lower): the blocks above it are
-// not the chain's, and left as the top, every fetch answered below the
-// target until the chain climbed past them. The phases start over.
-func (c *headFetcher) rewind(number uint64) {
+// rewindFetcher drops the fetcher's sights above number (apply): the
+// view's head after the pins moved down (a rewind, a chain restarted
+// lower), or the window above it at the first pins, over a voter's head
+// far ahead sighted before any (§19 U12). The blocks above it are not the
+// chain's, and left as the top, every fetch answered below the target
+// until the chain climbed past them. The phases start over, and the
+// marks of blocks above it go: a read's (ReadAhead), whose by-number
+// fetch asked a block the chain had not, and a trigger's (prove), which
+// held off the new block of its number.
+func (t *ChainTracker) rewindFetcher(number uint64) {
+	c := &t.fetcher
 	if c.top() <= number {
 		return
 	}
@@ -215,6 +225,10 @@ func (c *headFetcher) rewind(number uint64) {
 	if n := len(c.sights); n > 0 {
 		c.phases = []headSight{c.sights[n-1]}
 	}
+	c.ahead, c.aheadAt = 0, time.Time{}
+	c.proven, c.provenBy, c.provenHeld, c.provedFor = 0, "", false, 0
+	t.readAhead.Store(0)
+	t.readAheadAt.Store(0)
 }
 
 // top is the highest number sighted, 0 before any.
@@ -225,15 +239,28 @@ func (c *headFetcher) top() uint64 {
 	return c.sights[len(c.sights)-1].number
 }
 
-// sightOf is when number was first sighted; zero when it is not among the
-// recent sights.
+// sightOf is when number was first sighted, far ahead or not; zero when
+// it is not among the recent sights.
 func (c *headFetcher) sightOf(number uint64) time.Time {
 	for _, s := range c.sights {
 		if s.number == number {
 			return s.at
 		}
 	}
+	if c.far.number == number {
+		return c.far.at
+	}
 	return time.Time{}
+}
+
+// sawFar records the first sight of number at at, more than the window
+// above the pins (handleHeader): kept apart from the sights, it bounds no
+// block of the lane's chain, but a catch-up of the voters on the pins
+// goes once per such vote (staleVoters).
+func (c *headFetcher) sawFar(number uint64, at time.Time) {
+	if number > c.far.number {
+		c.far = headSight{number: number, at: at}
+	}
 }
 
 // voter is id's record, made on first use.

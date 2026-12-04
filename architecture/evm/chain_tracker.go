@@ -1015,6 +1015,8 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	}
 	if near {
 		t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
+	} else {
+		t.fetcher.sawFar(h.number, now)
 	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
@@ -2099,9 +2101,15 @@ func (t *ChainTracker) apply(path []*node) {
 	if mv.rewinds {
 		t.rewindDue = mv.rewindDue
 	}
+	// The fetcher's top stays within the window above the pins, as its
+	// sights do (handleHeader): one sighted before the first pins can be
+	// a voter's far ahead (§19 U12). After a move down, it stays at the
+	// head.
+	keep := head.number + uint64(t.window)
 	if old := pub.head(); old != nil && head.number < old.number {
-		t.fetcher.rewind(head.number)
+		keep = head.number
 	}
+	t.rewindFetcher(keep)
 	if mv.revertedFinal != nil {
 		t.revertedFinal.Store(mv.revertedFinal)
 	}
