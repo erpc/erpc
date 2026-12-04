@@ -16,7 +16,7 @@ const fetchUnknownRTT = 150 * time.Millisecond
 
 // headFetcher is a lane's head loop (spec §6.8): while the lane has demand
 // it ticks every period and, unless the top sight moved within the period,
-// fetches latest from the eligible voter heard from longest ago (next). Every
+// fetches latest from the next eligible voter in a fixed rotation. Every
 // answer is an observation of its voter, through intake like any other.
 // Only the tracker's goroutine touches it.
 type headFetcher struct {
@@ -38,9 +38,10 @@ type headFetcher struct {
 	// the loop's, a health poll's or a client read's (answered): a tick
 	// within P of it fetches nothing.
 	fetchedAt time.Time
-	// nextAt is the loop's next tick; halt the gap a halt backed the
-	// ticks off to, 0 while blocks come.
+	// nextAt is the loop's next tick; rot the rotation's next voter; halt
+	// the gap a halt backed the ticks off to, 0 while blocks come.
 	nextAt time.Time
+	rot    int
 	halt   time.Duration
 }
 
@@ -255,27 +256,16 @@ func (c *headFetcher) eligible(cand fetchCandidate, now time.Time) bool {
 	return cand.debounce <= 0 || !now.Before(c.lastFetch[cand.id].Add(cand.debounce))
 }
 
-// next is the eligible voter of cands heard from longest ago: the send of
-// its last fetched answer (answered), the loop's or a health poll's or a
-// client read's, or of the loop's last fetch of it; ties by id. With
-// only the loop fetching it is a fixed rotation; a voter a poll or read
-// just sampled waits its turn, so the loop meets the polls instead of
-// paying beside them (§19 P20-asym-slow). False with none.
+// next is the rotation's next eligible voter of cands; false with none.
 func (c *headFetcher) next(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
-	heard := func(id string) time.Time {
-		at := c.lastFetch[id]
-		if v := c.ups[id]; v != nil && v.askedAt.After(at) {
-			at = v.askedAt
-		}
-		return at
-	}
-	best, ok := fetchCandidate{}, false
-	for _, cand := range cands {
-		if c.eligible(cand, now) && (!ok || heard(cand.id).Before(heard(best.id))) {
-			best, ok = cand, true
+	for i := range cands {
+		j := (c.rot + i) % len(cands)
+		if c.eligible(cands[j], now) {
+			c.rot = j + 1
+			return cands[j], true
 		}
 	}
-	return best, ok
+	return fetchCandidate{}, false
 }
 
 // headDemand reports whether the loop runs, and the fastest pace its

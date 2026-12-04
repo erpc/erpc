@@ -908,25 +908,23 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "the poll a period old: the tick fetches")
 		}},
-		{"the rotation goes to the voter heard from longest ago, past busy and debounced ones", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the rotation passes busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
 			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", debounce: time.Minute}, {id: "d"}}
 			f.voter("b").out = &fetchAsk{id: "b"}
 			f.lastFetch["c"] = now.Add(-30 * time.Second)
 			var got []string
-			for i := range 4 {
+			for range 4 {
 				cand, ok := f.next(cands, now)
 				assert.True(t, ok)
 				got = append(got, cand.id)
-				f.lastFetch[cand.id] = now.Add(time.Duration(i) * time.Millisecond)
 			}
-			assert.Equal(t, []string{"a", "d", "a", "d"}, got, "b busy, c within its debounce")
+			assert.Equal(t, []string{"a", "d", "a", "d"}, got)
 			f.lastFetch["c"] = now.Add(-time.Minute)
+			first, _ := f.next(cands, now)
 			cand, _ := f.next(cands, now)
-			assert.Equal(t, "c", cand.id, "c's debounce passed, and it was heard from longest ago")
-			f.answered("c", 10, now.Add(time.Second))
-			cand, _ = f.next(cands, now)
-			assert.Equal(t, "a", cand.id, "a poll of c just met it: c waits its turn (P20-asym-slow)")
+			assert.Equal(t, "a", first.id)
+			assert.Equal(t, "c", cand.id, "c's debounce passed")
 		}},
 		{"a proof fetches its voter once a period", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.prove(10, "c")
