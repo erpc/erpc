@@ -940,19 +940,23 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		}},
 		{"the held wait is the shortest held bound past the longest lack", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			from := f.sights[len(f.sights)-1].from
-			f.bound("b", 300*time.Millisecond, true)
-			f.bound("b", 2*time.Second, true)
+			f.bound("b", 10, 300*time.Millisecond, true)
+			f.bound("b", 10, 2*time.Second, true)
 			c.publishCredit()
 			assert.True(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "a tick that found the block held 2 s on adds nothing (P21-celo)")
-			assert.Zero(t, c.LikelyHeld("b", from.Add(400*time.Millisecond)), "state reads pin to a block only past the longest bound: a vendor seen holding early still lacks some (P21-celo: eth_call(latest) failed)")
+			assert.Equal(t, uint64(10), c.LikelyHeld("b", from.Add(400*time.Millisecond)), "a later held answer for a block already seen held is no new evidence (P21-celo: ticks' held answers 2.8-4.2 s on put Latest a block back)")
+			f.bound("b", 9, 2*time.Second, true)
+			c.publishCredit()
+			assert.True(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)))
+			assert.Zero(t, c.LikelyHeld("b", from.Add(400*time.Millisecond)), "state reads pin to a block only past each block's first hold: a vendor seen holding one block early lacked another (P21-celo: eth_call(latest) failed)")
 			assert.Equal(t, uint64(10), c.LikelyHeld("b", from.Add(2*time.Second)))
-			f.bound("b", 500*time.Millisecond, false)
+			f.bound("b", 11, 500*time.Millisecond, false)
 			c.publishCredit()
 			assert.False(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "seen lacking at 500 ms")
 			at, ok := c.HeldAt("b", 10, false)
 			assert.True(t, ok)
 			assert.Equal(t, from.Add(2*time.Second), at, "the only held bound past the lack")
-			f.bound("b", 600*time.Millisecond, true)
+			f.bound("b", 10, 600*time.Millisecond, true)
 			c.publishCredit()
 			at, _ = c.HeldAt("b", 10, false)
 			assert.Equal(t, from.Add(600*time.Millisecond), at)
@@ -967,7 +971,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			}
 			for range creditFit {
 				observe(600 * time.Millisecond)
-				f.bound("b", 900*time.Millisecond, true)
+				f.bound("b", 10, 900*time.Millisecond, true)
 			}
 			c.publishCredit()
 			at, _ = c.HeldAt("b", 10, false)
@@ -979,10 +983,10 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.False(t, ok, "no bound held a block")
 		}},
 		{"the cache's first poll clears the hold bounds, once", func(t *testing.T, c *ChainTracker, f *headFetcher) {
-			f.bound("b", 0, true)
+			f.bound("b", 10, 0, true)
 			f.saw(11, time.Now(), time.Now(), HeaderCached)
 			assert.Empty(t, f.ups["b"].bounds, "bounds against b's own first sight read its lag as 0")
-			f.bound("b", 120*time.Millisecond, true)
+			f.bound("b", 11, 120*time.Millisecond, true)
 			f.saw(12, time.Now(), time.Now(), HeaderPolled)
 			f.saw(13, time.Now(), time.Now(), HeaderPolled)
 			f.saw(14, time.Now(), time.Now(), HeaderCached)

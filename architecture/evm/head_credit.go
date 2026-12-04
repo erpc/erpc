@@ -31,9 +31,10 @@ func appendSight(sights []headSight, s headSight) []headSight {
 	return sights
 }
 
-// holdBound is how long after a block's first sight a voter was seen with
+// holdBound is how long after block n's first sight a voter was seen with
 // it (held, an upper bound on its lack) or without it (a lower bound).
 type holdBound struct {
+	n    uint64
 	d    time.Duration
 	held bool
 }
@@ -73,14 +74,22 @@ func (v *fetchVoter) current() []holdBound {
 	return v.bounds[start:]
 }
 
-// holdAfter is the longest of v's current hold bounds: false while none
-// of them saw it hold a block. Lower bounds alone say only that it
+// holdAfter is the longest of v's current hold bounds, a block's held
+// bounds read at its earliest only: false while none of them saw it hold
+// a block. A later held answer for a block shows nothing new: ticks and
+// polls that found a block held 2.8-4.2 s after its sight put the state
+// lane's Latest a celo block back (§19 P21-celo: call-at-read p90 251-262
+// ms against main's 169-207 ms). Lower bounds alone say only that it
 // lacked blocks µs after their sights: a node stuck at 90 counted a
 // likely holder of the view's 99 on one 142 µs lack.
 func (v *fetchVoter) holdAfter() (time.Duration, bool) {
+	cur := v.current()
 	var d time.Duration
 	held := false
-	for _, b := range v.current() {
+	for _, b := range cur {
+		if b.held && slices.ContainsFunc(cur, func(o holdBound) bool { return o.held && o.n == b.n && o.d < b.d }) {
+			continue
+		}
 		d = max(d, b.d)
 		held = held || b.held
 	}
@@ -128,32 +137,32 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	v.asked, v.askedAt, v.open = number, sent, true
 	for _, s := range c.sights {
 		if s.number == number {
-			c.bound(id, max(sent.Sub(s.from), 0), true)
+			c.bound(id, number, max(sent.Sub(s.from), 0), true)
 		}
 	}
-	var from time.Time
+	var above headSight
 	for _, s := range c.sights {
-		if s.number > number && (from.IsZero() || s.from.Before(from)) {
-			from = s.from
+		if s.number > number && (above.from.IsZero() || s.from.Before(above.from)) {
+			above = s
 		}
 	}
-	if from.IsZero() {
+	if above.from.IsZero() {
 		return
 	}
 	v.open = false
-	if sent.After(from) {
-		c.bound(id, sent.Sub(from), false)
+	if sent.After(above.from) {
+		c.bound(id, above.number, sent.Sub(above.from), false)
 	}
 }
 
-// bound keeps d, how long after a block's first sight voter id was seen
+// bound keeps d, how long after block n's first sight voter id was seen
 // with it (held) or without it, among its last creditFit hold bounds.
-func (c *headFetcher) bound(id string, d time.Duration, held bool) {
+func (c *headFetcher) bound(id string, n uint64, d time.Duration, held bool) {
 	v := c.voter(id)
 	if len(v.bounds) == creditFit {
 		v.bounds = append(v.bounds[:0], v.bounds[1:]...)
 	}
-	v.bounds = append(v.bounds, holdBound{d, held})
+	v.bounds = append(v.bounds, holdBound{n, d, held})
 }
 
 // holdCredit is what the fetcher published for readers on other
@@ -350,7 +359,7 @@ func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held boo
 		}
 		for _, s := range c.sights {
 			if s.number == n {
-				c.bound(id, max(sent.Sub(s.from), 0), held)
+				c.bound(id, n, max(sent.Sub(s.from), 0), held)
 				return
 			}
 		}

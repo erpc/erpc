@@ -993,12 +993,12 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		default:
 			if prev := t.votes[msg.upstream]; t.alive(prev) && prev.h.number < h.number && now.Sub(t.voteAt[msg.upstream]) <= t.BlockTime() {
 				if seen := t.fetcher.sightOf(h.number); h.number <= t.fetcher.top() && !seen.IsZero() {
-					t.fetcher.bound(msg.upstream, now.Sub(seen), true)
+					t.fetcher.bound(msg.upstream, h.number, now.Sub(seen), true)
 				}
 			}
 		}
 		if h.number > t.fetcher.top() {
-			t.fetcher.bound(msg.upstream, 0, true)
+			t.fetcher.bound(msg.upstream, h.number, 0, true)
 		}
 	}
 	if t.selector == "" && h.timestamp > 0 {

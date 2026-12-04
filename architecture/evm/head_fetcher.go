@@ -86,7 +86,7 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
 		if v.open && v.asked < number {
 			v.open = false
 			if v.askedAt.After(from) {
-				c.bound(id, v.askedAt.Sub(from), false)
+				c.bound(id, number, v.askedAt.Sub(from), false)
 			}
 		}
 	}
