@@ -329,15 +329,32 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 
 // NextPollAt is when the upstream's next health poll is due, zero while
 // no poll loop runs: a local fetch since one interval before it meets
-// that poll's latest part.
+// that poll's latest part. Zero too while the upstream's pushes meet that
+// part (pushMeets): its poll fetches no latest, so it has no turn for the
+// head fetcher to spend, and a turn spent on a live push source was a
+// fetch the poll never sends.
 func (e *EvmStatePoller) NextPollAt() time.Time {
 	if e.IsObjectNull() {
 		return time.Time{}
 	}
-	if n := e.pollNext.Load(); n != 0 {
-		return time.Unix(0, n)
+	n := e.pollNext.Load()
+	if n == 0 {
+		return time.Time{}
 	}
-	return time.Time{}
+	next := time.Unix(0, n)
+	if p := e.pushedAt.Load(); p != 0 && next.Sub(time.Unix(0, p)) < askPace(common.HeadNeedHash, e.pollInterval(), e.pollCadence()) {
+		return time.Time{}
+	}
+	return next
+}
+
+// pollInterval is the upstream's statePollerInterval, its health poll's
+// latest pace (pollPass); 0 with none.
+func (e *EvmStatePoller) pollInterval() time.Duration {
+	if c := e.upstream.Config(); c != nil && c.Evm != nil {
+		return c.Evm.StatePollerInterval.Duration()
+	}
+	return 0
 }
 
 // pollPass is one health poll, its latest part met by any local fetch
@@ -1543,12 +1560,7 @@ func (e *EvmStatePoller) BackedOffCadence() time.Duration {
 	if b := e.pollSrc.Load(); b != nil && b.intake.PushSource(e.upstream.Id()) {
 		return e.pollCadence()
 	}
-	c := e.upstream.Config()
-	interval := time.Duration(0)
-	if c != nil && c.Evm != nil {
-		interval = c.Evm.StatePollerInterval.Duration()
-	}
-	return max(interval, e.backoff())
+	return max(e.pollInterval(), e.backoff())
 }
 
 // verifyThenSuggestLatestBlock validates a MAJOR suggested forward jump with a
