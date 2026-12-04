@@ -1779,6 +1779,12 @@ export interface NetworkConfig {
      * eRPC itself sends to an upstream.
      */
     maxClientBatchSize?: number;
+    /**
+     * PollDemandCooldown is how long the network's upstreams keep their state
+     * polls after its last client request on this instance (spec §6.8 poll
+     * demand).
+     */
+    pollDemandCooldown?: Duration;
 }
 /**
  * StaticResponseConfig declares a canned JSON-RPC response for a specific

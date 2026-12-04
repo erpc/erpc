@@ -29,7 +29,14 @@ type CounterInt64SharedVariable interface {
 	UpdateIfStale(ctx context.Context, staleness time.Duration, getNewValue func(ctx context.Context) (int64, error)) int64
 	// TryUpdate reports newValue, its evidence taken at at (ReportAt).
 	TryUpdate(ctx context.Context, newValue int64, at time.Time) int64
+	// Report is TryUpdate that publishes an unchanged newValue too, so a
+	// peer dates the counter (ReportAt) by this report as this instance
+	// does. For a poll's own answers: one publish per poll at most.
+	Report(newValue int64, at time.Time) int64
 	OnValue(callback func(int64))
+	// OnReport fires with ReportAt after each new value, its OnValue first,
+	// and after each newer report of the same value, local or remote.
+	OnReport(callback func(at time.Time))
 	OnLargeRollback(callback func(currentVal, newVal int64))
 	// Rewind lowers a head counter to newValue, a hash-proven height (spec
 	// §14 rollback write): any drop, no OnLargeRollback, published with a
@@ -37,12 +44,26 @@ type CounterInt64SharedVariable interface {
 	Rewind(newValue int64) bool
 	// OnRewind fires on a rewind, local or remote, before OnValue.
 	OnRewind(callback func(newVal int64))
-	// ReportAt is when the evidence for the counter's newest report was
-	// taken, by this instance's clock (spec §6.4, §14): a fetch's or a
-	// refresh's send time, since its answer can show no later value than
-	// the source had then; a push's or a remote value's receive time. A
-	// later report never dates it back. Zero before any.
+	// ReportAt is when the evidence for the counter's value was taken, by
+	// this instance's clock (spec §6.4, §14): a fetch's or a refresh's send
+	// time, since its answer can show no later value than the source had
+	// then; a remote value's writer report time or its receive time,
+	// whichever is older, and none for an undated one. A new value brings
+	// its own; the same value reported again never dates it back. Zero
+	// before any.
 	ReportAt() time.Time
+	// Reported is GetValue and ReportAt from one snapshot: the time dates
+	// that value, never one that replaced it between two reads.
+	Reported() (value int64, at time.Time)
+	// Publish publishes the counter's state as this instance holds it, its
+	// ReportAt included, so a peer dates the value as this instance does. For
+	// a poll whose evidence came from traffic (TryUpdate publishes no
+	// unchanged value): one publish per poll at most, as Report.
+	Publish()
+	// Pull reads the counter's stored state now and applies it as the
+	// store's watch does, for a reader that needs a peer's report before
+	// the watch brings it (DynamoDB's watch reads every statePollInterval).
+	Pull(ctx context.Context)
 }
 
 type baseSharedVariable struct {
@@ -111,13 +132,17 @@ func (v *baseSharedVariable) advanceTimestampPast(remoteTs int64) {
 	}
 }
 
-// counterState is a counter's value with the times of its last large drop
-// or rewind and the large drop it holds, swapped as one pointer so they
-// never disagree (spec §14). A head counter keeps those times while it
-// rises from the drop: a higher state stamped before dropKey, or a local
-// rise whose evidence predates dropAt, is the branch the drop left.
+// counterState is a counter's value with its report time, the times of its
+// last large drop or rewind and the large drop it holds, swapped as one
+// pointer so they never disagree (spec §14). A head counter keeps those
+// times while it rises from the drop: a higher state stamped before dropKey,
+// or a local rise whose evidence predates dropAt, is the branch the drop left.
 type counterState struct {
 	v int64
+	// at is when the value's evidence was taken, unix ms (ReportAt); 0 is
+	// undated. A new value brings its own, so a value never reads as fresh
+	// as another's report; the same value seen again keeps the newer one.
+	at int64
 	// rewind: the value is a rollback write (Rewind), local or remote; a
 	// rise clears it.
 	rewind bool
@@ -155,13 +180,20 @@ func (s *counterState) value() int64 {
 
 func (s *counterState) rewound() bool { return s != nil && s.rewind }
 
-// rise is the state of a rise to v: the drop's times stay, a held drop
-// goes (a reading above the value is the real head).
-func (s *counterState) rise(v int64) *counterState {
+func (s *counterState) reportAt() int64 {
 	if s == nil {
-		return &counterState{v: v}
+		return 0
 	}
-	return &counterState{v: v, dropAt: s.dropAt, dropKey: s.dropKey}
+	return s.at
+}
+
+// rise is the state of a rise to v reported at at: the drop's times stay,
+// a held drop goes (a reading above the value is the real head).
+func (s *counterState) rise(v, at int64) *counterState {
+	if s == nil {
+		return &counterState{v: v, at: at}
+	}
+	return &counterState{v: v, at: at, dropAt: s.dropAt, dropKey: s.dropKey}
 }
 
 // stampedBeforeDrop: a remote state with order key ts predates the drop.
@@ -205,10 +237,26 @@ func (s *counterState) unheld() *counterState {
 	return &u
 }
 
+// seen is the state whose value was reported again at at: the held drop
+// goes and the newer report time stays; nil when nothing changes.
+func (s *counterState) seen(at int64) *counterState {
+	if s == nil {
+		if at <= 0 {
+			return nil
+		}
+		return &counterState{at: at}
+	}
+	if s.held == 0 && at <= s.at {
+		return nil
+	}
+	u := *s
+	u.held, u.heldSince = 0, 0
+	u.at = max(s.at, at)
+	return &u
+}
+
 type counterInt64 struct {
 	baseSharedVariable
-	// reportAtUnixMs is ReportAt.
-	reportAtUnixMs atomic.Int64
 	// attemptAtUnixMs is this instance's clock when its last refresh ended
 	// (an answer, an error or the foreground timeout) or a waited refresh
 	// started (UpdateIfStale): it debounces the next refresh, since a
@@ -223,6 +271,7 @@ type counterInt64 struct {
 	// foreground wait lands; nil while none does. updateMu guards it.
 	refreshing             chan struct{}
 	valueCallbacks         []func(int64)
+	reportCallbacks        []func(time.Time)
 	ignoreRollbackOf       int64
 	largeRollbackCallbacks []func(localVal, newVal int64)
 	rewindCallbacks        []func(newVal int64)
@@ -239,26 +288,26 @@ func (c *counterInt64) GetValue() int64 {
 	return c.state.Load().value()
 }
 
-// dropTo is the state of a head counter dropped to v; remoteTs is the
-// remote drop's order key, 0 for a local drop, whose key is the one
-// allocateUpdatedAtMs gives next. Other counters keep no drop, their
-// decreases are ordinary (earliest, cordon, floors).
-func (c *counterInt64) dropTo(v int64, rewind bool, remoteTs int64) *counterState {
+// dropTo is the state of a head counter dropped to v, reported at at;
+// remoteTs is the remote drop's order key, 0 for a local drop, whose key is
+// the one allocateUpdatedAtMs gives next. Other counters keep no drop,
+// their decreases are ordinary (earliest, cordon, floors).
+func (c *counterInt64) dropTo(v int64, rewind bool, remoteTs, at int64) *counterState {
 	if c.ignoreRollbackOf <= 0 {
-		return &counterState{v: v}
+		return &counterState{v: v, at: at}
 	}
 	now := time.Now().UnixMilli()
 	key := remoteTs
 	if key <= 0 {
 		key = max(now, c.updatedAtMs()+1)
 	}
-	return &counterState{v: v, rewind: rewind, dropAt: now, dropKey: key}
+	return &counterState{v: v, at: at, rewind: rewind, dropAt: now, dropKey: key}
 }
 
 // IsStale: no report and no refresh attempt within staleness, by this
 // instance's clock (spec §14).
 func (c *counterInt64) IsStale(staleness time.Duration) bool {
-	at := max(c.reportAtUnixMs.Load(), c.attemptAtUnixMs.Load())
+	at := max(c.state.Load().reportAt(), c.attemptAtUnixMs.Load())
 	if at <= 0 {
 		return true
 	}
@@ -266,22 +315,42 @@ func (c *counterInt64) IsStale(staleness time.Duration) bool {
 }
 
 func (c *counterInt64) ReportAt() time.Time {
-	if ms := c.reportAtUnixMs.Load(); ms > 0 {
-		return time.UnixMilli(ms)
-	}
-	return time.Time{}
+	_, at := c.Reported()
+	return at
 }
 
-// markReported dates the counter's report at at, unless it already has a
-// newer one: heads only move on, so newer evidence stands.
-func (c *counterInt64) markReported(at time.Time) {
-	ms := at.UnixMilli()
-	for {
-		cur := c.reportAtUnixMs.Load()
-		if ms <= cur || c.reportAtUnixMs.CompareAndSwap(cur, ms) {
-			return
-		}
+func (c *counterInt64) Reported() (int64, time.Time) {
+	s := c.state.Load()
+	if ms := s.reportAt(); ms > 0 {
+		return s.value(), time.UnixMilli(ms)
 	}
+	return s.value(), time.Time{}
+}
+
+func (c *counterInt64) Publish() {
+	c.scheduleBackgroundPushCurrent()
+}
+
+func (c *counterInt64) Pull(ctx context.Context) {
+	if st, ok := c.tryGetRemoteState(ctx, c.registry.connector); ok {
+		c.processNewState(UpdateSourceRemoteSync, st)
+	}
+}
+
+// seen dates cur's value as reported again at at (counterState.seen); false
+// when the CAS lost to another change.
+func (c *counterInt64) seen(cur *counterState, at int64) bool {
+	u := cur.seen(at)
+	if u == nil {
+		return true
+	}
+	if !c.state.CompareAndSwap(cur, u) {
+		return false
+	}
+	if u.at > cur.reportAt() {
+		c.triggerReportCallback(u.at)
+	}
+	return true
 }
 
 // processNewState applies a remote state (pubsub, initial fetch, reconcile).
@@ -312,14 +381,14 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 		}
 
 		if newVal == currentValue {
-			if !c.clearHeld(cur) {
+			// The same value seen again: its report time can only move on.
+			if !c.seen(cur, remoteReportAt(st)) {
 				continue
 			}
 			// A remote state of the same value only moves the order key. A
 			// concurrent change after the load takes a fresh key, so the key
 			// never dates a different local value by the remote's clock.
 			if isRemoteUpdate && c.updateUpdatedAtMs(st.UpdatedAt) {
-				c.markReported(time.Now())
 				if c.GetValue() != newVal {
 					c.allocateUpdatedAtMs()
 				}
@@ -332,13 +401,12 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 				countRejected(rejectStaleTimestamp)
 				return false
 			}
-			if !c.state.CompareAndSwap(cur, cur.rise(newVal)) {
+			if !c.state.CompareAndSwap(cur, cur.rise(newVal, remoteReportAt(st))) {
 				continue
 			}
 			if isRemoteUpdate {
 				c.updateUpdatedAtMs(st.UpdatedAt)
 			}
-			c.markReported(time.Now())
 			c.registry.logger.Trace().
 				Str("source", source).
 				Str("key", c.key).
@@ -380,7 +448,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 				countRejected(rejectStaleTimestamp)
 				return false
 			}
-			if !c.state.CompareAndSwap(cur, c.dropTo(newVal, true, st.UpdatedAt)) {
+			if !c.state.CompareAndSwap(cur, c.dropTo(newVal, true, st.UpdatedAt, remoteReportAt(st))) {
 				continue
 			}
 			c.rewound(source, currentValue, newVal, st.UpdatedAt)
@@ -431,13 +499,12 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 				Msg("large rollback held until the lower head moves (remote)")
 			return false
 		}
-		if !c.state.CompareAndSwap(cur, c.dropTo(newVal, false, st.UpdatedAt)) {
+		if !c.state.CompareAndSwap(cur, c.dropTo(newVal, false, st.UpdatedAt, remoteReportAt(st))) {
 			continue
 		}
 		if isRemoteUpdate {
 			c.updateUpdatedAtMs(st.UpdatedAt)
 		}
-		c.markReported(time.Now())
 		c.registry.logger.Trace().
 			Str("source", source).
 			Str("key", c.key).
@@ -463,12 +530,11 @@ func (c *counterInt64) processNewValue(source string, newVal int64, at time.Time
 		cur := c.state.Load()
 		currentValue := cur.value()
 		if newVal == currentValue {
-			if !c.clearHeld(cur) {
+			// Same value: it is fresh evidence, which debounces refreshes.
+			if !c.seen(cur, at.UnixMilli()) {
 				continue
 			}
-			// Same value: it is fresh evidence, which debounces refreshes.
 			c.allocateUpdatedAtMs()
-			c.markReported(at)
 			return false
 		}
 
@@ -482,11 +548,10 @@ func (c *counterInt64) processNewValue(source string, newVal int64, at time.Time
 					Msg("rise from evidence older than the drop ignored (local)")
 				return false
 			}
-			if !c.state.CompareAndSwap(cur, cur.rise(newVal)) {
+			if !c.state.CompareAndSwap(cur, cur.rise(newVal, at.UnixMilli())) {
 				continue
 			}
 			c.allocateUpdatedAtMs()
-			c.markReported(at)
 			c.registry.logger.Trace().
 				Str("source", source).
 				Str("key", c.key).
@@ -537,11 +602,10 @@ func (c *counterInt64) processNewValue(source string, newVal int64, at time.Time
 			return false
 		}
 
-		if !c.state.CompareAndSwap(cur, c.dropTo(newVal, false, 0)) {
+		if !c.state.CompareAndSwap(cur, c.dropTo(newVal, false, 0, at.UnixMilli())) {
 			continue
 		}
 		c.allocateUpdatedAtMs()
-		c.markReported(at)
 		c.registry.logger.Trace().
 			Str("source", source).
 			Str("key", c.key).
@@ -586,6 +650,20 @@ func (c *counterInt64) triggerValueCallback(val int64) {
 			cb(val)
 		}
 	}
+	c.triggerReportCallback(c.state.Load().reportAt())
+}
+
+func (c *counterInt64) triggerReportCallback(at int64) {
+	if at <= 0 {
+		return
+	}
+	c.callbackMu.RLock()
+	callbacks := make([]func(time.Time), len(c.reportCallbacks))
+	copy(callbacks, c.reportCallbacks)
+	c.callbackMu.RUnlock()
+	for _, cb := range callbacks {
+		cb(time.UnixMilli(at))
+	}
 }
 
 func (c *counterInt64) TryUpdate(ctx context.Context, newValue int64, at time.Time) int64 {
@@ -609,6 +687,13 @@ func (c *counterInt64) TryUpdate(ctx context.Context, newValue int64, at time.Ti
 	// With unified semantics, all value changes are propagated to remote.
 	// Note: Value can be 0 for valid cases like earliest block = genesis.
 	if updated {
+		c.scheduleBackgroundPushCurrent()
+	}
+	return c.GetValue()
+}
+
+func (c *counterInt64) Report(newValue int64, at time.Time) int64 {
+	if c.processNewValue(UpdateSourceTryUpdate, newValue, at) || c.GetValue() == newValue {
 		c.scheduleBackgroundPushCurrent()
 	}
 	return c.GetValue()
@@ -725,7 +810,7 @@ func (c *counterInt64) startRefresh(ctx context.Context, executeNewValueFn func(
 	}
 
 	resultCh := make(chan refreshResult, 1)
-	if !c.registry.refreshes.Go(func() {
+	if !c.registry.background.Go(func() {
 		fnCtx, fnCancel := context.WithTimeout(c.registry.appCtx, fnTimeout)
 		defer fnCancel()
 
@@ -773,6 +858,12 @@ func (c *counterInt64) OnValue(cb func(int64)) {
 	c.valueCallbacks = append(c.valueCallbacks, cb)
 }
 
+func (c *counterInt64) OnReport(cb func(time.Time)) {
+	c.callbackMu.Lock()
+	defer c.callbackMu.Unlock()
+	c.reportCallbacks = append(c.reportCallbacks, cb)
+}
+
 func (c *counterInt64) OnLargeRollback(cb func(currentVal, newVal int64)) {
 	c.callbackMu.Lock()
 	defer c.callbackMu.Unlock()
@@ -795,7 +886,7 @@ func (c *counterInt64) Rewind(newValue int64) bool {
 		if newValue >= current {
 			return false
 		}
-		if !c.state.CompareAndSwap(cur, c.dropTo(newValue, true, 0)) {
+		if !c.state.CompareAndSwap(cur, c.dropTo(newValue, true, 0, time.Now().UnixMilli())) {
 			continue
 		}
 		c.rewound(UpdateSourceRewind, current, newValue, 0)
@@ -814,7 +905,6 @@ func (c *counterInt64) rewound(source string, currentValue, newVal, remoteTs int
 	} else {
 		c.allocateUpdatedAtMs()
 	}
-	c.markReported(time.Now())
 	c.registry.logger.Debug().
 		Str("source", source).
 		Str("key", c.key).
@@ -831,6 +921,16 @@ func (c *counterInt64) rewound(source string, currentValue, newVal, remoteTs int
 		}
 	}
 	c.triggerValueCallback(newVal)
+}
+
+// remoteReportAt dates a remote state by its writer's report in unix ms,
+// never later than its arrival: a writer's clock can make a value read
+// older, never fresher (spec §14). 0 for an undated state.
+func remoteReportAt(st CounterInt64State) int64 {
+	if st.ReportAt <= 0 {
+		return 0
+	}
+	return min(st.ReportAt, time.Now().UnixMilli())
 }
 
 func (c *counterInt64) markFreshAttempt() {
@@ -858,7 +958,7 @@ func (c *counterInt64) applyRefreshResult(initialVal int64, r refreshResult) (in
 // continueAsyncRefresh applies the refresh's result when it lands, then
 // closes done, which c.refreshing holds until then. Caller holds updateMu.
 func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTimeout time.Duration, done chan struct{}) {
-	if !c.registry.refreshes.Go(func() {
+	if !c.registry.background.Go(func() {
 		defer func() {
 			c.updateMu.Lock()
 			if c.refreshing == done {
@@ -895,11 +995,13 @@ func (c *counterInt64) continueAsyncRefresh(resultCh <-chan refreshResult, fnTim
 	}
 }
 
-func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
+// tryAcquireLock takes the counter's remote lock and returns where its
+// holder reads and writes the counter (storeUnder); nil when not taken.
+func (c *counterInt64) tryAcquireLock(ctx context.Context) (lockedStore, func()) {
 	lock, err := c.registry.connector.Lock(ctx, c.key, c.registry.lockTtl, c.registry.lockMaxWait)
 	if err != nil {
 		// Log differently based on error type
-		if strings.Contains(err.Error(), "lock already taken") {
+		if errors.Is(err, ErrLockHeld) {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("lock held by another instance, proceeding with local lock")
 		} else if errors.Is(err, context.DeadlineExceeded) {
 			c.registry.logger.Warn().Err(err).Str("key", c.key).Msg("lock attempt timed out")
@@ -909,7 +1011,7 @@ func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
 	}
 	if lock != nil && !lock.IsNil() {
 		c.registry.logger.Debug().Str("key", c.key).Msg("acquired remote lock for counter")
-		return func() {
+		return storeUnder(lock, c.registry.connector), func() {
 			unlockCtx, cancel := context.WithTimeout(c.registry.appCtx, c.registry.lockTtl)
 			defer cancel()
 			if err := lock.Unlock(unlockCtx); err != nil {
@@ -924,7 +1026,7 @@ func (c *counterInt64) tryAcquireLock(ctx context.Context) func() {
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *counterInt64) localState() CounterInt64State {
@@ -934,11 +1036,12 @@ func (c *counterInt64) localState() CounterInt64State {
 		UpdatedAt: c.updatedAtMs(),
 		UpdatedBy: c.registry.instanceId,
 		Rewind:    s.rewound(),
+		ReportAt:  s.reportAt(),
 	}
 }
 
-func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State, bool) {
-	remoteVal, err := c.registry.connector.Get(ctx, ConnectorMainIndex, c.key, "value", nil)
+func (c *counterInt64) tryGetRemoteState(ctx context.Context, store lockedStore) (CounterInt64State, bool) {
+	remoteVal, err := store.Get(ctx, ConnectorMainIndex, c.key, "value", nil)
 	if err != nil {
 		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
 			c.registry.logger.Debug().Err(err).Str("key", c.key).Msg("remote counter value not found, will initialize it")
@@ -954,9 +1057,9 @@ func (c *counterInt64) tryGetRemoteState(ctx context.Context) (CounterInt64State
 	return st, ok
 }
 
-// storeRemoteState writes st under the caller's lock, within fallbackTimeout,
-// and returns the state it stored.
-func (c *counterInt64) storeRemoteState(st CounterInt64State) (CounterInt64State, bool) {
+// storeRemoteState writes st to store under the caller's lock, within
+// fallbackTimeout, and returns the state it stored.
+func (c *counterInt64) storeRemoteState(store lockedStore, st CounterInt64State) (CounterInt64State, bool) {
 	if st.UpdatedBy == "" {
 		st.UpdatedBy = c.registry.instanceId
 	}
@@ -970,7 +1073,7 @@ func (c *counterInt64) storeRemoteState(st CounterInt64State) (CounterInt64State
 	}
 
 	setCtx, setCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-	err = c.registry.connector.Set(setCtx, c.key, "value", payload, nil)
+	err = store.Set(setCtx, c.key, "value", payload, nil)
 	setCancel()
 	if err != nil {
 		c.registry.logger.Debug().Err(err).
@@ -1051,7 +1154,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 			// lockMaxWait only bounds how long a lock another instance holds delays
 			// the next publish; a try that starts by then still gets fallbackTimeout.
 			lockCtx, lockCancel := context.WithTimeout(c.registry.appCtx, c.registry.lockMaxWait+c.registry.fallbackTimeout)
-			unlock := c.tryAcquireLock(lockCtx)
+			store, unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
 				// Held elsewhere or failed: the publish above carries this value; a newer
@@ -1066,7 +1169,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 
 				// Reconcile with remote under the distributed lock.
 				getCtx, getCancel := context.WithTimeout(c.registry.appCtx, c.registry.fallbackTimeout)
-				remote, remoteOk := c.tryGetRemoteState(getCtx)
+				remote, remoteOk := c.tryGetRemoteState(getCtx, store)
 				getCancel()
 
 				// Adopt the newer state by UpdatedAt ordering.
@@ -1097,7 +1200,7 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 				}
 
 				if !remoteOk || local.UpdatedAt > remote.UpdatedAt {
-					stored, storedOk = c.storeRemoteState(local)
+					stored, storedOk = c.storeRemoteState(store, local)
 				}
 			}()
 

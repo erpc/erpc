@@ -135,6 +135,7 @@ func (rp *RequestProcessor) ProcessQueryStream(
 		return err
 	}
 	nq.SetNetwork(network)
+	network.ClientRequested()
 
 	if err := project.AcquireRateLimitPermit(ctx, nq); err != nil {
 		lg.Debug().Err(err).Msgf("query stream rate limited")

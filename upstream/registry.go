@@ -766,13 +766,13 @@ func (u *UpstreamsRegistry) doRegisterBootstrappedUpstream(ups *Upstream) {
 
 	// Refresh atomic snapshot for this network's upstreams
 	var hook func(*Upstream)
+	if !exists {
+		hook = u.networkUpstreamHooks[networkId]
+	}
 	if !isShadow {
 		cp := make([]*Upstream, len(u.networkUpstreams[networkId]))
 		copy(cp, u.networkUpstreams[networkId])
 		u.networkUpstreamsAtomic.Store(networkId, cp)
-		if !exists {
-			hook = u.networkUpstreamHooks[networkId]
-		}
 		methodFilterEpoch.Add(1)
 	}
 	u.upstreamsMu.Unlock()
@@ -786,16 +786,17 @@ func (u *UpstreamsRegistry) doRegisterBootstrappedUpstream(ups *Upstream) {
 		Msg("upstream registered and initialized in registry")
 }
 
-// OnNetworkUpstream runs fn for every upstream of networkId registered now
-// and for each one registered later, once per upstream, outside the
-// registry's lock. One per network; a later one replaces it.
+// OnNetworkUpstream runs fn for every upstream of networkId, shadow ones
+// included, registered now and for each one registered later, once per
+// upstream, outside the registry's lock. One per network; a later one
+// replaces it.
 func (u *UpstreamsRegistry) OnNetworkUpstream(networkId string, fn func(*Upstream)) {
 	u.upstreamsMu.Lock()
 	if u.networkUpstreamHooks == nil {
 		u.networkUpstreamHooks = map[string]func(*Upstream){}
 	}
 	u.networkUpstreamHooks[networkId] = fn
-	existing := append([]*Upstream(nil), u.networkUpstreams[networkId]...)
+	existing := append(append([]*Upstream(nil), u.networkUpstreams[networkId]...), u.networkShadowUpstreams[networkId]...)
 	u.upstreamsMu.Unlock()
 	for _, ups := range existing {
 		fn(ups)

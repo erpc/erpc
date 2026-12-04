@@ -214,6 +214,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 	err = network.Bootstrap(ctx)
 	require.NoError(t, err)
 	network.PinUpstreamOrderForTest()
+	// The test's requests reach Forward, not a client entry: give the
+	// network the poll demand a client request would (spec §6.8).
+	network.pollDemand.Request()
 	time.Sleep(250 * time.Millisecond)
 
 	upsList := upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(chainID))

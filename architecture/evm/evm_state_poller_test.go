@@ -198,3 +198,36 @@ func TestEvmStatePoller_RequestPathPollsAreCoalesced(t *testing.T) {
 	}
 	assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
 }
+
+// The poll loop follows the network's poll demand (spec §6.8): the boot
+// poll runs without it, a tick without it fetches nothing and is owed, the
+// request that ends the quiet spell pays the owed tick at once, not at the
+// next tick, and the first tick after the cooldown stops the polls again.
+func TestEvmStatePoller_PollDemand(t *testing.T) {
+	const interval = 400 * time.Millisecond
+	poller, up, ctx := newTestStatePoller(t, interval, time.Millisecond)
+	_ = poller.Bootstrap(ctx) // the fake fails every fetch
+	// The network binds demand after its upstreams bootstrap.
+	d := common.NewPollDemand(200*time.Millisecond, nil, nil)
+	poller.BindDemand(d)
+	time.Sleep(100 * time.Millisecond)
+	booted := up.forwards.Load()
+	require.Greater(t, booted, int64(0), "the boot poll runs without demand")
+
+	// Ticks at 400 and 800 ms find no demand: both owed, nothing fetched.
+	time.Sleep(900 * time.Millisecond)
+	require.Equal(t, booted, up.forwards.Load(), "a tick without demand fetched")
+
+	// About 200 ms before the next tick, a request wakes the network.
+	d.Request()
+	require.Eventually(t, func() bool { return up.forwards.Load() > booted }, 150*time.Millisecond, 5*time.Millisecond,
+		"the wake did not pay the owed tick at once")
+	time.Sleep(100 * time.Millisecond)
+	woken := up.forwards.Load()
+
+	// No request since: the next tick quiets the network and later ticks
+	// stay owed.
+	time.Sleep(3 * interval)
+	require.False(t, d.Active(), "the cooldown passed and the network is still active")
+	require.Equal(t, woken, up.forwards.Load(), "a quiet network polled")
+}

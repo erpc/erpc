@@ -197,7 +197,7 @@ Key alert expressions from `monitoring/prometheus/alert.rules`:
 | `HighRateLimiting` | `erpc_upstream_request_self_rate_limited_total` rate &gt; 10% for 5m | warning |
 | `NetworkRateLimiting` | `erpc_network_request_self_rate_limited_total` &gt; 10 req/s for 5m | warning |
 | `HighRequestRate` | `erpc_upstream_request_total` rate &gt; 1000 req/s for 5m | warning |
-| `LowRequestRate` | `erpc_upstream_request_total` rate &lt; 1 req/s for 15m | warning |
+| `LowRequestRate` | `erpc_upstream_request_total` rate &lt; 1 req/s for 15m, counted only on instances whose network has poll demand | warning |
 
 The Grafana dashboard (`monitoring/grafana/dashboards/erpc.json`, 80+ panels) covers: request rates and RPS, latency (P50/P90/P99), failover retries by reason, upstream errors by type, block-head lag, cache hit/miss, consensus operations, selection policy, and rate limiter budgets.
 

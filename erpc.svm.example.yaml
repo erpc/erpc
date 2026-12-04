@@ -150,9 +150,11 @@ projects:
   #   POST /main/svm/testnet        → Solana testnet
 
   #
-  # Poller cost note: each SVM upstream is polled every 400ms (getHealth,
-  # getSlot processed+finalized, getMaxShredInsertSlot), throttled by
-  # statePollerDebounce. Under live traffic the poller harvests context.slot
-  # from responses and skips the redundant getSlot calls (bounded, health
-  # checks always run) — so background quota burn drops on busy networks
-  # automatically.
+  # Poller cost note: each SVM upstream is polled every 400ms (getSlot
+  # processed+finalized, getMaxShredInsertSlot), throttled by
+  # statePollerDebounce, and only while the network had a request within
+  # pollDemandCooldown (default 1h): idle networks send no probes. Under live
+  # traffic the poller harvests context.slot from responses and skips the
+  # redundant getSlot calls (bounded). With database.sharedState, instances
+  # take turns, so each upstream gets about one poll per debounce however
+  # many instances run.

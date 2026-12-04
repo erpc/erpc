@@ -38,6 +38,7 @@ packages:
       - "request.go"
       - "response.go"
       - "duration.go"
+      - "poll_demand.go"
       - "defaults.go"
       - "matcher.go"
       - "runtime.go"
