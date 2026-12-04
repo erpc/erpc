@@ -1844,15 +1844,40 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 			answers <- answer{r, err}
 		}()
 	}
-	for range ups {
+	for i := 0; i < len(ups); i++ {
 		a := <-answers
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && !isEmptyNetworkResult(method, a.r) {
 			span.SetAttributes(attribute.String("outcome", "found"))
+			// Remaining legs cancel via defer cancel(); drain their
+			// answers so pooled response buffers are released.
+			if left := len(ups) - i - 1; left > 0 {
+				go func(left int) {
+					for j := 0; j < left; j++ {
+						b := <-answers
+						releaseDiscardedSweepResponse(req, b.r)
+					}
+				}(left)
+			}
 			return a.r
 		}
+		releaseDiscardedSweepResponse(req, a.r)
 	}
 	span.SetAttributes(attribute.String("outcome", "null"))
 	return nil
+}
+
+// releaseDiscardedSweepResponse releases a response the sweep will not
+// serve. A send stores its response in the request's LastValidResponse, so
+// a losing answer can sit in that slot; Release() frees its JSON, and
+// Forward's LVR fallback (a borrowed pointer) would then serve a cleared
+// response. ClearLastValidResponseIf drops the slot only when it still
+// holds this response, so a winner a sibling leg stored after survives.
+func releaseDiscardedSweepResponse(req *common.NormalizedRequest, r *common.NormalizedResponse) {
+	if r == nil {
+		return
+	}
+	req.ClearLastValidResponseIf(r)
+	r.Release()
 }
 
 // logsHedgeDelay is how long the logs probe waits on holder v before it
