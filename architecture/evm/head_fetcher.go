@@ -29,11 +29,7 @@ const fetchRetries = 3
 type headFetcher struct {
 	// sights are the first local sights of the newest numbers, ascending.
 	sights []headSight
-	// far is the first sight of the highest number seen more than the
-	// window above the pins (sawFar): no sight of the lane's chain, yet
-	// the vote a catch-up answers (staleVoters).
-	far headSight
-	ups map[string]*fetchVoter
+	ups    map[string]*fetchVoter
 	// taken is, per voter, the At of the last answer the fetcher took
 	// from it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
@@ -239,28 +235,15 @@ func (c *headFetcher) top() uint64 {
 	return c.sights[len(c.sights)-1].number
 }
 
-// sightOf is when number was first sighted, far ahead or not; zero when
-// it is not among the recent sights.
+// sightOf is when number was first sighted; zero when it is not among the
+// recent sights.
 func (c *headFetcher) sightOf(number uint64) time.Time {
 	for _, s := range c.sights {
 		if s.number == number {
 			return s.at
 		}
 	}
-	if c.far.number == number {
-		return c.far.at
-	}
 	return time.Time{}
-}
-
-// sawFar records the first sight of number at at, more than the window
-// above the pins (handleHeader): kept apart from the sights, it bounds no
-// block of the lane's chain, but a catch-up of the voters on the pins
-// goes once per such vote (staleVoters).
-func (c *headFetcher) sawFar(number uint64, at time.Time) {
-	if number > c.far.number {
-		c.far = headSight{number: number, at: at}
-	}
 }
 
 // voter is id's record, made on first use.
@@ -1218,8 +1201,11 @@ func (t *ChainTracker) countFetch(f *fetchAsk, a common.HeadAnswer, outcome stri
 // above the pins off their tree (spec §6.8 catch-up): rule 4 weighs that
 // jumped vote against the older votes on the pins, so the pins stay until
 // those voters vote again. Each is a voter whose vote is on the pins and
-// whose last answer taken was sent before that vote was sighted, as many
-// as the jumped tree lacks to outvote the pins' tree; fastest first.
+// whose last answer taken was sent before that vote was sighted (a vote
+// more than the window above the pins, no sight: its evidence time), as
+// many as the jumped tree lacks to outvote the pins' tree; fastest first.
+// Read from the votes now, it holds no mark a rewind or a voter's leaving
+// leaves stale: a far head's latched sight hid every lower jump's.
 func (t *ChainTracker) staleVoters(cands []fetchCandidate) []fetchCandidate {
 	head := t.head()
 	if head == nil {
@@ -1229,7 +1215,7 @@ func (t *ChainTracker) staleVoters(cands []fetchCandidate) []fetchCandidate {
 	var ahead *node
 	for u, n := range t.votes {
 		if t.counts(u) && t.alive(n) && n.h.number > head.number && t.rootOf(n) != pinRoot && (ahead == nil || n.h.number > ahead.h.number) {
-			ahead = n
+			ahead, by = n, u
 		}
 	}
 	if ahead == nil {
@@ -1242,6 +1228,7 @@ func (t *ChainTracker) staleVoters(cands []fetchCandidate) []fetchCandidate {
 		case !t.counts(u) || !t.alive(n):
 		case t.rootOf(n) == pinRoot:
 			onPins++
+	var by string
 		case t.rootOf(n) == aheadRoot:
 			onAhead++
 		}
@@ -1268,6 +1255,9 @@ func (t *ChainTracker) staleVoters(cands []fetchCandidate) []fetchCandidate {
 // that voter's newer head raises the cap. Each is fetched once per new
 // pinned head.
 func (t *ChainTracker) cappingVoter(cands []fetchCandidate) []fetchCandidate {
+	if seen.IsZero() {
+		seen = t.voteAt[by]
+	}
 	head, g := t.head(), t.voters.Guarantee
 	if head == nil || g <= 0 || head.number <= uint64(g) {
 		return nil
