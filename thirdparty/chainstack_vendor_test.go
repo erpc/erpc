@@ -232,5 +232,15 @@ func TestChainstackVendor_OwnershipAndErrors(t *testing.T) {
 	err, details := vendorErr(t, v, "eth_call", 500, -32000, "boom", "0xbeef")
 	assert.NoError(t, err, "chainstack defers to generic handling")
 	assert.Equal(t, "0xbeef", details["data"])
+
+	// A node without archive access answers an old block with a "/billing" link;
+	// the generic normalizer would read it as a billing issue and trip the breaker.
+	for _, method := range []string{"eth_getBlockByNumber", "eth_call", "eth_getLogs"} {
+		err, _ := vendorErr(t, v, method, 403, -32002, "Archive, Debug and Trace requests are not available on your current plan. Visit https://console.chainstack.com/user/settings/billing to upgrade..", "")
+		require.Error(t, err, method)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "%s -> %v", method, err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeEndpointBillingIssue), method)
+		assert.True(t, common.IsRetryableTowardNetwork(err), "%s: another upstream must answer", method)
+	}
 	assert.NoError(t, v.GetVendorSpecificErrorIfAny(nil, nil, "raw", map[string]interface{}{}))
 }

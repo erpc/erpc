@@ -416,6 +416,22 @@ func (v *ChainstackVendor) GetVendorSpecificErrorIfAny(req *common.NormalizedReq
 		details["data"] = err.Data
 	}
 
+	// A node without archive access refuses blocks older than its recent window
+	// with this message. Its "/billing" link would read as a billing issue, which
+	// trips the upstream breaker; the block is only missing here.
+	if strings.Contains(err.Message, "Archive, Debug and Trace requests are not available") {
+		return common.NewErrEndpointMissingData(
+			common.NewErrJsonRpcExceptionInternal(
+				err.Code,
+				common.JsonRpcErrorMissingData,
+				err.Message,
+				nil,
+				details,
+			),
+			req.LastUpstream(),
+		)
+	}
+
 	// Other errors can be properly handled by generic error handling
 	return nil
 }
