@@ -91,7 +91,8 @@ type headFetcher struct {
 	provedFor  uint64
 	// ahead is the highest block a read waits for (ReadAhead): a slot's
 	// first fetch asks it by number; aheadAt when a read raised it, so
-	// its fetch goes within a block of that, whatever back-off a halt left.
+	// after a missed slot its fetch goes within a block of that, whatever
+	// back-off a halt left.
 	ahead   uint64
 	aheadAt time.Time
 	// edge is the fetches the idle edge sent or found out (runEdge),
@@ -698,9 +699,12 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time) (sent []*fetc
 // probe, sent a round trip before; the rest go earlier, so an
 // early block's sight costs no fetch over the turns. The other turns vote
 // at target's sight. With no rung, the fastest voter is the probe, the
-// voter that answered behind last slot excepted. On a fast chain the
-// slot's fetch goes at max(2 RTT, bt) after the top sight; after a pushed
-// sight at a quarter block past the next push's due time, as a hedge.
+// voter that answered behind last slot excepted. After a pushed sight
+// the slot's fetch is a hedge a quarter block past the next push's due
+// time, on a cache-fed lane two blocks after the top sight; else on a
+// fast chain it goes at max(2 RTT, bt) after the top sight. Push sources
+// lead on fast chains too: at max(2 RTT, bt) a fetch went at each block's
+// due time, before the push of any block a moment late.
 func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	top := c.sights[len(c.sights)-1]
@@ -741,9 +745,6 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 	c.demoted = ""
 	id := order[0].id
 	switch {
-	case c.fast(cands, bt):
-		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
-		c.dueAt = c.slotAt
 	case c.cacheFed():
 		// The cache's poll brings each block before the vendors hold it: a
 		// fetch only hedges a stalled cache, a block after it is due.
@@ -751,6 +752,9 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		c.dueAt = c.slotAt
 	case top.pushed:
 		c.slotAt = top.at.Add(bt + max(bt/4, 2*c.rttOf(id)))
+		c.dueAt = c.slotAt
+	case c.fast(cands, bt):
+		c.slotAt = top.at.Add(max(2*c.bestRTT(cands), bt))
 		c.dueAt = c.slotAt
 	default:
 		c.slotAt = c.expected(bt)
@@ -967,7 +971,7 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 	if c.dueAt.IsZero() {
 		t.next(cands, now, bt, pace)
 	}
-	if c.ahead >= c.target && c.lastAsk.Before(c.aheadAt) {
+	if c.ahead >= c.target && c.misses > 0 && c.lastAsk.Before(c.aheadAt) {
 		if at := c.aheadAt.Add(bt); c.dueAt.After(at) {
 			c.tries, c.misses, c.dueAt = 0, 0, at
 		}
