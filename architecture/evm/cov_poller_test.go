@@ -907,6 +907,27 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, 4, up.callCount("eth_getBlockByNumber"))
 	})
 
+	t.Run("a health poll met by a fetch fetches once that fetch is an interval old", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-met", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				latest.Add(1)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval = 300 * time.Millisecond
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		// The pass at one interval is met by that fetch; the upstream's
+		// report must not then age to the pass after (§19 U12).
+		time.Sleep(time.Until(start.Add(interval + interval/2)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval after the fetch that met the pass")
+	})
+
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {
 		var failing sync.Mutex
 		fail := true

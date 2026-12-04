@@ -1249,7 +1249,7 @@ One home per fact:
 - Receipts bandwidth: see §11; every instance fetches its own unless a shared cache serves them.
 - An upstream that does not gzip sends about 10× the receipts bytes.
 - Decision 17 is an assumption: a vendor that announces heads before its receipts are ready delays logs by one retry per block.
-- Each voter's health poll costs its `latest` call once per `statePollerInterval` while no head fetcher fetch meets it: a far or lagging voter's always.
+- Each voter's health poll costs its `latest` call once per `statePollerInterval` while no head fetcher fetch meets it: a far or lagging voter's always. A poll met by a fetch runs its `latest` part again an interval after that fetch, so a voter's report is never older than the interval plus a round trip (§19 U12: a fetch just after a pass met the next one too, and the report aged two intervals).
 - `always` wss upstreams subscribe `newHeads` at network init, even when no WebSocket or gRPC server runs: one push per block per upstream per instance. `onDemand` ones (the default) push only while a client needs every block.
 - With integrity on, a network where no upstream serves `eth_getBlockReceipts` serves `logs` only through the corroborated fallback (§11).
 - A network with one voter follows it: `q.Of(1)` = 1, so a fork it alone is on reaches clients.

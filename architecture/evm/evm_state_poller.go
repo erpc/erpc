@@ -306,18 +306,31 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within the interval.
+// part is met by any local fetch sent within the interval. A latest part
+// met by evidence taken at at runs again at at plus the interval, alone:
+// a fetch sent just after a pass met the next pass too, and the
+// upstream's report then aged up to two intervals (§19 U12).
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	latest := time.NewTimer(interval)
+	defer latest.Stop()
 	for {
+		var at time.Time
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
 		case <-ticker.C:
+			at = e.pollPass(interval)
+		case <-latest.C:
+			at = e.pollLatestPass(interval)
 		}
-		e.pollPass(interval)
+		next := interval
+		if d := time.Until(at.Add(interval)); !at.IsZero() && d > 0 {
+			next = d
+		}
+		latest.Reset(next)
 	}
 }
 
@@ -331,8 +344,9 @@ func (e *EvmStatePoller) pollInterval() time.Duration {
 }
 
 // pollPass is one health poll, its latest part met by any local fetch
-// sent within interval. A panic ends the pass, never the loop.
-func (e *EvmStatePoller) pollPass(interval time.Duration) {
+// sent within interval: the time of the latest part's evidence, zero for
+// none. A panic ends the pass, never the loop.
+func (e *EvmStatePoller) pollPass(interval time.Duration) (at time.Time) {
 	defer e.recoverHeadPanic("poll-loop")
 	// Calculate timeout based on shared state config:
 	// 1. Wait for distributed lock (up to lockTtl)
@@ -353,7 +367,8 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 
 	nctx, cancel := context.WithTimeout(e.appCtx, timeout)
 	defer cancel()
-	if err := e.poll(nctx, interval); err != nil {
+	at, err := e.poll(nctx, interval)
+	if err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
 				Msgf("shutting down evm state poller due to context cancellation (e.g. app exiting)")
@@ -361,6 +376,35 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 			e.logger.Warn().Err(err).Msgf("failed to poll evm state")
 		}
 	}
+	return at
+}
+
+// pollLatestPass is a health poll's latest part alone (pollLoop): the
+// time of its evidence, zero for none.
+func (e *EvmStatePoller) pollLatestPass(interval time.Duration) (at time.Time) {
+	defer e.recoverHeadPanic("poll-loop")
+	at, err := e.pollLatest(e.appCtx, interval)
+	if err != nil {
+		e.logger.Debug().Err(err).Msg("failed to get latest block number in evm state poller")
+	}
+	return at
+}
+
+// pollLatest is a health poll's latest part: an Ask with a hash need, a
+// local fetch (spec §6.3, §6.8): a hash vote, and the block time sample
+// of a poll-only network; any local fetch within pace meets it, the head
+// loop's included. It waits pollLatestWait for the answer, and the fetch
+// goes on without it: a node that holds its answer must not hold the
+// upstream's registration. at is when its evidence was taken, zero for
+// none; a wait cut short is no error.
+func (e *EvmStatePoller) pollLatest(ctx context.Context, pace time.Duration) (at time.Time, err error) {
+	actx, cancel := context.WithTimeout(ctx, pollLatestWait)
+	defer cancel()
+	a := e.Ask(actx, common.HeadNeedHash, pace, time.Time{}, common.AskPoll)
+	if a.Err != nil && actx.Err() != nil && ctx.Err() == nil {
+		return a.At, nil
+	}
+	return a.At, a.Err
 }
 
 func (e *EvmStatePoller) SetNetworkConfig(cfg *common.NetworkConfig) {
@@ -390,40 +434,29 @@ func (e *EvmStatePoller) bindPolledLocked() {
 // Poll fetches the upstream's state: latest, finalized, syncing and the
 // earliest probes.
 func (e *EvmStatePoller) Poll(ctx context.Context) error {
-	return e.poll(ctx, 0)
+	_, err := e.poll(ctx, 0)
+	return err
 }
 
 // poll is Poll with its latest part met by a local fetch sent within
-// latestPace (at least the cadence): the head fetcher and requests that
-// Ask the upstream often enough keep its hash vote as fresh as the
-// interval poll would, and the poll sends no latest fetch of its own
-// (spec §6.8 health poll).
-func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) error {
+// latestPace (at least the cadence): the head loop and requests that Ask
+// the upstream often enough keep its hash vote as fresh as the interval
+// poll would, and the poll sends no latest fetch of its own (spec §6.8
+// health poll). at is when the latest part's evidence was taken.
+func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) (at time.Time, err error) {
 	var wg sync.WaitGroup
 	var errs []error
 	ermu := &sync.Mutex{}
 
-	// Latest: an Ask with a hash need, a local fetch (spec §6.3, §6.8):
-	// a hash vote, and the block time sample of a poll-only network; any
-	// local fetch within latestPace meets it, the head fetcher's included.
-	// The poll waits pollLatestWait for it, and the fetch goes on without
-	// it: a node that holds its answer must not hold the upstream's
-	// registration.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		actx, cancel := context.WithTimeout(ctx, pollLatestWait)
-		defer cancel()
-		err := e.Ask(actx, common.HeadNeedHash, latestPace, time.Time{}, common.AskPoll).Err
-		if err != nil && actx.Err() != nil && ctx.Err() == nil {
-			return
-		}
-		if err != nil {
+		var err error
+		if at, err = e.pollLatest(ctx, latestPace); err != nil {
 			e.logger.Debug().Err(err).Msg("failed to get latest block number in evm state poller")
 			ermu.Lock()
 			errs = append(errs, err)
 			ermu.Unlock()
-			return
 		}
 	}()
 
@@ -512,10 +545,10 @@ func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) err
 	wg.Wait()
 
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return at, errors.Join(errs...)
 	}
 
-	return nil
+	return at, nil
 }
 
 // pollCadenceShare is the share of a block an upstream's head fetches
