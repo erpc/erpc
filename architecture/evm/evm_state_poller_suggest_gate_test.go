@@ -40,6 +40,8 @@ type suggestGateUpstream struct {
 	chainErr error
 	// heads, while open, holds every head read, as a slow node does.
 	heads chan struct{}
+	// head is the block a head read answers; none (no answer) while nil.
+	head []byte
 }
 
 func newSuggestGateUpstream(configuredChainId int64, detected string, detectErr error) *suggestGateUpstream {
@@ -88,7 +90,7 @@ func (u *suggestGateUpstream) ShouldHandleMethod(string) (bool, error) {
 }
 func (u *suggestGateUpstream) Forward(ctx context.Context, _ *common.NormalizedRequest, _, _ bool) (*common.NormalizedResponse, error) {
 	u.mu.Lock()
-	heads := u.heads
+	heads, head := u.heads, u.head
 	u.mu.Unlock()
 	if heads != nil {
 		select {
@@ -96,8 +98,19 @@ func (u *suggestGateUpstream) Forward(ctx context.Context, _ *common.NormalizedR
 		case <-ctx.Done():
 		}
 	}
-	return nil, nil
+	if head == nil {
+		return nil, nil
+	}
+	return common.NewNormalizedResponse().WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), head, nil)), nil
 }
+
+// setHead makes head reads answer block n.
+func (u *suggestGateUpstream) setHead(n uint64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.head = testHeader(n, testHash("a", n), testHash("a", n-1))
+}
+
 func (u *suggestGateUpstream) Cordon(method, reason string) {
 	u.CordonClass(method, reason, common.CordonClassOperator)
 }
@@ -199,7 +212,8 @@ func chainIdRecheckFast(t *testing.T) {
 // the availability class it set, and only that class, so an operator cordon
 // placed meanwhile stays. The lift reads the head first, then lifts the
 // class: while that read is out, readers still see the cordon, so neither
-// the ceiling nor the voter set takes the counter from before it.
+// the ceiling nor the voter set takes the counter from before it. A read
+// that fails keeps the cordon; the head a read brought goes in.
 func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	chainIdRecheckFast(t)
 	up := newSuggestGateUpstream(123, "999", nil)
@@ -215,19 +229,23 @@ func TestChainIdCordon_RecheckLiftsOnlyItsAvailabilityCordon(t *testing.T) {
 	assert.True(t, p.ChainIdCordoned())
 
 	up.Cordon("*", "ops maintenance")
+	up.setChainId("123", nil)
+	assert.Never(t, func() bool { return !p.ChainIdCordoned() }, 300*time.Millisecond, 5*time.Millisecond,
+		"a lift whose head read failed keeps the cordon")
 	heads := make(chan struct{})
 	up.mu.Lock()
 	up.heads = heads
 	up.mu.Unlock()
-	up.setChainId("123", nil)
+	up.setHead(1005)
 	assert.Never(t, func() bool { return !p.ChainIdCordoned() }, 300*time.Millisecond, 5*time.Millisecond,
 		"the cordon shows until the lift's head read answers")
 	close(heads)
 	require.Eventually(t, func() bool {
 		return slices.Equal([]common.CordonClass{common.CordonClassOperator}, up.cordonClasses())
-	}, 2*time.Second, 10*time.Millisecond, "matching chainId must lift only the availability class, with no head move")
+	}, 2*time.Second, 10*time.Millisecond, "matching chainId must lift only the availability class")
 	assert.False(t, p.ChainIdCordoned())
-	assert.Equal(t, int64(1000), p.LatestBlock())
+	require.Eventually(t, func() bool { return p.LatestBlock() == 1005 }, 2*time.Second, 10*time.Millisecond,
+		"the lift's head goes in")
 }
 
 // After an operator UncordonAdmin clears every class, an endpoint that still
@@ -275,6 +293,7 @@ func TestSuggestLatestBlock_CordonedNonMajorAdvanceRejectedUntilRecovered(t *tes
 	}, 300*time.Millisecond, 20*time.Millisecond, "cordoned non-major reports must be rejected while chainId still mismatches")
 	assert.True(t, up.isCordoned())
 
+	up.setHead(1000)
 	up.setChainId("123", nil)
 	require.Eventually(t, func() bool { return !p.ChainIdCordoned() }, 2*time.Second, 10*time.Millisecond,
 		"the recheck lifts the cordon")
