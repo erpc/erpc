@@ -659,13 +659,24 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 			}, nil
 		}
 
-		// Only a lock another holder has is retried; any other error (throttling
-		// included, which the SDK already retries) ends the call at once.
+		// A held lock, or a store asking to slow down (throttling, a transient
+		// server error), is retried until wait: the SDK retries nothing at the
+		// default maxRetries 0. Any other error ends the call at once.
 		retryableError := false
-		if aerr, ok := err.(awserr.Error); ok && aerr.Code() == dynamodb.ErrCodeConditionalCheckFailedException {
-			d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
-				Msg("lock currently held or contention, will retry")
-			retryableError = true
+		if aerr, ok := err.(awserr.Error); ok {
+			switch aerr.Code() {
+			case dynamodb.ErrCodeConditionalCheckFailedException:
+				d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
+					Msg("lock currently held or contention, will retry")
+				retryableError = true
+			case dynamodb.ErrCodeProvisionedThroughputExceededException,
+				dynamodb.ErrCodeInternalServerError,
+				dynamodb.ErrCodeLimitExceededException:
+				d.logger.Warn().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
+					Dur("retryInterval", d.lockRetryInterval).
+					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
+				retryableError = true
+			}
 		}
 
 		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
