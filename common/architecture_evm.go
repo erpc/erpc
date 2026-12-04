@@ -38,8 +38,8 @@ const (
 type AskReason string
 
 const (
-	// AskFetcher: a lane's head fetcher (spec §6.8); every such fetch is
-	// one erpc_head_fetch_total counts by kind.
+	// AskFetcher: a lane's head loop (spec §6.8); every such fetch is one
+	// erpc_head_fetch_total counts by kind.
 	AskFetcher AskReason = "fetcher"
 	// AskPoll: the latest part of an upstream's health poll, every
 	// statePollerInterval; a head the upstream pushed or any local fetch
@@ -263,14 +263,10 @@ type EvmStatePoller interface {
 	// LatestAskAt is the send time of this instance's last Ask fetch of
 	// latest, zero before any: the Ask half of EvidenceAt.
 	LatestAskAt() time.Time
-	// NextPollAt is when the upstream's next health poll is due, zero
-	// while none runs or while pushes meet its latest part: the head
-	// fetcher spends a voter's turn before it, so the poll's latest part
-	// fetches nothing (spec §6.8 turns).
-	NextPollAt() time.Time
 	// HeadBackingOff reports whether the upstream's head fetches back off
 	// after node failures in a row, or answers in a row that brought a
-	// benched upstream no new head: an Ask now fetches nothing.
+	// benched upstream no new head, or latest was given up: an Ask now
+	// fetches nothing.
 	HeadBackingOff() bool
 	// CallGasCap is the most gas the upstream lets one eth_call use, as
 	// measured; 0 while unknown. measuring is true until the first probe

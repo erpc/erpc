@@ -515,10 +515,10 @@ func p16Sparse() spec {
 
 // haltFetches halts the chain for halt while each pod reads eth_blockNumber
 // once per gap, then lets it run again. A new-image pod's head fetches
-// over the halt stay within spec §6.8's halt bound: one a block, plus the
-// idle edge's q fetches and a probe per read, plus each voter's health
-// polls. Its old fetcher, a slot laid from the halted top's sight caught
-// up a step of at most W per fetch, (time halted)/W fetches per read.
+// over the halt stay within this bound: one a block, plus q + 1 fetches
+// per read, plus each voter's health polls. A slot fetcher laid from the
+// halted top's sight once caught up a step of at most W per fetch, (time
+// halted)/W fetches per read.
 func (s *scenario) haltFetches(ups []freshUp, halt, gap time.Duration) {
 	bt := s.chain.BlockTime()
 	s.chain.Halt(true)
@@ -646,9 +646,8 @@ func p16SpreadBody(s *scenario, ups []freshUp, blip bool) {
 
 // turnBound is spec §6.8's head fetch budget per new block of a lane
 // whose voters ups are polled every interval, divided by scale, on a
-// chain of block time bt: each voter's turn at most once a block and
-// once an interval, at least one fetch a block, plus 5% for tail rungs
-// and hedges.
+// chain of block time bt: each voter's poll at most once a block and
+// once an interval, at least the head loop's two ticks a block, plus 5%.
 func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 	var turns float64
 	for _, u := range ups {
@@ -656,7 +655,7 @@ func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 			turns += min(1, bt.Seconds()/iv.Seconds())
 		}
 	}
-	return max(1, turns) + 0.05
+	return max(liveFetchBound, max(1, turns)+0.05)
 }
 
 // clockMix is, per pod, where a new-image pod's head fetches went: its
@@ -703,18 +702,6 @@ const clientTagRead = "client read as tag "
 func clientTagReads(mix map[string]float64) (n float64) {
 	for k, v := range mix {
 		if strings.HasPrefix(k, clientTagRead) {
-			n += v
-		}
-	}
-	return n
-}
-
-// blockFetches is how many of mix's head fetcher fetches were one block
-// by hash or number (kinds held and ahead), which reach a vendor as no
-// latest read.
-func blockFetches(mix map[string]float64) (n float64) {
-	for k, v := range mix {
-		if (strings.HasPrefix(k, "clock held ") || strings.HasPrefix(k, "clock ahead ")) && !strings.HasSuffix(k, " joined") {
 			n += v
 		}
 	}
@@ -1055,8 +1042,8 @@ var p19Ups = []freshUp{
 // minting it to the answer) and request latency: the new image's are
 // within the slacks of the old one's, and at one read per W or more its
 // head-read latency p50 and p90 at most the old one's (liveReads). The
-// new image sends at most 1.05 head fetches per
-// new block, and at one read per block or more no more upstream requests
+// new image sends at most liveFetchBound head fetches
+// per new block, and at one read per block or more no more upstream requests
 // than the old one. No source pushes, so no pod takes a newHeads
 // subscription: X10 holds HTTP against the stream.
 func p19(rate float64) spec {

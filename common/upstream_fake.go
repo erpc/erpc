@@ -348,11 +348,6 @@ func (p *FakeEvmStatePoller) LatestAskAt() time.Time {
 	return time.Time{}
 }
 
-// NextPollAt is zero: a fake has no health poll.
-func (p *FakeEvmStatePoller) NextPollAt() time.Time {
-	return time.Time{}
-}
-
 // HeadBackingOff is false: a fake never fails a fetch.
 func (p *FakeEvmStatePoller) HeadBackingOff() bool {
 	return false

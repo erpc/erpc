@@ -312,7 +312,6 @@ func (m *mockEvmStatePoller) RefreshFinalized(context.Context, time.Duration) bo
 func (m *mockEvmStatePoller) FinalizedReportAt() time.Time                         { return time.Time{} }
 func (m *mockEvmStatePoller) LatestReportAt() time.Time                            { return time.Time{} }
 func (m *mockEvmStatePoller) LatestAskAt() time.Time                               { return time.Time{} }
-func (m *mockEvmStatePoller) NextPollAt() time.Time                                { return time.Time{} }
 
 func (m *mockEvmStatePoller) ReadLatest(time.Time) func([]byte, bool) common.EvmHeader {
 	return func([]byte, bool) common.EvmHeader { return nil }
@@ -654,7 +653,6 @@ func (m *mockEvmStatePollerWithUpdate) RefreshFinalized(context.Context, time.Du
 func (m *mockEvmStatePollerWithUpdate) FinalizedReportAt() time.Time { return time.Time{} }
 func (m *mockEvmStatePollerWithUpdate) LatestReportAt() time.Time    { return time.Time{} }
 func (m *mockEvmStatePollerWithUpdate) LatestAskAt() time.Time       { return time.Time{} }
-func (m *mockEvmStatePollerWithUpdate) NextPollAt() time.Time        { return time.Time{} }
 
 func (m *mockEvmStatePollerWithUpdate) ReadLatest(time.Time) func([]byte, bool) common.EvmHeader {
 	return func([]byte, bool) common.EvmHeader { return nil }

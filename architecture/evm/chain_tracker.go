@@ -162,8 +162,8 @@ type ChainTracker struct {
 	maxHeld   *chainHeader
 	wakeAt    time.Time
 	wake      *time.Timer
-	// fetcher is the lane's head fetcher (spec §6.8): it fetches the next
-	// block's head when no push brings it.
+	// fetcher is the lane's head loop (spec §6.8): it fetches a voter's
+	// head every period while no other source moved the top sight.
 	fetcher headFetcher
 	// credit is the fetcher's sights and hold waits as last published for
 	// routing on other goroutines (HoldsLikely).
@@ -173,17 +173,11 @@ type ChainTracker struct {
 	arrivals map[string]arrivalSeen
 
 	// latestReadAt is when a request last read the lane's latest
-	// (LatestRead), in unix nanoseconds: within 2 W of it the fetcher
-	// runs. edge, while set, is the idle edge the first read after an idle
-	// 2 W opened (runEdge).
+	// (LatestRead), in unix nanoseconds: within 2 W of it the loop runs.
+	// fresh, while set, is the fresh read the first read after an idle
+	// 2 W opened (runFresh).
 	latestReadAt atomic.Int64
-	edge         atomic.Pointer[idleEdge]
-	// readAhead is the highest block a read waits for above the view
-	// (ReadAhead), so many reads of one block send the fetcher one message;
-	// readAheadAt when such a read last came, unix nanoseconds, 0 once the
-	// mark ended (readAheadStale).
-	readAhead   atomic.Uint64
-	readAheadAt atomic.Int64
+	fresh        atomic.Pointer[freshRead]
 	// reached is, for a group tracker, when its view's Head first reached
 	// each of its recent numbers, ascending, at most window steps: a lane
 	// tap's block is deliverable from then (ReachedAt). reachedMu guards it.
@@ -634,8 +628,7 @@ func (t *ChainTracker) clear() {
 	t.pendingAt = make(map[string]time.Time)
 	t.arrivals = make(map[string]arrivalSeen)
 	t.fetcher.reset()
-	t.readAhead.Store(0)
-	t.readAheadAt.Store(0)
+	t.endFresh()
 	t.settle = nil
 	t.pins, t.maxHeld = nil, nil
 	t.offPins = make(map[string]time.Time)
@@ -981,12 +974,11 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// The fetcher's sights: the first local sight of each new number, on
 	// any channel. A pushing voter that reports often (within a block)
 	// and newly reaches a number another channel brought first lags by the
-	// gap; a fetch lags as headFetcher.answered says. A held block says
-	// only that its voter holds it, not that it lacked the next. A header
-	// more than the window above the pins is no block of the lane's chain
-	// until the pins reach it: one voter's head far ahead (§19 U12), taken
-	// as the top sight, left every fetch answering below the target,
-	// backing the loop off to W.
+	// gap; a fetch lags as headFetcher.answered says. A header more than
+	// the window above the pins is no block of the lane's chain until the
+	// pins reach it: one voter's head far ahead (§19 U12), taken as a
+	// sight, stood as the highest block a voter likely holds (LikelyHeld)
+	// and stopped every lower sight.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {
@@ -996,7 +988,6 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	near := head == nil || h.number <= head.number+uint64(t.window)
 	if near && msg.vote == voteSource {
 		switch {
-		case msg.via == HeaderHeld:
 		case !msg.via.pushed():
 			t.fetcher.answered(msg.upstream, h.number, msg.at)
 		default:
@@ -1014,7 +1005,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		t.observeDelays(msg, h)
 	}
 	if near {
-		t.fetcher.saw(h.number, now, from, msg.via, h.timestamp, t.BlockTime())
+		t.fetcher.saw(h.number, now, from, msg.via == HeaderCached)
 	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
@@ -1144,10 +1135,6 @@ type HashVoters struct {
 	// guarantee subsets (servedTip.guaranteedFor, guaranteedMethods), which
 	// the view's Head never passes; 0 while none constrains it.
 	Guarantee int64
-	// Capping are the guarantee subsets' number voters at or below
-	// Guarantee: only their newer heads raise it, so the head fetcher
-	// fetches one of them each block the cap holds the Head back.
-	Capping []string
 	// Vendors is the network's vendor table (meetsEvidence); nil when
 	// intake published none.
 	Vendors *Vendors
@@ -2748,7 +2735,7 @@ func arrivalEMA(avg time.Duration, ok bool, d time.Duration) time.Duration {
 //     bound). Its first answer bounds nothing. A gauge, not a histogram:
 //     one series per voter and bound.
 func (t *ChainTracker) observeDelays(msg trackerMsg, h *chainHeader) {
-	if msg.vote != voteSource || msg.via == HeaderHeld || msg.recv.IsZero() {
+	if msg.vote != voteSource || msg.recv.IsZero() {
 		return
 	}
 	ts := time.Unix(int64(h.timestamp), 0)

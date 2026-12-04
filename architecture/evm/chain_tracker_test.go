@@ -757,13 +757,11 @@ func TestChainTracker(t *testing.T) {
 		assert.False(t, c.RevertedFinal(fin+1), "a pin above Finalized keeps its cache entry")
 	})
 
-	// The head fetcher's top sight follows the chain the pins follow (spec
+	// The head loop's top sight follows the chain the pins follow (spec
 	// §6.8 top sight): one voter's head 30M ahead on a parent nobody holds
 	// is no sight, before the first pins too, and pins that move down drop
-	// the sights above them. As the top, either made every fetch answer
-	// below the target, so the loop backed off to W. The far head's first
-	// sight still sends the catch-up of the voters on the pins: with no
-	// sight of it, the catch-up waited for their health polls.
+	// the sights above them. As a sight, it stood as the highest block a
+	// voter likely holds and stopped every lower sight.
 	t.Run("the fetcher's top sight follows the pins", func(t *testing.T) {
 		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
 		top := func() uint64 {
@@ -777,15 +775,6 @@ func TestChainTracker(t *testing.T) {
 		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), true)
 		c.Sync(context.Background())
 		assert.Equal(t, uint64(10), top(), "a head far above the pins is no sight")
-		stale := make(chan []string, 1)
-		c.mb.put(trackerMsg{kind: msgCall, fn: func() {
-			var ids []string
-			for _, cand := range c.staleVoters([]fetchCandidate{{id: "a"}, {id: "b"}}) {
-				ids = append(ids, cand.id)
-			}
-			stale <- ids
-		}})
-		assert.NotEmpty(t, <-stale, "the far head's vote sends the catch-up of the voters on the pins")
 		voteChain(t, c, "a", "b", 5, 5, testHash("a", 4))
 		voteChain(t, c, "b", "b", 5, 5, testHash("a", 4))
 		v, ok := c.HashAt(5)
@@ -802,156 +791,19 @@ func TestChainTracker(t *testing.T) {
 		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
 		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
 		assert.LessOrEqual(t, top(), uint64(10+32), "a far head sighted before the first pins goes once they come")
-
-		// A far head's sight is no mark: once its voter is back on the
-		// pins, a lower jump above the window still sends the catch-up
-		// (a latched far sight hid it until the health polls).
-		c = newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
-		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
-		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
-		c.Observe("c", testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009)), true)
-		voteChain(t, c, "c", "a", 10, 10, testHash("a", 9))
-		c.Observe("d", testHeader(1_000, testHash("e", 1_000), testHash("d", 999)), true)
-		c.Sync(context.Background())
-		c.mb.put(trackerMsg{kind: msgCall, fn: func() {
-			var ids []string
-			for _, cand := range c.staleVoters([]fetchCandidate{{id: "a"}, {id: "b"}}) {
-				ids = append(ids, cand.id)
-			}
-			stale <- ids
-		}})
-		assert.NotEmpty(t, <-stale, "a jump below a far head gone from the votes sends the catch-up")
 	})
 }
 
-// The head fetcher lays each slot where spec §6.8 puts it. Paced demand
-// alone (the follow tap's 1 s on 12 s blocks): the slot's fetch goes a
-// round trip before the block's expected arrival, not the pace after the
-// last fetch, which answered early and skipped the block's slot. A cache
-// that led the lane and then stalls leaves it to the aimed loop once
-// vendors brought two blocks; one trailing them by a moment keeps it.
-// Where every block is a phase (a block time 4× too long), the phases
-// span 16 numbers and the period takes over from it. A pushed lane takes
-// its push hedge on a fast chain too, and a read ahead does not pull that
-// hedge before the push it hedges. A retry waits for its voter's explicit
-// statePollerDebounce (#790). A read below the read-ahead mark leaves the
-// mark's end: the mark's block, gone with its read, was asked by number
-// each slot.
-func TestHeadFetcher_Slots(t *testing.T) {
-	c := newChainTracker(t.Context(), &logOnlyNetwork{}, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
-	run := func(fn func(f *headFetcher)) {
-		done := make(chan struct{})
-		c.mb.put(trackerMsg{kind: msgCall, fn: func() { fn(&c.fetcher); close(done) }})
-		<-done
-	}
-	cands := []fetchCandidate{{id: "a", poller: common.NewFakeEvmStatePoller(0, 0)}}
-	now := time.Now()
-
-	bt := 12 * time.Second
-	var due, slot time.Time
-	run(func(f *headFetcher) {
-		f.reset()
-		f.saw(100, now, now, HeaderPolled, 1_700_000_000, bt)
-		f.lastAsk = now
-		c.newSlot(cands, 101, now, bt, time.Second)
-		due, slot = f.dueAt, f.slotAt
-	})
-	assert.Equal(t, slot.Add(-fetchUnknownRTT), due, "a paced slot's fetch goes a round trip before the block, not at the pace")
-
-	bt = 2 * time.Second
-	var fed, stalled, trailing bool
-	run(func(f *headFetcher) {
-		f.reset()
-		f.saw(10, now, now, HeaderCached, 1_700_000_010, bt)
-		f.saw(11, now.Add(bt), now.Add(bt), HeaderCached, 1_700_000_012, bt)
-		c.newSlot(cands, 12, now.Add(bt), bt, 0)
-		fed = !f.aimed
-		f.saw(12, now.Add(2*bt), now.Add(2*bt), HeaderPolled, 1_700_000_014, bt)
-		f.saw(13, now.Add(3*bt), now.Add(3*bt), HeaderPolled, 1_700_000_016, bt)
-		c.newSlot(cands, 14, now.Add(3*bt), bt, 0)
-		stalled = f.aimed
-		f.saw(13, now.Add(3*bt+300*time.Millisecond), now.Add(3*bt), HeaderCached, 1_700_000_016, bt)
-		f.saw(14, now.Add(4*bt), now.Add(4*bt), HeaderPolled, 1_700_000_018, bt)
-		c.newSlot(cands, 15, now.Add(4*bt), bt, 0)
-		trailing = !f.aimed
-	})
-	assert.True(t, fed, "the cache's poll feeds the lane: its fetch only hedges")
-	assert.True(t, stalled, "a stalled cache leaves the lane to the aimed loop")
-	assert.True(t, trailing, "a cache a moment behind the vendors feeds the lane again")
-
-	bt = time.Second
-	var period time.Duration
-	run(func(f *headFetcher) {
-		f.reset()
-		for i := range uint64(24) {
-			at := now.Add(time.Duration(i) * 250 * time.Millisecond)
-			f.saw(200+i, at, at, HeaderPolled, 0, bt)
-		}
-		period = f.period(bt)
-	})
-	assert.Equal(t, 250*time.Millisecond, period, "the phases' own period, not the block time estimate")
-
-	bt = 500 * time.Millisecond
-	run(func(f *headFetcher) {
-		f.reset()
-		f.saw(300, now, now, HeaderStreamed, 0, bt)
-		c.newSlot(cands, 301, now, bt, 0)
-		slot = f.slotAt
-	})
-	assert.Equal(t, now.Add(bt+2*fetchUnknownRTT), slot, "a fast chain's push lane: the fetch hedges a quarter block past the next push, not at its due time")
-
-	bt = 2 * time.Second
-	var missed int
-	debounced := []fetchCandidate{{id: "a", poller: common.NewFakeEvmStatePoller(0, 0), debounce: 30 * time.Second}}
-	run(func(f *headFetcher) {
-		f.reset()
-		f.saw(400, now, now, HeaderPolled, 1_700_000_400, bt)
-		c.newSlot(debounced, 401, now, bt, 0)
-		f.tries, f.lastDone = 1, f.slotAt
-		c.next(debounced, f.slotAt, bt, 0)
-		missed = f.misses
-	})
-	assert.Equal(t, 1, missed, "a retry waits for its voter's 30 s debounce, past the slot window: the slot is missed")
-
-	var pulled time.Time
-	run(func(f *headFetcher) {
-		f.reset()
-		f.saw(500, now, now, HeaderStreamed, 1_700_000_500, bt)
-		c.newSlot(cands, 501, now, bt, 0)
-		due = f.dueAt
-		f.ahead, f.aheadAt = 501, now.Add(50*time.Millisecond)
-		c.readAheadAt.Store(now.UnixNano())
-		c.loop(cands, now.Add(60*time.Millisecond), bt, 0)
-		pulled = f.dueAt
-	})
-	assert.Equal(t, due, pulled, "a read ahead leaves a push lane's hedge at its time")
-
-	var stale bool
-	run(func(f *headFetcher) {
-		c.readAhead.Store(505)
-		c.readAheadAt.Store(time.Now().Add(-c.W() - time.Second).UnixNano())
-		c.ReadAhead(503)
-		stale = c.readAheadStale(time.Now())
-	})
-	assert.True(t, stale, "a read below the mark leaves its end: the mark's block is no read's after W")
-}
-
-// fetchNet is forkedChain whose four voters the head fetcher fetches:
-// each of the fetcher's head Asks counts and waits for the test's answer.
+// fetchNet is forkedChain whose four voters, a to d, the head loop
+// fetches; each head Ask hangs until its context ends, so a voter fetched
+// stays busy.
 type fetchNet struct {
 	*forkedChain
-	ups     []common.Upstream
-	mu      sync.Mutex
-	asked   map[string]int
-	answers map[string]chan common.HeadAnswer
+	ups []common.Upstream
 }
 
 func newFetchNet(t *testing.T) *fetchNet {
-	n := &fetchNet{
-		forkedChain: &forkedChain{servedChain: newServedChain(t, "evm:fetch"), answer: make(chan struct{})},
-		asked:       map[string]int{},
-		answers:     map[string]chan common.HeadAnswer{},
-	}
+	n := &fetchNet{forkedChain: &forkedChain{servedChain: newServedChain(t, "evm:fetch"), answer: make(chan struct{})}}
 	for _, id := range []string{"a", "b", "c", "d"} {
 		n.ups = append(n.ups, common.NewFakeUpstream(id, common.WithEvmStatePoller(common.NewFakeEvmStatePoller(0, 0))))
 	}
@@ -960,120 +812,132 @@ func newFetchNet(t *testing.T) *fetchNet {
 
 func (n *fetchNet) EvmAllUpstreams(context.Context) []common.Upstream { return n.ups }
 
-// answerOf is id's answer queue; n.mu is held.
-func (n *fetchNet) answerOf(id string) chan common.HeadAnswer {
-	if n.answers[id] == nil {
-		n.answers[id] = make(chan common.HeadAnswer, 1)
-	}
-	return n.answers[id]
+func (n *fetchNet) EvmAskHead(ctx context.Context, _ string, _ common.HeadNeed, _ time.Duration, _ time.Time, _ common.AskReason) common.HeadAnswer {
+	<-ctx.Done()
+	return common.HeadAnswer{Err: ctx.Err()}
 }
 
-func (n *fetchNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, reason common.AskReason) common.HeadAnswer {
-	n.mu.Lock()
-	if reason == common.AskFetcher {
-		n.asked[id]++
-	}
-	answer := n.answerOf(id)
-	n.mu.Unlock()
-	select {
-	case a := <-answer:
-		return a
-	case <-ctx.Done():
-		return common.HeadAnswer{Err: ctx.Err()}
-	}
-}
-
-func (n *fetchNet) asks(ids ...string) int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	sum := 0
-	for _, id := range ids {
-		sum += n.asked[id]
-	}
-	return sum
-}
-
-// answer answers id's Ask with header, fetched now.
-func (n *fetchNet) answer(t *testing.T, id string, header json.RawMessage) {
-	sh, err := ParseSourceHeader(header)
-	require.NoError(t, err)
-	n.mu.Lock()
-	answer := n.answerOf(id)
-	n.mu.Unlock()
-	answer <- common.HeadAnswer{Outcome: common.AskFetched, At: time.Now(), Header: sh}
-}
-
-// The head fetcher waits on the fetches it needs (spec §6.8): the idle
-// edge never adopts a hedged fetch, which left it waiting on a hung voter
-// with no fetch sent; a far head (§19 U12) an edge fetch brought is no
-// head the edge's reads wait W for; and a catch-up round holds the loop
-// until each of its fetches answered, since a round sent again at its
-// first answer fetched a voter the answer still out would move.
-func TestHeadFetcher_FetchesOut(t *testing.T) {
-	far := testHeader(30_000_010, testHash("e", 30_000_010), testHash("d", 30_000_009))
-	tracker := func(t *testing.T) (*ChainTracker, *fetchNet, func(fn func(f *headFetcher))) {
-		net := newFetchNet(t)
-		c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
-		for _, src := range []string{"a", "b", "c", "d"} {
-			voteChain(t, c, src, "a", 1, 10, testHash("f", 0))
-		}
-		run := func(fn func(f *headFetcher)) {
-			done := make(chan struct{})
-			c.mb.put(trackerMsg{kind: msgCall, fn: func() { fn(&c.fetcher); close(done) }})
-			<-done
-		}
-		return c, net, run
-	}
-
-	t.Run("the idle edge fetches past a hedged fetch", func(t *testing.T) {
-		c, net, run := tracker(t)
-		run(func(f *headFetcher) {
-			f.voter("a").out = &fetchAsk{id: "a", sent: time.Now().Add(-time.Minute), kind: "probe", hedged: true}
-		})
-		c.LatestRead(t.Context(), true)
-		assert.Eventually(t, func() bool { return net.asks("b", "c", "d") > 0 }, 2*time.Second, 10*time.Millisecond,
-			"the edge fetches the voters a hung, hedged fetch is not")
-	})
-
-	t.Run("a far head is no idle edge's head", func(t *testing.T) {
-		c, net, run := tracker(t)
-		c.LatestRead(t.Context(), true)
-		require.Eventually(t, func() bool { return net.asks("a") > 0 }, 2*time.Second, 10*time.Millisecond)
-		net.answer(t, "a", far)
-		var edgeTo uint64
-		require.Eventually(t, func() bool {
-			answered := false
-			run(func(f *headFetcher) {
-				edgeTo = f.edgeTo
-				answered = slices.ContainsFunc(f.edge, func(e *fetchAsk) bool { return e.id == "a" && e.done })
-			})
-			return answered
-		}, 2*time.Second, 10*time.Millisecond)
-		assert.Zero(t, edgeTo, "a head far above the pins holds no read for W")
-	})
-
-	t.Run("a catch-up round holds the loop until each fetch answered", func(t *testing.T) {
-		c, net, run := tracker(t)
-		run(func(f *headFetcher) {
-			for _, id := range []string{"a", "b", "c", "d"} {
-				f.sampleRTT(id, 10*time.Second)
+// The head loop's rules (spec §6.8), each checked on the tracker's
+// goroutine against a lane of four voters at block 10, block time 1 s
+// (period 500 ms): a tick is the loop's only fetch, skipped while the top
+// sight is younger than the period; each fetch goes to the next eligible
+// voter of a fixed rotation by id, past a busy one and one within its
+// explicit statePollerDebounce (#790); a proof fetches its voter at most
+// once a period; a fresh read ends on the view, on its answers, or at W.
+func TestHeadFetcher_Loop(t *testing.T) {
+	bt := time.Second
+	out := func(f *headFetcher) (ids []string) {
+		for _, id := range slices.Sorted(maps.Keys(f.ups)) {
+			if f.ups[id].out != nil {
+				ids = append(ids, id+":"+f.ups[id].out.kind)
 			}
+		}
+		return ids
+	}
+	// aged makes the top sight older than the period.
+	aged := func(f *headFetcher) { f.sights[len(f.sights)-1].at = time.Now().Add(-time.Second) }
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, c *ChainTracker, f *headFetcher)
+	}{
+		{"the period is half a block, at least the fastest round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			assert.Equal(t, bt/2, f.period(bt))
+			f.sampleRTT("a", 800*time.Millisecond)
+			f.sampleRTT("b", 700*time.Millisecond)
+			assert.Equal(t, 700*time.Millisecond, f.period(bt))
+		}},
+		{"no demand: no tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(0)
+			aged(f)
+			c.runFetcher()
+			assert.Empty(t, out(f))
+			assert.True(t, f.nextAt.IsZero())
+		}},
+		{"a top sight younger than the period skips the tick's fetch", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			f.sights[len(f.sights)-1].at = time.Now()
+			c.runFetcher()
+			assert.Empty(t, out(f))
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 100*time.Millisecond, "the next tick is a period on")
+		}},
+		{"a tick fetches one voter, and nothing until the next tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			aged(f)
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f))
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "no fetch before the next tick")
+			f.nextAt = time.Time{}
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick", "b:tick"}, out(f), "the next tick fetches the next voter")
+		}},
+		{"the rotation passes busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			now := time.Now()
+			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", debounce: time.Minute}, {id: "d"}}
+			f.voter("b").out = &fetchAsk{id: "b"}
+			f.lastFetch["c"] = now.Add(-30 * time.Second)
+			var got []string
+			for range 4 {
+				cand, ok := f.next(cands, now)
+				assert.True(t, ok)
+				got = append(got, cand.id)
+			}
+			assert.Equal(t, []string{"a", "d", "a", "d"}, got)
+			f.lastFetch["c"] = now.Add(-time.Minute)
+			first, _ := f.next(cands, now)
+			cand, _ := f.next(cands, now)
+			assert.Equal(t, "a", first.id)
+			assert.Equal(t, "c", cand.id, "c's debounce passed")
+		}},
+		{"a proof fetches its voter once a period", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.prove(10, "c")
+			assert.Empty(t, out(f), "a block the top sight holds proves nothing")
+			c.prove(11, "c")
+			assert.Equal(t, []string{"c:proof"}, out(f))
+			f.ups["c"].out = nil
+			c.prove(12, "c")
+			assert.Empty(t, out(f), "one proof fetch per voter a period")
+			f.proofAt["c"] = time.Now().Add(-time.Second)
+			c.prove(12, "c")
+			assert.Equal(t, []string{"c:proof"}, out(f))
+		}},
+		{"a fresh read fetches q voters and ends on the view, its answers or W", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			now := time.Now()
+			fr := &freshRead{done: make(chan struct{}), from: 10}
+			c.fresh.Store(fr)
+			c.latestReadAt.Store(now.UnixNano())
+			aged(f)
+			c.runFetcher()
+			assert.Equal(t, []string{"a:fresh", "b:fresh"}, out(f), "q = 2 voters, and no tick beside them")
+			assert.False(t, c.freshOver(fr, now), "asks out, the view at from")
+			fr.to = 12
+			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by}, now), "the view rose but not to the answered 12")
+			assert.True(t, c.freshOver(&freshRead{from: 9, to: 10_000, by: fr.by}, now), "an answer beyond the window: the view rising is enough")
+			assert.True(t, c.freshOver(&freshRead{from: 9, by: fr.by, asks: fr.asks}, now), "no answer above from: the view rising ends it")
+			for _, a := range fr.asks {
+				a.done = true
+			}
+			assert.True(t, c.freshOver(&freshRead{from: 10, by: fr.by, asks: fr.asks}, now), "every ask answered, none above from")
+			assert.True(t, c.freshOver(&freshRead{from: 10, to: 12, by: now}, now), "W passed")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			net := newFetchNet(t)
+			c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+			for _, src := range []string{"a", "b", "c", "d"} {
+				voteChain(t, c, src, "a", 1, 10, testHash("f", 0))
+			}
+			done := make(chan struct{})
+			c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+				defer close(done)
+				c.endFresh()
+				c.fetcher.reset()
+				c.fetcher.saw(10, time.Now(), time.Now(), false)
+				tc.run(t, c, &c.fetcher)
+			}})
+			<-done
 		})
-		c.Observe("d", far, true)
-		c.MarkRead()
-		require.Eventually(t, func() bool { return net.asks("a") == 1 && net.asks("b") == 1 }, 2*time.Second, 10*time.Millisecond,
-			"the catch-up fetches the 2 voters the far vote's tree lacks")
-		c.Observe("a", far, true)
-		net.answer(t, "a", far)
-		require.Eventually(t, func() bool {
-			answered := false
-			run(func(f *headFetcher) { answered = f.ups["a"].out == nil })
-			return answered
-		}, 2*time.Second, 10*time.Millisecond)
-		c.Sync(t.Context())
-		time.Sleep(200 * time.Millisecond)
-		assert.Zero(t, net.asks("c"), "b's catch-up still out moves the vote c's would")
-	})
+	}
 }
 
 func putReceipts(c *ChainTracker, blockHash string, receipts []integrity.Receipt) {

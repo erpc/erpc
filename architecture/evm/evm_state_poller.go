@@ -143,9 +143,6 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
-	// pollNext is the unix nanoseconds of the next health poll's tick, 0
-	// while no poll loop runs (NextPollAt).
-	pollNext atomic.Int64
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -309,43 +306,19 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within the interval. pollNext is
-// the next tick, which the head fetcher's turns aim before.
+// part is met by any local fetch sent within the interval.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	e.pollNext.Store(time.Now().Add(interval).UnixNano())
 	for {
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
-		case at := <-ticker.C:
-			e.pollNext.Store(at.Add(interval).UnixNano())
+		case <-ticker.C:
 		}
 		e.pollPass(interval)
 	}
-}
-
-// NextPollAt is when the upstream's next health poll is due, zero while
-// no poll loop runs: a local fetch since one interval before it meets
-// that poll's latest part. Zero too while the upstream's pushes meet that
-// part (pushMeets): its poll fetches no latest, so it has no turn for the
-// head fetcher to spend, and a turn spent on a live push source was a
-// fetch the poll never sends.
-func (e *EvmStatePoller) NextPollAt() time.Time {
-	if e.IsObjectNull() {
-		return time.Time{}
-	}
-	n := e.pollNext.Load()
-	if n == 0 {
-		return time.Time{}
-	}
-	next := time.Unix(0, n)
-	if p := e.pushedAt.Load(); p != 0 && next.Sub(time.Unix(0, p)) < askPace(common.HeadNeedHash, e.pollInterval(), e.pollCadence()) {
-		return time.Time{}
-	}
-	return next
 }
 
 // pollInterval is the upstream's statePollerInterval, its health poll's
@@ -831,43 +804,8 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 	}
 }
 
-// errHeldNotFound: a held fetch's node answered no block for the number.
-var errHeldNotFound = errors.New("node answered no block")
-
 // errNoAnswer: the upstream gave no JSON-RPC answer and no error.
 var errNoAnswer = errors.New("upstream gave no answer")
-
-// FetchHeld fetches block number from the upstream for the head fetcher:
-// a by-hash answer's proven block (spec §6.4, §6.8 trigger), or the
-// target a read waits for (§6.8 read ahead). By number, the node answers its
-// canonical block: by hash it answers a side block it saw too, which
-// would vote an orphan. Its header, with an intake bound, goes to it as
-// this upstream's held header (HeaderHeld), sent at the answer's At; the
-// answer carries it once it passed intake's checks. It is no head fetch:
-// the head schedule's single flight and backoff stay the polls' (§6.8).
-func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.HeadAnswer {
-	bound := e.pollSrc.Load()
-	if e.IsObjectNull() || !e.askable() || bound == nil {
-		return common.HeadAnswer{Outcome: common.AskBackoff}
-	}
-	ctx, cancel := context.WithTimeout(ctx, askTimeout)
-	defer cancel()
-	sent := time.Now()
-	a := common.HeadAnswer{Outcome: common.AskFetched, At: sent}
-	b, err := e.fetchBlock(ctx, "0x"+strconv.FormatUint(number, 16), common.UpstreamPoliciesHeadAsk)
-	switch {
-	case err != nil:
-		a.Err = err
-	case b.number == 0:
-		a.Err = errHeldNotFound
-	case uint64(b.number) != number:
-		a.Err = fmt.Errorf("node answered block %d for number %d", b.number, number)
-	case e.observe(bound, b.header, b.malformed, HeaderHeld, sent, time.Now()):
-		a.Header = b.header
-	}
-	a.Block = e.LatestBlock()
-	return a
-}
 
 // askable: the poller has a latest counter to Ask for.
 func (e *EvmStatePoller) askable() bool {
@@ -1223,10 +1161,14 @@ func (e *EvmStatePoller) backoff() time.Duration {
 	return backoffDelay(cadence, e.headAsk.waits(benched))
 }
 
-// HeadBackingOff reports whether the upstream's head fetches back off: a
-// node failure or, while benched, an idle answer in a row, and the last
-// fetch's send plus the backed-off cadence still ahead.
+// HeadBackingOff reports whether the upstream's head fetches back off:
+// latest given up (latestGiveUp), or a node failure or, while benched, an
+// idle answer in a row, and the last fetch's send plus the backed-off
+// cadence still ahead.
 func (e *EvmStatePoller) HeadBackingOff() bool {
+	if e.givenUp(&e.latestGiveUp) {
+		return true
+	}
 	cadence, benched := e.pollCadence(), e.headBenched()
 	a := &e.headAsk
 	a.mu.Lock()
@@ -1439,12 +1381,6 @@ const (
 	// its header lacks the block's transaction hashes, so it seeds no
 	// cache entry of the block (§6.8 seed).
 	HeaderReadFull
-	// HeaderHeld: a block the head fetcher fetched by number, a by-hash
-	// answer's proven block or the target a read waits for (FetchHeld,
-	// spec §6.4, §6.8): it votes as a poll does, the node holds the block;
-	// it says nothing of the node's head above it, so it bounds no hold of
-	// a later block (§6.8 hold bounds).
-	HeaderHeld
 )
 
 // pushed: no fetch of the voter brought the header, so to the head
@@ -1464,8 +1400,6 @@ func (k HeaderKind) label() string {
 		return "cache"
 	case HeaderReadFull:
 		return "read"
-	case HeaderHeld:
-		return "held"
 	}
 	return "unknown"
 }

@@ -319,20 +319,14 @@ var (
 		Help:      "Blocks between the network-wide chain tracker's highest pin and its view's Head.",
 	}, []string{"project", "network"})
 
-	// MetricHeadFetchTotal counts a lane's head fetcher fetches, one per
-	// answer, by kind (probe: a slot's aimed fetch; retry; slot: a later
-	// slot's after a miss; vote: a due turn at a new block's sight; ahead:
-	// the target by number for a waiting read; held: a by-hash answer's
-	// block by number; proof; catch_up, guarantee, holder, edge, cold) and
-	// outcome: new (a new block), early (a slot fetch's answer before its
-	// block; a by-number fetch answered null), same (another kind's answer
-	// at the top block), behind (another channel brought the block first),
-	// failed, joined (another fetch met the Ask: no fetch), dropped
-	// (answered after a reset). Fetches are every outcome but joined.
+	// MetricHeadFetchTotal counts a lane's head loop fetches, one per
+	// answer, by kind (tick, fresh, proof) and outcome: new (above the top
+	// block when sent), same, failed, joined (another fetch met the Ask:
+	// no fetch). Fetches are every outcome but joined.
 	MetricHeadFetchTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_fetch_total",
-		Help:      "Head fetcher fetches of a lane's chain tracker, by kind (rung, probe, retry, slot, vote, ahead, held, proof, catch_up, guarantee, holder, edge, cold) and outcome (new, early, same, behind, failed, joined, dropped).",
+		Help:      "Head loop fetches of a lane's chain tracker, by kind (tick, fresh, proof) and outcome (new, same, failed, joined).",
 	}, []string{"project", "network", "lane", "kind", "outcome"})
 
 	MetricHeadViewLagSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{

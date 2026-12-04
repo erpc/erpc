@@ -54,7 +54,7 @@ type Network struct {
 	cacheDal             common.CacheDAL
 	// cacheHead is the cache's fresh head (evm.CacheHead), nil without a
 	// head-aware realtime policy: its poll is its own voter's poll of
-	// latest, else a trigger of the head fetcher (cacheHeadPolled), and
+	// latest, else no vote (cacheHeadPolled), and
 	// with evm.servedTip.followCacheHead it lowers network-wide reads'
 	// Latest (anchorHead). servedLatest is the Latest those reads took
 	// last, its Clamp's floor.
@@ -1380,25 +1380,6 @@ func (n *Network) EvmAskHead(ctx context.Context, upstreamId string, need common
 			}
 			if p := u.EvmStatePoller(); p != nil && !p.IsObjectNull() {
 				return p.Ask(ctx, need, pace, after, reason)
-			}
-			break
-		}
-	}
-	return common.HeadAnswer{Outcome: common.AskBackoff}
-}
-
-// EvmFetchHeld fetches block number from upstreamId for a chain tracker's
-// head fetcher (spec §6.8,
-// evm.EvmStatePoller.FetchHeld); AskBackoff when the network has no such
-// upstream with a poller.
-func (n *Network) EvmFetchHeld(ctx context.Context, upstreamId string, number uint64) common.HeadAnswer {
-	if n.upstreamsRegistry != nil {
-		for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-			if u.Id() != upstreamId {
-				continue
-			}
-			if p, ok := u.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
-				return p.FetchHeld(ctx, number)
 			}
 			break
 		}
@@ -4370,18 +4351,18 @@ func (n *Network) handleBlockSkip(
 	req.MarkUpstreamCompleted(ctx, u, nil, errToStore)
 
 	// When the block is slightly ahead (retryable), the skip is the lane's
-	// read ahead of it (spec §6.4, §6.8): the head fetcher's fetch of it
+	// demand (spec §6.4, §6.8): the head loop's fetch of the next block
 	// brings its holders, the request never waits on it, and the retry
 	// after blockUnavailableDelay sees their heads. A block at or below the
 	// request Head's Latest, or one the view pins (Held), asks nothing more:
-	// the clock already fetched it for the network. An Ask per skipped
+	// the loop already fetched it for the network. An Ask per skipped
 	// upstream cost a block up to one fetch per voter.
 	if isRetryable {
 		if r := req.HeadRefusal(); r != nil && r.Held {
 			return
 		}
 		if bn := requestBlockNumber(ctx, req); bn > n.requestHead(ctx, req).Latest {
-			n.readAhead(selectorOf(req), bn)
+			n.markRead(selectorOf(req))
 		}
 	}
 }

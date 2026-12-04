@@ -49,7 +49,7 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
 // Finality). A read of latest
 // (evm.ReadsLatest) is the head fetcher's demand (§6.8); the first after 2 W
-// without demand waits for the view to reach the idle edge's fetch,
+// without demand waits for its fresh read (evm.ChainTracker.LatestRead),
 // before the cache: a cache hit is pinned to that Head too. A head number
 // never waits. A network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
@@ -128,20 +128,16 @@ func (n *Network) followsCacheHead() bool {
 // cacheHeadPolled takes the cache's new fresh head, block number fetched
 // by a request sent at sent (evm.CacheHead.Run): the poll of latest of the
 // cache's own voter (cacheVoter), which intake checks and votes as that
-// voter's own poll, since it is the same request to the same server; with
-// no such voter, the network-wide lane's trigger for number
-// (ChainTracker.Sighted).
+// voter's own poll, since it is the same request to the same server. With
+// no such voter it is no vote: the lane's loop brings the block.
 func (n *Network) cacheHeadPolled(block []byte, sent time.Time, number int64) {
-	t := n.chainTracker
-	if t == nil || number <= 0 {
+	if n.chainTracker == nil || number <= 0 {
 		return
 	}
 	if id := n.cacheVoter(""); id != "" {
 		sh, err := evm.ParseSourceHeader(block)
 		n.intake.Observe(evm.Observation{Upstream: id, Header: sh, Malformed: err, Kind: evm.HeaderCached, SentAt: sent, RecvAt: time.Now()})
-		return
 	}
-	t.Sighted(uint64(number))
 }
 
 // cacheHeadDemand reports whether the network-wide lane has a reader of
@@ -331,8 +327,8 @@ func (n *Network) markLanes(u common.Upstream) {
 // upstreams with known heads serves its first request with a Head, then
 // computes the dirty lanes on each wake (markLanes) and marks every lane
 // each headRefresh until the app stops, and runs the cache head's poll
-// (evm.CacheHead.Run), whose heads are its own voter's polls or the head
-// fetcher's triggers (cacheHeadPolled), as long. Once per network: its
+// (evm.CacheHead.Run), whose heads are its own voter's polls
+// (cacheHeadPolled), as long. Once per network: its
 // bootstrap can run again after it succeeded.
 func (n *Network) startHeads() {
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm || n.appCtx == nil {
@@ -687,37 +683,6 @@ func (n *Network) pickHolders(s tipScope, likely func(u common.Upstream, head in
 	return common.PickServedTip(heads, q).Tip, heads, vs.live()
 }
 
-// guaranteeLaggers are the lane's number voters in a guarantee subset
-// whose head is at or below floor (guaranteedFloor): only their newer
-// heads raise it.
-func (n *Network) guaranteeLaggers(sel string, floor int64) []string {
-	if floor <= 0 || n.cfg == nil || n.cfg.Evm == nil || n.cfg.Evm.ServedTip == nil {
-		return nil
-	}
-	st := n.cfg.Evm.ServedTip
-	member := func(u common.Upstream) bool {
-		for _, g := range st.GuaranteedFor {
-			if m, _ := common.UpstreamMatchesSelector(g, u); m {
-				return true
-			}
-		}
-		for _, m := range st.GuaranteedMethods {
-			if handle, _ := u.ShouldHandleMethod(m); handle {
-				return true
-			}
-		}
-		return false
-	}
-	var ids []string
-	n.voters(tipScope{sel: sel}, voterQuery{kind: numberVote}).each(func(u common.Upstream, head int64) bool {
-		if max(head, n.heldAtLeast(u.Id())) <= floor && member(u) {
-			ids = append(ids, u.Id())
-		}
-		return true
-	})
-	return ids
-}
-
 // laneLeader is the highest number voter of scope s (voterSet) whose head
 // is within latest + maxRetryableBlockDistance (#1154): a head beyond reach
 // of the served one never leads. nil while latest is unknown.
@@ -915,11 +880,11 @@ func selectorOf(req *common.NormalizedRequest) string {
 
 // EvmAwaitCeiling waits for selector sel's lane ceiling to reach block, at
 // most W or until ctx ends (spec §6.4 near future). The wait is the lane's
-// read ahead of block (readAhead): the head fetcher's slot loop fetches
-// it and moves the ceiling, and the wait fetches nothing of its
-// own. It returns the ceiling and oldest report it last saw.
+// demand (markRead): the head loop's next tick fetches the block and
+// moves the ceiling, and the wait fetches nothing of its own. It returns
+// the ceiling and oldest report it last saw.
 func (n *Network) EvmAwaitCeiling(ctx context.Context, sel string, block int64) (ceiling int64, oldestReportAt time.Time) {
-	n.readAhead(sel, block)
+	n.markRead(sel)
 	wait, cancel := context.WithTimeout(ctx, health.FreshnessWindow(n.EvmBlockTime()))
 	defer cancel()
 	for {
@@ -938,18 +903,18 @@ func (n *Network) EvmAwaitCeiling(ctx context.Context, sel string, block int64) 
 }
 
 // EvmAskBand takes a band block of selector's lane (spec §6.4 band): the
-// lane's read ahead of it (readAhead), with no Ask per upstream below it.
-// A miss sweeps the request's routed upstreams (bandNext).
-func (n *Network) EvmAskBand(selector string, block int64) {
-	n.readAhead(selector, block)
+// lane's demand (markRead), with no Ask per upstream below it. A miss
+// sweeps the request's routed upstreams (bandNext).
+func (n *Network) EvmAskBand(selector string) {
+	n.markRead(selector)
 }
 
-// readAhead is a read of selector's lane waiting for block above its view
-// (evm.ChainTracker.ReadAhead): the lane's demand, and the one head fetch
-// every such read of block shares.
-func (n *Network) readAhead(selector string, block int64) {
-	if t := n.laneTracker(selector); t != nil && block > 0 {
-		t.ReadAhead(uint64(block))
+// markRead is a read of selector's lane waiting for a block above its
+// view (evm.ChainTracker.MarkRead): the lane's demand, so its head loop
+// ticks and brings the block.
+func (n *Network) markRead(selector string) {
+	if t := n.laneTracker(selector); t != nil {
+		t.MarkRead()
 	}
 }
 
@@ -1166,7 +1131,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 // toBlock (spec §6.4 range check), until u, whose counter is below
 // toBlock, holds it, at most W or until ctx ends, and reports whether it
 // does. While toBlock is above the lane's Latest, the wait is the lane's
-// read ahead (readAhead): the head fetcher's fetch brings it, and the wait
+// demand (markRead): the head loop's fetch brings it, and the wait
 // fetches nothing of its own. Once the block exists (the lane's Latest
 // reaches it), an untried upstream of u's tier whose evidence shows it
 // goes first: u is skipped with no fetch (holderAhead). With none, u is
@@ -1186,7 +1151,7 @@ func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.Normalize
 	sel := selectorOf(req)
 	head := n.requestHead(ctx, req)
 	if toBlock > head.Latest {
-		n.readAhead(sel, toBlock)
+		n.markRead(sel)
 	}
 	eu, _ := u.(common.EvmUpstream)
 	// An upstream with no head yet has nothing the lane's fetches would
@@ -1383,12 +1348,11 @@ var byHashFamily = map[string][]interface{}{
 // provisional, a preconfirmation's that the sealed block replaces (an
 // optimism flashblocks upstream's receipts), so a wait for the view to
 // include it ended null for a receipt that exists, and a cached copy
-// would outlive the hash. It is the head fetcher's trigger for that block
-// (ChainTracker.Proven): the voter that answered gets the fetch of that
-// block by number (held), once per block, else the cache's own voter
-// (cacheVoter), else the lane's first voter whose counter holds it, gets
-// the fetch of its head. No read waits on either. The answer itself is no
-// vote: by hash a node also answers a side block it saw.
+// would outlive the hash. It is the head loop's proof (ChainTracker.Proven):
+// the voter that answered, else the cache's own voter (cacheVoter), else
+// the lane's first voter whose counter holds it, gets the fetch of its
+// head. No read waits on it. The answer itself is no vote: by hash a
+// node also answers a side block it saw.
 func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) bool {
 	bn := byHashBlock(ctx, req, resp)
 	if bn <= 0 {
@@ -1405,13 +1369,13 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 	if h := n.headFor(tipScope{sel: sel}); h.Latest <= 0 || bn <= h.Latest {
 		return false
 	}
-	by, held := "", false
+	by := ""
 	if u, ok := resp.Upstream().(common.EvmUpstream); ok && u != nil && !resp.SentAt().IsZero() {
-		by, held = u.Id(), true
+		by = u.Id()
 	} else if by = n.cacheVoter(sel); by == "" {
 		by = n.firstHolder(sel, bn)
 	}
-	t.Proven(uint64(bn), held, by)
+	t.Proven(uint64(bn), by)
 	return true
 }
 

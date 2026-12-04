@@ -1950,19 +1950,16 @@ func sampleBlockTime(t *testing.T, network *Network) {
 	require.Positive(t, network.EvmBlockTime())
 }
 
-// The idle edge waits on each of its fetches (spec §6.8 idle edge): the
-// first read of latest fetches q voters at once; the fastest by score,
-// ie1 (equal scores keep the voters' order), fails its latest, and ie2
-// brings block 101, a header that verifies, a moment later. The read's
-// Head is 101: ended by the first answer alone, the read took the view
-// from before the edge, 100. At q = 1 the edge fetches ih1 alone, which
-// holds its answer: the fetch is hedged at its hedge time, on a lane no
-// other message wakes, and ih2 brings 101 (spec §6.8 (4)). On a halted
-// chain ia1 answers the same head at once while ia2 hangs: the edge asks
-// each voter once, so ia2's hedge finds no voter left and the read takes
-// the view. Hedged to any free voter, each ia1 answer sent the next at
-// once, a fetch per round trip until ia2 answered.
-func TestNetwork_IdleEdgeWaitsForEachFetch(t *testing.T) {
+// A fresh read waits on each of its fetches (spec §6.8 fresh read): the
+// first read of latest after an idle 2 W fetches q voters at once; ie1
+// fails its latest, and ie2 brings block 101, a header that verifies, a
+// moment later. The read's Head is 101: ended by the first answer alone,
+// the read took the view from before, 100. At q = 1 the read fetches ih1
+// alone, which holds its answer: the loop's next tick fetches ih2, which
+// brings 101 within the read's W. On a halted chain ia1 answers the same
+// head at once while ia2 hangs: ia1's 1 h statePollerDebounce keeps the
+// ticks off it, so the read ends at W with the view and ia1 is asked once.
+func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
@@ -2059,7 +2056,7 @@ func TestNetwork_IdleEdgeWaitsForEachFetch(t *testing.T) {
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
 	req.SetNetwork(network)
 	h := network.EvmHead(ctx, req)
-	assert.Equal(t, int64(101), h.Latest, "the read waits for the edge fetch that brought the head, not the first that failed")
+	assert.Equal(t, int64(101), h.Latest, "the read waits for the fresh fetch that brought the head, not the first that failed")
 
 	lone, _ := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
 		{id: "ih1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
@@ -2071,7 +2068,7 @@ func TestNetwork_IdleEdgeWaitsForEachFetch(t *testing.T) {
 	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
 	req.SetNetwork(lone)
 	h = lone.EvmHead(ctx, req)
-	assert.Equal(t, int64(101), h.Latest, "the hung edge fetch is hedged to the next voter within the read's wait")
+	assert.Equal(t, int64(101), h.Latest, "beside the hung fresh fetch, the loop's next tick brings the head within the read's wait")
 
 	halt, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "ia1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
@@ -2085,5 +2082,5 @@ func TestNetwork_IdleEdgeWaitsForEachFetch(t *testing.T) {
 	h = halt.EvmHead(ctx, req)
 	asked := fastAsked.Load()
 	assert.Equal(t, int64(100), h.Latest)
-	assert.LessOrEqual(t, asked, int64(3), "a voter that answered the edge is not asked again while another hangs")
+	assert.LessOrEqual(t, asked, int64(1), "a debounced voter that answered the fresh read is not asked again while another hangs")
 }

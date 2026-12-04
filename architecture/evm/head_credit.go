@@ -12,15 +12,12 @@ import (
 const creditFit = 8
 
 // headSight is the first local sight of a number: when it reached this
-// instance (at), when its evidence was taken (from: a fetch's send, a
-// push's receipt), its header timestamp (0: none) and whether a push, not
-// a fetch, brought it.
+// instance (at) and when its evidence was taken (from: a fetch's send, a
+// push's receipt).
 type headSight struct {
 	number uint64
 	at     time.Time
 	from   time.Time
-	ts     uint64
-	pushed bool
 }
 
 // appendSight appends s to sights, keeping the newest creditFit.
@@ -40,19 +37,19 @@ type holdBound struct {
 }
 
 // fetchVoter is what the fetcher learned of one voter: its round trip's
-// EMA and mean deviation; bounds, its last creditFit bounds on how long
-// after a block's first sight it held the block, which routing reads
-// (HoldsLikely). asked and askedAt are its last fetch's answer and send
-// time, open until a first sight above it decides whether it lagged
-// (answered). out is the fetcher's fetch of it in flight.
+// EMA; bounds, its last creditFit bounds on how long after a block's
+// first sight it held the block, which routing reads (HoldsLikely). asked
+// and askedAt are its last fetch's answer and send time, open until a
+// first sight above it decides whether it lagged (answered). out is the
+// fetcher's fetch of it in flight.
 type fetchVoter struct {
-	rtt, dev time.Duration
-	samples  int
-	bounds   []holdBound
-	asked    uint64
-	askedAt  time.Time
-	open     bool
-	out      *fetchAsk
+	rtt     time.Duration
+	samples int
+	bounds  []holdBound
+	asked   uint64
+	askedAt time.Time
+	open    bool
+	out     *fetchAsk
 }
 
 // current is v's hold bounds since its lag last fell by half or more:

@@ -175,17 +175,6 @@ func TestEvmStatePoller_BootstrapWithZeroIntervalStartsNothing(t *testing.T) {
 	assert.False(t, poller.Enabled)
 }
 
-// A live push source's poll fetches no latest (pushMeets): it has no turn
-// for the head fetcher to spend (spec §6.8 turns), where a turn spent was
-// a head fetch every interval the poll never sends.
-func TestEvmStatePoller_PushMeetsItsTurn(t *testing.T) {
-	poller, _, ctx := newTestStatePoller(t, time.Hour, time.Millisecond)
-	_ = poller.Bootstrap(ctx)
-	require.False(t, poller.NextPollAt().IsZero(), "a polled upstream's turn is due before its next poll")
-	poller.Pushed(time.Now())
-	assert.True(t, poller.NextPollAt().IsZero(), "a push meets the next poll's latest part: no turn")
-}
-
 // Request-path polls (block-availability gates, block-skip refresh) share
 // one fetch (spec §6.8 Ask): concurrent ones join it, and after its node
 // failure the next ones back off.
