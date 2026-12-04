@@ -4497,12 +4497,15 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 
 // HasVerifiedEmptyBlock reports whether the pinned header at the request's
 // block proves it has no transactions and used no gas, so its receipts and
-// traces are empty: its hash recomputes, its transactionsRoot is the
-// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
-// source headers carry no transactions, but only fields the hash commits
-// to; a chain whose profile turns transactionsRootRecompute off may leave
-// system transactions out of the root, so it proves nothing there. It never
-// fetches.
+// traces are empty: its transactionsRoot is the empty-trie root and its
+// gasUsed is 0 (saysEmpty), fields its hash commits to when it recomputes.
+// On a chain where no header format has reproduced any block hash
+// (!headersVerified, e.g. Flow EVM), explicitly disabling blockHashRecompute
+// in the network's integrity config waives the hash recomputation and trusts
+// those pinned fields alone; once any header on the network verifies, neither
+// a hash mismatch nor an unencodable copy is trusted. A chain whose profile
+// turns transactionsRootRecompute off may leave system transactions out of
+// the root, so it proves nothing there. It never fetches.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if req == nil || req.Network() == nil {
 		return false
@@ -4542,11 +4545,13 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 		return false
 	}
 	h := t.state.Load().pinAt(uint64(number))
-	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff || !h.hashRecomputes() {
+	if h == nil || !h.saysEmpty() || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
-	gas, err := common.HexToInt64(h.parsed.GasUsed)
-	return err == nil && gas == 0
+	if proof, _ := t.headerProof(h); proof == "verified" {
+		return true
+	}
+	return !t.headersVerified().Load() && blockHashRecomputeDisabled(n)
 }
 
 // --- registry: one tracker per (network, group) ---
