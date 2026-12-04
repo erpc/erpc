@@ -73,6 +73,20 @@ func (v *fetchVoter) current() []holdBound {
 	return v.bounds[start:]
 }
 
+// holdAfter is the longest of v's current hold bounds: false while none
+// of them saw it hold a block. Lower bounds alone say only that it
+// lacked blocks µs after their sights: a node stuck at 90 counted a
+// likely holder of the view's 99 on one 142 µs lack.
+func (v *fetchVoter) holdAfter() (time.Duration, bool) {
+	var d time.Duration
+	held := false
+	for _, b := range v.current() {
+		d = max(d, b.d)
+		held = held || b.held
+	}
+	return d, held
+}
+
 // heldWait is how long after a block's first sight v holds it (spec §6.4
 // held): of its current bounds, the shortest held bound at or past its
 // longest lack; held is false with none, and the wait is then that lack.
@@ -146,12 +160,13 @@ func (c *headFetcher) bound(id string, d time.Duration, held bool) {
 // goroutines: its recent first sights; after, the held wait of each voter
 // seen holding a block (heldWait); wait, every voter's held wait or, not
 // yet seen holding one, its longest lack; sure, the after of each voter
-// whose bounds fill the window. moved is closed when the next publish
-// replaces it, so a held block's wait wakes on new evidence.
+// whose bounds fill the window; likely, the holdAfter of each voter seen
+// holding a block. moved is closed when the next publish replaces it, so
+// a held block's wait wakes on new evidence.
 type holdCredit struct {
-	sights            []headSight
-	after, wait, sure map[string]time.Duration
-	moved             chan struct{}
+	sights                    []headSight
+	after, wait, sure, likely map[string]time.Duration
+	moved                     chan struct{}
 }
 
 // publishCredit publishes the fetcher's sights and its voters' hold waits
@@ -170,8 +185,11 @@ func (t *ChainTracker) publishCredit() {
 				full++
 			}
 			wait, voted := p.wait[id]
+			likely, wasLikely := p.likely[id]
+			long, isLikely := v.holdAfter()
 			if _, had := p.after[id]; !voted || had != ok || wait != d ||
-				isSure != (ok && len(v.bounds) == creditFit) || isSure && sure != d {
+				isSure != (ok && len(v.bounds) == creditFit) || isSure && sure != d ||
+				wasLikely != isLikely || isLikely && likely != long {
 				same = false
 				break
 			}
@@ -181,7 +199,8 @@ func (t *ChainTracker) publishCredit() {
 		}
 	}
 	p := &holdCredit{sights: slices.Clone(c.sights), after: make(map[string]time.Duration, len(c.ups)),
-		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
+		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)),
+		likely: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
 	for id, v := range c.ups {
 		d, ok := v.heldWait()
 		p.wait[id] = d
@@ -190,6 +209,9 @@ func (t *ChainTracker) publishCredit() {
 			if len(v.bounds) == creditFit {
 				p.sure[id] = d
 			}
+		}
+		if d, ok := v.holdAfter(); ok {
+			p.likely[id] = d
 		}
 	}
 	old := t.credit.Swap(p)
@@ -222,6 +244,7 @@ func (t *ChainTracker) exportCredit(old, p *holdCredit) {
 	export("after", p.after, was.after)
 	export("wait", p.wait, was.wait)
 	export("sure", p.sure, was.sure)
+	export("likely", p.likely, was.likely)
 }
 
 // CreditMoved is closed at the next publish of hold evidence (holdCredit),
@@ -247,15 +270,25 @@ func (t *ChainTracker) HoldsLikely(id string, n uint64, now time.Time) bool {
 	return false
 }
 
-// LikelyHeld is the highest recent sight voter id most likely holds at now
-// (HoldsLikely), for a method-only lane's Latest (spec §6.5 state lane);
-// 0 with none.
+// LikelyHeld is the highest recent sight voter id most likely holds at now,
+// for a method-only lane's Latest (spec §6.5 state lane): its first sight
+// was taken at least id's longest current hold bound (holdAfter) before
+// now; 0 with none. State reads pin to it, and a voter that lacks the
+// block fails them, so it waits past every bound, not the held wait:
+// that wait, low from early holds, pinned celo's `eth_call(latest)` to
+// a block its one vendor still lacked (§19 P21-celo: 0-2 failed per run).
 func (t *ChainTracker) LikelyHeld(id string, now time.Time) uint64 {
 	p := t.credit.Load()
-	sights := p.sightsOf()
-	for i := len(sights) - 1; i >= 0; i-- {
-		if p.holdsLikely(id, sights[i], now) {
-			return sights[i].number
+	if p == nil {
+		return 0
+	}
+	after, ok := p.likely[id]
+	if !ok {
+		return 0
+	}
+	for i := len(p.sights) - 1; i >= 0; i-- {
+		if now.Sub(p.sights[i].from) >= after {
+			return p.sights[i].number
 		}
 	}
 	return 0

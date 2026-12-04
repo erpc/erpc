@@ -944,6 +944,8 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.bound("b", 2*time.Second, true)
 			c.publishCredit()
 			assert.True(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "a tick that found the block held 2 s on adds nothing (P21-celo)")
+			assert.Zero(t, c.LikelyHeld("b", from.Add(400*time.Millisecond)), "state reads pin to a block only past the longest bound: a vendor seen holding early still lacks some (P21-celo: eth_call(latest) failed)")
+			assert.Equal(t, uint64(10), c.LikelyHeld("b", from.Add(2*time.Second)))
 			f.bound("b", 500*time.Millisecond, false)
 			c.publishCredit()
 			assert.False(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "seen lacking at 500 ms")

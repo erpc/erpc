@@ -358,7 +358,7 @@ var (
 	MetricHeadHoldWaitSeconds = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "head_hold_wait_seconds",
-		Help:      "A lane fetcher's learned hold time per upstream, by bound: after (shortest current held bound past its longest lack, while one held), wait (after, else that lack), sure (after, once 8 bounds fill the window).",
+		Help:      "A lane fetcher's learned hold time per upstream, by bound: after (shortest current held bound past its longest lack, while one held), wait (after, else that lack), sure (after, once 8 bounds fill the window), likely (longest current bound, while one held: the state lane's Latest).",
 	}, []string{"project", "network", "lane", "upstream", "bound"})
 
 	// MetricNetworkServedTipBlockNumber is the block number the network actually
