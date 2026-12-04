@@ -174,10 +174,10 @@ type ChainTracker struct {
 
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within 2 W of it the fetcher
-	// runs. edge, while set, is closed once the fetcher's first fetch
-	// after an idle 2 W answered.
+	// runs. edge, while set, is the idle edge the first read after an idle
+	// 2 W opened (runEdge).
 	latestReadAt atomic.Int64
-	edge         atomic.Pointer[chan struct{}]
+	edge         atomic.Pointer[idleEdge]
 	// readAhead is the highest block a read waits for above the view
 	// (ReadAhead), so many reads of one block send the fetcher one message;
 	// readAheadAt when such a read last came, unix nanoseconds, 0 once the
