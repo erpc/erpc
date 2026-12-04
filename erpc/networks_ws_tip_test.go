@@ -664,8 +664,9 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	require.Equal(t, int64(1000), u.EvmStatePoller().LatestBlock())
 
 	// From here the endpoint answers for another chain until fixed is set.
-	// Both answers are mocked once: re-registering mocks while the recheck
-	// probes would race on gock's registry.
+	// Every answer is mocked once: re-registering mocks while the recheck
+	// probes would race on gock's registry. The lift reads the head first:
+	// a read that fails keeps the cordon.
 	var fixed atomic.Bool
 	util.ResetGock()
 	gock.New("http://rpc2.localhost").Post("").Persist().
@@ -678,6 +679,12 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 			return fixed.Load() && strings.Contains(util.SafeReadBody(r), `eth_chainId`)
 		}).
 		Reply(200).JSON([]byte(`{"result":"0x7b"}`))
+	gock.New("http://rpc2.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+		}).
+		Reply(200).JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + string(tipHead("a", 1000)) + `}`))
 
 	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "e", 5_000_000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	time.Sleep(300 * time.Millisecond) // let the async verification finish (and fail / cordon)
