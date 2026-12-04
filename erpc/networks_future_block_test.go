@@ -1360,10 +1360,17 @@ func TestForward_FutureBlock_PinnedAboveLatestJoinsNoBandRead(t *testing.T) {
 	// fm2 and fm3 make the network-wide view pin 0x65.
 	leader := forwardAsync(ctx, network, blockReq("0x65", "fm1"))
 	<-leaderOut
+	// A read that took its Head and its pin before the pin shares the
+	// leader's side, and its null, whatever the view pins while it waits.
+	early := blockReq("0x65", "fm1")
+	key, err := network.multiplexKey(ctx, early)
+	require.NoError(t, err)
+	require.Contains(t, key, "|unannounced")
 	for _, u := range ups[1:] {
 		heads[u.Id()].Store(0x65)
 		voteHead(t, network, u, 0x65)
 	}
+	earlyGot := forwardAsync(ctx, network, early)
 	req := blockReq("0x65", "fm1")
 	require.Equal(t, int64(100), network.requestHead(ctx, req).Latest, "fm1's head")
 	require.True(t, network.EvmPinned("fm1", 0x65), "the view pins the block")
@@ -1373,11 +1380,13 @@ func TestForward_FutureBlock_PinnedAboveLatestJoinsNoBandRead(t *testing.T) {
 	jrr, err := got.resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	assert.Contains(t, jrr.GetResultString(), "0x270f", "the block, which fm1 holds")
-	got = <-leader
-	require.NoError(t, got.err)
-	jrr, err = got.resp.JsonRpcResponse(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, "null", jrr.GetResultString(), "the leader's answer above its Latest, as fm1 gave it")
+	for name, ch := range map[string]<-chan blockAnswer{"leader": leader, "early read": earlyGot} {
+		got = <-ch
+		require.NoError(t, got.err, name)
+		jrr, err = got.resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "null", jrr.GetResultString(), "the %s's answer above its Latest, as fm1 gave it", name)
+	}
 
 	// fm1 lacks 0x66 past W, which the view pins above fm1's Latest: its
 	// null is missing data, never an answer that the block does not exist.
@@ -1425,6 +1434,11 @@ func TestForward_FutureBlock_ColdStartReadJoinsNoBandRead(t *testing.T) {
 
 	leader := forwardAsync(ctx, network, blockReq("0x65", ""))
 	<-leaderOut
+	// A read that took its Head below the block shares the leader's side,
+	// and its null as the nodes' answer.
+	early := blockReq("0x65", "")
+	require.Equal(t, int64(100), network.requestHead(ctx, early).Ceiling)
+	earlyGot := forwardAsync(ctx, network, early)
 	for _, u := range ups {
 		u.EvmStatePoller().SuggestLatestBlock(0x65, time.Now())
 	}
@@ -1437,11 +1451,13 @@ func TestForward_FutureBlock_ColdStartReadJoinsNoBandRead(t *testing.T) {
 	jrr, err := got.resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	assert.Contains(t, jrr.GetResultString(), "0x270f", "the block, which the nodes hold")
-	got = <-leader
-	require.NoError(t, got.err)
-	jrr, err = got.resp.JsonRpcResponse(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, "null", jrr.GetResultString(), "the leader's answer above the ceiling, as the nodes gave it")
+	for name, ch := range map[string]<-chan blockAnswer{"leader": leader, "early read": earlyGot} {
+		got = <-ch
+		require.NoError(t, got.err, name)
+		jrr, err = got.resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "null", jrr.GetResultString(), "the %s's answer above the ceiling, as the nodes gave it", name)
+	}
 }
 
 // heldBlockMock makes ids answer an eth_getBlockByNumber of blockHex with

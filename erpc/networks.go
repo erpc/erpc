@@ -4702,7 +4702,7 @@ func (n *Network) multiplexKey(ctx context.Context, req *common.NormalizedReques
 	// reads on its side, so a read whose Head or view reached the block
 	// never takes the null of one whose had not.
 	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
-		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && !n.requestHead(ctx, req).Announces(bn) && !n.EvmPinned(selectorOf(req), bn) {
+		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && !n.requestHead(ctx, req).Announces(bn) && !req.EvmPinned(func() bool { return n.EvmPinned(selectorOf(req), bn) }) {
 			key += "|unannounced"
 		}
 	}

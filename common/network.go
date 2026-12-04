@@ -205,12 +205,13 @@ func (r *HeadRefusal) Spent() bool {
 	return r != nil && r.answered.Load()
 }
 
-// Unannounced reports whether the request's block is above the Latest it
-// was decided against and not pinned: a block we never announced, whose
-// null is the nodes' answer (spec §6.4 band sweep). A pinned (Held) block
-// exists: a node's null for it is missing data.
+// Unannounced reports whether the request's block is one the Head it was
+// decided against does not announce (EvmHead.Announces) and not pinned:
+// a block we never announced, whose null is the nodes' answer (spec §6.4
+// band sweep). A pinned (Held) block exists: a node's null for it is
+// missing data.
 func (r *HeadRefusal) Unannounced() bool {
-	return r != nil && !r.Held && r.Latest > 0 && r.Block > r.Latest
+	return r != nil && !r.Held && !(EvmHead{Latest: r.Latest, Ceiling: r.Ceiling}).Announces(r.Block)
 }
 
 // Miss records an empty or missing answer leg got for a block above Firm:
