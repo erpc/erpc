@@ -539,6 +539,32 @@ func (e *ErrRequestBodyTooLarge) ErrorStatusCode() int {
 	return http.StatusRequestEntityTooLarge
 }
 
+// ErrEndpointResponseTooLarge rejects an upstream JSON-RPC response longer
+// than network.maxResponseBytes (counted after gzip decompression). Reading
+// stops as soon as the limit is crossed. Deliberately distinct from
+// ErrEndpointRequestTooLarge so it neither retries other upstreams nor feeds
+// eth_getLogs splitting/merging.
+type ErrEndpointResponseTooLarge struct{ BaseError }
+
+const ErrCodeEndpointResponseTooLarge ErrorCode = "ErrEndpointResponseTooLarge"
+
+var NewErrEndpointResponseTooLarge = func(maxBytes int64) error {
+	return &ErrEndpointResponseTooLarge{
+		BaseError{
+			Code:    ErrCodeEndpointResponseTooLarge,
+			Message: fmt.Sprintf("upstream response exceeds the limit of %d bytes (maxResponseBytes)", maxBytes),
+			Details: map[string]interface{}{
+				"maxResponseBytes":       maxBytes,
+				"retryableTowardNetwork": false,
+			},
+		},
+	}
+}
+
+func (e *ErrEndpointResponseTooLarge) ErrorStatusCode() int {
+	return http.StatusRequestEntityTooLarge
+}
+
 type ErrInvalidUrlPath struct{ BaseError }
 
 const ErrCodeInvalidUrlPath ErrorCode = "ErrInvalidUrlPath"
@@ -2909,6 +2935,7 @@ func IsRetryableTowardsUpstream(err error) bool {
 		// Request too-large -> No Retry
 		ErrCodeEndpointUnauthorized,
 		ErrCodeEndpointRequestTooLarge,
+		ErrCodeEndpointResponseTooLarge,
 
 		// Validation failures should NOT be retried on the SAME upstream,
 		// but the error itself is retryable by the network (so we can try another upstream).
@@ -2950,6 +2977,7 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedAddresses,
 		ErrCodeGetLogsExceededMaxAllowedTopics,
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
+		ErrCodeEndpointResponseTooLarge,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
 	))

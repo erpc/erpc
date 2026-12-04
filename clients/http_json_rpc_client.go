@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -572,7 +573,8 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 	requests map[interface{}]*batchRequest,
 	resp *http.Response,
 ) {
-	bodyBytes, cleanup, err := c.readResponseBody(reqCtx, cancelReq, resp, int(resp.ContentLength))
+	batchMaxBytes := batchMaxResponseBytes(requests)
+	bodyBytes, cleanup, err := c.readResponseBody(reqCtx, cancelReq, resp, int(resp.ContentLength), batchMaxBytes)
 	if err != nil {
 		if errors.Is(err, errBodyReadIdleTimeout) || errors.Is(context.Cause(reqCtx), errBodyReadIdleTimeout) {
 			err = common.NewErrEndpointRequestTimeout(time.Since(reqStartTime), errBodyReadIdleTimeout)
@@ -637,6 +639,7 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		}
 		for _, elemNode := range arrNodes {
 			var id interface{}
+			rawElem, _ := elemNode.Raw()
 			jrResp, err := getJsonRpcResponseFromNode(elemNode)
 			if jrResp != nil {
 				id = jrResp.ID()
@@ -644,6 +647,14 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			if id == nil {
 				c.logger.Warn().Msgf("unexpected response received without ID: %s", bodyStr)
 			} else if req, ok := requests[id]; ok {
+				if reqMax := maxResponseBytesForRequest(req.request); reqMax > 0 && int64(len(rawElem)) > reqMax {
+					if jrResp != nil {
+						jrResp.Free()
+					}
+					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+					delete(requests, id)
+					continue
+				}
 				nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
 				if err != nil {
 					// Defensive: although err is from getJsonRpcResponseFromNode, release nr just in case
@@ -841,6 +852,13 @@ func (c *GenericHttpJsonRpcClient) sendSingleRequest(ctx context.Context, req *c
 	// DO NOT close resp.Body here - it will be closed by NormalizedResponse after reading
 
 	var bodyReader io.ReadCloser = newIdleTimeoutReadCloser(resp.Body, c.bodyIdleTimeout, reqCtx, cancelReq)
+	maxBytes := maxResponseBytesForRequest(req)
+	if maxBytes > 0 && resp.Header.Get("Content-Encoding") == "" && resp.ContentLength > maxBytes {
+		_ = bodyReader.Close()
+		tooLargeErr := common.NewErrEndpointResponseTooLarge(maxBytes)
+		common.SetTraceSpanError(span, tooLargeErr)
+		return nil, tooLargeErr
+	}
 	if resp.Header.Get("Content-Encoding") == "gzip" {
 		gzReader, err := c.gzipPool.GetReset(bodyReader)
 		if err != nil {
@@ -855,13 +873,29 @@ func (c *GenericHttpJsonRpcClient) sendSingleRequest(ctx context.Context, req *c
 		// The wrapper closes bodyReader too (closing resp.Body and cancelling reqCtx); gzip.Reader.Close does not.
 		bodyReader = c.gzipPool.WrapGzipReader(gzReader, bodyReader)
 	}
+	var limiter *limitedResponseReadCloser
+	if maxBytes > 0 {
+		limiter = &limitedResponseReadCloser{rc: bodyReader, maxBytes: maxBytes}
+		bodyReader = limiter
+	}
+
+	expectedSize := int(resp.ContentLength)
+	if maxBytes > 0 && int64(expectedSize) > maxBytes {
+		expectedSize = int(maxBytes)
+	}
 
 	nr := common.NewNormalizedResponse().
 		WithRequest(req).
 		WithBody(bodyReader).
-		WithExpectedSize(int(resp.ContentLength))
+		WithExpectedSize(expectedSize)
 
 	err = c.normalizeJsonRpcError(resp, nr)
+	if limiter != nil && limiter.exceeded {
+		nr.Release()
+		tooLargeErr := common.NewErrEndpointResponseTooLarge(maxBytes)
+		common.SetTraceSpanError(span, tooLargeErr)
+		return nil, tooLargeErr
+	}
 	if errors.Is(context.Cause(reqCtx), errBodyReadIdleTimeout) {
 		nr.Release()
 		timeoutErr := common.NewErrEndpointRequestTimeout(time.Since(reqStartTime), errBodyReadIdleTimeout)
@@ -952,10 +986,15 @@ func (c *GenericHttpJsonRpcClient) readResponseBody(
 	cancelReq context.CancelCauseFunc,
 	resp *http.Response,
 	expectedSize int,
+	maxBytes int64,
 ) ([]byte, func(), error) {
 	bodyReader := newIdleTimeoutReadCloser(resp.Body, c.bodyIdleTimeout, reqCtx, cancelReq)
 	var reader io.ReadCloser = bodyReader
 	defer bodyReader.Close()
+
+	if maxBytes > 0 && resp.Header.Get("Content-Encoding") == "" && resp.ContentLength > maxBytes {
+		return nil, nil, common.NewErrEndpointResponseTooLarge(maxBytes)
+	}
 
 	// Check if response is gzipped
 	if resp.Header.Get("Content-Encoding") == "gzip" {
@@ -970,7 +1009,77 @@ func (c *GenericHttpJsonRpcClient) readResponseBody(
 		reader = gr
 	}
 
+	if maxBytes > 0 {
+		reader = &limitedResponseReadCloser{rc: reader, maxBytes: maxBytes}
+		if int64(expectedSize) > maxBytes {
+			expectedSize = int(maxBytes)
+		}
+	}
+
 	return util.ReadAll(reader, expectedSize)
+}
+
+func maxResponseBytesForRequest(req *common.NormalizedRequest) int64 {
+	if req == nil {
+		return 0
+	}
+	nw := req.Network()
+	if nw == nil {
+		return 0
+	}
+	return nw.Config().MaxResponseBytesLimit()
+}
+
+// batchMaxResponseBytes returns the combined decompressed byte cap for a batch
+// response when every request in the batch carries a cap, or 0 if any request
+// is uncapped.
+func batchMaxResponseBytes(requests map[interface{}]*batchRequest) int64 {
+	if len(requests) == 0 {
+		return 0
+	}
+	var total int64
+	for _, br := range requests {
+		capBytes := maxResponseBytesForRequest(br.request)
+		if capBytes <= 0 {
+			return 0
+		}
+		if capBytes > math.MaxInt64-total {
+			return 0
+		}
+		total += capBytes
+	}
+	return total
+}
+
+// limitedResponseReadCloser aborts reading once more than maxBytes have been
+// consumed (counted after gzip decompression) so an oversized upstream body
+// cannot exhaust memory.
+type limitedResponseReadCloser struct {
+	rc       io.ReadCloser
+	maxBytes int64
+	read     int64
+	exceeded bool
+}
+
+func (l *limitedResponseReadCloser) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, common.NewErrEndpointResponseTooLarge(l.maxBytes)
+	}
+	rem := l.maxBytes - l.read + 1
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.rc.Read(p)
+	l.read += int64(n)
+	if l.read > l.maxBytes {
+		l.exceeded = true
+		return n, common.NewErrEndpointResponseTooLarge(l.maxBytes)
+	}
+	return n, err
+}
+
+func (l *limitedResponseReadCloser) Close() error {
+	return l.rc.Close()
 }
 
 func (c *GenericHttpJsonRpcClient) normalizeJsonRpcError(r *http.Response, nr *common.NormalizedResponse) error {

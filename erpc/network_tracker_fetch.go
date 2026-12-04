@@ -66,7 +66,7 @@ func (n *Network) SweepUpstreams(ctx context.Context, req *common.NormalizedRequ
 				if checked && !resp.IsResultEmptyish(ctx) {
 					shared = resp
 				}
-				mlx.Close(ctx, shared, nil)
+				n.closeMultiplexer(ctx, mlx, shared, nil)
 				n.cleanupMultiplexer(mlx)
 			}()
 		}

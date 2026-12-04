@@ -867,6 +867,7 @@ export interface NetworkDefaults {
     cacheKeySuffix?: string;
     failover?: FailoverConfig;
     maxClientBatchSize?: number;
+    maxResponseBytes?: number;
 }
 /**
  * FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -1779,6 +1780,7 @@ export interface NetworkConfig {
      * eRPC itself sends to an upstream.
      */
     maxClientBatchSize?: number;
+    maxResponseBytes?: number;
 }
 /**
  * StaticResponseConfig declares a canned JSON-RPC response for a specific
