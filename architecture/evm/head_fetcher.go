@@ -29,7 +29,11 @@ const fetchRetries = 3
 type headFetcher struct {
 	// sights are the first local sights of the newest numbers, ascending.
 	sights []headSight
-	ups    map[string]*fetchVoter
+	// far is the first sight of the highest number seen more than the
+	// window above the pins (sawFar): no sight of the lane's chain, yet
+	// the vote a catch-up answers (staleVoters).
+	far headSight
+	ups map[string]*fetchVoter
 	// taken is, per voter, the At of the last answer the fetcher took
 	// from it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
@@ -60,12 +64,12 @@ type headFetcher struct {
 	// early once it answered below target; earlyAt the evidence time of
 	// the slot's last fetch that answered below target, which bounds the
 	// block's arrival from below (saw); aimed: the slot's first fetch is
-	// a probe whose answer moves the aim; again: the next fetch repeats
-	// one another fetch met (joined).
-	out, probe          *fetchAsk
-	aimed, early, again bool
-	earlyAt             time.Time
-	lastAsk, lastDone   time.Time
+	// a probe whose answer moves the aim; again: the loop fetch another
+	// fetch met (joined), which the next fetch repeats.
+	out, probe, again *fetchAsk
+	aimed, early      bool
+	earlyAt           time.Time
+	lastAsk, lastDone time.Time
 	// turns are the slot's due turns not sent yet (newSlot): a rung goes
 	// at its time, before the probe; one with no time (the probe's own, a
 	// laggard's) votes at target's sight, as does an unsent rung (vote).
@@ -90,15 +94,14 @@ type headFetcher struct {
 	// its fetch goes within a block of that, whatever back-off a halt left.
 	ahead   uint64
 	aheadAt time.Time
-	// edge is the fetches out when the first read after an idle 2 W came,
-	// and those sent for it (LatestRead): the first answer above the view
-	// sets edgeTo, the number it brought, and the edge ends once the view
-	// reaches it, or at edgeBy, W after the answer; once each answered
-	// with none above the view, edgeDone ends it at the next run.
-	edge     []*fetchAsk
-	edgeTo   uint64
-	edgeBy   time.Time
-	edgeDone bool
+	// edge is the fetches the idle edge sent or found out (runEdge),
+	// answered ones kept: the edge asks each voter once. The first answer
+	// above the view the read came to sets edgeTo, the number it brought,
+	// and the edge ends once the view reaches it, or at edgeBy, W after
+	// the answer (edgeOver).
+	edge   []*fetchAsk
+	edgeTo uint64
+	edgeBy time.Time
 	// nextAt is when the tracker must run the fetcher again.
 	nextAt time.Time
 	// seq names the fetcher's generation: an answer from before a reset
@@ -202,11 +205,17 @@ func (c *headFetcher) cacheFed() bool {
 	return c.cachedTo > 0 && c.cachedTo+1 >= c.top()
 }
 
-// rewind drops the sights above number, the view's head after the pins
-// moved down (a rewind, a chain restarted lower): the blocks above it are
-// not the chain's, and left as the top, every fetch answered below the
-// target until the chain climbed past them. The phases start over.
-func (c *headFetcher) rewind(number uint64) {
+// rewindFetcher drops the fetcher's sights above number (apply): the
+// view's head after the pins moved down (a rewind, a chain restarted
+// lower), or the window above it at the first pins, over a voter's head
+// far ahead sighted before any (§19 U12). The blocks above it are not the
+// chain's, and left as the top, every fetch answered below the target
+// until the chain climbed past them. The phases start over, and the
+// marks of blocks above it go: a read's (ReadAhead), whose by-number
+// fetch asked a block the chain had not, and a trigger's (prove), which
+// held off the new block of its number.
+func (t *ChainTracker) rewindFetcher(number uint64) {
+	c := &t.fetcher
 	if c.top() <= number {
 		return
 	}
@@ -215,6 +224,10 @@ func (c *headFetcher) rewind(number uint64) {
 	if n := len(c.sights); n > 0 {
 		c.phases = []headSight{c.sights[n-1]}
 	}
+	c.ahead, c.aheadAt = 0, time.Time{}
+	c.proven, c.provenBy, c.provenHeld, c.provedFor = 0, "", false, 0
+	t.readAhead.Store(0)
+	t.readAheadAt.Store(0)
 }
 
 // top is the highest number sighted, 0 before any.
@@ -225,15 +238,28 @@ func (c *headFetcher) top() uint64 {
 	return c.sights[len(c.sights)-1].number
 }
 
-// sightOf is when number was first sighted; zero when it is not among the
-// recent sights.
+// sightOf is when number was first sighted, far ahead or not; zero when
+// it is not among the recent sights.
 func (c *headFetcher) sightOf(number uint64) time.Time {
 	for _, s := range c.sights {
 		if s.number == number {
 			return s.at
 		}
 	}
+	if c.far.number == number {
+		return c.far.at
+	}
 	return time.Time{}
+}
+
+// sawFar records the first sight of number at at, more than the window
+// above the pins (handleHeader): kept apart from the sights, it bounds no
+// block of the lane's chain, but a catch-up of the voters on the pins
+// goes once per such vote (staleVoters).
+func (c *headFetcher) sawFar(number uint64, at time.Time) {
+	if number > c.far.number {
+		c.far = headSight{number: number, at: at}
+	}
 }
 
 // voter is id's record, made on first use.
@@ -467,9 +493,9 @@ func (t *ChainTracker) HeadDemanded() bool {
 func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 
 // runFetcher runs after every batch (spec §6.8): it ends a served idle
-// edge, sends the fetches a stuck view needs (catch_up, guarantee,
-// holder), the idle edge's and the cold one, and else runs the slot loop
-// while the lane has demand.
+// edge, runs one still waiting (runEdge), sends the fetches a stuck view
+// needs (catch_up, guarantee, holder) and the cold one, and else runs the
+// slot loop while the lane has demand.
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -479,7 +505,7 @@ func (t *ChainTracker) runFetcher() {
 	// hedged only when another message came, up to the Ask's timeout.
 	defer func() {
 		for _, f := range append([]*fetchAsk{c.fix, c.out}, c.edge...) {
-			if f == nil {
+			if f == nil || f.done {
 				continue
 			}
 			if at := f.sent.Add(c.hedgeAfter(f.id, bt)); at.After(now) {
@@ -488,17 +514,10 @@ func (t *ChainTracker) runFetcher() {
 		}
 	}()
 	edge := t.edge.Load()
-	if edge != nil && c.edgeTo > 0 {
-		if h := t.state.Load().viewHead(); h != nil && h.number >= c.edgeTo || !now.Before(c.edgeBy) {
-			c.edgeDone = true
-		}
+	if edge != nil && t.edgeOver(edge, now) {
+		t.endEdge()
+		edge = nil
 	}
-	if edge != nil && c.edgeDone {
-		close(*edge)
-		t.edge.Store(nil)
-		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
-	}
-	waiting := edge != nil && c.edgeTo == 0
 	c.nextAt = time.Time{}
 	pace, demanded := t.headDemand(now)
 	if !demanded && edge == nil {
@@ -507,14 +526,9 @@ func (t *ChainTracker) runFetcher() {
 	}
 	cands := t.fetchCandidates()
 	t.sendTurns(&c.held, cands, now, "vote")
-	if waiting && len(c.edge) == 0 {
-		// A fetch already out (the paced loop's, a fix, a vote) brings a
-		// head as soon as one the edge would send.
-		for _, v := range c.ups {
-			if v.out != nil {
-				c.edge = append(c.edge, v.out)
-			}
-		}
+	if edge != nil && c.edgeTo == 0 {
+		t.runEdge(cands, now, bt)
+		return
 	}
 	if c.fix != nil && !c.fix.hedged {
 		if now.Before(c.fix.sent.Add(c.hedgeAfter(c.fix.id, bt))) {
@@ -522,38 +536,18 @@ func (t *ChainTracker) runFetcher() {
 		}
 		c.fix.hedged = true
 	}
-	if waiting && slices.ContainsFunc(c.edge, func(f *fetchAsk) bool { return now.Before(f.sent.Add(c.hedgeAfter(f.id, bt))) }) {
-		return
-	}
 	free := c.byScore(cands)
-	if t.fixUp(free, now, waiting) {
+	if t.fixUp(free, now) != nil {
 		return
 	}
-	if waiting || len(c.sights) == 0 {
+	if len(c.sights) == 0 {
 		if len(free) == 0 {
-			// A hedged edge fetch is still the edge's answer: with every
-			// voter busy, the edge stays until one answers.
-			if waiting && len(c.edge) == 0 {
-				c.edgeDone = true
-				c.nextAt = now
-			}
+			// Every voter busy or backing off: with no fetch out, nothing
+			// else runs the fetcher once a backoff ends.
+			c.wake(now.Add(max(bt/4, c.bestRTT(cands))))
 			return
 		}
-		kind := "cold"
-		if waiting {
-			kind = "edge"
-		}
-		c.fix = t.fire(free[0].id, now, kind)
-		if waiting && c.fix != nil {
-			// After an idle 2 W the answer jumps over blocks the pins
-			// lack: q answers link it in one round trip (spec §6.8).
-			c.edge = append(c.edge, c.fix)
-			for _, cand := range free[1:min(len(free), max(t.voters.Need, 1))] {
-				if f := t.fire(cand.id, now, "edge"); f != nil {
-					c.edge = append(c.edge, f)
-				}
-			}
-		}
+		c.fix = t.fire(free[0].id, now, "cold")
 		return
 	}
 	if target := c.top() + 1; target != c.target || !c.planned {
@@ -565,10 +559,101 @@ func (t *ChainTracker) runFetcher() {
 	}
 }
 
+// edgeOver reports whether idle edge e is served: the view reached the
+// head an edge fetch brought (edgeTo), or W passed since that answer;
+// with none brought, the view moved past the head the read came to, or a
+// fetch answered and each other one passed its hedge time, hedged.
+func (t *ChainTracker) edgeOver(e *idleEdge, now time.Time) bool {
+	c := &t.fetcher
+	view := t.state.Load().viewHead()
+	if c.edgeTo > 0 {
+		return view != nil && view.number >= c.edgeTo || !now.Before(c.edgeBy)
+	}
+	if view != nil && view.number > e.from {
+		return true
+	}
+	heard := false
+	for _, f := range c.edge {
+		switch {
+		case f.done:
+			heard = true
+		case !f.hedged:
+			return false
+		}
+	}
+	return heard
+}
+
+// endEdge ends the idle edge: its reads take the view.
+func (t *ChainTracker) endEdge() {
+	c := &t.fetcher
+	if e := t.edge.Swap(nil); e != nil {
+		close(e.done)
+	}
+	c.edge, c.edgeTo, c.edgeBy = nil, 0, time.Time{}
+}
+
+// runEdge runs the idle edge until an answer above the view it came to
+// (spec §6.8). A fetch already out (the paced loop's, a fix, a vote)
+// brings a head as soon as one the edge would send: it waits on those.
+// With none, it sends the fixes a stuck view needs (fixUp), else fetches
+// q voters' heads: after an idle 2 W the answer jumps over blocks the
+// pins lack, and q answers link it in one round trip. Each fetch
+// unanswered past its hedge time is hedged once, to a voter the edge has
+// not asked: hedged to any free voter, each answer of the same head sent
+// the next at once, one fetch per round trip while another voter hung.
+func (t *ChainTracker) runEdge(cands []fetchCandidate, now time.Time, bt time.Duration) {
+	c := &t.fetcher
+	if len(c.edge) == 0 {
+		for _, v := range c.ups {
+			if v.out != nil {
+				c.edge = append(c.edge, v.out)
+			}
+		}
+	}
+	free := slices.DeleteFunc(c.byScore(cands), func(cand fetchCandidate) bool {
+		return slices.ContainsFunc(c.edge, func(f *fetchAsk) bool { return f.id == cand.id })
+	})
+	if len(c.edge) == 0 {
+		if sent := t.fixUp(free, now); sent != nil {
+			c.edge = sent
+			return
+		}
+		for _, cand := range free[:min(len(free), max(t.voters.Need, 1))] {
+			if f := t.fire(cand.id, now, "edge"); f != nil {
+				c.edge = append(c.edge, f)
+			}
+		}
+		if len(c.edge) == 0 {
+			// No voter to ask: the reads take the view.
+			t.endEdge()
+			return
+		}
+		c.fix = c.edge[0]
+		return
+	}
+	for _, f := range c.edge {
+		if f.done || f.hedged || now.Before(f.sent.Add(c.hedgeAfter(f.id, bt))) {
+			continue
+		}
+		f.hedged = true
+		var h *fetchAsk
+		for h == nil && len(free) > 0 {
+			h, free = t.fire(free[0].id, now, "edge"), free[1:]
+		}
+		if h == nil {
+			// Nothing to hedge to: edgeOver decides on the next run.
+			c.wake(now)
+			continue
+		}
+		c.edge = append(c.edge, h)
+	}
+}
+
 // fixUp sends the fetches a view stuck below its votes needs (spec §6.8
 // catch-up, guarantee, holder), all at once: each answer moves one vote.
-// While the idle edge waits, they are its fetches.
-func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool) bool {
+// sent: those it sent, the first now c.fix; nil for none.
+func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time) (sent []*fetchAsk) {
 	c := &t.fetcher
 	for _, fix := range []struct {
 		kind string
@@ -578,19 +663,16 @@ func (t *ChainTracker) fixUp(free []fetchCandidate, now time.Time, waiting bool)
 			continue
 		}
 		if c.fix = t.fire(fix.ids[0].id, now, fix.kind); c.fix != nil {
-			sent := []*fetchAsk{c.fix}
+			sent = []*fetchAsk{c.fix}
 			for _, cand := range fix.ids[1:] {
 				if f := t.fire(cand.id, now, fix.kind); f != nil {
 					sent = append(sent, f)
 				}
 			}
-			if waiting {
-				c.edge = append(c.edge, sent...)
-			}
-			return true
+			return sent
 		}
 	}
-	return false
+	return nil
 }
 
 // newSlot lays the slot of target, the block after the top sight (spec
@@ -636,7 +718,7 @@ func (t *ChainTracker) newSlot(cands []fetchCandidate, target uint64, now time.T
 		t.vote(cands, now, bt)
 	}
 	c.target, c.planned, c.tries, c.misses, c.dueTo, c.turns = target, true, 0, 0, "", nil
-	c.out, c.probe, c.aimed, c.early, c.again, c.earlyAt = nil, nil, false, false, false, time.Time{}
+	c.out, c.probe, c.again, c.aimed, c.early, c.earlyAt = nil, nil, nil, false, false, time.Time{}
 	// The probe's voter is ranked with the voters whose fetch is out: the
 	// sight that lays the slot is often the fastest voter's own answer,
 	// whose fetch ends just after its observation. Ranked without it, a
@@ -865,12 +947,12 @@ func (t *ChainTracker) trigger(cands []fetchCandidate, now time.Time) bool {
 // voter by score; then the next slot, backing off ×2 up to W. A fast
 // chain or paced demand retries nothing: its next fetch is a period or a
 // slot on. A fetch unanswered past its hedge time sends the next now.
-// While a read waits for target (ReadAhead) the slot's first fetch asks
-// the read's block by number, at its time, and at most a block after the
-// read raised the mark when no fetch went since: sent at once, before the
-// block existed, it answered null and its retries came on top (P23: 1.36
-// head fetches per block, P23-slow 4.5; main's shared early fetch, at the
-// predicted sight, 0.97 and 1.03).
+// While a read waits for target (ReadAhead) the first fetch of a slot that
+// retries asks the read's block by number, at its time, and at most a
+// block after the read raised the mark when no fetch went since: sent at
+// once, before the block existed, it answered null and its retries came
+// on top (P23: 1.36 head fetches per block, P23-slow 4.5; main's shared
+// early fetch, at the predicted sight, 0.97 and 1.03).
 func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.fetcher
 	if c.out != nil {
@@ -912,21 +994,33 @@ func (t *ChainTracker) loop(cands []fetchCandidate, now time.Time, bt, pace time
 		id = free[c.tries%len(free)].id
 	}
 	var f *fetchAsk
-	if c.ahead >= c.target && c.tries == 0 {
+	switch r := c.again; {
+	case r != nil && r.number > 0:
+		f = t.fireBlock(id, r.kind, r.number, now)
+	case r != nil:
+		f = t.fire(id, now, r.kind)
+	case c.ahead >= c.target && c.tries == 0 && c.retries(cands, bt, pace):
 		// The read's own block, once a slot: a node that reached it
 		// answers it at once, where fetching the blocks between took a
 		// slot each; the retries read the tag, which moves an unbound
-		// counter too.
+		// counter too. A slot with no retries reads the tag: by number
+		// alone, it never sighted the blocks below the read's.
 		f = t.fireBlock(id, "ahead", c.ahead, now)
-	} else {
+	default:
 		f = t.fire(id, now, kind)
 	}
 	if f == nil {
 		c.wake(now.Add(bt))
 		return
 	}
-	f.again, c.again = c.again, false
-	if kind == "probe" && c.aimed && f.ofTarget() {
+	if r := c.again; r != nil {
+		// The repeat of a joined fetch keeps its kind and its role: a
+		// proof's repeat is no early probe that moves the aim.
+		f.again, c.again = true, nil
+		if c.probe == r {
+			c.probe = f
+		}
+	} else if kind == "probe" && c.aimed && f.ofTarget() {
 		c.probe = f
 	}
 	c.out, c.tries, c.lastAsk, c.dueAt = f, c.tries+1, now, time.Time{}
@@ -951,7 +1045,7 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 		return
 	}
 	win := c.window(cands, bt)
-	if pace == 0 && !c.cacheFed() && c.tries <= fetchRetries && c.misses <= 1 {
+	if c.retries(cands, bt, pace) && c.tries <= fetchRetries {
 		if at := c.lastDone.Add(max(2*rtt, win/7) << max(c.tries-1, 0)); !at.After(c.slotAt.Add(win)) {
 			c.dueAt = at
 			return
@@ -970,6 +1064,13 @@ func (t *ChainTracker) next(cands []fetchCandidate, now time.Time, bt, pace time
 			c.dueAt = at
 		}
 	}
+}
+
+// retries reports whether a slot fetch that answers below target is
+// retried within the slot (next): never on a fast chain, under paced
+// demand, on a cache-fed lane, or after a missed slot.
+func (c *headFetcher) retries(cands []fetchCandidate, bt, pace time.Duration) bool {
+	return !c.fast(cands, bt) && pace == 0 && !c.cacheFed() && c.misses <= 1
 }
 
 // fire sends the fetcher's fetch of kind to voter id: a hash Ask newer
@@ -1036,18 +1137,12 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 		}
 	}
 	sh, ok := a.Header.(SourceHeader)
-	if i := slices.Index(c.edge, f); i >= 0 {
+	if e := t.edge.Load(); e != nil && c.edgeTo == 0 && a.Err == nil && ok && sh.h != nil && sh.h.number > e.from && slices.Contains(c.edge, f) {
 		// The edge waits for the view to reach what a fetch of it brought:
 		// a jump over blocks the pins lack reaches it only once linked.
-		// One that failed or brought nothing new leaves it to the others.
-		c.edge = slices.Delete(c.edge, i, i+1)
-		if h := t.state.Load().viewHead(); a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) {
-			if c.edgeTo == 0 {
-				c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
-			}
-		} else if len(c.edge) == 0 && c.edgeTo == 0 {
-			c.edgeDone = true
-		}
+		// Taken against the view the read came to, not the view now: the
+		// fetch's header can move the view before its answer comes.
+		c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
 	}
 	if a.Err == nil && ok && sh.h != nil && !a.At.IsZero() && f.number == 0 {
 		c.answered(f.id, sh.h.number, a.At)
@@ -1061,7 +1156,7 @@ func (t *ChainTracker) fetchAnswered(seq uint64, f *fetchAsk, a common.HeadAnswe
 	case sh.h.number > f.top:
 		outcome = "new"
 	case a.Outcome != common.AskFetched && loop && current && !f.again:
-		c.dueAt, c.dueTo, c.again, c.tries = now, f.id, true, c.tries-1
+		c.dueAt, c.dueTo, c.again, c.tries = now, f.id, f, c.tries-1
 		t.countFetch(f, a, "early")
 		return
 	case !current:
@@ -1217,25 +1312,37 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Swap(now.UnixNano())
 	edge := t.edge.Load()
+	view := t.state.Load().viewHead()
 	if edge == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
 		if pace, ok := t.demand(); !ok || pace > 0 {
-			ch := make(chan struct{})
-			if t.edge.CompareAndSwap(nil, &ch) {
+			e := &idleEdge{done: make(chan struct{})}
+			if view != nil {
+				e.from = view.number
+			}
+			if t.edge.CompareAndSwap(nil, e) {
 				t.mb.put(trackerMsg{kind: msgTick})
 			}
 			edge = t.edge.Load()
 		}
 	}
-	if number || edge == nil || t.state.Load().viewHead() == nil {
+	if number || edge == nil || view == nil {
 		return
 	}
 	w := time.NewTimer(t.W())
 	defer w.Stop()
 	select {
-	case <-*edge:
+	case <-edge.done:
 	case <-ctx.Done():
 	case <-w.C:
 	}
+}
+
+// idleEdge is the idle edge's wait (LatestRead): done is closed once it
+// ends (endEdge); from is the view's head number as the read came, 0 for
+// none.
+type idleEdge struct {
+	done chan struct{}
+	from uint64
 }
 
 // MarkRead marks a read that needs the lane's view to move, a lane tap's

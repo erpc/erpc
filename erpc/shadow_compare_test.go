@@ -152,30 +152,38 @@ func (h *shadowCmpHits) last() string {
 }
 
 // shadowCmpMock answers every `method` call to `host` with `reply` (a JSON-RPC
-// envelope) and records the request bodies. The mock is built whole before it
-// is registered: gock.New registers first, and its Persist then writes a field
-// the running state pollers' requests read.
+// envelope) and records the request bodies.
 func shadowCmpMock(host, method, reply string) *shadowCmpHits {
 	h := &shadowCmpHits{}
+	gockWhole("http://"+host, func(req *gock.Request) {
+		req.Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != host {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, `"`+method+`"`) {
+					return false
+				}
+				h.mu.Lock()
+				h.bodies = append(h.bodies, body)
+				h.mu.Unlock()
+				return true
+			}).
+			Reply(200).JSON([]byte(reply))
+	})
+	return h
+}
+
+// gockWhole registers the mock that build sets up on a request to uri once
+// build returns: gock.New registers first, and its Persist and Filter then
+// write fields that a running network's requests read.
+func gockWhole(uri string, build func(*gock.Request)) {
+	gock.Intercept()
 	req, res := gock.NewRequest(), gock.NewResponse()
 	mock := gock.NewMock(req, res)
-	req.URL("http://" + host).Post("").Persist().
-		Filter(func(r *http.Request) bool {
-			if r.URL.Host != host {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			if !strings.Contains(body, `"`+method+`"`) {
-				return false
-			}
-			h.mu.Lock()
-			h.bodies = append(h.bodies, body)
-			h.mu.Unlock()
-			return true
-		})
-	res.Status(200).JSON([]byte(reply))
+	build(req.URL(uri))
 	gock.Register(mock)
-	return h
 }
 
 // shadowCmpCount sums the counter series of c whose labels include every pair in match.

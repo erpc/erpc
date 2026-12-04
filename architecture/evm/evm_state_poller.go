@@ -159,14 +159,12 @@ type EvmStatePoller struct {
 	// chainIdRecheck is the pending eth_chainId check of a chain-identity
 	// cordon, nil while none; chainIdRecheckUnwatch stops watching appCtx
 	// for it; chainIdMatches counts its matching checks in a row.
-	// chainIdCordonReason is the cordon's reason; chainIdLifting: the
-	// lift's head read runs (headsGated).
+	// chainIdCordonReason is the cordon's reason.
 	chainIdRecheckMu      sync.Mutex
 	chainIdRecheck        *time.Timer
 	chainIdRecheckUnwatch func() bool
 	chainIdMatches        int
 	chainIdCordonReason   atomic.Value // string
-	chainIdLifting        atomic.Bool
 	cordonHooksMu         sync.Mutex
 	cordonHooks           []func()
 
@@ -629,6 +627,8 @@ func (e *EvmStatePoller) headBenched() bool {
 // guarded by headAsk.mu; header and err are final once done is closed.
 type headFetch struct {
 	sent time.Time
+	// recv: when its answer came; set by the fetch before it ends.
+	recv time.Time
 	done chan struct{}
 	// fork: a fork Ask started it, so its header goes to intake as
 	// HeaderForkPolled; set before it starts, never after.
@@ -804,7 +804,7 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		if err == nil {
 			sh = SourceHeader{ch}
 		}
-		if !e.observe(bound, sh, err, kind, sent) {
+		if !e.observe(bound, sh, err, kind, sent, time.Now()) {
 			return nil
 		}
 		if e.tracker != nil && e.latestBlockShared.GetValue() >= int64(ch.number) {
@@ -816,6 +816,9 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 
 // errHeldNotFound: a held fetch's node answered no block for the number.
 var errHeldNotFound = errors.New("node answered no block")
+
+// errNoAnswer: the upstream gave no JSON-RPC answer and no error.
+var errNoAnswer = errors.New("upstream gave no answer")
 
 // FetchHeld fetches block number from the upstream for the head fetcher:
 // a by-hash answer's proven block (spec §6.4, §6.8 trigger), or the
@@ -842,7 +845,7 @@ func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.He
 		a.Err = errHeldNotFound
 	case uint64(b.number) != number:
 		a.Err = fmt.Errorf("node answered block %d for number %d", b.number, number)
-	case e.observe(bound, b.header, b.malformed, HeaderHeld, sent):
+	case e.observe(bound, b.header, b.malformed, HeaderHeld, sent, time.Now()):
 		a.Header = b.header
 	}
 	a.Block = e.LatestBlock()
@@ -1042,7 +1045,7 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 	sh, late := takeUnbound(f, src)
 	a.mu.Unlock()
 	if late {
-		e.observe(src, sh, nil, HeaderPolled, f.sent)
+		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
 	}
 	close(f.done)
 	if next != nil {
@@ -1103,6 +1106,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	polled.Inc()
 	bound := e.pollSrc.Load()
 	b, err := e.fetchBlock(ctx, "latest", common.UpstreamPoliciesHeadAsk)
+	f.recv = time.Now()
 	if err != nil || b.number == 0 {
 		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
 			e.logger.Debug().Err(err).Msg("upstream holds no latest block yet in evm state poller")
@@ -1127,19 +1131,31 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	}
 
 	e.answered(&e.latestGiveUp)
-
+	// A fork Ask's fetch is a fork poll (fork is set before the fetch
+	// starts).
+	kind := HeaderPolled
+	if f.fork {
+		kind = HeaderForkPolled
+	}
 	if bound != nil {
-		// Intake checks the header once (spec §13), verifies a major jump
-		// and moves the counter through ObserveHead; the fetch itself must
-		// not move it. The Ask answer carries the header only once it
-		// passed, so no tracker holds a header intake dropped. A fork
-		// Ask's fetch is a fork poll (fork is set before the fetch starts).
 		f.toIntake = true
-		kind := HeaderPolled
-		if f.fork {
-			kind = HeaderForkPolled
-		}
-		if e.observe(bound, b.header, b.malformed, kind, f.sent) {
+	}
+	header, number = e.takeLatest(ctx, bound, b, kind, f.sent, f.recv)
+	return header, number, nil
+}
+
+// takeLatest takes block b, a node's answer to a read of latest sent at
+// sent and received at recv. With an intake bound, b goes to it as kind,
+// a hash vote of this upstream (spec §6.3): intake checks the header once
+// (§13), verifies a major jump and moves the counter through ObserveHead;
+// the read itself must not move it. Else b enters the counter itself, a
+// major move only after a fresh chain-identity check
+// (verifyChainIdOnMajorHeadMove). header: b's header once it passed, so
+// no tracker holds a header intake dropped; number: b's number, 0 when
+// a major move failed its check.
+func (e *EvmStatePoller) takeLatest(ctx context.Context, bound *pollSource, b polledBlock, kind HeaderKind, sent, recv time.Time) (header common.EvmHeader, number int64) {
+	if bound != nil {
+		if e.observe(bound, b.header, b.malformed, kind, sent, recv) {
 			header = b.header
 		}
 		counter := e.latestBlockShared.GetValue()
@@ -1151,13 +1167,10 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 			Int64("blockTimestamp", b.timestamp).
 			Int64("counter", counter).
 			Msg("fetched latest block from upstream for its intake")
-		return header, b.number, nil
+		return header, b.number
 	}
-
-	// A major move must pass a fresh chain-identity check before entering
-	// the shared counter / tracker (see verifyChainIdOnMajorHeadMove).
 	if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", e.latestBlockShared.GetValue(), b.number) {
-		return nil, 0, nil
+		return nil, 0
 	}
 	if b.malformed == nil {
 		header = b.header
@@ -1166,13 +1179,13 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	// Directly update tracker with the correct timestamp for this locally-fetched block
 	// This happens BEFORE the OnValue callback is triggered, ensuring only the fetching node emits the metric
 	e.tracker.SetLatestBlockNumber(e.upstream, b.number, b.timestamp)
-	e.latestBlockShared.TryUpdate(ctx, b.number, f.sent)
+	e.latestBlockShared.TryUpdate(ctx, b.number, sent)
 
 	e.logger.Debug().
 		Int64("blockNumber", b.number).
 		Int64("blockTimestamp", b.timestamp).
 		Msg("fetched latest block from upstream")
-	return header, b.number, nil
+	return header, b.number
 }
 
 // backoffDelay is how long after a fetch's send the next one may start:
@@ -1312,7 +1325,7 @@ func (e *EvmStatePoller) SuggestLatestBlock(blockNumber int64, at time.Time) {
 	// A cross-wired endpoint never moves a counter (spec §5): while its
 	// chain-identity cordon holds, every head it reports is dropped; only
 	// the recheck lifts the cordon.
-	if e.headsGated() {
+	if e.ChainIdCordoned() {
 		return
 	}
 	currentValue := e.latestBlockShared.GetValue()
@@ -1468,9 +1481,10 @@ type PollIntake interface {
 	PushSource(upstreamId string) bool
 }
 
-// observe hands one of the poller's fetch results to intake, received now.
-func (e *EvmStatePoller) observe(src *pollSource, h SourceHeader, malformed error, kind HeaderKind, sent time.Time) bool {
-	return src.intake.Observe(Observation{Upstream: e.upstream.Id(), Header: h, Malformed: malformed, Kind: kind, SentAt: sent, RecvAt: time.Now()})
+// observe hands one of the poller's fetch results to intake: its request
+// was sent at sent and its answer received at recv.
+func (e *EvmStatePoller) observe(src *pollSource, h SourceHeader, malformed error, kind HeaderKind, sent, recv time.Time) bool {
+	return src.intake.Observe(Observation{Upstream: e.upstream.Id(), Header: h, Malformed: malformed, Kind: kind, SentAt: sent, RecvAt: recv})
 }
 
 // BindIntake sends this poller's latest headers to intake. An upstream
@@ -1486,7 +1500,7 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	sh, late := takeUnbound(f, src)
 	a.mu.Unlock()
 	if late {
-		e.observe(src, sh, nil, HeaderPolled, f.sent)
+		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
 	}
 }
 
@@ -1709,7 +1723,7 @@ func (e *EvmStatePoller) majorHeadMoveThreshold() int64 {
 // counter: never while the chain-identity cordon holds, and a major move
 // only after a fresh eth_chainId check.
 func (e *EvmStatePoller) verifyChainIdOnMajorHeadMove(ctx context.Context, tag string, current, polled int64) bool {
-	if e.headsGated() {
+	if e.ChainIdCordoned() {
 		return false
 	}
 	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThreshold() {
@@ -1803,13 +1817,6 @@ func (e *EvmStatePoller) ChainIdCordoned() bool {
 	return reason != ""
 }
 
-// headsGated reports whether the chain-identity cordon drops every head
-// the upstream reports: while it holds, but for its lift's own head read
-// (recheckChainIdCordon), which readers still see cordoned.
-func (e *EvmStatePoller) headsGated() bool {
-	return e.ChainIdCordoned() && !e.chainIdLifting.Load()
-}
-
 func (e *EvmStatePoller) chainIdCordonHeld() bool {
 	if e.tracker == nil {
 		return false
@@ -1822,12 +1829,16 @@ func (e *EvmStatePoller) chainIdCordonHeld() bool {
 // lifts its own; it clears only the availability class, so an operator or
 // punishment cordon stays. A mismatch cordons again if something (an admin
 // uncordon) lifted the cordon meanwhile. Until then it checks every
-// ChainIdCordonRecheck. The cordon gated every head the upstream reported,
-// so the lift reads its head first: it rejoins the ceiling with its head
-// now, not the one from before the cordon (§19 U13: a read inside its
-// claim right after the lift was refused until its next poll). A major
-// head move after the lift still passes verifyChainIdOnMajorHeadMove
-// first, and a mismatch it finds keeps the cordon.
+// ChainIdCordonRecheck. The cordon dropped every head the upstream
+// reported, so the lift reads its head first, still cordoned: it rejoins
+// the ceiling with its head now, not the one from before the cordon (§19
+// U13: a read inside its claim right after the lift was refused until its
+// next poll). A failed read keeps the cordon until the next check. The
+// head goes in once the cordon is lifted and the voter set holds the
+// upstream again: a vote taken while cordoned was dropped, and intake
+// held its header as seen. A major head move still passes
+// verifyChainIdOnMajorHeadMove first, and a mismatch it finds cordons
+// again.
 func (e *EvmStatePoller) recheckChainIdCordon() {
 	if e.appCtx.Err() != nil {
 		return
@@ -1863,28 +1874,37 @@ func (e *EvmStatePoller) recheckChainIdCordon() {
 		e.chainIdRecheckMu.Unlock()
 		return
 	}
+	e.chainIdRecheckMu.Unlock()
+	// Unlocked: the read takes up to askTimeout. A cordoned upstream's
+	// heads start no other recheck meanwhile.
+	ctx, cancel = context.WithTimeout(e.appCtx, askTimeout)
+	defer cancel()
+	sent := time.Now()
+	b, err := e.fetchBlock(ctx, "latest", common.UpstreamPoliciesHeadAsk)
+	recv := time.Now()
+	e.chainIdRecheckMu.Lock()
+	if e.chainIdRecheck == nil {
+		e.chainIdRecheckMu.Unlock()
+		return
+	}
+	if err != nil || b.number == 0 {
+		e.logger.Warn().Err(err).Dur("retryIn", ChainIdCordonRecheck.Load()).
+			Msg("upstream answers for its configured chain again but its head read failed, keeping it cordoned")
+		e.chainIdRecheck.Reset(ChainIdCordonRecheck.Load())
+		e.chainIdRecheckMu.Unlock()
+		return
+	}
 	e.chainIdMatches = 0
 	e.chainIdRecheck = nil
 	e.chainIdRecheckUnwatch()
-	e.chainIdLifting.Store(true)
-	e.chainIdRecheckMu.Unlock()
-	// Unlocked: the head's own identity check may cordon again, which
-	// starts a new recheck. Until the head is in, the voter set and the
-	// ceiling still leave the upstream out, its counter from before the
-	// cordon.
-	e.Ask(e.appCtx, common.HeadNeedHash, 0, time.Now(), common.AskPoll)
-	e.chainIdRecheckMu.Lock()
-	defer e.chainIdRecheckMu.Unlock()
-	e.chainIdLifting.Store(false)
-	if e.chainIdRecheck != nil {
-		return
-	}
 	e.chainIdCordonReason.Store("")
 	if cordoned {
 		common.UncordonClassed(e.upstream, "*", "evm state poller: chain identity re-validated after mismatch", common.CordonClassAvailability)
 		e.logger.Info().Msg("upstream answers for its configured chain again, uncordoned")
 	}
 	e.chainIdCordonChanged()
+	e.chainIdRecheckMu.Unlock()
+	e.takeLatest(ctx, e.pollSrc.Load(), b, HeaderPolled, sent, recv)
 }
 
 func absInt64(v int64) int64 {
@@ -1989,7 +2009,7 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 // SuggestFinalizedBlock reports blockNumber as the upstream's finalized
 // block, its evidence taken at at (a request's send time).
 func (e *EvmStatePoller) SuggestFinalizedBlock(blockNumber int64, at time.Time) {
-	if e.headsGated() {
+	if e.ChainIdCordoned() {
 		return
 	}
 	// Best-effort, non-blocking update to avoid goroutine pile-up
@@ -2566,7 +2586,10 @@ func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies co
 	if err != nil {
 		return polledBlock{}, err
 	}
-	if jrr == nil || jrr.Error != nil {
+	if jrr == nil {
+		return polledBlock{}, errNoAnswer
+	}
+	if jrr.Error != nil {
 		return polledBlock{}, jrr.Error
 	}
 
