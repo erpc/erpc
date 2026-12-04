@@ -809,8 +809,8 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // lane's Firm: celo's held `eth_call`s slept a lack spike's estimate to W
 // while a vendor held the block. A first attempt waits at most a block
 // time, which a holder's usual lag is within; a miss's retry, the
-// request's last, at most W, reading each one's longest hold bound from a
-// full window instead, and waiting for evidence of one without: a retry
+// request's last, at most W, reading each one's held wait only from a
+// full window, and waiting for evidence of one without: a retry
 // at once, or at the next one's held wait, missed too (P21-avax: 4-9
 // follow-ups failed per run, most in a pod's first 10 s). It ends with
 // ctx. The request itself is the probe: no head fetch is sent for it. With
@@ -1061,7 +1061,7 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // block empty or missing (spec §6.4 band sweep), for the first that may
 // hold it now: its evidence reached the block since its miss (reachedHead:
 // its counter, a by-number answer here or a push's hash vote), or, once
-// per upstream, its longest hold bound passed since the block's first
+// per upstream, its held wait from a full window passed since the block's first
 // sight (ChainTracker.HeldAt, surely). It waits at most W from the leg's
 // first miss, or until ctx ends; nil then. Without a span the wait was a
 // gap in a trace between the miss and the retry.

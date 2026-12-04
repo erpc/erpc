@@ -73,22 +73,15 @@ func (v *fetchVoter) current() []holdBound {
 	return v.bounds[start:]
 }
 
-// holdAfter is the longest of v's current hold bounds: false while none
-// of them saw it hold a block, and the voter is no likely holder.
-func (v *fetchVoter) holdAfter() (time.Duration, bool) {
-	var d time.Duration
-	held := false
-	for _, b := range v.current() {
-		d = max(d, b.d)
-		held = held || b.held
-	}
-	return d, held
-}
-
-// heldWait is how long after a block's first sight v most likely holds it
-// (spec §6.4 held): of its current bounds, the shortest held bound at or
-// past its longest lack, else that lack, 0 with neither.
-func (v *fetchVoter) heldWait() time.Duration {
+// heldWait is how long after a block's first sight v holds it (spec §6.4
+// held): of its current bounds, the shortest held bound at or past its
+// longest lack; held is false with none, and the wait is then that lack.
+// Only a lack shows how far the voter trails: a held bound shows it held
+// that block by then, and a later one adds nothing. The longest bound
+// stood in, and a tick or poll that found a block held a second after
+// its sight kept a vendor 300 ms behind out of every thin read for 8
+// bounds (§19 P21-celo: eth_call p50 103 ms against 3 ms).
+func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 	bounds := v.current()
 	var lack time.Duration
 	for _, b := range bounds {
@@ -96,13 +89,13 @@ func (v *fetchVoter) heldWait() time.Duration {
 			lack = max(lack, b.d)
 		}
 	}
-	wait, found := lack, false
+	wait = lack
 	for _, b := range bounds {
-		if b.held && b.d >= lack && (!found || b.d < wait) {
-			wait, found = b.d, true
+		if b.held && b.d >= lack && (!held || b.d < wait) {
+			wait, held = b.d, true
 		}
 	}
-	return wait
+	return wait, held
 }
 
 // answered takes voter id's fetch sent at sent that answered number: a
@@ -150,11 +143,11 @@ func (c *headFetcher) bound(id string, d time.Duration, held bool) {
 }
 
 // holdCredit is what the fetcher published for readers on other
-// goroutines: its recent first sights, how long after a first sight each
-// voter with hold bounds holds the block (holdAfter), and how long a held
-// block's attempt waits for each (heldWait); sure, the holdAfter of each
-// voter whose bounds fill the window. moved is closed when the next
-// publish replaces it, so a held block's wait wakes on new evidence.
+// goroutines: its recent first sights; after, the held wait of each voter
+// seen holding a block (heldWait); wait, every voter's held wait or, not
+// yet seen holding one, its longest lack; sure, the after of each voter
+// whose bounds fill the window. moved is closed when the next publish
+// replaces it, so a held block's wait wakes on new evidence.
 type holdCredit struct {
 	sights            []headSight
 	after, wait, sure map[string]time.Duration
@@ -168,7 +161,7 @@ func (t *ChainTracker) publishCredit() {
 	if p := t.credit.Load(); p != nil && slices.Equal(p.sights, c.sights) && len(p.wait) == len(c.ups) {
 		same, known, full := true, 0, 0
 		for id, v := range c.ups {
-			d, ok := v.holdAfter()
+			d, ok := v.heldWait()
 			if ok {
 				known++
 			}
@@ -177,7 +170,7 @@ func (t *ChainTracker) publishCredit() {
 				full++
 			}
 			wait, voted := p.wait[id]
-			if was, had := p.after[id]; !voted || had != ok || ok && was != d || wait != v.heldWait() ||
+			if _, had := p.after[id]; !voted || had != ok || wait != d ||
 				isSure != (ok && len(v.bounds) == creditFit) || isSure && sure != d {
 				same = false
 				break
@@ -190,8 +183,9 @@ func (t *ChainTracker) publishCredit() {
 	p := &holdCredit{sights: slices.Clone(c.sights), after: make(map[string]time.Duration, len(c.ups)),
 		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
 	for id, v := range c.ups {
-		p.wait[id] = v.heldWait()
-		if d, ok := v.holdAfter(); ok {
+		d, ok := v.heldWait()
+		p.wait[id] = d
+		if ok {
 			p.after[id] = d
 			if len(v.bounds) == creditFit {
 				p.sure[id] = d
@@ -241,8 +235,8 @@ func (t *ChainTracker) CreditMoved() <-chan struct{} {
 
 // HoldsLikely reports whether voter id most likely holds block n at now,
 // for routing a thin Head's reads (spec §6.4 thin): n's first sight was
-// taken at least id's hold wait (holdAfter) before now. False when n is
-// not among the recent sights, or id has no hold bounds.
+// taken at least id's held wait (heldWait) before now. False when n is
+// not among the recent sights, or id was never seen holding a block.
 func (t *ChainTracker) HoldsLikely(id string, n uint64, now time.Time) bool {
 	p := t.credit.Load()
 	for _, s := range p.sightsOf() {
@@ -283,10 +277,9 @@ func (p *holdCredit) holdsLikely(id string, s headSight, now time.Time) bool {
 }
 
 // HeldAt is when voter id holds block n, for a Held request's attempts
-// (spec §6.4 held): n's first sight plus id's held wait, when it most
-// likely holds it; with surely, plus its longest hold bound (holdAfter),
+// (spec §6.4 held): n's first sight plus id's held wait; with surely,
 // read only once its bounds fill the window (holdCredit.sure). False when
-// n is not among the recent sights, or id has no such bound.
+// n is not among the recent sights, or id has no such wait.
 func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
 	p := t.credit.Load()
 	if p == nil {
@@ -295,8 +288,6 @@ func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool
 	after, held := p.after[id]
 	if surely {
 		after, held = p.sure[id]
-	} else {
-		after = p.wait[id]
 	}
 	if !held {
 		return time.Time{}, false

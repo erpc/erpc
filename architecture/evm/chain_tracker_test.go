@@ -938,6 +938,25 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.prove(12, "c")
 			assert.Equal(t, []string{"c:proof"}, out(f))
 		}},
+		{"the held wait is the shortest held bound past the longest lack", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			from := f.sights[len(f.sights)-1].from
+			f.bound("b", 300*time.Millisecond, true)
+			f.bound("b", 2*time.Second, true)
+			c.publishCredit()
+			assert.True(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "a tick that found the block held 2 s on adds nothing (P21-celo)")
+			f.bound("b", 500*time.Millisecond, false)
+			c.publishCredit()
+			assert.False(t, c.HoldsLikely("b", 10, from.Add(400*time.Millisecond)), "seen lacking at 500 ms")
+			at, ok := c.HeldAt("b", 10, false)
+			assert.True(t, ok)
+			assert.Equal(t, from.Add(2*time.Second), at, "the only held bound past the lack")
+			f.bound("b", 600*time.Millisecond, true)
+			c.publishCredit()
+			at, _ = c.HeldAt("b", 10, false)
+			assert.Equal(t, from.Add(600*time.Millisecond), at)
+			_, ok = c.HeldAt("c", 10, false)
+			assert.False(t, ok, "no bound held a block")
+		}},
 		{"a fresh read fetches q voters and ends on the view, its answers or W", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
 			fr := &freshRead{done: make(chan struct{}), from: 10}
