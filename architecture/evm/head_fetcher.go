@@ -200,12 +200,19 @@ func (t *ChainTracker) fetchDue() time.Time {
 	return at
 }
 
-// fetchCandidate is one voter the loop may fetch, its poller, and its
-// explicit statePollerDebounce (0: none).
+// fetchCandidate is one voter the loop may fetch, its poller, its
+// explicit statePollerDebounce (0: none) and its statePollerInterval.
 type fetchCandidate struct {
 	id       string
 	poller   common.EvmStatePoller
 	debounce time.Duration
+	interval time.Duration
+}
+
+// due is when cand's health poll fetches latest unless a fetch meets it:
+// its last fetch of latest, any caller's, plus its interval.
+func (cand fetchCandidate) due() time.Time {
+	return cand.poller.LatestAskAt().Add(cand.interval)
 }
 
 // fetchCandidates are the lane's voters the loop may fetch now, sorted by
@@ -235,6 +242,7 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 			cand := fetchCandidate{id: id, poller: p}
 			if cfg := ups[i].Config(); cfg != nil && cfg.Evm != nil {
 				cand.debounce = cfg.Evm.StatePollerDebounce.Duration()
+				cand.interval = cfg.Evm.StatePollerInterval.Duration()
 			}
 			out = append(out, cand)
 		}
@@ -254,16 +262,27 @@ func (c *headFetcher) eligible(cand fetchCandidate, now time.Time) bool {
 	return cand.debounce <= 0 || !now.Before(cand.poller.LatestAskAt().Add(cand.debounce))
 }
 
-// next is the rotation's next eligible voter of cands; false with none.
+// next is the eligible voter of cands whose health poll falls due first
+// (due), ties in rotation order; false with none. The loop's fetch takes
+// that poll's place, as main's turns did: a fixed rotation visited 7
+// voters every 7 s, and the polls of those polled every 4-6 s fetched
+// beside it (P20-asym-slow: 1.17 poll fetches a block).
 func (c *headFetcher) next(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
+	best, first := -1, time.Time{}
 	for i := range cands {
 		j := (c.rot + i) % len(cands)
-		if c.eligible(cands[j], now) {
-			c.rot = j + 1
-			return cands[j], true
+		if !c.eligible(cands[j], now) {
+			continue
+		}
+		if due := cands[j].due(); best < 0 || due.Before(first) {
+			best, first = j, due
 		}
 	}
-	return fetchCandidate{}, false
+	if best < 0 {
+		return fetchCandidate{}, false
+	}
+	c.rot = best + 1
+	return cands[best], true
 }
 
 // headDemand reports whether the loop runs, and the fastest pace its

@@ -965,12 +965,19 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "the poll a period old: the tick fetches")
 		}},
-		{"the rotation passes busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the rotation goes to the poll due first, past busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
-			// c's last fetch of latest, any caller's (a health poll, a
-			// client read, another lane), floors its explicit debounce.
-			asked := &askedPoller{at: now.Add(-30 * time.Second)}
-			cands := []fetchCandidate{{id: "a"}, {id: "b"}, {id: "c", poller: asked, debounce: time.Minute}, {id: "d"}}
+			// Each poller's last fetch of latest, any caller's (a health
+			// poll, a client read, another lane), dates its poll and floors
+			// its explicit debounce.
+			polled := func(ago time.Duration) *askedPoller { return &askedPoller{at: now.Add(-ago)} }
+			asked := polled(30 * time.Second)
+			cands := []fetchCandidate{
+				{id: "a", poller: polled(10 * time.Second), interval: 30 * time.Second},
+				{id: "b", poller: polled(10 * time.Second), interval: 30 * time.Second},
+				{id: "c", poller: asked, debounce: time.Minute, interval: 30 * time.Second},
+				{id: "d", poller: polled(10 * time.Second), interval: 30 * time.Second},
+			}
 			f.voter("b").out = &fetchAsk{id: "b"}
 			var got []string
 			for range 4 {
@@ -978,12 +985,13 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				assert.True(t, ok)
 				got = append(got, cand.id)
 			}
-			assert.Equal(t, []string{"a", "d", "a", "d"}, got)
-			asked.at = now.Add(-time.Minute)
-			first, _ := f.next(cands, now)
+			assert.Equal(t, []string{"a", "d", "a", "d"}, got, "polls due together: rotation order")
+			cands[3].interval = 5 * time.Second
 			cand, _ := f.next(cands, now)
-			assert.Equal(t, "a", first.id)
-			assert.Equal(t, "c", cand.id, "c's debounce passed")
+			assert.Equal(t, "d", cand.id, "d's poll falls due first: the loop's fetch takes its place (P20-asym-slow: polls of voters the rotation reached too late fetched 1.17 a block)")
+			asked.at = now.Add(-time.Minute)
+			cand, _ = f.next(cands, now)
+			assert.Equal(t, "c", cand.id, "c's debounce passed, and its poll is the most overdue")
 		}},
 		{"a proof fetches its voter once a period", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.prove(10, "c")
