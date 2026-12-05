@@ -131,23 +131,31 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 // answered takes voter id's fetch sent at sent that answered number: a
 // fetch sent before it that brought a higher number shows the voter
 // lagged by at least the gap. A first sight above number decides it now
-// if there is one, else when it comes (saw); each answer is decided once.
-// Its send is the loop's newest fetched sample (fetchedAt).
+// if there is one, else when it comes (saw); each answer is decided once,
+// and one sent before the voter's last decided answer adds nothing: a
+// slow fetch that came late moved the answer back (review round 4). Its
+// send is the loop's newest fetched sample (fetchedAt).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	if sent.After(c.fetchedAt) {
 		c.fetchedAt = sent
 	}
 	v := c.voter(id)
-	if v.asked == number && !sent.After(v.askedAt) {
-		// The same answer again, or an older send of it come late.
+	if sent.Before(v.askedAt) || sent.Equal(v.askedAt) && number <= v.asked {
 		return
 	}
-	v.asked, v.askedAt, v.open = number, sent, true
+	v.asked, v.askedAt = number, sent
 	for _, s := range c.sights {
 		if s.number == number {
 			c.bound(id, number, max(sent.Sub(s.from), 0), true)
 		}
 	}
+	v.open = !c.lacked(id, number, sent)
+}
+
+// lacked bounds voter id's lack of the first sight above number, its
+// answer to a fetch sent at sent, when that sight's evidence came before
+// the send; false while no sight is above number.
+func (c *headFetcher) lacked(id string, number uint64, sent time.Time) bool {
 	var above headSight
 	for _, s := range c.sights {
 		if s.number > number && (above.from.IsZero() || s.from.Before(above.from)) {
@@ -155,26 +163,30 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 		}
 	}
 	if above.from.IsZero() {
-		return
+		return false
 	}
-	v.open = false
 	if sent.After(above.from) {
 		c.bound(id, above.number, sent.Sub(above.from), false)
 	}
+	return true
 }
 
 // bound keeps d, how long after block n's first sight voter id was seen
 // with it (held) or without it, among its last creditFit hold bounds. A
-// block held again keeps one bound, its earliest: repeat answers of one
-// block (client reads of latest, a halt's ticks) piled up, evicted every
-// other bound and read as seconds of lag (review round 3).
+// block keeps one bound of each: held, its earliest; lacked, its latest.
+// Repeat answers of one block (client reads of latest, a halt's ticks)
+// piled up, evicted every other bound and read as seconds of lag (review
+// round 3), and repeat misses evicted every held bound, which left the
+// voter no held wait (review round 4).
 func (c *headFetcher) bound(id string, n uint64, d time.Duration, held bool) {
 	v := c.voter(id)
-	if held {
-		if i := slices.IndexFunc(v.bounds, func(b holdBound) bool { return b.held && b.n == n }); i >= 0 {
+	if i := slices.IndexFunc(v.bounds, func(b holdBound) bool { return b.held == held && b.n == n }); i >= 0 {
+		if held {
 			v.bounds[i].d = min(v.bounds[i].d, d)
-			return
+		} else {
+			v.bounds[i].d = max(v.bounds[i].d, d)
 		}
+		return
 	}
 	if len(v.bounds) == creditFit {
 		v.bounds = append(v.bounds[:0], v.bounds[1:]...)
@@ -371,7 +383,7 @@ func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.fetcher
-		if !t.counts(id) && !slices.Contains(t.voters.Voters, id) {
+		if !t.isVoter(id) {
 			// A lane voter's answer bounds it, fetched by the loop or not:
 			// one the loop never fetched (a cache-led lane, an upstream
 			// added since) took no bounds at all (review round 3).

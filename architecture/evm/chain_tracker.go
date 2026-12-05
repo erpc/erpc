@@ -939,7 +939,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// A source header from a non-voter (syncing, benched, outside the
 	// lane) is no vote (spec §6.2, #202): holding it would walk or fill
 	// the heights only it has, by number, from it.
-	if msg.vote == voteSource && !t.counts(msg.upstream) && !slices.Contains(t.voters.Voters, msg.upstream) {
+	if msg.vote == voteSource && !t.isVoter(msg.upstream) {
 		return
 	}
 	// A block hash commits to its number, so a header naming a held hash,
@@ -1004,6 +1004,11 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 				}
 			}
 		}
+	}
+	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
+		// A voter's fetch that brought no newer head than its vote
+		// (ObserveHeadFetch): its lack of the sights above it, no sample.
+		t.fetcher.lacked(msg.upstream, h.number, msg.at)
 	}
 	first := near && msg.vote == voteSource && h.number > t.fetcher.top()
 	if t.selector == "" && h.timestamp > 0 {
@@ -1191,6 +1196,12 @@ func (t *ChainTracker) readVoters() {
 // hash voter of the lane.
 func (t *ChainTracker) counts(upstreamId string) bool {
 	return t.voters.all || slices.Contains(t.voters.Hash, upstreamId)
+}
+
+// isVoter reports whether upstreamId's answers bound its holds in this
+// tracker: a hash voter or a voter of the lane.
+func (t *ChainTracker) isVoter(upstreamId string) bool {
+	return t.counts(upstreamId) || slices.Contains(t.voters.Voters, upstreamId)
 }
 
 // vendorTable is the network's vendor table as the tracker last read it;
@@ -4806,24 +4817,21 @@ func ObserveSourceHeader(n common.Network, u common.Upstream, sh SourceHeader, a
 	})
 }
 
-// ObserveHeadFetch hands the trackers of u's lanes a fetch of u's latest
-// sent at at that came via and answered number at or below u's vote,
+// ObserveHeadFetch hands the trackers of u's lanes sh, a fetch of u's
+// latest sent at at that came via and answered at or below u's vote,
 // which intake takes as no new vote (a health poll's, a client read's):
-// the head loop's sample and u's hold evidence (headFetcher.answered), as
-// a fetch that moved the vote is. Dropped, a tick within P of it fetched
-// again, and u lagging a higher sight bound no lack. A push is no fetch.
-func ObserveHeadFetch(n common.Network, u common.Upstream, number uint64, at time.Time, via HeaderKind) {
-	if via.pushed() || at.IsZero() {
+// an answer, as a client's is, and u's lack of the first sight above it
+// (headFetcher.lacked), shed with the answers when the mailbox fills. No
+// sample of the loop's: a voter stuck a block back, polled or read faster
+// than P, held every tick off, and its closures grew the mailbox without
+// bound (review round 4). A push is no fetch.
+func ObserveHeadFetch(n common.Network, u common.Upstream, sh SourceHeader, at time.Time, via HeaderKind) {
+	if via.pushed() || at.IsZero() || sh.h == nil {
 		return
 	}
 	id := u.Id()
 	lanesOf(n, u, func(t *ChainTracker) {
-		t.mb.put(trackerMsg{kind: msgCall, fn: func() {
-			voter := t.counts(id) || slices.Contains(t.voters.Voters, id)
-			if head := t.head(); voter && (head == nil || number <= head.number+uint64(t.window)) {
-				t.fetcher.answered(id, number, at)
-			}
-		}})
+		t.mb.put(trackerMsg{kind: msgHeader, upstream: id, vote: voteNone, hdr: sh.h, at: at})
 	})
 }
 

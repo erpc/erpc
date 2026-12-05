@@ -510,10 +510,10 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyLatest(t, ctx, network, 1001, "a quorum of eligible sources lifts latest")
 
-	// A poll that brings no newer head moves no vote, yet it is the head
-	// loop's sample and hold evidence: primary-2 still at 1001, 400 ms
-	// after primary-1's 1002, lacked 1002 then (review round 2: dropped, a
-	// held read went to it at once).
+	// A poll that brings no newer head moves no vote, yet it is hold
+	// evidence: primary-2 still at 1001, 400 ms after primary-1's 1002,
+	// lacked 1002 then (review round 2: dropped, a held read went to it at
+	// once).
 	sight := time.Now()
 	network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1002), Kind: evm.HeaderPolled, SentAt: sight, RecvAt: sight})
 	eventuallyPinned(t, network, 1002, "primary-1's poll pins 1002")
@@ -522,6 +522,25 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	at, ok := network.chainTracker.HeldAt("primary-2", 1002, false)
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, at.Sub(sight), 400*time.Millisecond, "primary-2 holds 1002 no sooner than its lack")
+
+	// It is no sample of the head loop's: a voter whose polls or client
+	// reads find its vote again faster than the loop's period holds no
+	// tick off (review round 4: one such voter froze Latest until another
+	// voter's own poll).
+	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1002), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+	eventuallyLatest(t, ctx, network, 1002, "both primaries at 1002")
+	ticks := func() (n float64) {
+		for _, outcome := range []string{"new", "same", "failed", "joined"} {
+			n += testutil.ToFloat64(telemetry.MetricHeadFetchTotal.WithLabelValues(network.projectId, network.Label(), "all", "tick", outcome))
+		}
+		return n
+	}
+	before := ticks()
+	network.chainTracker.MarkRead()
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1002), Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+	}
+	assert.Greater(t, ticks(), before, "the loop ticks beside a voter polled every 50 ms")
 }
 
 // An upstream the selection policy excludes never reaches clients: its own
