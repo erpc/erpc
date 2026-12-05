@@ -17,6 +17,14 @@ import (
 // default (onDemand). onDemand sets failover.onDemandFallbackHeads. It
 // returns once the primary leads, before any client subscribes.
 func fallbackHeadsServer(t *testing.T, onDemand bool) (primary, fallback *mockWsVendor, nw *Network, addr string) {
+	primary, fallback, _, nw, addr = fallbackHeadsServerWatch(t, onDemand, false)
+	return primary, fallback, nw, addr
+}
+
+// fallbackHeadsServerWatch is fallbackHeadsServer, plus, with watch, a
+// second tier:fallback wss source "ws-watch" with subscriptionSource:
+// always.
+func fallbackHeadsServerWatch(t *testing.T, onDemand, watch bool) (primary, fallback, watcher *mockWsVendor, nw *Network, addr string) {
 	t.Helper()
 	setupGock()
 	t.Cleanup(util.ResetGock)
@@ -33,12 +41,20 @@ func fallbackHeadsServer(t *testing.T, onDemand bool) (primary, fallback *mockWs
 
 	fb := sourceUpstream("ws-fallback", fallbackURL, "")
 	fb.Tags = []string{common.TagTierFallback}
+	ups := []*common.UpstreamConfig{sourceUpstream("ws-primary", primaryURL, common.SubscriptionSourceAlways), fb}
+	if watch {
+		var watcherURL string
+		watcher, watcherURL = newMockWsVendor(t, chain, nil)
+		w := sourceUpstream("ws-watch", watcherURL, common.SubscriptionSourceAlways)
+		w.Tags = []string{common.TagTierFallback}
+		ups = append(ups, w)
+	}
 	cfg := sourcesConfig(func(n *common.NetworkConfig) {
 		n.Failover = &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(true)}
 		if onDemand {
 			n.Failover.OnDemandFallbackHeads = util.BoolPtr(true)
 		}
-	}, sourceUpstream("ws-primary", primaryURL, common.SubscriptionSourceAlways), fb)
+	}, ups...)
 	erpcSrv, addr, cancel := startTestERPCServer(t, cfg)
 	t.Cleanup(func() { _ = erpcSrv.Shutdown(&log.Logger); cancel() })
 	prj, err := erpcSrv.erpc.GetProject("test_ws")
@@ -48,7 +64,7 @@ func fallbackHeadsServer(t *testing.T, onDemand bool) (primary, fallback *mockWs
 
 	require.Eventually(t, nw.intake.holdsFallback, 10*time.Second, 20*time.Millisecond,
 		"the primary leads once it streamed for primaryLeadAfter")
-	return primary, fallback, nw, addr
+	return primary, fallback, watcher, nw, addr
 }
 
 // fallbackHeadsLive: the fallback holds a newHeads subscription now.
@@ -102,4 +118,25 @@ func TestSourceReconciler_FallbackHeadsWithoutOption(t *testing.T) {
 	require.Eventually(t, func() bool { return fallbackHeadsLive(nw, fallback) }, 10*time.Second, 20*time.Millisecond,
 		"the fallback subscribes newHeads on demand while the primary leads")
 	requireContiguous(t, client, 3, 0)
+}
+
+// With failover.onDemandFallbackHeads, a fallback-tier source with
+// subscriptionSource: always pushes newHeads from network init while a
+// primary leads; an onDemand fallback of the same network stays held, even
+// with a client that needs every block.
+func TestSourceReconciler_FallbackHeadsAlwaysNotHeld(t *testing.T) {
+	_, fallback, watcher, nw, addr := fallbackHeadsServerWatch(t, true, true)
+
+	require.Eventually(t, func() bool {
+		return nw.sources.pushSource("ws-watch") && watcher.subscribes.Load() > watcher.headsUnsubscribes.Load()
+	}, 10*time.Second, 20*time.Millisecond, "the always fallback subscribes newHeads while the primary leads")
+
+	client := dialWs(t, addr)
+	defer client.Close()
+	subscribeNewHeads(t, client)
+	requireContiguous(t, client, 5, 0)
+	assert.True(t, nw.intake.holdsFallback(), "the primary still leads")
+	assert.Zero(t, fallback.subscribes.Load(), "the onDemand fallback stays held")
+	assert.False(t, nw.sources.pushSource("ws-fallback"), "the onDemand fallback is no push source while held")
+	assert.Zero(t, watcher.headsUnsubscribes.Load(), "the always fallback never lets go")
 }

@@ -790,13 +790,13 @@ type FailoverConfig struct {
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
 
 	// OnDemandFallbackHeads holds the `newHeads` subscription of every
-	// `tier:fallback` WebSocket upstream while a primary source leads (it
-	// streamed heads for 60s without a break), as topic admission holds
-	// their pending-transaction topics; the fallback subscribes again once no
-	// primary streams. Saves a provider that bills each notification its
-	// stream while the primaries are healthy; the fallback's head then comes
-	// from its polls, so the confirmed head is corroborated by the primaries
-	// alone. Requires onDefaultsExhausted.
+	// `onDemand` `tier:fallback` WebSocket upstream (never an `always` one)
+	// while a primary source leads (it streamed heads for 60s without a
+	// break), as topic admission holds their pending-transaction topics; it
+	// subscribes again once no primary streams. Saves a provider that bills
+	// each notification its stream while the primaries are healthy; the
+	// fallback's head then comes from its polls, so the confirmed head is
+	// corroborated by the primaries alone. Requires onDefaultsExhausted.
 	OnDemandFallbackHeads *bool `yaml:"onDemandFallbackHeads,omitempty" json:"onDemandFallbackHeads"`
 }
 
