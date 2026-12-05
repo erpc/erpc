@@ -836,8 +836,8 @@ type askedPoller struct {
 func (p *askedPoller) LatestAskAt() time.Time { return p.at }
 
 // The head loop's rules (spec §6.8), each checked on the tracker's
-// goroutine against a lane of four voters at block 10, block time 1 s
-// (period 333 ms): a tick is the loop's only periodic fetch, skipped while
+// goroutine against a lane of four voters 10 ms away at block 10, block
+// time 1 s (period 333 ms): a tick is the loop's only periodic fetch, skipped while
 // the top sight is younger than the period; a halt doubles the tick gap up
 // to W, and a new block ends it; each fetch goes to the next eligible
 // voter of a fixed rotation by id, past a busy one and one within its
@@ -859,15 +859,25 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		name string
 		run  func(t *testing.T, c *ChainTracker, f *headFetcher)
 	}{
-		{"the period is a third of a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the period is a third of a block where that spans 4 round trips, else half a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
 			c.runFetcher()
-			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond)
-			f.sampleRTT("a", 800*time.Millisecond)
-			f.sampleRTT("b", 700*time.Millisecond)
+			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond, "a third of a block spans 4 round trips: room for the aim")
+			fresh := func(rtts map[string]time.Duration) {
+				f.reset()
+				f.saw(10, time.Now().Add(-time.Second), time.Now().Add(-time.Second), HeaderPolled)
+				for id, d := range rtts {
+					f.sampleRTT(id, d)
+				}
+				c.runFetcher()
+			}
+			fresh(map[string]time.Duration{"a": 100 * time.Millisecond, "b": 120 * time.Millisecond})
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "a third of a block spans under 4 round trips: half a block, 2 fetches a block at most (§19 P20-flash: aimed, 2.38-2.49)")
+			fresh(nil)
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "unmeasured, the round trip is taken as 150 ms")
 			// An upstream the network no longer has, measured 10 ms away.
-			f.sampleRTT("gone", 10*time.Millisecond)
+			fresh(map[string]time.Duration{"a": 800 * time.Millisecond, "b": 700 * time.Millisecond, "gone": 10 * time.Millisecond})
 			f.bound("gone", 10, 0, true)
 			f.nextAt = time.Time{}
 			c.runFetcher()
@@ -1106,9 +1116,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			}
 		}},
 		{"an answer without a header times no round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
-			a := &fetchAsk{id: "a", kind: "tick"}
+			a, before := &fetchAsk{id: "a", kind: "tick"}, f.voter("a").samples
 			c.fetchAnswered(a, common.HeadAnswer{At: time.Now().Add(-20 * time.Microsecond), Outcome: common.AskFetched})
-			assert.Zero(t, f.voter("a").samples, "a refusal answered locally in µs set the period to bt/3 for good (review round 3)")
+			assert.Equal(t, before, f.voter("a").samples, "a refusal answered locally in µs set the period to bt/3 for good (review round 3)")
 		}},
 		{"a proof fetches its voter once a period", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.prove(10, "c")
@@ -1272,6 +1282,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				c.endFresh()
 				c.fetcher.reset()
 				c.fetcher.saw(10, time.Now(), time.Now(), HeaderPolled)
+				for _, id := range []string{"a", "b", "c", "d"} {
+					c.fetcher.sampleRTT(id, 10*time.Millisecond)
+				}
 				tc.run(t, c, &c.fetcher)
 			}})
 			<-done

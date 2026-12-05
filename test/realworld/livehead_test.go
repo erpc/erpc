@@ -24,9 +24,10 @@ const (
 	// liveBlockTime: the live-head rows' blocks, P19's 0.25 s.
 	liveBlockTime = p19BlockTime
 	// liveFetchBound: head fetches a new-image instance may send per new
-	// block: the head loop ticks every third of a block, and a tick within
-	// a period of a new sight fetches nothing; measured up to 2.29 (P20-flash,
-	// P23-band 2.26), so 2.35.
+	// block: the head loop ticks every third of a block (every half where
+	// a third spans under 4 round trips), and a tick within a period of a
+	// new sight fetches nothing; measured up to 2.29 (P20-flash, P23-band
+	// 2.26), so 2.35.
 	liveFetchBound = 2.35
 	// livePushFetchBound: the same while a push source brings every
 	// block: full polls only.

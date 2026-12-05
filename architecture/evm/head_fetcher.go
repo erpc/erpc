@@ -182,10 +182,17 @@ func (c *headFetcher) bestRTT(cands []fetchCandidate) time.Duration {
 	return best
 }
 
-// period is the loop's tick over cands, max(bt/3, bestRTT): two or three
-// fetches per block at most, never more than one per round trip.
+// period is the loop's tick over cands: a third of a block where that
+// spans 4 best round trips, so an aimed miss and its retry half a period
+// on lie 2 round trips apart (aim); else max(bt/2, bestRTT), two fetches
+// per block at most: aimed on 250 ms blocks 30 ms away, the loop sent
+// 2.38-2.49 fetches a block (§19 P20-flash).
 func (c *headFetcher) period(bt time.Duration, cands []fetchCandidate) time.Duration {
-	return max(bt/3, c.bestRTT(cands))
+	rtt := c.bestRTT(cands)
+	if p := bt / 3; p >= 4*rtt {
+		return p
+	}
+	return max(bt/2, rtt)
 }
 
 // topAt is when the top sight came, zero before any.
@@ -422,9 +429,9 @@ func (t *ChainTracker) runFetcher() {
 const aimSights = 4
 
 // aim is when a tick fetches the block above the top sight, on a lane no
-// push leads whose period p is a third of a block: a quarter period past
-// the latest lower edge (low) of the newest aimSights sights, each
-// projected a block time per number, so a block that came after its
+// push leads whose period p is a third of a block (period): a quarter
+// period past the latest lower edge (low) of the newest aimSights sights,
+// each projected a block time per number, so a block that came after its
 // projection moves the aim on, by what the answer without it showed, and
 // a sight a late tick brought moves nothing; at most the top sight's
 // evidence a block on. False while pushes lead, with a period over a
