@@ -1073,7 +1073,13 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			net := c.network.(*fetchNet)
 			for i, u := range net.ups {
 				u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(5 * time.Second)}
-				if u.Id() == "d" {
+				switch u.Id() {
+				case "a":
+					// a's shared counter took another instance's poll just
+					// now: no fetch of this instance's, so its sample goes.
+					net.ups[i] = common.NewFakeUpstream("a", common.WithEvmStatePoller(&askedPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), report: now}))
+					net.ups[i].Config().Evm = u.Config().Evm
+				case "d":
 					// d's poll fetched 1 s ago: not due within a block.
 					p := &askedPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), at: now.Add(-time.Second)}
 					net.ups[i] = common.NewFakeUpstream("d", common.WithEvmStatePoller(p))
@@ -1104,23 +1110,24 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.answered("d", 11, later.Add(time.Second))
 			assert.False(t, slices.ContainsFunc(f.ups["d"].bounds, func(b holdBound) bool { return b.n == 11 && b.held }), "a block a proof or poll brought first leaves the cache leading: read off the top sight alone, the lane flipped each such block (P21-avax: proofs brought 0.16 a block)")
 		}},
-		{"a hold sample goes only where a poll would fetch: not with no poll, a poll each block, a push source's or a fresh report", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"a hold sample goes only where a poll would fetch: not with no poll, a poll each block, a push source's or a recent fetch", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
 			net := c.network.(*fetchNet)
 			polls := map[string]struct {
-				interval   time.Duration
-				at, report time.Time
+				interval time.Duration
+				at       time.Time
 			}{
-				"a": {0, time.Time{}, time.Time{}},                             // health polls off
-				"b": {500 * time.Millisecond, time.Time{}, time.Time{}},        // a poll each block anyway
-				"c": {5 * time.Second, time.Time{}, now},                       // a live push source
-				"d": {5 * time.Second, now.Add(-2 * time.Second), time.Time{}}, // polled 2 s ago, no bounds
+				"a": {0, time.Time{}},                             // health polls off
+				"b": {500 * time.Millisecond, time.Time{}},        // a poll each block anyway
+				"c": {5 * time.Second, time.Time{}},               // a live push source
+				"d": {5 * time.Second, now.Add(-2 * time.Second)}, // polled 2 s ago, no bounds
 			}
 			for i, u := range net.ups {
 				p := polls[u.Id()]
-				net.ups[i] = common.NewFakeUpstream(u.Id(), common.WithEvmStatePoller(&askedPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), at: p.at, report: p.report}))
+				net.ups[i] = common.NewFakeUpstream(u.Id(), common.WithEvmStatePoller(&askedPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), at: p.at}))
 				net.ups[i].Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(p.interval)}
 			}
+			f.voter("c").pushedAt = now
 			c.latestReadAt.Store(now.UnixNano())
 			from := now.Add(-200 * time.Millisecond)
 			f.sights = nil

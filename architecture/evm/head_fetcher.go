@@ -540,9 +540,9 @@ func (c *headFetcher) pushLed() bool {
 // (pollPass takes any local fetch within its pace), so it sends no fetch
 // the poll would not: none where the poll fetches nothing (an interval
 // of 0) or every block anyway (an interval within bt), none within an
-// interval of the voter's last report (a push, a shared counter's poll)
-// or fetch, so a live push source and an unbounded voter take no sample
-// per block (review round 5). Sent where the voter's hold most likely
+// interval of the voter's last fetch or pushed head (pushMeets: a live
+// push source's poll fetches nothing), so a push source and an unbounded
+// voter take no sample per block (review round 5). Sent where the voter's hold most likely
 // turns, its answer bounds that hold tightly, held or not. Polls at
 // their own phase found blocks held 0.6-1 s after their sights, and the
 // state lane's Latest waited out those bounds (§19 P21-avax: 2 blocks
@@ -560,13 +560,15 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 			continue
 		}
 		at := from
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
-			wait, _ := v.heldWait()
-			at = from.Add(min(wait, bt))
-		}
 		seen := cand.poller.LatestAskAt()
-		if r := cand.poller.LatestReportAt(); r.After(seen) {
-			seen = r
+		if v := c.ups[cand.id]; v != nil {
+			if len(v.bounds) > 0 {
+				wait, _ := v.heldWait()
+				at = from.Add(min(wait, bt))
+			}
+			if v.pushedAt.After(seen) {
+				seen = v.pushedAt
+			}
 		}
 		if !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
 			continue

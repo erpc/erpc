@@ -1006,6 +1006,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 			t.fetcher.sampled(msg.at)
 			t.fetcher.answered(msg.upstream, h.number, msg.at)
 		default:
+			t.fetcher.voter(msg.upstream).pushedAt = now
 			if prev := t.votes[msg.upstream]; t.alive(prev) && prev.h.number < h.number && now.Sub(t.voteAt[msg.upstream]) <= t.BlockTime() {
 				if seen := t.fetcher.sightOf(h.number); h.number <= t.fetcher.top() && !seen.IsZero() {
 					t.fetcher.bound(msg.upstream, h.number, now.Sub(seen), true)

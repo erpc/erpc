@@ -48,15 +48,17 @@ type holdBound struct {
 // first sight it held the block, which routing reads (HoldsLikely). asked
 // and askedAt are its last fetch's answer and send time, open until a
 // first sight above it decides whether it lagged (answered). out is the
-// fetcher's fetch of it in flight.
+// fetcher's fetch of it in flight. pushedAt is when its last pushed (or
+// cache-polled) head came, which meets its health poll as a fetch does.
 type fetchVoter struct {
-	rtt     time.Duration
-	samples int
-	bounds  []holdBound
-	asked   uint64
-	askedAt time.Time
-	open    bool
-	out     *fetchAsk
+	rtt      time.Duration
+	samples  int
+	bounds   []holdBound
+	asked    uint64
+	askedAt  time.Time
+	open     bool
+	out      *fetchAsk
+	pushedAt time.Time
 }
 
 // current is v's hold bounds since its lag last fell by half or more:
