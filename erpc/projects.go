@@ -340,13 +340,9 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			}
 		}
 		if common.IsClientError(err) || common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
-			lg.Info().Err(err).Msgf("finished forwarding request for network with some client-side exception")
+			lg.Info().Str("codes", errorCodes(err)).Msg("finished forwarding request for network with some client-side exception")
 		} else {
-			if lg.GetLevel() <= zerolog.DebugLevel {
-				lg.Info().Err(err).Object("request", nq).Msgf("failed to forward request for network")
-			} else {
-				lg.Info().Err(err).Msgf("failed to forward request for network")
-			}
+			lg.Info().Str("codes", errorCodes(err)).Msg("failed to forward request for network")
 		}
 		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
 			network.projectId,

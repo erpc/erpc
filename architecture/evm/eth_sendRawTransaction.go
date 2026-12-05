@@ -381,7 +381,7 @@ func networkPostForward_eth_sendRawTransaction(
 	}
 	if !strings.EqualFold(returnedHash, txHash) {
 		span.SetAttributes(attribute.String("verify_hash_mismatch", returnedHash))
-		lg.Warn().Str("expectedTxHash", txHash).Str("returnedHash", returnedHash).Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
+		lg.Warn().Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
 		return nr, re
 	}
 

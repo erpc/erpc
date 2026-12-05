@@ -59,7 +59,7 @@ func init() {
 	if logLevel := os.Getenv("LOG_LEVEL"); logLevel != "" {
 		level, err := zerolog.ParseLevel(logLevel)
 		if err != nil {
-			log.Warn().Msgf("invalid log level '%s', defaulting to 'debug': %s", logLevel, err)
+			log.Warn().Msg("invalid LOG_LEVEL; ignoring it")
 		} else {
 			zerolog.SetGlobalLevel(level)
 		}
@@ -355,7 +355,7 @@ func getConfig(
 		// Allow overriding the log level from the environment variable
 		level, err := zerolog.ParseLevel(lvl)
 		if err != nil {
-			logger.Warn().Msgf("invalid log level '%s', defaulting to 'debug': %s", lvl, err)
+			logger.Warn().Msg("invalid LOG_LEVEL")
 		} else {
 			cfg.LogLevel = level.String()
 		}
