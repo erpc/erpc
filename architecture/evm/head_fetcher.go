@@ -52,8 +52,12 @@ type headFetcher struct {
 }
 
 // fetchBudget is how many fetches the loop sends per block time at most
-// (spec §6.8 budget), its burst as many.
-const fetchBudget = 2
+// (spec §6.8 budget); fetchBurst how many at once: a probe, the aim and
+// one retry within a quarter block, paid by blocks that took fewer.
+const (
+	fetchBudget = 2
+	fetchBurst  = 3
+)
 
 // budgetWait is how long a fetch the loop starts on its own (a tick, a
 // hold sample) waits for the budget at now: 0 while a token is left.
@@ -61,7 +65,7 @@ func (c *headFetcher) budgetWait(now time.Time, bt time.Duration) time.Duration 
 	if !c.fullAt.After(now) {
 		return 0
 	}
-	return max(c.fullAt.Sub(now)-(bt-bt/fetchBudget), 0)
+	return max(c.fullAt.Sub(now)-(fetchBurst-1)*bt/fetchBudget, 0)
 }
 
 // spend takes a token of the budget for a fetch sent at now: a tick's or
@@ -72,8 +76,9 @@ func (c *headFetcher) spend(now time.Time, bt time.Duration) {
 	if at.Before(now) {
 		at = now
 	}
-	if at = at.Add(bt / fetchBudget); at.After(now.Add(bt)) {
-		at = now.Add(bt)
+	at = at.Add(bt / fetchBudget)
+	if empty := now.Add(fetchBurst * bt / fetchBudget); at.After(empty) {
+		at = empty
 	}
 	c.fullAt = at
 }
@@ -493,13 +498,14 @@ func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 }
 
 // aimed is the voter a tick fetches around aim a (spec §6.8 aim): none
-// before the probe, a quarter period before a; at the probe the
-// rotation's next voter, which corroborates the top sight and finds a
-// block come early; from a the fastest, again half a period after the
-// loop's last fetch while the block has not come, up to a period past a;
-// then the ticks go as anywhere. Ticks phased off their own times found
-// each block up to P late (§19 P20-asym-slow: sight delay 597 ms, main's
-// 326).
+// before the probe, a quarter period before a; at the probe, while the
+// budget is whole, the rotation's next voter, which corroborates the top
+// sight and finds a block come early; from a the fastest, again half a
+// period after the loop's last fetch while the block has not come, up to
+// a period past a; then the ticks go as anywhere. Ticks phased off their
+// own times found each block up to P late (§19 P20-asym-slow: sight delay
+// 597 ms, main's 326). A probe with the budget short took the token of a
+// miss's retry, which then waited up to half a block (§19 P21).
 func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration, now time.Time) (fetchCandidate, bool) {
 	probe, last := a.Add(-p/4), c.lastSent()
 	switch {
@@ -510,7 +516,7 @@ func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration
 		return fetchCandidate{}, false
 	case now.Before(a):
 		c.nextAt = a
-		if last.Before(probe) {
+		if last.Before(probe) && !c.fullAt.After(now) {
 			return c.next(cands, now)
 		}
 		return fetchCandidate{}, false
