@@ -317,12 +317,16 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // shrinks, brings the next tick in. While the view is held below the top
 // sight (viewHeld), the tick fetches a lagging voter, whatever the top
 // sight's age, and a new top sight makes it due at once: only those
-// voters' newer heads move the view. Else it fetches the rotation's next
-// eligible voter unless the top sight is too young (quiet) or a fetch of
+// voters' newer heads move the view. Else it fetches the next eligible
+// voter (next) unless the top sight is too young (quiet) or a fetch of
 // any voter was sent within the period (fetchedAt): a health poll, a
 // client read of latest or the last tick's own fetch is the tick's
 // sample, and the next tick goes a period after it. A tick is the loop's
-// only periodic fetch.
+// only periodic fetch. A tick that fetches with unpaced demand and no
+// halt notes to each candidate's health poll that the loop rotates over
+// it (LoopRuns), for three periods: a loop that stops fetching (a halt,
+// pushes, a paced follow, others' fetches as its samples) holds no poll
+// back.
 func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
@@ -370,8 +374,12 @@ func (t *ChainTracker) runFetcher() {
 		}
 		return
 	}
-	if cand, ok := c.next(cands, now); ok {
-		t.fire(cand.id, now, "tick", time.Time{})
+	if cand, ok := c.next(cands, now); ok && t.fire(cand.id, now, "tick", time.Time{}) != nil && pace == 0 && c.halt == 0 {
+		for _, cand := range cands {
+			if ep, ok := cand.poller.(*EvmStatePoller); ok {
+				ep.LoopRuns(t.groupKey, time.Duration(len(cands))*p, now.Add(3*p))
+			}
+		}
 	}
 }
 

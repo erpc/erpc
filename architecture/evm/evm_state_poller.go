@@ -141,6 +141,12 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
+	// loopMu guards loopNotes, each lane head loop's last note that it
+	// rotates over the upstream (LoopRuns), by lane key. reportPace is the
+	// pace of the health poll's last pass, nanoseconds (HeadReportPeriod).
+	loopMu     sync.Mutex
+	loopNotes  map[string]loopNote
+	reportPace atomic.Int64
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -304,12 +310,12 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within the interval. A latest part
-// met by evidence taken at at runs again at at plus the interval (at
-// least the cadence), alone, at once when the pass ended past that: a
-// fetch sent just after a pass met the next pass too, and the upstream's
-// report then aged up to two intervals (§19 U12); a pass whose finalized
-// or syncing part outlasted the slack waited an interval more.
+// part is met by any local fetch sent within its pace (latestPace). A
+// latest part met by evidence taken at at runs again at at plus the pace
+// (at least the cadence), alone, at once when the pass ended past that:
+// a fetch sent just after a pass met the next pass too, and the
+// upstream's report then aged up to two paces (§19 U12); a pass whose
+// finalized or syncing part outlasted the slack waited an interval more.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -317,21 +323,84 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	defer latest.Stop()
 	for {
 		var at time.Time
+		var pace time.Duration
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
 		case <-ticker.C:
-			at = e.pollPass(interval)
+			pace = e.latestPace(interval, time.Now())
+			at = e.pollPass(pace)
 		case <-latest.C:
-			at = e.pollLatestPass(interval)
+			pace = e.latestPace(interval, time.Now())
+			at = e.pollLatestPass(pace)
 		}
+		e.reportPace.Store(int64(pace))
 		next := interval
 		if !at.IsZero() {
-			next = max(time.Until(at.Add(max(interval, e.pollCadence()))), 0)
+			next = max(time.Until(at.Add(max(pace, e.pollCadence()))), 0)
 		}
 		latest.Reset(next)
 	}
+}
+
+// loopNote is a lane's head loop's note on an upstream it rotates over:
+// the loop fetches each voter about once a rotation until until.
+type loopNote struct {
+	until    time.Time
+	rotation time.Duration
+}
+
+// LoopRuns notes that lane's head loop rotates over the upstream until
+// until, one fetch of each voter a rotation (latestPace). Each lane keeps
+// its own note: one shared note dropped a lane's renewal whenever its
+// rotation grew past another's, and the poll fetched beside the loop.
+func (e *EvmStatePoller) LoopRuns(lane string, rotation time.Duration, until time.Time) {
+	if e.IsObjectNull() {
+		return
+	}
+	e.loopMu.Lock()
+	defer e.loopMu.Unlock()
+	if e.loopNotes == nil {
+		e.loopNotes = make(map[string]loopNote)
+	}
+	e.loopNotes[lane] = loopNote{until: until, rotation: rotation}
+}
+
+// latestPace is how old a local fetch may be and still meet the health
+// poll's latest part at now: the interval; while a lane's head loop
+// rotates over the upstream (LoopRuns), the interval plus the tightest
+// running rotation, at most two intervals: the poll leaves the upstream
+// to the loop's next visit and fetches only when that visit did not come
+// (§19 P20-asym-slow: polls fetched 1.17 a block beside the loop).
+func (e *EvmStatePoller) latestPace(interval time.Duration, now time.Time) time.Duration {
+	e.loopMu.Lock()
+	defer e.loopMu.Unlock()
+	rotation := time.Duration(-1)
+	for lane, n := range e.loopNotes {
+		switch {
+		case !now.Before(n.until):
+			delete(e.loopNotes, lane)
+		case rotation < 0 || n.rotation < rotation:
+			rotation = n.rotation
+		}
+	}
+	if rotation < 0 {
+		return interval
+	}
+	return interval + min(rotation, interval)
+}
+
+// HeadReportPeriod is how long the upstream's head report may age before
+// its health poll fetches again: the pace of the poll's last pass
+// (latestPace), 0 before any. The health tracker credits a report that
+// long: credited one interval, a report a loop's rotation held back read
+// as lag.
+func (e *EvmStatePoller) HeadReportPeriod() time.Duration {
+	if e.IsObjectNull() {
+		return 0
+	}
+	return time.Duration(e.reportPace.Load())
 }
 
 // pollPass is one health poll, its latest part met by any local fetch

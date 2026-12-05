@@ -966,6 +966,38 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(2), latest.Load(), "latest fetched when the pass ended, not an interval later")
 	})
 
+	t.Run("while a head loop rotates over the upstream a met poll waits a rotation more", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-loop", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				latest.Add(1)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval, rotation = 300 * time.Millisecond, 200 * time.Millisecond
+		p.LoopRuns("lane-a", rotation, time.Now().Add(time.Hour))
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		time.Sleep(time.Until(start.Add(interval + interval/2)))
+		assert.Equal(t, int64(1), latest.Load(), "the loop's next visit may still meet the poll")
+		assert.Equal(t, interval+rotation, p.HeadReportPeriod(), "the health tracker credits the report as long as the poll waits (review round 2: credited one interval, it read as lag)")
+		time.Sleep(time.Until(start.Add(interval + rotation + interval/2)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval and a rotation after the fetch that met the pass")
+
+		// Each lane keeps its own note: a lane whose rotation grew renews
+		// it, whatever a tighter lane noted (review round 2: dropped, the
+		// note ran out between ticks).
+		p.LoopRuns("lane-b", 50*time.Millisecond, time.Now().Add(time.Minute))
+		p.LoopRuns("lane-a", 250*time.Millisecond, time.Now().Add(time.Hour))
+		assert.Equal(t, interval+50*time.Millisecond, p.latestPace(interval, time.Now()), "the tightest running rotation stands")
+		p.LoopRuns("lane-b", 50*time.Millisecond, time.Now())
+		assert.Equal(t, interval+250*time.Millisecond, p.latestPace(interval, time.Now()), "lane-a's renewal stood while lane-b ran")
+	})
+
 	t.Run("a poll that joins a fetch hung past its pace waits an interval", func(t *testing.T) {
 		blocks := covPollerBlocks(42, 1)
 		p, _, _ := covPollerNew(t, "cov-ask-poll-hung", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
