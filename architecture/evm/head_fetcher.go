@@ -581,6 +581,7 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 			if a.Outcome == common.AskFetched {
 				c.sampleRTT(f.id, time.Since(a.At))
 			}
+			c.sampled(a.At)
 			c.answered(f.id, n, a.At)
 		}
 		head := t.head()

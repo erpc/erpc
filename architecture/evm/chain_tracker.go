@@ -996,6 +996,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if near && msg.vote == voteSource {
 		switch {
 		case !msg.via.pushed():
+			t.fetcher.sampled(msg.at)
 			t.fetcher.answered(msg.upstream, h.number, msg.at)
 		default:
 			if prev := t.votes[msg.upstream]; t.alive(prev) && prev.h.number < h.number && now.Sub(t.voteAt[msg.upstream]) <= t.BlockTime() {
@@ -1007,8 +1008,8 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	}
 	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
 		// A voter's fetch that brought no newer head than its vote
-		// (ObserveHeadFetch): its lack of the sights above it, no sample.
-		t.fetcher.lacked(msg.upstream, h.number, msg.at)
+		// (ObserveHeadFetch): its hold evidence, no sample.
+		t.fetcher.answered(msg.upstream, h.number, msg.at)
 	}
 	first := near && msg.vote == voteSource && h.number > t.fetcher.top()
 	if t.selector == "" && h.timestamp > 0 {
@@ -4820,8 +4821,8 @@ func ObserveSourceHeader(n common.Network, u common.Upstream, sh SourceHeader, a
 // ObserveHeadFetch hands the trackers of u's lanes sh, a fetch of u's
 // latest sent at at that came via and answered at or below u's vote,
 // which intake takes as no new vote (a health poll's, a client read's):
-// an answer, as a client's is, and u's lack of the first sight above it
-// (headFetcher.lacked), shed with the answers when the mailbox fills. No
+// an answer, as a client's is, and u's hold evidence (headFetcher.answered),
+// shed with the answers when the mailbox fills. No
 // sample of the loop's: a voter stuck a block back, polled or read faster
 // than P, held every tick off, and its closures grew the mailbox without
 // bound (review round 4). A push is no fetch.

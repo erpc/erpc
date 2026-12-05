@@ -128,34 +128,24 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 	return wait, held
 }
 
-// answered takes voter id's fetch sent at sent that answered number: a
-// fetch sent before it that brought a higher number shows the voter
-// lagged by at least the gap. A first sight above number decides it now
-// if there is one, else when it comes (saw); each answer is decided once,
-// and one sent before the voter's last decided answer adds nothing: a
-// slow fetch that came late moved the answer back (review round 4). Its
-// send is the loop's newest fetched sample (fetchedAt).
+// answered takes voter id's fetch sent at sent that answered number, a
+// fetch of any caller's, one that brought no newer head than the voter's
+// vote too: a fetch sent before it that brought a higher number shows the
+// voter lagged by at least the gap. A first sight above number decides it
+// now if there is one, else when it comes (saw); each answer is decided
+// once, and one sent before the voter's last decided answer adds nothing:
+// a slow fetch that came late moved the answer back (review round 4).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
-	if sent.After(c.fetchedAt) {
-		c.fetchedAt = sent
-	}
 	v := c.voter(id)
 	if sent.Before(v.askedAt) || sent.Equal(v.askedAt) && number <= v.asked {
 		return
 	}
-	v.asked, v.askedAt = number, sent
+	v.asked, v.askedAt, v.open = number, sent, true
 	for _, s := range c.sights {
 		if s.number == number {
 			c.bound(id, number, max(sent.Sub(s.from), 0), true)
 		}
 	}
-	v.open = !c.lacked(id, number, sent)
-}
-
-// lacked bounds voter id's lack of the first sight above number, its
-// answer to a fetch sent at sent, when that sight's evidence came before
-// the send; false while no sight is above number.
-func (c *headFetcher) lacked(id string, number uint64, sent time.Time) bool {
 	var above headSight
 	for _, s := range c.sights {
 		if s.number > number && (above.from.IsZero() || s.from.Before(above.from)) {
@@ -163,12 +153,20 @@ func (c *headFetcher) lacked(id string, number uint64, sent time.Time) bool {
 		}
 	}
 	if above.from.IsZero() {
-		return false
+		return
 	}
+	v.open = false
 	if sent.After(above.from) {
 		c.bound(id, above.number, sent.Sub(above.from), false)
 	}
-	return true
+}
+
+// sampled takes sent, the send of an answer that moved a voter's vote or
+// answered a fetch of the loop, as the loop's newest sample (fetchedAt).
+func (c *headFetcher) sampled(sent time.Time) {
+	if sent.After(c.fetchedAt) {
+		c.fetchedAt = sent
+	}
 }
 
 // bound keeps d, how long after block n's first sight voter id was seen
