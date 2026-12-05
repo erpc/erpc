@@ -22,8 +22,8 @@ type rangeHolder interface {
 //     counter; below it, within its configured bounds, the network waits
 //     until the upstream's evidence shows toBlock, at most W
 //     (EvmAwaitRangeHolder, spec §6.4 range check). A toBlock above the
-//     lane's Latest is the lane's read ahead, whose one shared fetch
-//     brings it; once the lane holds it, an untried holder goes first,
+//     lane's Latest is the lane's demand, whose head loop brings it; once
+//     the lane holds it, an untried holder goes first,
 //     else the upstream is Asked for it once, one Ask per upstream and
 //     block. A toBlock the refusal rule calls future never gets here:
 //     the network refuses it before dispatch.

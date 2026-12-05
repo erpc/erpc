@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -1271,10 +1272,10 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	time.Sleep(time.Second)
 
 	// On a 100ms chain, W 2s, a block that never comes waits all of W as
-	// the lane's read ahead (spec §6.4 near future, §6.8 shared early
-	// fetch): no Ask of its own, and the clock fetches one voter at a
-	// time, about once a bt, each fetch new evidence; Asking each voter
-	// every bt cost 3 voters 3 fetches a bt.
+	// the lane's demand (spec §6.4 near future, §6.8 reads above the view):
+	// no Ask of its own. The chain is halted, so the head loop has backed
+	// its ticks off towards W (§6.8 halt): at most a fetch a tick, never
+	// one per voter; Asking each voter every bt cost 3 voters 3 fetches a bt.
 	now := time.Now().Unix()
 	for i := int64(0); i <= 1000; i++ {
 		network.metricsTracker.SampleConfirmedHeaderTime(network.networkId, network.Label(), 5000+i, now+1000+i/10)
@@ -1292,7 +1293,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 		switch {
 		case m.Reason == common.AskRefusal:
 			refusalAsks.Add(1)
-		case m.Reason == common.AskClock && m.Outcome == common.AskFetched:
+		case m.Reason == common.AskFetcher && m.Outcome == common.AskFetched:
 			clockFetches.Add(1)
 		}
 	}
@@ -1306,8 +1307,7 @@ func TestForward_FutureBlock_FirstNullIsAMiss(t *testing.T) {
 	assert.GreaterOrEqual(t, waited, 1900*time.Millisecond, "refused once W ended")
 	assert.Equal(t, refused+2, afterWait(), "counted future_after_wait")
 	assert.Zero(t, refusalAsks.Load(), "the wait Asks no voter")
-	assert.Positive(t, clockFetches.Load(), "the read ahead fetched the head")
-	assert.LessOrEqual(t, clockFetches.Load(), int64(waited/(100*time.Millisecond))+2, "about one head fetch a bt, not one per voter")
+	assert.LessOrEqual(t, clockFetches.Load(), 3*int64(waited/(100*time.Millisecond))+2, "at most a head fetch a tick, not one per voter")
 }
 
 // A read of a block the lane's view pins, above the read's own Latest (a
@@ -1748,6 +1748,26 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	assert.Contains(t, jrr.GetResultString(), `"0x65"`, "never null once the view pins another hash there")
 	assert.Equal(t, int64(2), freshCalls.Load(), "each read asked an upstream: nothing was cached")
 
+	// A block by hash above Latest is no vote: by hash a node also answers
+	// a side block it saw. hf1 answers a side block 102 (hash b2) on the
+	// view's 101; the view never takes it (spec §6.8 proof: no fetch by
+	// number, the answer only has its upstream's head fetched).
+	sideHash := "0x00000000000000000000000000000000000000000000000000000000000000b2"
+	side, err := json.Marshal(fakeHeader(102, sideHash, tipHash("a", 101), 1_700_000_102))
+	require.NoError(t, err)
+	var byHashCalls atomic.Int64
+	mockMethodAnswer("eth_getBlockByHash", string(side), &byHashCalls, "hf1")
+	const sideReq = `{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["` + "0x00000000000000000000000000000000000000000000000000000000000000b2" + `",false]}`
+	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(sideReq)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), sideHash, "the side block, as returned")
+	assert.Never(t, func() bool {
+		c, ok := fresh.chainTracker.View().PinAt(102)
+		return ok && fmt.Sprintf("0x%x", c.Hash) == sideHash
+	}, 200*time.Millisecond, 10*time.Millisecond, "the view never pins the side block")
+
 	// Instance 5: its voters reported 100 at boot, poll once an hour and
 	// hold 101 by the time the request comes; only the cache holds the
 	// receipt of transaction a5 in block 101.
@@ -1776,8 +1796,8 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		})
 	}
 	proof, proofUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
-		{id: "hp1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "hp2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "hp1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "hp2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
 	})
 	proof.sources.start(ctx)
 	for _, u := range proofUps {
@@ -1864,8 +1884,8 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		})
 	}
 	own, ownUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
-		{id: "hq2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
-		{id: "hq9", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour, endpoint: "http://" + bdsHost},
+		{id: "hq2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "hq9", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour, endpoint: "http://" + bdsHost},
 	})
 	own.sources.start(ctx)
 	for _, u := range ownUps {
@@ -1911,4 +1931,140 @@ func sampleBlockTime(t *testing.T, network *Network) {
 		network.metricsTracker.SampleConfirmedHeaderTime(network.networkId, network.Label(), 1000+i, time.Now().Unix()+100+i)
 	}
 	require.Positive(t, network.EvmBlockTime())
+}
+
+// A fresh read waits on each of its fetches (spec §6.8 fresh read): the
+// first read of latest after an idle 2 W fetches q voters at once; ie1
+// fails its latest, and ie2 brings block 101, a header that verifies, a
+// moment later. The read's Head is 101: ended by the first answer alone,
+// the read took the view from before, 100. At q = 1 the read fetches ih1
+// alone, which holds its answer: the loop's next tick fetches ih2, which
+// brings 101 within the read's W. On a halted chain ia2 hangs while ia1's
+// 1 h statePollerDebounce, which its bootstrap fetch started, keeps every
+// loop fetch off it (#790), so the read ends at W with the view and ia1 is
+// never asked.
+func TestNetwork_FreshReadWaitsForEachFetch(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	verifyTipAt(t, "a", 101)
+	var head atomic.Int64
+	head.Store(100)
+	var armed atomic.Bool
+	for _, id := range []string{"ie1", "ie2"} {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", uint64(head.Load())))
+				switch {
+				case !armed.Load():
+				case id == "ie1":
+					res.StatusCode = http.StatusInternalServerError
+					body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`
+				default:
+					time.Sleep(200 * time.Millisecond)
+				}
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	var hung atomic.Bool
+	for _, id := range []string{"ih1", "ih2"} {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				n := uint64(100)
+				if hung.Load() {
+					n = 101
+					if id == "ih1" {
+						time.Sleep(5 * time.Second)
+					}
+				}
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", n))
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	var halted atomic.Bool
+	var fastAsked atomic.Int64
+	for _, id := range []string{"ia1", "ia2"} {
+		gock.New("http://" + id + ".localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				if halted.Load() {
+					if id == "ia1" {
+						fastAsked.Add(1)
+					} else {
+						time.Sleep(5 * time.Second)
+					}
+				}
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", 100))
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	}
+	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "ie1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "ie2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+	})
+	network.sources.start(ctx)
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+
+	head.Store(101)
+	armed.Store(true)
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+	req.SetNetwork(network)
+	h := network.EvmHead(ctx, req)
+	assert.Equal(t, int64(101), h.Latest, "the read waits for the fresh fetch that brought the head, not the first that failed")
+
+	lone, _ := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
+		{id: "ih1", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+		{id: "ih2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(1)})
+	lone.sources.start(ctx)
+	require.Equal(t, int64(100), servedHead(lone, ctx).Latest)
+	hung.Store(true)
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+	req.SetNetwork(lone)
+	h = lone.EvmHead(ctx, req)
+	assert.Equal(t, int64(101), h.Latest, "beside the hung fresh fetch, the loop's next tick brings the head within the read's wait")
+
+	halt, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "ia1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "ia2", chainID: 123, latestBlock: 100, debounce: time.Millisecond, statePollerInterval: time.Hour},
+	})
+	halt.sources.start(ctx)
+	require.Equal(t, int64(100), servedHead(halt, ctx).Latest)
+	halted.Store(true)
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+	req.SetNetwork(halt)
+	h = halt.EvmHead(ctx, req)
+	asked := fastAsked.Load()
+	assert.Equal(t, int64(100), h.Latest)
+	assert.Zero(t, asked, "a voter within its explicit debounce of its last fetch, any caller's, is not asked")
 }

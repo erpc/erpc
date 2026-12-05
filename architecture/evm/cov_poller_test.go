@@ -909,7 +909,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, common.AskInflight, paced.Outcome, "a fetch within the caller's pace meets it past the cadence")
 		assert.Equal(t, common.AskSharedFresh, p.Ask(ctx, common.HeadNeedNumber, time.Hour, time.Time{}, common.AskRefusal).Outcome)
 		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
-		assert.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Outcome, "pace 0 is the cadence")
+		assert.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome, "pace 0 is the cadence")
 		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
 
 		fork := p.Ask(ctx, common.HeadNeedFork, time.Hour, time.Time{}, common.AskRefusal)
@@ -919,6 +919,111 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"))
 		assert.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Outcome, "pace 0: only a fetch sent after the Ask")
 		assert.Equal(t, 4, up.callCount("eth_getBlockByNumber"))
+	})
+
+	t.Run("a health poll met by a fetch fetches once that fetch is an interval old", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-met", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				latest.Add(1)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval = 300 * time.Millisecond
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		// The pass at one interval is met by that fetch; the upstream's
+		// report must not then age to the pass after (§19 U12).
+		time.Sleep(time.Until(start.Add(interval + interval/2)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval after the fetch that met the pass")
+	})
+
+	t.Run("a met poll whose other parts outlast its pace fetches latest at once", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-slow", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			switch {
+			case method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest":
+				latest.Add(1)
+			case method == "eth_syncing":
+				time.Sleep(150 * time.Millisecond)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval = 300 * time.Millisecond
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		// The pass at 300 ms is met by the fetch at 30 ms, due again at 330
+		// ms; its syncing part ends it at 450 ms, past that.
+		time.Sleep(time.Until(start.Add(interval + interval*5/6)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched when the pass ended, not an interval later")
+	})
+
+	t.Run("while a head loop rotates over the upstream a met poll waits a rotation more", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-loop", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				latest.Add(1)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval, rotation = 300 * time.Millisecond, 200 * time.Millisecond
+		p.LoopRuns("lane-a", rotation, time.Now().Add(time.Hour))
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
+		time.Sleep(time.Until(start.Add(interval + interval/2)))
+		assert.Equal(t, int64(1), latest.Load(), "the loop's next visit may still meet the poll")
+		assert.Equal(t, interval+rotation, p.HeadReportPeriod(), "the health tracker credits the report as long as the poll waits (review round 2: credited one interval, it read as lag)")
+		time.Sleep(time.Until(start.Add(interval + rotation + interval/2)))
+		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval and a rotation after the fetch that met the pass")
+
+		// Each lane keeps its own note: a lane whose rotation grew renews
+		// it, whatever a tighter lane noted (review round 2: dropped, the
+		// note ran out between ticks).
+		p.LoopRuns("lane-b", 50*time.Millisecond, time.Now().Add(time.Minute))
+		p.LoopRuns("lane-a", 250*time.Millisecond, time.Now().Add(time.Hour))
+		assert.Equal(t, interval+50*time.Millisecond, p.latestPace(interval, time.Now()), "the tightest running rotation stands")
+		p.LoopRuns("lane-b", 50*time.Millisecond, time.Now())
+		assert.Equal(t, interval+250*time.Millisecond, p.latestPace(interval, time.Now()), "lane-a's renewal stood while lane-b ran")
+	})
+
+	t.Run("a poll that joins a fetch hung past its pace waits an interval", func(t *testing.T) {
+		blocks := covPollerBlocks(42, 1)
+		p, _, _ := covPollerNew(t, "cov-ask-poll-hung", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
+				time.Sleep(time.Second)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		logger := zerolog.Nop()
+		ssr, err := data.NewSharedStateRegistry(t.Context(), &logger, &common.SharedStateConfig{
+			Connector:     &common.ConnectorConfig{Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "1MB"}},
+			UpdateMaxWait: common.Duration(20 * time.Millisecond),
+		})
+		require.NoError(t, err)
+		p.sharedStateRegistry = ssr
+		joined := func() float64 {
+			return promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskPoll), string(common.AskInflight)))
+		}
+		before := joined()
+		const interval = 200 * time.Millisecond
+		go p.pollLoop(interval)
+		// The first pass sends latest at 200 ms, hung until 1.2 s; every
+		// pass after joins it.
+		time.Sleep(1100 * time.Millisecond)
+		assert.LessOrEqual(t, joined()-before, 10.0, "about two joins an interval (the pass and its latest part), not one per 20 ms wait (review round 2: 20 a second)")
 	})
 
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {
@@ -983,7 +1088,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		start := time.Now()
 		var clock atomic.Int64
 		p.tracker.SetClockForTest(func() time.Time { return start.Add(time.Duration(clock.Load())) })
-		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle"))
+		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskFetcher), "idle"))
 
 		// Every round Asks the head as the block clock does and polls
 		// finalized; it counts the node's fetches of each.
@@ -992,7 +1097,7 @@ func TestCovPoller_Ask(t *testing.T) {
 			l0, f0 := fetched("latest"), fetched("finalized")
 			outcomes = map[common.AskOutcome]int{}
 			for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(time.Millisecond) {
-				outcomes[p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Outcome]++
+				outcomes[p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome]++
 				_, err := p.PollFinalizedBlockNumber(ctx)
 				require.NoError(t, err)
 			}
@@ -1028,10 +1133,10 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Less(t, latest, atCadence/4, "a benched node whose head stays is fetched far less often than its cadence")
 		assert.Less(t, finalized, atCadence/4, "the finalized poll waits as long")
 		assert.Positive(t, outcomes[common.AskBackoff], "callers read an idle wait as a backoff")
-		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		assert.True(t, p.HeadBackingOff(), "the block clock skips it while it waits")
 		assert.Equal(t, AskMaxBackoff.Load(), p.BackedOffCadence(), "the bench reads the idle wait")
-		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle")), idleAsks,
+		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskFetcher), "idle")), idleAsks,
 			"the ask metric tells an idle wait from a failure backoff")
 
 		// The node moves again: it is fetched at most one backoff later,
@@ -1040,7 +1145,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		moved := fetched("latest")
 		for deadline := time.Now().Add(time.Second); fetched("latest") == moved; time.Sleep(time.Millisecond) {
 			require.True(t, time.Now().Before(deadline), "a node that moves again is fetched within one backoff")
-			p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+			p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		}
 		require.True(t, p.tracker.IsHeadBenched(up), "still benched: the new head alone ends the wait")
 		assert.Equal(t, cadence, p.backoff())
@@ -1053,7 +1158,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		// the cleared bench ends the wait at once, with no fetch.
 		moving.Store(false)
 		poll(window)
-		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
 		require.True(t, p.HeadBackingOff())
 		before := fetched("latest")
 		p.tracker.SetLatestBlockNumber(up, top, 1_700_000_000+top)

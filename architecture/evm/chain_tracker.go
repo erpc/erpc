@@ -162,34 +162,30 @@ type ChainTracker struct {
 	maxHeld   *chainHeader
 	wakeAt    time.Time
 	wake      *time.Timer
-	// clock is the lane's block clock (spec §6.8): it fetches the next
-	// block's head when no push brings it.
-	clock headClock
-	// credit is the clock's sights and hold waits as last published for
+	// fetcher is the lane's head loop (spec §6.8): it fetches a voter's
+	// head every period while no other source moved the top sight.
+	fetcher headFetcher
+	// credit is the fetcher's sights and hold waits as last published for
 	// routing on other goroutines (HoldsLikely).
 	credit atomic.Pointer[holdCredit]
 	// arrivals is each source voter's highest number the network-wide
 	// tracker took from it (observeDelays); tracker goroutine only.
 	arrivals map[string]arrivalSeen
-	// offShown is the clock offset last set on its gauge (exportOff).
-	offShown float64
+
 	// latestReadAt is when a request last read the lane's latest
-	// (LatestRead), in unix nanoseconds: within W of it the clock runs.
-	// edge, while set, is closed once the clock's first fetch after an
-	// idle W answered.
+	// (LatestRead), in unix nanoseconds: within 2 W of it the loop runs.
+	// fresh, while set, is the fresh read the first read after an idle
+	// 2 W opened (runFresh). loopRuns is whether the loop's last run had
+	// demand: a read that finds it stopped wakes the tracker, whatever
+	// its read time says (W grew, a reset, a read at the 2 W edge).
 	latestReadAt atomic.Int64
-	edge         atomic.Pointer[chan struct{}]
-	// readAhead is the highest block a read waits for above the view
-	// (ReadAhead), so many reads of one block send the clock one message;
-	// readAheadAt when such a read last came, unix nanoseconds, 0 once the
-	// mark ended (readAheadStale).
-	readAhead   atomic.Uint64
-	readAheadAt atomic.Int64
+	fresh        atomic.Pointer[freshRead]
+	loopRuns     atomic.Bool
 	// reached is, for a group tracker, when its view's Head first reached
 	// each of its recent numbers, ascending, at most window steps: a lane
 	// tap's block is deliverable from then (ReachedAt). reachedMu guards it.
 	reachedMu sync.Mutex
-	reached   []clockSight
+	reached   []headSight
 	// voters is the lane's voter set as the network's intake last read it,
 	// before the batch being handled.
 	voters HashVoters
@@ -634,9 +630,9 @@ func (t *ChainTracker) clear() {
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
 	t.arrivals = make(map[string]arrivalSeen)
-	t.clock.reset()
-	t.readAhead.Store(0)
-	t.readAheadAt.Store(0)
+	t.fetcher.reset()
+	t.endFresh()
+	t.loopRuns.Store(false)
 	t.settle = nil
 	t.pins, t.maxHeld = nil, nil
 	t.offPins = make(map[string]time.Time)
@@ -885,7 +881,7 @@ func (t *ChainTracker) guard(step string, fn func(), onPanic func()) (ok bool) {
 // whose walks ended move (rule 3), a settle whose answers are in ends
 // (rule 5), the pins follow the votes (rule 4), a vote off the pins is
 // refreshed before its voter is polled (§6.3), roots extend (rules 1, 2),
-// the view is published, the block clock fires or schedules its next
+// the view is published, the head fetcher fires or schedules its next
 // fetch (§6.8), the next deadline is armed and the trees are published
 // for Reads outside the pins.
 func (t *ChainTracker) update() bool {
@@ -901,7 +897,7 @@ func (t *ChainTracker) update() bool {
 	ok = t.guard("forks", t.trackForks, nil) && ok
 	ok = t.guard("fill", t.extendRoots, nil) && ok
 	ok = t.guard("send", t.gateSend, nil) && ok
-	ok = t.guard("clock", t.runClock, nil) && ok
+	ok = t.guard("fetch", t.runFetcher, nil) && ok
 	ok = t.guard("trees", t.publishTrees, nil) && ok
 	ok = t.guard("receipts", t.planReceipts, nil) && ok
 	return t.guard("wake", t.rearm, nil) && ok
@@ -943,7 +939,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// A source header from a non-voter (syncing, benched, outside the
 	// lane) is no vote (spec §6.2, #202): holding it would walk or fill
 	// the heights only it has, by number, from it.
-	if msg.vote == voteSource && !t.counts(msg.upstream) && !slices.Contains(t.voters.Voters, msg.upstream) {
+	if msg.vote == voteSource && !t.isVoter(msg.upstream) {
 		return
 	}
 	// A block hash commits to its number, so a header naming a held hash,
@@ -979,37 +975,54 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		}
 		nd = t.hold(h)
 	}
-	// The block clock's phase: the first local sight of each new number,
-	// on any channel. A pushing voter that reports often (within a block)
-	// and newly reaches a number another channel brought first lags by the
-	// gap; a fetch lags as headClock.answered says. A held block says only
-	// that its voter holds it, not that it lacked the next.
+	// The fetcher's sights: the first local sight of each new number, by
+	// any voter's channel. A pushing voter that reports often (within a
+	// block) and newly reaches a number another channel brought first lags
+	// by the gap; a fetch lags as headFetcher.answered says. A client's or
+	// integrity's answer is no vote: as a sight it moved the top while the
+	// view stood, so a proof of that block fetched nothing and the ticks
+	// held off a period. A header more than the window above the pins is
+	// no block of the lane's chain until the pins reach it: one voter's
+	// head far ahead (§19 U12), taken as a sight, stood as the highest
+	// block a voter likely holds (LikelyHeld) and stopped every lower
+	// sight.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {
 		from = now
 	}
-	if msg.vote == voteSource {
+	head := t.head()
+	near := head == nil || h.number <= head.number+uint64(t.window)
+	if near && msg.vote == voteSource {
 		switch {
-		case msg.via == HeaderHeld:
 		case !msg.via.pushed():
-			t.clock.answered(msg.upstream, h.number, msg.at)
+			t.fetcher.sampled(msg.at)
+			t.fetcher.answered(msg.upstream, h.number, msg.at)
 		default:
 			if prev := t.votes[msg.upstream]; t.alive(prev) && prev.h.number < h.number && now.Sub(t.voteAt[msg.upstream]) <= t.BlockTime() {
-				if seen := t.clock.sightOf(h.number); h.number <= t.clock.top() && !seen.IsZero() {
-					t.clock.bound(msg.upstream, now.Sub(seen), true)
+				if seen := t.fetcher.sightOf(h.number); h.number <= t.fetcher.top() && !seen.IsZero() {
+					t.fetcher.bound(msg.upstream, h.number, now.Sub(seen), true)
 				}
 			}
 		}
-		if h.number > t.clock.top() {
-			t.clock.bound(msg.upstream, 0, true)
-		}
 	}
+	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
+		// A voter's fetch that brought no newer head than its vote
+		// (ObserveHeadFetch): its hold evidence, no sample.
+		t.fetcher.answered(msg.upstream, h.number, msg.at)
+	}
+	first := near && msg.vote == voteSource && h.number > t.fetcher.top()
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
-	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime(), h.timestamp)
-	t.exportOff()
+	if near && msg.vote == voteSource {
+		t.fetcher.saw(h.number, now, from, msg.via)
+	}
+	if first {
+		// After the sight: the cache's first poll clears the bounds taken
+		// before it, its own voter's hold of this block too (review round 3).
+		t.fetcher.bound(msg.upstream, h.number, 0, true)
+	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()
@@ -1121,15 +1134,17 @@ func (t *ChainTracker) farAhead(h *chainHeader) bool {
 // §6.2, §6.5), read once per batch of tracker messages.
 type HashVoters struct {
 	// Voters are the lane's voters in selection order; settles and the
-	// block clock go to them.
+	// head fetcher go to them.
 	Voters []string
 	// Others are the lane's eligible upstreams that are no voters, in
 	// selection order: a tie's settle Asks them after the voters.
 	Others []string
 	// Hash are the hash voters: voters whose hash age is at most W. Need
-	// is q.Of(len(Hash)).
-	Hash []string
-	Need int
+	// is q.Of(len(Hash)); Quorum is q.Of(len(Voters)), how many voters a
+	// fresh read fetches: after an idle spell the hash votes have aged.
+	Hash   []string
+	Need   int
+	Quorum int
 	// Holders is the q-th highest block the lane's number voters hold by
 	// their shared counters or this instance's answers from them (spec
 	// §6.5 Firm); 0 while unknown.
@@ -1138,10 +1153,6 @@ type HashVoters struct {
 	// guarantee subsets (servedTip.guaranteedFor, guaranteedMethods), which
 	// the view's Head never passes; 0 while none constrains it.
 	Guarantee int64
-	// Capping are the guarantee subsets' number voters at or below
-	// Guarantee: only their newer heads raise it, so the block clock
-	// fetches one of them each block the cap holds the Head back.
-	Capping []string
 	// Vendors is the network's vendor table (meetsEvidence); nil when
 	// intake published none.
 	Vendors *Vendors
@@ -1164,7 +1175,7 @@ func (t *ChainTracker) readVoters() {
 	if !ok {
 		// Without intake the vendors are unknown: no vote alone is evidence
 		// enough for PinFresh, which then needs a settle.
-		t.voters = HashVoters{Need: 1, all: true}
+		t.voters = HashVoters{Need: 1, Quorum: 1, all: true}
 		return
 	}
 	old := t.voters.Hash
@@ -1186,6 +1197,12 @@ func (t *ChainTracker) readVoters() {
 // hash voter of the lane.
 func (t *ChainTracker) counts(upstreamId string) bool {
 	return t.voters.all || slices.Contains(t.voters.Hash, upstreamId)
+}
+
+// isVoter reports whether upstreamId's answers bound its holds in this
+// tracker: a hash voter or a voter of the lane.
+func (t *ChainTracker) isVoter(upstreamId string) bool {
+	return t.counts(upstreamId) || slices.Contains(t.voters.Voters, upstreamId)
 }
 
 // vendorTable is the network's vendor table as the tracker last read it;
@@ -2093,6 +2110,15 @@ func (t *ChainTracker) apply(path []*node) {
 	if mv.rewinds {
 		t.rewindDue = mv.rewindDue
 	}
+	// The fetcher's top stays within the window above the pins, as its
+	// sights do (handleHeader): one sighted before the first pins can be
+	// a voter's far ahead (§19 U12). After a move down, it stays at the
+	// head.
+	keep := head.number + uint64(t.window)
+	if old := pub.head(); old != nil && head.number < old.number {
+		keep = head.number
+	}
+	t.rewindFetcher(keep)
 	if mv.revertedFinal != nil {
 		t.revertedFinal.Store(mv.revertedFinal)
 	}
@@ -2656,7 +2682,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		telemetry.GaugeHandle(telemetry.MetricHeadFirmLagBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(float64(h.number - min(s.firm, h.number)))
 	}
 	if h != nil && h != prev {
-		if seen := t.clock.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
+		if seen := t.fetcher.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
 			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen).Seconds())
 		}
 	}
@@ -2668,7 +2694,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			for len(t.reached) > 0 && t.reached[len(t.reached)-1].number >= h.number {
 				t.reached = t.reached[:len(t.reached)-1]
 			}
-			t.reached = append(t.reached, clockSight{number: h.number, at: time.Now()})
+			t.reached = append(t.reached, headSight{number: h.number, at: time.Now()})
 			if over := len(t.reached) - t.window; over > 0 {
 				t.reached = slices.Delete(t.reached, 0, over)
 			}
@@ -2712,7 +2738,7 @@ type arrivalSeen struct {
 }
 
 // arrivalEMA folds sample d into average avg at the weight of one block in
-// 8, as the clock's round trips (sampleRTT); the first sample is the
+// 8, as the fetcher's round trips (sampleRTT); the first sample is the
 // average.
 func arrivalEMA(avg time.Duration, ok bool, d time.Duration) time.Duration {
 	if !ok {
@@ -2733,13 +2759,13 @@ func arrivalEMA(avg time.Duration, ok bool, d time.Duration) time.Duration {
 //     bound). Its first answer bounds nothing. A gauge, not a histogram:
 //     one series per voter and bound.
 func (t *ChainTracker) observeDelays(msg trackerMsg, h *chainHeader) {
-	if msg.vote != voteSource || msg.via == HeaderHeld || msg.recv.IsZero() {
+	if msg.vote != voteSource || msg.recv.IsZero() {
 		return
 	}
 	ts := time.Unix(int64(h.timestamp), 0)
 	recv := max(msg.recv.Sub(ts), 0)
 	project, network := t.projectId(), t.networkLabel()
-	if top := t.clock.top(); top > 0 && h.number > top {
+	if top := t.fetcher.top(); top > 0 && h.number > top {
 		telemetry.ObserverHandle(telemetry.MetricHeadSightDelaySeconds, project, network, msg.via.label()).Observe(recv.Seconds())
 	}
 	a, ok := t.arrivals[msg.upstream]
@@ -2762,21 +2788,6 @@ func (t *ChainTracker) observeDelays(msg trackerMsg, h *chainHeader) {
 	}
 	next.top = h.number
 	t.arrivals[msg.upstream] = next
-}
-
-// exportOff sets erpc_head_clock_offset_blocks to the clock's offset when
-// it moved: where the ladder's last rung aims, in block times after the
-// predicted sight (headClock.off); on a slot chain, where its probe aims
-// after the slot's timestamp (headClock.aim).
-func (t *ChainTracker) exportOff() {
-	off := t.clock.off
-	if t.clock.arrival {
-		off = float64(t.clock.aim) / float64(t.sampledBlockTime())
-	}
-	if off != t.offShown {
-		t.offShown = off
-		telemetry.GaugeHandle(telemetry.MetricHeadClockOffsetBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(off)
-	}
 }
 
 // sampleView hands each new view Head of the network-wide tracker to the
@@ -3773,7 +3784,7 @@ func (v View) Changed() <-chan struct{} { return v.s.changed }
 func (t *ChainTracker) ReachedAt(n uint64) time.Time {
 	t.reachedMu.Lock()
 	defer t.reachedMu.Unlock()
-	i, _ := slices.BinarySearchFunc(t.reached, n, func(s clockSight, n uint64) int {
+	i, _ := slices.BinarySearchFunc(t.reached, n, func(s headSight, n uint64) int {
 		switch {
 		case s.number < n:
 			return -1
@@ -4657,7 +4668,7 @@ func (nt *networkTrackers) get(n common.Network, groupKey, selector, lane string
 // current votes, and waits at most W for t to take them: the read that
 // made t serves its Head at once (rule 4), from votes linked as wide links
 // them, not after the voters' next votes. The pins are held as history,
-// never as sights of the block clock; t drops the votes of upstreams
+// never as sights of the head fetcher; t drops the votes of upstreams
 // outside its lane.
 func seedLane(ctx context.Context, wide, t *ChainTracker) {
 	ctx, cancel := context.WithTimeout(ctx, wide.W())
@@ -4807,6 +4818,24 @@ func ObserveSourceHeader(n common.Network, u common.Upstream, sh SourceHeader, a
 	})
 }
 
+// ObserveHeadFetch hands the trackers of u's lanes sh, a fetch of u's
+// latest sent at at that came via and answered at or below u's vote,
+// which intake takes as no new vote (a health poll's, a client read's):
+// an answer, as a client's is, and u's hold evidence (headFetcher.answered),
+// shed with the answers when the mailbox fills. No
+// sample of the loop's: a voter stuck a block back, polled or read faster
+// than P, held every tick off, and its closures grew the mailbox without
+// bound (review round 4). A push is no fetch.
+func ObserveHeadFetch(n common.Network, u common.Upstream, sh SourceHeader, at time.Time, via HeaderKind) {
+	if via.pushed() || at.IsZero() || sh.h == nil {
+		return
+	}
+	id := u.Id()
+	lanesOf(n, u, func(t *ChainTracker) {
+		t.mb.put(trackerMsg{kind: msgHeader, upstream: id, vote: voteNone, hdr: sh.h, at: at})
+	})
+}
+
 // ObserveFinalizedHeader hands the header u's finalized poll answered on
 // this instance to the trackers of u's lanes, as u's finalized evidence
 // (spec §6.5); it is never shared.
@@ -4860,7 +4889,7 @@ func HoldersMoved(n common.Network, u common.Upstream) {
 	lanesOf(n, u, (*ChainTracker).VotersChanged)
 }
 
-// DemandChanged makes every tracker of n check whether its block clock
+// DemandChanged makes every tracker of n check whether its head fetcher
 // runs (spec §6.8): a tap needing newHeads opened or closed. It never
 // blocks.
 func DemandChanged(n common.Network) { tickTrackers(n) }

@@ -138,12 +138,15 @@ type EvmStatePoller struct {
 
 	// headAsk is the upstream's one head fetch schedule (Ask).
 	headAsk headAsk
-	// clockTurn is the unix nanoseconds by which a lane's block clock
-	// planned a turn of this upstream, the latest of its lanes' (ClockTurn).
-	clockTurn atomic.Int64
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
+	// loopMu guards loopNotes, each lane head loop's last note that it
+	// rotates over the upstream (LoopRuns), by lane key. reportPace is the
+	// pace of the health poll's last pass, nanoseconds (HeadReportPeriod).
+	loopMu     sync.Mutex
+	loopNotes  map[string]loopNote
+	reportPace atomic.Int64
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -264,7 +267,7 @@ func (e *EvmStatePoller) Bootstrap(ctx context.Context) error {
 	}
 	interval := cfg.Evm.StatePollerInterval.Duration()
 	if interval == 0 {
-		// Only the full state poll is off: the lane's block clock still
+		// Only the health poll is off: the lane's head fetcher still
 		// Asks the upstream's head.
 		e.logger.Debug().Msg("skipping evm state poller for upstream as interval is 0")
 		return nil
@@ -306,25 +309,108 @@ func (e *EvmStatePoller) Wait() {
 	}
 }
 
-// pollLoop runs a full state poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within latestPace.
+// pollLoop runs a health poll every interval (spec §6.8): its latest
+// part is met by any local fetch sent within its pace (latestPace). A
+// latest part met by evidence taken at at runs again at at plus the pace
+// (at least the cadence), alone, at once when the pass ended past that:
+// a fetch sent just after a pass met the next pass too, and the
+// upstream's report then aged up to two paces (§19 U12); a pass whose
+// finalized or syncing part outlasted the slack waited an interval more.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	latest := time.NewTimer(interval)
+	defer latest.Stop()
 	for {
+		var at time.Time
+		var pace time.Duration
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
 		case <-ticker.C:
+			pace = e.latestPace(interval, time.Now())
+			// Before the pass: a slow finalized or syncing part held the
+			// old period while the report already aged past it (review
+			// round 3).
+			e.reportPace.Store(int64(pace))
+			at = e.pollPass(pace)
+		case <-latest.C:
+			pace = e.latestPace(interval, time.Now())
+			e.reportPace.Store(int64(pace))
+			at = e.pollLatestPass(pace)
 		}
-		e.pollPass(interval)
+		next := interval
+		if !at.IsZero() {
+			next = max(time.Until(at.Add(max(pace, e.pollCadence()))), 0)
+		}
+		latest.Reset(next)
 	}
 }
 
-// pollPass is one full state poll, its latest part met by any local fetch
-// sent within latestPace. A panic ends the pass, never the loop.
-func (e *EvmStatePoller) pollPass(interval time.Duration) {
+// loopNote is a lane's head loop's note on an upstream it rotates over:
+// the loop fetches each voter about once a rotation until until.
+type loopNote struct {
+	until    time.Time
+	rotation time.Duration
+}
+
+// LoopRuns notes that lane's head loop rotates over the upstream until
+// until, one fetch of each voter a rotation (latestPace). Each lane keeps
+// its own note: one shared note dropped a lane's renewal whenever its
+// rotation grew past another's, and the poll fetched beside the loop.
+func (e *EvmStatePoller) LoopRuns(lane string, rotation time.Duration, until time.Time) {
+	if e.IsObjectNull() {
+		return
+	}
+	e.loopMu.Lock()
+	defer e.loopMu.Unlock()
+	if e.loopNotes == nil {
+		e.loopNotes = make(map[string]loopNote)
+	}
+	e.loopNotes[lane] = loopNote{until: until, rotation: rotation}
+}
+
+// latestPace is how old a local fetch may be and still meet the health
+// poll's latest part at now: the interval; while a lane's head loop
+// rotates over the upstream (LoopRuns), the interval plus the tightest
+// running rotation, at most two intervals: the poll leaves the upstream
+// to the loop's next visit and fetches only when that visit did not come
+// (§19 P20-asym-slow: polls fetched 1.17 a block beside the loop).
+func (e *EvmStatePoller) latestPace(interval time.Duration, now time.Time) time.Duration {
+	e.loopMu.Lock()
+	defer e.loopMu.Unlock()
+	rotation := time.Duration(-1)
+	for lane, n := range e.loopNotes {
+		switch {
+		case !now.Before(n.until):
+			delete(e.loopNotes, lane)
+		case rotation < 0 || n.rotation < rotation:
+			rotation = n.rotation
+		}
+	}
+	if rotation < 0 {
+		return interval
+	}
+	return interval + min(rotation, interval)
+}
+
+// HeadReportPeriod is how long the upstream's head report may age before
+// its health poll fetches again: the pace of the poll's last pass
+// (latestPace), 0 before any. The health tracker credits a report that
+// long: credited one interval, a report a loop's rotation held back read
+// as lag.
+func (e *EvmStatePoller) HeadReportPeriod() time.Duration {
+	if e.IsObjectNull() {
+		return 0
+	}
+	return time.Duration(e.reportPace.Load())
+}
+
+// pollPass is one health poll, its latest part met by any local fetch
+// sent within pace: the time of the latest part's evidence, zero for
+// none. A panic ends the pass, never the loop.
+func (e *EvmStatePoller) pollPass(pace time.Duration) (at time.Time) {
 	defer e.recoverHeadPanic("poll-loop")
 	// Calculate timeout based on shared state config:
 	// 1. Wait for distributed lock (up to lockTtl)
@@ -345,7 +431,8 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 
 	nctx, cancel := context.WithTimeout(e.appCtx, timeout)
 	defer cancel()
-	if err := e.poll(nctx, e.latestPace(interval)); err != nil {
+	at, err := e.poll(nctx, pace)
+	if err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
 				Msgf("shutting down evm state poller due to context cancellation (e.g. app exiting)")
@@ -353,34 +440,40 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 			e.logger.Warn().Err(err).Msgf("failed to poll evm state")
 		}
 	}
+	return at
 }
 
-// latestPace is how old a local fetch may be and still meet a full poll's
-// latest part: interval, or, while a block clock has a turn of this
-// upstream planned (ClockTurn), interval plus a block, at most two
-// intervals: the turn lands at most a block after it is due, so the poll
-// fetches only when the clock did not send it. A clock that planned no
-// turn of the upstream never holds its poll past the interval, whatever
-// its block time estimate.
-func (e *EvmStatePoller) latestPace(interval time.Duration) time.Duration {
-	if e.tracker == nil || time.Now().UnixNano() > e.clockTurn.Load() {
-		return interval
+// pollLatestPass is a health poll's latest part alone (pollLoop): the
+// time of its evidence, zero for none.
+func (e *EvmStatePoller) pollLatestPass(pace time.Duration) (at time.Time) {
+	defer e.recoverHeadPanic("poll-loop")
+	at, err := e.pollLatest(e.appCtx, pace)
+	if err != nil {
+		e.logger.Debug().Err(err).Msg("failed to get latest block number in evm state poller")
 	}
-	return interval + min(e.tracker.GetNetworkBlockTime(e.upstream.NetworkId()), interval)
+	return at
 }
 
-// ClockTurn notes that a lane's block clock planned a turn of the
-// upstream by by (spec §6.8, latestPace).
-func (e *EvmStatePoller) ClockTurn(by time.Time) {
-	if e.IsObjectNull() {
-		return
-	}
-	for n := by.UnixNano(); ; {
-		cur := e.clockTurn.Load()
-		if cur >= n || e.clockTurn.CompareAndSwap(cur, n) {
-			return
+// pollLatest is a health poll's latest part: an Ask with a hash need, a
+// local fetch (spec §6.3, §6.8): a hash vote, and the block time sample
+// of a poll-only network; any local fetch within pace meets it, the head
+// loop's included. It waits as long as for the finalized counter's
+// refresh, and the fetch goes on without it: a node that holds its answer
+// must not hold the upstream's registration. at is when its evidence was
+// taken, zero for none; a wait cut short is no error, and its at is the
+// fetch it joined only while that fetch is within pace: a fetch hung past
+// it re-ran the part at once, every wait, until it ended.
+func (e *EvmStatePoller) pollLatest(ctx context.Context, pace time.Duration) (at time.Time, err error) {
+	actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
+	defer cancel()
+	a := e.Ask(actx, common.HeadNeedHash, pace, time.Time{}, common.AskPoll)
+	if a.Err != nil && actx.Err() != nil && ctx.Err() == nil {
+		if !time.Now().Before(a.At.Add(max(pace, e.pollCadence()))) {
+			return time.Time{}, nil
 		}
+		return a.At, nil
 	}
+	return a.At, a.Err
 }
 
 func (e *EvmStatePoller) SetNetworkConfig(cfg *common.NetworkConfig) {
@@ -410,39 +503,29 @@ func (e *EvmStatePoller) bindPolledLocked() {
 // Poll fetches the upstream's state: latest, finalized, syncing and the
 // earliest probes.
 func (e *EvmStatePoller) Poll(ctx context.Context) error {
-	return e.poll(ctx, 0)
+	_, err := e.poll(ctx, 0)
+	return err
 }
 
 // poll is Poll with its latest part met by a local fetch sent within
-// latestPace (at least the cadence): requests that Ask the upstream often
-// enough keep its hash vote as fresh as the interval poll would, and the
-// poll sends no latest fetch of its own (spec §6.8 periodic poll).
-func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) error {
+// latestPace (at least the cadence): the head loop and requests that Ask
+// the upstream often enough keep its hash vote as fresh as the interval
+// poll would, and the poll sends no latest fetch of its own (spec §6.8
+// health poll). at is when the latest part's evidence was taken.
+func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) (at time.Time, err error) {
 	var wg sync.WaitGroup
 	var errs []error
 	ermu := &sync.Mutex{}
 
-	// Latest: an Ask with a hash need, a local fetch (spec §6.3, §6.8):
-	// a hash vote, and the block time sample of a poll-only network; the
-	// block clock's turn of this upstream meets it. The poll waits for it
-	// as long as for the finalized counter's refresh, and the fetch goes
-	// on without it: a node that holds its answer must not hold the
-	// upstream's registration.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
-		defer cancel()
-		err := e.Ask(actx, common.HeadNeedHash, latestPace, time.Time{}, common.AskPoll).Err
-		if err != nil && actx.Err() != nil && ctx.Err() == nil {
-			return
-		}
-		if err != nil {
+		var err error
+		if at, err = e.pollLatest(ctx, latestPace); err != nil {
 			e.logger.Debug().Err(err).Msg("failed to get latest block number in evm state poller")
 			ermu.Lock()
 			errs = append(errs, err)
 			ermu.Unlock()
-			return
 		}
 	}()
 
@@ -531,10 +614,10 @@ func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) err
 	wg.Wait()
 
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return at, errors.Join(errs...)
 	}
 
-	return nil
+	return at, nil
 }
 
 // resolveDebounce returns the debounce interval for poll methods.
@@ -825,42 +908,6 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		}
 		return sh
 	}
-}
-
-// errHeldNotFound: a held fetch's node answered no block for the number.
-var errHeldNotFound = errors.New("node answered no block")
-
-// FetchHeld fetches block number from the upstream for the block clock:
-// a by-hash answer's proven block (spec §6.4, §6.8 proof probe), or the
-// shared early fetch of
-// a block reads wait for (§6.8). By number, the node answers its
-// canonical block: by hash it answers a side block it saw too, which
-// would vote an orphan. Its header, with an intake bound, goes to it as
-// this upstream's held header (HeaderHeld), sent at the answer's At; the
-// answer carries it once it passed intake's checks. It is no head fetch:
-// the head schedule's single flight and backoff stay the polls' (§6.8).
-func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.HeadAnswer {
-	bound := e.pollSrc.Load()
-	if e.IsObjectNull() || !e.askable() || bound == nil {
-		return common.HeadAnswer{Outcome: common.AskBackoff}
-	}
-	ctx, cancel := context.WithTimeout(ctx, askTimeout)
-	defer cancel()
-	sent := time.Now()
-	a := common.HeadAnswer{Outcome: common.AskFetched, At: sent}
-	b, err := e.fetchBlock(ctx, "0x"+strconv.FormatUint(number, 16), common.UpstreamPoliciesHeadAsk)
-	switch {
-	case err != nil:
-		a.Err = err
-	case b.number == 0:
-		a.Err = errHeldNotFound
-	case uint64(b.number) != number:
-		a.Err = fmt.Errorf("node answered block %d for number %d", b.number, number)
-	case e.observe(bound, b.header, b.malformed, HeaderHeld, sent, time.Now()):
-		a.Header = b.header
-	}
-	a.Block = e.LatestBlock()
-	return a
 }
 
 // askable: the poller has a latest counter to Ask for.
@@ -1208,10 +1255,14 @@ func (e *EvmStatePoller) backoff() time.Duration {
 	return backoffDelay(cadence, e.headAsk.waits(benched))
 }
 
-// HeadBackingOff reports whether the upstream's head fetches back off: a
-// node failure or, while benched, an idle answer in a row, and the last
-// fetch's send plus the backed-off cadence still ahead.
+// HeadBackingOff reports whether the upstream's head fetches back off:
+// latest given up (latestGiveUp), or a node failure or, while benched, an
+// idle answer in a row, and the last fetch's send plus the backed-off
+// cadence still ahead.
 func (e *EvmStatePoller) HeadBackingOff() bool {
+	if e.givenUp(&e.latestGiveUp) {
+		return true
+	}
 	cadence, benched := e.pollCadence(), e.headBenched()
 	a := &e.headAsk
 	a.mu.Lock()
@@ -1407,7 +1458,7 @@ type pollSource struct {
 type HeaderKind uint8
 
 const (
-	// HeaderPolled: a poll of latest, the block clock's included; it votes
+	// HeaderPolled: a poll of latest, the head fetcher's included; it votes
 	// (spec §6.3).
 	HeaderPolled HeaderKind = iota
 	// HeaderStreamed: a push on its source's own channel (spec §6.2).
@@ -1417,23 +1468,17 @@ const (
 	HeaderForkPolled
 	// HeaderCached: the cache's poll of latest at the voter's own server
 	// (spec §6.8 cache head): it votes as a poll does, and reaches the
-	// block clock as a push does, since no fetch of the voter brought it.
+	// head fetcher as a push does, since no fetch of the voter brought it.
 	HeaderCached
 	// HeaderReadFull: a client's read of latest with its transactions,
 	// sent as the tag (spec §6.4 client read): it votes as a poll does;
 	// its header lacks the block's transaction hashes, so it seeds no
 	// cache entry of the block (§6.8 seed).
 	HeaderReadFull
-	// HeaderHeld: a block the block clock fetched by number, a by-hash
-	// answer's proven block or a read ahead's shared early fetch (FetchHeld,
-	// spec §6.4, §6.8): it votes as a poll does, the node holds the block;
-	// it says nothing of the node's head above it, so it bounds no hold of
-	// a later block (§6.8 hold bounds).
-	HeaderHeld
 )
 
-// pushed: no fetch of the voter brought the header, so to the block clock
-// it arrives as a push does.
+// pushed: no fetch of the voter brought the header, so to the head
+// fetcher it arrives as a push does.
 func (k HeaderKind) pushed() bool { return k == HeaderStreamed || k == HeaderCached }
 
 // label names k in metrics: the via of erpc_head_sight_delay_seconds.
@@ -1449,8 +1494,6 @@ func (k HeaderKind) label() string {
 		return "cache"
 	case HeaderReadFull:
 		return "read"
-	case HeaderHeld:
-		return "held"
 	}
 	return "unknown"
 }
@@ -1540,9 +1583,9 @@ func (e *EvmStatePoller) pollCadence() time.Duration {
 
 // BackedOffCadence is how often this upstream's latest head reaches this
 // instance at least, the head bench's cadence (spec §6.1, §6.8): a push
-// source pushes every head, so its cadence; any other gets its turn of
-// the block clock and its full poll every interval, so the interval or
-// the backoff, the longer.
+// source pushes every head, so its cadence; any other gets the head
+// fetcher's fetches and its health poll every interval, so the interval
+// or the backoff, the longer.
 func (e *EvmStatePoller) BackedOffCadence() time.Duration {
 	if b := e.pollSrc.Load(); b != nil && b.intake.PushSource(e.upstream.Id()) {
 		return e.pollCadence()
