@@ -36,22 +36,25 @@ type headFetcher struct {
 	// or answered a fetch of the loop (answered): a tick within P of it
 	// fetches nothing, and the next goes P after it.
 	fetchedAt time.Time
-	// nextAt is the loop's next tick; rot the rotation's next voter; halt
-	// the gap a halt backed the ticks off to, 0 while blocks come; pace the
-	// demand's pace at the last tick.
+	// nextAt is the loop's next tick; holdAt its next hold sample (holdSamples);
+	// rot the rotation's next voter; halt the gap a halt backed the ticks
+	// off to, 0 while blocks come; pace the demand's pace at the last tick.
 	nextAt time.Time
+	holdAt time.Time
 	rot    int
 	halt   time.Duration
 	pace   time.Duration
 }
 
 // fetchAsk is one fetch the loop sent: to voter id at sent, when top was
-// the top sight; kind labels erpc_head_fetch_total; done once answered.
+// the top sight; kind labels erpc_head_fetch_total; hold marks a hold
+// sample (holdSamples); done once answered.
 type fetchAsk struct {
 	id   string
 	sent time.Time
 	top  uint64
 	kind string
+	hold bool
 	done bool
 }
 
@@ -190,22 +193,29 @@ func (c *headFetcher) quiet(p, bt time.Duration, cands []fetchCandidate) time.Du
 	return p
 }
 
-// fetchDue is when the tracker must run the loop again: its next tick, or
-// the end of a fresh read's W.
+// fetchDue is when the tracker must run the loop again: its next tick, its
+// next hold sample (holdSamples), or the end of a fresh read's W, the soonest.
 func (t *ChainTracker) fetchDue() time.Time {
 	at := t.fetcher.nextAt
-	if fr := t.fresh.Load(); fr != nil && !fr.by.IsZero() && (at.IsZero() || fr.by.Before(at)) {
-		return fr.by
+	soon := func(d time.Time) {
+		if !d.IsZero() && (at.IsZero() || d.Before(at)) {
+			at = d
+		}
+	}
+	soon(t.fetcher.holdAt)
+	if fr := t.fresh.Load(); fr != nil {
+		soon(fr.by)
 	}
 	return at
 }
 
-// fetchCandidate is one voter the loop may fetch, its poller, and its
-// explicit statePollerDebounce (0: none).
+// fetchCandidate is one voter the loop may fetch, its poller, its
+// explicit statePollerDebounce (0: none) and its health poll's interval.
 type fetchCandidate struct {
 	id       string
 	poller   common.EvmStatePoller
 	debounce time.Duration
+	interval time.Duration
 }
 
 // fetchCandidates are the lane's voters the loop may fetch now, sorted by
@@ -245,6 +255,7 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 			cand := fetchCandidate{id: id, poller: p}
 			if cfg := ups[i].Config(); cfg != nil && cfg.Evm != nil {
 				cand.debounce = cfg.Evm.StatePollerDebounce.Duration()
+				cand.interval = cfg.Evm.StatePollerInterval.Duration()
 			}
 			out = append(out, cand)
 		}
@@ -279,18 +290,6 @@ func (c *headFetcher) next(cands []fetchCandidate, now time.Time) (fetchCandidat
 	return fetchCandidate{}, false
 }
 
-// unbounded is the first eligible voter of cands with no hold bounds
-// (the cache's first poll cleared them, or it joined since); false with
-// none.
-func (c *headFetcher) unbounded(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
-	for _, cand := range cands {
-		if v := c.ups[cand.id]; (v == nil || len(v.bounds) == 0) && c.eligible(cand, now) {
-			return cand, true
-		}
-	}
-	return fetchCandidate{}, false
-}
-
 // headDemand reports whether the loop runs, and the fastest pace its
 // demand needs heads at (0 every block): a fresh read, a read of latest
 // within 2 W, or a tap that needs newHeads (demand). With none, only the
@@ -316,7 +315,8 @@ func (t *ChainTracker) HeadDemanded() bool {
 func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 
 // runFetcher runs after every batch (spec §6.8): it runs the fresh read
-// (runFresh), then, while the lane has demand and the tick is due, ticks:
+// (runFresh) and, while the lane has demand, its hold samples (holdSamples);
+// then, while the tick is due, ticks:
 // the next tick a period on (the pace, when paced demand alone is
 // slower; on a halt, the top sight older than two periods and 2 bt, a gap
 // doubled each tick, at most W). Demand that tightens, or a period that
@@ -344,7 +344,7 @@ func (t *ChainTracker) runFetcher() {
 		// read (review round 3: the loop stayed stopped under reads).
 		t.loopRuns.Store(false)
 		if pace, demanded = t.headDemand(time.Now()); !demanded {
-			c.nextAt, c.pace = time.Time{}, 0
+			c.nextAt, c.holdAt, c.pace = time.Time{}, time.Time{}, 0
 			return
 		}
 	}
@@ -356,6 +356,7 @@ func (t *ChainTracker) runFetcher() {
 	bt := t.BlockTime()
 	cands := t.fetchCandidates()
 	p := max(c.period(bt, cands), pace)
+	t.holdSamples(cands, bt, now)
 	if c.nextAt.After(now.Add(max(p, c.halt))) {
 		c.nextAt = time.Time{}
 	}
@@ -376,14 +377,6 @@ func (t *ChainTracker) runFetcher() {
 		}
 	}
 	if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt, cands) {
-		// While pushes or the cache lead, a voter with no hold bounds gets
-		// one fetch: a method-only lane's Latest (LikelyHeld) needs one,
-		// and the cache's first poll cleared them (review round 3).
-		if c.sights[n-1].pushed && now.Sub(c.fetchedAt) >= p {
-			if cand, ok := c.unbounded(cands, now); ok {
-				t.fire(cand.id, now, "tick", time.Time{})
-			}
-		}
 		return
 	}
 	if now.Sub(c.fetchedAt) < p {
@@ -397,6 +390,52 @@ func (t *ChainTracker) runFetcher() {
 			if ep, ok := cand.poller.(*EvmStatePoller); ok {
 				ep.LoopRuns(t.groupKey, time.Duration(len(cands))*p, now.Add(3*p))
 			}
+		}
+	}
+}
+
+// holdSamples sends the lane's hold samples while pushes or the cache lead (the
+// top sight pushed): each eligible voter whose health poll falls due
+// within a block is fetched at its hold time, the top sight's evidence
+// plus its held wait (heldWait), at most bt; one with no hold bounds yet
+// (the cache's first poll cleared them, or it joined since) at once, once
+// a top sight. The fetch meets the poll's latest part (pollPass takes any
+// local fetch within its pace), so it sends no fetch the poll would not;
+// sent where the voter's hold most likely turns, its answer bounds that
+// hold tightly, held or not. Polls at their own phase found blocks held
+// 0.6-1 s after their sights, and the state lane's Latest waited out
+// those bounds (§19 P21-avax: 2 blocks below the top sight in 14% of
+// reads, main 1.5%): main's held votes. holdAt is the next hold time not
+// reached yet, zero for none.
+func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
+	c := &t.fetcher
+	c.holdAt = time.Time{}
+	n := len(c.sights)
+	if n == 0 || !c.sights[n-1].pushed {
+		return
+	}
+	from := c.sights[n-1].from
+	for _, cand := range cands {
+		at, bounded := from, false
+		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
+			wait, _ := v.heldWait()
+			at, bounded = from.Add(min(wait, bt)), true
+		}
+		asked := cand.poller.LatestAskAt()
+		if !asked.Before(from) || bounded && (cand.interval <= 0 || at.Before(asked.Add(cand.interval-bt))) {
+			continue
+		}
+		if at.After(now) {
+			if c.holdAt.IsZero() || at.Before(c.holdAt) {
+				c.holdAt = at
+			}
+			continue
+		}
+		if !c.eligible(cand, now) {
+			continue
+		}
+		if f := t.fire(cand.id, now, "tick", time.Time{}); f != nil {
+			f.hold = true
 		}
 	}
 }
@@ -565,9 +604,6 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Ti
 func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 	c := &t.fetcher
 	f.done = true
-	if v := c.ups[f.id]; v != nil && v.out == f {
-		v.out = nil
-	}
 	if !a.At.IsZero() && a.At.After(c.taken[f.id]) {
 		c.taken[f.id] = a.At
 	}
@@ -592,6 +628,9 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 		if n > f.top {
 			outcome = "new"
 		}
+	}
+	if v := c.ups[f.id]; v != nil && v.out == f {
+		v.out = nil
 	}
 	if f.kind == "proof" && c.proved > c.top() && !c.proving() {
 		// No proof out found a block above the top: a later proof of it may

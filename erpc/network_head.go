@@ -809,10 +809,11 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // lane's Firm: celo's held `eth_call`s slept a lack spike's estimate to W
 // while a vendor held the block. A first attempt waits at most a block
 // time, which a holder's usual lag is within; a miss's retry, the
-// request's last, at most W, reading each one's held wait only from a
-// full window, and waiting for evidence of one without: a retry
-// at once, or at the next one's held wait, missed too (P21-avax: 4-9
-// follow-ups failed per run, most in a pod's first 10 s). It ends with
+// request's last, at most W, reading each one's longest current bound
+// only from a full window (ChainTracker.HeldAt, surely), and waiting for
+// evidence of one without: a retry at once, or at the next one's held
+// wait, missed too (P21-avax: 4-9 follow-ups failed per run, most in a
+// pod's first 10 s). It ends with
 // ctx. The request itself is the probe: no head fetch is sent for it. With
 // no upstream but those whose hash vote left the pins below bn, no holder
 // can come: it sends at once, as before the wait. Upstreams short of an

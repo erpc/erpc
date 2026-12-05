@@ -135,15 +135,22 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 // now if there is one, else when it comes (saw); each answer is decided
 // once, and one sent before the voter's last decided answer adds nothing:
 // a slow fetch that came late moved the answer back (review round 4).
+// While pushes or the cache lead, only a hold sample (holdSamples) bounds a
+// hold from above: any other fetch went at its own phase, up to a block
+// after the hold, and a voter's longest bound (holdAfter) stood at 2-3.7 s
+// on a vendor 250-500 ms behind (§19 P21-avax).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	v := c.voter(id)
 	if sent.Before(v.askedAt) || sent.Equal(v.askedAt) && number <= v.asked {
 		return
 	}
 	v.asked, v.askedAt, v.open = number, sent, true
-	for _, s := range c.sights {
-		if s.number == number {
-			c.bound(id, number, max(sent.Sub(s.from), 0), true)
+	n := len(c.sights)
+	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || n == 0 || !c.sights[n-1].pushed {
+		for _, s := range c.sights {
+			if s.number == number {
+				c.bound(id, number, max(sent.Sub(s.from), 0), true)
+			}
 		}
 	}
 	var above headSight
@@ -195,10 +202,10 @@ func (c *headFetcher) bound(id string, n uint64, d time.Duration, held bool) {
 // holdCredit is what the fetcher published for readers on other
 // goroutines: its recent first sights; after, the held wait of each voter
 // seen holding a block (heldWait); wait, every voter's held wait or, not
-// yet seen holding one, its longest lack; sure, the after of each voter
-// whose bounds fill the window; likely, the holdAfter of each voter seen
-// holding a block. moved is closed when the next publish replaces it, so
-// a held block's wait wakes on new evidence.
+// yet seen holding one, its longest lack; likely, the holdAfter of each
+// voter seen holding a block; sure, its likely once its bounds fill the
+// window. moved is closed when the next publish replaces it, so a held
+// block's wait wakes on new evidence.
 type holdCredit struct {
 	sights                    []headSight
 	after, wait, sure, likely map[string]time.Duration
@@ -224,7 +231,7 @@ func (t *ChainTracker) publishCredit() {
 			likely, wasLikely := p.likely[id]
 			long, isLikely := v.holdAfter()
 			if _, had := p.after[id]; !voted || had != ok || wait != d ||
-				isSure != (ok && len(v.bounds) == creditFit) || isSure && sure != d ||
+				isSure != (isLikely && len(v.bounds) == creditFit) || isSure && sure != long ||
 				wasLikely != isLikely || isLikely && likely != long {
 				same = false
 				break
@@ -242,12 +249,12 @@ func (t *ChainTracker) publishCredit() {
 		p.wait[id] = d
 		if ok {
 			p.after[id] = d
-			if len(v.bounds) == creditFit {
-				p.sure[id] = d
-			}
 		}
-		if d, ok := v.holdAfter(); ok {
-			p.likely[id] = d
+		if long, ok := v.holdAfter(); ok {
+			p.likely[id] = long
+			if len(v.bounds) == creditFit {
+				p.sure[id] = long
+			}
 		}
 	}
 	old := t.credit.Swap(p)
@@ -346,9 +353,13 @@ func (p *holdCredit) holdsLikely(id string, s headSight, now time.Time) bool {
 }
 
 // HeldAt is when voter id holds block n, for a Held request's attempts
-// (spec §6.4 held): n's first sight plus id's held wait; with surely,
-// read only once its bounds fill the window (holdCredit.sure). False when
-// n is not among the recent sights, or id has no such wait.
+// (spec §6.4 held): n's first sight plus id's held wait; with surely, for
+// a miss's retry, plus its longest current bound (holdAfter), read only
+// once its bounds fill the window (holdCredit.sure): past the held wait,
+// the retry went to b or c 260-350 ms after the sight while they still
+// lacked the block, and the read failed (§19 P21-avax: 1-7 a run, main
+// 0-3). False when n is not among the recent sights, or id has no such
+// wait.
 func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
 	p := t.credit.Load()
 	if p == nil {
