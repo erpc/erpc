@@ -200,19 +200,12 @@ func (t *ChainTracker) fetchDue() time.Time {
 	return at
 }
 
-// fetchCandidate is one voter the loop may fetch, its poller, its
-// explicit statePollerDebounce (0: none) and its statePollerInterval.
+// fetchCandidate is one voter the loop may fetch, its poller, and its
+// explicit statePollerDebounce (0: none).
 type fetchCandidate struct {
 	id       string
 	poller   common.EvmStatePoller
 	debounce time.Duration
-	interval time.Duration
-}
-
-// due is when cand's health poll fetches latest unless a fetch meets it:
-// its last fetch of latest, any caller's, plus its interval.
-func (cand fetchCandidate) due() time.Time {
-	return cand.poller.LatestAskAt().Add(cand.interval)
 }
 
 // fetchCandidates are the lane's voters the loop may fetch now, sorted by
@@ -242,7 +235,6 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 			cand := fetchCandidate{id: id, poller: p}
 			if cfg := ups[i].Config(); cfg != nil && cfg.Evm != nil {
 				cand.debounce = cfg.Evm.StatePollerDebounce.Duration()
-				cand.interval = cfg.Evm.StatePollerInterval.Duration()
 			}
 			out = append(out, cand)
 		}
@@ -262,27 +254,31 @@ func (c *headFetcher) eligible(cand fetchCandidate, now time.Time) bool {
 	return cand.debounce <= 0 || !now.Before(cand.poller.LatestAskAt().Add(cand.debounce))
 }
 
-// next is the eligible voter of cands whose health poll falls due first
-// (due), ties in rotation order; false with none. The loop's fetch takes
-// that poll's place, as main's turns did: a fixed rotation visited 7
-// voters every 7 s, and the polls of those polled every 4-6 s fetched
-// beside it (P20-asym-slow: 1.17 poll fetches a block).
+// next is the rotation's next eligible voter of cands; false with none.
+// Picking the voter whose health poll fell due first starved the others
+// for a long interval's span where intervals differed, or were 0 (review
+// round 3); the polls' own pace leaves them to the loop (LoopRuns).
 func (c *headFetcher) next(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
-	best, first := -1, time.Time{}
 	for i := range cands {
 		j := (c.rot + i) % len(cands)
-		if !c.eligible(cands[j], now) {
-			continue
-		}
-		if due := cands[j].due(); best < 0 || due.Before(first) {
-			best, first = j, due
+		if c.eligible(cands[j], now) {
+			c.rot = j + 1
+			return cands[j], true
 		}
 	}
-	if best < 0 {
-		return fetchCandidate{}, false
+	return fetchCandidate{}, false
+}
+
+// unbounded is the first eligible voter of cands with no hold bounds
+// (the cache's first poll cleared them, or it joined since); false with
+// none.
+func (c *headFetcher) unbounded(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
+	for _, cand := range cands {
+		if v := c.ups[cand.id]; (v == nil || len(v.bounds) == 0) && c.eligible(cand, now) {
+			return cand, true
+		}
 	}
-	c.rot = best + 1
-	return cands[best], true
+	return fetchCandidate{}, false
 }
 
 // headDemand reports whether the loop runs, and the fastest pace its
@@ -331,13 +327,20 @@ func (t *ChainTracker) runFetcher() {
 	c := &t.fetcher
 	defer t.publishCredit()
 	now := time.Now()
-	t.runFresh(now)
+	sent := t.runFresh(now)
 	pace, demanded := t.headDemand(now)
 	if !demanded {
-		c.nextAt, c.pace = time.Time{}, 0
-		return
+		// A read marked between the look and the store saw the loop
+		// running and sent no tick: a second look after it catches that
+		// read (review round 3: the loop stayed stopped under reads).
+		t.loopRuns.Store(false)
+		if pace, demanded = t.headDemand(time.Now()); !demanded {
+			c.nextAt, c.pace = time.Time{}, 0
+			return
+		}
 	}
-	if pace < c.pace {
+	t.loopRuns.Store(true)
+	if pace < c.pace && !sent {
 		c.nextAt, c.halt = time.Time{}, 0
 	}
 	c.pace = pace
@@ -366,6 +369,14 @@ func (t *ChainTracker) runFetcher() {
 		}
 	}
 	if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt) {
+		// While pushes or the cache lead, a voter with no hold bounds gets
+		// one fetch: a method-only lane's Latest (LikelyHeld) needs one,
+		// and the cache's first poll cleared them (review round 3).
+		if c.sights[n-1].pushed && now.Sub(c.fetchedAt) >= p {
+			if cand, ok := c.unbounded(cands, now); ok {
+				t.fire(cand.id, now, "tick", time.Time{})
+			}
+		}
 		return
 	}
 	if now.Sub(c.fetchedAt) < p {
@@ -446,11 +457,11 @@ type freshRead struct {
 // runFresh sends a new fresh read's fetches, latest from up to q of the
 // lane's voters (Quorum: after an idle spell their hash votes aged, and q
 // of the fresh ones was one), eligible, in rotation order, and ends it
-// once over (freshOver).
-func (t *ChainTracker) runFresh(now time.Time) {
+// once over (freshOver); sent reports whether it sent them now.
+func (t *ChainTracker) runFresh(now time.Time) (sent bool) {
 	fr := t.fresh.Load()
 	if fr == nil {
-		return
+		return false
 	}
 	c := &t.fetcher
 	if !fr.sent {
@@ -469,12 +480,13 @@ func (t *ChainTracker) runFresh(now time.Time) {
 			}
 		}
 		if len(fr.asks) > 0 {
-			c.nextAt = now.Add(c.period(t.BlockTime()))
+			c.nextAt, sent = now.Add(c.period(t.BlockTime())), true
 		}
 	}
 	if t.freshOver(fr, now) {
 		t.endFresh()
 	}
+	return sent
 }
 
 // freshOver reports whether fresh read fr is served: the view's head rose
@@ -548,18 +560,19 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 	if v := c.ups[f.id]; v != nil && v.out == f {
 		v.out = nil
 	}
-	if !a.At.IsZero() {
-		if a.At.After(c.taken[f.id]) {
-			c.taken[f.id] = a.At
-		}
-		if a.Outcome == common.AskFetched && a.Err == nil {
-			c.sampleRTT(f.id, time.Since(a.At))
-		}
+	if !a.At.IsZero() && a.At.After(c.taken[f.id]) {
+		c.taken[f.id] = a.At
 	}
 	outcome := "failed"
 	if sh, ok := a.Header.(SourceHeader); a.Err == nil && ok && sh.h != nil {
 		n := sh.h.number
 		if !a.At.IsZero() {
+			// Only a header times a round trip: a refusal the client
+			// answered locally in µs set the period to bt/3 for good
+			// (review round 3).
+			if a.Outcome == common.AskFetched {
+				c.sampleRTT(f.id, time.Since(a.At))
+			}
 			c.answered(f.id, n, a.At)
 		}
 		head := t.head()
@@ -596,7 +609,7 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	prev := t.latestReadAt.Load()
 	fr := t.fresh.Load()
 	view := t.state.Load().viewHead()
-	if fr == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
+	if fr == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand() || !t.loopRuns.Load()) {
 		if pace, ok := t.demand(); !ok || pace > 0 {
 			next := &freshRead{done: make(chan struct{})}
 			if view != nil {
@@ -610,6 +623,9 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 		}
 	}
 	t.latestReadAt.Store(now.UnixNano())
+	if !t.loopRuns.Load() {
+		t.mb.put(trackerMsg{kind: msgTick})
+	}
 	if number || fr == nil || view == nil {
 		return
 	}
@@ -626,7 +642,7 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 // a wait for a block above the view or a by-hash answer's above it: the
 // loop runs for 2 W after it, with no fresh read.
 func (t *ChainTracker) MarkRead() {
-	if prev := t.latestReadAt.Swap(time.Now().UnixNano()); prev == 0 || time.Since(time.Unix(0, prev)) >= t.readDemand() {
+	if prev := t.latestReadAt.Swap(time.Now().UnixNano()); prev == 0 || time.Since(time.Unix(0, prev)) >= t.readDemand() || !t.loopRuns.Load() {
 		t.mb.put(trackerMsg{kind: msgTick})
 	}
 }

@@ -898,6 +898,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			f.sights = nil
 			f.saw(10, time.Now().Add(-time.Second), time.Now().Add(-time.Second), HeaderStreamed)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				f.bound(id, 10, 0, true)
+			}
 			c.runFetcher()
 			assert.Empty(t, out(f), "1 s after a push on 1 s blocks: the next push is not overdue (bt + max(bt/4, 2 RTT) = 1.3 s)")
 			f.sights[len(f.sights)-1].at = time.Now().Add(-1400 * time.Millisecond)
@@ -965,19 +968,15 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "the poll a period old: the tick fetches")
 		}},
-		{"the rotation goes to the poll due first, past busy and debounced voters", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the rotation passes busy and debounced voters, whatever their polls", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
-			// Each poller's last fetch of latest, any caller's (a health
-			// poll, a client read, another lane), dates its poll and floors
-			// its explicit debounce.
+			// c's last fetch of latest, any caller's (a health poll, a
+			// client read, another lane), floors its explicit debounce. d's
+			// poll falls due first: the rotation still goes in turn (review
+			// round 3: the poll due first took every tick).
 			polled := func(ago time.Duration) *askedPoller { return &askedPoller{at: now.Add(-ago)} }
 			asked := polled(30 * time.Second)
-			cands := []fetchCandidate{
-				{id: "a", poller: polled(10 * time.Second), interval: 30 * time.Second},
-				{id: "b", poller: polled(10 * time.Second), interval: 30 * time.Second},
-				{id: "c", poller: asked, debounce: time.Minute, interval: 30 * time.Second},
-				{id: "d", poller: polled(10 * time.Second), interval: 30 * time.Second},
-			}
+			cands := []fetchCandidate{{id: "a", poller: polled(time.Second)}, {id: "b", poller: polled(time.Second)}, {id: "c", poller: asked, debounce: time.Minute}, {id: "d", poller: polled(time.Hour)}}
 			f.voter("b").out = &fetchAsk{id: "b"}
 			var got []string
 			for range 4 {
@@ -985,13 +984,49 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				assert.True(t, ok)
 				got = append(got, cand.id)
 			}
-			assert.Equal(t, []string{"a", "d", "a", "d"}, got, "polls due together: rotation order")
-			cands[3].interval = 5 * time.Second
-			cand, _ := f.next(cands, now)
-			assert.Equal(t, "d", cand.id, "d's poll falls due first: the loop's fetch takes its place (P20-asym-slow: polls of voters the rotation reached too late fetched 1.17 a block)")
+			assert.Equal(t, []string{"a", "d", "a", "d"}, got)
 			asked.at = now.Add(-time.Minute)
-			cand, _ = f.next(cands, now)
-			assert.Equal(t, "c", cand.id, "c's debounce passed, and its poll is the most overdue")
+			first, _ := f.next(cands, now)
+			cand, _ := f.next(cands, now)
+			assert.Equal(t, "a", first.id)
+			assert.Equal(t, "c", cand.id, "c's debounce passed")
+		}},
+		{"while pushes lead, a voter with no hold bounds gets one fetch", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			f.sights = nil
+			f.saw(10, time.Now(), time.Now(), HeaderCached)
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "the cache's first poll cleared every bound: a method-only lane's Latest had no holder until a 30 s poll (review round 3)")
+			f.ups["a"].out = nil
+			for _, id := range []string{"a", "b", "c", "d"} {
+				f.bound(id, 10, 0, true)
+			}
+			f.nextAt, f.fetchedAt = time.Time{}, time.Time{}
+			c.runFetcher()
+			assert.Empty(t, out(f), "every voter bounded: the pushes lead alone")
+		}},
+		{"a read wakes a stopped loop, whatever its read time", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			c.loopRuns.Store(false)
+			c.mb.take()
+			c.MarkRead()
+			assert.True(t, slices.ContainsFunc(c.mb.take(), func(m trackerMsg) bool { return m.kind == msgTick }), "a read within 2 W of the last found the loop stopped (W grew, a reset) and left it stopped (review round 3)")
+		}},
+		{"a fresh read beside paced demand sends no tick of its own", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			c.fresh.Store(&freshRead{done: make(chan struct{}), from: 10})
+			aged(f)
+			f.pace = time.Second
+			c.runFetcher()
+			require.NotEmpty(t, out(f))
+			for _, o := range out(f) {
+				assert.Contains(t, o, ":fresh", "demand tightened by the fresh read itself: its next tick stands (review round 3: a tick beside the q fresh fetches)")
+			}
+		}},
+		{"an answer without a header times no round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			a := &fetchAsk{id: "a", kind: "tick"}
+			c.fetchAnswered(a, common.HeadAnswer{At: time.Now().Add(-20 * time.Microsecond), Outcome: common.AskFetched})
+			assert.Zero(t, f.voter("a").samples, "a refusal answered locally in µs set the period to bt/3 for good (review round 3)")
 		}},
 		{"a proof fetches its voter once a period", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.prove(10, "c")
@@ -1033,29 +1068,24 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			at, ok := c.HeldAt("b", 10, false)
 			assert.True(t, ok)
 			assert.Equal(t, from.Add(2*time.Second), at, "the only held bound past the lack")
-			f.bound("b", 10, 600*time.Millisecond, true)
+			f.bound("b", 12, 600*time.Millisecond, true)
 			c.publishCredit()
 			at, _ = c.HeldAt("b", 10, false)
 			assert.Equal(t, from.Add(600*time.Millisecond), at)
-			observe := func(sent time.Duration) {
-				c.ObserveHold("b", 10, from.Add(sent), true)
-				for _, m := range c.mb.take() {
-					if m.kind == msgCall {
-						m.fn()
-					}
-				}
-				c.publishCredit()
-			}
 			for range creditFit {
-				observe(600 * time.Millisecond)
-				f.bound("b", 10, 900*time.Millisecond, true)
+				f.bound("b", 12, 4*time.Second, true)
 			}
 			c.publishCredit()
 			at, _ = c.HeldAt("b", 10, false)
-			assert.Equal(t, from.Add(600*time.Millisecond), at, "requests held at the wait keep it against the ticks' late bounds (P21-celo: 334 ms rose to 888 ms)")
-			observe(550 * time.Millisecond)
-			at, _ = c.HeldAt("b", 10, false)
-			assert.Equal(t, from.Add(550*time.Millisecond), at, "one sent before the wait lowers it")
+			assert.Equal(t, from.Add(600*time.Millisecond), at, "repeat answers of one block (client reads of latest, halt ticks) are one bound, its earliest: piled up they evicted the rest and read as 4 s of lag (review round 3)")
+			assert.Len(t, f.ups["b"].bounds, 4)
+			c.ObserveHold("b", 10, from.Add(250*time.Millisecond), true)
+			for _, m := range c.mb.take() {
+				if m.kind == msgCall {
+					m.fn()
+				}
+			}
+			assert.Equal(t, 250*time.Millisecond, f.ups["b"].bounds[0].d, "an earlier answer of a block tightens its bound")
 			_, ok = c.HeldAt("c", 10, false)
 			assert.False(t, ok, "no bound held a block")
 			f.bound("d", 10, 200*time.Millisecond, true)

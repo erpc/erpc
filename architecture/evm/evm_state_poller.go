@@ -330,12 +330,16 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			pace = e.latestPace(interval, time.Now())
+			// Before the pass: a slow finalized or syncing part held the
+			// old period while the report already aged past it (review
+			// round 3).
+			e.reportPace.Store(int64(pace))
 			at = e.pollPass(pace)
 		case <-latest.C:
 			pace = e.latestPace(interval, time.Now())
+			e.reportPace.Store(int64(pace))
 			at = e.pollLatestPass(pace)
 		}
-		e.reportPace.Store(int64(pace))
 		next := interval
 		if !at.IsZero() {
 			next = max(time.Until(at.Add(max(pace, e.pollCadence()))), 0)

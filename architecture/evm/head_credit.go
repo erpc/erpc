@@ -138,7 +138,8 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 		c.fetchedAt = sent
 	}
 	v := c.voter(id)
-	if v.asked == number && v.askedAt.Equal(sent) {
+	if v.asked == number && !sent.After(v.askedAt) {
+		// The same answer again, or an older send of it come late.
 		return
 	}
 	v.asked, v.askedAt, v.open = number, sent, true
@@ -163,9 +164,18 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 }
 
 // bound keeps d, how long after block n's first sight voter id was seen
-// with it (held) or without it, among its last creditFit hold bounds.
+// with it (held) or without it, among its last creditFit hold bounds. A
+// block held again keeps one bound, its earliest: repeat answers of one
+// block (client reads of latest, a halt's ticks) piled up, evicted every
+// other bound and read as seconds of lag (review round 3).
 func (c *headFetcher) bound(id string, n uint64, d time.Duration, held bool) {
 	v := c.voter(id)
+	if held {
+		if i := slices.IndexFunc(v.bounds, func(b holdBound) bool { return b.held && b.n == n }); i >= 0 {
+			v.bounds[i].d = min(v.bounds[i].d, d)
+			return
+		}
+	}
 	if len(v.bounds) == creditFit {
 		v.bounds = append(v.bounds[:0], v.bounds[1:]...)
 	}
@@ -361,7 +371,10 @@ func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.fetcher
-		if c.ups[id] == nil {
+		if !t.counts(id) && !slices.Contains(t.voters.Voters, id) {
+			// A lane voter's answer bounds it, fetched by the loop or not:
+			// one the loop never fetched (a cache-led lane, an upstream
+			// added since) took no bounds at all (review round 3).
 			return
 		}
 		for _, s := range c.sights {

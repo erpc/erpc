@@ -175,9 +175,12 @@ type ChainTracker struct {
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within 2 W of it the loop runs.
 	// fresh, while set, is the fresh read the first read after an idle
-	// 2 W opened (runFresh).
+	// 2 W opened (runFresh). loopRuns is whether the loop's last run had
+	// demand: a read that finds it stopped wakes the tracker, whatever
+	// its read time says (W grew, a reset, a read at the 2 W edge).
 	latestReadAt atomic.Int64
 	fresh        atomic.Pointer[freshRead]
+	loopRuns     atomic.Bool
 	// reached is, for a group tracker, when its view's Head first reached
 	// each of its recent numbers, ascending, at most window steps: a lane
 	// tap's block is deliverable from then (ReachedAt). reachedMu guards it.
@@ -629,6 +632,7 @@ func (t *ChainTracker) clear() {
 	t.arrivals = make(map[string]arrivalSeen)
 	t.fetcher.reset()
 	t.endFresh()
+	t.loopRuns.Store(false)
 	t.settle = nil
 	t.pins, t.maxHeld = nil, nil
 	t.offPins = make(map[string]time.Time)
@@ -1000,15 +1004,18 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 				}
 			}
 		}
-		if h.number > t.fetcher.top() {
-			t.fetcher.bound(msg.upstream, h.number, 0, true)
-		}
 	}
+	first := near && msg.vote == voteSource && h.number > t.fetcher.top()
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
 	if near && msg.vote == voteSource {
 		t.fetcher.saw(h.number, now, from, msg.via)
+	}
+	if first {
+		// After the sight: the cache's first poll clears the bounds taken
+		// before it, its own voter's hold of this block too (review round 3).
+		t.fetcher.bound(msg.upstream, h.number, 0, true)
 	}
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
