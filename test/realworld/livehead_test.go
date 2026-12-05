@@ -1197,7 +1197,10 @@ func p20ZoraRun(s *scenario, ups []freshUp) {
 // the others, the selection policy ranking vendor-b first, no cache. A
 // thin Head's reads go to vendor-a, the Leader, as no other vendor holds
 // the block yet: no slower than the old image, which reads vendor-b's
-// older head, at no more upstream requests (liveCompareTail).
+// older head, at no more upstream requests (liveCompareTail). The policy
+// ranks vendor-a second: a tip receipt by hash names no block, so its
+// misses retry in the pod's upstream order, which else decided the
+// request count per run (receipt p90 63-187 ms on both images).
 func p20Flash() spec {
 	var ups []freshUp
 	for _, u := range p19Ups {
@@ -1208,7 +1211,7 @@ func p20Flash() spec {
 		ups = append(ups, u)
 	}
 	sp := freshSpec("P20-flash", 1, ups, chainsim.Config{BlockTime: liveBlockTime, FinalityStep: p17Step}, chainsim.Faults{FinalityDepth: p17Depth}, liveCompareTail(liveFetchBound))
-	sp.network = map[string]interface{}{"selectionPolicy": rankFirst("http-b")}
+	sp.network = map[string]interface{}{"selectionPolicy": rankFirst("http-b", "http-a")}
 	return sp
 }
 
