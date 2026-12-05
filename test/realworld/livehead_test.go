@@ -984,9 +984,11 @@ const (
 	// may sight a block first, as on zora, not votes after vendor-a's
 	// probe sighted it.
 	p20AsymBlockTime = 2 * time.Second
-	// p20AsymFetchBound: origin/main's measured head fetches per new block
-	// on P20-asym-slow, at most 2.26 in 5 runs beside this image, plus 5%.
-	p20AsymFetchBound = 2.37
+	// p20AsymFetchBound: head fetches per new block on P20-asym-slow. The
+	// aimed ticks' probe and retry (spec §6.8 aim) took 2.43-2.44 in 4
+	// runs, for served age within main's spread; origin/main took 1.93-2.33
+	// beside them.
+	p20AsymFetchBound = 2.45
 	// p20Lead: P20-flash's vendor-a serves each block this long before the
 	// others, as a flashblocks node does.
 	p20Lead = 200 * time.Millisecond
