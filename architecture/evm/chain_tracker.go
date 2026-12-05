@@ -967,6 +967,15 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 			t.headersVerified().Store(true)
 		}
 	}
+	head := t.head()
+	near := head == nil || h.number <= head.number+uint64(t.window)
+	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
+		// A voter's fetch that brought no newer head than its vote
+		// (ObserveHeadFetch): its hold evidence, no sample. Also below the
+		// window: a stalled voter's answer is the lack that ends its stale
+		// hold waits (review round 5).
+		t.fetcher.answered(msg.upstream, h.number, msg.at)
+	}
 	if nd == nil {
 		// Rule 1: every vote is held. Answers are held only inside the
 		// window, and never walk.
@@ -991,8 +1000,6 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if from.IsZero() {
 		from = now
 	}
-	head := t.head()
-	near := head == nil || h.number <= head.number+uint64(t.window)
 	if near && msg.vote == voteSource {
 		switch {
 		case !msg.via.pushed():
@@ -1005,11 +1012,6 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 				}
 			}
 		}
-	}
-	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
-		// A voter's fetch that brought no newer head than its vote
-		// (ObserveHeadFetch): its hold evidence, no sample.
-		t.fetcher.answered(msg.upstream, h.number, msg.at)
 	}
 	first := near && msg.vote == voteSource && h.number > t.fetcher.top()
 	if t.selector == "" && h.timestamp > 0 {
@@ -3147,6 +3149,7 @@ func (t *ChainTracker) reset() {
 	t.anchorMu.Unlock()
 	t.publish()
 	t.publishTrees()
+	t.publishCredit()
 }
 
 // recordAnchors keeps the newest reorgWindow finalized anchors, each with

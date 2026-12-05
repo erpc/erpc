@@ -827,13 +827,15 @@ func (n *fetchNet) EvmAskHead(ctx context.Context, _ string, _ common.HeadNeed, 
 	return common.HeadAnswer{Err: ctx.Err()}
 }
 
-// askedPoller is a poller whose last fetch of latest went at at.
+// askedPoller is a poller whose last fetch of latest went at at, and whose
+// latest report (a poll's, a push's) came at report.
 type askedPoller struct {
 	common.EvmStatePoller
-	at time.Time
+	at, report time.Time
 }
 
-func (p *askedPoller) LatestAskAt() time.Time { return p.at }
+func (p *askedPoller) LatestAskAt() time.Time    { return p.at }
+func (p *askedPoller) LatestReportAt() time.Time { return p.report }
 
 // The head loop's rules (spec §6.8), each checked on the tracker's
 // goroutine against a lane of four voters 10 ms away at block 10, block
@@ -965,6 +967,11 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.fetchAnswered(f.ups["c"].out, common.HeadAnswer{Header: SourceHeader{h: h10}, At: time.Now(), Outcome: common.AskFetched})
 			c.runFetcher()
 			assert.Empty(t, out(f), "c lacked 11: nothing until the retry")
+			sights(900 * time.Millisecond)
+			f.answered("c", 9, now.Add(-1000*time.Millisecond))
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "c lags a block: the fastest voter at the top instead (review round 5: a fast voter behind took every aimed fetch and found nothing)")
+			assert.Equal(t, now.Add(-1150*time.Millisecond), f.missAt, "c's answer a block behind is no miss of the next block: it put the aims late")
 			sights(time.Second)
 			f.saw(11, now.Add(-150*time.Millisecond), now.Add(-150*time.Millisecond), HeaderPolled)
 			assert.True(t, f.sights[len(f.sights)-1].low.IsZero(), "a's miss of 10 bounds 10, not 11: projected as 11's, an older miss put the aim up to 1.3 s early")
@@ -1096,6 +1103,44 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.saw(11, later, later, HeaderPolled)
 			f.answered("d", 11, later.Add(time.Second))
 			assert.False(t, slices.ContainsFunc(f.ups["d"].bounds, func(b holdBound) bool { return b.n == 11 && b.held }), "a block a proof or poll brought first leaves the cache leading: read off the top sight alone, the lane flipped each such block (P21-avax: proofs brought 0.16 a block)")
+		}},
+		{"a hold sample goes only where a poll would fetch: not with no poll, a poll each block, a push source's or a fresh report", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			now := time.Now()
+			net := c.network.(*fetchNet)
+			polls := map[string]struct {
+				interval   time.Duration
+				at, report time.Time
+			}{
+				"a": {0, time.Time{}, time.Time{}},                             // health polls off
+				"b": {500 * time.Millisecond, time.Time{}, time.Time{}},        // a poll each block anyway
+				"c": {5 * time.Second, time.Time{}, now},                       // a live push source
+				"d": {5 * time.Second, now.Add(-2 * time.Second), time.Time{}}, // polled 2 s ago, no bounds
+			}
+			for i, u := range net.ups {
+				p := polls[u.Id()]
+				net.ups[i] = common.NewFakeUpstream(u.Id(), common.WithEvmStatePoller(&askedPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), at: p.at, report: p.report}))
+				net.ups[i].Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(p.interval)}
+			}
+			c.latestReadAt.Store(now.UnixNano())
+			from := now.Add(-200 * time.Millisecond)
+			f.sights = nil
+			f.saw(10, now, from, HeaderCached)
+			for range 3 {
+				c.runFetcher()
+			}
+			assert.Empty(t, out(f), "each fetched latest every block: unbounded voters and push sources took a sample per top sight, at any interval (review round 5)")
+		}},
+		{"a voter's answer below the window still bounds its hold, and a reset publishes cleared credit", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.publishCredit()
+			require.NotEmpty(t, c.credit.Load().sights)
+			c.window = 2
+			old, err := parseChainHeader(testHeader(5, testHash("e", 5), testHash("e", 4)))
+			require.NoError(t, err)
+			at := time.Now()
+			c.handleHeader(trackerMsg{kind: msgHeader, upstream: "a", vote: voteNone, hdr: old, at: at})
+			assert.Equal(t, uint64(5), f.voter("a").asked, "a stalled voter's poll of a block below the window is its lack: dropped, its old hold waits stood (review round 5)")
+			c.reset()
+			assert.Empty(t, c.credit.Load().sights, "a reset's cleared sights reach routing at once, not at the next tick (review round 5)")
 		}},
 		{"a read wakes a stopped loop, whatever its read time", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())

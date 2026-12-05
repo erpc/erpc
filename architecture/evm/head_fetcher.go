@@ -36,8 +36,8 @@ type headFetcher struct {
 	// or answered a fetch of the loop (answered): a tick within P of it
 	// fetches nothing, and the next goes P after it.
 	fetchedAt time.Time
-	// missAt is the send of the newest answer, any voter's, without a
-	// block above the top sight: the next sight's lower edge (low).
+	// missAt is the send of the newest answer, any voter's, at the top
+	// sight: the next sight's lower edge (low).
 	missAt time.Time
 	// nextAt is the loop's next tick; holdAt its next hold sample (holdSamples);
 	// rot the rotation's next voter; halt the gap a halt backed the ticks
@@ -507,11 +507,13 @@ func (c *headFetcher) lastSent() time.Time {
 }
 
 // fastest is the eligible voter of cands with the lowest round trip
-// measured, the rotation's next while none is measured.
+// measured whose last answer, if any, held the top sight, the rotation's
+// next while none is: a fast voter blocks behind took every aimed fetch
+// and retry, and found no block (review round 5).
 func (c *headFetcher) fastest(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
-	best := -1
+	best, top := -1, c.top()
 	for i, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && v.samples > 0 && c.eligible(cand, now) && (best < 0 || v.rtt < c.ups[cands[best].id].rtt) {
+		if v := c.ups[cand.id]; v != nil && v.samples > 0 && (v.askedAt.IsZero() || v.asked >= top) && c.eligible(cand, now) && (best < 0 || v.rtt < c.ups[cands[best].id].rtt) {
 			best = i
 		}
 	}
@@ -531,17 +533,21 @@ func (c *headFetcher) pushLed() bool {
 
 // holdSamples sends the lane's hold samples while pushes or the cache
 // lead (pushLed): each eligible voter whose health poll falls due
-// within a block is fetched at its hold time, the top sight's evidence
-// plus its held wait (heldWait), at most bt; one with no hold bounds yet
-// (the cache's first poll cleared them, or it joined since) at once, once
-// a top sight. The fetch meets the poll's latest part (pollPass takes any
-// local fetch within its pace), so it sends no fetch the poll would not;
-// sent where the voter's hold most likely turns, its answer bounds that
-// hold tightly, held or not. Polls at their own phase found blocks held
-// 0.6-1 s after their sights, and the state lane's Latest waited out
-// those bounds (§19 P21-avax: 2 blocks below the top sight in 14% of
-// reads, main 1.5%): main's held votes. holdAt is the next hold time not
-// reached yet, zero for none.
+// within a block is fetched at its hold time instead, the top sight's
+// evidence plus its held wait (heldWait), at most bt; one with no hold
+// bounds yet (the cache's first poll cleared them, or it joined since)
+// at the top sight's evidence. The fetch meets the poll's latest part
+// (pollPass takes any local fetch within its pace), so it sends no fetch
+// the poll would not: none where the poll fetches nothing (an interval
+// of 0) or every block anyway (an interval within bt), none within an
+// interval of the voter's last report (a push, a shared counter's poll)
+// or fetch, so a live push source and an unbounded voter take no sample
+// per block (review round 5). Sent where the voter's hold most likely
+// turns, its answer bounds that hold tightly, held or not. Polls at
+// their own phase found blocks held 0.6-1 s after their sights, and the
+// state lane's Latest waited out those bounds (§19 P21-avax: 2 blocks
+// below the top sight in 14% of reads, main 1.5%): main's held votes.
+// holdAt is the next hold time not reached yet, zero for none.
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
@@ -550,13 +556,19 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 	}
 	from := c.sights[len(c.sights)-1].from
 	for _, cand := range cands {
-		at, bounded := from, false
+		if cand.interval <= bt {
+			continue
+		}
+		at := from
 		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
 			wait, _ := v.heldWait()
-			at, bounded = from.Add(min(wait, bt)), true
+			at = from.Add(min(wait, bt))
 		}
-		asked := cand.poller.LatestAskAt()
-		if !asked.Before(from) || bounded && (cand.interval <= 0 || at.Before(asked.Add(cand.interval-bt))) {
+		seen := cand.poller.LatestAskAt()
+		if r := cand.poller.LatestReportAt(); r.After(seen) {
+			seen = r
+		}
+		if !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
 			continue
 		}
 		if at.After(now) {

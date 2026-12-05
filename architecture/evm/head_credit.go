@@ -14,9 +14,10 @@ const creditFit = 8
 // headSight is the first local sight of a number: when it reached this
 // instance (at), when its evidence was taken (from: a fetch's send, a
 // push's receipt), and whether a push or the cache's poll, not a fetch,
-// brought it; low, for a fetched one, the send of the newest answer
-// without it, any voter's, sent before from (zero for none): its arrival
-// lies within (low, from].
+// brought it; low, for a fetched one, the send of the newest answer at
+// the sight below it, any voter's, sent before from (zero for none): its
+// arrival lies within (low, from]. A voter blocks behind shows nothing of
+// that arrival (review round 5).
 type headSight struct {
 	number uint64
 	at     time.Time
@@ -148,7 +149,7 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 		return
 	}
 	v.asked, v.askedAt, v.open = number, sent, true
-	if number <= c.top() && sent.After(c.missAt) {
+	if number == c.top() && sent.After(c.missAt) {
 		c.missAt = sent
 	}
 	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || !c.pushLed() {
