@@ -41,8 +41,9 @@ var (
 // sourceReconciler decides which topics each source of one network feeds:
 //
 //	push u: newHeads                    always, or onDemand while heads are wanted;
-//	                                    with failover.onDemandFallbackHeads, a
-//	                                    fallback-tier u only while no primary leads
+//	                                    with failover.onDemandFallbackHeads, an
+//	                                    onDemand fallback-tier u only while no
+//	                                    primary leads
 //	push u: newPendingTransactions:<v>  while demand has it and admitted(u)
 //
 // Heads are wanted while a tap needs every block (pace 0: eth_subscribe
@@ -461,8 +462,9 @@ func (r *sourceReconciler) pass(ctx context.Context) (next time.Duration) {
 		next = min(next, left)
 	}
 
-	// A fallback's newHeads wait, as its topics do, while a primary leads
-	// (failover.onDemandFallbackHeads): admit decided it just now.
+	// An onDemand fallback's newHeads wait, as its topics do, while a primary
+	// leads (failover.onDemandFallbackHeads): admit decided it just now. An
+	// always fallback pushes from network init, as always says.
 	holdFallback := r.nw.cfg != nil && r.nw.cfg.Failover.FallbackHeadsOnDemand() && r.nw.intake.holdsFallback()
 
 	heads, push := false, false
@@ -474,7 +476,7 @@ func (r *sourceReconciler) pass(ctx context.Context) (next time.Duration) {
 			continue
 		}
 		push = true
-		sourceHeads := (wantHeads || s.mode == common.SubscriptionSourceAlways) && !(s.fallback && holdFallback)
+		sourceHeads := (wantHeads || s.mode == common.SubscriptionSourceAlways) && !(s.fallback && s.mode != common.SubscriptionSourceAlways && holdFallback)
 		r.setPush(s, sourceHeads, pending, now, txHeadAt)
 		if slices.Contains(s.pushTopics, indexer.TopicNewHeads) {
 			pushes[s.id] = s.push
