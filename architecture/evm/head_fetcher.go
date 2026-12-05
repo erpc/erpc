@@ -36,6 +36,9 @@ type headFetcher struct {
 	// or answered a fetch of the loop (answered): a tick within P of it
 	// fetches nothing, and the next goes P after it.
 	fetchedAt time.Time
+	// missAt is the send of the newest answer, any voter's, without a
+	// block above the top sight: the next sight's lower edge (low).
+	missAt time.Time
 	// nextAt is the loop's next tick; holdAt its next hold sample (holdSamples);
 	// rot the rotation's next voter; halt the gap a halt backed the ticks
 	// off to, 0 while blocks come; pace the demand's pace at the last tick.
@@ -81,7 +84,18 @@ func (c *headFetcher) saw(number uint64, at, from time.Time, via HeaderKind) {
 	if number <= c.top() {
 		return
 	}
-	c.sights = appendSight(c.sights, headSight{number: number, at: at, from: from, pushed: via.pushed()})
+	s := headSight{number: number, at: at, from: from, pushed: via.pushed()}
+	// Only a miss since the previous sight's evidence bounds this block:
+	// an older one bounded the block before, and projected as this one's
+	// it put the aim up to 1.3 s early (§19 P20-asym-slow).
+	var prev time.Time
+	if n := len(c.sights); n > 0 {
+		prev = c.sights[n-1].from
+	}
+	if !s.pushed && c.missAt.Before(from) && c.missAt.After(prev) {
+		s.low = c.missAt
+	}
+	c.sights = appendSight(c.sights, s)
 	if c.halt > 0 {
 		// A new block ends the halt's back-off: the next tick goes now.
 		c.halt, c.nextAt = 0, time.Time{}
@@ -322,8 +336,10 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // doubled each tick, at most W). Demand that tightens, or a period that
 // shrinks, brings the next tick in. While the view is held below the top
 // sight (viewHeld), the tick fetches a lagging voter, whatever the top
-// sight's age: only those voters' newer heads move the view. Else it
-// fetches the next eligible voter (next) unless the top sight is too
+// sight's age: only those voters' newer heads move the view. On a lane no
+// push leads, with unpaced demand and no halt, the ticks go around the
+// next block's likely arrival (aim, aimed) until a period past it. Else
+// it fetches the next eligible voter (next) unless the top sight is too
 // young (quiet) or an answer that moved a vote, or the loop's own, was
 // sent within the period (fetchedAt): that answer is the tick's sample,
 // and the next tick goes a period after it. A tick is the loop's only
@@ -376,22 +392,126 @@ func (t *ChainTracker) runFetcher() {
 			return
 		}
 	}
-	if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt, cands) {
-		return
-	}
-	if now.Sub(c.fetchedAt) < p {
-		if c.halt == 0 {
-			c.nextAt = c.fetchedAt.Add(p)
+	var cand fetchCandidate
+	var ok bool
+	if a, aimed := c.aim(p, bt); aimed && pace == 0 && c.halt == 0 && now.Before(a.Add(p)) {
+		cand, ok = c.aimed(cands, a, p, now)
+	} else {
+		if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt, cands) {
+			return
 		}
-		return
+		if now.Sub(c.fetchedAt) < p {
+			if c.halt == 0 {
+				c.nextAt = c.fetchedAt.Add(p)
+			}
+			return
+		}
+		cand, ok = c.next(cands, now)
 	}
-	if cand, ok := c.next(cands, now); ok && t.fire(cand.id, now, "tick", time.Time{}) != nil && pace == 0 && c.halt == 0 {
+	if ok && t.fire(cand.id, now, "tick", time.Time{}) != nil && pace == 0 && c.halt == 0 {
 		for _, cand := range cands {
 			if ep, ok := cand.poller.(*EvmStatePoller); ok {
 				ep.LoopRuns(t.groupKey, time.Duration(len(cands))*p, now.Add(3*p))
 			}
 		}
 	}
+}
+
+// aimSights is how many of the newest sights the aim projects: few, so a
+// block time a little off or one late block moves no aim for long.
+const aimSights = 4
+
+// aim is when a tick fetches the block above the top sight, on a lane no
+// push leads whose period p is a third of a block: a quarter period past
+// the latest lower edge (low) of the newest aimSights sights, each
+// projected a block time per number, so a block that came after its
+// projection moves the aim on, by what the answer without it showed, and
+// a sight a late tick brought moves nothing; at most the top sight's
+// evidence a block on. False while pushes lead, with a period over a
+// third of a block, or with no lower edge.
+func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
+	n := len(c.sights)
+	if n == 0 || 3*p > bt || c.pushLed() {
+		return time.Time{}, false
+	}
+	top := c.sights[n-1]
+	var low time.Time
+	for _, s := range c.sights[max(n-aimSights, 0):] {
+		if at := s.low.Add(time.Duration(top.number+1-s.number) * bt); !s.low.IsZero() && at.After(low) {
+			low = at
+		}
+	}
+	if low.IsZero() {
+		return time.Time{}, false
+	}
+	if a := low.Add(p / 4); a.Before(top.from.Add(bt)) {
+		return a, true
+	}
+	return top.from.Add(bt), true
+}
+
+// aimed is the voter a tick fetches around aim a (spec §6.8 aim): none
+// before the probe, a quarter period before a; at the probe the
+// rotation's next voter, which corroborates the top sight and finds a
+// block come early; from a the fastest, again half a period after the
+// loop's last fetch while the block has not come, up to a period past a;
+// then the ticks go as anywhere. Ticks phased off their own times found
+// each block up to P late (§19 P20-asym-slow: sight delay 597 ms, main's
+// 326).
+func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration, now time.Time) (fetchCandidate, bool) {
+	probe, last := a.Add(-p/4), c.lastSent()
+	switch {
+	case now.Before(probe):
+		if probe.Before(c.nextAt) {
+			c.nextAt = probe
+		}
+		return fetchCandidate{}, false
+	case now.Before(a):
+		c.nextAt = a
+		if last.Before(probe) {
+			return c.next(cands, now)
+		}
+		return fetchCandidate{}, false
+	}
+	from := now
+	if !last.Before(a) && now.Sub(last) < p/2 {
+		from = last
+	}
+	c.nextAt = from.Add(p / 2)
+	if end := a.Add(p); end.Before(c.nextAt) {
+		c.nextAt = end
+	}
+	if from != now {
+		return fetchCandidate{}, false
+	}
+	return c.fastest(cands, now)
+}
+
+// lastSent is the send of the loop's newest fetch, out or answered, or of
+// the newest answer that moved a vote (fetchedAt).
+func (c *headFetcher) lastSent() time.Time {
+	last := c.fetchedAt
+	for _, v := range c.ups {
+		if v.out != nil && v.out.sent.After(last) {
+			last = v.out.sent
+		}
+	}
+	return last
+}
+
+// fastest is the eligible voter of cands with the lowest round trip
+// measured, the rotation's next while none is measured.
+func (c *headFetcher) fastest(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
+	best := -1
+	for i, cand := range cands {
+		if v := c.ups[cand.id]; v != nil && v.samples > 0 && c.eligible(cand, now) && (best < 0 || v.rtt < c.ups[cands[best].id].rtt) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return c.next(cands, now)
+	}
+	return cands[best], true
 }
 
 // pushLed reports whether pushes or the cache lead the lane: one of its
