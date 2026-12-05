@@ -1086,16 +1086,21 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.handleHeader(trackerMsg{kind: msgHeader, upstream: "b", vote: voteSource, hdr: h, at: time.Now()})
 			assert.Equal(t, uint64(70), f.top(), "a sight: left out, the next tick took the old top sight for a halt")
 		}},
-		{"a hold sample goes only within a block of its sight", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"a hold sample over a block past its sight bounds no hold", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			net := c.network.(*fetchNet)
 			for _, u := range net.ups {
 				u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(5 * time.Second)}
 			}
 			c.latestReadAt.Store(time.Now().UnixNano())
 			f.sights = nil
-			f.saw(10, time.Now(), time.Now().Add(-1500*time.Millisecond), HeaderCached)
+			from := time.Now().Add(-1500 * time.Millisecond)
+			f.saw(10, time.Now(), from, HeaderCached)
 			c.runFetcher()
-			assert.Empty(t, out(f), "a halt's or the budget's delay bounds no hold: a 28 s held bound kept a vendor out of LikelyHeld for 8 polls (review round 6)")
+			require.Contains(t, out(f), "a:tick", "it still meets the poll: dropped, the polls fetched 0.2 a block more (P20-asym-slow)")
+			h10, err := parseChainHeader(testHeader(10, testHash("f", 10), testHash("f", 9)))
+			require.NoError(t, err)
+			c.fetchAnswered(f.ups["a"].out, common.HeadAnswer{Header: SourceHeader{h: h10}, At: time.Now(), Outcome: common.AskFetched})
+			assert.False(t, slices.ContainsFunc(f.ups["a"].bounds, func(b holdBound) bool { return b.held && b.d > 0 }), "a halt's or the budget's delay bounds no hold: a 28 s held bound kept a vendor out of LikelyHeld for 8 polls (review round 6)")
 		}},
 		{"a view held below the top sight fetches a lagging voter each tick, in rotation", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())

@@ -574,7 +574,7 @@ func (c *headFetcher) pushLed() bool {
 }
 
 // holdSamples sends the lane's hold samples while pushes or the cache
-// lead (pushLed), within a block of the top sight's evidence: each
+// lead (pushLed): each
 // eligible voter whose health poll falls due within a block is fetched at
 // its hold time instead, the top sight's evidence plus the middle of its
 // current bounds, between its longest lack and its held wait (heldWait),
@@ -592,10 +592,12 @@ func (c *headFetcher) pushLed() bool {
 // lane's Latest waited out those bounds (§19 P21-avax: 2 blocks below the
 // top sight in 14% of reads, main 1.5%): main's held votes. At the held
 // wait each held answer restated it, and a wait a spike raised never
-// fell; a block past the sight, a halt's or the budget's delay set a
-// held bound of seconds (review round 6). A sample due with the budget
-// spent waits for its next token. holdAt is the next hold time not
-// reached yet, zero for none.
+// fell (review round 6). A sample due with the budget spent waits for
+// its next token; one sent over a block past the top sight's evidence (a
+// halt's, the budget's delay) still meets the poll but bounds no hold: a
+// held bound of seconds kept a vendor out of LikelyHeld for 8 polls, and
+// dropped, the polls it met fetched 0.2 a block more (P20-asym-slow).
+// holdAt is the next hold time not reached yet, zero for none.
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
@@ -603,9 +605,6 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 		return
 	}
 	from := c.sights[len(c.sights)-1].from
-	if now.After(from.Add(bt)) {
-		return
-	}
 	for _, cand := range cands {
 		v := c.ups[cand.id]
 		if cand.interval <= bt || v != nil && now.Sub(v.pushedAt) < cand.interval {
@@ -626,7 +625,7 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 			w := c.budgetWait(now, bt)
 			if w == 0 {
 				if f := t.fire(cand.id, now, "tick"); f != nil {
-					f.hold = true
+					f.hold = !now.After(from.Add(bt))
 				}
 				continue
 			}
