@@ -145,8 +145,7 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 		return
 	}
 	v.asked, v.askedAt, v.open = number, sent, true
-	n := len(c.sights)
-	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || n == 0 || !c.sights[n-1].pushed {
+	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || !c.pushLed() {
 		for _, s := range c.sights {
 			if s.number == number {
 				c.bound(id, number, max(sent.Sub(s.from), 0), true)

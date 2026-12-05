@@ -1040,6 +1040,10 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Contains(t, f.ups["b"].bounds, holdBound{10, at.Sub(f.sights[0].from), true}, "a hold sample bounds the hold")
 			f.answered("d", 10, now)
 			assert.False(t, slices.ContainsFunc(f.ups["d"].bounds, func(b holdBound) bool { return b.n == 10 && b.held }), "a fetch at its own phase while pushes lead bounds no hold from above")
+			later := time.Now()
+			f.saw(11, later, later, HeaderPolled)
+			f.answered("d", 11, later.Add(time.Second))
+			assert.False(t, slices.ContainsFunc(f.ups["d"].bounds, func(b holdBound) bool { return b.n == 11 && b.held }), "a block a proof or poll brought first leaves the cache leading: read off the top sight alone, the lane flipped each such block (P21-avax: proofs brought 0.16 a block)")
 		}},
 		{"a read wakes a stopped loop, whatever its read time", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())

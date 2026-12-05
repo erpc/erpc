@@ -394,8 +394,16 @@ func (t *ChainTracker) runFetcher() {
 	}
 }
 
-// holdSamples sends the lane's hold samples while pushes or the cache lead (the
-// top sight pushed): each eligible voter whose health poll falls due
+// pushLed reports whether pushes or the cache lead the lane: one of its
+// recent sights came pushed. A top sight a proof or a poll brought first
+// leaves them leading: read off the top sight alone, the lane flipped
+// each such block (§19 P21-avax: proofs brought 0.16 a block).
+func (c *headFetcher) pushLed() bool {
+	return slices.ContainsFunc(c.sights, func(s headSight) bool { return s.pushed })
+}
+
+// holdSamples sends the lane's hold samples while pushes or the cache
+// lead (pushLed): each eligible voter whose health poll falls due
 // within a block is fetched at its hold time, the top sight's evidence
 // plus its held wait (heldWait), at most bt; one with no hold bounds yet
 // (the cache's first poll cleared them, or it joined since) at once, once
@@ -410,11 +418,10 @@ func (t *ChainTracker) runFetcher() {
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
-	n := len(c.sights)
-	if n == 0 || !c.sights[n-1].pushed {
+	if !c.pushLed() {
 		return
 	}
-	from := c.sights[n-1].from
+	from := c.sights[len(c.sights)-1].from
 	for _, cand := range cands {
 		at, bounded := from, false
 		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
