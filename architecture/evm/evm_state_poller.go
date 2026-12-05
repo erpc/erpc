@@ -141,9 +141,6 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
-	// loopNote is the last note of a lane's head loop that rotates over
-	// the upstream (LoopRuns); nil before any.
-	loopNote atomic.Pointer[loopNote]
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -307,12 +304,12 @@ func (e *EvmStatePoller) Wait() {
 }
 
 // pollLoop runs a health poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within its pace (latestPace). A
-// latest part met by evidence taken at at runs again at at plus the pace
-// (the Ask's, at least its cadence), alone, at once when the pass ended
-// past that: a fetch sent just after a pass met the next pass too, and
-// the upstream's report then aged up to two paces (§19 U12); a pass whose
-// finalized or syncing part outlasted the slack waited an interval more.
+// part is met by any local fetch sent within the interval. A latest part
+// met by evidence taken at at runs again at at plus the interval (at
+// least the cadence), alone, at once when the pass ended past that: a
+// fetch sent just after a pass met the next pass too, and the upstream's
+// report then aged up to two intervals (§19 U12); a pass whose finalized
+// or syncing part outlasted the slack waited an interval more.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -320,62 +317,21 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	defer latest.Stop()
 	for {
 		var at time.Time
-		var pace time.Duration
 		select {
 		case <-e.appCtx.Done():
 			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 			return
 		case <-ticker.C:
-			pace = e.latestPace(interval, time.Now())
-			at = e.pollPass(pace)
+			at = e.pollPass(interval)
 		case <-latest.C:
-			pace = e.latestPace(interval, time.Now())
-			at = e.pollLatestPass(pace)
+			at = e.pollLatestPass(interval)
 		}
 		next := interval
 		if !at.IsZero() {
-			next = max(time.Until(at.Add(max(pace, e.pollCadence()))), 0)
+			next = max(time.Until(at.Add(max(interval, e.pollCadence()))), 0)
 		}
 		latest.Reset(next)
 	}
-}
-
-// loopNote is a lane's head loop's note on an upstream it rotates over:
-// the loop runs until until and fetches each voter once per rotation
-// when it fetches at every tick.
-type loopNote struct {
-	until    time.Time
-	rotation time.Duration
-}
-
-// LoopRuns notes that a lane's head loop rotates over the upstream until
-// until, one fetch of each voter per rotation (latestPace). A running
-// note with a tighter rotation stands: the faster lane visits the
-// upstream sooner, and a slow or paced lane's longer note held its polls
-// a looser rotation back.
-func (e *EvmStatePoller) LoopRuns(rotation time.Duration, until time.Time) {
-	if e.IsObjectNull() {
-		return
-	}
-	n := &loopNote{until: until, rotation: rotation}
-	for {
-		cur := e.loopNote.Load()
-		if cur != nil && time.Now().Before(cur.until) && cur.rotation < rotation || e.loopNote.CompareAndSwap(cur, n) {
-			return
-		}
-	}
-}
-
-// latestPace is how old a local fetch may be and still meet the health
-// poll's latest part at now: the interval; while a lane's head loop
-// rotates over the upstream (LoopRuns), the interval plus a rotation, at
-// most two intervals: the poll leaves the upstream to the loop's next
-// visit and fetches only when that visit did not come.
-func (e *EvmStatePoller) latestPace(interval time.Duration, now time.Time) time.Duration {
-	if n := e.loopNote.Load(); n != nil && now.Before(n.until) {
-		return interval + min(n.rotation, interval)
-	}
-	return interval
 }
 
 // pollPass is one health poll, its latest part met by any local fetch
@@ -431,12 +387,17 @@ func (e *EvmStatePoller) pollLatestPass(pace time.Duration) (at time.Time) {
 // loop's included. It waits as long as for the finalized counter's
 // refresh, and the fetch goes on without it: a node that holds its answer
 // must not hold the upstream's registration. at is when its evidence was
-// taken, zero for none; a wait cut short is no error.
+// taken, zero for none; a wait cut short is no error, and its at is the
+// fetch it joined only while that fetch is within pace: a fetch hung past
+// it re-ran the part at once, every wait, until it ended.
 func (e *EvmStatePoller) pollLatest(ctx context.Context, pace time.Duration) (at time.Time, err error) {
 	actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
 	defer cancel()
 	a := e.Ask(actx, common.HeadNeedHash, pace, time.Time{}, common.AskPoll)
 	if a.Err != nil && actx.Err() != nil && ctx.Err() == nil {
+		if !time.Now().Before(a.At.Add(max(pace, e.pollCadence()))) {
+			return time.Time{}, nil
+		}
 		return a.At, nil
 	}
 	return a.At, a.Err

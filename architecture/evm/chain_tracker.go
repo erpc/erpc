@@ -4799,6 +4799,27 @@ func ObserveSourceHeader(n common.Network, u common.Upstream, sh SourceHeader, a
 	})
 }
 
+// ObserveHeadFetch hands the trackers of u's lanes a fetch of u's latest
+// sent at at that came via and answered number at or below u's vote,
+// which intake takes as no new vote (a health poll's, a client read's):
+// the head loop's sample and u's hold evidence (headFetcher.answered), as
+// a fetch that moved the vote is. Dropped, a tick within P of it fetched
+// again, and u lagging a higher sight bound no lack. A push is no fetch.
+func ObserveHeadFetch(n common.Network, u common.Upstream, number uint64, at time.Time, via HeaderKind) {
+	if via.pushed() || at.IsZero() {
+		return
+	}
+	id := u.Id()
+	lanesOf(n, u, func(t *ChainTracker) {
+		t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			voter := t.counts(id) || slices.Contains(t.voters.Voters, id)
+			if head := t.head(); voter && (head == nil || number <= head.number+uint64(t.window)) {
+				t.fetcher.answered(id, number, at)
+			}
+		}})
+	})
+}
+
 // ObserveFinalizedHeader hands the header u's finalized poll answered on
 // this instance to the trackers of u's lanes, as u's finalized evidence
 // (spec §6.5); it is never shared.

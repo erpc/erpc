@@ -966,31 +966,32 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(2), latest.Load(), "latest fetched when the pass ended, not an interval later")
 	})
 
-	t.Run("while a head loop rotates over the upstream a met poll waits a rotation more", func(t *testing.T) {
-		var latest atomic.Int64
+	t.Run("a poll that joins a fetch hung past its pace waits an interval", func(t *testing.T) {
 		blocks := covPollerBlocks(42, 1)
-		p, _, ctx := covPollerNew(t, "cov-ask-poll-loop", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+		p, _, _ := covPollerNew(t, "cov-ask-poll-hung", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
 			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" {
-				latest.Add(1)
+				time.Sleep(time.Second)
 			}
 			return blocks(method, params)
 		})
 		covPollerDebounce(p, time.Millisecond)
-		const interval, rotation = 300 * time.Millisecond, 200 * time.Millisecond
-		p.LoopRuns(rotation, time.Now().Add(time.Hour))
-		start := time.Now()
+		logger := zerolog.Nop()
+		ssr, err := data.NewSharedStateRegistry(t.Context(), &logger, &common.SharedStateConfig{
+			Connector:     &common.ConnectorConfig{Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "1MB"}},
+			UpdateMaxWait: common.Duration(20 * time.Millisecond),
+		})
+		require.NoError(t, err)
+		p.sharedStateRegistry = ssr
+		joined := func() float64 {
+			return promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskPoll), string(common.AskInflight)))
+		}
+		before := joined()
+		const interval = 200 * time.Millisecond
 		go p.pollLoop(interval)
-		time.Sleep(30 * time.Millisecond)
-		require.Equal(t, common.AskFetched, p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher).Outcome)
-		time.Sleep(time.Until(start.Add(interval + interval/2)))
-		assert.Equal(t, int64(1), latest.Load(), "the loop's next visit may still meet the poll")
-		time.Sleep(time.Until(start.Add(interval + rotation + interval/2)))
-		assert.Equal(t, int64(2), latest.Load(), "latest fetched again an interval and a rotation after the fetch that met the pass")
-
-		// Another lane's loop over the upstream: the tighter rotation
-		// stands, whichever note runs longer.
-		p.LoopRuns(50*time.Millisecond, time.Now().Add(time.Minute))
-		assert.Equal(t, interval+50*time.Millisecond, p.latestPace(interval, time.Now()), "a slow lane's long note never holds a fast lane's poll")
+		// The first pass sends latest at 200 ms, hung until 1.2 s; every
+		// pass after joins it.
+		time.Sleep(1100 * time.Millisecond)
+		assert.LessOrEqual(t, joined()-before, 10.0, "about two joins an interval (the pass and its latest part), not one per 20 ms wait (review round 2: 20 a second)")
 	})
 
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {

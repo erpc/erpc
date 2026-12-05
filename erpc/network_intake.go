@@ -271,6 +271,11 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 				p.ObserveHead(n, at)
 			}
 		}
+		// A fetch that brought no newer head is still the head loop's
+		// sample and the voter's hold evidence (spec §6.8).
+		if passed && !replay {
+			evm.ObserveHeadFetch(in.nw, u, cur.Number, at, kind)
+		}
 		return passed
 	}
 	if !evm.CheckSourceHeader(in.nw, u, sh) {

@@ -407,8 +407,10 @@ func TestNetworkIntake_HeaderAdvancesNetworkTip(t *testing.T) {
 
 // An HTTP upstream that is no source, polled every 30s, can hold latest:
 // as the lower of two heads, or as the one member of a guarantee subset.
-// Taps stop at latest, so a waiting tap refreshes every voter below the
-// held block instead of holding the client until that upstream's next poll.
+// Taps stop at latest, so while pushes bring every block, faster than a
+// push is overdue, the head loop fetches each voter below the held block
+// instead of holding the client until that upstream's next poll (review
+// round 2: no tick fetched while pushes led, and taps froze for 30 s).
 func TestNetworkIntake_NonSourceVoterNeverHoldsTaps(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -457,12 +459,25 @@ func TestNetworkIntake_NonSourceVoterNeverHoldsTaps(t *testing.T) {
 				"the HTTP upstream's poller reads its first head")
 
 			polled := httpVendor.latestPolls.Load()
-			for want := int64(1001); want <= 1005; want++ {
-				chain.advance()
-				n, _ := nextNewHead(t, conn, 3*time.Second)
+			stop := make(chan struct{})
+			defer close(stop)
+			go func() {
+				tick := time.NewTicker(300 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-tick.C:
+						chain.advance()
+					}
+				}
+			}()
+			for want := int64(1001); want <= 1010; want++ {
+				n, _ := nextNewHead(t, conn, time.Second)
 				for n < want && n <= 1000 {
 					// The head the tap found when it opened.
-					n, _ = nextNewHead(t, conn, 3*time.Second)
+					n, _ = nextNewHead(t, conn, time.Second)
 				}
 				require.Equal(t, want, n, "each pushed head reaches the client well before the HTTP upstream's next 30s poll")
 			}
@@ -494,6 +509,19 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	assert.Equal(t, int64(1000), servedHead(network, ctx).Latest, "one eligible source alone must not lift latest")
 	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyLatest(t, ctx, network, 1001, "a quorum of eligible sources lifts latest")
+
+	// A poll that brings no newer head moves no vote, yet it is the head
+	// loop's sample and hold evidence: primary-2 still at 1001, 400 ms
+	// after primary-1's 1002, lacked 1002 then (review round 2: dropped, a
+	// held read went to it at once).
+	sight := time.Now()
+	network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1002), Kind: evm.HeaderPolled, SentAt: sight, RecvAt: sight})
+	eventuallyPinned(t, network, 1002, "primary-1's poll pins 1002")
+	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderPolled, SentAt: sight.Add(400 * time.Millisecond), RecvAt: time.Now()})
+	evm.SyncTrackersForTest(ctx, network)
+	at, ok := network.chainTracker.HeldAt("primary-2", 1002, false)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, at.Sub(sight), 400*time.Millisecond, "primary-2 holds 1002 no sooner than its lack")
 }
 
 // An upstream the selection policy excludes never reaches clients: its own
