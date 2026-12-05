@@ -53,10 +53,12 @@ type headFetcher struct {
 
 // fetchBudget is how many fetches the loop sends per block time at most
 // (spec §6.8 budget); fetchBurst how many at once: a probe, the aim and
-// one retry within a quarter block, paid by blocks that took fewer.
+// two retries within a third of a block, paid by blocks that took fewer.
+// At 3 a probe that kept a retry its token went with too few blocks on
+// 2 s chains, and the vendors' own polls rose 0.35 a block (P20-asym).
 const (
 	fetchBudget = 2
-	fetchBurst  = 3
+	fetchBurst  = 4
 )
 
 // budgetWait is how long a fetch the loop starts on its own (a tick, a
@@ -442,7 +444,7 @@ func (t *ChainTracker) runFetcher() {
 	var cand fetchCandidate
 	var ok bool
 	if a, aimed := c.aim(p, bt); aimed && pace == 0 && c.halt == 0 && now.Before(a.Add(p)) {
-		cand, ok = c.aimed(cands, a, p, now)
+		cand, ok = c.aimed(cands, a, p, bt, now)
 	} else {
 		if n > 0 && now.Sub(c.sights[n-1].at) < c.quiet(p, bt, cands) {
 			return
@@ -509,7 +511,7 @@ func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 // the budget short took the token of a miss's retry, which then waited
 // up to half a block (§19 P21); one only on a whole budget went with 0.6
 // of the blocks, and the voters' own polls added 0.35 a block (P20-asym).
-func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration, now time.Time) (fetchCandidate, bool) {
+func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p, bt time.Duration, now time.Time) (fetchCandidate, bool) {
 	probe, last := a.Add(-p/4), c.lastSent()
 	switch {
 	case now.Before(probe):
@@ -519,7 +521,9 @@ func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration
 		return fetchCandidate{}, false
 	case now.Before(a):
 		c.nextAt = a
-		if last.Before(probe) && !c.fullAt.After(a.Add(p/2)) {
+		// The probe and the aim take 2 tokens: the retry's is left while
+		// the budget is whole again fetchBurst-3 tokens past the retry.
+		if last.Before(probe) && !c.fullAt.After(a.Add(p/2+(fetchBurst-3)*bt/fetchBudget)) {
 			return c.next(cands, now)
 		}
 		return fetchCandidate{}, false
