@@ -499,13 +499,16 @@ func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 
 // aimed is the voter a tick fetches around aim a (spec §6.8 aim): none
 // before the probe, a quarter period before a; at the probe, while the
-// budget is whole, the rotation's next voter, which corroborates the top
-// sight and finds a block come early; from a the fastest, again half a
-// period after the loop's last fetch while the block has not come, up to
-// a period past a; then the ticks go as anywhere. Ticks phased off their
-// own times found each block up to P late (§19 P20-asym-slow: sight delay
-// 597 ms, main's 326). A probe with the budget short took the token of a
-// miss's retry, which then waited up to half a block (§19 P21).
+// budget keeps the aim and a retry their tokens (whole by the retry's
+// time, half a period past a), the rotation's next voter, which
+// corroborates the top sight and finds a block come early; from a the
+// fastest, again half a period after the loop's last fetch while the
+// block has not come, up to a period past a; then the ticks go as
+// anywhere. Ticks phased off their own times found each block up to P
+// late (§19 P20-asym-slow: sight delay 597 ms, main's 326). A probe with
+// the budget short took the token of a miss's retry, which then waited
+// up to half a block (§19 P21); one only on a whole budget went with 0.6
+// of the blocks, and the voters' own polls added 0.35 a block (P20-asym).
 func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration, now time.Time) (fetchCandidate, bool) {
 	probe, last := a.Add(-p/4), c.lastSent()
 	switch {
@@ -516,7 +519,7 @@ func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p time.Duration
 		return fetchCandidate{}, false
 	case now.Before(a):
 		c.nextAt = a
-		if last.Before(probe) && !c.fullAt.After(now) {
+		if last.Before(probe) && !c.fullAt.After(a.Add(p/2)) {
 			return c.next(cands, now)
 		}
 		return fetchCandidate{}, false

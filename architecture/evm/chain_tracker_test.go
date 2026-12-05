@@ -984,7 +984,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			sights(800 * time.Millisecond)
 			f.fullAt = time.Now().Add(bt / 2)
 			c.runFetcher()
-			assert.Empty(t, out(f), "a budget not whole sends no probe: it took the token of a miss's retry, which waited up to half a block (§19 P21: served age past main's in 3 of 3 runs)")
+			assert.Empty(t, out(f), "no token left for a miss's retry: no probe. It took that token, and the retry waited up to half a block (§19 P21: served age past main's in 3 of 3 runs)")
 			sights(800 * time.Millisecond)
 			c.runFetcher()
 			assert.Equal(t, aim.Add(-800*time.Millisecond), c.fetchDue(), "the next tick at the aim. Ticks phased off their own times found each block up to P late (§19 P20-asym-slow)")
