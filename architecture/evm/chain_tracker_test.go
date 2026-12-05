@@ -917,6 +917,48 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "an overdue push: the loop fills the silence")
 		}},
+		{"on a lane no push leads, the ticks go around the next block's likely arrival", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			now := time.Now()
+			// sights polls brought, off ms before now: a lacked 10 at
+			// -250 ms and found it at -150, so 10 came within that, 11
+			// comes after +750, and the tick goes a quarter period on, at
+			// +833; 10's own evidence a block on, +850, is later, and a
+			// sight a late tick brought moves no aim.
+			sights := func(off time.Duration) {
+				at := func(d time.Duration) time.Time { return now.Add(d*time.Millisecond - off) }
+				f.reset()
+				c.latestReadAt.Store(now.UnixNano())
+				for _, id := range []string{"a", "b", "d"} {
+					f.sampleRTT(id, 100*time.Millisecond)
+				}
+				f.sampleRTT("c", 5*time.Millisecond)
+				f.saw(9, at(-1300), at(-1300), HeaderPolled)
+				f.answered("a", 9, at(-250))
+				// As handleHeader: the answer, then the sight.
+				f.answered("a", 10, at(-150))
+				f.saw(10, at(-150), at(-150), HeaderPolled)
+			}
+			aim := now.Add(750*time.Millisecond + bt/12)
+			sights(0)
+			c.runFetcher()
+			assert.Empty(t, out(f), "no tick before the probe")
+			sights(800 * time.Millisecond)
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick"}, out(f), "a quarter period before the aim, the rotation's next voter: it corroborates 10, finds 11 come early, and bounds 11's arrival from below")
+			assert.Equal(t, aim.Add(-800*time.Millisecond), c.fetchDue(), "the next tick at the aim. Ticks phased off their own times found each block up to P late (§19 P20-asym-slow)")
+			sights(900 * time.Millisecond)
+			c.runFetcher()
+			assert.Equal(t, []string{"c:tick"}, out(f), "at the aim the fastest voter")
+			assert.WithinDuration(t, time.Now().Add(bt/6), c.fetchDue(), 50*time.Millisecond, "a miss is retried half a period on, not a period")
+			h10, err := parseChainHeader(testHeader(10, testHash("f", 10), testHash("f", 9)))
+			require.NoError(t, err)
+			c.fetchAnswered(f.ups["c"].out, common.HeadAnswer{Header: SourceHeader{h: h10}, At: time.Now(), Outcome: common.AskFetched})
+			c.runFetcher()
+			assert.Empty(t, out(f), "c lacked 11: nothing until the retry")
+			sights(time.Second)
+			f.saw(11, now.Add(-150*time.Millisecond), now.Add(-150*time.Millisecond), HeaderPolled)
+			assert.True(t, f.sights[len(f.sights)-1].low.IsZero(), "a's miss of 10 bounds 10, not 11: projected as 11's, an older miss put the aim up to 1.3 s early")
+		}},
 		{"a view held below the top sight fetches a lagging voter each tick, in rotation", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			f.saw(11, time.Now(), time.Now(), HeaderStreamed)
