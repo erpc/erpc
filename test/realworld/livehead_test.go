@@ -24,11 +24,9 @@ const (
 	// liveBlockTime: the live-head rows' blocks, P19's 0.25 s.
 	liveBlockTime = p19BlockTime
 	// liveFetchBound: head fetches a new-image instance may send per new
-	// block: the head loop ticks every third of a block (every half where
-	// a third spans under 4 round trips), and a tick within a period of a
-	// new sight fetches nothing; measured up to 2.29 (P20-flash, P23-band
-	// 2.26), so 2.35.
-	liveFetchBound = 2.35
+	// block: the head loop's budget, 2 per block time (spec §6.8), with
+	// room for the health polls' few.
+	liveFetchBound = 2.1
 	// livePushFetchBound: the same while a push source brings every
 	// block: full polls only.
 	livePushFetchBound = 0.05
@@ -985,10 +983,9 @@ const (
 	// may sight a block first, as on zora, not votes after vendor-a's
 	// probe sighted it.
 	p20AsymBlockTime = 2 * time.Second
-	// p20AsymFetchBound: head fetches per new block on P20-asym-slow. The
-	// aimed ticks' probe and retry (spec §6.8 aim) took 2.43-2.44 in 4
-	// runs, for served age within main's spread; origin/main took 1.93-2.33
-	// beside them.
+	// p20AsymFetchBound: head fetches per new block on P20-asym-slow: the
+	// loop's budget of 2 plus its vendors' health polls, 0.42 a block on
+	// 2 s blocks; origin/main took 1.93-2.33.
 	p20AsymFetchBound = 2.45
 	// p20Lead: P20-flash's vendor-a serves each block this long before the
 	// others, as a flashblocks node does.

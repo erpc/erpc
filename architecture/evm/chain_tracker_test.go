@@ -840,7 +840,8 @@ func (p *askedPoller) LatestReportAt() time.Time { return p.report }
 // The head loop's rules (spec §6.8), each checked on the tracker's
 // goroutine against a lane of four voters 10 ms away at block 10, block
 // time 1 s (period 333 ms): a tick is the loop's only periodic fetch, skipped while
-// the top sight is younger than the period; a halt doubles the tick gap up
+// the top sight is younger than the period; the loop's fetches stay
+// within 2 a block time; a halt doubles the tick gap up
 // to W, and a new block ends it; each fetch goes to the next eligible
 // voter of a fixed rotation by id, past a busy one and one within its
 // explicit statePollerDebounce (#790); a proof fetches its voter at most
@@ -861,11 +862,11 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		name string
 		run  func(t *testing.T, c *ChainTracker, f *headFetcher)
 	}{
-		{"the period is a third of a block where that spans 4 round trips, else half a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the period is a third of a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
 			c.runFetcher()
-			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond, "a third of a block spans 4 round trips: room for the aim")
+			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond)
 			fresh := func(rtts map[string]time.Duration) {
 				f.reset()
 				f.saw(10, time.Now().Add(-time.Second), time.Now().Add(-time.Second), HeaderPolled)
@@ -875,9 +876,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				c.runFetcher()
 			}
 			fresh(map[string]time.Duration{"a": 100 * time.Millisecond, "b": 120 * time.Millisecond})
-			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "a third of a block spans under 4 round trips: half a block, 2 fetches a block at most (§19 P20-flash: aimed, 2.38-2.49)")
-			fresh(nil)
-			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "unmeasured, the round trip is taken as 150 ms")
+			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond, "a third of a block spans under 4 round trips: still a third, the budget bounds the fetches (a half-block period held P20-flash to 2 a block before the budget)")
 			// An upstream the network no longer has, measured 10 ms away.
 			fresh(map[string]time.Duration{"a": 800 * time.Millisecond, "b": 700 * time.Millisecond, "gone": 10 * time.Millisecond})
 			f.bound("gone", 10, 0, true)
@@ -885,6 +884,28 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.WithinDuration(t, time.Now().Add(700*time.Millisecond), f.nextAt, 50*time.Millisecond, "a voter the lane can no longer fetch sets no period (review round 4: one removed or backing off kept it at bt/3, faster than any candidate's round trip)")
 			assert.NotContains(t, f.ups, "gone", "its record goes, its hold wait series with it")
+		}},
+		{"the loop sends at most 2 fetches a block time, whatever its rules would; a proof goes beside them", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			c.latestReadAt.Store(time.Now().UnixNano())
+			aged(f)
+			tick := func() (got []string) {
+				for range 4 {
+					f.nextAt = time.Time{}
+					c.runFetcher()
+					got = append(got, out(f)...)
+					for _, v := range f.ups {
+						v.out = nil
+					}
+				}
+				return got
+			}
+			assert.Equal(t, []string{"a:tick", "b:tick"}, tick(), "4 ticks due within a block: a tick each a period on sends 3 a block, aimed ones with their probe and retries more (§19 P21: 2.26-2.39 a block)")
+			assert.WithinDuration(t, time.Now().Add(bt/2), c.fetchDue(), 50*time.Millisecond, "the next tick goes with the next token, half a block on")
+			c.prove(11, "d")
+			assert.Equal(t, []string{"d:proof"}, out(f), "a proof, a client's, never waits for the budget")
+			f.ups["d"].out = nil
+			f.fullAt = f.fullAt.Add(-bt / 2)
+			assert.Equal(t, []string{"c:tick"}, tick(), "half a block on, one token: the proof took none from an empty budget")
 		}},
 		{"no demand: no tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(0)
@@ -905,7 +926,8 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.sights[len(f.sights)-1].at = time.Now().Add(-5 * time.Second)
 			var gaps []time.Duration
 			for range 4 {
-				f.nextAt = time.Time{}
+				// The halt's gaps leave the budget whole.
+				f.nextAt, f.fullAt = time.Time{}, time.Time{}
 				c.runFetcher()
 				gaps = append(gaps, f.halt)
 			}
@@ -993,7 +1015,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Empty(t, out(f), "a new top sight waits for the tick (review round 4: at once, it fetched a push source ms before its own push each block)")
 			var got []string
 			for range 5 {
-				f.nextAt = time.Time{}
+				f.nextAt, f.fullAt = time.Time{}, time.Time{}
 				c.runFetcher()
 				got = append(got, out(f)...)
 				for _, v := range f.ups {
@@ -1096,6 +1118,10 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Equal(t, []string{"a:tick", "c:tick"}, out(f), "the cache's first poll cleared every bound: each due voter without one goes at once (review round 3: a method-only lane's Latest had no holder until a 30 s poll); d's poll is not due")
 			assert.Equal(t, from.Add(300*time.Millisecond), c.fetchDue(), "b goes at its hold time, the sight's evidence plus its held wait: polls at their own phase bounded holds 0.6-1 s late, and the state lane's Latest waited them out (§19 P21-avax)")
 			f.sights[0].from = now.Add(-400 * time.Millisecond)
+			c.runFetcher()
+			assert.Equal(t, []string{"a:tick", "c:tick"}, out(f), "a and c took the budget's 2 tokens: b's sample waits for the next")
+			assert.WithinDuration(t, time.Now().Add(bt/2), c.fetchDue(), 50*time.Millisecond)
+			f.fullAt = time.Time{}
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick", "b:tick", "c:tick"}, out(f))
 			h10, err := parseChainHeader(testHeader(10, testHash("f", 10), testHash("f", 9)))

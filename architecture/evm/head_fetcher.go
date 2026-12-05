@@ -41,12 +41,41 @@ type headFetcher struct {
 	missAt time.Time
 	// nextAt is the loop's next tick; holdAt its next hold sample (holdSamples);
 	// rot the rotation's next voter; halt the gap a halt backed the ticks
-	// off to, 0 while blocks come; pace the demand's pace at the last tick.
+	// off to, 0 while blocks come; pace the demand's pace at the last tick;
+	// fullAt when the fetch budget is whole again (spend).
 	nextAt time.Time
 	holdAt time.Time
+	fullAt time.Time
 	rot    int
 	halt   time.Duration
 	pace   time.Duration
+}
+
+// fetchBudget is how many fetches the loop sends per block time at most
+// (spec §6.8 budget), its burst as many.
+const fetchBudget = 2
+
+// budgetWait is how long a fetch the loop starts on its own (a tick, a
+// hold sample) waits for the budget at now: 0 while a token is left.
+func (c *headFetcher) budgetWait(now time.Time, bt time.Duration) time.Duration {
+	if !c.fullAt.After(now) {
+		return 0
+	}
+	return max(c.fullAt.Sub(now)-(bt-bt/fetchBudget), 0)
+}
+
+// spend takes a token of the budget for a fetch sent at now: a tick's or
+// hold sample's, and a proof's or fresh read's while one is left (those
+// never wait for one).
+func (c *headFetcher) spend(now time.Time, bt time.Duration) {
+	at := c.fullAt
+	if at.Before(now) {
+		at = now
+	}
+	if at = at.Add(bt / fetchBudget); at.After(now.Add(bt)) {
+		at = now.Add(bt)
+	}
+	c.fullAt = at
 }
 
 // fetchAsk is one fetch the loop sent: to voter id at sent, when top was
@@ -182,17 +211,10 @@ func (c *headFetcher) bestRTT(cands []fetchCandidate) time.Duration {
 	return best
 }
 
-// period is the loop's tick over cands: a third of a block where that
-// spans 4 best round trips, so an aimed miss and its retry half a period
-// on lie 2 round trips apart (aim); else max(bt/2, bestRTT), two fetches
-// per block at most: aimed on 250 ms blocks 30 ms away, the loop sent
-// 2.38-2.49 fetches a block (§19 P20-flash).
+// period is the loop's tick over cands, max(bt/3, bestRTT): never more
+// than one per round trip; the budget (fetchBudget) bounds the fetches.
 func (c *headFetcher) period(bt time.Duration, cands []fetchCandidate) time.Duration {
-	rtt := c.bestRTT(cands)
-	if p := bt / 3; p >= 4*rtt {
-		return p
-	}
-	return max(bt/2, rtt)
+	return max(bt/3, c.bestRTT(cands))
 }
 
 // topAt is when the top sight came, zero before any.
@@ -350,7 +372,8 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // young (quiet) or an answer that moved a vote, or the loop's own, was
 // sent within the period (fetchedAt): that answer is the tick's sample,
 // and the next tick goes a period after it. A tick is the loop's only
-// periodic fetch. A tick that fetches with unpaced demand and no halt
+// periodic fetch; one due with the budget spent (budgetWait) waits for
+// its next token. A tick that fetches with unpaced demand and no halt
 // notes to each candidate's health poll that the loop rotates over it
 // (LoopRuns), for three periods: a loop that stops fetching (a halt,
 // pushes, a paced follow, others' fetches as its samples) holds no poll
@@ -384,6 +407,10 @@ func (t *ChainTracker) runFetcher() {
 		c.nextAt = time.Time{}
 	}
 	if now.Before(c.nextAt) {
+		return
+	}
+	if w := c.budgetWait(now, bt); w > 0 {
+		c.nextAt = now.Add(w)
 		return
 	}
 	n := len(c.sights)
@@ -547,7 +574,8 @@ func (c *headFetcher) pushLed() bool {
 // their own phase found blocks held 0.6-1 s after their sights, and the
 // state lane's Latest waited out those bounds (§19 P21-avax: 2 blocks
 // below the top sight in 14% of reads, main 1.5%): main's held votes.
-// holdAt is the next hold time not reached yet, zero for none.
+// A sample due with the budget spent waits for its next token. holdAt is
+// the next hold time not reached yet, zero for none.
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
@@ -573,17 +601,21 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 		if !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
 			continue
 		}
-		if at.After(now) {
-			if c.holdAt.IsZero() || at.Before(c.holdAt) {
-				c.holdAt = at
+		if !at.After(now) {
+			if !c.eligible(cand, now) {
+				continue
 			}
-			continue
+			w := c.budgetWait(now, bt)
+			if w == 0 {
+				if f := t.fire(cand.id, now, "tick", time.Time{}); f != nil {
+					f.hold = true
+				}
+				continue
+			}
+			at = now.Add(w)
 		}
-		if !c.eligible(cand, now) {
-			continue
-		}
-		if f := t.fire(cand.id, now, "tick", time.Time{}); f != nil {
-			f.hold = true
+		if c.holdAt.IsZero() || at.Before(c.holdAt) {
+			c.holdAt = at
 		}
 	}
 }
@@ -725,7 +757,8 @@ func (t *ChainTracker) endFresh() {
 // fire sends the loop's fetch of kind to voter id: a hash Ask newer than
 // the last answer taken from it, than the top sight and than floor, so
 // neither a fetch already read nor one sent before the top block was seen
-// (or, for a proof, before the proof came) meets it.
+// (or, for a proof, before the proof came) meets it. Each spends a token
+// of the budget (spend).
 func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Time) *fetchAsk {
 	c := &t.fetcher
 	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind}
@@ -739,6 +772,7 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Ti
 		return nil
 	}
 	c.voter(id).out = f
+	c.spend(now, t.BlockTime())
 	return f
 }
 
