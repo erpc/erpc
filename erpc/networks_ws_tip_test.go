@@ -1039,3 +1039,57 @@ func TestNetworkIntake_PolledVoterEndsOnlyOnNodeFailuresSpanningW(t *testing.T) 
 	require.Greater(t, vendor.latestPolls.Load(), polled, "client traffic uses up the budget: the Asks still reach the node")
 	require.True(t, keptVote, "the vote holds while clients use up the budget")
 }
+
+// The primaries lead as a tier (§6.2): two primary sources that take turns
+// falling more than W behind each other keep the fallback's topics held,
+// since at every pass one of them streams; a pass where none streams
+// breaks the run, and the lead returns only primaryLeadAfter later.
+func TestNetworkIntake_PrimariesTakingTurnsKeepTheLead(t *testing.T) {
+	t.Cleanup(util.ResetGock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+		primaryLatest:  "0x3e8", // 1000
+		fallbackLatest: "0x3e8",
+		enableFailover: true,
+		noPolicy:       true,
+	})
+	w := network.chainTracker.W()
+	prevLead := primaryLeadAfter.Load()
+	primaryLeadAfter.Store(3 * w)
+	t.Cleanup(func() { primaryLeadAfter.Store(prevLead) })
+	push := func(id string, n uint64) {
+		now := time.Now()
+		network.intake.Observe(evm.Observation{Upstream: id, Header: polledHead(t, "a", n), Kind: evm.HeaderStreamed, SentAt: now, RecvAt: now})
+	}
+
+	// Each round one primary pushes the next block and the other stays a
+	// block behind for more than W, so each source alone breaks every two
+	// rounds (2 × (W + margin) < 3W), while the tier always has one source
+	// streaming.
+	n := uint64(1000)
+	push("primary-1", n)
+	push("primary-2", n)
+	start := time.Now()
+	for round := 0; time.Since(start) < 4*w; round++ {
+		n++
+		push([]string{"primary-1", "primary-2"}[round%2], n)
+		network.intake.admit(time.Now(), w)
+		time.Sleep(w + 300*time.Millisecond)
+		network.intake.admit(time.Now(), w)
+	}
+	assert.False(t, network.intake.admits("fallback-1"), "the primaries lead, one of them streaming at every pass: the fallback's topics stay held")
+
+	// Neither primary streams at one pass: the fallback goes ahead and both
+	// stay behind it for more than W.
+	push("fallback-1", n+1)
+	time.Sleep(w + 300*time.Millisecond)
+	network.intake.admit(time.Now(), w)
+	assert.True(t, network.intake.admits("fallback-1"), "no primary streams: the fallback's topics are admitted")
+
+	// A primary streams again: the run starts over, so the fallback stays
+	// admitted until it has lasted primaryLeadAfter.
+	push("primary-1", n+2)
+	network.intake.admit(time.Now(), w)
+	assert.True(t, network.intake.admits("fallback-1"), "the lead returns only primaryLeadAfter after the break")
+}

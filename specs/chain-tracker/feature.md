@@ -51,7 +51,7 @@ Decisions:
 | `Finalized` | The served finalized: the same ballot over voters' finalized numbers |
 | `Leader` | The highest voter within `Latest + maxRetryableBlockDistance` |
 | ceiling | Raw max head of the lane's registered upstreams, minus upstreams cordoned for chain identity |
-| topic admission | Which topics a voter feeds: fallback tier only until a primary has led for 60s (§6.2) |
+| topic admission | Which topics a voter feeds: fallback tier only until the primaries have led for 60s (§6.2) |
 | Ask | "U's latest now": one fetch per upstream, single-flight, outcome to every waiter (§6.8) |
 | number need, hash need | What an Ask must produce: a fresh number (a fresh shared counter does), or a hash vote (only a local fetch does) |
 | settle | An Ask with a hash need, to break a tie in fork choice |
@@ -357,10 +357,11 @@ Owner: `health/tracker.go`. Readers: the `Head` ballots (bench), the confirmed h
 
 ```
 admitted(u) = voter(u) and (failover off, or u is not fallback tier,
-                            or no primary source has streamed for 60s without a break)
+                            or the primary sources have not streamed for 60s without a break)
 ```
 
 - A source streams while the newest header its own channel brought, a push for a wss source or a poll-source poll for an http source, has a hash age of at most W. Its other polls still vote (§6.3) but do not count here, so a primary whose pushes stop releases the fallback's topics, pending transactions included, while its polls still serve heads.
+- The primaries stream while at least one primary source streams; the 60s run breaks only at a pass where none does. Primaries that take turns falling behind for a moment keep the lead.
 
 Owner: `erpc/network_intake.go`. Readers: `Head`, the confirmed head, settle targets, the reconciler, mempool admission. Keeps: #320 (no syncing or excluded upstream), #202 (syncing never votes), #888 (eligible set), #1063 (caps rank below live heads), #836 (fallback held while a primary streams).
 
@@ -1256,7 +1257,7 @@ One home per fact:
 - A network with one voter follows it: `q.Of(1)` = 1, so a fork it alone is on reaches clients.
 - A tie with no upstream left to settle keeps the pinned branch.
 - A majority branch that reverts a finalized block is followed, and logged as an error. Until another instance has followed it too, at most W, that instance serves the reverted block from its permanent cache.
-- Fallback-tier polls run while no primary has led for 60s: after a primary fails, seconds of head latency, no gap.
+- Fallback-tier polls run while the primaries have not led for 60s: after a primary fails, seconds of head latency, no gap.
 - A polled header and a vendor push can differ in optional fields; the first held wins.
 - ws `logs` slow client: today a full 256-notification buffer closes it with `1013`; now a block that waited `reorgWindow` × bt behind the logs head does.
 - One block whose receipts fail for 60s closes every ws `logs` connection of the network with `1013`, spread over 60s.
