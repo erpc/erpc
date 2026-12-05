@@ -460,20 +460,21 @@ func (e *EvmStatePoller) pollLatestPass(pace time.Duration) (at time.Time) {
 // loop's included. It waits as long as for the finalized counter's
 // refresh, and the fetch goes on without it: a node that holds its answer
 // must not hold the upstream's registration. at is when its evidence was
-// taken, zero for none; a wait cut short is no error, and its at is the
-// fetch it joined only while that fetch is within pace: a fetch hung past
-// it re-ran the part at once, every wait, until it ended.
+// taken, zero for none or when it is past the pace as the wait ends: a
+// fetch hung, slow or failed past it re-ran the part at once, every wait
+// (review round 2) or on each failure (review round 6). A wait cut short,
+// by updateMaxWait or by Ask's own W, is no error.
 func (e *EvmStatePoller) pollLatest(ctx context.Context, pace time.Duration) (at time.Time, err error) {
 	actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
 	defer cancel()
 	a := e.Ask(actx, common.HeadNeedHash, pace, time.Time{}, common.AskPoll)
-	if a.Err != nil && actx.Err() != nil && ctx.Err() == nil {
-		if !time.Now().Before(a.At.Add(max(pace, e.pollCadence()))) {
-			return time.Time{}, nil
-		}
-		return a.At, nil
+	if at = a.At; !time.Now().Before(at.Add(max(pace, e.pollCadence()))) {
+		at = time.Time{}
 	}
-	return a.At, a.Err
+	if errors.Is(a.Err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return at, nil
+	}
+	return at, a.Err
 }
 
 func (e *EvmStatePoller) SetNetworkConfig(cfg *common.NetworkConfig) {

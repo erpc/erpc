@@ -23,9 +23,6 @@ type headFetcher struct {
 	// sights are the first local sights of the newest numbers, ascending.
 	sights []headSight
 	ups    map[string]*fetchVoter
-	// taken is, per voter, the At of the last answer the loop took from
-	// it: the next fetch must be newer (Ask's after).
-	taken map[string]time.Time
 	// proofAt is, per voter, the send of its last proof fetch; proved the
 	// highest block a proof fetch went for (prove).
 	proofAt map[string]time.Time
@@ -42,47 +39,52 @@ type headFetcher struct {
 	// nextAt is the loop's next tick; holdAt its next hold sample (holdSamples);
 	// rot the rotation's next voter; halt the gap a halt backed the ticks
 	// off to, 0 while blocks come; pace the demand's pace at the last tick;
-	// fullAt when the fetch budget is whole again (spend).
-	nextAt time.Time
-	holdAt time.Time
-	fullAt time.Time
-	rot    int
-	halt   time.Duration
-	pace   time.Duration
+	// tokens the fetch budget's tokens at tokensAt, its last spend (budget).
+	nextAt   time.Time
+	holdAt   time.Time
+	tokensAt time.Time
+	tokens   float64
+	rot      int
+	halt     time.Duration
+	pace     time.Duration
 }
 
 // fetchBudget is how many fetches the loop sends per block time at most
-// (spec §6.8 budget); fetchBurst how many at once: a probe, the aim and
-// two retries within a third of a block, paid by blocks that took fewer.
-// At 3 a probe that kept a retry its token went with too few blocks on
-// 2 s chains, and the vendors' own polls rose 0.35 a block (P20-asym).
+// (spec §6.8 budget); fetchBurst how many at once, paid by blocks that
+// took fewer: the aim's probe goes only with 3 left by its retry's time
+// (aimed), and at a burst of 3 it went with too few blocks on 2 s chains,
+// and the vendors' own polls rose 0.35 a block (P20-asym).
 const (
 	fetchBudget = 2
 	fetchBurst  = 4
 )
 
+// budget is the loop's fetch tokens at t, no earlier than its last spend:
+// its tokens then plus fetchBudget each block time bt, at most fetchBurst.
+// Kept as tokens, not as when the budget is whole again: a block time that
+// fell (a cold seed, a pause's first sample) kept the old one's debt, and
+// the loop froze up to 40 s (review round 6).
+func (c *headFetcher) budget(t time.Time, bt time.Duration) float64 {
+	if c.tokensAt.IsZero() {
+		return fetchBurst
+	}
+	return min(c.tokens+float64(t.Sub(c.tokensAt))*fetchBudget/float64(bt), fetchBurst)
+}
+
 // budgetWait is how long a fetch the loop starts on its own (a tick, a
 // hold sample) waits for the budget at now: 0 while a token is left.
 func (c *headFetcher) budgetWait(now time.Time, bt time.Duration) time.Duration {
-	if !c.fullAt.After(now) {
-		return 0
+	if b := c.budget(now, bt); b < 1 {
+		return time.Duration((1 - b) * float64(bt) / fetchBudget)
 	}
-	return max(c.fullAt.Sub(now)-(fetchBurst-1)*bt/fetchBudget, 0)
+	return 0
 }
 
 // spend takes a token of the budget for a fetch sent at now: a tick's or
 // hold sample's, and a proof's or fresh read's while one is left (those
 // never wait for one).
 func (c *headFetcher) spend(now time.Time, bt time.Duration) {
-	at := c.fullAt
-	if at.Before(now) {
-		at = now
-	}
-	at = at.Add(bt / fetchBudget)
-	if empty := now.Add(fetchBurst * bt / fetchBudget); at.After(empty) {
-		at = empty
-	}
-	c.fullAt = at
+	c.tokens, c.tokensAt = max(c.budget(now, bt)-1, 0), now
 }
 
 // fetchAsk is one fetch the loop sent: to voter id at sent, when top was
@@ -98,7 +100,7 @@ type fetchAsk struct {
 }
 
 func (c *headFetcher) reset() {
-	*c = headFetcher{ups: make(map[string]*fetchVoter), taken: make(map[string]time.Time), proofAt: make(map[string]time.Time)}
+	*c = headFetcher{ups: make(map[string]*fetchVoter), proofAt: make(map[string]time.Time)}
 }
 
 // saw records the first local sight of number at at, its evidence taken
@@ -295,7 +297,6 @@ func (t *ChainTracker) fetchCandidates() []fetchCandidate {
 	for id, v := range c.ups {
 		if v.out == nil && !slices.ContainsFunc(ups, func(u common.Upstream) bool { return u.Id() == id }) {
 			delete(c.ups, id)
-			delete(c.taken, id)
 			delete(c.proofAt, id)
 		}
 	}
@@ -437,7 +438,7 @@ func (t *ChainTracker) runFetcher() {
 	c.nextAt = now.Add(max(p, c.halt))
 	if t.viewHeld() {
 		if cand, ok := t.lagging(cands, now); ok {
-			t.fire(cand.id, now, "tick", time.Time{})
+			t.fire(cand.id, now, "tick")
 			return
 		}
 	}
@@ -457,7 +458,7 @@ func (t *ChainTracker) runFetcher() {
 		}
 		cand, ok = c.next(cands, now)
 	}
-	if ok && t.fire(cand.id, now, "tick", time.Time{}) != nil && pace == 0 && c.halt == 0 {
+	if ok && t.fire(cand.id, now, "tick") != nil && pace == 0 && c.halt == 0 {
 		for _, cand := range cands {
 			if ep, ok := cand.poller.(*EvmStatePoller); ok {
 				ep.LoopRuns(t.groupKey, time.Duration(len(cands))*p, now.Add(3*p))
@@ -466,34 +467,22 @@ func (t *ChainTracker) runFetcher() {
 	}
 }
 
-// aimSights is how many of the newest sights the aim projects: few, so a
-// block time a little off or one late block moves no aim for long.
-const aimSights = 4
-
 // aim is when a tick fetches the block above the top sight, on a lane no
 // push leads whose period p is a third of a block (period): a quarter
-// period past the latest lower edge (low) of the newest aimSights sights,
-// each projected a block time per number, so a block that came after its
-// projection moves the aim on, by what the answer without it showed, and
-// a sight a late tick brought moves nothing; at most the top sight's
-// evidence a block on. False while pushes lead, with a period over a
-// third of a block, or with no lower edge.
+// period past the top sight's lower edge (low) a block time on, at most
+// the top sight's evidence a block on. False while pushes lead, with a
+// period over a third of a block, or with no lower edge: a sight a late
+// tick brought, or a probe that found the block come early, leaves the
+// next block to the ticks, whose misses give it one. Older sights'
+// edges, projected, let one late block hold the aims of the next 4 late
+// (review round 6).
 func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 	n := len(c.sights)
-	if n == 0 || 3*p > bt || c.pushLed() {
+	if n == 0 || 3*p > bt || c.pushLed() || c.sights[n-1].low.IsZero() {
 		return time.Time{}, false
 	}
 	top := c.sights[n-1]
-	var low time.Time
-	for _, s := range c.sights[max(n-aimSights, 0):] {
-		if at := s.low.Add(time.Duration(top.number+1-s.number) * bt); !s.low.IsZero() && at.After(low) {
-			low = at
-		}
-	}
-	if low.IsZero() {
-		return time.Time{}, false
-	}
-	if a := low.Add(p / 4); a.Before(top.from.Add(bt)) {
+	if a := top.low.Add(bt + p/4); a.Before(top.from.Add(bt)) {
 		return a, true
 	}
 	return top.from.Add(bt), true
@@ -501,16 +490,17 @@ func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 
 // aimed is the voter a tick fetches around aim a (spec §6.8 aim): none
 // before the probe, a quarter period before a; at the probe, while the
-// budget keeps the aim and a retry their tokens (whole by the retry's
-// time, half a period past a), the rotation's next voter, which
+// budget keeps the probe, the aim and a retry their tokens by the retry's
+// time, half a period past a, the rotation's next voter, which
 // corroborates the top sight and finds a block come early; from a the
-// fastest, again half a period after the loop's last fetch while the
-// block has not come, up to a period past a; then the ticks go as
-// anywhere. Ticks phased off their own times found each block up to P
-// late (§19 P20-asym-slow: sight delay 597 ms, main's 326). A probe with
-// the budget short took the token of a miss's retry, which then waited
-// up to half a block (§19 P21); one only on a whole budget went with 0.6
-// of the blocks, and the voters' own polls added 0.35 a block (P20-asym).
+// fastest, and a retry half a period after the loop's last fetch while
+// the block has not come and one fits before a period past a; then the
+// ticks go as anywhere, a period after it. Ticks phased off their own
+// times found each block up to P late (§19 P20-asym-slow: sight delay 597
+// ms, main's 326). A probe with the budget short took the token of a
+// miss's retry, which then waited up to half a block (§19 P21); one only
+// on a whole budget went with 0.6 of the blocks, and the voters' own
+// polls added 0.35 a block (P20-asym).
 func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p, bt time.Duration, now time.Time) (fetchCandidate, bool) {
 	probe, last := a.Add(-p/4), c.lastSent()
 	switch {
@@ -521,9 +511,7 @@ func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p, bt time.Dura
 		return fetchCandidate{}, false
 	case now.Before(a):
 		c.nextAt = a
-		// The probe and the aim take 2 tokens: the retry's is left while
-		// the budget is whole again fetchBurst-3 tokens past the retry.
-		if last.Before(probe) && !c.fullAt.After(a.Add(p/2+(fetchBurst-3)*bt/fetchBudget)) {
+		if last.Before(probe) && c.budget(a.Add(p/2), bt) >= 3 {
 			return c.next(cands, now)
 		}
 		return fetchCandidate{}, false
@@ -532,9 +520,8 @@ func (c *headFetcher) aimed(cands []fetchCandidate, a time.Time, p, bt time.Dura
 	if !last.Before(a) && now.Sub(last) < p/2 {
 		from = last
 	}
-	c.nextAt = from.Add(p / 2)
-	if end := a.Add(p); end.Before(c.nextAt) {
-		c.nextAt = end
+	if c.nextAt = from.Add(p / 2); !c.nextAt.Before(a.Add(p)) {
+		c.nextAt = from.Add(p)
 	}
 	if from != now {
 		return fetchCandidate{}, false
@@ -555,13 +542,14 @@ func (c *headFetcher) lastSent() time.Time {
 }
 
 // fastest is the eligible voter of cands with the lowest round trip
-// measured whose last answer, if any, held the top sight, the rotation's
-// next while none is: a fast voter blocks behind took every aimed fetch
-// and retry, and found no block (review round 5).
+// measured that does not lag (lags), the rotation's next while none is: a
+// fast voter blocks behind took every aimed fetch and retry, and found no
+// block (review round 5); one only not fetched since another voter found
+// the top sight is no laggard, and was left out for good (review round 6).
 func (c *headFetcher) fastest(cands []fetchCandidate, now time.Time) (fetchCandidate, bool) {
-	best, top := -1, c.top()
+	best := -1
 	for i, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && v.samples > 0 && (v.askedAt.IsZero() || v.asked >= top) && c.eligible(cand, now) && (best < 0 || v.rtt < c.ups[cands[best].id].rtt) {
+		if v := c.ups[cand.id]; v != nil && v.samples > 0 && !c.lags(v) && c.eligible(cand, now) && (best < 0 || v.rtt < c.ups[cands[best].id].rtt) {
 			best = i
 		}
 	}
@@ -569,6 +557,12 @@ func (c *headFetcher) fastest(cands []fetchCandidate, now time.Time) (fetchCandi
 		return c.next(cands, now)
 	}
 	return cands[best], true
+}
+
+// lags reports whether v's last answer lacked a block sighted before it
+// was sent.
+func (c *headFetcher) lags(v *fetchVoter) bool {
+	return slices.ContainsFunc(c.sights, func(s headSight) bool { return s.number > v.asked && s.from.Before(v.askedAt) })
 }
 
 // pushLed reports whether pushes or the cache lead the lane: one of its
@@ -580,23 +574,28 @@ func (c *headFetcher) pushLed() bool {
 }
 
 // holdSamples sends the lane's hold samples while pushes or the cache
-// lead (pushLed): each eligible voter whose health poll falls due
-// within a block is fetched at its hold time instead, the top sight's
-// evidence plus its held wait (heldWait), at most bt; one with no hold
-// bounds yet (the cache's first poll cleared them, or it joined since)
-// at the top sight's evidence. The fetch meets the poll's latest part
-// (pollPass takes any local fetch within its pace), so it sends no fetch
-// the poll would not: none where the poll fetches nothing (an interval
-// of 0) or every block anyway (an interval within bt), none within an
-// interval of the voter's last fetch or pushed head (pushMeets: a live
-// push source's poll fetches nothing), so a push source and an unbounded
-// voter take no sample per block (review round 5). Sent where the voter's hold most likely
-// turns, its answer bounds that hold tightly, held or not. Polls at
-// their own phase found blocks held 0.6-1 s after their sights, and the
-// state lane's Latest waited out those bounds (§19 P21-avax: 2 blocks
-// below the top sight in 14% of reads, main 1.5%): main's held votes.
-// A sample due with the budget spent waits for its next token. holdAt is
-// the next hold time not reached yet, zero for none.
+// lead (pushLed), within a block of the top sight's evidence: each
+// eligible voter whose health poll falls due within a block is fetched at
+// its hold time instead, the top sight's evidence plus the middle of its
+// current bounds, between its longest lack and its held wait (heldWait),
+// at most bt; one with no hold bounds yet (the cache's first poll cleared
+// them, or it joined since) at the top sight's evidence. The fetch meets
+// the poll's latest part (pollPass takes any local fetch within its
+// pace), so it sends no fetch the poll would not: none where the poll
+// fetches nothing (an interval of 0, a live push source's within an
+// interval of its last push: pushMeets) or every block anyway (an
+// interval within bt), none within an interval of the voter's last
+// fetch, so a push source and an unbounded voter take no sample per block
+// (review rounds 5, 6). Sent where the voter's hold most likely turns,
+// its answer bounds that hold tightly, held or not. Polls at their own
+// phase found blocks held 0.6-1 s after their sights, and the state
+// lane's Latest waited out those bounds (§19 P21-avax: 2 blocks below the
+// top sight in 14% of reads, main 1.5%): main's held votes. At the held
+// wait each held answer restated it, and a wait a spike raised never
+// fell; a block past the sight, a halt's or the budget's delay set a
+// held bound of seconds (review round 6). A sample due with the budget
+// spent waits for its next token. holdAt is the next hold time not
+// reached yet, zero for none.
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
@@ -604,22 +603,20 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 		return
 	}
 	from := c.sights[len(c.sights)-1].from
+	if now.After(from.Add(bt)) {
+		return
+	}
 	for _, cand := range cands {
-		if cand.interval <= bt {
+		v := c.ups[cand.id]
+		if cand.interval <= bt || v != nil && now.Sub(v.pushedAt) < cand.interval {
 			continue
 		}
 		at := from
-		seen := cand.poller.LatestAskAt()
-		if v := c.ups[cand.id]; v != nil {
-			if len(v.bounds) > 0 {
-				wait, _ := v.heldWait()
-				at = from.Add(min(wait, bt))
-			}
-			if v.pushedAt.After(seen) {
-				seen = v.pushedAt
-			}
+		if v != nil && len(v.bounds) > 0 {
+			wait, _ := v.heldWait()
+			at = from.Add(min((v.lack()+wait)/2, bt))
 		}
-		if !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
+		if seen := cand.poller.LatestAskAt(); !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
 			continue
 		}
 		if !at.After(now) {
@@ -628,7 +625,7 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 			}
 			w := c.budgetWait(now, bt)
 			if w == 0 {
-				if f := t.fire(cand.id, now, "tick", time.Time{}); f != nil {
+				if f := t.fire(cand.id, now, "tick"); f != nil {
 					f.hold = true
 				}
 				continue
@@ -712,7 +709,7 @@ func (t *ChainTracker) runFresh(now time.Time) (sent bool) {
 			if !ok {
 				break
 			}
-			if f := t.fire(cand.id, now, "fresh", time.Time{}); f != nil {
+			if f := t.fire(cand.id, now, "fresh"); f != nil {
 				fr.asks = append(fr.asks, f)
 			}
 		}
@@ -775,21 +772,17 @@ func (t *ChainTracker) endFresh() {
 	}
 }
 
-// fire sends the loop's fetch of kind to voter id: a hash Ask newer than
-// the last answer taken from it, than the top sight and than floor, so
-// neither a fetch already read nor one sent before the top block was seen
-// (or, for a proof, before the proof came) meets it. Each spends a token
-// of the budget (spend).
-func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Time) *fetchAsk {
+// fire sends the loop's fetch of kind to voter id: a hash Ask after now,
+// so only the voter's fetch in flight meets it, never one already
+// answered. A health poll's answer up to 0.7 bt old met a fresh read's
+// fetch, which served the block before the idle spell; a tick's took a
+// token for no new evidence (review round 6); a proof's met evidence from
+// before the proof came, which predates the block (P23-band: 0.75 proofs
+// a block, all joined). Each spends a token of the budget (spend).
+func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 	c := &t.fetcher
 	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind}
-	after := c.taken[id]
-	for _, at := range []time.Time{floor, c.topAt()} {
-		if at.After(after) {
-			after = at
-		}
-	}
-	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
+	if !t.askHead(id, common.HeadNeedHash, 0, now, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
 		return nil
 	}
 	c.voter(id).out = f
@@ -797,23 +790,40 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string, floor time.Ti
 	return f
 }
 
+// near reports whether number may be a block of the lane's chain at now
+// (§19 U12): within the window above the pins' head plus twice the blocks
+// the chain made since the top sight at the block time. One voter's head
+// far ahead stood as a sight, the highest block a voter likely holds, and
+// held every fresh read for W; a window alone took the chain's own head
+// after an idle spell longer than its blocks for none, and a fresh read
+// served the block before it (review round 6).
+func (t *ChainTracker) near(number uint64, now time.Time) bool {
+	head := t.head()
+	if head == nil {
+		return true
+	}
+	ahead := uint64(t.window)
+	if at := t.fetcher.topAt(); !at.IsZero() && now.After(at) {
+		ahead += uint64(2 * now.Sub(at) / t.BlockTime())
+	}
+	return number <= head.number+ahead
+}
+
 // fetchAnswered takes the answer to fetch f on the tracker's goroutine,
-// after the observation it carried: its hold evidence (answered), its
-// fresh read's number within the window above the pins (§19 U12: a head
-// far ahead held every read for W), the proofs' mark back to the top once
-// the last proof out found nothing above, and its count by kind and
-// outcome: new above f's top, same at or below it, joined when another
-// fetch met it, else failed.
+// after the observation it carried: a header that may be the chain's
+// (near) its round trip, its hold evidence (answered) and its fresh read's
+// number (§19 U12: a fast voter's head far ahead took every aimed fetch,
+// and held every read for W); the proofs' mark back to the top once the
+// last proof out found nothing above, and its count by kind and outcome:
+// new above f's top, same at or below it, joined when another fetch met
+// it, else failed.
 func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 	c := &t.fetcher
 	f.done = true
-	if !a.At.IsZero() && a.At.After(c.taken[f.id]) {
-		c.taken[f.id] = a.At
-	}
 	outcome := "failed"
 	if sh, ok := a.Header.(SourceHeader); a.Err == nil && ok && sh.h != nil {
 		n := sh.h.number
-		if !a.At.IsZero() {
+		if !a.At.IsZero() && t.near(n, time.Now()) {
 			// Only a header times a round trip: a refusal the client
 			// answered locally in µs set the period to bt/3 for good
 			// (review round 3).
@@ -822,10 +832,9 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 			}
 			c.sampled(a.At)
 			c.answered(f.id, n, a.At)
-		}
-		head := t.head()
-		if fr := t.fresh.Load(); fr != nil && n > max(fr.to, fr.from) && slices.Contains(fr.asks, f) && (head == nil || n <= head.number+uint64(t.window)) {
-			fr.to = n
+			if fr := t.fresh.Load(); fr != nil && n > max(fr.to, fr.from) && slices.Contains(fr.asks, f) {
+				fr.to = n
+			}
 		}
 		outcome = "same"
 		if n > f.top {
@@ -910,8 +919,8 @@ func (t *ChainTracker) Proven(n uint64, by string) {
 }
 
 // prove fetches a voter's latest now (proof) while n is above the top
-// sight and above every block a proof out went for, and within the window
-// above the pins (§19 U12: a rogue answer far ahead stopped every proof
+// sight and above every block a proof out went for, and may be the
+// chain's (near; §19 U12: a rogue answer far ahead stopped every proof
 // until the chain reached it): by when it is eligible, else the
 // rotation's next eligible voter (by is "" when no voter is known to hold
 // n); at most once per period per voter. Many by-hash answers of one
@@ -920,7 +929,7 @@ func (t *ChainTracker) Proven(n uint64, by string) {
 func (t *ChainTracker) prove(n uint64, by string) {
 	c := &t.fetcher
 	now := time.Now()
-	if head := t.head(); n <= max(c.top(), c.proved) || head != nil && n > head.number+uint64(t.window) {
+	if n <= max(c.top(), c.proved) || !t.near(n, now) {
 		return
 	}
 	cands := t.fetchCandidates()
@@ -934,10 +943,7 @@ func (t *ChainTracker) prove(n uint64, by string) {
 	if !ok || now.Before(c.proofAt[cand.id].Add(c.period(t.BlockTime(), cands))) {
 		return
 	}
-	// Evidence from before the proof came, a client read's or a tick's,
-	// predates the block: met by it, every proof fetched nothing (P23-band:
-	// 0.75 proofs a block, all joined).
-	if t.fire(cand.id, now, "proof", now) != nil {
+	if t.fire(cand.id, now, "proof") != nil {
 		c.proofAt[cand.id], c.proved = now, n
 	}
 }

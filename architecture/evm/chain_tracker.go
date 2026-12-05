@@ -967,8 +967,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 			t.headersVerified().Store(true)
 		}
 	}
-	head := t.head()
-	near := head == nil || h.number <= head.number+uint64(t.window)
+	near := t.near(h.number, time.Now())
 	if near && msg.vote == voteNone && !msg.at.IsZero() && t.isVoter(msg.upstream) {
 		// A voter's fetch that brought no newer head than its vote
 		// (ObserveHeadFetch): its hold evidence, no sample. Also below the
@@ -990,11 +989,10 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// by the gap; a fetch lags as headFetcher.answered says. A client's or
 	// integrity's answer is no vote: as a sight it moved the top while the
 	// view stood, so a proof of that block fetched nothing and the ticks
-	// held off a period. A header more than the window above the pins is
-	// no block of the lane's chain until the pins reach it: one voter's
-	// head far ahead (§19 U12), taken as a sight, stood as the highest
-	// block a voter likely holds (LikelyHeld) and stopped every lower
-	// sight.
+	// held off a period. A header that may not be the chain's (near) is
+	// no block of the lane's until the pins reach it: one voter's head
+	// far ahead (§19 U12), taken as a sight, stood as the highest block a
+	// voter likely holds (LikelyHeld) and stopped every lower sight.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {

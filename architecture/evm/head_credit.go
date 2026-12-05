@@ -113,16 +113,10 @@ func (v *fetchVoter) holdAfter() (time.Duration, bool) {
 // lack past every held bound keeps the voter at that lack: dropped, it
 // had no wait, and a held read went to it first, at once.
 func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
-	bounds := v.current()
-	var lack time.Duration
-	for _, b := range bounds {
-		if !b.held {
-			lack = max(lack, b.d)
-		}
-	}
+	lack := v.lack()
 	wait = lack
 	found := false
-	for _, b := range bounds {
+	for _, b := range v.current() {
 		if !b.held {
 			continue
 		}
@@ -132,6 +126,17 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 		}
 	}
 	return wait, held
+}
+
+// lack is the longest lack of v's current bounds, 0 with none.
+func (v *fetchVoter) lack() time.Duration {
+	var lack time.Duration
+	for _, b := range v.current() {
+		if !b.held {
+			lack = max(lack, b.d)
+		}
+	}
+	return lack
 }
 
 // answered takes voter id's fetch sent at sent that answered number, a

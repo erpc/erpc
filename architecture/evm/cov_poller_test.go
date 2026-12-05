@@ -1026,6 +1026,27 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.LessOrEqual(t, joined()-before, 10.0, "about two joins an interval (the pass and its latest part), not one per 20 ms wait (review round 2: 20 a second)")
 	})
 
+	t.Run("a poll that joins a fetch answered past its pace waits an interval", func(t *testing.T) {
+		var latest atomic.Int64
+		blocks := covPollerBlocks(42, 1)
+		p, _, ctx := covPollerNew(t, "cov-ask-poll-late", func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+			if method == "eth_getBlockByNumber" && covPollerBlockTag(params) == "latest" && latest.Add(1) == 1 {
+				time.Sleep(320 * time.Millisecond)
+			}
+			return blocks(method, params)
+		})
+		covPollerDebounce(p, time.Millisecond)
+		const interval = 300 * time.Millisecond
+		start := time.Now()
+		go p.pollLoop(interval)
+		time.Sleep(30 * time.Millisecond)
+		go p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskFetcher)
+		// The pass at 300 ms joins the fetch sent at 30 ms, answered at
+		// 350 ms, its evidence then past the pace.
+		time.Sleep(time.Until(start.Add(interval + interval*2/3)))
+		assert.Equal(t, int64(1), latest.Load(), "no fetch at once as the joined fetch ended past the pace: an interval on (review round 6: a failure there re-polled at once)")
+	})
+
 	t.Run("node failures back off; the backoff ends with the next answer", func(t *testing.T) {
 		var failing sync.Mutex
 		fail := true
