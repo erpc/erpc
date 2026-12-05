@@ -211,10 +211,18 @@ func (c *headFetcher) bestRTT(cands []fetchCandidate) time.Duration {
 	return best
 }
 
-// period is the loop's tick over cands, max(bt/3, bestRTT): never more
-// than one per round trip; the budget (fetchBudget) bounds the fetches.
+// period is the loop's tick over cands: a third of a block where that
+// spans 4 best round trips, so an aimed miss and its retry half a period
+// on lie 2 round trips apart (aim); else max(bt/2, bestRTT), unaimed.
+// Aimed on 250 ms blocks 30 ms away, more latest reads sent as the tag
+// found a block below the view's and took a second call: their p90 61-62
+// ms in 5 of 8 runs, main's 32-33 (§19 P20-flash).
 func (c *headFetcher) period(bt time.Duration, cands []fetchCandidate) time.Duration {
-	return max(bt/3, c.bestRTT(cands))
+	rtt := c.bestRTT(cands)
+	if p := bt / 3; p >= 4*rtt {
+		return p
+	}
+	return max(bt/2, rtt)
 }
 
 // topAt is when the top sight came, zero before any.

@@ -984,8 +984,9 @@ const (
 	// probe sighted it.
 	p20AsymBlockTime = 2 * time.Second
 	// p20AsymFetchBound: head fetches per new block on P20-asym-slow: the
-	// loop's budget of 2 plus its vendors' health polls, 0.42 a block on
-	// 2 s blocks; origin/main took 1.93-2.33.
+	// loop's budget of 2 beside its vendors' health polls, 0.4-0.8 a block
+	// on 2 s blocks, each a tick's sample in its place; origin/main took
+	// 1.93-2.42.
 	p20AsymFetchBound = 2.45
 	// p20Lead: P20-flash's vendor-a serves each block this long before the
 	// others, as a flashblocks node does.

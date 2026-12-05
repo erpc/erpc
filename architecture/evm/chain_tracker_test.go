@@ -862,11 +862,11 @@ func TestHeadFetcher_Loop(t *testing.T) {
 		name string
 		run  func(t *testing.T, c *ChainTracker, f *headFetcher)
 	}{
-		{"the period is a third of a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the period is a third of a block where that spans 4 round trips, else half a block, at least the fastest candidate's round trip", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
 			c.runFetcher()
-			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond)
+			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond, "a third of a block spans 4 round trips: room for the aim")
 			fresh := func(rtts map[string]time.Duration) {
 				f.reset()
 				f.saw(10, time.Now().Add(-time.Second), time.Now().Add(-time.Second), HeaderPolled)
@@ -876,7 +876,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				c.runFetcher()
 			}
 			fresh(map[string]time.Duration{"a": 100 * time.Millisecond, "b": 120 * time.Millisecond})
-			assert.WithinDuration(t, time.Now().Add(bt/3), f.nextAt, 50*time.Millisecond, "a third of a block spans under 4 round trips: still a third, the budget bounds the fetches (a half-block period held P20-flash to 2 a block before the budget)")
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "a third of a block spans under 4 round trips: half a block, unaimed (§19 P20-flash: aimed, a tenth of the tag reads took a second call)")
+			fresh(nil)
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.nextAt, 50*time.Millisecond, "unmeasured, the round trip is taken as 150 ms")
 			// An upstream the network no longer has, measured 10 ms away.
 			fresh(map[string]time.Duration{"a": 800 * time.Millisecond, "b": 700 * time.Millisecond, "gone": 10 * time.Millisecond})
 			f.bound("gone", 10, 0, true)
@@ -885,11 +887,11 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.WithinDuration(t, time.Now().Add(700*time.Millisecond), f.nextAt, 50*time.Millisecond, "a voter the lane can no longer fetch sets no period (review round 4: one removed or backing off kept it at bt/3, faster than any candidate's round trip)")
 			assert.NotContains(t, f.ups, "gone", "its record goes, its hold wait series with it")
 		}},
-		{"the loop sends at most 2 fetches a block time, whatever its rules would; a proof goes beside them", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the loop sends at most 2 fetches a block time, 3 at once, whatever its rules would; a proof goes beside them", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
 			aged(f)
 			tick := func() (got []string) {
-				for range 4 {
+				for range 5 {
 					f.nextAt = time.Time{}
 					c.runFetcher()
 					got = append(got, out(f)...)
@@ -899,13 +901,13 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				}
 				return got
 			}
-			assert.Equal(t, []string{"a:tick", "b:tick"}, tick(), "4 ticks due within a block: a tick each a period on sends 3 a block, aimed ones with their probe and retries more (§19 P21: 2.26-2.39 a block)")
+			assert.Equal(t, []string{"a:tick", "b:tick", "c:tick"}, tick(), "5 ticks due within a block: a tick each a period on sends 3 a block, aimed ones with their probe and retries more (§19 P21: 2.26-2.39 a block)")
 			assert.WithinDuration(t, time.Now().Add(bt/2), c.fetchDue(), 50*time.Millisecond, "the next tick goes with the next token, half a block on")
 			c.prove(11, "d")
 			assert.Equal(t, []string{"d:proof"}, out(f), "a proof, a client's, never waits for the budget")
 			f.ups["d"].out = nil
 			f.fullAt = f.fullAt.Add(-bt / 2)
-			assert.Equal(t, []string{"c:tick"}, tick(), "half a block on, one token: the proof took none from an empty budget")
+			assert.Equal(t, []string{"d:tick"}, tick(), "half a block on, one token: the proof took none from an empty budget")
 		}},
 		{"no demand: no tick", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(0)
@@ -979,6 +981,12 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			sights(800 * time.Millisecond)
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick"}, out(f), "a quarter period before the aim, the rotation's next voter: it corroborates 10, finds 11 come early, and bounds 11's arrival from below")
+			sights(800 * time.Millisecond)
+			f.fullAt = time.Now().Add(bt / 2)
+			c.runFetcher()
+			assert.Empty(t, out(f), "a budget not whole sends no probe: it took the token of a miss's retry, which waited up to half a block (§19 P21: served age past main's in 3 of 3 runs)")
+			sights(800 * time.Millisecond)
+			c.runFetcher()
 			assert.Equal(t, aim.Add(-800*time.Millisecond), c.fetchDue(), "the next tick at the aim. Ticks phased off their own times found each block up to P late (§19 P20-asym-slow)")
 			sights(900 * time.Millisecond)
 			c.runFetcher()
@@ -1118,9 +1126,10 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			assert.Equal(t, []string{"a:tick", "c:tick"}, out(f), "the cache's first poll cleared every bound: each due voter without one goes at once (review round 3: a method-only lane's Latest had no holder until a 30 s poll); d's poll is not due")
 			assert.Equal(t, from.Add(300*time.Millisecond), c.fetchDue(), "b goes at its hold time, the sight's evidence plus its held wait: polls at their own phase bounded holds 0.6-1 s late, and the state lane's Latest waited them out (§19 P21-avax)")
 			f.sights[0].from = now.Add(-400 * time.Millisecond)
+			f.fullAt = time.Now().Add(3 * bt / 2)
 			c.runFetcher()
-			assert.Equal(t, []string{"a:tick", "c:tick"}, out(f), "a and c took the budget's 2 tokens: b's sample waits for the next")
-			assert.WithinDuration(t, time.Now().Add(bt/2), c.fetchDue(), 50*time.Millisecond)
+			assert.Equal(t, []string{"a:tick", "c:tick"}, out(f), "the budget spent: b's sample waits for its next token")
+			assert.WithinDuration(t, time.Now().Add(bt/2), f.holdAt, 50*time.Millisecond)
 			f.fullAt = time.Time{}
 			c.runFetcher()
 			assert.Equal(t, []string{"a:tick", "b:tick", "c:tick"}, out(f))
