@@ -978,7 +978,9 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	sw.missed[u.Id()] = n.reachedHead(u, credit)
 	var next []common.Upstream
 	for _, r := range req.Upstreams() {
-		if _, seen := attempted[r.Id()]; !seen {
+		// req.Upstreams() is the network's: the use-upstream selector
+		// routes the request to some of them only.
+		if _, seen := attempted[r.Id()]; !seen && req.MatchesUseUpstream(r) {
 			next = append(next, r)
 		}
 	}
