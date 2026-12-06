@@ -301,6 +301,18 @@ func TestBlockClockTarget(t *testing.T) {
 
 		c.lacked("c", 1001, sent)
 		assert.Equal(t, time.Duration(-1), c.bestScore([]clockCandidate{{id: "c"}}), "a voter with lacks alone is not measured")
+
+		// A longer lack of an older sight, after a hold of a newer one,
+		// is the newest bound: no hold before it ends it.
+		var o headClock
+		o.reset()
+		o.saw(1001, t0, t0, HeaderStreamed, 0, 0)
+		o.lacked("v", 1000, t0.Add(200*time.Millisecond))
+		o.saw(1002, t0.Add(250*time.Millisecond), t0.Add(250*time.Millisecond), HeaderStreamed, 0, 0)
+		o.answered("v", 1002, t0.Add(400*time.Millisecond))
+		o.lacked("v", 1000, t0.Add(450*time.Millisecond))
+		after, _ := o.ups["v"].holdAfter()
+		assert.Equal(t, 450*time.Millisecond, after, "a worse lack never shortens the hold wait: %v", o.ups["v"].bounds)
 	})
 }
 

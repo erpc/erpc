@@ -519,13 +519,19 @@ func (c *headClock) hold(id string, d time.Duration) {
 // lack keeps d, how long after the first sight whose evidence was taken
 // at sight voter id was seen without that block, a lower bound: one bound
 // per sight, its longest, so repeat answers of a lagging voter (polls,
-// client reads, held reads) evict none of its hold bounds.
+// client reads, held reads) evict none of its hold bounds. A longer lack
+// moves its bound to the newest place: current() reads the bounds in
+// time order, and a lack grown in place before a later hold read as that
+// hold's recovery from it.
 func (c *headClock) lack(id string, d time.Duration, sight time.Time) {
 	v := c.voter(id)
-	for i := range v.bounds {
-		if b := &v.bounds[i]; !b.held && b.sight.Equal(sight) {
-			b.d = max(b.d, d)
-			return
+	for i, b := range v.bounds {
+		if !b.held && b.sight.Equal(sight) {
+			if d <= b.d {
+				return
+			}
+			v.bounds = append(v.bounds[:i], v.bounds[i+1:]...)
+			break
 		}
 	}
 	v.keep(holdBound{d: d, sight: sight})
