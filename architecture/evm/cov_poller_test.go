@@ -1076,8 +1076,8 @@ func TestCovPoller_Ask(t *testing.T) {
 		failing.Lock()
 		fail = false
 		failing.Unlock()
-		d := p.Ask(ctx, common.HeadNeedNumber, 0, time.Time{}, common.AskRefusal)
-		require.NoError(t, d.Err)
+		d := p.Ask(ctx, common.HeadNeedHash, 20*cadence, time.Time{}, common.AskPoll)
+		require.NoError(t, d.Err, "past its backoff a failure meets no Ask, whatever its pace (review round 8: it met a health poll's stretched pace, and one transient error benched a healthy upstream)")
 		assert.Equal(t, common.AskFetched, d.Outcome)
 		assert.Equal(t, int64(9), d.Block)
 		assert.Equal(t, cadence, p.backoff())

@@ -145,10 +145,13 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 // holdTurn is where v's hold most likely turns after a block's first
 // sight, for its hold sample (holdSamples): the middle of its current
 // bounds, between its longest lack and the shortest held bound at or
-// past it, else bt; at most bt. At the held wait each held answer
-// restated it, and a wait a spike raised never fell (review round 6);
-// at the lack with no held bound past it, each sample lacked again and
-// the voter never held a block (review round 7).
+// past it, else bt; at most an eighth of a block short of bt, so the
+// sample, late by its timer, bounds a hold. At the held wait each held
+// answer restated it, and a wait a spike raised never fell (review round
+// 6); at the lack with no held bound past it, each sample lacked again
+// and the voter never held a block (review round 7); at bt, after a lack
+// of a block or more, every sample came past bt and bounded no hold, and
+// the lack stood until 8 more bounds evicted it (review round 8).
 func (v *fetchVoter) holdTurn(bt time.Duration) time.Duration {
 	lack, hi := v.lack(), bt
 	for _, b := range v.current() {
@@ -156,7 +159,7 @@ func (v *fetchVoter) holdTurn(bt time.Duration) time.Duration {
 			hi = b.d
 		}
 	}
-	return min((lack+hi)/2, bt)
+	return min((lack+hi)/2, bt-bt/8)
 }
 
 // lack is the longest lack of v's current bounds, 0 with none.

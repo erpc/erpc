@@ -1036,6 +1036,10 @@ func (a *headAsk) meet(need common.HeadNeed, pace time.Duration, after, now time
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	f = a.last
+	debounce := pace
+	if f != nil && nodeFailedPoll(f.err) {
+		debounce = min(pace, backoffDelay(cadence, a.waits(benched)))
+	}
 	switch {
 	case need == common.HeadNeedFork && a.lastFork != nil && withinPace(a.lastFork.sent, after, now, pace):
 		return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork.answered, false
@@ -1046,9 +1050,12 @@ func (a *headAsk) meet(need common.HeadNeed, pace time.Duration, after, now time
 		return f.next, common.AskFetched, time.Time{}, false, false
 	case f != nil && !f.answered:
 		return f, common.AskInflight, f.sent, false, false
-	// Any outcome debounces for the pace; node failures and a benched
-	// upstream's idle answers back off further.
-	case f != nil && need != common.HeadNeedFork && withinPace(f.sent, after, now, pace):
+	// Any outcome debounces for the pace, a node failure at most for its
+	// backoff; node failures and a benched upstream's idle answers back
+	// off further. A failure met every Ask for a health poll's pace a head
+	// loop's rotation stretched, and benched a healthy upstream on one
+	// transient error (review round 8).
+	case f != nil && need != common.HeadNeedFork && withinPace(f.sent, after, now, debounce):
 		return f, common.AskInflight, f.sent, true, false
 	case f != nil && a.waits(benched) > 0 && withinPace(f.sent, after, now, backoffDelay(cadence, a.waits(benched))):
 		if a.failures == 0 {

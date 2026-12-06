@@ -986,7 +986,9 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// The fetcher's sights: the first local sight of each new number, by
 	// any voter's channel. A pushing voter that reports often (within a
 	// block) and newly reaches a number another channel brought first lags
-	// by the gap; a fetch lags as headFetcher.answered says. A client's or
+	// by the time since that sight's evidence, as every hold bound counts
+	// (from its receipt, a fetch's round trip short; review round 8); a
+	// fetch lags as headFetcher.answered says. A client's or
 	// integrity's answer is no vote: as a sight it moved the top while the
 	// view stood, so a proof of that block fetched nothing and the ticks
 	// held off a period. A header that may not be the chain's (near) is
@@ -1006,8 +1008,8 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		default:
 			t.fetcher.voter(msg.upstream).pushedAt = now
 			if prev := t.votes[msg.upstream]; t.alive(prev) && prev.h.number < h.number && now.Sub(t.voteAt[msg.upstream]) <= t.BlockTime() {
-				if seen := t.fetcher.sightOf(h.number); h.number <= t.fetcher.top() && !seen.IsZero() {
-					t.fetcher.bound(msg.upstream, h.number, now.Sub(seen), true)
+				if s, ok := t.fetcher.sight(h.number); ok {
+					t.fetcher.bound(msg.upstream, h.number, max(now.Sub(s.from), 0), true)
 				}
 			}
 		}
@@ -2683,8 +2685,8 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		telemetry.GaugeHandle(telemetry.MetricHeadFirmLagBlocks, t.projectId(), t.networkLabel(), t.laneLabel()).Set(float64(h.number - min(s.firm, h.number)))
 	}
 	if h != nil && h != prev {
-		if seen := t.fetcher.sightOf(h.number); !seen.IsZero() && (prev == nil || h.number > prev.number) {
-			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen).Seconds())
+		if seen, ok := t.fetcher.sight(h.number); ok && (prev == nil || h.number > prev.number) {
+			telemetry.ObserverHandle(telemetry.MetricHeadViewLagSeconds, t.projectId(), t.networkLabel(), t.laneLabel()).Observe(time.Since(seen.at).Seconds())
 		}
 	}
 	t.sampleView(s)
