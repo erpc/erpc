@@ -946,6 +946,9 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, common.AskBackoff, c.Outcome)
 		assert.NoError(t, c.Err, "a backoff fetches nothing and fails nothing")
 		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
+		settle := p.Ask(ctx, common.HeadNeedNumber, 0, a.At, common.AskSettle)
+		assert.Equal(t, common.AskBackoff, settle.Outcome, "a caller that took the failed fetch waits out the backoff too")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
 		time.Sleep(cadence)
 		failing.Lock()
 		fail = false
