@@ -1580,7 +1580,8 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	if edge {
 		// The edge waits for the view to reach what its fetch brought:
 		// a jump over blocks the pins lack reaches it only once linked.
-		if h := t.state.Load().viewHead(); a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) {
+		// A block the chain cannot have made yet never does (near).
+		if h := t.state.Load().viewHead(); a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) && t.near(sh.h.number, now) {
 			c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
 		} else {
 			c.edgeDone = true
@@ -1622,6 +1623,40 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	}
 	t.countFire(f, a, outcome)
 }
+
+// near reports whether number may be a block of the lane's chain at now
+// (§19 U12): within the window above the pins' head plus twice the blocks
+// the chain made since that head's first sight (its own timestamp with no
+// sight of it left) at the block time measured (nearColdBlockTime before
+// its first sample). An idle edge that waited for one voter's head far
+// ahead held every read of the edge W; a window alone ended the edge at
+// the chain's own head after an idle spell longer than its blocks, and
+// the read served the view from before the spell.
+func (t *ChainTracker) near(number uint64, now time.Time) bool {
+	head := t.head()
+	if head == nil {
+		return true
+	}
+	at := t.clock.sightOf(head.number)
+	if at.IsZero() && head.timestamp > 0 {
+		at = time.Unix(int64(head.timestamp), 0)
+	}
+	bt := t.sampledBlockTime()
+	if bt <= 0 {
+		bt = nearColdBlockTime
+	}
+	ahead := uint64(t.window)
+	if !at.IsZero() && now.After(at) {
+		ahead += uint64(2 * now.Sub(at) / bt)
+	}
+	return number <= head.number+ahead
+}
+
+// nearColdBlockTime is the block time near counts the chain's blocks at
+// before the lane measured one: the fastest chains' blocks, so a cold
+// lane takes their head after an idle spell, and still no head millions
+// of blocks ahead.
+const nearColdBlockTime = 10 * time.Millisecond
 
 // countFire counts fire f's answer by kind and outcome; an Ask another
 // fetch met is joined: it fetched nothing.
