@@ -716,6 +716,7 @@ func (e *EvmStatePoller) Ask(ctx context.Context, need common.HeadNeed, pace tim
 					default:
 					}
 					f, a.Outcome, a.At = e.ask(ctx, need, pace, after, reason)
+					span.SetAttributes(attribute.String("outcome", string(a.Outcome)))
 					continue
 				}
 				// A queued fork fetch is sent only once the one before ends.
