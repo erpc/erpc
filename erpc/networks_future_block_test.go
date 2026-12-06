@@ -967,10 +967,11 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
 }
 
-// A band sweep after the leg's second miss has not taken its answer yet:
-// when the upstream it sweeps to fails for a reason of its own (a 503),
-// the network's retry of an empty answer (retryEmpty) runs again, and the
-// upstream answers the block (spec §6.4 band sweep).
+// A refused read is spent only by its leg's own final miss (spec §6.4).
+// A band sweep after that miss has not taken its answer yet: when the
+// upstream it sweeps to fails for a reason of its own (a 503), the
+// network's retry of an empty answer (retryEmpty) runs again, and the
+// upstream answers the block.
 func TestForward_BandBlock_SweepFailureLeavesTheNetworkRetry(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)

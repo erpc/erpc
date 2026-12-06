@@ -3558,6 +3558,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					} else {
 						verdict = refusal.Miss(leg)
 					}
+					// The leg's own final miss: its answer once no sweep
+					// after it retries (Take, below).
+					legFinal := verdict == common.MissFinal
 					if emptyAnswer && evm.AnswersAtOnce(effectiveReq) && (refusal.Held || refusal.Rule == common.HeadThin) {
 						// A block we announced or pin exists: a node's
 						// null for it is that node's missing data, never
@@ -3642,7 +3645,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
-						refusal.Take()
+						if legFinal {
+							refusal.Take()
+						}
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
