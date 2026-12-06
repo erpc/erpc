@@ -1148,7 +1148,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.fetchAnswered(f.ups["a"].out, common.HeadAnswer{Header: SourceHeader{h: h10}, At: time.Now(), Outcome: common.AskFetched})
 			assert.False(t, slices.ContainsFunc(f.ups["a"].bounds, func(b holdBound) bool { return b.held && b.d > 0 }), "a halt's or the budget's delay bounds no hold: a 28 s held bound kept a vendor out of LikelyHeld for 8 polls (review round 6)")
 		}},
-		{"a hold sample with no held bound past the lack goes between the lack and a block, and its answer below its block bounds no hold", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"a hold sample with no held bound past the lack goes between the lack and a block, and its answer below its block bounds that block", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			net := c.network.(*fetchNet)
 			for _, u := range net.ups {
 				u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(5 * time.Second)}
@@ -1172,7 +1172,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			h9, err := parseChainHeader(testHeader(9, testHash("f", 9), testHash("f", 8)))
 			require.NoError(t, err)
 			c.fetchAnswered(f.ups["b"].out, common.HeadAnswer{Header: SourceHeader{h: h9}, At: time.Now(), Outcome: common.AskFetched})
-			assert.False(t, slices.ContainsFunc(f.ups["b"].bounds, func(b holdBound) bool { return b.n == 9 && b.held }), "the sample went for 10 and found 9: 9 held a second after its sight stood in b's hold for 8 polls (review round 7)")
+			assert.True(t, slices.ContainsFunc(f.ups["b"].bounds, func(b holdBound) bool { return b.n == 9 && b.held }), "the sample went for 10 and found 9: 9 held by then, the only upper bound its answer gives; dropped, b's longest bound was its lack of 10, and the state lane pinned eth_call to blocks vendors lacked (P21-avax: 5-25 failed reads a run, main 0)")
 		}},
 		{"a view held below the top sight fetches a lagging voter each tick, in rotation", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())

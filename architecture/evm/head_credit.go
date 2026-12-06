@@ -178,11 +178,14 @@ func (v *fetchVoter) lack() time.Duration {
 // once, and one sent before the voter's last decided answer adds nothing:
 // a slow fetch that came late moved the answer back (review round 4).
 // While pushes or the cache lead, only a hold sample (holdSamples) bounds a
-// hold from above, and only at or past the block it went for: any other
-// fetch went at its own phase, up to a block after the hold, and a
-// voter's longest bound (holdAfter) stood at 2-3.7 s on a vendor 250-500
-// ms behind (§19 P21-avax); a sample that found the block below held it
-// a block and more after its sight (review round 7).
+// hold from above: any other fetch went at its own phase, up to a block
+// after the hold, and a voter's longest bound (holdAfter) stood at 2-3.7 s
+// on a vendor 250-500 ms behind (§19 P21-avax). A sample that found the
+// block below the one it went for bounds that block too, a block and
+// more after its sight: loose, yet the only upper bound its answer gives.
+// Dropped, the voter's longest bound was its lack of the newer block, and
+// the state lane pinned eth_call to blocks vendors still lacked (§19
+// P21-avax: 5-25 failed reads a run, main 0; review round 7).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	v := c.voter(id)
 	if sent.Before(v.askedAt) || sent.Equal(v.askedAt) && number <= v.asked {
@@ -192,7 +195,7 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	if number == c.top() && sent.After(c.missAt) {
 		c.missAt = sent
 	}
-	if timed := v.out != nil && v.out.hold && number >= v.out.top && !sent.Before(v.out.sent); timed || !c.pushLed() {
+	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || !c.pushLed() {
 		for _, s := range c.sights {
 			if s.number == number {
 				c.bound(id, number, max(sent.Sub(s.from), 0), true)
