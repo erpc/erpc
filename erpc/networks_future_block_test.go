@@ -904,6 +904,59 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Less(t, took, 450*time.Millisecond, "the held attempt ends at its bound, and no hedge is waited for")
 	assert.Equal(t, int64(2), heldNull.Load(), "the cut and the one retry: both upstreams below the block")
 	assert.Equal(t, int64(1), held.Load(), "the holder, asked once")
+
+	// A held block's eth_call that misses on its retry too sweeps for a
+	// holder, as an eth_getBlockByNumber does: the view pins 0x65, so the
+	// block exists, and the retry's missing-data error was served at a
+	// block Latest had just announced (P21-avax: 0-3 failed reads a run).
+	// The first two eth_calls of it miss, whichever upstreams they reach;
+	// the third finds it.
+	var heldCalls atomic.Int64
+	for _, id := range []string{"hc1", "hc2", "hc3"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_call") && strings.Contains(body, `"0x65"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":"0x2a"}`
+					if heldCalls.Add(1) <= 2 {
+						body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`
+					}
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// hx1 and hx2 serve no eth_call: with hc1 they pin 0x65, while the
+	// call's Head is capped at the block 2 of its 3 servers hold, 100.
+	pinned, pinnedUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "hc1", chainID: 123, latestBlock: 100},
+		{id: "hc2", chainID: 123, latestBlock: 100},
+		{id: "hc3", chainID: 123, latestBlock: 100},
+		{id: "hx1", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+		{id: "hx2", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+	})
+	for _, u := range pinnedUps {
+		voteHead(t, pinned, u, 100)
+	}
+	for _, i := range []int{0, 3, 4} {
+		voteHead(t, pinned, pinnedUps[i], 0x65)
+	}
+	callReq = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
+	callReq.SetNetwork(pinned)
+	require.Equal(t, int64(100), pinned.requestHead(ctx, callReq).Latest, "the call's Head: 2 of its 3 servers hold 100")
+	require.True(t, pinned.EvmPinned("", 0x65), "the view pins the block: the call is held")
+	resp, err = pinned.Forward(ctx, callReq)
+	require.NoError(t, err, "a held block's call: a holder answers it")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x2a"`, string(jrr.GetResultBytes()), "the third attempt's answer")
+	assert.Equal(t, int64(3), heldCalls.Load(), "both misses, then the sweep's pick")
 }
 
 // A band read whose retry lands on a vendor that holds the read until the
