@@ -1109,6 +1109,33 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(5), a.Block)
 	})
 
+	t.Run("an Ask that joins a client read that brings no block fetches", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-join-read", covPollerBlocks(42, 1))
+		covPollerDebounce(p, time.Hour)
+		joined := make(chan struct{}, 1)
+		hook := func(e *EvmStatePoller, m AskMet) {
+			if e == p && m.Outcome == common.AskInflight {
+				joined <- struct{}{}
+			}
+		}
+		AskHook.Store(&hook)
+		t.Cleanup(func() { AskHook.Store(nil) })
+
+		sent := time.Now()
+		end := p.ReadLatest(sent)
+		answers := make(chan common.HeadAnswer, 1)
+		go func() { answers <- p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock) }()
+		<-joined
+		// A hedge cancels the client's read of latest before it answers.
+		end(nil, false)
+
+		a := <-answers
+		require.NoError(t, a.Err, "the read is no fetch of the Ask's")
+		require.NotNil(t, a.Header, "the Ask fetches the head itself")
+		assert.True(t, a.At.After(sent), "its evidence is its own fetch, sent after the read")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
+	})
+
 	t.Run("eRPC's own refusals are no failed poll and never back off", func(t *testing.T) {
 		p, up, ctx := covPollerNew(t, "cov-ask-refused", func(string, []interface{}) (*common.NormalizedResponse, error) {
 			return nil, common.NewErrFailsafeCircuitBreakerOpen(common.ScopeUpstream, nil, nil)
