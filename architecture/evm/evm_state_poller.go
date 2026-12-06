@@ -999,10 +999,11 @@ func (a *headAsk) meet(need common.HeadNeed, pace time.Duration, after, now time
 	case f != nil && !f.answered:
 		return f, common.AskInflight, f.sent, false, false
 	// Any outcome debounces for the pace; node failures and a benched
-	// upstream's idle answers back off further.
+	// upstream's idle answers back off further, by age alone: a caller
+	// whose after is that fetch's send still waits the backoff out.
 	case f != nil && need != common.HeadNeedFork && withinPace(f.sent, after, now, pace):
 		return f, common.AskInflight, f.sent, true, false
-	case f != nil && a.waits(benched) > 0 && withinPace(f.sent, after, now, backoffDelay(cadence, a.waits(benched))):
+	case f != nil && a.waits(benched) > 0 && now.Sub(f.sent) < backoffDelay(cadence, a.waits(benched)):
 		if a.failures == 0 {
 			return nil, askIdle, time.Time{}, false, false
 		}
