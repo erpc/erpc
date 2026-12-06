@@ -307,6 +307,34 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, asks()-before, 8, "the clock fetches on through the halt")
 		assert.LessOrEqual(t, most, k+2, "fires kept at most")
 	})
+
+	// A slot chain's rungs (planArrival): node-b's rung sights the target a
+	// step before node-a's probe, but node-a is 130 ms further away, so its
+	// probe is sent 80 ms before node-b's rung. Laid in sight order, the
+	// clock held the probe for that rung: both went at once, node-a's 80 ms
+	// late.
+	t.Run("a slot chain's fires go in send order", func(t *testing.T) {
+		n := newClockNet(t, "evm:clock-arrival-order",
+			laneVoter{id: "node-a", interval: 2 * time.Second, rtt: 150 * time.Millisecond},
+			laneVoter{id: "node-b", interval: 2 * time.Second, rtt: 20 * time.Millisecond},
+		)
+		sk := time.Now().Add(time.Second)
+		var sent []string
+		n.c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c := &n.c.clock
+			c.sampleRTT("node-a", 150*time.Millisecond)
+			c.sampleRTT("node-b", 20*time.Millisecond)
+			c.bound("node-b", 300*time.Millisecond, true)
+			cands := n.c.clockCandidates()
+			n.c.planArrival(cands, 2*time.Second, sk)
+			n.c.climb(cands, sk.Add(-150*time.Millisecond), 2*time.Second)
+			for _, f := range c.sent {
+				sent = append(sent, f.id+":"+f.kind)
+			}
+		}})
+		n.c.Sync(t.Context())
+		assert.Equal(t, []string{"node-a:probe"}, sent, "at node-a's send time its probe goes, alone")
+	})
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)
