@@ -1160,16 +1160,20 @@ func (t *ChainTracker) conflicts(nd *node) bool {
 // fire, the end of a settle round's W or of an undecided round's backoff,
 // the moment the soonest hash voter's hash age passes W, or the moment a
 // vote off the pins has been off for W (minority fork). It runs after
-// every batch, so a deadline that fires never hides a later one. A
-// round's end, a voter's expiry or a demotion is due even once passed:
-// the batch read it before now, and one that passed in between stopped
-// the wake until the next message. A backoff that passed is the next
-// round's start, which choose decides.
+// every batch, so a deadline that fires never hides a later one. A round's
+// end, a voter's expiry or a demotion is due even once passed: the batch
+// read it before now, and one that passed in between stopped the wake
+// until the next message. A passed deadline ticks once: the run after
+// that tick arms none (lateTick), so one that stands (a frozen lane age,
+// voters a recovered panic left unread) does not spin the tracker.
 func (t *ChainTracker) rearm() {
 	now := time.Now()
-	at := t.clock.due()
+	at, late := t.clock.due(), t.lateTick
 	soonest := func(due time.Time) {
-		if !due.IsZero() && (at.IsZero() || due.Before(at)) {
+		if due.IsZero() || !due.After(now) && late {
+			return
+		}
+		if at.IsZero() || due.Before(at) {
 			at = due
 		}
 	}
@@ -1182,7 +1186,8 @@ func (t *ChainTracker) rearm() {
 	}
 	soonest(t.voters.Next)
 	soonest(t.forkAt)
-	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now)) {
+	t.lateTick = !at.IsZero() && !at.After(now)
+	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now) || late) {
 		return
 	}
 	t.wakeAt = at

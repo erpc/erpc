@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,6 +342,32 @@ func TestBlockClockColdStart(t *testing.T) {
 			return n.asks["node-a"]+n.asks["node-b"] > 0
 		}, 2*time.Second, 10*time.Millisecond, "the clock fetches within 2 s of a read, once the backoff ends")
 	})
+
+	// A voter's hash age that passed W a moment before each read of the
+	// voters (a lane age a lagging group froze, voters a recovered panic
+	// left unread) ticks the tracker once, not at every batch.
+	t.Run("a passed deadline that stands ticks once", func(t *testing.T) {
+		n := &staleNext{clockNet: newClockNet(t, "evm:clock-stale-next",
+			laneVoter{id: "node-a", interval: 30 * time.Second, rtt: 30 * time.Millisecond})}
+		c := newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
+		c.mb.put(trackerMsg{kind: msgTick})
+		time.Sleep(300 * time.Millisecond)
+		assert.LessOrEqual(t, n.reads.Load(), int32(3), "batches in 300 ms")
+	})
+}
+
+// staleNext is a lane whose every read of its voters says a voter's hash
+// age passed W a millisecond before.
+type staleNext struct {
+	*clockNet
+	reads atomic.Int32
+}
+
+func (n *staleNext) EvmHashVoters(selector string, w time.Duration) HashVoters {
+	n.reads.Add(1)
+	hv := n.clockNet.EvmHashVoters(selector, w)
+	hv.Next = time.Now().Add(-time.Millisecond)
+	return hv
 }
 
 // edgeNet is a lane of one voter with 500 ms blocks whose head Asks wait
