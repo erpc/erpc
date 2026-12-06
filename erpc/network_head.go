@@ -1172,18 +1172,18 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 // clock's shared fetch brings it, and the wait fetches nothing of its own.
 // Once the block exists (the lane's Latest reaches toBlock), an untried
 // upstream of u's tier whose evidence shows it goes first: u is skipped
-// with no fetch (holderAhead). With none, u is Asked for need once
-// (askRange), one Ask per upstream and block that every range check
-// waiting on it shares, and the wait runs to its answer. u reaches need
-// only by its evidence: its hash vote, counter or a by-number answer
-// (reachedHead, uncredited). Time is no evidence: a node lacking the block
-// answers a one-block range empty, the same answer as an empty block's,
-// and admitted on its held wait alone, that empty answer reached clients
-// as the range's. An answer that leaves u below need ends the wait. A
-// first attempt waits at most a block time, from its start when toBlock
-// is at or below Latest, else from its Ask; the retry up to W. A node one
-// block short of a block the lane holds is the usual case at a 0.3 s
-// chain's tip: with no Ask its counter waited for its next poll and the
+// with no fetch (holderAhead). With none, once the lane holds need, u is
+// Asked for it once (askRange), one Ask per upstream and block that every
+// range check waiting on it shares, and the wait runs to its answer. u
+// reaches need only by its evidence: its hash vote, counter or a
+// by-number answer (reachedHead, uncredited). Time is no evidence: a node
+// lacking the block answers a one-block range empty, the same answer as an
+// empty block's, and admitted on its held wait alone, that empty answer
+// reached clients as the range's. An answer that leaves u below need ends
+// the wait. A first attempt waits at most a block time, from its start
+// when need is at or below Latest, else from its Ask; the retry up to W. A
+// node one block short of a block the lane holds is the usual case at a
+// 0.3 s chain's tip: with no Ask its counter waited for its next poll and the
 // range failed (§19 P12). Waiting on need as the block, a tip range to a
 // node with a margin waited W for a block that did not exist yet, never
 // trying the holder.
@@ -1221,7 +1221,7 @@ func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.Normalize
 		return st.C
 	}
 	var short <-chan time.Time
-	if toBlock <= head.Latest {
+	if need <= head.Latest {
 		short = limit()
 	}
 	t := n.laneTracker(sel)
@@ -1236,11 +1236,17 @@ func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.Normalize
 		if reached := n.reachedHead(u, 0); reached > 0 && common.EvmHeadReaches(u, reached, need) {
 			return true
 		}
-		if !asked && n.headFor(tipScope{sel: sel}).Latest >= toBlock {
-			if n.holderAhead(req, u, toBlock) {
+		if !asked {
+			if latest := n.headFor(tipScope{sel: sel}).Latest; latest >= toBlock && n.holderAhead(req, u, toBlock) {
 				return false
+			} else if latest >= need {
+				// u is Asked only for a block the lane holds: Asked for
+				// toBlock plus its margin above Latest, its answer below
+				// it was kept as that block's answered Ask, failing later
+				// checks of it at once, and each tip block cost a fork
+				// fetch.
+				answer, asked, short = n.askRange(eu, need), true, limit()
 			}
-			answer, asked, short = n.askRange(eu, need), true, limit()
 		}
 		select {
 		case <-computed:
