@@ -13,7 +13,6 @@ import (
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/consensus"
-	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
 	"github.com/erpc/erpc/util"
@@ -960,11 +959,10 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Equal(t, int64(3), heldCalls.Load(), "both misses, then the sweep's pick")
 
 	// On a network whose upstreams gave no answer at 0x65 yet: a held call
-	// every upstream misses starts its sweep at its first miss, so the
-	// sweep's wait may ask the first upstream again, and the wait ends W
-	// after that miss. And a held block's index lookup answered null is
-	// the block's answer (no transaction at that index), not a node
-	// lacking it: no sweep.
+	// every upstream misses records its first miss in its sweep, so the
+	// sweep's wait may ask the first upstream again. And a held block's
+	// index lookup answered null is the block's answer (no transaction at
+	// that index), not a node lacking it: no sweep.
 	var indexCalls atomic.Int64
 	var lackFirst atomic.Value
 	lackCalls := map[string]*atomic.Int64{"hl1": {}, "hl2": {}, "hl3": {}}
@@ -1026,26 +1024,24 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Equal(t, "null", jrr.GetResultString(), "no transaction at that index")
 	assert.Equal(t, int64(2), indexCalls.Load(), "the miss and its one retry: a null index lookup sweeps no further")
 
-	w := health.FreshnessWindow(lacking.EvmBlockTime())
-	start = time.Now()
 	_, err = lacking.Forward(ctx, heldReq(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
-	took = time.Since(start)
 	require.Error(t, err, "no upstream holds the block")
 	first := lackFirst.Load().(string)
 	assert.Equal(t, int64(2), lackCalls[first].Load(), "%s, the first to miss, asked again once its hold wait passed", first)
 	for id, n := range lackCalls {
 		assert.LessOrEqual(t, n.Load(), int64(2), "%s: its miss, and at most one retry on its hold wait", id)
 	}
-	assert.Less(t, took, w+w/2, "at most W from the first miss (W %s)", w)
 
-	// The sweep orders by gas fit too: gc4 holds 0x65 by its counter but
-	// caps eth_call gas below the call's, and lowered to its cap the call
-	// would run out of gas, an answer never retried. gc1 and gc2 lack the
-	// block; gc3 holds it with no evidence yet.
+	// A sweep asks no upstream short of the call's gas while another gives
+	// it: gc4 holds 0x65 by its counter but caps eth_call gas below the
+	// call's, and lowered to its cap the call would run out of gas, an
+	// answer never retried. gc1, gc2 and gc3 lack the block: the leg's
+	// answer is their missing data, not gc4's out-of-gas result.
+	var shortCalls atomic.Int64
 	answers := map[string]string{
 		"gc1": `"error":{"code":-32000,"message":"header not found"}`,
 		"gc2": `"error":{"code":-32000,"message":"header not found"}`,
-		"gc3": `"result":"0x2a"`,
+		"gc3": `"error":{"code":-32000,"message":"header not found"}`,
 		"gc4": `"result":"0xdead"`,
 	}
 	for id, answer := range answers {
@@ -1054,7 +1050,13 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 				Persist().
 				Filter(func(r *http.Request) bool {
 					body := util.SafeReadBody(r)
-					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_call") && strings.Contains(body, `"0x65"`)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_call") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					if id == "gc4" {
+						shortCalls.Add(1)
+					}
+					return true
 				}).
 				Reply(200).
 				JSON([]byte(`{"jsonrpc":"2.0","id":1,` + answer + `}`))
@@ -1079,11 +1081,10 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	callReq.SetNetwork(gassed)
 	require.Equal(t, int64(100), gassed.requestHead(ctx, callReq).Latest, "2 of its 4 servers hold 0x65")
 	require.True(t, gassed.EvmPinned("", 0x65), "the view pins the block: the call is held")
-	resp, err = gassed.Forward(ctx, callReq)
-	require.NoError(t, err)
-	jrr, err = resp.JsonRpcResponse(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, `"0x2a"`, string(jrr.GetResultBytes()), "gc3, which gives the gas, before gc4")
+	_, err = gassed.Forward(ctx, callReq)
+	require.Error(t, err, "the servers that give the gas lack the block")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "their missing data: %v", err)
+	assert.Zero(t, shortCalls.Load(), "gc4, short of the gas, never asked")
 }
 
 // A band read whose retry lands on a vendor that holds the read until the

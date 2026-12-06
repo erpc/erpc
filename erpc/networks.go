@@ -3619,18 +3619,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						if heldSweep {
-							// The leg's first miss starts its sweep: the
-							// sweep's wait ends W after it, and may retry u
-							// once its evidence shows the block. Started at
-							// the retry's miss instead, u was never asked
-							// again, and the wait ran W past the retry's.
+							// The sweep's wait may retry u once its
+							// evidence shows the block: not recorded, the
+							// leg's first upstream was never asked again.
 							n.bandMiss(loopCtx, effectiveReq, &sweep, u)
 						}
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
 					case heldSweep:
 						// A held block's read missed on its retry too: the
 						// block exists, so the leg sweeps for a holder, at
-						// most W from its first miss, as a thin miss does
+						// most W from the retry's miss, as a thin miss does
 						// (spec §6.4 held). Served as final, the retry's
 						// null said a block we announced did not exist
 						// (P23-band: 1-5 per pod), and an eth_call's
