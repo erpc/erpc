@@ -89,14 +89,13 @@ func (c *headFetcher) spend(now time.Time, bt time.Duration) {
 
 // fetchAsk is one fetch the loop sent: to voter id at sent, when top was
 // the top sight; kind labels erpc_head_fetch_total; hold marks a hold
-// sample (holdSamples); done once answered.
+// sample (holdSamples).
 type fetchAsk struct {
 	id   string
 	sent time.Time
 	top  uint64
 	kind string
 	hold bool
-	done bool
 }
 
 func (c *headFetcher) reset() {
@@ -589,10 +588,13 @@ func (c *headFetcher) fastest(cands []fetchCandidate, now time.Time) (fetchCandi
 	return cands[best], true
 }
 
-// lags reports whether v's last answer lacked a block sighted before it
-// was sent.
+// lags reports whether v's last answer (lastAt) lacked a block sighted
+// before it was sent: one that failed or named no block of the lane's
+// (near) shows it lacked every block sighted before, else a fast voter
+// that went bad took every aimed fetch and retry (review round 7).
 func (c *headFetcher) lags(v *fetchVoter) bool {
-	return slices.ContainsFunc(c.sights, func(s headSight) bool { return s.number > v.asked && s.from.Before(v.askedAt) })
+	at := v.lastAt()
+	return slices.ContainsFunc(c.sights, func(s headSight) bool { return s.number > v.asked && s.from.Before(at) })
 }
 
 // pushLed reports whether pushes or the cache lead the lane: one of its
@@ -604,26 +606,23 @@ func (c *headFetcher) pushLed() bool {
 }
 
 // holdSamples sends the lane's hold samples while pushes or the cache
-// lead (pushLed): each
-// eligible voter whose health poll falls due within a block is fetched at
-// its hold time instead, the top sight's evidence plus the middle of its
-// current bounds, between its longest lack and its held wait (heldWait),
-// at most bt; one with no hold bounds yet (the cache's first poll cleared
-// them, or it joined since) at the top sight's evidence. The fetch meets
-// the poll's latest part (pollPass takes any local fetch within its
-// pace), so it sends no fetch the poll would not: none where the poll
-// fetches nothing (an interval of 0, a live push source's within an
-// interval of its last push: pushMeets) or every block anyway (an
-// interval within bt), none within an interval of the voter's last
-// fetch, so a push source and an unbounded voter take no sample per block
-// (review rounds 5, 6). Sent where the voter's hold most likely turns,
-// its answer bounds that hold tightly, held or not. Polls at their own
-// phase found blocks held 0.6-1 s after their sights, and the state
-// lane's Latest waited out those bounds (§19 P21-avax: 2 blocks below the
-// top sight in 14% of reads, main 1.5%): main's held votes. At the held
-// wait each held answer restated it, and a wait a spike raised never
-// fell (review round 6). A sample due with the budget spent waits for
-// its next token; one sent over a block past the top sight's evidence (a
+// lead (pushLed): each eligible voter whose health poll falls due within
+// a block is fetched at its hold time instead, the top sight's evidence
+// plus its hold turn (holdTurn); one with no hold bounds yet (the cache's
+// first poll cleared them, or it joined since) at the top sight's
+// evidence. The fetch meets the poll's latest part (pollPass takes any
+// local fetch within its pace), so it sends no fetch the poll would not:
+// none where the poll fetches nothing (an interval of 0, a live push
+// source's within an interval of its last push: pushMeets) or every
+// block anyway (an interval within bt), none within an interval of the
+// voter's last fetch, so a push source and an unbounded voter take no
+// sample per block (review rounds 5, 6). Sent where the voter's hold
+// most likely turns, its answer bounds that hold tightly, held or not.
+// Polls at their own phase found blocks held 0.6-1 s after their
+// sights, and the state lane's Latest waited out those bounds (§19
+// P21-avax: 2 blocks below the top sight in 14% of reads, main 1.5%):
+// main's held votes. A sample due with the budget spent waits for its
+// next token; one sent over a block past the top sight's evidence (a
 // halt's, the budget's delay) still meets the poll but bounds no hold: a
 // held bound of seconds kept a vendor out of LikelyHeld for 8 polls, and
 // dropped, the polls it met fetched 0.2 a block more (P20-asym-slow).
@@ -642,8 +641,7 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 		}
 		at := from
 		if v != nil && len(v.bounds) > 0 {
-			wait, _ := v.heldWait()
-			at = from.Add(min((v.lack()+wait)/2, bt))
+			at = from.Add(v.holdTurn(bt))
 		}
 		if seen := cand.poller.LatestAskAt(); !seen.Before(from) || at.Before(seen.Add(cand.interval-bt)) {
 			continue
@@ -705,14 +703,13 @@ func (t *ChainTracker) lagging(cands []fetchCandidate, now time.Time) (fetchCand
 
 // freshRead is an idle edge's read of latest (LatestRead): done is closed
 // once it ends (endFresh); from is the view's head number as the read
-// came, 0 for none. The rest is the tracker goroutine's: asks, the fetches
-// it sent; to, the highest number they answered above from; by, W after
-// they went.
+// came, 0 for none. The rest is the tracker goroutine's: to, the highest
+// number a fetch of the loop answered above from while it ran; by, W
+// after its fetches went.
 type freshRead struct {
 	done chan struct{}
 	from uint64
 	sent bool
-	asks []*fetchAsk
 	to   uint64
 	by   time.Time
 }
@@ -730,19 +727,20 @@ func (t *ChainTracker) runFresh(now time.Time) (sent bool) {
 	if !fr.sent {
 		fr.sent, fr.by = true, now.Add(t.W())
 		cands := t.fetchCandidates()
+		asks := 0
 		for range cands {
-			if len(fr.asks) >= max(t.voters.Quorum, 1) {
+			if asks >= max(t.voters.Quorum, 1) {
 				break
 			}
 			cand, ok := c.next(cands, now)
 			if !ok {
 				break
 			}
-			if f := t.fire(cand.id, now, "fresh"); f != nil {
-				fr.asks = append(fr.asks, f)
+			if t.fire(cand.id, now, "fresh") != nil {
+				asks++
 			}
 		}
-		if len(fr.asks) > 0 {
+		if asks > 0 {
 			c.nextAt, sent = now.Add(c.period(t.BlockTime(), cands)), true
 		}
 	}
@@ -753,12 +751,13 @@ func (t *ChainTracker) runFresh(now time.Time) (sent bool) {
 }
 
 // freshOver reports whether fresh read fr is served: the view's head rose
-// above fr.from and reached the highest number its fetches answered (or
-// rose at all when none answered above from); every fetch answered with
-// nothing above from; every fetch answered, the view rose, no vote still
-// walks and no fetch of the loop is out (a lagging voter's, which a
-// guarantee cap or a minority fork's answer waits on): the reads waited
-// all of W; or W passed.
+// above fr.from and reached the highest number the loop's fetches
+// answered (or rose at all when none answered above from); no fetch of
+// the loop out (its own, or a tick's or proof's sent before it: with
+// every voter busy it sent none, and served the view before the idle
+// spell at once, review round 7) and none answered above from; none out,
+// the view rose and no vote still walks (a guarantee cap or a minority
+// fork's answer kept it below): the reads waited all of W; or W passed.
 func (t *ChainTracker) freshOver(fr *freshRead, now time.Time) bool {
 	if !now.Before(fr.by) {
 		return true
@@ -768,10 +767,10 @@ func (t *ChainTracker) freshOver(fr *freshRead, now time.Time) bool {
 	if rose && view.number >= fr.to {
 		return true
 	}
-	if slices.ContainsFunc(fr.asks, func(f *fetchAsk) bool { return !f.done }) {
+	if t.fetcher.fetching() {
 		return false
 	}
-	return fr.to <= fr.from || rose && !t.anyWalking(t.pending) && !t.fetcher.fetching()
+	return fr.to <= fr.from || rose && !t.anyWalking(t.pending)
 }
 
 // fetching reports whether a fetch of the loop is out.
@@ -803,7 +802,7 @@ func (t *ChainTracker) endFresh() {
 
 // fire sends the loop's fetch of kind to voter id: a hash Ask that the
 // voter's fetch in flight meets, or its answer sent after a floor. A
-// tick's floor is the top sight and the voter's last answer taken, so a
+// tick's floor is the top sight and the voter's last answer (lastAt), so a
 // tick joins only evidence the lane has not taken: one already taken
 // cost a token for no new evidence (review round 6). A fresh read's and
 // a proof's floor is now: a health poll's answer up to 0.7 bt old met a
@@ -817,8 +816,8 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 	after := now
 	if kind == "tick" {
 		after = c.topAt()
-		if v := c.ups[id]; v != nil && v.askedAt.After(after) {
-			after = v.askedAt
+		if v := c.ups[id]; v != nil && v.lastAt().After(after) {
+			after = v.lastAt()
 		}
 	}
 	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
@@ -831,22 +830,39 @@ func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 
 // near reports whether number may be a block of the lane's chain at now
 // (§19 U12): within the window above the pins' head plus twice the blocks
-// the chain made since the top sight at the block time. One voter's head
-// far ahead stood as a sight, the highest block a voter likely holds, and
+// the chain made since the top sight (the pins' head's own time with no
+// sight left, after a rewind past them all) at the block time measured
+// (nearColdBlockTime before its first sample). One voter's head far
+// ahead stood as a sight, the highest block a voter likely holds, and
 // held every fresh read for W; a window alone took the chain's own head
 // after an idle spell longer than its blocks for none, and a fresh read
-// served the block before it (review round 6).
+// served the block before it (review round 6); the cold 1 s block time
+// or no sight did so on 250 ms chains (review round 7).
 func (t *ChainTracker) near(number uint64, now time.Time) bool {
 	head := t.head()
 	if head == nil {
 		return true
 	}
+	at := t.fetcher.topAt()
+	if at.IsZero() && head.timestamp > 0 {
+		at = time.Unix(int64(head.timestamp), 0)
+	}
+	bt := t.sampledBlockTime()
+	if bt <= 0 {
+		bt = nearColdBlockTime
+	}
 	ahead := uint64(t.window)
-	if at := t.fetcher.topAt(); !at.IsZero() && now.After(at) {
-		ahead += uint64(2 * now.Sub(at) / t.BlockTime())
+	if !at.IsZero() && now.After(at) {
+		ahead += uint64(2 * now.Sub(at) / bt)
 	}
 	return number <= head.number+ahead
 }
+
+// nearColdBlockTime is the block time near counts the chain's blocks at
+// before the lane measured one: the fastest chains' blocks, so a cold
+// lane takes their head after an idle spell, and still no head millions
+// of blocks ahead.
+const nearColdBlockTime = 10 * time.Millisecond
 
 // fetchAnswered takes the answer to fetch f on the tracker's goroutine,
 // after the observation it carried: a header that may be the chain's
@@ -858,7 +874,9 @@ func (t *ChainTracker) near(number uint64, now time.Time) bool {
 // it, else failed.
 func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 	c := &t.fetcher
-	f.done = true
+	if v := c.voter(f.id); a.At.After(v.tookAt) {
+		v.tookAt = a.At
+	}
 	outcome := "failed"
 	if sh, ok := a.Header.(SourceHeader); a.Err == nil && ok && sh.h != nil {
 		n := sh.h.number
@@ -871,7 +889,7 @@ func (t *ChainTracker) fetchAnswered(f *fetchAsk, a common.HeadAnswer) {
 			}
 			c.sampled(a.At)
 			c.answered(f.id, n, a.At)
-			if fr := t.fresh.Load(); fr != nil && n > max(fr.to, fr.from) && slices.Contains(fr.asks, f) {
+			if fr := t.fresh.Load(); fr != nil && n > max(fr.to, fr.from) {
 				fr.to = n
 			}
 		}

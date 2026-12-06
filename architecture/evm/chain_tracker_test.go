@@ -1053,6 +1053,9 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			cand, ok := f.fastest(cands, now)
 			require.True(t, ok)
 			assert.Equal(t, "a", cand.id, "a answered 10 before 11 came: no laggard (review round 6: b, which found 11, took every aim after)")
+			c.fetchAnswered(&fetchAsk{id: "a", kind: "tick"}, common.HeadAnswer{Err: errors.New("missing data"), At: now.Add(-50 * time.Millisecond)})
+			cand, _ = f.fastest(cands, now)
+			assert.Equal(t, "b", cand.id, "a's fetch failed after 11's sight: a lacked 11 (review round 7: a fast voter gone bad took every aim and retry)")
 			f.answered("a", 10, now.Add(-50*time.Millisecond))
 			cand, _ = f.fastest(cands, now)
 			assert.Equal(t, "b", cand.id, "a lacked 11 after its sight")
@@ -1073,19 +1076,23 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			aged(f)
 			start := time.Now()
 			c.runFetcher()
-			require.NotEmpty(t, fr.asks)
+			asked := out(f)
+			require.NotEmpty(t, asked)
 			afterOf := func(id string) (after time.Time) {
 				require.Eventually(t, func() (ok bool) { after, ok = net.after(id); return }, time.Second, time.Millisecond)
 				return after
 			}
-			for _, a := range fr.asks {
-				assert.False(t, afterOf(a.id).Before(start), "%s: a health poll's answer 7.5 s old met the fresh read's fetch, which served the block before the idle spell (review round 6)", a.id)
+			for _, id := range asked {
+				id = strings.TrimSuffix(id, ":fresh")
+				assert.False(t, afterOf(id).Before(start), "%s: a health poll's answer 7.5 s old met the fresh read's fetch, which served the block before the idle spell (review round 6)", id)
 			}
 			c.endFresh()
 			c.latestReadAt.Store(time.Now().UnixNano())
 			top := f.topAt()
 			f.voter("b").askedAt = top.Add(200 * time.Millisecond)
 			f.voter("c").askedAt = top.Add(-200 * time.Millisecond)
+			c.fetchAnswered(&fetchAsk{id: "d", kind: "tick"}, common.HeadAnswer{Err: errors.New("missing data"), At: top.Add(300 * time.Millisecond)})
+			want := map[string]time.Time{"a": top, "b": top.Add(200 * time.Millisecond), "c": top, "d": top.Add(300 * time.Millisecond)}
 			net.mu.Lock()
 			clear(net.afters)
 			net.mu.Unlock()
@@ -1102,25 +1109,28 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			}
 			require.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": true}, ticked)
 			for id := range ticked {
-				want := top
-				if at := f.ups[id].askedAt; at.After(want) {
-					want = at
-				}
-				assert.True(t, afterOf(id).Equal(want), "%s: a tick takes an answer sent after the top sight and the voter's last answer taken: one the lane has not taken yet", id)
+				assert.True(t, afterOf(id).Equal(want[id]), "%s: a tick takes an answer sent after the top sight and the voter's last answer taken, a failure too (review round 7: d's failed fetch met every tick for 0.7 bt, a token each and no request)", id)
 			}
 		}},
 		{"after an idle spell longer than the window's blocks, the chain's head is a sight and the fresh read's number", func(t *testing.T, c *ChainTracker, f *headFetcher) {
-			f.sights[len(f.sights)-1].at = time.Now().Add(-time.Minute)
-			h, err := parseChainHeader(testHeader(70, testHash("f", 70), testHash("f", 69)))
+			answer := func(n uint64) *freshRead {
+				h, err := parseChainHeader(testHeader(n, testHash("f", n), testHash("f", n-1)))
+				require.NoError(t, err)
+				fr := &freshRead{done: make(chan struct{}), from: 10, by: time.Now().Add(time.Hour)}
+				c.fresh.Store(fr)
+				c.fetchAnswered(&fetchAsk{id: "a", kind: "fresh"}, common.HeadAnswer{Header: SourceHeader{h: h}, At: time.Now(), Outcome: common.AskFetched})
+				return fr
+			}
+			f.sights[len(f.sights)-1].at = time.Now().Add(-20 * time.Second)
+			fr := answer(90)
+			assert.Equal(t, uint64(90), fr.to, "80 blocks of a 250 ms chain in 20 s, its block time not measured yet: the chain's head (review round 6: past the window, the read served 10; round 7: at the cold 1 s block time, too)")
+			assert.False(t, c.freshOver(fr, time.Now()), "the view at 10 waits for 90")
+			h, err := parseChainHeader(testHeader(90, testHash("f", 90), testHash("f", 89)))
 			require.NoError(t, err)
-			ask := &fetchAsk{id: "a", kind: "fresh"}
-			fr := &freshRead{done: make(chan struct{}), from: 10, by: time.Now().Add(time.Hour), asks: []*fetchAsk{ask}}
-			c.fresh.Store(fr)
-			c.fetchAnswered(ask, common.HeadAnswer{Header: SourceHeader{h: h}, At: time.Now(), Outcome: common.AskFetched})
-			assert.Equal(t, uint64(70), fr.to, "60 blocks in a minute of 1 s blocks: the chain's head (review round 6: past the window, the read served 10)")
-			assert.False(t, c.freshOver(fr, time.Now()), "the view at 10 waits for 70")
 			c.handleHeader(trackerMsg{kind: msgHeader, upstream: "b", vote: voteSource, hdr: h, at: time.Now()})
-			assert.Equal(t, uint64(70), f.top(), "a sight: left out, the next tick took the old top sight for a halt")
+			assert.Equal(t, uint64(90), f.top(), "a sight: left out, the next tick took the old top sight for a halt")
+			f.sights = nil // a rewind past every sight (rewindFetcher)
+			assert.Equal(t, uint64(120), answer(120).to, "a rewind past every sight: the time since the pins' head's own (review round 7: the window alone, the read served the view)")
 		}},
 		{"a hold sample over a block past its sight bounds no hold", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			net := c.network.(*fetchNet)
@@ -1137,6 +1147,32 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			require.NoError(t, err)
 			c.fetchAnswered(f.ups["a"].out, common.HeadAnswer{Header: SourceHeader{h: h10}, At: time.Now(), Outcome: common.AskFetched})
 			assert.False(t, slices.ContainsFunc(f.ups["a"].bounds, func(b holdBound) bool { return b.held && b.d > 0 }), "a halt's or the budget's delay bounds no hold: a 28 s held bound kept a vendor out of LikelyHeld for 8 polls (review round 6)")
+		}},
+		{"a hold sample with no held bound past the lack goes between the lack and a block, and its answer below its block bounds no hold", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+			net := c.network.(*fetchNet)
+			for _, u := range net.ups {
+				u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(5 * time.Second)}
+			}
+			now := time.Now()
+			c.latestReadAt.Store(now.UnixNano())
+			f.sights = nil
+			f.saw(9, now.Add(-time.Second), now.Add(-time.Second), HeaderCached)
+			from := now.Add(-50 * time.Millisecond)
+			f.saw(10, from, from, HeaderCached)
+			for _, id := range []string{"a", "c", "d"} {
+				f.bound(id, 10, 0, true) // the leaders: sampled at the sight
+			}
+			f.bound("b", 10, 100*time.Millisecond, false)
+			c.runFetcher()
+			assert.NotContains(t, out(f), "b:tick")
+			assert.Equal(t, from.Add((100*time.Millisecond+bt)/2), f.holdAt, "b lacked 10 at 100 ms and was never seen holding a block: between that lack and a block (review round 7: at the lack, each sample lacked again and b never held a block)")
+			f.sights[len(f.sights)-1].from = now.Add(-600 * time.Millisecond)
+			c.runFetcher()
+			require.Contains(t, out(f), "b:tick")
+			h9, err := parseChainHeader(testHeader(9, testHash("f", 9), testHash("f", 8)))
+			require.NoError(t, err)
+			c.fetchAnswered(f.ups["b"].out, common.HeadAnswer{Header: SourceHeader{h: h9}, At: time.Now(), Outcome: common.AskFetched})
+			assert.False(t, slices.ContainsFunc(f.ups["b"].bounds, func(b holdBound) bool { return b.n == 9 && b.held }), "the sample went for 10 and found 9: 9 held a second after its sight stood in b's hold for 8 polls (review round 7)")
 		}},
 		{"a view held below the top sight fetches a lagging voter each tick, in rotation", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			c.latestReadAt.Store(time.Now().UnixNano())
@@ -1470,28 +1506,40 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			c.runFetcher()
 			assert.Equal(t, []string{"a:fresh", "b:fresh"}, out(f), "q of all voters, not of those whose hash vote is fresh after the idle spell, and no tick beside them")
 			assert.False(t, c.freshOver(fr, now), "asks out, the view at from")
-			fr.to = 12
-			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by, asks: fr.asks}, now), "the view rose but not to the answered 12, asks out")
-			assert.True(t, c.freshOver(&freshRead{from: 9, by: fr.by, asks: fr.asks}, now), "no answer above from: the view rising ends it")
-			for _, a := range fr.asks {
-				a.done = true
+			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by}, now), "the view rose but not to the answered 12, asks out")
+			assert.True(t, c.freshOver(&freshRead{from: 9, by: fr.by}, now), "no answer above from: the view rising ends it")
+			for _, id := range []string{"a", "b"} {
+				f.ups[id].out = nil
 			}
-			assert.True(t, c.freshOver(&freshRead{from: 10, by: fr.by, asks: fr.asks}, now), "every ask answered, none above from")
-			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by, asks: fr.asks}, now), "every ask answered and the view rose, but a fetch of the loop is out: a lagging voter's answer may lift a guarantee cap to 12")
-			for _, a := range fr.asks {
-				f.ups[a.id].out = nil
+			assert.True(t, c.freshOver(&freshRead{from: 10, by: fr.by}, now), "every ask answered, none above from")
+			c.endFresh()
+			for _, id := range []string{"a", "b", "c", "d"} {
+				f.voter(id).out = &fetchAsk{id: id, sent: now, top: 10, kind: "tick"}
 			}
-			assert.True(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by, asks: fr.asks}, now), "every ask answered, none out and the view rose: a guarantee cap or a minority fork's 12 kept it below")
+			busy := &freshRead{done: make(chan struct{}), from: 10}
+			c.fresh.Store(busy)
+			c.runFetcher()
+			assert.Same(t, busy, c.fresh.Load(), "every voter busy with a tick: the read waits for their answers (review round 7: it sent none and served the view before the idle spell at once)")
+			h11, err := parseChainHeader(testHeader(11, testHash("f", 11), testHash("f", 10)))
+			require.NoError(t, err)
+			c.fetchAnswered(f.ups["c"].out, common.HeadAnswer{Header: SourceHeader{h: h11}, At: now, Outcome: common.AskFetched})
+			assert.Equal(t, uint64(11), busy.to, "a tick's answer while the read runs is its number")
+			assert.False(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by}, now), "the view rose, but a fetch of the loop is out: a lagging voter's answer may lift a guarantee cap to 12")
+			for _, v := range f.ups {
+				v.out = nil
+			}
+			assert.True(t, c.freshOver(&freshRead{from: 9, to: 12, by: fr.by}, now), "none out and the view rose: a guarantee cap or a minority fork's 12 kept it below")
 			assert.True(t, c.freshOver(&freshRead{from: 10, to: 12, by: now}, now), "W passed")
+			c.endFresh()
 			far, err := parseChainHeader(testHeader(30_000_000, testHash("e", 30_000_000), testHash("e", 1)))
 			require.NoError(t, err)
-			rogue := &fetchAsk{id: "c", kind: "fresh"}
-			ffr := &freshRead{done: make(chan struct{}), from: 10, by: fr.by, asks: []*fetchAsk{rogue}}
+			rogue := &fetchAsk{id: "d", kind: "fresh"}
+			ffr := &freshRead{done: make(chan struct{}), from: 10, by: fr.by}
 			c.fresh.Store(ffr)
-			before := f.ups["c"].samples
+			before := f.ups["d"].samples
 			c.fetchAnswered(rogue, common.HeadAnswer{Header: SourceHeader{h: far}, At: now, Outcome: common.AskFetched})
-			assert.Equal(t, before, f.ups["c"].samples, "a head far ahead times no round trip: a fast rogue voter took every aimed fetch (review round 6)")
-			assert.Zero(t, f.ups["c"].asked, "nor is it the voter's answer")
+			assert.Equal(t, before, f.ups["d"].samples, "a head far ahead times no round trip: a fast rogue voter took every aimed fetch (review round 6)")
+			assert.Zero(t, f.ups["d"].asked, "nor is it the voter's answer")
 			assert.Zero(t, ffr.to, "an answer more than the window above the pins is no number to wait for")
 			assert.True(t, c.freshOver(ffr, now), "nothing within the window above from: the read ends at once (review round 2: a rogue answer held every read for W)")
 		}},

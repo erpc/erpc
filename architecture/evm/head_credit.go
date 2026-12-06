@@ -47,7 +47,8 @@ type holdBound struct {
 // EMA; bounds, its last creditFit bounds on how long after a block's
 // first sight it held the block, which routing reads (HoldsLikely). asked
 // and askedAt are its last fetch's answer and send time, open until a
-// first sight above it decides whether it lagged (answered). out is the
+// first sight above it decides whether it lagged (answered); tookAt the
+// send of the loop's last answer from it, whatever it held. out is the
 // fetcher's fetch of it in flight. pushedAt is when its last pushed (or
 // cache-polled) head came, which meets its health poll as a fetch does.
 type fetchVoter struct {
@@ -56,9 +57,22 @@ type fetchVoter struct {
 	bounds   []holdBound
 	asked    uint64
 	askedAt  time.Time
+	tookAt   time.Time
 	open     bool
 	out      *fetchAsk
 	pushedAt time.Time
+}
+
+// lastAt is the send of v's last answer taken: a block's (askedAt), or
+// the loop's that held none of the lane's (a failure, a header that may
+// not be the chain's: near). Left at the last block's, a tick took that
+// failure again for a token and no request, until the poller's cadence
+// passed (review round 7).
+func (v *fetchVoter) lastAt() time.Time {
+	if v.tookAt.After(v.askedAt) {
+		return v.tookAt
+	}
+	return v.askedAt
 }
 
 // current is v's hold bounds since its lag last fell by half or more:
@@ -128,6 +142,23 @@ func (v *fetchVoter) heldWait() (wait time.Duration, held bool) {
 	return wait, held
 }
 
+// holdTurn is where v's hold most likely turns after a block's first
+// sight, for its hold sample (holdSamples): the middle of its current
+// bounds, between its longest lack and the shortest held bound at or
+// past it, else bt; at most bt. At the held wait each held answer
+// restated it, and a wait a spike raised never fell (review round 6);
+// at the lack with no held bound past it, each sample lacked again and
+// the voter never held a block (review round 7).
+func (v *fetchVoter) holdTurn(bt time.Duration) time.Duration {
+	lack, hi := v.lack(), bt
+	for _, b := range v.current() {
+		if b.held && b.d >= lack && b.d < hi {
+			hi = b.d
+		}
+	}
+	return min((lack+hi)/2, bt)
+}
+
 // lack is the longest lack of v's current bounds, 0 with none.
 func (v *fetchVoter) lack() time.Duration {
 	var lack time.Duration
@@ -147,9 +178,11 @@ func (v *fetchVoter) lack() time.Duration {
 // once, and one sent before the voter's last decided answer adds nothing:
 // a slow fetch that came late moved the answer back (review round 4).
 // While pushes or the cache lead, only a hold sample (holdSamples) bounds a
-// hold from above: any other fetch went at its own phase, up to a block
-// after the hold, and a voter's longest bound (holdAfter) stood at 2-3.7 s
-// on a vendor 250-500 ms behind (§19 P21-avax).
+// hold from above, and only at or past the block it went for: any other
+// fetch went at its own phase, up to a block after the hold, and a
+// voter's longest bound (holdAfter) stood at 2-3.7 s on a vendor 250-500
+// ms behind (§19 P21-avax); a sample that found the block below held it
+// a block and more after its sight (review round 7).
 func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	v := c.voter(id)
 	if sent.Before(v.askedAt) || sent.Equal(v.askedAt) && number <= v.asked {
@@ -159,7 +192,7 @@ func (c *headFetcher) answered(id string, number uint64, sent time.Time) {
 	if number == c.top() && sent.After(c.missAt) {
 		c.missAt = sent
 	}
-	if timed := v.out != nil && v.out.hold && !sent.Before(v.out.sent); timed || !c.pushLed() {
+	if timed := v.out != nil && v.out.hold && number >= v.out.top && !sent.Before(v.out.sent); timed || !c.pushLed() {
 		for _, s := range c.sights {
 			if s.number == number {
 				c.bound(id, number, max(sent.Sub(s.from), 0), true)
