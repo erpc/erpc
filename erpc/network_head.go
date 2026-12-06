@@ -1004,6 +1004,15 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	}
 }
 
+// gasShortRouted reports whether a routed upstream of req is short of its
+// eth_call's gas (gasFit): a held read's miss then sweeps none. Swept, the
+// call reached such an upstream after the others missed, and its
+// out-of-gas answer, never retried, replaced their missing data.
+func gasShortRouted(ctx context.Context, req *common.NormalizedRequest) bool {
+	fit := callGasFit(ctx, req)
+	return fit != 0 && slices.ContainsFunc(req.Upstreams(), fit.short)
+}
+
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): those
 // whose evidence may hold it first (mayHold), then by when each most
 // likely holds it (ChainTracker.HeldAt), then the rest; equals by round
@@ -1118,6 +1127,13 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			moved, credited = t.Changed(), t.CreditMoved()
 		}
 		now := time.Now()
+		if !now.Before(deadline) {
+			// Past W no evidence retries: each upstream whose head moved
+			// since its last miss was asked again, so a block every
+			// upstream missed kept the leg asking until the client's
+			// context ended.
+			return nil
+		}
 		due := deadline
 		for _, u := range req.Upstreams() {
 			// Only an upstream that answered: one the availability gate

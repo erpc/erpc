@@ -3614,13 +3614,21 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && evm.AnswersAtOnce(effectiveReq):
-						// A held block's eth_getBlockByNumber missed on its
-						// retry too: the block exists, so the leg sweeps
-						// for a holder, at most W, as a thin miss does
-						// (spec §6.4 held). Served as final, the retry's
-						// null said a block we announced did not exist
-						// (P23-band: 1-5 per pod).
+					case refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) && !gasShortRouted(loopCtx, effectiveReq):
+						// A held block's read missed on its retry too: the
+						// block exists, so the leg sweeps for a holder, at
+						// most W, as a thin miss does (spec §6.4 held).
+						// Served as final, the retry's null said a block we
+						// announced did not exist (P23-band: 1-5 per pod),
+						// and an eth_call's missing-data error failed a
+						// read at the block latest had just answered (§19
+						// P21-avax: 0-3 failed reads a run). Only a node's
+						// missing-data error, or an eth_getBlockByNumber's
+						// null (made one above), says it lacks the block: an
+						// index lookup's null is the block's answer, and a
+						// range gate's refusal our own. An eth_call some
+						// routed upstream is short of the gas for sweeps
+						// none (gasShortRouted).
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}
