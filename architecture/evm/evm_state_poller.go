@@ -756,7 +756,8 @@ func (e *EvmStatePoller) AskBackground(need common.HeadNeed, pace time.Duration,
 // errReadNoBlock ends a client read's head fetch that brought no block:
 // its waiters take no header, and no node failure counts, since a
 // client's timeout or a hedge's cancel is no evidence its node failed a
-// poll (spec §6.1).
+// poll (spec §6.1). The fetch before it stays the last one, so no Ask
+// takes the read as evidence and skips its turn.
 var errReadNoBlock = errors.New("client read of latest brought no block")
 
 // ReadLatest is common.EvmStatePoller's: the read becomes the upstream's
@@ -768,10 +769,11 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		return func([]byte, bool) common.EvmHeader { return nil }
 	}
 	a := &e.headAsk
-	var f *headFetch
+	var f, prev *headFetch
 	held := e.latestBlockShared.GetValue()
 	a.mu.Lock()
 	if a.last == nil || a.last.answered {
+		prev = a.last
 		f = &headFetch{sent: sent, done: make(chan struct{}), toIntake: true}
 		a.last = f
 	}
@@ -786,6 +788,11 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 				var err error
 				if !answered {
 					err = errReadNoBlock
+					a.mu.Lock()
+					if a.last == f {
+						a.last = prev
+					}
+					a.mu.Unlock()
 				}
 				e.endFetch(f, header, answered, moved, err)
 			}()
