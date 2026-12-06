@@ -133,15 +133,13 @@ func (in *networkIntake) PendingTx(upstreamId, variant string, raw json.RawMessa
 // Observe takes one head observation of o.Upstream (spec §6.3), the one
 // way a fetched or pushed head enters intake; Malformed: it failed intake
 // check 0. A poll's success ends its failing polls and renews the hash
-// vote they expired (PollFailed); a held fetch leaves them: a block read
-// says nothing of the node's latest, and it brought back a failing
-// upstream's stale report; a push is its socket's, never a poll. passed:
+// vote they expired (PollFailed); a push is its socket's, never a poll. passed:
 // the header passed intake's checks (header). A polled header that passed
 // seeds the cache, unless it lacks the block's transaction hashes
 // (HeaderReadFull); a pushed one meets the upstream's next poll
 // (EvmStatePoller.Pushed).
 func (in *networkIntake) Observe(o evm.Observation) (passed bool) {
-	if o.Kind != evm.HeaderHeld && o.Kind != evm.HeaderStreamed {
+	if o.Kind != evm.HeaderStreamed {
 		in.mu.Lock()
 		failing := in.polls[o.Upstream].failing
 		in.polls[o.Upstream] = pollRecord{ok: o.SentAt}
@@ -267,12 +265,16 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		// A header at the counter's height is evidence of the node's head
 		// when it was taken, so it dates the report (spec §6.4 ceiling); on
 		// a halted chain no newer header would. One below the counter never
-		// does (§6.8), nor a held header at it: the node holds that block,
-		// its head may be above it, and a re-dated report lowered the reach.
+		// does (§6.8).
 		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
-			if n, c := int64(cur.Number), p.LatestBlock(); n > c || n == c && kind != evm.HeaderHeld {
+			if n := int64(cur.Number); n >= p.LatestBlock() {
 				p.ObserveHead(n, at)
 			}
+		}
+		// A fetch that brought no newer head is still its voter's hold
+		// evidence (spec §6.8 hold bounds), never the head loop's sample.
+		if passed && !replay {
+			evm.ObserveHeadFetch(in.nw, u, sh, at, kind)
 		}
 		return passed
 	}
@@ -286,10 +288,8 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		in.count(upstreamId, "gated_integrity")
 		return false
 	}
-	// A held header raises the report and never re-dates an equal one: the
-	// counter holding its block already accepts it.
 	poller := u.EvmStatePoller()
-	if poller == nil || poller.IsObjectNull() || !(kind == evm.HeaderHeld && int64(cur.Number) <= poller.LatestBlock()) && !poller.ObserveHead(int64(cur.Number), at) {
+	if poller == nil || poller.IsObjectNull() || !poller.ObserveHead(int64(cur.Number), at) {
 		in.count(upstreamId, "gated_identity")
 		return false
 	}
@@ -936,7 +936,7 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 	}
 	var hv evm.HashVoters
 	if n.intake == nil || n.upstreamsRegistry == nil {
-		hv.Need = q.Of(0)
+		hv.Need, hv.Quorum = q.Of(0), q.Of(0)
 		return hv
 	}
 	hv.Vendors = n.intake.vendorsOf(n.upstreamsRegistry.GetNetworkUpstreams(context.Background(), n.networkId))
@@ -997,9 +997,8 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 			hv.Others = append(hv.Others, c.Id())
 		}
 	}
-	hv.Need = q.Of(len(hv.Hash))
+	hv.Need, hv.Quorum = q.Of(len(hv.Hash)), q.Of(len(hv.Voters))
 	hv.Holders, hv.Guarantee = n.laneHolders(tipScope{sel: selector})
-	hv.Capping = n.guaranteeLaggers(selector, hv.Guarantee)
 	return hv
 }
 

@@ -24,10 +24,9 @@ const (
 	// liveBlockTime: the live-head rows' blocks, P19's 0.25 s.
 	liveBlockTime = p19BlockTime
 	// liveFetchBound: head fetches a new-image instance may send per new
-	// block, turnBound of the live rows' voters: polled every 4 s or less
-	// often on 0.25 s blocks, their turns come 0.28 times a block, so one
-	// fetch a block plus 5%.
-	liveFetchBound = 1.05
+	// block: the head loop's budget, 2 per block time (spec §6.8), with
+	// room for the health polls' few.
+	liveFetchBound = 2.1
 	// livePushFetchBound: the same while a push source brings every
 	// block: full polls only.
 	livePushFetchBound = 0.05
@@ -90,9 +89,8 @@ func (s *scenario) fetchMark() fetchMark {
 			r += float64(s.prism.reads(p.idx, false, anyRead))
 		}
 		// A client read of latest the new image sent as the tag is
-		// client demand, as the old image's, not a head fetch; a block
-		// the clock fetched by number (held, ahead) is one.
-		m.fetches = append(m.fetches, f-clientTagReads(m.mix[p.idx])+blockFetches(m.mix[p.idx]))
+		// client demand, as the old image's, not a head fetch.
+		m.fetches = append(m.fetches, f-clientTagReads(m.mix[p.idx]))
 		m.requests = append(m.requests, r)
 		m.numbered = append(m.numbered, num)
 	}
@@ -194,7 +192,8 @@ func (s *scenario) judgeFetches(b *strings.Builder, what string, fs fetchSpan, l
 }
 
 // judgeRequests flags a new image that sent its upstreams more requests
-// per pod over fs than the old image.
+// per pod over fs than the old image plus the head loop's fetches beyond
+// one a block (liveFetchBound − 1 per new block).
 func (s *scenario) judgeRequests(b *strings.Builder, fs fetchSpan) {
 	sum := map[string]float64{}
 	pods := map[string]float64{}
@@ -207,9 +206,10 @@ func (s *scenario) judgeRequests(b *strings.Builder, fs fetchSpan) {
 	}
 	secs := fs.dur.Seconds()
 	o, n := sum["old"]/pods["old"]/secs, sum["new"]/pods["new"]/secs
-	fmt.Fprintf(b, "upstream requests per pod: old image %.2f/s, new image %.2f/s\n", o, n)
-	if n > o {
-		s.violate(s.name, "new image sent its upstreams %.2f requests/s per pod, old %.2f", n, o)
+	limit := o + (liveFetchBound-1)*float64(fs.blocks)/secs
+	fmt.Fprintf(b, "upstream requests per pod: old image %.2f/s, new image %.2f/s, bound %.2f/s\n", o, n, limit)
+	if n > limit {
+		s.violate(s.name, "new image sent its upstreams %.2f requests/s per pod, old %.2f, bound %.2f", n, o, limit)
 	}
 }
 
@@ -953,8 +953,8 @@ const (
 // P20: P19's layout at one round trip of 30 ms, the selection policy
 // ranking vendor-a first; vendor-a serves each block p20Skew before the
 // others (ahead) or after them (behind). As P19: the new image's served
-// age and latency within P19's slacks of the old image's, at most 1.05
-// head fetches per new block, no more upstream requests.
+// age and latency within P19's slacks of the old image's, at most
+// liveFetchBound head fetches per new block, no more upstream requests.
 func p20(ahead bool) spec {
 	name, lagged := "P20-behind", func(key string) bool { return key == "http-a" }
 	if ahead {
@@ -983,9 +983,11 @@ const (
 	// may sight a block first, as on zora, not votes after vendor-a's
 	// probe sighted it.
 	p20AsymBlockTime = 2 * time.Second
-	// p20AsymFetchBound: P19's voters' turns on 2 s blocks, Σ min(1,
-	// bt/I) = 2.23, plus 5%: what their polls pay for (liveFetchBound).
-	p20AsymFetchBound = 2.35
+	// p20AsymFetchBound: head fetches per new block on P20-asym-slow: the
+	// loop's budget of 2 beside its vendors' health polls, 0.4-0.8 a block
+	// on 2 s blocks, each a tick's sample in its place; origin/main took
+	// 1.93-2.42.
+	p20AsymFetchBound = 2.45
 	// p20Lead: P20-flash's vendor-a serves each block this long before the
 	// others, as a flashblocks node does.
 	p20Lead = 200 * time.Millisecond
@@ -1194,7 +1196,10 @@ func p20ZoraRun(s *scenario, ups []freshUp) {
 // the others, the selection policy ranking vendor-b first, no cache. A
 // thin Head's reads go to vendor-a, the Leader, as no other vendor holds
 // the block yet: no slower than the old image, which reads vendor-b's
-// older head, at no more upstream requests (liveCompareTail).
+// older head, at no more upstream requests (liveCompareTail). The policy
+// ranks vendor-a second: a tip receipt by hash names no block, so its
+// misses retry in the pod's upstream order, which else decided the
+// request count per run (receipt p90 63-187 ms on both images).
 func p20Flash() spec {
 	var ups []freshUp
 	for _, u := range p19Ups {
@@ -1205,7 +1210,7 @@ func p20Flash() spec {
 		ups = append(ups, u)
 	}
 	sp := freshSpec("P20-flash", 1, ups, chainsim.Config{BlockTime: liveBlockTime, FinalityStep: p17Step}, chainsim.Faults{FinalityDepth: p17Depth}, liveCompareTail(liveFetchBound))
-	sp.network = map[string]interface{}{"selectionPolicy": rankFirst("http-b")}
+	sp.network = map[string]interface{}{"selectionPolicy": rankFirst("http-b", "http-a")}
 	return sp
 }
 
@@ -1216,7 +1221,7 @@ func p20Flash() spec {
 // latestBlockMinus 0), as the shadow's monad-testnet vendors are. A
 // latest read's ordering and its availability gate read one head per
 // vendor, and a skip at or below the Head fetches nothing: as
-// P20-flash, at most 1.05 head fetches per new block.
+// P20-flash, at most liveFetchBound head fetches per new block.
 func p20Pair() spec {
 	var ups []freshUp
 	for _, u := range p19Ups {
@@ -1240,20 +1245,17 @@ const (
 	// mint; p21MintJitter: blocks come 0.25 s ± this apart.
 	p21HeadJitter = 20 * time.Millisecond
 	p21MintJitter = 10 * time.Millisecond
-	// p21EarlyShare: at most this share of block-clock fetches may answer
-	// the block before.
-	p21EarlyShare = 0.05
 )
 
 // P21: P19's vendors with jittered serve and mint times, no push source;
 // two pods per image, each image's pair sharing redis. Per image, served
-// age and latency as P19; per new-image pod at most 1.05 head fetches per
-// new block, and at most 5% of block-clock fetches early.
+// age and latency as P19; per new-image pod at most liveFetchBound head
+// fetches per new block, and a head fetcher series.
 func p21() spec {
 	sp := freshSpec("P21", 1, p19Ups, chainsim.Config{BlockTime: liveBlockTime, MintJitter: p21MintJitter, FinalityStep: p17Step},
 		chainsim.Faults{FinalityDepth: p17Depth, HeadJitter: p21HeadJitter}, func(s *scenario) {
 			liveCompare(s)
-			s.judgeClockEarly()
+			s.judgeFetcherRuns()
 		})
 	sp.pods, sp.oldPods, sp.memory, sp.splitState, sp.cache = 4, []int{0, 1}, false, true, true
 	return sp
@@ -1295,8 +1297,8 @@ var p21AvaxUps = []freshUp{
 // and latency within P19's slacks of the old image's (the receipt's
 // latency excepted: it waits for the view, rule 5), the calls' latency
 // also no slower at p50 and p90, within the slack at p99, and never
-// failing; at most 1.05 head fetches per new block, at most 5% of
-// block-clock fetches early. It logs each pod's Prism head polls per
+// failing; at most liveFetchBound head fetches per new block, and a head
+// fetcher series. It logs each pod's Prism head polls per
 // second and per block. P21-avax-late (late): Prism and its cache learn
 // each block p21AvaxLatePrism after its mint, behind every vendor; the
 // same bounds.
@@ -1367,7 +1369,7 @@ func p21Calls(name string, ups []freshUp, sim chainsim.Config, faults chainsim.F
 				float64(n-before[p.idx][0])/all.dur.Seconds(), float64(latest)/all.dur.Seconds(), float64(latest)/float64(max(all.blocks, 1)))
 		}
 		s.logf("%s", b.String())
-		s.judgeClockEarly()
+		s.judgeFetcherRuns()
 	})
 	sp.upEvm[prismKeyName] = map[string]interface{}{"statePollerInterval": (5 * time.Second).String()}
 	sp.pods, sp.oldPods, sp.memory, sp.splitState, sp.cache, sp.prism = 4, []int{0, 1}, false, true, true, true
@@ -1423,33 +1425,15 @@ func (s *scenario) logReadLatency(b *strings.Builder, name string, ims []*freshI
 	}
 }
 
-// judgeClockEarly flags a new-image pod whose block clock's probes and
-// retries answered the block before (erpc_head_clock_total, outcome early
-// or behind) on more than p21EarlyShare of its fetches (every outcome but
-// joined and skipped_push), or has no clock series.
-func (s *scenario) judgeClockEarly() {
+// judgeFetcherRuns flags a new-image pod with no head fetcher series
+// (erpc_head_fetch_total).
+func (s *scenario) judgeFetcherRuns() {
 	for _, p := range s.h.pods {
 		if p.old {
 			continue
 		}
-		total, ok := s.metric(p.idx, "erpc_head_clock_total", nil)
-		if !ok || total == 0 {
-			s.violate(s.name, "pod-%d: no erpc_head_clock_total series: the pod runs no block clock", p.idx+1)
-			continue
-		}
-		for _, o := range []string{"joined", "skipped_push"} {
-			v, _ := s.metric(p.idx, "erpc_head_clock_total", map[string]string{"outcome": o})
-			total -= v
-		}
-		var early float64
-		for _, kind := range []string{"probe", "retry"} {
-			for _, o := range []string{"early", "behind"} {
-				v, _ := s.metric(p.idx, "erpc_head_clock_total", map[string]string{"kind": kind, "outcome": o})
-				early += v
-			}
-		}
-		if total <= 0 || early/total > p21EarlyShare {
-			s.violate(s.name, "pod-%d: %.0f of %.0f block-clock fetches early (%.1f%%), bound %.0f%%", p.idx+1, early, total, 100*early/max(total, 1), 100*p21EarlyShare)
+		if total, ok := s.metric(p.idx, "erpc_head_fetch_total", nil); !ok || total == 0 {
+			s.violate(s.name, "pod-%d: no erpc_head_fetch_total series: the pod runs no head fetcher", p.idx+1)
 		}
 	}
 }
@@ -1477,7 +1461,7 @@ const (
 // p22BlipEvery; stall: vendor-a's newHeads go silent p22Stall. On the new
 // image: latest age p90 in the faults at most its p90 outside them + 1
 // block; newHeads p99 at most 2 blocks after the mint; head fetches per
-// new block at most 1.05 in the faults and 0.05 outside; served age and
+// new block at most liveFetchBound in the faults and 0.05 outside; served age and
 // latency within P19's slacks of the old image's.
 func p22(stall bool) spec {
 	name := "P22-blip"
@@ -1599,8 +1583,8 @@ const (
 // a second; pod-1 a ws newHeads subscriber and a sampler reading
 // eth_blockNumber and eth_getBlockByNumber(latest) every x10Sample. On
 // pod-1 HTTP and the stream show one view (judgeView, bound
-// liveViewBound); every pod sends at most 1.05 head fetches per new
-// block; no read fails.
+// liveViewBound); every pod sends at most liveFetchBound head fetches per
+// new block; no read fails.
 func x10() spec {
 	return spec{name: "X10", bound: healthyDelivery, sim: chainsim.Config{BlockTime: liveBlockTime},
 		vendors: []vendorSpec{{"ws-a", "vendor-a", true}, {"http-b", "vendor-b", false}, {"http-c", "vendor-c", false}},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,4 +275,29 @@ func TestEvmJsonRpcCache_ConnectorFreshnessThroughGet(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Nil(t, resp, "stale realtime hit should be treated as a miss")
 	})
+}
+
+// refreshCounter counts the cache head's polls of the connector.
+type refreshCounter struct {
+	*headReportingConnector
+	polls atomic.Int32
+}
+
+func (r *refreshCounter) RefreshLatestBlock(context.Context, string) ([]byte, time.Time) {
+	r.polls.Add(1)
+	return nil, time.Time{}
+}
+
+// The cache head polls every eighth of the TTL when that is sooner than a
+// block: on a 12 s chain with a 400 ms realtime TTL, a poll once a second
+// missed most of each head's whole-second age window, the head was never
+// fresh and the clamp failed open.
+func TestCacheHead_RunPollsWithinTheTTL(t *testing.T) {
+	conn := &refreshCounter{headReportingConnector: newHeadReportingConnector("conn", 0, false)}
+	a := &CacheHead{networkId: "evm:1", blockTime: func() time.Duration { return 12 * time.Second },
+		policy: tsPolicy(t, conn, 400*time.Millisecond), reporter: conn}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	a.Run(ctx, func() bool { return true }, func([]byte, time.Time, int64) {})
+	assert.GreaterOrEqual(t, conn.polls.Load(), int32(5), "a poll every 50 ms, not every second")
 }

@@ -145,7 +145,7 @@ func (n *covIntegRefusingNet) EvmPinned(string, int64) bool             { return
 func (n *covIntegRefusingNet) EvmAwaitCeiling(_ context.Context, sel string, _ int64) (int64, time.Time) {
 	return n.upstreamHead(sel), time.Time{}
 }
-func (n *covIntegRefusingNet) EvmAskBand(sel string, _ int64) { n.ask(sel) }
+func (n *covIntegRefusingNet) EvmAskBand(sel string) { n.ask(sel) }
 
 func (n *covIntegRefusingNet) ask(sel string) {
 	n.askMu.Lock()

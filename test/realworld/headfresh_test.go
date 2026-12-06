@@ -3,6 +3,7 @@ package realworld
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -470,6 +471,12 @@ const (
 	// block.
 	p16SparseDelay  = 200 * time.Millisecond
 	p16SparseJitter = 300 * time.Millisecond
+	// p16SparseHalt, p16SparseHaltRead: then the chain halts this long,
+	// each pod reading eth_blockNumber once per p16SparseHaltRead, past
+	// 2 W (12 s), so each read meets an idle lane, as a production lane
+	// read about once a minute on a chain halted 12 h.
+	p16SparseHalt     = 8 * time.Minute
+	p16SparseHaltRead = 15 * time.Second
 )
 
 // p16SparseUps are worldchain-sepolia's two voters, each polled every
@@ -486,7 +493,7 @@ var p16SparseUps = []freshUp{
 // latency at most P16's slacks on Ethereum's clock (0.48 s p50, 0.96 s
 // p90) above the old image's, its latency no slower,
 // at most max(1, 0.4) + 0.05 head fetches per new block, no more upstream
-// requests.
+// requests. Then the halt stage (haltFetches).
 func p16Sparse() spec {
 	sim := chainsim.Config{BlockTime: p16SparseBlockTime}
 	return freshSpec("P16-sparse", 1, p16SparseUps, sim, chainsim.Faults{HeadJitter: p16SparseJitter}, func(s *scenario) {
@@ -502,7 +509,61 @@ func p16Sparse() spec {
 		s.judgeFetches(&b, "over the run", all, turnBound(p16SparseUps, 1, s.chain.BlockTime()))
 		s.judgeRequests(&b, all)
 		s.logf("%s", b.String())
+		s.haltFetches(p16SparseUps, p16SparseHalt, p16SparseHaltRead)
 	})
+}
+
+// haltFetches halts the chain for halt while each pod reads eth_blockNumber
+// once per gap, then lets it run again. A new-image pod's head fetches
+// over the halt stay within this bound: one a block, plus q + 1 fetches
+// per read, plus each voter's health polls. A slot fetcher laid from the
+// halted top's sight once caught up a step of at most W per fetch, (time
+// halted)/W fetches per read.
+func (s *scenario) haltFetches(ups []freshUp, halt, gap time.Duration) {
+	bt := s.chain.BlockTime()
+	s.chain.Halt(true)
+	tip := s.chain.Tip().Number
+	a := s.fetchMark()
+	reads := 0
+	for at := time.Now(); time.Since(at) < halt; {
+		time.Sleep(gap)
+		for pod := range s.h.pods {
+			if _, err := freshHead(s, pod); err != nil {
+				s.violate(s.name, "pod-%d: eth_blockNumber on a halted chain: %v", pod+1, err)
+			}
+		}
+		reads++
+	}
+	var fs fetchSpan
+	fs.add(a, s.fetchMark())
+	s.chain.Halt(false)
+	const q = 2
+	limit := halt.Seconds() / bt.Seconds()
+	limit += float64(reads * (q + 1))
+	for _, u := range ups {
+		limit += halt.Seconds() / u.interval.Seconds()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "halted at %d for %s, %d eth_blockNumber reads per pod %s apart; bound %.0f head fetches per pod\n", tip, halt, reads, gap, limit)
+	for _, p := range s.h.pods {
+		n := fs.fetches[p.idx]
+		fmt.Fprintf(&b, "pod-%d (%s image) over the halt: %.0f head fetches, %.3f/s, %.3f/s per upstream\n",
+			p.idx+1, s.image(p.idx), n, n/fs.dur.Seconds(), n/fs.dur.Seconds()/float64(len(ups)))
+		if m := fs.mix[p.idx]; m != nil {
+			fmt.Fprintf(&b, "pod-%d head fetches by cause over the halt:", p.idx+1)
+			for _, k := range slices.Sorted(maps.Keys(m)) {
+				if m[k] > 0 {
+					fmt.Fprintf(&b, " %s %.0f;", k, m[k])
+				}
+			}
+			b.WriteString("\n")
+		}
+		if !p.old && n > limit {
+			s.violate(s.name, "pod-%d: %.0f head fetches over a %s halt (%.3f/s per upstream), bound %.0f", p.idx+1, n, halt, n/fs.dur.Seconds()/float64(len(ups)), limit)
+		}
+	}
+	s.logf("%s", b.String())
+	s.blocks(2)
 }
 
 const (
@@ -585,9 +646,8 @@ func p16SpreadBody(s *scenario, ups []freshUp, blip bool) {
 
 // turnBound is spec §6.8's head fetch budget per new block of a lane
 // whose voters ups are polled every interval, divided by scale, on a
-// chain of block time bt: each voter's turn at most once a block and
-// once an interval, at least one fetch a block, plus 5% for tail rungs
-// and hedges.
+// chain of block time bt: each voter's poll at most once a block and
+// once an interval, at least liveFetchBound, the head loop's budget.
 func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 	var turns float64
 	for _, u := range ups {
@@ -595,11 +655,11 @@ func turnBound(ups []freshUp, scale int, bt time.Duration) float64 {
 			turns += min(1, bt.Seconds()/iv.Seconds())
 		}
 	}
-	return max(1, turns) + 0.05
+	return max(liveFetchBound, max(1, turns)+0.05)
 }
 
 // clockMix is, per pod, where a new-image pod's head fetches went: its
-// block clock's Asks by kind and outcome (erpc_head_clock_total) and its
+// head fetcher's Asks by kind and outcome (erpc_head_fetch_total) and its
 // head Asks that fetched, by reason (erpc_head_ask_total); and its client
 // reads of latest sent as the tag, by outcome
 // (erpc_chain_tracker_latest_read_total), client demand the old image
@@ -621,7 +681,7 @@ func (s *scenario) clockMix() []map[string]float64 {
 				continue
 			}
 			switch {
-			case x.name == "erpc_head_clock_total":
+			case x.name == "erpc_head_fetch_total":
 				m["clock "+x.labels["kind"]+" "+x.labels["outcome"]] += x.value
 			case x.name == "erpc_head_ask_total" && x.labels["outcome"] == "fetched":
 				m["ask "+x.labels["reason"]+" fetched"] += x.value
@@ -642,18 +702,6 @@ const clientTagRead = "client read as tag "
 func clientTagReads(mix map[string]float64) (n float64) {
 	for k, v := range mix {
 		if strings.HasPrefix(k, clientTagRead) {
-			n += v
-		}
-	}
-	return n
-}
-
-// blockFetches is how many of mix's block-clock fetches were one block
-// by hash or number (kinds held and ahead), which reach a vendor as no
-// latest read.
-func blockFetches(mix map[string]float64) (n float64) {
-	for k, v := range mix {
-		if (strings.HasPrefix(k, "clock held ") || strings.HasPrefix(k, "clock ahead ")) && !strings.HasSuffix(k, " joined") {
 			n += v
 		}
 	}
@@ -994,8 +1042,8 @@ var p19Ups = []freshUp{
 // minting it to the answer) and request latency: the new image's are
 // within the slacks of the old one's, and at one read per W or more its
 // head-read latency p50 and p90 at most the old one's (liveReads). The
-// new image sends at most 1.05 head fetches per
-// new block, and at one read per block or more no more upstream requests
+// new image sends at most liveFetchBound head fetches
+// per new block, and at one read per block or more no more upstream requests
 // than the old one. No source pushes, so no pod takes a newHeads
 // subscription: X10 holds HTTP against the stream.
 func p19(rate float64) spec {
