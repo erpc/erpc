@@ -271,9 +271,13 @@ func TestChainTracker(t *testing.T) {
 
 		c.Observe("a", bb, true)
 		c.Observe("b", bb, true)
-		c.Sync(context.Background())
-		v, _ := c.HashAt(11)
-		require.Equal(t, testHash("bb", 11), v, "2 votes against 1 move the pins")
+		// a's vote alone may start a round over 11aa|11bb that holds the
+		// pins until its answers are in.
+		require.Eventually(t, func() bool {
+			c.Sync(context.Background())
+			v, _ := c.HashAt(11)
+			return v == testHash("bb", 11)
+		}, 5*time.Second, 5*time.Millisecond, "2 votes against 1 move the pins")
 		h, ok = c.View().Head()
 		require.True(t, ok)
 		assert.Equal(t, uint64(10), h.Number, "c's vote on 11aa disputes 11bb")
@@ -1403,6 +1407,42 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	c.Sync(context.Background())
 	v, _ := c.HashAt(11)
 	assert.Equal(t, testHash("cc", 11), v, "both voters left the tie: its answers no longer count")
+}
+
+// A move off the block a settle decided counts its view on the pins it
+// makes: the decided round's key no longer stands there, so its
+// non-voters' answers back none of them. Counted on the pins it left,
+// they backed the new pins below the fork, and a Head they lifted over a
+// dispute stayed by rule 5's ratchet.
+func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
+	x := testHeader(11, testHash("aa", 11), testHash("0", 10))
+	net := newSettleNetwork(t, HashVoters{Voters: []string{"a", "b"}, Hash: []string{"a", "b"}, Need: 2, Others: []string{"c", "d", "e"},
+		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a", "b": "vendor-b", "c": "vendor-c", "d": "vendor-d", "e": "vendor-e"}, Distinct: 5}},
+		map[string]json.RawMessage{"c": x, "d": x, "e": x})
+	c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	t.Cleanup(c.Want(indexer.ReadOpts{}))
+	voteChain(t, c, "a", "0", 0, 10, testHash("f", 0))
+	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
+	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Observe("a", x, true)
+	require.Eventually(t, func() bool {
+		c.Sync(context.Background())
+		v, _ := c.HashAt(11)
+		return v == testHash("aa", 11)
+	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+
+	var bb [32]byte
+	require.True(t, decodeHex32(testHash("bb", 11), &bb))
+	var answers int
+	var backs []pinBack
+	onTracker(c, func() {
+		answers = len(c.decidedAnswers(c.baseVotes()))
+		path := append(slices.Clone(c.pins[:len(c.pins)-1]), c.nodes[bb])
+		c.apply(path)
+		backs = c.state.Load().backing.backs
+	})
+	require.Equal(t, 3, answers, "the decided answers back 11aa")
+	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
 }
 
 // rewindNetwork records the network-wide tracker's rollback writes; its

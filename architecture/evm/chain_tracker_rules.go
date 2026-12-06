@@ -1144,19 +1144,16 @@ func (t *ChainTracker) followInterval() time.Duration {
 	return common.DefaultIntegrityFollowInterval
 }
 
-func (t *ChainTracker) conflicts(nd *node) bool { return conflictsOn(t.pins, nd) }
-
-// conflictsOn reports whether a vote is off path at a height it holds
-// (spec §6.3): neither on path nor above its head on its branch, and its
-// first block off path is at a height path holds. A tree that does not
-// link, above the head or below path's first block, is no evidence of a
-// fork: a tracker that does not walk holds every poll's vote that way.
-func conflictsOn(path []*node, nd *node) bool {
-	if len(path) == 0 || onPath(path, nd) || isAncestor(path[len(path)-1], nd) {
+// conflicts reports whether a vote is off the pins at a height they hold
+// (spec §6.3): neither pinned nor above the head on its branch, and its
+// first block off the pins is at a pinned height. A tree that does not
+// link, above the head or below the pins' first block, is no evidence of
+// a fork: a tracker that does not walk holds every poll's vote that way.
+func (t *ChainTracker) conflicts(nd *node) bool {
+	if len(t.pins) == 0 || t.pinned(nd) || isAncestor(t.pins[len(t.pins)-1], nd) {
 		return false
 	}
-	_, ok := position(path, branchOff(path, nd).h.number)
-	return ok
+	return t.pinNode(t.branchOf(nd).h.number) != nil
 }
 
 // rearm ticks the tracker at its next deadline: the block clock's next
