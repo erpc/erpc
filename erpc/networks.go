@@ -3595,13 +3595,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && evm.AnswersAtOnce(effectiveReq):
-						// A held block's eth_getBlockByNumber missed on its
-						// retry too: the block exists, so the leg sweeps
-						// for a holder, at most W, as a thin miss does
-						// (spec §6.4 held). Served as final, the retry's
-						// null said a block we announced did not exist
-						// (P23-band: 1-5 per pod).
+					case refusal.Held:
+						// A held block's read missed on its retry too: the
+						// block exists, so the leg sweeps for a holder, at
+						// most W, as a thin miss does (spec §6.4 held).
+						// Served as final, the retry's null said a block we
+						// announced did not exist (P23-band: 1-5 per pod),
+						// and an eth_call's missing-data error failed a
+						// read at the block latest had just answered: the
+						// retry's longest-bound guess still came early
+						// (§19 P21-avax: 0-5 a run).
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}
