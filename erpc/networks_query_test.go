@@ -667,6 +667,18 @@ func TestNetworkQuery_Shim(t *testing.T) {
 				queryJson(t, ctx, nw, "eth_queryBlocks", `[{"fromBlock":"0x64","fields":{"blocks":["number"]}}]`)
 			} else {
 				client, gctx := queryGrpc(t, ctx, nw)
+				// gRPC hands newPlan the request unchecked: a bad bound or
+				// target is answered before any read of latest.
+				zero := uint32(0)
+				for _, bad := range []*bdsevm.QueryBlocksRequest{
+					{FromBlock: util.StringPtr("not-hex")},
+					{FromBlock: util.StringPtr("0x64"), Target: &zero},
+				} {
+					stream, err := client.QueryBlocks(gctx, bad)
+					_, code := grpcPages(t, stream, err)
+					require.Equal(t, codes.InvalidArgument, code, "%v", bad)
+				}
+				require.False(t, tr.ClockRuns(), "grpc: invalid params read no latest")
 				stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64")})
 				grpcPages(t, stream, err)
 			}

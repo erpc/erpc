@@ -270,12 +270,29 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	if params.toBlock != nil {
 		toRef = *params.toBlock
 	}
+	// Bad params are answered first: the read of latest below can wait W,
+	// and gRPC hands the request here unchecked.
+	if params.target != nil && *params.target == 0 {
+		return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
+	}
+	resolved := make(map[string]uint64, 2)
+	for _, b := range [...]struct{ key, ref string }{{"fromBlock", fromRef}, {"toBlock", toRef}} {
+		switch b.ref {
+		case "earliest", "latest", "finalized", "safe":
+			continue
+		}
+		n, ok := parseQueryQuantity(b.ref)
+		if !ok {
+			return nil, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, b.key)
+		}
+		resolved[b.ref] = n
+	}
 	if fromRef == "latest" || toRef == "latest" {
 		qe.network.readLatest(ctx)
 	}
 	h := common.EvmHeadOf(qe.network, ctx, nil)
-	resolved := make(map[string]uint64, 2)
-	resolve := func(key, ref string) (uint64, error) {
+	// resolve is a bound's block: a number resolved above, else a tag.
+	resolve := func(ref string) (uint64, error) {
 		if n, ok := resolved[ref]; ok {
 			return n, nil
 		}
@@ -291,12 +308,6 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 			if head = h.Finalized; head <= 0 {
 				head = h.Latest
 			}
-		default:
-			n, ok := parseQueryQuantity(ref)
-			if !ok {
-				return 0, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
-			}
-			return n, nil
 		}
 		if head <= 0 {
 			return 0, queryRangeUnavailable("the network has no known %q block yet", ref)
@@ -304,11 +315,11 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 		resolved[ref] = uint64(head)
 		return uint64(head), nil
 	}
-	from, err := resolve("fromBlock", fromRef)
+	from, err := resolve(fromRef)
 	if err != nil {
 		return nil, err
 	}
-	to, err := resolve("toBlock", toRef)
+	to, err := resolve(toRef)
 	if err != nil {
 		return nil, err
 	}
@@ -317,9 +328,6 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	}
 	plan := &queryPlan{method: method, req: req, desc: desc, from: from, to: to, budget: budget, head: h}
 	if params.target != nil {
-		if *params.target == 0 {
-			return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
-		}
 		plan.target = *params.target
 	}
 	trace.SpanFromContext(ctx).SetAttributes(
