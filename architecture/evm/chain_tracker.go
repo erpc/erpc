@@ -2242,6 +2242,12 @@ func (t *ChainTracker) signalMove(mv move) {
 		telemetry.MetricChainTrackerReorgDepth.WithLabelValues(t.projectId(), t.networkLabel(), t.group).
 			Observe(float64(mv.reverted))
 	}
+	if n := len(mv.old); n > 0 && mv.head.number < mv.old[n-1].number {
+		// The clock's sights and the hold evidence it publishes above the
+		// new head are the old branch's (spec §14).
+		t.clock.rewind(mv.head.number)
+		t.publishCredit()
+	}
 	if mv.rewinds {
 		t.rewindHeads(mv.rewind)
 		if r, ok := t.network.(interface{ EvmHeadRewound(head int64) }); ok {

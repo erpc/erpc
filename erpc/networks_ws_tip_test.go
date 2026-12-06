@@ -880,8 +880,14 @@ func TestNetworkIntake_ReorgNeverDemotesHealthyPoller(t *testing.T) {
 		}
 		return true
 	}, 5*time.Second, 10*time.Millisecond, "the poller's vote is 1007, polled across 1005 and 1006")
+	// A by-number answer held 1007 on the old branch, and reads took it.
+	network.noteHeld(byId["a-ws"], 1007)
+	network.servedLatest.Store(1007)
 	chain.rewind(1005)
 	eventuallyPinned(t, network, 1005, "the sources' pushes pin the shorter branch")
+	require.Eventually(t, func() bool {
+		return network.heldAtLeast("a-ws") <= 1005 && network.servedLatest.Load() <= 1005
+	}, 2*time.Second, 10*time.Millisecond, "the old branch's holds and served Latest come down to the new head")
 	deadline = time.Now().Add(network.chainTracker.W() + 2*time.Second)
 	for time.Now().Before(deadline) {
 		require.False(t, network.isForkDemoted(byId["z-http"]), "a healthy poller on the shorter branch is never demoted")

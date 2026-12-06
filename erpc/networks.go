@@ -1300,11 +1300,39 @@ func (n *Network) EvmPollForks(ids []string, pace time.Duration) (next time.Time
 }
 
 // EvmHeadRewound is the network-wide tracker's note that its pins moved
-// down to head (spec §14): the hash ages restart from the first votes at
-// or below it.
+// down to head (spec §14, §19 C16): the hash ages restart from the first
+// votes at or below it, and every mark this network keeps above head names
+// an old-branch block, so each comes down to head. Kept, a by-number
+// answer's hold (heldAt) made its upstream a holder of every block up to
+// the old height, a range check's answered Ask (rangeAsks) failed every
+// range below it at once, the served Latest held the cache anchor's clamp
+// and a due finality step waited for the old height.
 func (n *Network) EvmHeadRewound(head int64) {
 	if n.metricsTracker != nil {
 		n.metricsTracker.RewindFirstVotes(n.networkId, head)
+	}
+	n.heldAt.Range(func(_, v any) bool {
+		lowerTo(v.(*atomic.Int64), head)
+		return true
+	})
+	n.rangeAskMu.Lock()
+	for id, a := range n.rangeAsks {
+		if a.block > head {
+			delete(n.rangeAsks, id)
+		}
+	}
+	n.rangeAskMu.Unlock()
+	lowerTo(&n.servedLatest, head)
+	lowerTo(&n.servedTipAll.finalizedDueAt, head)
+	n.servedTipLanes.Range(func(_, v any) bool {
+		lowerTo(&v.(*servedTipLane).finalizedDueAt, head)
+		return true
+	})
+}
+
+// lowerTo lowers v to at most to.
+func lowerTo(v *atomic.Int64, to int64) {
+	for cur := v.Load(); cur > to && !v.CompareAndSwap(cur, to); cur = v.Load() {
 	}
 }
 

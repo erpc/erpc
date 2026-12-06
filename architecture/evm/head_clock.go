@@ -304,6 +304,36 @@ func (c *headClock) reset() {
 	*c = headClock{seq: seq, ups: make(map[string]*clockVoter), taken: make(map[string]time.Time)}
 }
 
+// rewind drops what the clock knows above head, the view's new Head after
+// the pins moved below it (a rewind, a testnet reset; spec §14, §19 C16):
+// those numbers name the old branch's blocks. The sights above head go,
+// so the next run plans head + 1 (its new target re-plans every fire), and
+// so do the proofs, the read-ahead and the marks of targets above head;
+// an idle edge whose fetch brought a block above head ends at the next
+// run. Kept, the top sight stood at the old height: every block up to it
+// counted as seen again (confirmed), and the clock fetched its old target
+// until the chain climbed back past it.
+func (c *headClock) rewind(head uint64) {
+	if c.top() <= head {
+		return
+	}
+	above := func(s clockSight) bool { return s.number > head }
+	c.sights = slices.DeleteFunc(c.sights, above)
+	c.fit = slices.DeleteFunc(c.fit, above)
+	c.tsTop, c.grid = 0, 0
+	if c.proven > head {
+		c.proven, c.provenBy, c.provenHeld = 0, "", false
+	}
+	for _, mark := range []*uint64{&c.provedFor, &c.heldFor, &c.ahead, &c.aheadFor, &c.aheadOn} {
+		if *mark > head {
+			*mark = 0
+		}
+	}
+	if c.edgeTo > head {
+		c.edgeDone = true
+	}
+}
+
 // saw records the first local sight of number at at, its evidence taken
 // at from and come via. The target's sight moves the offset once (spec
 // §6.8): down a step when the ladder's last rung did not answer below it,
