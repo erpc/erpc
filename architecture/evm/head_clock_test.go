@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -198,6 +199,12 @@ func (n *clockNet) EvmAskHead(_ context.Context, id string, _ common.HeadNeed, _
 	return common.HeadAnswer{Outcome: common.AskFetched, At: sent, Next: sent.Add(time.Hour), Header: askedHeader(raw)}
 }
 
+// EvmFetchHeld answers a block fetch by number with no block: the tests
+// that send one read the clock's plan, not the fetch's answer.
+func (n *clockNet) EvmFetchHeld(context.Context, string, uint64) common.HeadAnswer {
+	return common.HeadAnswer{Outcome: common.AskFetched, Err: errHeldNotFound}
+}
+
 // clockAsks runs the clock under read demand until it sent total fetches,
 // and returns them per voter.
 func (n *clockNet) clockAsks(t *testing.T, total int) map[string]int {
@@ -265,6 +272,62 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 10, "the voter that does not trail takes them: %v", got)
 		assert.LessOrEqual(t, n.early(), 2.0, "early answers stop with the trailing target: %v", got)
 	})
+
+	// A by-hash answer above the view proves block 6 (spec §6.8 proof
+	// probe): its voter's fetch of 6 by number (held) takes the ladder's
+	// place, so 6's sight moves no offset and skips no probe. Taken for
+	// the ladder's, each such sight stepped the offset down and counted a
+	// skipped probe; on a cache-fed lane the cache's poll brings 6, so the
+	// proof only moves the planned probe of its voter to now.
+	for _, tc := range []struct {
+		name  string
+		via   HeaderKind
+		kinds []string // the fires the proof sent
+	}{
+		{"a proof's held fetch moves no offset", HeaderPolled, []string{"held"}},
+		{"a cache-fed lane's proof sends no held fetch", HeaderCached, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newClockNet(t, "evm:clock-proof", laneVoter{id: "node-a", interval: 500 * time.Millisecond, rtt: 20 * time.Millisecond})
+			bt := 500 * time.Millisecond
+			var kinds []string
+			var rungs []clockRung
+			var moved float64
+			var skips int
+			n.c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+				c := &n.c.clock
+				start := time.Now().Add(-5 * bt)
+				for k := uint64(1); k <= 5; k++ {
+					at := start.Add(time.Duration(k-1) * bt)
+					c.saw(k, at, at, tc.via, bt, 0)
+				}
+				c.bound("node-a", 0, true)
+				cands := n.c.clockCandidates()
+				c.target = 6
+				n.c.plan(cands, bt, 0)
+				off := c.off
+				now := time.Now()
+				c.proven, c.provenBy, c.provenHeld, c.provenAt = 6, "node-a", true, now
+				n.c.proveTarget(cands, now, bt)
+				for _, f := range c.sent {
+					kinds = append(kinds, f.kind)
+				}
+				rungs = slices.Clone(c.rungs)
+				c.saw(6, time.Now(), now, HeaderHeld, bt, 0)
+				moved, skips = c.off-off, c.skips
+			}})
+			n.c.Sync(t.Context())
+			assert.Equal(t, tc.kinds, kinds, "the fires the proof sent")
+			if tc.via == HeaderCached {
+				require.Len(t, rungs, 1)
+				assert.Equal(t, "node-a", rungs[0].id, "the planned probe stands, moved to now")
+				assert.False(t, rungs[0].at.After(time.Now()), "the planned probe stands, moved to now")
+				return
+			}
+			assert.Zero(t, moved, "the held fetch's sight moves no offset")
+			assert.Zero(t, skips, "the held fetch skipped no probe")
+		})
+	}
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)
