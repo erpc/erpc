@@ -638,14 +638,16 @@ func (c *headFetcher) pushLed() bool {
 // 0.6-1 s after their sights, and the state lane's Latest waited out
 // those bounds (§19 P21-avax: 2 blocks below the top sight in 14% of
 // reads, main 1.5%): main's held votes. A sample due with the budget
-// spent waits for its next token; one sent over an eighth of a block
-// past its hold time (the budget's delay, a sight whose evidence came
-// late) still meets the poll but bounds
+// spent waits for its next token; one sent over a block past the top
+// sight's evidence (the budget's delay) still meets the poll but bounds
 // no hold: a held bound of seconds kept a vendor out of LikelyHeld for 8
 // polls, and dropped, the polls it met fetched 0.2 a block more
-// (P20-asym-slow); a wait the budget added read as the vendor's lag
-// (review round 8). holdAt is the next hold time not reached yet, zero
-// for none.
+// (P20-asym-slow). One the budget delayed within that block bounds the
+// hold loosely, yet on the side LikelyHeld waits out: dropped, as one
+// within an eighth of a block of its hold time alone, the state lane
+// pinned eth_call to a block a vendor lacked (§19 P21-avax: 3 failed
+// reads, main 0; review round 8). holdAt is the next hold time not
+// reached yet, zero for none.
 func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now time.Time) {
 	c := &t.fetcher
 	c.holdAt = time.Time{}
@@ -672,7 +674,7 @@ func (t *ChainTracker) holdSamples(cands []fetchCandidate, bt time.Duration, now
 			w := c.budgetWait(now, bt)
 			if w == 0 {
 				if f := t.fire(cand.id, now, "tick"); f != nil {
-					f.hold = !now.After(at.Add(bt / 8))
+					f.hold = !now.After(from.Add(bt))
 				}
 				continue
 			}

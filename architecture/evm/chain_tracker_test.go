@@ -1176,7 +1176,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			f.tokensAt = time.Time{}
 			c.runFetcher()
 			require.Contains(t, out(f), "b:tick")
-			assert.False(t, f.ups["b"].out.hold, "due 100 ms after 11's evidence, sent 300 ms past it as the budget held it: that wait is no lag of b's (review round 8: an 800 ms bound on a 300 ms vendor)")
+			assert.True(t, f.ups["b"].out.hold, "due 100 ms after 11's evidence, sent 300 ms past it as the budget held it, within a block: a loose bound, on the side LikelyHeld waits out (review round 8: dropped, P21-avax failed 3 reads, main 0)")
 		}},
 		{"a hold sample with no held bound past the lack goes between the lack and a block, and its answer below its block bounds that block", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			net := c.network.(*fetchNet)
