@@ -883,15 +883,19 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 // whose key no longer stands never reports decided: its answers no longer
 // count, and the path came from votes alone. A round whose every Ask was
 // refused or backed off is deferred. A tie, or no answer, allows the next
-// round over its key after the targets' Ask backoff. The pins move before
-// the waiters hear the outcome, so they read the pins it left.
+// round over its key after the targets' Ask backoff. The round is decided,
+// and its outcome recorded, on the pins it moved, after the move evicted
+// what left the window and before their view is published: its answers
+// count there, so the losing vote never disputes the block it chose. The
+// waiters hear the outcome last, so they read the pins it left.
 func (t *ChainTracker) endSettle(s *settleState) {
 	s.inflight = false
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
+	var mv *move
 	if path != nil {
-		t.apply(path)
+		mv = t.movePins(path)
 	}
 	answered := 0
 	for _, a := range s.answers {
@@ -899,16 +903,18 @@ func (t *ChainTracker) endSettle(s *settleState) {
 			answered++
 		}
 	}
+	o := settleDecided
 	switch {
 	case !stands:
-		t.undecided(s, settleMoved)
+		o = settleMoved
 	case answered == 0 && s.asked > 0 && s.deferred == s.asked:
-		t.undecided(s, settleDeferred)
+		o = settleDeferred
 	case answered == 0:
-		t.undecided(s, settleUnanswered)
+		o = settleUnanswered
 	case len(tie) > 0:
-		t.undecided(s, settleTied)
-	default:
+		o = settleTied
+	}
+	if o == settleDecided {
 		// The decision is the key now: the block it pinned is its pinned
 		// side, so its answers count while that stands.
 		s.decided, s.key = true, t.rekey(s.key)
@@ -918,15 +924,22 @@ func (t *ChainTracker) endSettle(s *settleState) {
 		delete(t.retryAt, s.key.name)
 		t.settleCount(s, "decided")
 		t.logSettle(s, settleDecided)
+	} else {
+		t.undecided(s, o)
+	}
+	if mv != nil {
+		t.publish(mv)
+	}
+	if o == settleDecided {
 		// The decided answers back their branch now: waiters read that.
 		t.gateSend()
-		s.notify(settleDecided)
 	}
+	s.notify(o)
 }
 
-// undecided ends s without a decision. The next round over its key waits
-// for the soonest of its targets' Ask backoffs; with none, for one block
-// time.
+// undecided records s as ended without a decision. The next round over its
+// key waits for the soonest of its targets' Ask backoffs; with none, for
+// one block time.
 func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	now := time.Now()
 	for k, at := range t.retryAt {
@@ -941,7 +954,6 @@ func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	t.retryAt[s.key.name] = at
 	t.settleCount(s, "undecided")
 	t.logSettle(s, o)
-	s.notify(o)
 }
 
 // waits reports whether a round over k waits on its retry time.

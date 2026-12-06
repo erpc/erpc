@@ -2067,12 +2067,20 @@ func (t *ChainTracker) countVotes(counted []voter) *voteCounts {
 	return c
 }
 
-// apply makes path the pins in one step (spec §6.5): the pins inside the
-// window, the state to publish and the move's outcome are computed first,
-// then committed and published together, and only then signalled, so a
-// panic computing any of them leaves the pins and their record as they
-// were.
+// apply makes path the pins (movePins) and publishes their view.
 func (t *ChainTracker) apply(path []*node) {
+	if mv := t.movePins(path); mv != nil {
+		t.publish(mv)
+	}
+}
+
+// movePins makes path the pins (spec §6.5): the pins inside the window
+// and the move's outcome are computed first, then committed, and the
+// headers that left the window go. The view is counted after (publish), on
+// the pins it shows and without what they evicted: a vote, a settle's
+// answer or a branch the move drops backs and disputes nothing there. nil
+// when the published pins already are path.
+func (t *ChainTracker) movePins(path []*node) *move {
 	head := path[len(path)-1].h
 	i := 0
 	for i < len(path)-1 && !t.holds(head, path[i].h) {
@@ -2080,14 +2088,10 @@ func (t *ChainTracker) apply(path []*node) {
 	}
 	path = path[i:]
 	pub := t.state.Load()
-	if len(pub.pins) == len(path) && pub.pins[0] == path[0].h && pub.head() == head {
-		return
+	if pub.shows(path) {
+		return nil
 	}
-	s := t.newFeedState(path)
-	t.setView(s, path)
-	s.logs = t.logsHeadOf(s)
 	mv := t.moveOf(pub.pins, path)
-
 	t.pins, t.treesDirty, t.receiptsDirty = path, true, true
 	t.unlinkedPins = mv.unlinked
 	if mv.rewinds {
@@ -2096,17 +2100,8 @@ func (t *ChainTracker) apply(path []*node) {
 	if mv.revertedFinal != nil {
 		t.revertedFinal.Store(mv.revertedFinal)
 	}
-	t.unstamp(pub.pins, s)
-	t.stamp(s)
-	if pub.head() != head && !t.fetch.bloom.empty(head) {
-		t.txHeadAt.Store(time.Now().UnixNano())
-	}
-	old := t.state.Swap(s)
-	close(old.changed)
-
-	t.published(old, s, true)
-	t.signalMove(mv)
 	t.evict()
+	return &mv
 }
 
 // move is the outcome of moving the pins from old to the path headed by
@@ -2597,14 +2592,33 @@ func (t *ChainTracker) unstamp(old []*chainHeader, s *feedState) {
 	}
 }
 
-func (t *ChainTracker) publish() {
+// publish publishes the view of the pins, counted on them as they are now
+// (spec §6.5), with the pins they replaced unstamped. mv, when set, is the
+// move that made them, signalled once they are published.
+func (t *ChainTracker) publish(mv *move) {
+	pub := t.state.Load()
 	s := t.newFeedState(t.pins)
-	t.setView(s, t.pins)
+	t.setView(s)
 	s.logs = t.logsHeadOf(s)
+	t.unstamp(pub.pins, s)
 	t.stamp(s)
+	if head := t.head(); head != nil && pub.head() != head && !t.fetch.bloom.empty(head) {
+		t.txHeadAt.Store(time.Now().UnixNano())
+	}
 	old := t.state.Swap(s)
 	close(old.changed)
 	t.published(old, s, true)
+	if mv != nil {
+		t.signalMove(*mv)
+	}
+}
+
+// shows reports whether s publishes path as its pins.
+func (s *feedState) shows(path []*node) bool {
+	if len(s.pins) != len(path) {
+		return false
+	}
+	return len(path) == 0 || s.pins[0] == path[0].h && s.head() == path[len(path)-1].h
 }
 
 // published records the signals of a state swap from old to s (spec §15.3,
@@ -2907,20 +2921,21 @@ func (b *pinBacking) same(o *pinBacking) bool {
 		b.holders == o.holders && b.guarantee == o.guarantee && b.undisputed == o.undisputed && b.served == o.served && slices.Equal(b.backs, o.backs)
 }
 
-// backingOf counts the votes backing each pin of path. A decided settle's
-// answer on the pinned branch backs the whole branch the settle chose, so
-// a split the settle decided flows at once. A vote off the pins disputes
-// the pins above its fork point only while the pinned branch there has
-// fewer than need counted votes, or no more than the votes off it at or
-// below that point: the fork choice weighed those votes, and a lone
-// minority vote never holds back the block a majority backs (rule 2); a
-// branch it may yet win stays disputed (rule 1).
-func (t *ChainTracker) backingOf(path []*node, pins []*chainHeader) *pinBacking {
+// backingOf counts the votes backing each pin, pins their headers. A
+// decided settle's answer on the pinned branch backs the whole branch the
+// settle chose, so a split the settle decided flows at once. A vote off
+// the pins disputes the pins above its fork point only while the pinned
+// branch there has fewer than need counted votes, or no more than the
+// votes off it at or below that point: the fork choice weighed those
+// votes, and a lone minority vote never holds back the block a majority
+// backs (rule 2); a branch it may yet win stays disputed (rule 1).
+func (t *ChainTracker) backingOf(pins []*chainHeader) *pinBacking {
 	vt := t.vendorTable()
 	b := &pinBacking{pins: pins, need: t.voters.Need, voters: len(t.voters.Hash), vendors: vt.Distinct, holders: t.voters.Holders, guarantee: t.voters.Guarantee}
 	if t.voters.all {
 		b.voters = 1
 	}
+	path := t.pins
 	if len(path) == 0 {
 		return b
 	}
@@ -2998,13 +3013,14 @@ func (t *ChainTracker) backingOf(path []*node, pins []*chainHeader) *pinBacking 
 	return b
 }
 
-// setView computes s's view on path, its pins (spec §6.5): Head is the
-// highest pin one counted hash vote backs, undisputed and within every
-// guarantee, or the previous Head while that one is still pinned, higher
-// and within the guarantee, so only a pins move or a guarantee lowers it;
-// Firm is the highest block at or below Head that q voters hold.
-func (t *ChainTracker) setView(s *feedState, path []*node) {
-	b := t.backingOf(path, s.pins)
+// setView computes s's view on the pins, s.pins their headers (spec
+// §6.5): Head is the highest pin one counted hash vote backs, undisputed
+// and within every guarantee, or the previous Head while that one is
+// still pinned, higher and within the guarantee, so only a pins move or a
+// guarantee lowers it; Firm is the highest block at or below Head that q
+// voters hold.
+func (t *ChainTracker) setView(s *feedState) {
+	b := t.backingOf(s.pins)
 	s.backing, s.view = b, b.head()
 	prev := t.state.Load()
 	if ph := prev.viewHead(); ph != nil && (b.guarantee <= 0 || ph.number <= uint64(b.guarantee)) {
@@ -3094,14 +3110,19 @@ func (t *ChainTracker) callNetwork(what string, fn func()) {
 // number moved Firm. A change taps cannot see (Firm, the counts behind
 // PinFresh) keeps the state's changed channel, so no tap wakes for it; the
 // Head moving, or the last hash voter leaving or the first arriving (tap
-// start and the gRPC stall rule read it), wakes them.
+// start and the gRPC stall rule read it), wakes them. Pins a move
+// committed but did not publish (its publish panicked) publish in full.
 func (t *ChainTracker) gateSend() {
 	pub := t.state.Load()
+	if len(t.pins) > 0 && !pub.shows(t.pins) {
+		t.publish(nil)
+		return
+	}
 	if len(pub.pins) == 0 {
 		return
 	}
 	s := &feedState{base: pub.base, pins: pub.pins, changed: pub.changed, nulls: t.nulls}
-	t.setView(s, t.pins)
+	t.setView(s)
 	if s.view == pub.view && s.firm == pub.firm && s.backing.same(pub.backing) {
 		return
 	}
@@ -3134,7 +3155,7 @@ func (t *ChainTracker) reset() {
 	t.anchors.Range(func(k, _ any) bool { t.anchors.Delete(k); return true })
 	t.anchorNumbers, t.anchorVotes = nil, nil
 	t.anchorMu.Unlock()
-	t.publish()
+	t.publish(nil)
 	t.publishTrees()
 }
 
