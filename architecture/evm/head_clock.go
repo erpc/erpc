@@ -320,6 +320,14 @@ func (c *headClock) rewind(head uint64) {
 	above := func(s clockSight) bool { return s.number > head }
 	c.sights = slices.DeleteFunc(c.sights, above)
 	c.fit = slices.DeleteFunc(c.fit, above)
+	// The phase reads the fit's newest point whenever a sight stands: a
+	// fit the rewind emptied takes the top sight left.
+	switch {
+	case len(c.sights) == 0:
+		c.fit = c.fit[:0]
+	case len(c.fit) == 0:
+		c.fit = append(c.fit, c.sights[len(c.sights)-1])
+	}
 	c.tsTop, c.grid = 0, 0
 	if c.proven > head {
 		c.proven, c.provenBy, c.provenHeld = 0, "", false
@@ -393,7 +401,7 @@ func (c *headClock) saw(number uint64, at, from time.Time, via HeaderKind, bt ti
 			s.slot += uint64(late / bt)
 		}
 	}
-	s.onTime = pushed && (!c.pushLane || bt <= 0 || !at.After(c.predictSlot(s.slot, bt).Add(c.pushLate(bt))))
+	s.onTime = pushed && (!c.pushLane || len(c.fit) == 0 || bt <= 0 || !at.After(c.predictSlot(s.slot, bt).Add(c.pushLate(bt))))
 	if c.phasePoint(s, bt) {
 		if bt <= 0 {
 			c.fit = c.fit[:0]

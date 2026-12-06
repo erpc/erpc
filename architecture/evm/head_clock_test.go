@@ -265,6 +265,25 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 10, "the voter that does not trail takes them: %v", got)
 		assert.LessOrEqual(t, n.early(), 2.0, "early answers stop with the trailing target: %v", got)
 	})
+
+	// A rewind below every sight of a push-fed lane (§19 C16) leaves no
+	// fit: the next pushed sight found no phase to judge it by and
+	// panicked, every push after it dropped as malformed.
+	t.Run("a rewind below every sight keeps the clock's phase usable", func(t *testing.T) {
+		var c headClock
+		c.reset()
+		start, bt := time.Now(), time.Second
+		for n := uint64(1); n <= 12; n++ {
+			at := start.Add(time.Duration(n) * bt)
+			c.saw(n, at, at, HeaderStreamed, bt, 0)
+		}
+		c.rewind(2)
+		assert.Equal(t, uint64(0), c.top())
+		at := start.Add(13 * bt)
+		require.NotPanics(t, func() { c.saw(3, at, at, HeaderStreamed, bt, 0) })
+		assert.Equal(t, uint64(3), c.top())
+		require.NotPanics(t, func() { c.predict(4, bt) })
+	})
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)

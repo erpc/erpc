@@ -2244,8 +2244,13 @@ func (t *ChainTracker) signalMove(mv move) {
 	}
 	if n := len(mv.old); n > 0 && mv.head.number < mv.old[n-1].number {
 		// The clock's sights and the hold evidence it publishes above the
-		// new head are the old branch's (spec §14).
+		// new head are the old branch's (spec §14), and so is a read's
+		// mark above it: kept, ReadAhead took no lower block again.
 		t.clock.rewind(mv.head.number)
+		if t.readAhead.Load() > mv.head.number {
+			t.readAhead.Store(0)
+			t.readAheadAt.Store(0)
+		}
 		t.publishCredit()
 	}
 	if mv.rewinds {

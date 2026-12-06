@@ -1454,6 +1454,7 @@ func TestRollbackWriteOnlyFromFreshVotesOnALowerBranch(t *testing.T) {
 	// though c is no hash voter; s's vote on the new branch is from before
 	// the gap and is never written.
 	fork := testHeader(48, testHash("c", 48), testHash("b", 47))
+	c.ReadAhead(51) // a read waits for the old branch's next block
 	c.Observe("a", fork, true)
 	c.Observe("b", fork, true)
 	pinned(48, testHash("c", 48))
@@ -1462,6 +1463,10 @@ func TestRollbackWriteOnlyFromFreshVotesOnALowerBranch(t *testing.T) {
 	top := make(chan uint64, 1)
 	c.mb.put(trackerMsg{kind: msgCall, fn: func() { top <- c.clock.top() }})
 	assert.Equal(t, uint64(48), <-top, "the clock's sights above the new head are of the old branch")
+	c.ReadAhead(49)
+	ahead := make(chan uint64, 1)
+	c.mb.put(trackerMsg{kind: msgCall, fn: func() { ahead <- c.clock.ahead }})
+	assert.Equal(t, uint64(49), <-ahead, "a read on the new branch sets the clock's read ahead")
 	c.Observe("c", fork, true)
 	require.Eventually(t, func() bool { c.Sync(context.Background()); return len(net.rewinds()) == 3 }, 5*time.Second, 5*time.Millisecond)
 	c.Observe("p", fork, true)
