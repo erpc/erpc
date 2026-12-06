@@ -176,9 +176,11 @@ type ChainTracker struct {
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within W of it the clock runs.
 	// edge, while set, is closed once the clock's first fetch after an
-	// idle W answered.
+	// idle W answered. edgeMu serializes the reads that open it (openEdge);
+	// the tracker's goroutine never takes it.
 	latestReadAt atomic.Int64
 	edge         atomic.Pointer[chan struct{}]
+	edgeMu       sync.Mutex
 	// readAhead is the highest block a read waits for above the view
 	// (ReadAhead), so many reads of one block send the clock one message;
 	// readAheadAt when such a read last came, unix nanoseconds, 0 once the

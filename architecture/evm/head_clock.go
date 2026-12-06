@@ -1640,30 +1640,15 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // waits, and tags pass through (§7). A head number (number) never waits:
 // it answers from the view at once, as the old image answered from its
 // pollers, and the edge's fetch moves the view for the next read (§7).
-// The read is marked after its edge opens: a read that finds the mark
-// finds the edge too. Marked first, a read racing the edge's opener took
-// the clock for a running one and served the view from before the idle
-// spell without waiting. A read that found the mark stale ticks the
-// tracker after marking, edge or not: a clock that stopped on the stale
-// mark meanwhile (an edge closing, the last tap gone) starts again. It
-// opens an edge only while the mark is still the one it found: another
-// read marked it, and its edge, open or already served, is this read's
-// too.
+// A read that finds the mark stale opens the edge (openEdge); any other
+// marks the read as main did and ticks the tracker if the mark it replaced
+// was stale by then.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
-	prev := t.latestReadAt.Load()
 	edge := t.edge.Load()
-	stale := prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()
-	opened := false
-	if edge == nil && stale {
-		if pace, ok := t.demand(); (!ok || pace > 0) && t.latestReadAt.Load() == prev {
-			ch := make(chan struct{})
-			opened = t.edge.CompareAndSwap(nil, &ch)
-		}
-		edge = t.edge.Load()
-	}
-	t.latestReadAt.Store(now.UnixNano())
-	if opened || stale {
+	if edge == nil && t.readStale(t.latestReadAt.Load(), now) {
+		edge = t.openEdge(now)
+	} else if t.readStale(t.latestReadAt.Swap(now.UnixNano()), now) {
 		t.mb.put(trackerMsg{kind: msgTick})
 	}
 	if number || edge == nil || t.state.Load().viewHead() == nil {
@@ -1676,6 +1661,41 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	case <-ctx.Done():
 	case <-w.C:
 	}
+}
+
+// readStale reports whether a read mark prev (unix nanoseconds, 0 none)
+// is past readDemand at now: no read keeps the clock running.
+func (t *ChainTracker) readStale(prev int64, now time.Time) bool {
+	return prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()
+}
+
+// openEdge opens the idle edge for a read at now that found the mark
+// stale, unless another read opened it or marked meanwhile, or demand
+// runs the clock (§6.8); then it marks the read and ticks the tracker,
+// edge or not, so a clock that stopped on the stale mark starts again.
+// It returns the edge open, nil with none. One read at a time opens:
+// the edge is set before the mark, so a read that finds the mark finds
+// the edge too. Marked first, a read racing the opener took the clock
+// for a running one and served the view from before the idle spell;
+// with no lock two such reads each opened an edge, each q fetches.
+func (t *ChainTracker) openEdge(now time.Time) *chan struct{} {
+	t.edgeMu.Lock()
+	defer t.edgeMu.Unlock()
+	edge := t.edge.Load()
+	if edge == nil && t.readStale(t.latestReadAt.Load(), now) {
+		if pace, ok := t.demand(); !ok || pace > 0 {
+			ch := make(chan struct{})
+			t.edge.Store(&ch)
+			edge = &ch
+		}
+	}
+	for ns := now.UnixNano(); ; {
+		if cur := t.latestReadAt.Load(); cur >= ns || t.latestReadAt.CompareAndSwap(cur, ns) {
+			break
+		}
+	}
+	t.mb.put(trackerMsg{kind: msgTick})
+	return edge
 }
 
 // MarkRead marks a read that needs the lane's view to move, a lane tap's
