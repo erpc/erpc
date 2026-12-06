@@ -77,6 +77,14 @@ type Adapter struct {
 	// intake takes every newHeads and pending-transaction push and every
 	// subscribe answer.
 	intake indexer.Intake
+	// pushes are newHeads pushes waiting for intake, in arrival order,
+	// handed to it off the socket's reader (drainHeads): intake may ask
+	// the upstream over this socket (a major jump's eth_chainId check,
+	// spec §5.3), whose answer only the reader delivers. draining: a
+	// goroutine drains them. Both guarded by pushesMu.
+	pushesMu sync.Mutex
+	pushes   []json.RawMessage
+	draining bool
 
 	hooksOnce sync.Once
 
@@ -669,6 +677,10 @@ func (a *Adapter) countEvent(kind string, raw []byte) {
 	telemetry.CounterHandle(telemetry.MetricUpstreamSubscriptionEventBytesTotal, a.projectID, a.networkLabel, a.upstreamID, kind).Add(float64(len(raw)))
 }
 
+// maxQueuedHeads bounds the newHeads pushes waiting for intake; past it
+// the oldest goes, as a newer head supersedes it.
+const maxQueuedHeads = 64
+
 func (a *Adapter) handleNewHeads(raw []byte) {
 	a.countEvent(indexer.SubTypeNewHeads, raw)
 	var outer notificationParams
@@ -678,7 +690,34 @@ func (a *Adapter) handleNewHeads(raw []byte) {
 	}
 	// Counted before intake: a source whose heads intake gates is not silent.
 	a.pushedAt.Store(time.Now().UnixNano())
-	a.intake.Header(a.upstreamID, outer.Result)
+	a.pushesMu.Lock()
+	if len(a.pushes) == maxQueuedHeads {
+		a.pushes = a.pushes[1:]
+	}
+	a.pushes = append(a.pushes, outer.Result)
+	start := !a.draining
+	a.draining = true
+	a.pushesMu.Unlock()
+	if start {
+		go a.drainHeads()
+	}
+}
+
+// drainHeads hands the queued newHeads pushes to intake in arrival order
+// until none is left.
+func (a *Adapter) drainHeads() {
+	for {
+		a.pushesMu.Lock()
+		if len(a.pushes) == 0 {
+			a.pushes, a.draining = a.pushes[:0], false
+			a.pushesMu.Unlock()
+			return
+		}
+		raw := a.pushes[0]
+		a.pushes[0], a.pushes = nil, a.pushes[1:]
+		a.pushesMu.Unlock()
+		a.intake.Header(a.upstreamID, raw)
+	}
 }
 
 func (a *Adapter) handlePendingTx(sub *pendingSub, raw []byte) {
