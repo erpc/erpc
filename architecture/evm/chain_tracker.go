@@ -452,6 +452,7 @@ const (
 	msgCall   // a tracker-owned fetch ended: fn runs on the tracker
 	msgSettle // ReconfirmPin asks for a settle; settled gets its outcome
 	msgFinal  // a voter's finalized evidence
+	msgBehind // a voter's header behind its vote: block clock evidence only
 	msgKinds
 )
 
@@ -468,7 +469,7 @@ type trackerMsg struct {
 	done     chan struct{}
 	fn       func()
 	settled  chan settleOutcome
-	number   int64 // the height a msgSettle re-checks
+	number   int64 // the height a msgSettle re-checks, or a msgBehind header's
 	final    finalEvidence
 }
 
@@ -850,6 +851,8 @@ func (t *ChainTracker) receive(msg trackerMsg) {
 		if cur, ok := t.finals[msg.upstream]; !ok || msg.final.number >= cur.number {
 			t.finals[msg.upstream] = msg.final
 		}
+	case msgBehind:
+		t.behind(msg)
 	case msgTick, msgSync:
 	}
 }
@@ -1030,6 +1033,24 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// Rule 3: the vote moves once its walk ends; until then the previous
 	// one stays.
 	t.pending[msg.upstream], t.pendingAt[msg.upstream] = nd, msg.at
+}
+
+// behind takes a voter's header behind its vote (ObserveBehind): no vote,
+// yet block clock evidence (spec §6.8). A fetch's answer bounds the
+// voter's hold as a vote's does (headClock.answered); the cache's poll of
+// a block a fetch sighted first confirms that sight (headClock.confirmed).
+func (t *ChainTracker) behind(msg trackerMsg) {
+	if !t.counts(msg.upstream) && !slices.Contains(t.voters.Voters, msg.upstream) {
+		return
+	}
+	n := uint64(msg.number)
+	if msg.via != HeaderCached {
+		t.clock.answered(msg.upstream, n, msg.at)
+		return
+	}
+	if top := t.clock.top(); top > 0 && n <= top {
+		t.clock.saw(n, time.Now(), msg.at, msg.via, t.sampledBlockTime(), 0)
+	}
 }
 
 // moveVotes ends the walks nothing waits on and moves the votes whose walks
@@ -4805,6 +4826,18 @@ func ObserveSourceHeader(n common.Network, u common.Upstream, sh SourceHeader, a
 			t.observeFinal(id, finalEvidence{number: derived, derived: true})
 		}
 	})
+}
+
+// ObserveBehind hands u's source header number, its evidence taken at at,
+// that came via and passed intake behind u's vote, to the trackers of u's
+// lanes as block clock evidence (behind). A push or a held block says
+// nothing of a lack or a late sight there.
+func ObserveBehind(n common.Network, u common.Upstream, number uint64, at time.Time, via HeaderKind) {
+	if via == HeaderStreamed || via == HeaderHeld || at.IsZero() {
+		return
+	}
+	msg := trackerMsg{kind: msgBehind, upstream: u.Id(), number: int64(number), at: at, via: via}
+	lanesOf(n, u, func(t *ChainTracker) { t.mb.put(msg) })
 }
 
 // ObserveFinalizedHeader hands the header u's finalized poll answered on

@@ -472,7 +472,8 @@ func TestNetworkIntake_NonSourceVoterNeverHoldsTaps(t *testing.T) {
 }
 
 // An unknown source lifts nothing, nor does one eligible source alone; a
-// quorum of eligible ones does.
+// quorum of eligible ones does. A poll that brings no newer head still
+// bounds its voter's hold.
 func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -494,6 +495,18 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	assert.Equal(t, int64(1000), servedHead(network, ctx).Latest, "one eligible source alone must not lift latest")
 	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyLatest(t, ctx, network, 1001, "a quorum of eligible sources lifts latest")
+
+	// primary-2's poll, sent 400 ms after primary-1's sighted 1002, still
+	// answers 1001: no vote, yet primary-2 lacked 1002 then, so a held
+	// read waits for it at least that long.
+	sight := time.Now()
+	network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1002), Kind: evm.HeaderPolled, SentAt: sight, RecvAt: sight})
+	eventuallyPinned(t, network, 1002, "primary-1's poll pins 1002")
+	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderPolled, SentAt: sight.Add(400 * time.Millisecond), RecvAt: time.Now()})
+	evm.SyncTrackersForTest(ctx, network)
+	at, ok := network.chainTracker.HeldAt("primary-2", 1002, false)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, at.Sub(sight), 400*time.Millisecond, "primary-2 holds 1002 no sooner than its lack")
 }
 
 // An upstream the selection policy excludes never reaches clients: its own

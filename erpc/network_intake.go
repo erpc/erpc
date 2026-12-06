@@ -280,6 +280,12 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 				p.ObserveHead(n, at)
 			}
 		}
+		// A fetch's answer behind the vote is still the block clock's
+		// evidence of the voter's lack, and the cache's poll its sight
+		// (spec §6.8); a replay is no answer of now.
+		if passed && !replay {
+			evm.ObserveBehind(in.nw, u, cur.Number, at, kind)
+		}
 		return passed
 	}
 	if !evm.CheckSourceHeader(in.nw, u, sh) {
