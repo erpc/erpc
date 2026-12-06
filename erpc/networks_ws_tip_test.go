@@ -1114,3 +1114,40 @@ func TestNetworkIntake_PushedMajorJumpChecksItsChainOnTheSameSocket(t *testing.T
 	assert.Zero(t, testutil.ToFloat64(telemetry.MetricChainTrackerSourceHeadsTotal.WithLabelValues("test_ws", nw.Label(), "ws-upstream", "gated_identity")),
 		"no push timed out its chain check")
 }
+
+// A lagging group's lane measures hash age from its own top vote (§19
+// P10): that age stands while the network moves on, so it sets no wake.
+// Set, the tracker woke at once on a voter near W, read the same age and
+// woke again: a spin with no vote to change.
+func TestNetworkIntake_LaneAgeThatStandsSetsNoWake(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	n, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "ext1", chainID: 123, latestBlock: 980},
+		{id: "ext2", chainID: 123, latestBlock: 980},
+		{id: "ext3", chainID: 123, latestBlock: 980},
+		{id: "int1", chainID: 123, latestBlock: 980},
+		{id: "int2", chainID: 123, latestBlock: 980},
+	})
+	climb := func(lo, hi int64, voters ...*upstream.Upstream) {
+		for b := lo; b <= hi; b++ {
+			for _, u := range voters {
+				voteHead(t, n, u, b)
+			}
+		}
+	}
+	climb(981, 985, ups...)
+	climb(986, 990, ups[0], ups[1], ups[2], ups[3])
+	time.Sleep(100 * time.Millisecond)
+	climb(991, 1000, ups[0], ups[1], ups[2])
+
+	w := n.chainTracker.W()
+	hv := n.EvmHashVoters("int*", w)
+	require.ElementsMatch(t, []string{"int1", "int2"}, hv.Hash, "the lane's voters stay hash voters")
+	assert.True(t, hv.Next.IsZero(), "lane ages stand: no wake, got one in %s", time.Until(hv.Next))
+	assert.NotZero(t, n.EvmHashVoters("", w).Next, "the network-wide ages run: a wake")
+}
