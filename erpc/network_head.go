@@ -1167,7 +1167,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 // toBlock (spec §6.4 range check), until u, whose counter is below need,
 // reaches need, at most W or until ctx ends, and reports whether it does.
 // need is toBlock, or toBlock plus u's latestBlockMinus margin: u serves
-// toBlock only once its head is that far past it. While toBlock is above
+// toBlock only once its head is that far past it. While need is above
 // the lane's Latest, the wait is the lane's read ahead (readAhead): the
 // clock's shared fetch brings it, and the wait fetches nothing of its own.
 // Once the block exists (the lane's Latest reaches toBlock), an untried
@@ -1190,8 +1190,8 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, toBlock, need int64) bool {
 	sel := selectorOf(req)
 	head := n.requestHead(ctx, req)
-	if toBlock > head.Latest {
-		n.readAhead(sel, toBlock)
+	if need > head.Latest {
+		n.readAhead(sel, need)
 	}
 	eu, _ := u.(common.EvmUpstream)
 	// An upstream with no head yet has nothing the lane's fetches would
