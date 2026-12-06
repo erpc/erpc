@@ -58,6 +58,9 @@ type laneVoter struct {
 	// polled: its full poll fetched just now (justAsked), so its turn is
 	// never due; else only the clock's fetches date its turn.
 	polled bool
+	// backoff: its head fetches back off this long from the lane's start
+	// (backingOff).
+	backoff time.Duration
 }
 
 // justAsked is a poller whose full poll fetched just now: no turn of it
@@ -66,12 +69,23 @@ type justAsked struct{ common.EvmStatePoller }
 
 func (justAsked) LatestAskAt() time.Time { return time.Now() }
 
+// backingOff is a poller whose head fetches back off until until.
+type backingOff struct {
+	common.EvmStatePoller
+	until time.Time
+}
+
+func (p backingOff) HeadBackingOff() bool { return time.Now().Before(p.until) }
+
 func newClockNet(t *testing.T, id string, voters ...laneVoter) *clockNet {
 	n := &clockNet{servedChain: newServedChain(t, id), rtt: map[string]time.Duration{}, trail: map[string]time.Duration{}, asks: map[string]int{}}
 	for _, v := range voters {
 		var p common.EvmStatePoller = common.NewFakeEvmStatePoller(0, 0)
 		if v.polled {
 			p = justAsked{p}
+		}
+		if v.backoff > 0 {
+			p = backingOff{p, time.Now().Add(v.backoff)}
 		}
 		u := common.NewFakeUpstream(v.id, common.WithEvmStatePoller(p))
 		u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(v.interval)}
@@ -310,6 +324,23 @@ func TestBlockClockColdStart(t *testing.T) {
 			}
 		})
 	}
+
+	// Every voter backs off at the start (spec §6.8 candidates): the cold
+	// clock lays no fire, so it looks again a block later and fetches once
+	// the backoff ends. Disarmed, nothing woke it until the next poll, 30
+	// s here, or a read 2 W after this one.
+	t.Run("voters backing off at the start", func(t *testing.T) {
+		n := newClockNet(t, "evm:clock-cold-backoff",
+			laneVoter{id: "node-a", interval: 30 * time.Second, rtt: 30 * time.Millisecond, backoff: 300 * time.Millisecond},
+			laneVoter{id: "node-b", interval: 30 * time.Second, rtt: 30 * time.Millisecond, backoff: 300 * time.Millisecond},
+		)
+		n.c.LatestRead(t.Context(), true)
+		assert.Eventually(t, func() bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			return n.asks["node-a"]+n.asks["node-b"] > 0
+		}, 2*time.Second, 10*time.Millisecond, "the clock fetches within 2 s of a read, once the backoff ends")
+	})
 }
 
 // edgeNet is a lane of one voter with 500 ms blocks whose head Asks wait
