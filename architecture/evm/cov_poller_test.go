@@ -1142,6 +1142,23 @@ func TestCovPoller_Ask(t *testing.T) {
 		require.NoError(t, next.Err)
 		assert.Equal(t, common.AskFetched, next.Outcome, "the next turn fetches")
 		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
+
+		// A fork Ask queued behind a read that then brings no block takes
+		// its own fetch, which stays the last: the read's end restores
+		// nothing over it.
+		end := p.ReadLatest(time.Now())
+		forked := make(chan common.HeadAnswer, 1)
+		go func() { forked <- p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle) }()
+		require.Eventually(t, func() bool {
+			p.headAsk.mu.Lock()
+			defer p.headAsk.mu.Unlock()
+			return p.headAsk.last != nil && p.headAsk.last.next != nil
+		}, 5*time.Second, time.Millisecond)
+		end(nil, false)
+		fork := <-forked
+		require.NoError(t, fork.Err)
+		assert.Equal(t, fork.At, p.LatestAskAt(), "the fork fetch is the last")
+		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"), "one fetch for the fork Ask")
 	})
 }
 

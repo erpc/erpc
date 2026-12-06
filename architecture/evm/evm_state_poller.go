@@ -756,8 +756,8 @@ func (e *EvmStatePoller) AskBackground(need common.HeadNeed, pace time.Duration,
 // errReadNoBlock ends a client read's head fetch that brought no block:
 // its waiters take no header, and no node failure counts, since a
 // client's timeout or a hedge's cancel is no evidence its node failed a
-// poll (spec §6.1). The fetch before it stays the last one, so no Ask
-// takes the read as evidence and skips its turn.
+// poll (spec §6.1). The fetch before it stays the last one (endFetch), so
+// no later Ask takes the read as evidence and skips its turn.
 var errReadNoBlock = errors.New("client read of latest brought no block")
 
 // ReadLatest is common.EvmStatePoller's: the read becomes the upstream's
@@ -788,13 +788,8 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 				var err error
 				if !answered {
 					err = errReadNoBlock
-					a.mu.Lock()
-					if a.last == f {
-						a.last = prev
-					}
-					a.mu.Unlock()
 				}
-				e.endFetch(f, header, answered, moved, err)
+				e.endFetch(f, prev, header, answered, moved, err)
 			}()
 		}
 		bound := e.pollSrc.Load()
@@ -1031,14 +1026,17 @@ var errPollerStopped = errors.New("evm state poller stopped")
 // fails f, so every waiter hears an outcome.
 func (e *EvmStatePoller) startFetch(f *headFetch) {
 	if !e.bg.Go(func() { e.runFetch(f) }) {
-		e.endFetch(f, nil, false, false, errPollerStopped)
+		e.endFetch(f, nil, nil, false, false, errPollerStopped)
 	}
 }
 
 // endFetch gives f's outcome to every waiter and starts the fork fetch
 // queued behind it. moved: the answer's head is above the head this
-// poller held as f was sent.
-func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answered, moved bool, err error) {
+// poller held as f was sent. prev is the fetch f followed, the last
+// again when f was a client read that brought no block and no fork fetch
+// queued behind it: under one lock, so no Ask starts a second fetch
+// beside the queued one.
+func (e *EvmStatePoller) endFetch(f, prev *headFetch, header common.EvmHeader, answered, moved bool, err error) {
 	idle := answered && !moved && e.headBenched()
 	a := &e.headAsk
 	a.mu.Lock()
@@ -1055,8 +1053,11 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 		}
 	}
 	next := f.next
-	if next != nil {
+	switch {
+	case next != nil:
 		next.sent, a.last, a.lastFork = time.Now(), next, next
+	case err == errReadNoBlock && a.last == f:
+		a.last = prev
 	}
 	// An intake bound while f was in flight saw no header (BindIntake).
 	src := e.pollSrc.Load()
@@ -1083,7 +1084,7 @@ func (e *EvmStatePoller) runFetch(f *headFetch) {
 			e.countHeadPanic("fetch", rec)
 			header, number, err = nil, 0, fmt.Errorf("head ask of upstream %s panicked: %v", e.upstream.Id(), rec)
 		}
-		e.endFetch(f, header, number > 0, number > held, err)
+		e.endFetch(f, nil, header, number > 0, number > held, err)
 	}()
 	ctx := e.appCtx
 	// A background Ask has no caller span: its fetch starts no root trace.
