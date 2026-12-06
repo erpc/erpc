@@ -35,11 +35,12 @@ type clockNet struct {
 	top   uint64
 	owed  *owedVote
 	asks  map[string]int // clock Asks per voter
-	// A timed chain's: block k is minted at t0 + k·mint; heads counts
-	// the view heads, sampled is the third, the block time's first
-	// sample, and came each block's first answer.
+	// A timed chain's: block k is minted at t0 + k·mint, none above halt
+	// once it is set; heads counts the view heads, sampled is the third,
+	// the block time's first sample, and came each block's first answer.
 	mint    time.Duration
 	t0      time.Time
+	halt    uint64
 	heads   int
 	sampled uint64
 	came    map[uint64]time.Time
@@ -169,6 +170,9 @@ func (n *clockNet) EvmAskHead(_ context.Context, id string, _ common.HeadNeed, _
 	if n.mint > 0 {
 		now := time.Now()
 		num := uint64(now.Sub(n.t0) / n.mint)
+		if n.halt > 0 {
+			num = min(num, n.halt)
+		}
 		for k := n.top + 1; k <= num; k++ {
 			n.came[k] = now
 			n.serve(k, testHash("c", k), testHeader(k, testHash("c", k), testHash("c", k-1)))
@@ -334,6 +338,72 @@ func TestBlockClockTarget(t *testing.T) {
 			assert.Zero(t, skips, "the held fetch skipped no probe")
 		})
 	}
+
+	// A halted chain under demand: no new target clears the fires sent,
+	// while tail rungs go at the turn rate, 4 a second here. Kept once
+	// answered, they grew without bound, each scanned at every batch.
+	t.Run("a halted chain keeps no answered fire", func(t *testing.T) {
+		n := newClockNet(t, "evm:clock-halt",
+			laneVoter{id: "node-a", interval: 30 * time.Second, rtt: 20 * time.Millisecond},
+			laneVoter{id: "node-b", interval: 30 * time.Second, rtt: 20 * time.Millisecond},
+		)
+		n.mintEvery(250 * time.Millisecond)
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 15*time.Second, 10*time.Millisecond)
+		asks := func() int {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			sum := 0
+			for _, k := range n.asks {
+				sum += k
+			}
+			return sum
+		}
+		n.mu.Lock()
+		n.halt = n.top
+		n.mu.Unlock()
+		before := asks()
+		var most, k int
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			n.c.MarkRead()
+			n.c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+				most, k = max(most, len(n.c.clock.sent)), n.c.clock.k
+			}})
+			n.c.Sync(t.Context())
+		}
+		assert.GreaterOrEqual(t, asks()-before, 8, "the clock fetches on through the halt")
+		assert.LessOrEqual(t, most, k+2, "fires kept at most")
+	})
+
+	// A slot chain's rungs (planArrival): node-b's rung sights the target a
+	// step before node-a's probe, but node-a is 130 ms further away, so its
+	// probe is sent 80 ms before node-b's rung. Laid in sight order, the
+	// clock held the probe for that rung: both went at once, node-a's 80 ms
+	// late.
+	t.Run("a slot chain's fires go in send order", func(t *testing.T) {
+		n := newClockNet(t, "evm:clock-arrival-order",
+			laneVoter{id: "node-a", interval: 2 * time.Second, rtt: 150 * time.Millisecond},
+			laneVoter{id: "node-b", interval: 2 * time.Second, rtt: 20 * time.Millisecond},
+		)
+		sk := time.Now().Add(time.Second)
+		var sent []string
+		n.c.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c := &n.c.clock
+			c.sampleRTT("node-a", 150*time.Millisecond)
+			c.sampleRTT("node-b", 20*time.Millisecond)
+			c.bound("node-b", 300*time.Millisecond, true)
+			cands := n.c.clockCandidates()
+			n.c.planArrival(cands, 2*time.Second, sk)
+			n.c.climb(cands, sk.Add(-150*time.Millisecond), 2*time.Second)
+			for _, f := range c.sent {
+				sent = append(sent, f.id+":"+f.kind)
+			}
+		}})
+		n.c.Sync(t.Context())
+		assert.Equal(t, []string{"node-a:probe"}, sent, "at node-a's send time its probe goes, alone")
+	})
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)

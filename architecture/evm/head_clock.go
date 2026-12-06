@@ -87,20 +87,22 @@ type headClock struct {
 	target  uint64
 	planned bool
 	// rungs are target's fires not sent yet, by send time; sent the ones
-	// sent; votes the due voters that take no rung (laggards), which may
-	// vote at target's sight. k is the ladder's rung count; sk its last
-	// rung's sight; tails the tail rungs added, tailsSent those sent;
-	// delta the rungs' spacing; misses the fires past the tail of a lane
-	// the ladder does not run, which double the delay up to W; lastDone
-	// when the last fire answered or was hedged. held are the due turns a
-	// cache-fed lane's sight holds until each voter likely holds the block
-	// (vote), by send time.
+	// sent and not answered yet (keep); votes the due voters that take no
+	// rung (laggards), which may vote at target's sight. k is the ladder's
+	// rung count; sk its last rung's sight; tails the tail rungs added,
+	// tailsSent those sent; tailAt the send times of target's first two
+	// tail fires (byFirstTail); delta the rungs' spacing; misses the fires
+	// past the tail of a lane the ladder does not run, which double the
+	// delay up to W; lastDone when the last fire answered or was hedged.
+	// held are the due turns a cache-fed lane's sight holds until each
+	// voter likely holds the block (vote), by send time.
 	rungs     []clockRung
 	sent      []*clockFire
 	votes     []string
 	held      []clockRung
 	k, tails  int
 	tailsSent int
+	tailAt    [2]time.Time
 	sk        time.Time
 	delta     time.Duration
 	misses    int
@@ -432,17 +434,15 @@ func (c *headClock) confirmed(number uint64, at, from time.Time, via HeaderKind,
 func (c *headClock) byFirstTail(from time.Time) bool {
 	// The first tail's own answer counts: its fetch is sent a few µs after
 	// the fire's time, so the bound is the next tail's send.
-	first := true
-	for _, f := range c.sent {
-		if f.kind != "retry" {
-			continue
-		}
-		if !first {
-			return from.Before(f.sent)
-		}
-		first = false
-	}
-	return true
+	return c.tailAt[1].IsZero() || from.Before(c.tailAt[1])
+}
+
+// keep adds fire f to the fires sent and drops those answered: on a
+// halted chain, with demand, no new target clears them while tail rungs
+// fire at the turn rate (a 0.25 s chain's hour kept 14,400), and each
+// batch scans them.
+func (c *headClock) keep(f *clockFire) {
+	c.sent = append(slices.DeleteFunc(c.sent, func(f *clockFire) bool { return f.done }), f)
 }
 
 // answered takes voter id's fetch sent at sent that answered number: a
@@ -983,7 +983,7 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	}
 	c.planned, c.ladder, c.kEarly, c.early, c.scheduled, c.arrival = true, false, false, false, true, false
 	c.rungs, c.sent, c.votes, c.aheadNull = nil, nil, nil, nil
-	c.k, c.tails, c.tailsSent, c.misses, c.lastDone = 1, 0, 0, 0, time.Time{}
+	c.k, c.tails, c.tailsSent, c.tailAt, c.misses, c.lastDone = 1, 0, 0, [2]time.Time{}, 0, time.Time{}
 	if slot, ok := c.arrivalSlot(bt); ok && pace == 0 && !c.pushFed() {
 		// A header's timestamp sets this plan: one more than a slot off this
 		// instance's clock (a skewed node, a slot long past) plans by the fit.
@@ -1069,9 +1069,13 @@ func (c *headClock) arrivalSlot(bt time.Duration) (time.Duration, bool) {
 // sight it at sk, aim after the target's slot timestamp: the due turns as
 // rungs a step (delta, max(2 RTT, bt/40)) apart, the voter likeliest to
 // hold it first (byScore) last, as the probe; with no turn due, that
-// voter's one probe. When every fire answers below the target, retries
-// follow a step apart, at most a block's worth of turns of them, within a
-// quarter block after sk (addTail), then at the lane's turn rate.
+// voter's one probe. The rungs go by send time: each is sent its voter's
+// round trip before its sight, so a later rung to a voter further away
+// may go before an earlier one, and climb, which fires from the first,
+// held it until the earlier one's time.
+// When every fire answers below the target, retries follow a step apart,
+// at most a block's worth of turns of them, within a quarter block after
+// sk (addTail), then at the lane's turn rate.
 func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk time.Time) {
 	c := &t.clock
 	c.arrival, c.ladder, c.sk, c.slotAt, c.predicted = true, true, sk, sk, sk
@@ -1097,6 +1101,7 @@ func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk 
 		c.rungs = append(c.rungs, r)
 		cand.poller.ClockTurn(r.at)
 	}
+	slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
 }
 
 // cachedProbe lays a cache-fed lane's fire for the target, predicted at
@@ -1378,7 +1383,14 @@ func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Ti
 	if r.kind == "retry" && !r.again {
 		c.tailsSent++
 	}
-	c.sent = append(c.sent, f)
+	switch {
+	case r.kind != "retry":
+	case c.tailAt[0].IsZero():
+		c.tailAt[0] = now
+	case c.tailAt[1].IsZero():
+		c.tailAt[1] = now
+	}
+	c.keep(f)
 }
 
 // edgeVoters are the voters an idle edge's fetch to first is sent beside:
@@ -1809,7 +1821,8 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 				}
 			}
 			c.votes = slices.DeleteFunc(append(c.votes, turns...), func(id string) bool { return id == c.provenBy })
-			c.rungs, c.sent, c.heldFor, c.scheduled = nil, append(c.sent, f), c.target, false
+			c.rungs, c.heldFor, c.scheduled = nil, c.target, false
+			c.keep(f)
 			return
 		}
 	}
@@ -1942,7 +1955,8 @@ func (t *ChainTracker) aheadProbe(cands []clockCandidate, now time.Time, bt time
 		}
 	}
 	c.votes = slices.DeleteFunc(append(c.votes, turns...), func(v string) bool { return v == id })
-	c.rungs, c.sent, c.aheadFor, c.sk, c.scheduled = nil, append(c.sent, f), c.target, now, false
+	c.rungs, c.aheadFor, c.sk, c.scheduled = nil, c.target, now, false
+	c.keep(f)
 	return time.Time{}
 }
 
