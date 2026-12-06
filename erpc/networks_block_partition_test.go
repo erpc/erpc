@@ -403,3 +403,54 @@ func TestNetwork_TipGetBlockOrdersByPollAgeCreditedHead(t *testing.T) {
 		assert.Equal(t, "slow", e.first(e.head), "still demoted once benched")
 	})
 }
+
+// A read that names no block (a receipt by transaction hash) and misses
+// retries the upstreams whose head reaches Latest first: in routing order,
+// a tip receipt walked every node behind the tip before the one at it.
+func TestNetwork_BlocklessMissRetriesByHead(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := map[string]*atomic.Int64{}
+	for id, result := range map[string]string{
+		"rc-first":  "null",
+		"rc-behind": "null",
+		"rc-tip":    `{"transactionHash":"0xabc","blockNumber":"0x64","status":"0x1"}`,
+	} {
+		calls[id] = &atomic.Int64{}
+		n, host := calls[id], id+".localhost"
+		gockWhole("http://"+id+".localhost", func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), "eth_getTransactionReceipt") {
+						return false
+					}
+					n.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
+		})
+	}
+	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "rc-first", chainID: 123, latestBlock: 100},
+		{id: "rc-behind", chainID: 123, latestBlock: 95},
+		{id: "rc-tip", chainID: 123, latestBlock: 100},
+	})
+	network.PinUpstreamOrderForTest("rc-first", "rc-behind", "rc-tip")
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0xabc"]}`))
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0xabc")
+	assert.Equal(t, int64(1), calls["rc-first"].Load(), "the routed first pick")
+	assert.Equal(t, int64(1), calls["rc-tip"].Load(), "the retry asks the upstream at Latest")
+	assert.Zero(t, calls["rc-behind"].Load(), "an upstream behind Latest is asked after it")
+}

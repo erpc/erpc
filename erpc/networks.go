@@ -3348,6 +3348,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// The fallback escape below swaps in its own picker, leaving the
 		// request's routed list untouched for later retries.
 		nextUpstream := effectiveReq.NextUpstream
+		// headOrdered: a miss of a read naming no block put this leg's
+		// picks in head order (headFirst).
+		headOrdered := false
 		// gas orders this leg's picks of an eth_call that names its gas.
 		gas := callGasFit(execSpanCtx, effectiveReq)
 		// An empty result is a miss (rather than a legitimate answer, like a
@@ -3649,6 +3652,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 						finalEmpty = true
 					}
+				}
+				// A read naming no block that missed retries head first,
+				// once per leg: in routing order, a tip receipt by hash
+				// asked every node behind the tip before the one at it.
+				if missing && !headOrdered && !oneUpstreamOnly && !refusal.AboveFirm() && requestBlockNumber(loopCtx, effectiveReq) <= 0 {
+					headOrdered = true
+					nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, 0)
 				}
 
 				// Return immediately when the result is usable:
@@ -5158,9 +5168,10 @@ func isFallbackTier(u common.Upstream) bool {
 // not yet attempted that NextUpstream may still select, ordered by their
 // heads as they are now, those holding bn first, with no I/O; for a Held
 // block, by when each most likely holds it, after waiting for the first
-// (awaitHolder). Upstreams short of an eth_call's gas go last either way
-// (gasShortLast). Upstreams the policy did not route stay the fallback
-// escape's.
+// (awaitHolder). A read that names no block (bn 0) orders by the request
+// Head's Latest: a receipt by hash is most likely on a node at the tip.
+// Upstreams short of an eth_call's gas go last either way (gasShortLast).
+// Upstreams the policy did not route stay the fallback escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
 	for _, u := range req.Upstreams() {
@@ -5171,7 +5182,11 @@ func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, 
 	if r := req.HeadRefusal(); r != nil && r.Held {
 		rest = n.awaitHolder(ctx, req, rest, bn, true)
 	} else {
-		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(n.requestHead(ctx, req)), nil))
+		head := n.requestHead(ctx, req)
+		if bn <= 0 {
+			bn = head.Latest
+		}
+		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(head), nil))
 	}
 	return func() (common.Upstream, error) {
 		for len(rest) > 0 {
