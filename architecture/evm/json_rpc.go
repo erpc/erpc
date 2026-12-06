@@ -107,9 +107,12 @@ func NamesFinalizedTag(ctx context.Context, nrq *common.NormalizedRequest) bool 
 
 // ReadsLatest reports whether nrq reads its lane's latest (spec §6.8
 // demand): eth_blockNumber, or erigon_blockNumber on the latest axis,
-// answered from the Head; or any request whose "latest" tag, or absent
-// selector, is interpolated to the Head. A tag that reaches upstreams as
-// is reads no Head. number: a head number, which never waits at the idle
+// answered from the Head; or any request NormalizeHttpJsonRpc
+// interpolates a selector of to the Head: a "latest" tag or EIP-1898 leaf
+// at any ReqRef, beside a number or another tag too, or an absent selector
+// that means "latest". A tag that reaches upstreams as is reads no Head.
+// It reads the params as the client sent them: the Head is taken before
+// interpolation. number: a head number, which never waits at the idle
 // edge (spec §7).
 func ReadsLatest(ctx context.Context, network common.Network, nrq *common.NormalizedRequest) (reads, number bool) {
 	method, err := nrq.Method()
@@ -122,7 +125,30 @@ func ReadsLatest(ctx context.Context, network common.Network, nrq *common.Normal
 		finalized, ok := headNumberAxis(ctx, nrq)
 		return ok && !finalized && d != nil && d.EnforceHighestBlock, true
 	}
-	return !(d != nil && d.SkipInterpolation) && RequestBlockTag(ctx, nrq) == "latest" && !keepsLatestTag(common.ResolveMethodConfig(method, network)), false
+	if d != nil && d.SkipInterpolation {
+		return false, false
+	}
+	cfg := common.ResolveMethodConfig(method, network)
+	if cfg == nil || len(cfg.ReqRefs) == 0 || keepsLatestTag(cfg) {
+		return false, false
+	}
+	jrq, err := nrq.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return false, false
+	}
+	jrq.RLock()
+	defer jrq.RUnlock()
+	if hasAbsentSelector(method, jrq.Params) {
+		return true, false
+	}
+	for _, ref := range cfg.ReqRefs {
+		if v, err := jrq.PeekByPath(ref...); err == nil {
+			if _, ok := selectsLatest(v); ok {
+				return true, false
+			}
+		}
+	}
+	return false, false
 }
 
 func namesFinalized(v interface{}) bool {
