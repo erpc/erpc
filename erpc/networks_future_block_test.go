@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -964,6 +965,84 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(1), "%s asked at most once", id)
 	}
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
+}
+
+// A band sweep under a use-upstream selector sweeps only the upstreams the
+// selector routes to: once both have missed, it waits for the one that
+// shows the block, never failing on an upstream the request may not use
+// (spec §6.4 band sweep).
+func TestForward_BandBlock_SweepKeepsToTheSelector(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := map[string]*atomic.Int64{"fa1": {}, "fa2": {}, "nb1": {}}
+	// fa2 lacks 101 when first asked; 300 ms after it answered null, well
+	// after the sweep took its miss, its poll reaches 101 and it holds it.
+	var fa2Holds atomic.Bool
+	var reach sync.Once
+	held := polledHead(t, "a", 101)
+	var tip *Network
+	var reachTimer *time.Timer
+	t.Cleanup(func() {
+		if reachTimer != nil {
+			reachTimer.Stop()
+		}
+	})
+	for id := range calls {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockTransactionCountByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					calls[id].Add(1)
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					result := "null"
+					switch {
+					case id == "nb1" || id == "fa2" && fa2Holds.Load():
+						result = `"0x7"`
+					case id == "fa2":
+						reach.Do(func() {
+							reachTimer = time.AfterFunc(300*time.Millisecond, func() {
+								fa2Holds.Store(true)
+								tip.intake.Observe(evm.Observation{Upstream: "fa2", Header: held, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+							})
+						})
+					}
+					body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// fa1 reports 101 but lacks it: 101 is in the band (Latest 100).
+	tip, _ = setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "fa1", chainID: 123, latestBlock: 101},
+		{id: "fa2", chainID: 123, latestBlock: 100},
+		{id: "nb1", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, tip)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockTransactionCountByNumber","params":["0x65"]}`))
+	req.SetDirectives(&common.RequestDirectives{UseUpstream: "fa*"})
+	resp, err := tip.Forward(ctx, req)
+	require.NoError(t, err)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x7"`, string(jrr.GetResultBytes()), "fa2 shows the block: the sweep waits for it")
+	assert.Zero(t, calls["nb1"].Load(), "nb1 is outside the selector")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one
