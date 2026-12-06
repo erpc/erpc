@@ -270,7 +270,9 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	if params.toBlock != nil {
 		toRef = *params.toBlock
 	}
-
+	if fromRef == "latest" || toRef == "latest" {
+		qe.network.readLatest(ctx)
+	}
 	h := common.EvmHeadOf(qe.network, ctx, nil)
 	resolved := make(map[string]uint64, 2)
 	resolve := func(key, ref string) (uint64, error) {
