@@ -238,17 +238,11 @@ func (in *networkIntake) w() time.Duration {
 // replay never moves a vote back. A fork poll's answer moves the vote
 // whatever the path says: it is the node's head now. passed: sh passed
 // checks 1 and 2, so a tracker may hold it; a header behind the vote,
-// which never votes, is checked too when it is not the vote itself. No
-// header of an upstream cordoned for another chain's identity passes, a
-// held one or one behind its vote included.
+// which never votes, is checked too when it is not the vote itself.
 func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm.HeaderKind, replay bool, at time.Time) (passed bool) {
 	cur := sh.Cursor()
 	u := in.upstream(upstreamId)
 	if u == nil {
-		return false
-	}
-	if chainIdCordoned(u) {
-		in.count(upstreamId, "gated_identity")
 		return false
 	}
 	stream, fresh := kind == evm.HeaderStreamed && !replay, kind == evm.HeaderForkPolled
@@ -258,20 +252,6 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 	behind := current || !fresh && !path.moves(sh)
 	in.mu.Unlock()
 	if behind {
-		passed = current || evm.CheckSourceHeader(in.nw, u, sh)
-		// A header at the counter's height is evidence of the node's head
-		// when it was taken, so it dates the report (spec §6.4 ceiling); on
-		// a halted chain no newer header would. One below the counter never
-		// does (§6.8), nor a held header at it: the node holds that block,
-		// its head may be above it, and a re-dated report lowered the reach.
-		// One far below faces the chain-identity check: a cross-wired
-		// endpoint's lower chain is behind every path whose vote is newer.
-		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
-			if n := int64(cur.Number); (n > p.LatestBlock() || kind != evm.HeaderHeld) && !p.ObserveHead(n, at) {
-				in.count(upstreamId, "gated_identity")
-				return false
-			}
-		}
 		// After a reconnect the first header is the current vote; on a
 		// halted chain no newer one comes, so it renews the vote.
 		if mt := in.nw.metricsTracker; current && mt != nil && mt.RenewHashVote(u) {
@@ -283,6 +263,17 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 			in.noteStream(upstreamId, int64(cur.Number))
 		}
 		in.count(upstreamId, "duplicate")
+		passed = current || evm.CheckSourceHeader(in.nw, u, sh)
+		// A header at the counter's height is evidence of the node's head
+		// when it was taken, so it dates the report (spec §6.4 ceiling); on
+		// a halted chain no newer header would. One below the counter never
+		// does (§6.8), nor a held header at it: the node holds that block,
+		// its head may be above it, and a re-dated report lowered the reach.
+		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
+			if n, c := int64(cur.Number), p.LatestBlock(); n > c || n == c && kind != evm.HeaderHeld {
+				p.ObserveHead(n, at)
+			}
+		}
 		// A fetch's answer behind the vote is still the block clock's
 		// evidence of the voter's lack, and the cache's poll its sight
 		// (spec §6.8); a replay is no answer of now.
