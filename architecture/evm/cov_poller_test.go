@@ -1134,6 +1134,8 @@ type covPollerIntake struct {
 	mu             sync.Mutex
 	header         SourceHeader
 	malformed      error
+	// refuse: intake drops every header, as for a cordoned upstream.
+	refuse bool
 }
 
 func (i *covPollerIntake) Observe(o Observation) bool {
@@ -1141,7 +1143,7 @@ func (i *covPollerIntake) Observe(o Observation) bool {
 	i.mu.Lock()
 	i.header, i.malformed = o.Header, o.Malformed
 	i.mu.Unlock()
-	return true
+	return !i.refuse
 }
 func (i *covPollerIntake) PollFailed(string, time.Time)         { i.failed.Add(1) }
 func (i *covPollerIntake) PolledFinalized(string, SourceHeader) {}
@@ -1210,7 +1212,16 @@ func TestCovPoller_LargeRollbackIsReportedToTracker(t *testing.T) {
 	p.RewindLatestBlock(2_950)
 	assert.Equal(t, int64(2_950), p.LatestBlock())
 	assert.Equal(t, float64(7_000), promUtil.ToFloat64(latestGauge), "a rewind records no large rollback")
-	assert.Equal(t, float64(2_950), promUtil.ToFloat64(telemetry.MetricUpstreamLatestBlockNumber.WithLabelValues("test", up.VendorName(), up.NetworkLabel(), up.Id())))
+	latest := telemetry.MetricUpstreamLatestBlockNumber.WithLabelValues("test", up.VendorName(), up.NetworkLabel(), up.Id())
+	assert.Equal(t, float64(2_950), promUtil.ToFloat64(latest))
+
+	// A header intake refused (a cordoned upstream's, another chain's) is
+	// no report of the upstream's head: block 1, far below, lowers nothing.
+	p.BindIntake(&covPollerIntake{refuse: true})
+	a := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskRefusal)
+	require.NoError(t, a.Err)
+	require.Nil(t, a.Header, "intake refused the header")
+	assert.Equal(t, float64(2_950), promUtil.ToFloat64(latest), "the tracker keeps the upstream's head")
 }
 
 func TestCovPoller_SetNetworkConfig(t *testing.T) {
