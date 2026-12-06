@@ -801,17 +801,29 @@ func (t *ChainTracker) endFresh() {
 	}
 }
 
-// fire sends the loop's fetch of kind to voter id: a hash Ask after now,
-// so only the voter's fetch in flight meets it, never one already
-// answered. A health poll's answer up to 0.7 bt old met a fresh read's
-// fetch, which served the block before the idle spell; a tick's took a
-// token for no new evidence (review round 6); a proof's met evidence from
-// before the proof came, which predates the block (P23-band: 0.75 proofs
-// a block, all joined). Each spends a token of the budget (spend).
+// fire sends the loop's fetch of kind to voter id: a hash Ask that the
+// voter's fetch in flight meets, or its answer sent after a floor. A
+// tick's floor is the top sight and the voter's last answer taken, so a
+// tick joins only evidence the lane has not taken: a floor of now barred
+// those joins, and P20-asym-slow's ticks fetched 0.05-0.12 a block more
+// (2.47 a block); a floor without the last answer took one already in,
+// a token for no new evidence (review round 6). A fresh read's and a
+// proof's floor is now: a health poll's answer up to 0.7 bt old met a
+// fresh read's fetch, which served the block before the idle spell; a
+// proof's met evidence from before the proof came, which predates the
+// block (P23-band: 0.75 proofs a block, all joined). Each spends a token
+// of the budget (spend).
 func (t *ChainTracker) fire(id string, now time.Time, kind string) *fetchAsk {
 	c := &t.fetcher
 	f := &fetchAsk{id: id, sent: now, top: c.top(), kind: kind}
-	if !t.askHead(id, common.HeadNeedHash, 0, now, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
+	after := now
+	if kind == "tick" {
+		after = c.topAt()
+		if v := c.ups[id]; v != nil && v.askedAt.After(after) {
+			after = v.askedAt
+		}
+	}
+	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskFetcher, func(a common.HeadAnswer) { t.fetchAnswered(f, a) }) {
 		return nil
 	}
 	c.voter(id).out = f

@@ -1065,7 +1065,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			require.Equal(t, time.Second/fetchBudget, f.budgetWait(now, time.Second))
 			assert.Zero(t, f.budgetWait(now.Add(100*time.Millisecond), 100*time.Millisecond), "the block time fell to 100 ms: a block on, 2 tokens (review round 6: the debt of the 1 s block time froze the loop 1.75 s)")
 		}},
-		{"a fetch of the loop takes no answer already in", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"a fresh read's fetch takes no answer already in; a tick's takes one sent after the top sight and the voter's last answer", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			net := c.network.(*fetchNet)
 			c.latestReadAt.Store(0)
 			fr := &freshRead{done: make(chan struct{}), from: 10}
@@ -1074,10 +1074,39 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			start := time.Now()
 			c.runFetcher()
 			require.NotEmpty(t, fr.asks)
+			afterOf := func(id string) (after time.Time) {
+				require.Eventually(t, func() (ok bool) { after, ok = net.after(id); return }, time.Second, time.Millisecond)
+				return after
+			}
 			for _, a := range fr.asks {
-				var after time.Time
-				require.Eventually(t, func() (ok bool) { after, ok = net.after(a.id); return }, time.Second, time.Millisecond)
-				assert.False(t, after.Before(start), "%s: a health poll's answer 7.5 s old met the fresh read's fetch, which served the block before the idle spell (review round 6)", a.id)
+				assert.False(t, afterOf(a.id).Before(start), "%s: a health poll's answer 7.5 s old met the fresh read's fetch, which served the block before the idle spell (review round 6)", a.id)
+			}
+			c.endFresh()
+			c.latestReadAt.Store(time.Now().UnixNano())
+			top := f.topAt()
+			f.voter("b").askedAt = top.Add(200 * time.Millisecond)
+			f.voter("c").askedAt = top.Add(-200 * time.Millisecond)
+			net.mu.Lock()
+			clear(net.afters)
+			net.mu.Unlock()
+			ticked := map[string]bool{}
+			for range 4 {
+				for _, v := range f.ups {
+					v.out = nil
+				}
+				f.nextAt, f.tokensAt = time.Time{}, time.Time{}
+				c.runFetcher()
+				for _, id := range out(f) {
+					ticked[strings.TrimSuffix(id, ":tick")] = true
+				}
+			}
+			require.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": true}, ticked)
+			for id := range ticked {
+				want := top
+				if at := f.ups[id].askedAt; at.After(want) {
+					want = at
+				}
+				assert.True(t, afterOf(id).Equal(want), "%s: a tick takes an answer sent after the top sight and the voter's last answer taken (after now, P20-asym-slow fetched 2.47 a block)", id)
 			}
 		}},
 		{"after an idle spell longer than the window's blocks, the chain's head is a sight and the fresh read's number", func(t *testing.T, c *ChainTracker, f *headFetcher) {
