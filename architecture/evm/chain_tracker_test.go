@@ -1437,8 +1437,10 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 // makes: the decided round's key no longer stands there, so its
 // non-voters' answers back none of them. Counted on the pins it left,
 // they backed the new pins below the fork, and a Head they lifted over a
-// dispute stayed by rule 5's ratchet. A move that panics while it counts
-// leaves the pins and the spine under them as they were.
+// dispute stayed by rule 5's ratchet. The view is counted after the move
+// evicted what left the window: a round whose answers or key it evicts
+// decides and backs nothing. A move whose publish panics is published by
+// the next send.
 func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	x := testHeader(11, testHash("aa", 11), testHash("0", 10))
 	net := newSettleNetwork(t, HashVoters{Voters: []string{"a", "b"}, Hash: []string{"a", "b"}, Need: 2, Others: []string{"c", "d", "e"},
@@ -1459,69 +1461,66 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	c.Observe("c", testHeader(12, testHash("aa", 12), testHash("aa", 11)), false)
 	c.Sync(context.Background())
 
-	var aa12, bb [32]byte
-	require.True(t, decodeHex32(testHash("aa", 12), &aa12))
-	require.True(t, decodeHex32(testHash("bb", 11), &bb))
+	held := func(tag string, n uint64) *node {
+		var k [32]byte
+		require.True(t, decodeHex32(testHash(tag, n), &k))
+		return c.nodes[k]
+	}
 	var answers int
-	var recovered, roundRecovered any
-	var before, after []*node
-	var spineTop *node
+	var recovered any
+	var republished bool
 	var backs []pinBack
-	var round, evicted *settleState
-	var roundKey string
+	var evicted *settleState
+	var doomedHead *chainHeader
 	onTracker(c, func() {
+		decided := c.settle
 		answers = len(c.decidedAnswers(c.baseVotes()))
-		// The move to 12aa counts the decided round's answers, which
-		// follows the spine to 12aa; a need of 5 has it read the
-		// network's config for 11aa's proof after that, which panics.
-		before = slices.Clone(c.pins)
+		aa11, aa12, bb11 := held("aa", 11), held("aa", 12), held("bb", 11)
+
+		// The move to 11bb counts a's and b's votes only.
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), bb11))
+		backs = c.state.Load().backing.backs
+
+		// A move to 12aa whose publish panics (a need of 5 reads the
+		// network's config for a proof, which panics) is published by
+		// the next send.
 		need := c.voters.Need
 		c.voters.Need, c.network = 5, configPanics{net}
 		func() {
 			defer func() { recovered = recover() }()
-			c.apply(append(slices.Clone(before), c.nodes[aa12]), nil)
+			c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), aa11, aa12))
 		}()
-		after = slices.Clone(c.pins)
-		sp := c.spine.nodes()
-		spineTop = sp[len(sp)-1]
-
-		// A re-check of 11aa whose answer, 12aa, moves the pins there
-		// ends in that move, which panics: the round stays undecided.
-		decided := c.settle
-		round = &settleState{key: keyOf(c.pins[len(c.pins)-1], nil), reason: settleRecheck, inflight: true, asked: 1,
-			answers: map[string]*node{"c": c.nodes[aa12]}}
-		roundKey = round.key.name
-		c.settle = round
-		func() {
-			defer func() { roundRecovered = recover() }()
-			c.endSettle(round)
-		}()
-		c.voters.Need, c.network, c.settle = need, net, decided
-
-		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), c.nodes[bb]), nil)
-		backs = c.state.Load().backing.backs
+		c.voters.Need, c.network = need, net
+		c.gateSend()
+		republished = c.state.Load().shows(c.pins) && c.head() == aa12.h
 
 		// Both voters on 11bb: a re-check whose one answer, block 2, the
 		// move it ends in evicts (a window of 3 leaves only the blocks
-		// from 8) has no answer: it is not decided.
-		var two [32]byte
-		decodeHex32(testHash("0", 2), &two)
+		// from 9) has no answer: it is not decided.
 		evicted = &settleState{key: keyOf(nil, nil), reason: settleRecheck, inflight: true, asked: 1,
-			answers: map[string]*node{"c": c.nodes[two]}}
-		c.votes["a"] = c.nodes[bb]
+			answers: map[string]*node{"c": held("0", 2)}}
+		c.votes["a"], c.votes["b"] = bb11, bb11
 		c.settle, c.window = evicted, 3
 		c.endSettle(evicted)
+
+		// A decided tie of 11aa and 11bb with no pinned side, whose
+		// answers back 12aa: a window of 0 evicts both sides and both
+		// votes, so the move to 12aa counts no answer and no Head.
+		c.votes["a"] = aa11
+		c.settle = &settleState{decided: true, key: keyOf(nil, []*node{aa11, bb11}), head: aa12,
+			answers: map[string]*node{"c": aa12, "d": aa12, "e": aa12}}
+		c.window = 0
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), aa11, aa12))
+		c.gateSend()
+		doomedHead = c.state.Load().viewHead()
 		c.settle, c.window = decided, 32
 	})
 	require.Equal(t, 3, answers, "the decided answers back 11aa")
-	require.Equal(t, "proof", recovered, "the move panicked while it counted")
-	assert.Equal(t, before, after, "the panicked move left the pins")
-	assert.Equal(t, before[len(before)-1], spineTop, "and the spine under them")
-	require.Equal(t, "proof", roundRecovered, "the round's move panicked")
-	assert.False(t, round.decided, "the round whose move panicked is not decided")
-	assert.Equal(t, roundKey, round.key.name, "and keeps its key")
 	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
+	require.Equal(t, "proof", recovered, "the move's publish panicked")
+	assert.True(t, republished, "the next send publishes the moved pins")
 	assert.False(t, evicted.decided, "a round whose answers the move evicted is not decided")
+	assert.Nil(t, doomedHead, "the evicted tie backs no Head")
 }
 
 // configPanics is settleNetwork whose config read panics inside a header

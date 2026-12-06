@@ -884,54 +884,42 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 // count, and the path came from votes alone. A round whose every Ask was
 // refused or backed off is deferred. A tie, or no answer, allows the next
 // round over its key after the targets' Ask backoff. The pins move before
-// the waiters hear the outcome, so they read the pins it left. A round
-// with answers is decided on the pins it made before the move counts its
-// view: its answers count there, so the losing vote never disputes the
-// block it chose and the move publishes that block at once. An answer the
-// move evicts is no answer: with none left the decision is undone.
+// the waiters hear the outcome, so they read the pins it left. The round
+// is decided on the pins it moved, after the move evicted what left the
+// window, and before their view is published: its answers count there, so
+// the losing vote never disputes the block it chose.
 func (t *ChainTracker) endSettle(s *settleState) {
 	s.inflight = false
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
-	answered := func() (n int) {
-		for _, a := range s.answers {
-			if t.alive(a) && !t.walking(a) {
-				n++
-			}
-		}
-		return n
+	var mv *move
+	if path != nil {
+		mv = t.movePins(path)
 	}
-	var onPins func() func()
-	key, head := s.key, s.head
-	undo := func() { s.decided, s.key, s.head = false, key, head }
-	if stands && len(tie) == 0 && answered() > 0 {
+	answered := 0
+	for _, a := range s.answers {
+		if t.alive(a) && !t.walking(a) {
+			answered++
+		}
+	}
+	if stands && answered > 0 && len(tie) == 0 {
 		// The decision is the key now: the block it pinned is its pinned
 		// side, so its answers count while that stands.
-		onPins = func() func() {
-			s.decided, s.key = true, t.rekey(s.key)
-			if len(t.pins) > 0 {
-				s.head = t.pins[len(t.pins)-1]
-			}
-			return undo
+		s.decided, s.key = true, t.rekey(s.key)
+		if len(t.pins) > 0 {
+			s.head = t.pins[len(t.pins)-1]
 		}
 	}
-	switch {
-	case path != nil:
-		t.apply(path, onPins)
-	case onPins != nil:
-		onPins()
-	}
-	answers := answered()
-	if answers == 0 {
-		undo()
+	if mv != nil {
+		t.publish(mv)
 	}
 	switch {
 	case !stands:
 		t.undecided(s, settleMoved)
-	case answers == 0 && s.asked > 0 && s.deferred == s.asked:
+	case answered == 0 && s.asked > 0 && s.deferred == s.asked:
 		t.undecided(s, settleDeferred)
-	case answers == 0:
+	case answered == 0:
 		t.undecided(s, settleUnanswered)
 	case len(tie) > 0:
 		t.undecided(s, settleTied)
