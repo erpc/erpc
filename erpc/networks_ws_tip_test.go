@@ -716,6 +716,35 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	eventuallyPinned(t, network, 1002, "the next heads of the right chain vote after the lift")
 }
 
+// An endpoint cross-wired to a lower chain answers headers older than its
+// vote, so intake reads them as behind the vote, not as a move. Far below
+// its counter, such a header still faces the chain-identity check: it does
+// not pass, so it seeds no cache entry, and the mismatch cordons the
+// upstream.
+func TestNetworkIntake_BehindHeaderFarBelowCounterChecksChainId(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	network, u := setupWsTipNetwork(t, ctx, "rpc7", "http://rpc7.localhost")
+	u.EvmStatePoller().SuggestLatestBlock(5000, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc7", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+	eventuallyPinned(t, network, 5000, "the source pins 5000")
+
+	util.ResetGock()
+	gock.New("http://rpc7.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `eth_chainId`) }).
+		Reply(200).JSON([]byte(`{"result":"0x1"}`))
+
+	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc7", Header: polledHead(t, "c", 100), Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()}),
+		"a header far below the counter does not pass before its check")
+	require.Eventually(t, func() bool {
+		return u.EvmStatePoller().(interface{ ChainIdCordoned() bool }).ChainIdCordoned()
+	}, 2*time.Second, 10*time.Millisecond, "the lower chain's header cordons its endpoint")
+	assert.Equal(t, int64(5000), u.EvmStatePoller().LatestBlock())
+}
+
 // An indexer backfills blocks through the tracker while a source votes:
 // 2,046 client answers, as many as the mailbox lets queue ahead of a vote
 // (1,023 in the batch the tracker took, 1,023 queued), stand before the

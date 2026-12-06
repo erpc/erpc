@@ -38,6 +38,7 @@ type suggestGateUpstream struct {
 	mu       sync.Mutex
 	chainId  string
 	chainErr error
+	checks   int // eth_chainId calls
 }
 
 func newSuggestGateUpstream(configuredChainId int64, detected string, detectErr error) *suggestGateUpstream {
@@ -98,7 +99,14 @@ func (u *suggestGateUpstream) CordonClass(method, reason string, class common.Co
 func (u *suggestGateUpstream) EvmGetChainId(context.Context) (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.checks++
 	return u.chainId, u.chainErr
+}
+
+func (u *suggestGateUpstream) chainIdChecks() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.checks
 }
 func (u *suggestGateUpstream) EvmIsBlockFinalized(context.Context, int64, bool) (bool, error) {
 	return false, nil
@@ -178,9 +186,12 @@ func TestSuggestLatestBlock_MajorJumpChainIdMismatchDroppedAndCordoned(t *testin
 }
 
 // An endpoint cross-wired to a chain lower than its own reports heads far
-// below its counter: the move down is checked too. The mismatch cordons it,
-// and its next header, even one just below the counter, is not accepted. On
-// the right chain a major move down passes and leaves the counter.
+// below its counter: the drop is checked too, off the caller's goroutine,
+// which may be the socket reader that must deliver the check's answer. The
+// mismatch cordons it, and its next header, even one just below the
+// counter, is not accepted. On the right chain the drop's first header
+// waits for the one check, then the headers near it pass with no other
+// check, and the counter stays.
 func TestObserveHead_MajorDropChainIdMismatchRejectedAndCordoned(t *testing.T) {
 	up := newSuggestGateUpstream(123, "999", nil)
 	p := newGateTestPoller(t, up)
@@ -188,14 +199,20 @@ func TestObserveHead_MajorDropChainIdMismatchRejectedAndCordoned(t *testing.T) {
 	require.Equal(t, int64(5_000_000), p.LatestBlock())
 
 	assert.False(t, p.ObserveHead(1000, time.Now()), "a header from a lower chain is not accepted")
-	assert.True(t, up.isCordoned(), "a proven cross-wired endpoint must be cordoned")
+	require.Eventually(t, up.isCordoned, 2*time.Second, 10*time.Millisecond, "a proven cross-wired endpoint must be cordoned")
 	assert.False(t, p.ObserveHead(4_999_999, time.Now()), "a cordoned endpoint's header below its counter is not accepted")
 	assert.Equal(t, int64(5_000_000), p.LatestBlock())
 
 	same := newSuggestGateUpstream(123, "123", nil)
 	q := newGateTestPoller(t, same)
 	q.SuggestLatestBlock(5_000_000, time.Now())
-	assert.True(t, q.ObserveHead(1000, time.Now()), "a checked move down on the right chain passes")
+	assert.False(t, q.ObserveHead(1000, time.Now()), "a drop's first header waits for its check")
+	require.Eventually(t, func() bool { return q.ObserveHead(1001, time.Now()) }, 2*time.Second, 10*time.Millisecond,
+		"once the drop's check passed, the headers near it pass")
+	for n := int64(1002); n <= 1010; n++ {
+		assert.True(t, q.ObserveHead(n, time.Now()))
+	}
+	assert.Equal(t, 1, same.chainIdChecks(), "one eth_chainId per drop, not per header")
 	assert.False(t, same.isCordoned())
 	assert.Equal(t, int64(5_000_000), q.LatestBlock(), "a move down never lowers the counter")
 }
