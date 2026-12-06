@@ -265,6 +265,43 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 10, "the voter that does not trail takes them: %v", got)
 		assert.LessOrEqual(t, n.early(), 2.0, "early answers stop with the trailing target: %v", got)
 	})
+
+	// A voter's answers behind its vote, by its polls, client reads or the
+	// clock's own fetches, bound only its lack, one bound per sight (spec
+	// §6.3): a fetch both intake and the clock take counts once, replicas
+	// one block apart evict no hold, and lacks alone measure no voter.
+	t.Run("answers behind the vote bound one lack per sight", func(t *testing.T) {
+		var c headClock
+		c.reset()
+		t0 := time.Now()
+		c.saw(1001, t0, t0, HeaderStreamed, 0, 0)
+		c.answered("b", 1001, t0.Add(10*time.Millisecond))
+		c.saw(1002, t0.Add(time.Second), t0.Add(time.Second), HeaderStreamed, 0, 0)
+		c.saw(1003, t0.Add(2*time.Second), t0.Add(2*time.Second), HeaderStreamed, 0, 0)
+		held := func() (n int) {
+			for _, b := range c.ups["b"].bounds {
+				if b.held {
+					n++
+				}
+			}
+			return n
+		}
+
+		sent := t0.Add(2400 * time.Millisecond)
+		c.lacked("b", 1002, sent)
+		c.answered("b", 1002, sent)
+		assert.Equal(t, 1, held(), "a clock fetch behind the vote adds no hold: %v", c.ups["b"].bounds)
+
+		for i := range 8 {
+			c.lacked("b", 1001+uint64(i%2), sent.Add(time.Duration(i+1)*10*time.Millisecond))
+		}
+		_, ok := c.ups["b"].holdAfter()
+		assert.True(t, ok, "repeat lacks evict no hold: %v", c.ups["b"].bounds)
+		assert.LessOrEqual(t, len(c.ups["b"].bounds), 3, "one lack per sight: %v", c.ups["b"].bounds)
+
+		c.lacked("c", 1001, sent)
+		assert.Equal(t, time.Duration(-1), c.bestScore([]clockCandidate{{id: "c"}}), "a voter with lacks alone is not measured")
+	})
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)
