@@ -480,37 +480,39 @@ const aimSights = 4
 // brought, or a probe skipped for the budget, has no edge and moves
 // nothing: with the top sight's edge alone, those blocks went unaimed,
 // and P20-asym-slow's sights came 0.2 s later and its polls fetched 0.2 a
-// block more. A later sight evidenced before an edge's projected aim (a
-// probe found its block) shows that edge late: it and older ones project
-// nothing, else one late block held the next 4 aims late (review round
-// 6). False while pushes lead, with a period over a third of a block, or
-// with no lower edge.
+// block more. A later sight evidenced before an edge's projection of it
+// (a poll, a proof or a read found that block: no probe goes so early)
+// shows that edge late: it and older ones project nothing, else one late
+// block held the next 4 aims late (review round 6). Refuted at the
+// projected aim instead, each block a probe found dropped every edge, as
+// with the top sight's alone. False while pushes lead, with a period over
+// a third of a block, or with no lower edge.
 func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 	n := len(c.sights)
 	if n == 0 || 3*p > bt || c.pushLed() {
 		return time.Time{}, false
 	}
 	top := c.sights[n-1]
-	at := func(s headSight, number uint64) time.Time {
-		return s.low.Add(time.Duration(number-s.number)*bt + p/4)
+	edge := func(s headSight, number uint64) time.Time {
+		return s.low.Add(time.Duration(number-s.number) * bt)
 	}
-	var a time.Time
+	var low time.Time
 	for i := n - 1; i >= max(n-aimSights, 0); i-- {
 		s := c.sights[i]
 		if s.low.IsZero() {
 			continue
 		}
-		if slices.ContainsFunc(c.sights[i+1:], func(l headSight) bool { return l.from.Before(at(s, l.number)) }) {
+		if slices.ContainsFunc(c.sights[i+1:], func(l headSight) bool { return l.from.Before(edge(s, l.number)) }) {
 			break
 		}
-		if sa := at(s, top.number+1); sa.After(a) {
-			a = sa
+		if e := edge(s, top.number+1); e.After(low) {
+			low = e
 		}
 	}
-	if a.IsZero() {
+	if low.IsZero() {
 		return time.Time{}, false
 	}
-	if a.Before(top.from.Add(bt)) {
+	if a := low.Add(p / 4); a.Before(top.from.Add(bt)) {
 		return a, true
 	}
 	return top.from.Add(bt), true
