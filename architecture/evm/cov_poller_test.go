@@ -1109,6 +1109,62 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(5), a.Block)
 	})
 
+	// joinBlocklessRead is p's Ask that joins a client read of latest in
+	// flight, which a hedge then cancels before it answers.
+	joinBlocklessRead := func(t *testing.T, p *EvmStatePoller, ctx context.Context) (common.HeadAnswer, time.Time) {
+		t.Helper()
+		joined := make(chan struct{}, 1)
+		hook := func(e *EvmStatePoller, m AskMet) {
+			if e == p && m.Outcome == common.AskInflight {
+				select {
+				case joined <- struct{}{}:
+				default:
+				}
+			}
+		}
+		AskHook.Store(&hook)
+		defer AskHook.Store(nil)
+		sent := time.Now()
+		end := p.ReadLatest(sent)
+		answers := make(chan common.HeadAnswer, 1)
+		go func() { answers <- p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock) }()
+		<-joined
+		end(nil, false)
+		return <-answers, sent
+	}
+
+	t.Run("an Ask that joins a client read that brings no block fetches", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-join-read", covPollerBlocks(42, 1))
+		covPollerDebounce(p, time.Hour)
+		a, sent := joinBlocklessRead(t, p, ctx)
+		require.NoError(t, a.Err, "the read is no fetch of the Ask's")
+		require.NotNil(t, a.Header, "the Ask fetches the head itself")
+		assert.True(t, a.At.After(sent), "its evidence is its own fetch, sent after the read")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
+	})
+
+	t.Run("an Ask that joins a client read that brings no block keeps the debounce and the backoff", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-join-read-paced", covPollerBlocks(42, 1))
+		covPollerDebounce(p, time.Hour)
+		first := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.Equal(t, common.AskFetched, first.Outcome)
+		a, _ := joinBlocklessRead(t, p, ctx)
+		require.NoError(t, a.Err)
+		assert.Equal(t, first.At, a.At, "the fetch before the read meets the Ask within the cadence")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"), "no fetch within the cadence")
+
+		failing, fup, fctx := covPollerNew(t, "cov-ask-join-read-failing", func(string, []interface{}) (*common.NormalizedResponse, error) {
+			return nil, common.NewErrEndpointServerSideException(errors.New("boom"), nil, 500)
+		})
+		const cadence = 50 * time.Millisecond
+		covPollerDebounce(failing, cadence)
+		require.Error(t, failing.Ask(fctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Err)
+		time.Sleep(cadence)
+		b, _ := joinBlocklessRead(t, failing, fctx)
+		assert.Equal(t, common.AskBackoff, b.Outcome, "the failure's backoff holds")
+		assert.Equal(t, 1, fup.callCount("eth_getBlockByNumber"), "a backoff fetches nothing")
+	})
+
 	t.Run("eRPC's own refusals are no failed poll and never back off", func(t *testing.T) {
 		p, up, ctx := covPollerNew(t, "cov-ask-refused", func(string, []interface{}) (*common.NormalizedResponse, error) {
 			return nil, common.NewErrFailsafeCircuitBreakerOpen(common.ScopeUpstream, nil, nil)
@@ -1124,6 +1180,41 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"))
 		assert.Zero(t, in.failed.Load(), "an open breaker is no node failure: the vote never expires on it")
 		assert.Equal(t, cadence, p.backoff())
+	})
+
+	t.Run("a client read that brought no block leaves the last fetch", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-read-cancel", covPollerBlocks(42, 1))
+		const cadence = 20 * time.Millisecond
+		covPollerDebounce(p, cadence)
+		first := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.Equal(t, common.AskFetched, first.Outcome)
+		time.Sleep(2 * cadence)
+
+		// A hedge cancels the client's read of latest before it answers.
+		assert.Nil(t, p.ReadLatest(time.Now())(nil, false))
+		assert.Equal(t, first.At, p.LatestAskAt(), "the cancelled read is no Ask's evidence")
+
+		next := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, next.Err)
+		assert.Equal(t, common.AskFetched, next.Outcome, "the next turn fetches")
+		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
+
+		// A fork Ask queued behind a read that then brings no block takes
+		// its own fetch, which stays the last: the read's end restores
+		// nothing over it.
+		end := p.ReadLatest(time.Now())
+		forked := make(chan common.HeadAnswer, 1)
+		go func() { forked <- p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle) }()
+		require.Eventually(t, func() bool {
+			p.headAsk.mu.Lock()
+			defer p.headAsk.mu.Unlock()
+			return p.headAsk.last != nil && p.headAsk.last.next != nil
+		}, 5*time.Second, time.Millisecond)
+		end(nil, false)
+		fork := <-forked
+		require.NoError(t, fork.Err)
+		assert.Equal(t, fork.At, p.LatestAskAt(), "the fork fetch is the last")
+		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"), "one fetch for the fork Ask")
 	})
 }
 
