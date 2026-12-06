@@ -120,12 +120,14 @@ type headClock struct {
 	// taken is, per voter, the At of the last answer the clock took from
 	// it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
-	// edge is the fetch that answers the first read after an idle W
-	// (ChainTracker.LatestRead). Its answer sets edgeTo, the number it
-	// brought: the edge ends once the view reaches it, or at edgeBy, W
-	// after the answer, when it never does (a fork, a walk that fails);
+	// edge are the fetches that answer the first read after an idle W
+	// (ChainTracker.LatestRead): the first, the voters sent beside it and
+	// a hedge's. The highest head one brought that the chain may have
+	// made (near) sets edgeTo: the edge ends once the view reaches it, or
+	// at edgeBy, W after the first such answer, when it never does (a
+	// fork, a walk that fails); with none, it ends once all answered.
 	// edgeDone ends it at the next run.
-	edge     *clockFire
+	edge     []*clockFire
 	edgeTo   uint64
 	edgeBy   time.Time
 	edgeDone bool
@@ -873,8 +875,8 @@ func (t *ChainTracker) runClock() {
 	}
 	cands = t.sendHeld(cands, now)
 	if c.out != nil && !c.out.hedged {
-		if waiting && c.edge == nil {
-			c.edge = c.out
+		if waiting {
+			c.edgeOn(c.out)
 		}
 		if at := c.out.sent.Add(c.hedgeAfter(c.out.id, bt)); now.Before(at) {
 			c.nextAt = at
@@ -891,11 +893,12 @@ func (t *ChainTracker) runClock() {
 		// the pins only with more votes than the older one (rule 4), so one
 		// after another costs a round trip each.
 		if c.out = t.fire(stale[0].id, now, "catch_up"); c.out != nil {
+			fires := []*clockFire{c.out}
 			for _, cand := range stale[1:] {
-				t.fire(cand.id, now, "catch_up")
+				fires = append(fires, t.fire(cand.id, now, "catch_up"))
 			}
 			if waiting {
-				c.edge = c.out
+				c.edgeOn(fires...)
 			}
 			return
 		}
@@ -903,7 +906,7 @@ func (t *ChainTracker) runClock() {
 	if cand, ok := t.cappingVoter(free); ok {
 		if c.out = t.fire(cand.id, now, "guarantee"); c.out != nil {
 			if waiting {
-				c.edge = c.out
+				c.edgeOn(c.out)
 			}
 			return
 		}
@@ -911,11 +914,12 @@ func (t *ChainTracker) runClock() {
 	if holders := t.holderVoters(free); len(holders) > 0 {
 		// All at once: the pin serves once q counted votes back it.
 		if c.out = t.fire(holders[0].id, now, "holder"); c.out != nil {
+			fires := []*clockFire{c.out}
 			for _, cand := range holders[1:] {
-				t.fire(cand.id, now, "holder")
+				fires = append(fires, t.fire(cand.id, now, "holder"))
 			}
 			if waiting {
-				c.edge = c.out
+				c.edgeOn(fires...)
 			}
 			return
 		}
@@ -927,7 +931,7 @@ func (t *ChainTracker) runClock() {
 			// whose every voter it holds busy, ending the edge here served
 			// the read the view from before the idle W, a moment before the
 			// fetch brought the head.
-			if edge != nil && (c.edge == nil || c.edge.done) {
+			if edge != nil && !slices.ContainsFunc(c.edge, func(f *clockFire) bool { return !f.done }) {
 				c.edgeDone = true
 				c.nextAt = now
 			}
@@ -939,9 +943,9 @@ func (t *ChainTracker) runClock() {
 		}
 		c.out = t.fire(cand.id, now, kind)
 		if waiting {
-			c.edge = c.out
+			c.edgeOn(c.out)
 			for _, id := range t.edgeVoters(cands, cand.id) {
-				t.fire(id, now, "edge")
+				c.edgeOn(t.fire(id, now, "edge"))
 			}
 		}
 		return
@@ -1562,7 +1566,7 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	if v := c.ups[f.id]; v != nil && v.out == f {
 		v.out = nil
 	}
-	edge := f == c.edge
+	edge := slices.Contains(c.edge, f)
 	now := time.Now()
 	// A block fetch (held, ahead) is no head fetch: its round trip is a
 	// block read's, its block says nothing of what the voter lacked, and
@@ -1578,12 +1582,26 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	}
 	sh, ok := a.Header.(SourceHeader)
 	if edge {
-		// The edge waits for the view to reach what its fetch brought:
-		// a jump over blocks the pins lack reaches it only once linked.
-		// A block the chain cannot have made yet never does (near).
-		if h := t.state.Load().viewHead(); a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) && t.near(sh.h.number, now) {
-			c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
-		} else {
+		// The edge waits for the view to reach the highest head its
+		// fetches brought: a jump over blocks the pins lack reaches it only
+		// once linked. A block the chain cannot have made yet never does
+		// (near): one voter's head far ahead held every read of the edge W,
+		// and ended at its answer the edge served the view from before the
+		// idle spell while the fetches beside it were still out.
+		pending := slices.IndexFunc(c.edge, func(f *clockFire) bool { return !f.done })
+		switch h := t.state.Load().viewHead(); {
+		case a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) && t.near(sh.h.number, now):
+			if c.edgeTo == 0 {
+				c.edgeBy = now.Add(t.W())
+			}
+			c.edgeTo = max(c.edgeTo, sh.h.number)
+		case c.edgeTo > 0:
+		case pending >= 0:
+			// The clock waits for that fetch, not a new one.
+			if c.out == nil {
+				c.out = c.edge[pending]
+			}
+		default:
 			c.edgeDone = true
 		}
 	}
@@ -1624,39 +1642,44 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	t.countFire(f, a, outcome)
 }
 
+// edgeOn adds fires sent for the idle edge, leaving out those not sent.
+func (c *headClock) edgeOn(fires ...*clockFire) {
+	for _, f := range fires {
+		if f != nil && !slices.Contains(c.edge, f) {
+			c.edge = append(c.edge, f)
+		}
+	}
+}
+
 // near reports whether number may be a block of the lane's chain at now
-// (§19 U12): within the window above the pins' head plus twice the blocks
-// the chain made since that head's first sight (its own timestamp with no
-// sight of it left) at the block time measured (nearColdBlockTime before
-// its first sample). An idle edge that waited for one voter's head far
-// ahead held every read of the edge W; a window alone ended the edge at
-// the chain's own head after an idle spell longer than its blocks, and
-// the read served the view from before the spell.
+// (§19 U12): within the window above the pins' head plus one block per
+// nearBlockTime since that head was made, by its own timestamp, or since
+// it became the head here when that is sooner (a header without one, a
+// node's clock ahead). An idle edge that waited for one voter's head far
+// ahead held every read of the edge W. A window alone ended the edge at
+// the chain's own head after an idle spell longer than its blocks; the
+// measured block time, at the chain's own head after a pause the sample
+// took (a 60 s seed on a 2 s chain) or a burst after a quiet spell, and
+// the clock's own sights, read from a rogue sight above them on, at the
+// head after any idle spell: each read served the view from before.
 func (t *ChainTracker) near(number uint64, now time.Time) bool {
 	head := t.head()
 	if head == nil {
 		return true
 	}
-	at := t.clock.sightOf(head.number)
-	if at.IsZero() && head.timestamp > 0 {
-		at = time.Unix(int64(head.timestamp), 0)
+	at := t.headAt
+	if made := time.Unix(int64(head.timestamp), 0); head.timestamp > 0 && made.Before(at) {
+		at = made
 	}
-	bt := t.sampledBlockTime()
-	if bt <= 0 {
-		bt = nearColdBlockTime
-	}
-	ahead := uint64(t.window)
-	if !at.IsZero() && now.After(at) {
-		ahead += uint64(2 * now.Sub(at) / bt)
-	}
-	return number <= head.number+ahead
+	return number <= head.number+uint64(t.window)+uint64(max(now.Sub(at), 0)/nearBlockTime)
 }
 
-// nearColdBlockTime is the block time near counts the chain's blocks at
-// before the lane measured one: the fastest chains' blocks, so a cold
-// lane takes their head after an idle spell, and still no head millions
-// of blocks ahead.
-const nearColdBlockTime = 10 * time.Millisecond
+// nearBlockTime is the block time near counts a chain's blocks at: the
+// fastest chains' blocks (health's floor), whatever the lane measured, so
+// a chain that makes blocks faster than its sample (a burst, a seed over a
+// pause) still reaches its head after an idle spell, and a head millions
+// of blocks ahead reaches none within days.
+const nearBlockTime = 10 * time.Millisecond
 
 // countFire counts fire f's answer by kind and outcome; an Ask another
 // fetch met is joined: it fetched nothing.

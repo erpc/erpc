@@ -159,6 +159,7 @@ type ChainTracker struct {
 	pendingAt map[string]time.Time
 	settle    *settleState // §6 rule 5; nil until the first round
 	pins      []*node      // root..head, parentHash-linked
+	headAt    time.Time    // when the pins' head became the head (near)
 	maxHeld   *chainHeader
 	wakeAt    time.Time
 	wake      *time.Timer
@@ -2087,6 +2088,9 @@ func (t *ChainTracker) apply(path []*node) {
 	t.setView(s, path)
 	s.logs = t.logsHeadOf(s)
 	mv := t.moveOf(pub.pins, path)
+	if t.head() != head {
+		t.headAt = time.Now()
+	}
 
 	t.pins, t.treesDirty, t.receiptsDirty = path, true, true
 	t.unlinkedPins = mv.unlinked

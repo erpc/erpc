@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -312,38 +313,44 @@ func TestBlockClockColdStart(t *testing.T) {
 	}
 }
 
-// edgeNet is a lane of voters with 500 ms blocks whose head Asks wait
-// until answer closes, then answer block 10 over the 4 blocks the pins
-// lack, which the walk links: an idle edge's fetch slower than its hedge,
-// with no other voter to hedge it with. With far set, voter "rogue"
-// answers block far at once, off any held chain, and every other voter
-// block 5.
+// edgeNet is a lane of voters with 500 ms blocks, all timestamped made,
+// whose head Asks wait until answer closes, then answer block to (10 when
+// unset) over the blocks the pins lack, which the walk links: an idle
+// edge's fetch slower than its hedge, with no other voter to hedge it
+// with. With far set, voter "rogue" answers block far at once, off any
+// held chain. need is the lane's q.
 type edgeNet struct {
 	*servedChain
-	ups    []common.Upstream
-	c      *ChainTracker
-	answer chan struct{}
-	far    uint64
+	ups     []common.Upstream
+	c       *ChainTracker
+	answer  chan struct{}
+	open    func() // closes answer, once
+	far, to uint64
+	need    int
+	made    time.Time
 }
 
-// newEdgeNet is an edgeNet of voters ids, each of which voted blocks 1-5.
-func newEdgeNet(t *testing.T, far uint64, ids ...string) *edgeNet {
-	n := &edgeNet{servedChain: newServedChain(t, "evm:edge-hedge"), answer: make(chan struct{}), far: far}
+// newEdgeNet is lane, its made now when unset, with voters ids, each of
+// which voted blocks 1-5.
+func newEdgeNet(t *testing.T, lane edgeNet, ids ...string) *edgeNet {
+	n := &lane
+	n.servedChain, n.answer = newServedChain(t, "evm:edge-hedge"), make(chan struct{})
+	n.open = sync.OnceFunc(func() { close(n.answer) })
+	if n.made.IsZero() {
+		n.made = time.Now()
+	}
+	if n.to == 0 {
+		n.to = 10
+	}
 	for _, id := range ids {
 		u := common.NewFakeUpstream(id, common.WithEvmStatePoller(common.NewFakeEvmStatePoller(0, 0)))
 		u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(30 * time.Second)}
 		n.ups = append(n.ups, u)
 	}
 	n.c = newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
-	t.Cleanup(func() {
-		select {
-		case <-n.answer:
-		default:
-			close(n.answer)
-		}
-	})
+	t.Cleanup(n.open)
 	for k := uint64(1); k <= 5; k++ {
-		h, err := parseChainHeader(testHeader(k, testHash("c", k), testHash("c", k-1)))
+		h, err := parseChainHeader(n.header("c", k))
 		require.NoError(t, err)
 		for _, id := range ids {
 			n.c.observeSource(id, h, time.Now(), HeaderPolled)
@@ -352,6 +359,12 @@ func newEdgeNet(t *testing.T, far uint64, ids ...string) *edgeNet {
 	n.c.Sync(t.Context())
 	require.Equal(t, uint64(5), n.c.state.Load().viewHead().number)
 	return n
+}
+
+// header is block k of the chain tagged tag, timestamped made.
+func (n *edgeNet) header(tag string, k uint64) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"number":"0x%x","hash":"%s","parentHash":"%s","timestamp":"0x%x"}`,
+		k, testHash(tag, k), testHash(tag, k-1), n.made.Unix()))
 }
 
 func (n *edgeNet) EvmAllUpstreams(context.Context) []common.Upstream { return n.ups }
@@ -363,26 +376,24 @@ func (n *edgeNet) EvmHashVoters(string, time.Duration) HashVoters {
 	for _, u := range n.ups {
 		ids = append(ids, u.Id())
 	}
-	return HashVoters{Voters: ids, Hash: ids, Need: 1}
+	return HashVoters{Voters: ids, Hash: ids, Need: n.need}
 }
 
 func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, _ common.AskReason) common.HeadAnswer {
 	sent := time.Now()
-	raw := testHeader(5, testHash("c", 5), testHash("c", 4))
-	switch {
-	case n.far > 0 && id == "rogue":
-		raw = testHeader(n.far, testHash("e", n.far), testHash("e", n.far-1))
-	case n.far > 0:
-	default:
+	var raw json.RawMessage
+	if n.far > 0 && id == "rogue" {
+		raw = n.header("e", n.far)
+	} else {
 		select {
 		case <-n.answer:
 		case <-ctx.Done():
 			return common.HeadAnswer{Outcome: common.AskFetched, Err: ctx.Err()}
 		}
-		for k := uint64(6); k <= 10; k++ {
-			n.serve(k, testHash("c", k), testHeader(k, testHash("c", k), testHash("c", k-1)))
+		for k := uint64(6); k <= n.to; k++ {
+			n.serve(k, testHash("c", k), n.header("c", k))
 		}
-		raw = testHeader(10, testHash("c", 10), testHash("c", 9))
+		raw = n.header("c", n.to)
 	}
 	if h, err := parseChainHeader(raw); err == nil {
 		n.c.observeSource(id, h, sent, HeaderPolled)
@@ -410,11 +421,11 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 		{"ends at W without one", 0, 5, w, w + time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n := newEdgeNet(t, 0, "node-a")
+			n := newEdgeNet(t, edgeNet{need: 1}, "node-a")
 
 			if tc.answer > 0 {
 				n.hold("0x9")
-				time.AfterFunc(tc.answer, func() { close(n.answer) })
+				time.AfterFunc(tc.answer, n.open)
 				time.AfterFunc(tc.answer+walk, func() { n.release("0x9") })
 			}
 			start := time.Now()
@@ -427,14 +438,39 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 	}
 
 	// A voter that answers a block far above the window (§19 U12) brings
-	// nothing the view can reach: the edge ends at its answer. Waiting for
-	// the view to reach it held every read of the edge W.
-	t.Run("ends at an answer above the window", func(t *testing.T) {
-		n := newEdgeNet(t, 30_000_000, "rogue", "node-a")
-		start := time.Now()
-		n.c.LatestRead(t.Context(), false)
-		took := time.Since(start)
-		assert.Less(t, took, w/4, "the read waits only for the edge's answer")
-		assert.Equal(t, uint64(5), n.c.state.Load().viewHead().number, "the view the read serves")
-	})
+	// nothing the view can reach: the edge ends at its answer, or once the
+	// fetches sent beside it answer. Waiting for the view to reach it held
+	// every read of the edge W; ended at its answer while the fetch beside
+	// it was out, the read served the view from before the idle spell.
+	for _, tc := range []struct {
+		name   string
+		lane   edgeNet
+		voters []string
+		answer time.Duration // when the voters other than rogue answer
+		walked bool          // the view reaches their head by a walk, which takes walk
+		head   uint64
+	}{
+		{"ends at an answer above the window", edgeNet{far: 30_000_000, need: 1}, []string{"rogue", "node-a"}, 0, false, 5},
+		{"waits for the fetch beside an answer above the window", edgeNet{far: 30_000_000, need: 2}, []string{"rogue", "node-a", "node-b"}, 300 * time.Millisecond, true, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newEdgeNet(t, tc.lane, tc.voters...)
+			wait := tc.answer
+			if tc.answer > 0 {
+				time.AfterFunc(tc.answer, n.open)
+			}
+			if tc.walked {
+				below := fmt.Sprintf("0x%x", n.to-1)
+				n.hold(below)
+				time.AfterFunc(tc.answer+walk, func() { n.release(below) })
+				wait += walk
+			}
+			start := time.Now()
+			n.c.LatestRead(t.Context(), false)
+			took := time.Since(start)
+			assert.GreaterOrEqual(t, took, wait, "the read waits for the view to reach the voters' head")
+			assert.Less(t, took, wait+w/4, "and no longer")
+			assert.Equal(t, tc.head, n.c.state.Load().viewHead().number, "the view the read serves")
+		})
+	}
 }
