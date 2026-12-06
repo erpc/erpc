@@ -17,6 +17,7 @@ import (
 
 	"github.com/blockchain-data-standards/manifesto/evm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
 	gethcommon "github.com/ethereum/go-ethereum/common"
@@ -545,4 +546,14 @@ func TestNetwork_AwaitHolder_NoHolderCanCome(t *testing.T) {
 		t.Errorf("a forked upstream is no holder: got %s", u.Id())
 	}
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "no other upstream missed: no holder can come")
+
+	// A retry waits up to W for ups[1]; once it forks too, no holder can
+	// come, and the wait ends at its next wake, not at W.
+	w := health.FreshnessWindow(n.nw.EvmBlockTime())
+	time.AfterFunc(100*time.Millisecond, func() {
+		n.nw.EvmVotesForked(map[string]int64{ups[0].Id(): tip - 1, ups[1].Id(): tip - 1})
+	})
+	start = time.Now()
+	n.nw.awaitHolder(context.Background(), req, ups, tip+1, true)
+	assert.Less(t, time.Since(start), w/2, "every upstream forked mid-wait: it ends (W %s)", w)
 }

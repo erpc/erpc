@@ -888,6 +888,11 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
 		})
 		out = n.forkedLast(out, bn)
+		if n.forkedBelow(out[0], bn) {
+			// Every upstream forked below bn while it waited: no holder
+			// can come, as at the start.
+			return out
+		}
 		due := at[out[0].Id()]
 		if due.After(limit) {
 			due = limit
@@ -1033,9 +1038,13 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 
 // forkedLast moves the upstreams whose hash vote left the pins below block
 // (forkedBelow) behind the rest, in order: their node holds another branch
-// at block, so a read of it there serves the wrong branch's data.
+// at block, so a read of it there serves the wrong branch's data. It reads
+// the forked set once: stablePartition asks its predicate in more than one
+// pass, and a set the tracker swapped between them dropped or doubled an
+// upstream.
 func (n *Network) forkedLast(ups []common.Upstream, block int64) []common.Upstream {
-	return stablePartition(ups, func(u common.Upstream) bool { return n.forkedBelow(u, block) })
+	forked := n.forked.Load()
+	return stablePartition(ups, func(u common.Upstream) bool { return forkedIn(forked, u, block) })
 }
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's

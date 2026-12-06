@@ -1045,11 +1045,15 @@ func (n *Network) EvmVotesForked(at map[string]int64) {
 // forkedBelow reports whether u's hash vote left the pins below block bn,
 // so u holds no pinned block bn (EvmVotesForked).
 func (n *Network) forkedBelow(u common.Upstream, bn int64) bool {
-	m := n.forked.Load()
-	if m == nil {
+	return forkedIn(n.forked.Load(), u, bn)
+}
+
+// forkedIn is forkedBelow on one read of the forked set.
+func forkedIn(forked *map[string]int64, u common.Upstream, bn int64) bool {
+	if forked == nil {
 		return false
 	}
-	at, ok := (*m)[u.Id()]
+	at, ok := (*forked)[u.Id()]
 	return ok && bn > at
 }
 
