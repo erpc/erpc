@@ -1901,6 +1901,66 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	assert.Zero(t, ownCalls.Load(), "served from the cache")
 	require.Eventually(t, func() bool { return ownFetches.Load() > 0 }, time.Second, 5*time.Millisecond, "the answer's hint probed the cache's own voter")
 	assert.Equal(t, bdsHost, firstProbed.Load(), "the proof's probe went to the cache's own voter, not the one lacking the block")
+
+	// Instance 7: as instance 5, with integrity on, and the client asks
+	// block 101 by hash. The integrity hook hands the answer to the tracker
+	// before the proof: an answer is no vote, so it moves no clock sight,
+	// and the proof has that voter's block by number fetched at once.
+	var byHashHead atomic.Int64
+	byHashHead.Store(100)
+	var heldFetch atomic.Int64
+	for _, id := range []string{"hr1", "hr2"} {
+		for _, ref := range []string{`"latest"`, `"0x65"`} {
+			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+				req.Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, ref)
+					}).
+					Reply(200).
+					Map(func(res *http.Response) *http.Response {
+						n := uint64(byHashHead.Load())
+						if ref == `"0x65"` {
+							heldFetch.Add(1)
+							n = 101
+						}
+						body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", n))
+						res.Body = io.NopCloser(strings.NewReader(body))
+						res.ContentLength = int64(len(body))
+						return res
+					})
+			})
+		}
+	}
+	byHash, byHashUps := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "hr1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "hr2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nw *common.NetworkConfig) {
+		nw.Integrity = &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{"blockByHashIdentity": {Enabled: util.BoolPtr(true)}},
+		}}
+	})
+	byHash.sources.start(ctx)
+	for _, u := range byHashUps {
+		setServedTipFinalized(t, u, 90)
+	}
+	require.Eventually(t, func() bool { return servedHead(byHash, ctx).Finalized == 90 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(100), servedHead(byHash, ctx).Latest)
+	var blockCalls atomic.Int64
+	mockMethodAnswer("eth_getBlockByHash", string(tipHead("a", 101)), &blockCalls, "hr1", "hr2")
+	byHashHead.Store(101)
+	start = time.Now()
+	resp, err = byHash.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["`+tipHash("a", 101)+`",false]}`)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	require.Contains(t, jrr.GetResultString(), `"0x65"`, "block 101, as returned")
+	require.Positive(t, blockCalls.Load(), "an upstream answered it")
+	require.Eventually(t, func() bool { return servedHead(byHash, ctx).Latest == 101 }, 2*time.Second, 5*time.Millisecond,
+		"the proof's held fetch moves Latest: the client's answer took no clock sight")
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "Latest reaches 101 within a round trip of the answer")
+	assert.Positive(t, heldFetch.Load(), "block 101 by number from the voter that answered")
 }
 
 // sampleBlockTime gives network its first block time sample: before it,
