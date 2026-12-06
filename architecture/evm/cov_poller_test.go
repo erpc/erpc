@@ -1152,6 +1152,41 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Zero(t, in.failed.Load(), "an open breaker is no node failure: the vote never expires on it")
 		assert.Equal(t, cadence, p.backoff())
 	})
+
+	t.Run("a client read that brought no block leaves the last fetch", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-read-cancel", covPollerBlocks(42, 1))
+		const cadence = 20 * time.Millisecond
+		covPollerDebounce(p, cadence)
+		first := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.Equal(t, common.AskFetched, first.Outcome)
+		time.Sleep(2 * cadence)
+
+		// A hedge cancels the client's read of latest before it answers.
+		assert.Nil(t, p.ReadLatest(time.Now())(nil, false))
+		assert.Equal(t, first.At, p.LatestAskAt(), "the cancelled read is no Ask's evidence")
+
+		next := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, next.Err)
+		assert.Equal(t, common.AskFetched, next.Outcome, "the next turn fetches")
+		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
+
+		// A fork Ask queued behind a read that then brings no block takes
+		// its own fetch, which stays the last: the read's end restores
+		// nothing over it.
+		end := p.ReadLatest(time.Now())
+		forked := make(chan common.HeadAnswer, 1)
+		go func() { forked <- p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle) }()
+		require.Eventually(t, func() bool {
+			p.headAsk.mu.Lock()
+			defer p.headAsk.mu.Unlock()
+			return p.headAsk.last != nil && p.headAsk.last.next != nil
+		}, 5*time.Second, time.Millisecond)
+		end(nil, false)
+		fork := <-forked
+		require.NoError(t, fork.Err)
+		assert.Equal(t, fork.At, p.LatestAskAt(), "the fork fetch is the last")
+		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"), "one fetch for the fork Ask")
+	})
 }
 
 // covPollerIntake counts the poller's intake calls and keeps the last
