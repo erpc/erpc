@@ -1468,7 +1468,7 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	}
 	var answers int
 	var recovered any
-	var republished bool
+	var republished, recorded bool
 	var backs []pinBack
 	var evicted *settleState
 	var doomedHead *chainHeader
@@ -1481,16 +1481,23 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), bb11))
 		backs = c.state.Load().backing.backs
 
-		// A move to 12aa whose publish panics (a need of 5 reads the
-		// network's config for a proof, which panics) is published by
-		// the next send.
+		// A re-check of 11bb whose answer, 12aa, moves the pins there and
+		// decides it; the move's publish panics (a need of 5 reads the
+		// network's config for a proof, which panics). The round's
+		// outcome is recorded before the publish, and the next send
+		// publishes the moved pins.
+		round := &settleState{key: keyOf(bb11, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": aa12}}
+		c.settle, c.retryAt[keyOf(aa11, nil).name] = round, time.Now().Add(time.Hour)
 		need := c.voters.Need
 		c.voters.Need, c.network = 5, configPanics{net}
 		func() {
 			defer func() { recovered = recover() }()
-			c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), aa11, aa12))
+			c.endSettle(round)
 		}()
-		c.voters.Need, c.network = need, net
+		c.voters.Need, c.network, c.settle = need, net, decided
+		_, waits := c.retryAt[round.key.name]
+		recorded = round.decided && !waits
 		c.gateSend()
 		republished = c.state.Load().shows(c.pins) && c.head() == aa12.h
 
@@ -1518,6 +1525,7 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	require.Equal(t, 3, answers, "the decided answers back 11aa")
 	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
 	require.Equal(t, "proof", recovered, "the move's publish panicked")
+	assert.True(t, recorded, "the round was decided and recorded before the publish")
 	assert.True(t, republished, "the next send publishes the moved pins")
 	assert.False(t, evicted.decided, "a round whose answers the move evicted is not decided")
 	assert.Nil(t, doomedHead, "the evicted tie backs no Head")
