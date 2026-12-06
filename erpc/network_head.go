@@ -84,6 +84,21 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 	return h
 }
 
+// readLatest marks a read of latest that its request's params do not show
+// (spec §6.8 demand), an eth_query* bound that is or defaults to latest
+// (§7 family 4), on the lane whose Head EvmHead takes for ctx: the bound
+// request's lane, else the network-wide one. Called before that Head is
+// taken, so the first read after W waits for the idle edge's fetch.
+func (n *Network) readLatest(ctx context.Context) {
+	sel := ""
+	if req, _ := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); req != nil {
+		sel = selectorOf(req)
+	}
+	if t := n.laneTracker(sel); t != nil {
+		t.LatestRead(ctx, false)
+	}
+}
+
 // anchorHead is h, a network-wide read's Head, anchored to the cache's
 // fresh head (evm.servedTip.followCacheHead, evm.CacheHead.Clamp against
 // the latest last served): Anchored, so the read is served from the cache
