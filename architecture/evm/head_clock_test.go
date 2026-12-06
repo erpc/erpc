@@ -438,10 +438,10 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 	}
 
 	// A voter that answers a block far above the window (§19 U12) brings
-	// nothing the view can reach: the edge ends at its answer, or once the
-	// fetches sent beside it answer. Waiting for the view to reach it held
-	// every read of the edge W; ended at its answer while the fetch beside
-	// it was out, the read served the view from before the idle spell.
+	// nothing the view can reach: the edge waits for the fetches beside
+	// it, else asks a voter it has not asked, else ends. Waiting for the
+	// view to reach it held every read of the edge W; ended at its answer,
+	// the read served the view from before the idle spell.
 	for _, tc := range []struct {
 		name   string
 		lane   edgeNet
@@ -450,7 +450,7 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 		walked bool          // the view reaches their head by a walk, which takes walk
 		head   uint64
 	}{
-		{"ends at an answer above the window", edgeNet{far: 30_000_000, need: 1}, []string{"rogue", "node-a"}, 0, false, 5},
+		{"asks the next voter after an answer above the window", edgeNet{far: 30_000_000, need: 1}, []string{"rogue", "node-a"}, 300 * time.Millisecond, true, 10},
 		{"waits for the fetch beside an answer above the window", edgeNet{far: 30_000_000, need: 2}, []string{"rogue", "node-a", "node-b"}, 300 * time.Millisecond, true, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

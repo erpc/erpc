@@ -925,7 +925,12 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if waiting || len(c.sights) == 0 {
-		cand, ok := c.fastest(cands)
+		// An edge asks each voter once: one that answered a head far
+		// ahead would answer it again.
+		untried := slices.DeleteFunc(slices.Clone(cands), func(cand clockCandidate) bool {
+			return slices.ContainsFunc(c.edge, func(f *clockFire) bool { return f.id == cand.id })
+		})
+		cand, ok := c.fastest(untried)
 		if !ok {
 			// A hedged edge fetch is still the edge's answer: on a lane
 			// whose every voter it holds busy, ending the edge here served
@@ -944,7 +949,7 @@ func (t *ChainTracker) runClock() {
 		c.out = t.fire(cand.id, now, kind)
 		if waiting {
 			c.edgeOn(c.out)
-			for _, id := range t.edgeVoters(cands, cand.id) {
+			for _, id := range t.edgeVoters(untried, cand.id) {
 				c.edgeOn(t.fire(id, now, "edge"))
 			}
 		}
@@ -1585,12 +1590,15 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 		// The edge waits for the view to reach the highest head its
 		// fetches brought: a jump over blocks the pins lack reaches it only
 		// once linked. A block the chain cannot have made yet never does
-		// (near): one voter's head far ahead held every read of the edge W,
-		// and ended at its answer the edge served the view from before the
-		// idle spell while the fetches beside it were still out.
+		// (near): one voter's head far ahead held every read of the edge W.
+		// Ended at that answer, the edge served the view from before the
+		// idle spell while the fetches beside it were still out, or without
+		// asking any other voter: the next run asks one it has not asked.
 		pending := slices.IndexFunc(c.edge, func(f *clockFire) bool { return !f.done })
-		switch h := t.state.Load().viewHead(); {
-		case a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number) && t.near(sh.h.number, now):
+		h := t.state.Load().viewHead()
+		above := a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number)
+		switch {
+		case above && t.near(sh.h.number, now):
 			if c.edgeTo == 0 {
 				c.edgeBy = now.Add(t.W())
 			}
@@ -1601,6 +1609,7 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 			if c.out == nil {
 				c.out = c.edge[pending]
 			}
+		case above:
 		default:
 			c.edgeDone = true
 		}
