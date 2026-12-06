@@ -1462,7 +1462,7 @@ func TestRollbackWriteOnlyFromFreshVotesOnALowerBranch(t *testing.T) {
 	assert.Equal(t, map[string]int64{"a": 48, "b": 48}, net.rewinds())
 	top := make(chan uint64, 1)
 	c.mb.put(trackerMsg{kind: msgCall, fn: func() { top <- c.clock.top() }})
-	assert.Equal(t, uint64(48), <-top, "the clock's sights above the new head are of the old branch")
+	assert.Equal(t, uint64(0), <-top, "the clock's sights are of the old branch: it fetches cold")
 	c.ReadAhead(49)
 	ahead := make(chan uint64, 1)
 	c.mb.put(trackerMsg{kind: msgCall, fn: func() { ahead <- c.clock.ahead }})

@@ -277,8 +277,16 @@ func TestBlockClockTarget(t *testing.T) {
 			at := start.Add(time.Duration(n) * bt)
 			c.saw(n, at, at, HeaderStreamed, bt, 0)
 		}
+		// The old target's plan: kept, the next run saw a new target and
+		// voted every planned turn, and the new branch's first sight
+		// counted skips and moved the offset by the old plan.
+		c.target, c.planned, c.scheduled, c.ladder = 13, true, true, true
+		c.rungs = []clockRung{{at: start}}
 		c.rewind(2)
 		assert.Equal(t, uint64(0), c.top())
+		assert.Equal(t, uint64(1), c.target, "the target is the next run's: no vote for a new target")
+		assert.False(t, c.planned || c.scheduled || c.ladder)
+		assert.Empty(t, c.rungs)
 		at := start.Add(13 * bt)
 		require.NotPanics(t, func() { c.saw(3, at, at, HeaderStreamed, bt, 0) })
 		assert.Equal(t, uint64(3), c.top())

@@ -304,31 +304,22 @@ func (c *headClock) reset() {
 	*c = headClock{seq: seq, ups: make(map[string]*clockVoter), taken: make(map[string]time.Time)}
 }
 
-// rewind drops what the clock knows above head, the view's new Head after
-// the pins moved below it (a rewind, a testnet reset; spec §14, §19 C16):
-// those numbers name the old branch's blocks. The sights above head go,
-// so the next run plans head + 1 (its new target re-plans every fire), and
-// so do the proofs, the read-ahead and the marks of targets above head;
-// an idle edge whose fetch brought a block above head ends at the next
-// run. Kept, the top sight stood at the old height: every block up to it
-// counted as seen again (confirmed), and the clock fetched its old target
-// until the chain climbed back past it.
+// rewind re-anchors the clock after the view's Head moved down to head (a
+// reorg to a lower head, a testnet reset; spec §14, §19 C16): its sights,
+// which hold the old branch's blocks and times, and its schedule for the
+// old target go, so the next run fetches cold and the new branch's first
+// sight sets the phase, as at start; so do the proofs, the read-ahead and
+// the marks of targets above head, and an idle edge whose fetch brought a
+// block above head ends at the next run. The voters' measures stay. Kept,
+// the top sight stood at the old height, every block up to it counted as
+// seen again (confirmed), and the clock fetched its old target until the
+// chain climbed back past it; kept only below head, a sight of the old
+// branch's head block planned the next one blocks in the past.
 func (c *headClock) rewind(head uint64) {
-	if c.top() <= head {
-		return
-	}
-	above := func(s clockSight) bool { return s.number > head }
-	c.sights = slices.DeleteFunc(c.sights, above)
-	c.fit = slices.DeleteFunc(c.fit, above)
-	// The phase reads the fit's newest point whenever a sight stands: a
-	// fit the rewind emptied takes the top sight left.
-	switch {
-	case len(c.sights) == 0:
-		c.fit = c.fit[:0]
-	case len(c.fit) == 0:
-		c.fit = append(c.fit, c.sights[len(c.sights)-1])
-	}
+	c.sights, c.fit = c.sights[:0], c.fit[:0]
 	c.tsTop, c.grid = 0, 0
+	c.target, c.planned, c.scheduled, c.ladder, c.arrival, c.kEarly, c.early = c.top()+1, false, false, false, false, false, false
+	c.rungs, c.votes, c.held, c.sent, c.aheadNull = nil, nil, nil, nil, nil
 	if c.proven > head {
 		c.proven, c.provenBy, c.provenHeld = 0, "", false
 	}
