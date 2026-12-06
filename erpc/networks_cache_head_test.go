@@ -438,6 +438,29 @@ func TestNetworkCacheHead_OffServesTheView(t *testing.T) {
 	assert.Equal(t, n.chain.CanonAt(tip).Hash.Hex(), hash)
 }
 
+// A held read's answer measures every upstream it tried, a voter or not
+// (spec §6.4 held): an upstream the block clock never fetched goes at once
+// on a held read's first attempt, as one with no bound, and its answer is
+// its first hold bound. Dropped, such an upstream went first on every
+// block's held read and missed each time.
+func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
+	n := newCacheHeadNode(t, fmt.Sprintf("bds-measure-%d", time.Now().UnixNano()), 3*time.Second, false)
+	tip := n.chain.Tip().Number
+	const id = "rpc-nonvoter"
+	_, ok := n.nw.chainTracker.HeldAt(id, tip, false)
+	require.False(t, ok, "no bound yet")
+
+	// It lacked tip at its first answer, held it at its second.
+	sent := time.Now()
+	n.nw.chainTracker.ObserveHold(id, tip, sent.Add(-100*time.Millisecond), false)
+	n.nw.chainTracker.ObserveHold(id, tip, sent, true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		at, ok := n.nw.chainTracker.HeldAt(id, tip, false)
+		return ok && at.Equal(sent)
+	}, 5*time.Second, 20*time.Millisecond, "its held answer is its held wait: tip's next held read orders it by that bound")
+}
+
 // A log search that runs past the cache's newest block misses the cache
 // whole: Prism refuses it. The cache then serves every block up to its head
 // in one read, and only the blocks above it go to the vendors, though they

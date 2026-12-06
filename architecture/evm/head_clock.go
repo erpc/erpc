@@ -2150,16 +2150,16 @@ func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool
 	return time.Time{}, false
 }
 
-// ObserveHold takes a request's answer from voter id for block n, sent at
-// sent, that served it (held) or lacked it (spec §6.4 held): a hold bound
-// of id, how long after n's first sight it held n or still lacked it, as
-// a clock fetch's answer is. Free evidence: no fetch is sent for it.
+// ObserveHold takes a request's answer from upstream id for block n, sent
+// at sent, that served it (held) or lacked it (spec §6.4 held): a hold
+// bound of id, how long after n's first sight it held n or still lacked
+// it, as a clock fetch's answer is. Free evidence: no fetch is sent for
+// it. Any upstream a held read tried is measured, a voter or not: one with
+// no bound goes first on the next held read, so dropped, a non-voter went
+// first and missed on every block.
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.clock
-		if c.ups[id] == nil {
-			return
-		}
 		for _, s := range c.sights {
 			if s.number == n {
 				c.bound(id, max(sent.Sub(s.from), 0), held)
