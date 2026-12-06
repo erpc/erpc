@@ -238,11 +238,17 @@ func (in *networkIntake) w() time.Duration {
 // replay never moves a vote back. A fork poll's answer moves the vote
 // whatever the path says: it is the node's head now. passed: sh passed
 // checks 1 and 2, so a tracker may hold it; a header behind the vote,
-// which never votes, is checked too when it is not the vote itself.
+// which never votes, is checked too when it is not the vote itself. No
+// header of an upstream cordoned for another chain's identity passes, a
+// held one or one behind its vote included.
 func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm.HeaderKind, replay bool, at time.Time) (passed bool) {
 	cur := sh.Cursor()
 	u := in.upstream(upstreamId)
 	if u == nil {
+		return false
+	}
+	if chainIdCordoned(u) {
+		in.count(upstreamId, "gated_identity")
 		return false
 	}
 	stream, fresh := kind == evm.HeaderStreamed && !replay, kind == evm.HeaderForkPolled

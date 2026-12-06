@@ -177,6 +177,29 @@ func TestSuggestLatestBlock_MajorJumpChainIdMismatchDroppedAndCordoned(t *testin
 	assert.Equal(t, int64(1000), p.LatestBlock(), "the bogus major jump must NOT enter the shared counter")
 }
 
+// An endpoint cross-wired to a chain lower than its own reports heads far
+// below its counter: the move down is checked too. The mismatch cordons it,
+// and its next header, even one just below the counter, is not accepted. On
+// the right chain a major move down passes and leaves the counter.
+func TestObserveHead_MajorDropChainIdMismatchRejectedAndCordoned(t *testing.T) {
+	up := newSuggestGateUpstream(123, "999", nil)
+	p := newGateTestPoller(t, up)
+	p.SuggestLatestBlock(5_000_000, time.Now())
+	require.Equal(t, int64(5_000_000), p.LatestBlock())
+
+	assert.False(t, p.ObserveHead(1000, time.Now()), "a header from a lower chain is not accepted")
+	assert.True(t, up.isCordoned(), "a proven cross-wired endpoint must be cordoned")
+	assert.False(t, p.ObserveHead(4_999_999, time.Now()), "a cordoned endpoint's header below its counter is not accepted")
+	assert.Equal(t, int64(5_000_000), p.LatestBlock())
+
+	same := newSuggestGateUpstream(123, "123", nil)
+	q := newGateTestPoller(t, same)
+	q.SuggestLatestBlock(5_000_000, time.Now())
+	assert.True(t, q.ObserveHead(1000, time.Now()), "a checked move down on the right chain passes")
+	assert.False(t, same.isCordoned())
+	assert.Equal(t, int64(5_000_000), q.LatestBlock(), "a move down never lowers the counter")
+}
+
 // chainIdRecheckFast shortens the chain-identity recheck for one test.
 func chainIdRecheckFast(t *testing.T) {
 	prev := ChainIdCordonRecheck.Load()

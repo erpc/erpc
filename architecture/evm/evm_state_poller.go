@@ -1376,24 +1376,27 @@ func (e *EvmStatePoller) RewindLatestBlock(blockNumber int64) {
 }
 
 // ObserveHead is the per-upstream part of intake for a source header's
-// height n, its evidence taken at at. A major jump waits for its
-// chain-identity check, so a header that passes it votes now: the
-// background check of SuggestLatestBlock moves only the counter, and the
-// header it held back would never vote. accepted: the counter holds n
-// now.
+// height n, its evidence taken at at. A cordoned endpoint's header never
+// passes. A major move waits for its chain-identity check, so a header
+// that passes it votes now: the background check of SuggestLatestBlock
+// moves only the counter, and the header it held back would never vote. A
+// move down is checked too: an endpoint cross-wired to a lower chain
+// reports heads far below its counter. Only a move up raises the counter.
+// accepted: the counter holds n now.
 func (e *EvmStatePoller) ObserveHead(n int64, at time.Time) (accepted bool) {
-	if n < 0 {
+	if n < 0 || e.ChainIdCordoned() {
 		return false
 	}
-	if current := e.latestBlockShared.GetValue(); current > 0 && n-current > e.majorHeadMoveThreshold() {
+	current := e.latestBlockShared.GetValue()
+	if current > 0 && absInt64(n-current) > e.majorHeadMoveThreshold() {
 		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
 		defer cancel()
 		if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
 			return false
 		}
+	}
+	if n >= current {
 		e.latestBlockShared.TryUpdate(e.appCtx, n, at)
-	} else {
-		e.SuggestLatestBlock(n, at)
 	}
 	return e.LatestBlock() >= n
 }

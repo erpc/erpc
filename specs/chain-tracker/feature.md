@@ -316,7 +316,7 @@ push u:  newPendingTransactions:<v>     while demand has it and admitted(u)
 |---|---|---|---|
 | 0 | Parse number, hash and parentHash into fixed types; timestamp (hex, decimal string or integer, as main reads it), logsBloom, transactionsRoot and gasUsed too, when present: one that does not parse counts as absent. A header without them still votes: it gives no block time sample, no bloom verdict and no receipts skip, and an empty receipts answer for it is a failed fetch (§11). With integrity on, such a header still faces check 1, where its hash must recompute | network intake | drop; `outcome="malformed"` |
 | 1 | Header integrity, while integrity is on (§13) | network intake | drop; `erpc_integrity_violation_total` |
-| 2 | Chain identity on a major jump | poller, `ObserveHead` | the header waits for its `eth_chainId` check and votes once it passes; drop when it fails, `outcome="gated_identity"`. Client answers check in the background (`SuggestLatestBlock`) |
+| 2 | Chain identity on a major move, up or down (a cordoned endpoint's header drops at once) | poller, `ObserveHead` | the header waits for its `eth_chainId` check and votes once it passes; drop when it fails, `outcome="gated_identity"`. A move down never lowers the counter. Client answers check in the background (`SuggestLatestBlock`) |
 | 3 | Per-upstream head counter | poller | — |
 | 4 | `voter(u)` (§6.2) | network intake | held, no hash vote |
 
@@ -324,7 +324,7 @@ push u:  newPendingTransactions:<v>     while demand has it and admitted(u)
 - Hashes compare as bytes: `0xAB…` and `0xab…` are one block.
 - Client answers to `eth_getBlockByNumber(latest)` move the head counter where the tag still reaches upstreams (`translateLatestTag: false`, `skip-interpolation`), best-effort and non-blocking (#450), and reach the trackers without a vote.
 - The chain-identity cordon (`cordonForChainIdMismatch`) expires: the poller checks `eth_chainId` every 5 min and uncordons after 2 matching checks in a row; a mismatched major jump cordons again (#997).
-- While an upstream is cordoned for chain identity, every head it reports — poll, push or client answer — is dropped before its counter, so a cross-wired endpoint never moves a counter; only the 5-minute recheck (2 matches) lifts the cordon.
+- While an upstream is cordoned for chain identity, every head it reports — poll, push, held block fetch or client answer, below its counter too — is dropped before its counter, so a cross-wired endpoint never moves a counter, votes or seeds the cache; only the 5-minute recheck (2 matches) lifts the cordon.
 - Pending transactions pass check 4 and topic admission, then enter the mempool feed.
 
 ## 6. Head model: eleven concepts

@@ -648,8 +648,8 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 // before the poller takes it. Until then it must not vote: a head from an
 // endpoint now answering for another chain must never reach clients. A
 // proven mismatch cordons the upstream, and while it is cordoned even its
-// small advances are withheld (spec §5); only the recheck's 2 matches lift
-// the cordon, after which its heads vote again.
+// small advances and held blocks are withheld (spec §5); only the recheck's
+// 2 matches lift the cordon, after which its heads vote again.
 func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -690,6 +690,8 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	require.Never(t, func() bool {
 		return u.EvmStatePoller().LatestBlock() != 1000 || pinned(network) > 1000
 	}, 300*time.Millisecond, 20*time.Millisecond, "a cordoned upstream's small advances are withheld")
+	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "b", 999), Kind: evm.HeaderHeld, SentAt: time.Now(), RecvAt: time.Now()}),
+		"a cordoned upstream's held block below its counter does not pass")
 
 	// Endpoint fixed: the recheck lifts the cordon and its heads vote again.
 	fixed.Store(true)
