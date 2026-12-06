@@ -1164,26 +1164,30 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 }
 
 // EvmAwaitRangeHolder waits, for the range check of req's range ending at
-// toBlock (spec §6.4 range check), until u, whose counter is below
-// toBlock, holds it, at most W or until ctx ends, and reports whether it
-// does. While toBlock is above the lane's Latest, the wait is the lane's
-// read ahead (readAhead): the clock's shared fetch brings it, and the wait
-// fetches nothing of its own. Once the block exists (the lane's Latest
-// reaches it), an untried upstream of u's tier whose evidence shows it
-// goes first: u is skipped with no fetch (holderAhead). With none, u is
-// Asked for toBlock once (askRange), one Ask per upstream and block that
-// every range check waiting on it shares, and the wait runs to its
-// answer. u holds toBlock only by its evidence: its hash vote, counter or
-// a by-number answer (reachedHead, uncredited). Time is no evidence: a
-// node lacking the block answers a one-block range empty, the same answer
-// as an empty block's, and admitted on its held wait alone, that empty
-// answer reached clients as the range's. An answer that leaves u below
-// toBlock ends the wait. A first attempt waits at most a block time, from
-// its start at or below Latest, else from its Ask; the retry up to W. A
-// node one block short of a block the lane holds is the usual case at a
-// 0.3 s chain's tip: with no Ask its counter waited for its next poll and
-// the range failed (§19 P12).
-func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, toBlock int64) bool {
+// toBlock (spec §6.4 range check), until u, whose counter is below need,
+// reaches need, at most W or until ctx ends, and reports whether it does.
+// need is toBlock, or toBlock plus u's latestBlockMinus margin: u serves
+// toBlock only once its head is that far past it. While toBlock is above
+// the lane's Latest, the wait is the lane's read ahead (readAhead): the
+// clock's shared fetch brings it, and the wait fetches nothing of its own.
+// Once the block exists (the lane's Latest reaches toBlock), an untried
+// upstream of u's tier whose evidence shows it goes first: u is skipped
+// with no fetch (holderAhead). With none, u is Asked for need once
+// (askRange), one Ask per upstream and block that every range check
+// waiting on it shares, and the wait runs to its answer. u reaches need
+// only by its evidence: its hash vote, counter or a by-number answer
+// (reachedHead, uncredited). Time is no evidence: a node lacking the block
+// answers a one-block range empty, the same answer as an empty block's,
+// and admitted on its held wait alone, that empty answer reached clients
+// as the range's. An answer that leaves u below need ends the wait. A
+// first attempt waits at most a block time, from its start when toBlock
+// is at or below Latest, else from its Ask; the retry up to W. A node one
+// block short of a block the lane holds is the usual case at a 0.3 s
+// chain's tip: with no Ask its counter waited for its next poll and the
+// range failed (§19 P12). Waiting on need as the block, a tip range to a
+// node with a margin waited W for a block that did not exist yet, never
+// trying the holder.
+func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, toBlock, need int64) bool {
 	sel := selectorOf(req)
 	head := n.requestHead(ctx, req)
 	if toBlock > head.Latest {
@@ -1220,23 +1224,29 @@ func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.Normalize
 	if toBlock <= head.Latest {
 		short = limit()
 	}
+	t := n.laneTracker(sel)
 	asked := !known || eu == nil
 	var answer <-chan struct{}
 	for {
 		computed := n.headsComputed()
-		if reached := n.reachedHead(u, 0); reached > 0 && common.EvmHeadReaches(u, reached, toBlock) {
+		var moved <-chan struct{}
+		if t != nil {
+			moved = t.Changed()
+		}
+		if reached := n.reachedHead(u, 0); reached > 0 && common.EvmHeadReaches(u, reached, need) {
 			return true
 		}
 		if !asked && n.headFor(tipScope{sel: sel}).Latest >= toBlock {
 			if n.holderAhead(req, u, toBlock) {
 				return false
 			}
-			answer, asked, short = n.askRange(eu, toBlock), true, limit()
+			answer, asked, short = n.askRange(eu, need), true, limit()
 		}
 		select {
 		case <-computed:
+		case <-moved:
 		case <-answer:
-			if !common.EvmHeadReaches(u, n.reachedHead(u, 0), toBlock) {
+			if !common.EvmHeadReaches(u, n.reachedHead(u, 0), need) {
 				return false
 			}
 			answer = nil
