@@ -246,10 +246,11 @@ type ChainTracker struct {
 	// (countVotes); spineTop and forkScratch are pick's scratch.
 	spine       spine
 	spineTop    []*node
-	forkScratch []uint64
-	// forks are the heights holding two headers or more: only below one
-	// may a header hold two children.
-	forks map[uint64]struct{}
+	forkScratch []int
+	// forks are the held headers with two children or more: a null round
+	// lets those children sit at different heights, so no height shows
+	// the fork.
+	forks map[*node]struct{}
 	// odd are the held headers whose timestamp is 0 or older than their
 	// parent's (markOdd).
 	odd map[*node]struct{}
@@ -621,7 +622,7 @@ func (t *ChainTracker) clear() {
 	t.nodes = make(map[[32]byte]*node)
 	t.waiting = make(map[[32]byte][]*node)
 	t.notGaps = make(map[[32]byte]uint64)
-	t.heights, t.forks = make(map[uint64][]*node), make(map[uint64]struct{})
+	t.heights, t.forks = make(map[uint64][]*node), make(map[*node]struct{})
 	t.odd = make(map[*node]struct{})
 	t.spine.cut(t.spine.len() - 1)
 	t.pinRun, t.badLink = pinRun{}, nil
@@ -1313,6 +1314,9 @@ func (t *ChainTracker) hold(h *chainHeader) *node {
 	if p := t.nodes[h.parentHash]; p != nil && t.nulls.links(p.h, h) {
 		nd.parent = p
 		p.children = append(p.children, nd)
+		if len(p.children) == 2 {
+			t.forks[p] = struct{}{}
+		}
 	} else {
 		t.waiting[h.parentHash] = append(t.waiting[h.parentHash], nd)
 		t.exts[nd] = &extension{atBase: h.number == 0}
@@ -1321,9 +1325,6 @@ func (t *ChainTracker) hold(h *chainHeader) *node {
 	t.held.Store(h.hashHex, h)
 	t.treesDirty = true
 	t.heights[h.number] = append(t.heights[h.number], nd)
-	if len(t.heights[h.number]) == 2 {
-		t.forks[h.number] = struct{}{}
-	}
 	t.markOdd(nd)
 	if t.maxHeld == nil || h.number > t.maxHeld.number {
 		t.maxHeld = h
@@ -1347,6 +1348,9 @@ func (t *ChainTracker) join(nd *node) {
 		}
 		c.parent = nd
 		nd.children = append(nd.children, c)
+		if len(nd.children) == 2 {
+			t.forks[nd] = struct{}{}
+		}
 		t.markOdd(c)
 		if e := t.exts[c]; e != nil && e.walk > 0 && !e.atBase && (walk == nil || e.walk > walk.walk) {
 			walk = e
@@ -1445,15 +1449,15 @@ func (t *ChainTracker) drop(n *node, base bool) {
 	}
 	delete(t.odd, n)
 	t.heights[n.h.number] = slices.DeleteFunc(t.heights[n.h.number], func(o *node) bool { return o == n })
-	switch len(t.heights[n.h.number]) {
-	case 0:
+	if len(t.heights[n.h.number]) == 0 {
 		delete(t.heights, n.h.number)
-		fallthrough
-	case 1:
-		delete(t.forks, n.h.number)
 	}
+	delete(t.forks, n)
 	if p := n.parent; p != nil {
 		p.children = slices.DeleteFunc(p.children, func(o *node) bool { return o == n })
+		if len(p.children) < 2 {
+			delete(t.forks, p)
+		}
 	} else {
 		t.unwait(n)
 		delete(t.exts, n)
@@ -1835,10 +1839,10 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 		tie = nil
 	}
 
-	// Below the lowest fork above it, a spine header holds one child, the
-	// next spine header, which the descent follows while a vote reaches it
-	// or it is pinned: such a run is taken at once, so the descent costs
-	// the forks it meets, not the depth held.
+	// Up to the lowest fork at or above it, a spine header holds one
+	// child, the next spine header, which the descent follows while a vote
+	// reaches it or it is pinned: such a run is taken at once, so the
+	// descent costs the forks it meets, not the depth held.
 	spine := counts.spine
 	run := len(spine) - 1
 	forks := t.forkScratch[:0]
@@ -1850,9 +1854,9 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 		if pinned, _ := position(spine, t.pins[0].h.number); reached+1 < pinned {
 			run = reached
 		}
-		for n := range t.forks {
-			if n > spine[0].h.number && n <= spine[len(spine)-1].h.number {
-				forks = append(forks, n)
+		for p := range t.forks {
+			if i, ok := spineIndex(spine, p); ok {
+				forks = append(forks, i)
 			}
 		}
 		slices.Sort(forks)
@@ -1868,9 +1872,8 @@ func (t *ChainTracker) pick(counted []voter) (path []*node, tie []*node) {
 	for cur := root; ; {
 		if i, ok := spineIndex(spine, cur); ok && i < run {
 			j := run
-			if k, _ := slices.BinarySearch(forks, cur.h.number+1); k < len(forks) {
-				fork, _ := position(spine, forks[k])
-				j = min(j, fork-1)
+			if k, _ := slices.BinarySearch(forks, i); k < len(forks) {
+				j = min(j, forks[k])
 			}
 			if j > i {
 				if onSpine {
@@ -2445,9 +2448,9 @@ func (t *ChainTracker) evict() {
 	var out []*node
 	floor := ref.number - min(ref.number, uint64(t.window))
 	var deepForks, oddHeights []uint64
-	for n := range t.forks {
-		if n <= floor {
-			deepForks = append(deepForks, n)
+	for p := range t.forks {
+		if p.h.number < floor {
+			deepForks = append(deepForks, p.h.number)
 		}
 	}
 	slices.Sort(deepForks)
@@ -2456,11 +2459,11 @@ func (t *ChainTracker) evict() {
 	}
 	slices.Sort(oddHeights)
 	// In the pins' tree a header within reorgWindow of ref keeps every
-	// header above it. A pin maxBackfill keeps does too while no fork
-	// below reorgWindow and no odd header up to ref lies above it: then
-	// every pin above it is no older than it and no newer than ref, so
-	// within maxBackfill of ref. The walk stops there, so it costs what
-	// leaves the window.
+	// header above it. A pin maxBackfill keeps does too while no fork at or
+	// above it branches below reorgWindow and no odd header up to ref lies
+	// above it: then every pin above it is no older than it and no newer
+	// than ref, so within maxBackfill of ref. The walk stops there, so it
+	// costs what leaves the window.
 	above := func(hs []uint64, n, to uint64) bool {
 		k, _ := slices.BinarySearch(hs, n+1)
 		return k < len(hs) && hs[k] <= to
@@ -2469,8 +2472,9 @@ func (t *ChainTracker) evict() {
 		if n.h.number >= floor {
 			return true
 		}
+		k, _ := slices.BinarySearch(deepForks, n.h.number)
 		return t.pinned(n) && t.backfills(ref, n.h) &&
-			!above(deepForks, n.h.number, floor) && !above(oddHeights, n.h.number, ref.number)
+			k == len(deepForks) && !above(oddHeights, n.h.number, ref.number)
 	}
 	for r := range t.exts {
 		var top *chainHeader
