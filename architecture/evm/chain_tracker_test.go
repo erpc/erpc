@@ -1106,7 +1106,7 @@ func TestHeadFetcher_Loop(t *testing.T) {
 				if at := f.ups[id].askedAt; at.After(want) {
 					want = at
 				}
-				assert.True(t, afterOf(id).Equal(want), "%s: a tick takes an answer sent after the top sight and the voter's last answer taken (after now, P20-asym-slow fetched 2.47 a block)", id)
+				assert.True(t, afterOf(id).Equal(want), "%s: a tick takes an answer sent after the top sight and the voter's last answer taken: one the lane has not taken yet", id)
 			}
 		}},
 		{"after an idle spell longer than the window's blocks, the chain's head is a sight and the fresh read's number", func(t *testing.T, c *ChainTracker, f *headFetcher) {

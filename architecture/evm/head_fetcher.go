@@ -804,11 +804,9 @@ func (t *ChainTracker) endFresh() {
 // fire sends the loop's fetch of kind to voter id: a hash Ask that the
 // voter's fetch in flight meets, or its answer sent after a floor. A
 // tick's floor is the top sight and the voter's last answer taken, so a
-// tick joins only evidence the lane has not taken: a floor of now barred
-// those joins, and P20-asym-slow's ticks fetched 0.05-0.12 a block more
-// (2.47 a block); a floor without the last answer took one already in,
-// a token for no new evidence (review round 6). A fresh read's and a
-// proof's floor is now: a health poll's answer up to 0.7 bt old met a
+// tick joins only evidence the lane has not taken: one already taken
+// cost a token for no new evidence (review round 6). A fresh read's and
+// a proof's floor is now: a health poll's answer up to 0.7 bt old met a
 // fresh read's fetch, which served the block before the idle spell; a
 // proof's met evidence from before the proof came, which predates the
 // block (P23-band: 0.75 proofs a block, all joined). Each spends a token
