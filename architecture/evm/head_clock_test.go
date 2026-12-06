@@ -265,6 +265,20 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 10, "the voter that does not trail takes them: %v", got)
 		assert.LessOrEqual(t, n.early(), 2.0, "early answers stop with the trailing target: %v", got)
 	})
+
+	// A held read's miss gives a voter the clock never fetched its first
+	// bound, a lack: no evidence it holds a block, so no rung's credit.
+	// Scored on its 5 ms lack and the unknown round trip, it took the
+	// probe ahead of a measured holder 30 ms away that holds blocks 250
+	// ms after their sight.
+	t.Run("a voter whose only bound is a lack gets no rung's credit", func(t *testing.T) {
+		var c headClock
+		c.reset()
+		c.sampleRTT("v-good", 30*time.Millisecond)
+		c.bound("v-good", 250*time.Millisecond, true)
+		c.bound("v-lag", 5*time.Millisecond, false)
+		assert.Equal(t, 280*time.Millisecond, c.bestScore([]clockCandidate{{id: "v-good"}, {id: "v-lag"}}), "the measured holder's score")
+	})
 }
 
 // A cold instance reads the block time as health.ColdBlockTime (1 s)

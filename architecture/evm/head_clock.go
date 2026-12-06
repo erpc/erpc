@@ -276,6 +276,16 @@ func (v *clockVoter) holdAfter() (time.Duration, bool) {
 	return d, held
 }
 
+// measured reports whether a current hold bound of v saw it hold a block:
+// only then does its score (round trip plus held wait) rank it for a
+// rung. A lack alone, which a held read's miss gives a voter the clock
+// never fetched, scored it on its lack and an unknown round trip, ahead
+// of a measured holder.
+func (v *clockVoter) measured() bool {
+	_, held := v.holdAfter()
+	return held
+}
+
 // heldWait is how long after a block's first sight v most likely holds it,
 // for a held block's attempts (spec §6.4 held): of its current bounds, the
 // shortest held bound at or past its longest lack, else that lack, 0 with
@@ -1024,7 +1034,7 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	}
 	var turns []clockCandidate
 	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+		if v := c.ups[cand.id]; v != nil && v.measured() && c.score(cand.id) <= best+bt/4 {
 			turns = append(turns, cand)
 		} else {
 			c.votes = append(c.votes, cand.id)
@@ -1115,7 +1125,7 @@ func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt t
 	best := c.bestScore(cands)
 	due, _ := c.dueTurns(cands, sk, bt)
 	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+		if v := c.ups[cand.id]; v != nil && v.measured() && c.score(cand.id) <= best+bt/4 {
 			r := clockRung{id: cand.id, at: sk.Add(-c.rttOf(cand.id)), kind: "probe", turn: true}
 			c.ladder, c.rungs = true, []clockRung{r}
 			cand.poller.ClockTurn(r.at)
@@ -1125,12 +1135,12 @@ func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt t
 	c.rungs = []clockRung{{at: p.Add(c.pushLate(bt)), kind: "probe"}}
 }
 
-// bestScore is the lowest score among cands with hold bounds, -1 with
-// none.
+// bestScore is the lowest score among cands that held a block (measured),
+// -1 with none.
 func (c *headClock) bestScore(cands []clockCandidate) time.Duration {
 	best := time.Duration(-1)
 	for _, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
+		if v := c.ups[cand.id]; v != nil && v.measured() {
 			if s := c.score(cand.id); best < 0 || s < best {
 				best = s
 			}
@@ -2135,40 +2145,38 @@ func (p *holdCredit) holdsLikely(id string, s clockSight, now time.Time) bool {
 // not among the recent sights, or id has no such bound: no evidence says
 // when it holds a block.
 func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
+	at, ok, _ := t.HoldOf(id, n, surely)
+	return at, ok
+}
+
+// HoldOf is HeldAt, and whether every hold bound of upstream id saw it
+// lack a block (lacked): measured, it held none yet, from the same
+// publish. Such an upstream goes after the likely holders on a held
+// read, not at once as one with no bound: a miss gives only its lack, so
+// one that only ever missed went first on every block's held read and
+// missed again.
+func (t *ChainTracker) HoldOf(id string, n uint64, surely bool) (at time.Time, ok, lacked bool) {
 	p := t.credit.Load()
 	if p == nil {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
+	_, bounded := p.wait[id]
 	after, held := p.after[id]
+	lacked = bounded && !held
 	if surely {
 		after, held = p.sure[id]
 	} else {
 		after = p.wait[id]
 	}
 	if !held {
-		return time.Time{}, false
+		return time.Time{}, false, lacked
 	}
 	for _, s := range p.sights {
 		if s.number == n {
-			return s.from.Add(after), true
+			return s.from.Add(after), true, lacked
 		}
 	}
-	return time.Time{}, false
-}
-
-// OnlyLacked reports whether every hold bound of upstream id saw it lack a
-// block: measured, it held none yet (spec §6.4 held). Such an upstream
-// goes after the likely holders on a held read, not at once as one with
-// no bound: a miss gives only its lack, so one that only ever missed went
-// first on every block's held read and missed again.
-func (t *ChainTracker) OnlyLacked(id string) bool {
-	p := t.credit.Load()
-	if p == nil {
-		return false
-	}
-	_, bounded := p.wait[id]
-	_, held := p.after[id]
-	return bounded && !held
+	return time.Time{}, false, lacked
 }
 
 // ObserveHold takes a request's answer from upstream id for block n, sent

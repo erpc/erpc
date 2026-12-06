@@ -474,6 +474,24 @@ func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 		got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, reg[0], reg[1]}, int64(tip), false)
 		return got[len(got)-1].Id() == low.Id()
 	}, 5*time.Second, 20*time.Millisecond, "an upstream that only missed goes after the voters that hold tip")
+
+	// Alone, it goes at once, as with no bound: a wait of a block time
+	// would date its next held bound a block late.
+	start := time.Now()
+	n.nw.awaitHolder(context.Background(), req, []common.Upstream{low}, int64(tip), false)
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "only an upstream that lacked: no wait")
+
+	// It goes after a holder whose held wait passes the first attempt's
+	// wait too: http-slow, as far behind, held tip 5 s after its sight.
+	slow := lowUpstream{Upstream: reg[1], id: "http-slow", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(slow.Id(), tip, time.Now().Add(5*time.Second), true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		_, ok := n.nw.chainTracker.HeldAt(slow.Id(), tip, false)
+		return ok
+	}, 5*time.Second, 20*time.Millisecond, "http-slow's held wait is published")
+	got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, slow}, int64(tip), false)
+	assert.Equal(t, slow.Id(), got[0].Id(), "the holder first, though its held wait is past a block time")
 }
 
 // lowUpstream is an upstream under another id whose polled head stands at

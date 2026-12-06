@@ -839,8 +839,10 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // (spec §6.4 held): those whose evidence shows bn now first (mayHold),
 // then by bn's first sight plus each one's held wait (ChainTracker.
 // HeldAt), when it most likely holds it, one with no bound at once, so
-// its answer measures it, one whose bounds only saw it lack blocks last
-// (OnlyLacked). The order is read again at each head pass
+// its answer measures it, one whose bounds only saw it lack blocks after
+// all of them (HoldOf, lacked); with only those left it sends at once, as
+// before: a wait would only date its next hold bound late. The order is
+// read again at each head pass
 // and each publish of hold evidence: a holder's counter or a by-number
 // answer reaching bn ends the wait (mayHold), as q of them reach the
 // lane's Firm: celo's held `eth_call`s slept a lack spike's estimate to W
@@ -870,16 +872,19 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 	at := make(map[string]time.Time, len(ups))
 	fit := callGasFit(ctx, req)
 	out := slices.Clone(ups)
+	lacked := time.Unix(1<<40, 0)
 	for {
 		computed, moved := n.headsComputed(), t.CreditMoved()
 		for _, u := range out {
 			var a time.Time
-			switch held, ok := t.HeldAt(u.Id(), uint64(bn), retry); {
+			switch held, ok, onlyLacked := t.HoldOf(u.Id(), uint64(bn), retry); {
 			case n.mayHold(u, bn, credit, nil):
 			case ok:
 				a = held
-			case retry || t.OnlyLacked(u.Id()):
+			case retry:
 				a = limit
+			case onlyLacked:
+				a = lacked
 			}
 			at[u.Id()] = a
 		}
@@ -887,6 +892,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
 		})
 		due := at[out[0].Id()]
+		if due.Equal(lacked) {
+			return out
+		}
 		if due.After(limit) {
 			due = limit
 		}
