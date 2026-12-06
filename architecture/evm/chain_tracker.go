@@ -2645,9 +2645,10 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		}
 	}
 	h, prev := s.viewHead(), old.viewHead()
-	// Only a pins move lowers the view (spec §6.5 Head rule 5): a Head
-	// that fell while its pin stands is a bug of the view.
-	if h != nil && prev != nil && h.number < prev.number && s.pinAt(prev.number) == prev {
+	// Only a pins move or a guarantee lowers the view (spec §6.5 Head rule
+	// 5): a Head that fell while its pin stands and within the guarantee is
+	// a bug of the view.
+	if h != nil && prev != nil && h.number < prev.number && s.pinAt(prev.number) == prev && (s.backing.guarantee <= 0 || prev.number <= uint64(s.backing.guarantee)) {
 		common.ViolateInvariant(t.network.Logger(), t.projectId(), t.networkLabel(), common.InvariantLatestRegressed).
 			Str("group", t.group).Uint64("head", h.number).Uint64("previous", prev.number).Str("previousHash", hexHash(prev.hash)).
 			Msg("chain tracker view fell below a Head that is still pinned")
