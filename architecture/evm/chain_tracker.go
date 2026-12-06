@@ -980,10 +980,13 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 		nd = t.hold(h)
 	}
 	// The block clock's phase: the first local sight of each new number,
-	// on any channel. A pushing voter that reports often (within a block)
-	// and newly reaches a number another channel brought first lags by the
-	// gap; a fetch lags as headClock.answered says. A held block says only
-	// that its voter holds it, not that it lacked the next.
+	// by a vote on any channel. A pushing voter that reports often (within
+	// a block) and newly reaches a number another channel brought first
+	// lags by the gap; a fetch lags as headClock.answered says. A held
+	// block says only that its voter holds it, not that it lacked the
+	// next. A client's or integrity's answer is no sight: it moved the top
+	// while the view stood, so the proof of that block (Proven) was spent
+	// and Latest waited for the ladder.
 	now := time.Now()
 	from := msg.at
 	if from.IsZero() {
@@ -1008,14 +1011,14 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if t.selector == "" && h.timestamp > 0 {
 		t.observeDelays(msg, h)
 	}
-	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime(), h.timestamp)
-	t.exportOff()
 	if msg.vote != voteSource {
 		if len(t.pins) == 0 {
 			t.evict()
 		}
 		return
 	}
+	t.clock.saw(h.number, now, from, msg.via, t.sampledBlockTime(), h.timestamp)
+	t.exportOff()
 	// Rule 1: a vote whose tree does not reach the pins walks down to them
 	// when the tracker walks. Without history, a vote off the pins' tree
 	// that does not walk is a root at once, and it replaces the older
