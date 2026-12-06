@@ -3569,7 +3569,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					// eth_getBlockByNumber's null (made one above), says it
 					// lacks a held block: an index lookup's null is the
 					// block's answer, and a range gate's refusal our own.
-					heldSweep := refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData)
+					// An eth_call some routed upstream is short of the gas
+					// for sweeps none (gasShortRouted).
+					heldSweep := refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) && !gasShortRouted(loopCtx, effectiveReq)
 					switch {
 					case refusal.Rule == common.HeadBand && evm.AnswersAtOnce(effectiveReq):
 						// An eth_getBlockByNumber above Latest asks the

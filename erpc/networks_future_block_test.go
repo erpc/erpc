@@ -1032,8 +1032,8 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(2), "%s: its miss, and at most one retry on its hold wait", id)
 	}
 
-	// A sweep asks no upstream short of the call's gas while another gives
-	// it: gc4 holds 0x65 by its counter but caps eth_call gas below the
+	// A held call some routed upstream is short of the gas for sweeps
+	// none: gc4 holds 0x65 by its counter but caps eth_call gas below the
 	// call's, and lowered to its cap the call would run out of gas, an
 	// answer never retried. gc1, gc2 and gc3 lack the block: the leg's
 	// answer is their missing data, not gc4's out-of-gas result.
