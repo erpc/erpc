@@ -959,12 +959,11 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Equal(t, int64(3), heldCalls.Load(), "both misses, then the sweep's pick")
 
 	// On a network whose upstreams gave no answer at 0x65 yet: a held call
-	// every upstream misses records its first miss in its sweep, so the
-	// sweep's wait may ask the first upstream again. And a held block's
-	// index lookup answered null is the block's answer (no transaction at
-	// that index), not a node lacking it: no sweep.
+	// every upstream misses asks each at most twice, its miss and one
+	// retry on its hold wait, and fails. And a held block's index lookup
+	// answered null is the block's answer (no transaction at that index),
+	// not a node lacking it: no sweep.
 	var indexCalls atomic.Int64
-	var lackFirst atomic.Value
 	lackCalls := map[string]*atomic.Int64{"hl1": {}, "hl2": {}, "hl3": {}}
 	for _, id := range []string{"hl1", "hl2", "hl3"} {
 		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
@@ -989,7 +988,6 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_call") || !strings.Contains(body, `"0x65"`) {
 						return false
 					}
-					lackFirst.CompareAndSwap(nil, id)
 					lackCalls[id].Add(1)
 					return true
 				}).
@@ -1026,8 +1024,6 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 
 	_, err = lacking.Forward(ctx, heldReq(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
 	require.Error(t, err, "no upstream holds the block")
-	first := lackFirst.Load().(string)
-	assert.Equal(t, int64(2), lackCalls[first].Load(), "%s, the first to miss, asked again once its hold wait passed", first)
 	for id, n := range lackCalls {
 		assert.LessOrEqual(t, n.Load(), int64(2), "%s: its miss, and at most one retry on its hold wait", id)
 	}
