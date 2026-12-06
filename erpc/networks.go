@@ -3642,6 +3642,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
+						refusal.Take()
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
@@ -3688,8 +3689,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
-							if refusal.AboveFirm() {
-								refusal.Miss(leg)
+							if refusal.AboveFirm() && refusal.Miss(leg) == common.MissFinal {
+								refusal.Take()
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
 								common.SetTraceSpanError(loopSpan, err)

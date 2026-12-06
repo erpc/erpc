@@ -217,15 +217,20 @@ func (r *HeadRefusal) Unannounced() bool {
 // Miss records an empty or missing answer leg got for a block above Firm:
 // each leg's first is its retryable miss, so a miss in one leg never stops
 // another (spec §6.4: every leg gets the one retry); the leg's next is
-// final.
+// final, its answer once the leg takes it (Take): a sweep after it may
+// still find the block.
 func (r *HeadRefusal) Miss(leg *RefusalLeg) MissVerdict {
 	r.missed.Store(true)
 	if !leg.missed {
 		leg.missed = true
 		return MissRetry
 	}
-	r.answered.Store(true)
 	return MissFinal
+}
+
+// Take records that a leg took its answer after its miss (Spent).
+func (r *HeadRefusal) Take() {
+	r.answered.Store(true)
 }
 
 // MissCut is Miss for an attempt cut at its bound with no answer: the

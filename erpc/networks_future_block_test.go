@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -964,6 +965,80 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(1), "%s asked at most once", id)
 	}
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
+}
+
+// A band sweep after the leg's second miss has not taken its answer yet:
+// when the upstream it sweeps to fails for a reason of its own (a 503),
+// the network's retry of an empty answer (retryEmpty) runs again, and the
+// upstream answers the block (spec §6.4 band sweep).
+func TestForward_BandBlock_SweepFailureLeavesTheNetworkRetry(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var asked []string
+	var fx3Calls atomic.Int64
+	for _, id := range []string{"fx1", "fx2", "fx3"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockTransactionCountByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					mu.Lock()
+					asked = append(asked, id)
+					mu.Unlock()
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":null}`
+					if id == "fx3" {
+						if fx3Calls.Add(1) == 1 {
+							res.StatusCode = http.StatusServiceUnavailable
+							body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"service unavailable"}}`
+						} else {
+							body = `{"jsonrpc":"2.0","id":1,"result":"0x7"}`
+						}
+					}
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// fx1 reports 101 but lacks it: 101 is in the band (Latest 100).
+	tip, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "fx1", chainID: 123, latestBlock: 101},
+		{id: "fx2", chainID: 123, latestBlock: 100},
+		{id: "fx3", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, tip)
+	ex, err := NewNetworkExecutor(&common.FailsafeConfig{
+		MatchMethod: "*",
+		Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+	}, tip.logger, nil, nil)
+	require.NoError(t, err)
+	tip.failsafeExecutors = []*networkExecutor{ex}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockTransactionCountByNumber","params":["0x65"]}`))
+	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+	resp, err := tip.Forward(ctx, req)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"fx1", "fx2", "fx3"}, asked[:min(3, len(asked))], "the leg's two misses, then the sweep")
+	require.NoError(t, err, "asked %v", asked)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x7"`, string(jrr.GetResultBytes()), "the network retry reaches fx3 again, which answers")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one
