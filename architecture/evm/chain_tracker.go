@@ -1507,8 +1507,12 @@ func (t *ChainTracker) rootOf(n *node) *node {
 	return n
 }
 
-func (t *ChainTracker) pinned(n *node) bool {
-	return t.pinNode(n.h.number) == n
+func (t *ChainTracker) pinned(n *node) bool { return onPath(t.pins, n) }
+
+// onPath reports whether n is path's block at its height.
+func onPath(path []*node, n *node) bool {
+	i, ok := position(path, n.h.number)
+	return ok && path[i] == n
 }
 
 // voter is one counted vote: who cast it and for which held header.
@@ -1590,10 +1594,13 @@ func (t *ChainTracker) pinNode(n uint64) *node {
 	return nil
 }
 
-// branchOf is the first block of nd's branch off the pins: its oldest
-// ancestor that is not pinned.
-func (t *ChainTracker) branchOf(nd *node) *node {
-	for nd.parent != nil && !t.pinned(nd.parent) {
+// branchOf is the first block of nd's branch off the pins.
+func (t *ChainTracker) branchOf(nd *node) *node { return branchOff(t.pins, nd) }
+
+// branchOff is the first block of nd's branch off path: its oldest
+// ancestor that is not on path.
+func branchOff(path []*node, nd *node) *node {
+	for nd.parent != nil && !onPath(path, nd.parent) {
 		nd = nd.parent
 	}
 	return nd
@@ -2909,12 +2916,14 @@ func (b *pinBacking) same(o *pinBacking) bool {
 
 // backingOf counts the votes backing each pin of path. A decided settle's
 // answer on the pinned branch backs the whole branch the settle chose, so
-// a split the settle decided flows at once. A vote off the pins disputes
-// the pins above its fork point only while the pinned branch there has
-// fewer than need counted votes, or no more than the votes off it at or
-// below that point: the fork choice weighed those votes, and a lone
-// minority vote never holds back the block a majority backs (rule 2); a
-// branch it may yet win stays disputed (rule 1).
+// a split the settle decided flows at once. A vote off path disputes it
+// above its fork point only while path there has fewer than need counted
+// votes, or no more than the votes off it at or below that point: the fork
+// choice weighed those votes, and a lone minority vote never holds back
+// the block a majority backs (rule 2); a branch it may yet win stays
+// disputed (rule 1). Disputes are weighed against path, not the pins: a
+// move counts its view before it commits path as the pins, and the vote
+// on the branch it left disputes it.
 func (t *ChainTracker) backingOf(path []*node, pins []*chainHeader) *pinBacking {
 	vt := t.vendorTable()
 	b := &pinBacking{pins: pins, need: t.voters.Need, voters: len(t.voters.Hash), vendors: vt.Distinct, holders: t.voters.Holders, guarantee: t.voters.Guarantee}
@@ -2952,13 +2961,13 @@ func (t *ChainTracker) backingOf(path []*node, pins []*chainHeader) *pinBacking 
 	}
 	votes := t.baseVotes()
 	var forks []int
-	pinRoot := t.pinRoot()
+	pathRoot := t.rootOf(path[0])
 	for _, v := range votes {
 		backs(v, false, head)
-		// A vote in a tree without the pins disputes nothing: that tree
+		// A vote in a tree without path disputes nothing: that tree
 		// takes the pins only by a re-anchor on more than half the voters
 		// (pick), whose move taps replay as a reorg.
-		if t.conflicts(v.n) && t.rootOf(v.n) == pinRoot {
+		if conflictsOn(path, v.n) && t.rootOf(v.n) == pathRoot {
 			forks = append(forks, pinUnder(v.n))
 		}
 	}

@@ -242,6 +242,43 @@ func TestChainTracker(t *testing.T) {
 		assert.Equal(t, testHash("b", 11), v, "a tie keeps the pinned child")
 	})
 
+	// The move to 11bb is weighed against the pins it makes: c's vote on
+	// 11aa, pinned until then, disputes 11bb, which only 2 of q=3 votes
+	// back, so the Head stays on 10 (spec §6.5).
+	t.Run("a move's head is disputed by the vote on the branch it left", func(t *testing.T) {
+		ids := []string{"a", "b", "c", "d", "e"}
+		vendors := map[string]string{}
+		for _, u := range ids {
+			vendors[u] = "vendor-" + u
+		}
+		aa := testHeader(11, testHash("aa", 11), testHash("0", 10))
+		bb := testHeader(11, testHash("bb", 11), testHash("0", 10))
+		ten := testHeader(10, testHash("0", 10), testHash("0", 9))
+		net := newSettleNetwork(t, HashVoters{Voters: ids, Hash: ids, Need: 3, Vendors: &Vendors{Of: vendors, Distinct: 5}},
+			map[string]json.RawMessage{"a": bb, "b": bb, "c": aa, "d": ten, "e": ten})
+		c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+		for _, u := range ids {
+			voteChain(t, c, u, "0", 0, 10, testHash("f", 0))
+		}
+		for _, u := range []string{"a", "b", "c"} {
+			c.Observe(u, aa, true)
+		}
+		c.Sync(context.Background())
+		h, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, testHash("aa", 11), fmt.Sprintf("0x%x", h.Hash), "3 votes back 11aa")
+
+		c.Observe("a", bb, true)
+		c.Observe("b", bb, true)
+		c.Sync(context.Background())
+		v, _ := c.HashAt(11)
+		require.Equal(t, testHash("bb", 11), v, "2 votes against 1 move the pins")
+		h, ok = c.View().Head()
+		require.True(t, ok)
+		assert.Equal(t, uint64(10), h.Number, "c's vote on 11aa disputes 11bb")
+	})
+
 	// Both voters' votes decide the tie and no other upstream is eligible:
 	// nobody can break it. On a 3-upstream network every such tie ended a
 	// round at once with 0 answers and retried it each block; with no
