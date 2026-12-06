@@ -130,9 +130,9 @@ type headClock struct {
 	// the voters it passed from.
 	edge       *clockFire
 	edgePassed []string
-	edgeTo   uint64
-	edgeBy   time.Time
-	edgeDone bool
+	edgeTo     uint64
+	edgeBy     time.Time
+	edgeDone   bool
 	// proven is the highest block shown to exist above the top sight, by a
 	// by-hash answer (Proven) or the cache's head (Sighted), at provenAt;
 	// provenBy the voter it prefers for the probe, provenHeld when that
