@@ -851,9 +851,11 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // follow-ups failed per run, most in a pod's first 10 s). It ends with
 // ctx. The request itself is the probe: no head fetch is sent for it. With
 // no upstream but those whose hash vote left the pins below bn, no holder
-// can come: it sends at once, as before the wait. Upstreams short of an
-// eth_call's gas (gasFit) go after all others, holders or not: a holder
-// short of it runs the call to an out-of-gas answer, never retried.
+// can come: it sends at once, as before the wait. Those forked go last
+// (forkedLast): their node holds another branch at bn, and with no hold
+// bound one went first. Upstreams short of an eth_call's gas (gasFit) go
+// after all others but those: a holder short of it runs the call to an
+// out-of-gas answer, never retried.
 func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest, ups []common.Upstream, bn int64, retry bool) []common.Upstream {
 	t := n.laneTracker(selectorOf(req))
 	if t == nil || len(ups) == 0 || !slices.ContainsFunc(ups, func(u common.Upstream) bool { return !n.forkedBelow(u, bn) }) {
@@ -885,6 +887,7 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
 		})
+		out = n.forkedLast(out, bn)
 		due := at[out[0].Id()]
 		if due.After(limit) {
 			due = limit
@@ -1006,8 +1009,8 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): those
 // whose evidence may hold it first (mayHold), then by when each most
-// likely holds it (ChainTracker.HeldAt), then the rest; equals by round
-// trip (byRoundTrip).
+// likely holds it (ChainTracker.HeldAt), then the rest, then those forked
+// below it (forkedLast); equals by round trip (byRoundTrip).
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64) []common.Upstream {
 	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
@@ -1025,7 +1028,14 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 		at[u.Id()] = a
 	}
 	slices.SortStableFunc(ups, func(a, b common.Upstream) int { return at[a.Id()].Compare(at[b.Id()]) })
-	return ups
+	return n.forkedLast(ups, block)
+}
+
+// forkedLast moves the upstreams whose hash vote left the pins below block
+// (forkedBelow) behind the rest, in order: their node holds another branch
+// at block, so a read of it there serves the wrong branch's data.
+func (n *Network) forkedLast(ups []common.Upstream, block int64) []common.Upstream {
+	return stablePartition(ups, func(u common.Upstream) bool { return n.forkedBelow(u, block) })
 }
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's
@@ -1098,9 +1108,11 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // hold it now: its evidence reached the block since its miss (reachedHead:
 // its counter, a by-number answer here or a push's hash vote), or, once
 // per upstream, its longest hold bound passed since the block's first
-// sight (ChainTracker.HeldAt, surely). It waits at most W from the leg's
-// first miss, or until ctx ends; nil then. Without a span the wait was a
-// gap in a trace between the miss and the retry.
+// sight (ChainTracker.HeldAt, surely). An upstream forked below the block
+// (forkedBelow) is no holder: its node holds another branch there; with
+// only those, none can come. It waits at most W from the leg's first
+// miss, or until ctx ends; nil then. Without a span the wait was a gap in
+// a trace between the miss and the retry.
 func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, sw *bandSweep, block, credit int64) common.Upstream {
 	start := time.Now()
 	ctx, span := common.StartSpan(ctx, "Network.awaitBandHolder", trace.WithAttributes(attribute.Int64("block", block)))
@@ -1118,14 +1130,15 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			moved, credited = t.Changed(), t.CreditMoved()
 		}
 		now := time.Now()
-		due := deadline
+		due, open := deadline, false
 		for _, u := range req.Upstreams() {
 			// Only an upstream that answered: one the availability gate
 			// skipped would be skipped again.
 			was, missed := sw.missed[u.Id()]
-			if !missed {
+			if !missed || n.forkedBelow(u, block) {
 				continue
 			}
+			open = true
 			if head := n.reachedHead(u, credit); head > was && common.EvmHeadReaches(u, head, block) {
 				outcome = "holder"
 				return u
@@ -1143,6 +1156,10 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			case at.Before(due):
 				due = at
 			}
+		}
+		if !open {
+			outcome = "no_holder"
+			return nil
 		}
 		wait := time.Until(due)
 		if !due.Before(deadline) && wait <= 0 {

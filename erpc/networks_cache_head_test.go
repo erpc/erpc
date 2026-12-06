@@ -498,6 +498,10 @@ func TestNetworkCacheHead_GetLogsPastCacheHeadReadsCacheWhole(t *testing.T) {
 // A held read waits for a holder (awaitHolder), but none can come when
 // every upstream's hash vote left the pins below the block: the request
 // goes at once, as it did before the wait (spec §6.4 held, §6.1 reached N).
+// With one upstream forked, every order of the block's reads (awaitHolder,
+// bandOrder) tries the other first, and a sweep's wait (awaitBandHolder)
+// never returns the forked one: its node holds another branch at that
+// height. With no bound, it went first, so its answer would measure it.
 func TestNetwork_AwaitHolder_NoHolderCanCome(t *testing.T) {
 	n := newCacheHeadNode(t, fmt.Sprintf("bds-await-%d", time.Now().UnixNano()), 3*time.Second, false)
 	tip := int64(n.chain.Tip().Number)
@@ -516,4 +520,29 @@ func TestNetwork_AwaitHolder_NoHolderCanCome(t *testing.T) {
 	got := n.nw.awaitHolder(context.Background(), req, ups, tip, true)
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "no holder can come, so the read does not wait")
 	assert.ElementsMatch(t, ups, got)
+
+	// ups[0] forks below tip+1, ups[1] does not; neither shows tip+1 nor
+	// has a hold bound of it.
+	n.nw.EvmVotesForked(map[string]int64{ups[0].Id(): tip - 1})
+	ids := func(us []common.Upstream) (out []string) {
+		for _, u := range us {
+			out = append(out, u.Id())
+		}
+		return out
+	}
+	start = time.Now()
+	got = n.nw.awaitHolder(context.Background(), req, ups, tip+1, false)
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "the upstream with no bound goes at once")
+	assert.Equal(t, []string{ups[1].Id(), ups[0].Id()}, ids(got), "the forked upstream last")
+	credit := creditCap(n.nw.requestHead(context.Background(), req))
+	assert.Equal(t, []string{ups[1].Id(), ups[0].Id()}, ids(n.nw.bandOrder(req, slices.Clone(ups), tip+1, credit)), "a sweep tries the forked upstream last")
+
+	// Its counter reached tip since its miss of tip, as a holder's would.
+	req.SetUpstreams(ups)
+	sw := &bandSweep{missed: map[string]int64{ups[0].Id(): tip - 1}, guessed: map[string]bool{}, since: time.Now()}
+	start = time.Now()
+	if u := n.nw.awaitBandHolder(context.Background(), req, sw, tip, credit); u != nil {
+		t.Errorf("a forked upstream is no holder: got %s", u.Id())
+	}
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "no other upstream missed: no holder can come")
 }
