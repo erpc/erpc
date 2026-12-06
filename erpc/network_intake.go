@@ -258,16 +258,6 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 	behind := current || !fresh && !path.moves(sh)
 	in.mu.Unlock()
 	if behind {
-		// After a reconnect the first header is the current vote; on a
-		// halted chain no newer one comes, so it renews the vote.
-		if mt := in.nw.metricsTracker; current && mt != nil && mt.RenewHashVote(u) {
-			evm.VotersChanged(in.nw)
-			in.nw.sources.wake()
-		}
-		// A poll often brings a push source's header first.
-		if current && stream {
-			in.noteStream(upstreamId, int64(cur.Number))
-		}
 		passed = current || evm.CheckSourceHeader(in.nw, u, sh)
 		// A header at the counter's height is evidence of the node's head
 		// when it was taken, so it dates the report (spec §6.4 ceiling); on
@@ -281,6 +271,16 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 				in.count(upstreamId, "gated_identity")
 				return false
 			}
+		}
+		// After a reconnect the first header is the current vote; on a
+		// halted chain no newer one comes, so it renews the vote.
+		if mt := in.nw.metricsTracker; current && mt != nil && mt.RenewHashVote(u) {
+			evm.VotersChanged(in.nw)
+			in.nw.sources.wake()
+		}
+		// A poll often brings a push source's header first.
+		if current && stream {
+			in.noteStream(upstreamId, int64(cur.Number))
 		}
 		in.count(upstreamId, "duplicate")
 		// A fetch's answer behind the vote is still the block clock's

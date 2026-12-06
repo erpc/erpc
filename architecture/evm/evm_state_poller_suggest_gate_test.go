@@ -215,6 +215,46 @@ func TestObserveHead_MajorDropChainIdMismatchRejectedAndCordoned(t *testing.T) {
 	assert.Equal(t, 1, same.chainIdChecks(), "one eth_chainId per drop, not per header")
 	assert.False(t, same.isCordoned())
 	assert.Equal(t, int64(5_000_000), q.LatestBlock(), "a move down never lowers the counter")
+
+	// A jump moves the counter far above the checked drop: a header near
+	// that drop is a new one, so a cross-wire there is checked.
+	assert.True(t, q.ObserveHead(5_000_000+2*gateTolerance, time.Now()), "a checked jump passes")
+	same.setChainId("999", nil)
+	assert.False(t, q.ObserveHead(1015, time.Now()), "after a jump, a header near the old drop is checked again")
+	require.Eventually(t, same.isCordoned, 2*time.Second, 10*time.Millisecond)
+
+	// A lagging node may climb more than the threshold between polls, and a
+	// load balancer may alternate it with a backend at the counter: neither
+	// is a new drop.
+	lb := newSuggestGateUpstream(123, "123", nil)
+	l := newGateTestPoller(t, lb)
+	l.SuggestLatestBlock(5_000_000, time.Now())
+	assert.False(t, l.ObserveHead(1000, time.Now()))
+	require.Eventually(t, func() bool { return l.ObserveHead(1001, time.Now()) }, 2*time.Second, 10*time.Millisecond)
+	assert.True(t, l.ObserveHead(1001+3*gateTolerance, time.Now()), "a checked drop climbing toward the counter passes")
+	assert.True(t, l.ObserveHead(5_000_000, time.Now()))
+	assert.True(t, l.ObserveHead(1002, time.Now()), "a backend at the counter between lagging ones clears no checked drop")
+	assert.Equal(t, 1, lb.chainIdChecks(), "neither is a new drop")
+
+	// A check that fails without proof is not sent again for every header.
+	flaky := newSuggestGateUpstream(123, "", assert.AnError)
+	s := newGateTestPoller(t, flaky)
+	s.SuggestLatestBlock(5_000_000, time.Now())
+	for range 50 {
+		assert.False(t, s.ObserveHead(1000, time.Now()))
+		time.Sleep(2 * time.Millisecond)
+	}
+	assert.Equal(t, 1, flaky.chainIdChecks(), "a failed check waits before the next")
+	assert.False(t, flaky.isCordoned())
+
+	// Genesis is a height like any other.
+	gen := newSuggestGateUpstream(123, "123", nil)
+	r := newGateTestPoller(t, gen)
+	r.SuggestLatestBlock(5_000_000, time.Now())
+	assert.False(t, r.ObserveHead(0, time.Now()))
+	require.Eventually(t, func() bool { return r.ObserveHead(0, time.Now()) }, 2*time.Second, 10*time.Millisecond,
+		"a checked drop to block 0 passes")
+	assert.Equal(t, 1, gen.chainIdChecks())
 }
 
 // chainIdRecheckFast shortens the chain-identity recheck for one test.

@@ -759,6 +759,31 @@ func TestNetworkIntake_BehindHeaderFarBelowCounterChecksChainId(t *testing.T) {
 	assert.Equal(t, int64(5000), u.EvmStatePoller().LatestBlock())
 }
 
+// A push source reconnects and sends its current vote again, but its
+// counter moved far above that vote meanwhile (another instance's polls):
+// the header waits for its chain-identity check, and until it passes, it
+// renews no hash vote the closed socket expired.
+func TestNetworkIntake_RejectedCurrentHeaderRenewsNoVote(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	network, u := setupWsTipNetwork(t, ctx, "rpc8", "http://rpc8.localhost")
+	u.EvmStatePoller().SuggestLatestBlock(5000, time.Now())
+	network.intake.Observe(evm.Observation{Upstream: "rpc8", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
+	eventuallyPinned(t, network, 5000, "the source pins 5000")
+	u.EvmStatePoller().SuggestLatestBlock(7100, time.Now())
+	require.Eventually(t, func() bool { return u.EvmStatePoller().LatestBlock() == 7100 }, 2*time.Second, 10*time.Millisecond)
+
+	network.intake.disconnected("rpc8")
+	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc8", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()}),
+		"the drop's first header waits for its check")
+	v, ok := network.intake.hashVote(u)
+	require.True(t, ok)
+	assert.True(t, v.Expired, "a header that did not pass renews no hash vote")
+}
+
 // An indexer backfills blocks through the tracker while a source votes:
 // 2,046 client answers, as many as the mailbox lets queue ahead of a vote
 // (1,023 in the batch the tracker took, 1,023 queued), stand before the
