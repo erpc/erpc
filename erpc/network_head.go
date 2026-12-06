@@ -887,8 +887,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
 		})
-		out = n.forkedLast(out, bn)
-		if n.forkedBelow(out[0], bn) {
+		forked := n.forked.Load()
+		out = forkedLast(forked, out, bn)
+		if forkedIn(forked, out[0], bn) {
 			// Every upstream forked below bn while it waited: no holder
 			// can come, as at the start.
 			return out
@@ -1033,17 +1034,17 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 		at[u.Id()] = a
 	}
 	slices.SortStableFunc(ups, func(a, b common.Upstream) int { return at[a.Id()].Compare(at[b.Id()]) })
-	return n.forkedLast(ups, block)
+	return forkedLast(n.forked.Load(), ups, block)
 }
 
 // forkedLast moves the upstreams whose hash vote left the pins below block
-// (forkedBelow) behind the rest, in order: their node holds another branch
-// at block, so a read of it there serves the wrong branch's data. It reads
-// the forked set once: stablePartition asks its predicate in more than one
-// pass, and a set the tracker swapped between them dropped or doubled an
-// upstream.
-func (n *Network) forkedLast(ups []common.Upstream, block int64) []common.Upstream {
-	forked := n.forked.Load()
+// in forked, one read of the set (forkedIn), behind the rest, in order:
+// their node holds another branch at block, so a read of it there serves
+// the wrong branch's data. stablePartition asks its predicate in more
+// than one pass, and a set the tracker swapped between them dropped or
+// doubled an upstream; a caller that checks the order after reads the
+// same set.
+func forkedLast(forked *map[string]int64, ups []common.Upstream, block int64) []common.Upstream {
 	return stablePartition(ups, func(u common.Upstream) bool { return forkedIn(forked, u, block) })
 }
 
@@ -1140,11 +1141,14 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 		}
 		now := time.Now()
 		due, open := deadline, false
+		// One read of the forked set per pass: read per upstream, a swap
+		// mid-pass could skip every upstream and end the wait.
+		forked := n.forked.Load()
 		for _, u := range req.Upstreams() {
 			// Only an upstream that answered: one the availability gate
 			// skipped would be skipped again.
 			was, missed := sw.missed[u.Id()]
-			if !missed || n.forkedBelow(u, block) {
+			if !missed || forkedIn(forked, u, block) {
 				continue
 			}
 			open = true
