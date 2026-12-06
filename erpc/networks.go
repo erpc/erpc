@@ -2704,20 +2704,27 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // once the view takes it. Then failover tiers, then voters with a stale
 // hash vote, and voters on a minority fork last. An eth_call that names
 // more gas than some upstreams give puts those after all others
-// (gasShortLast).
+// (gasShortLast). A transaction lookup by hash (evm.NullTxLookup) names no
+// block; a transaction is most often at the tip, so the upstreams that may
+// hold Latest go first: in policy order, a tip receipt's misses retried
+// every node behind the tip before the one at it.
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
-	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && (bn > 0 || evm.ReadsBlock(method)) {
+	txLookup := bn == 0 && evm.NullTxLookup(req)
+	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && (bn > 0 || evm.ReadsBlock(method) || txLookup) {
 		head := n.requestHead(ctx, req)
 		headBlock := head.Latest > 0 && (bn == head.Latest || bn == 0 && evm.ReadsBlock(method) && readsHeadTag(ctx, req, head.Latest))
 		var holds func(common.Upstream) bool
 		front, back := upsList, []common.Upstream(nil)
-		if bn > 0 {
+		switch {
+		case bn > 0:
 			if tag {
 				holds = n.tagHolds(req, bn)
 			} else {
 				holds = n.thinHolds(req, head, bn)
 			}
 			front, back = n.splitHolders(upsList, bn, creditCap(head), holds)
+		case txLookup && head.Latest > 0:
+			front, back = n.splitHolders(upsList, head.Latest, creditCap(head), nil)
 		}
 		if headBlock {
 			front = slices.Clone(front)
@@ -3348,9 +3355,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// The fallback escape below swaps in its own picker, leaving the
 		// request's routed list untouched for later retries.
 		nextUpstream := effectiveReq.NextUpstream
-		// headOrdered: a miss of a read naming no block put this leg's
-		// picks in head order (headFirst).
-		headOrdered := false
 		// gas orders this leg's picks of an eth_call that names its gas.
 		gas := callGasFit(execSpanCtx, effectiveReq)
 		// An empty result is a miss (rather than a legitimate answer, like a
@@ -3652,13 +3656,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 						finalEmpty = true
 					}
-				}
-				// A read naming no block that missed retries head first,
-				// once per leg: in routing order, a tip receipt by hash
-				// asked every node behind the tip before the one at it.
-				if missing && !headOrdered && !oneUpstreamOnly && !refusal.AboveFirm() && requestBlockNumber(loopCtx, effectiveReq) <= 0 {
-					headOrdered = true
-					nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, 0)
 				}
 
 				// Return immediately when the result is usable:
@@ -5168,10 +5165,9 @@ func isFallbackTier(u common.Upstream) bool {
 // not yet attempted that NextUpstream may still select, ordered by their
 // heads as they are now, those holding bn first, with no I/O; for a Held
 // block, by when each most likely holds it, after waiting for the first
-// (awaitHolder). A read that names no block (bn 0) orders by the request
-// Head's Latest: a receipt by hash is most likely on a node at the tip.
-// Upstreams short of an eth_call's gas go last either way (gasShortLast).
-// Upstreams the policy did not route stay the fallback escape's.
+// (awaitHolder). Upstreams short of an eth_call's gas go last either way
+// (gasShortLast). Upstreams the policy did not route stay the fallback
+// escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
 	for _, u := range req.Upstreams() {
@@ -5182,11 +5178,7 @@ func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, 
 	if r := req.HeadRefusal(); r != nil && r.Held {
 		rest = n.awaitHolder(ctx, req, rest, bn, true)
 	} else {
-		head := n.requestHead(ctx, req)
-		if bn <= 0 {
-			bn = head.Latest
-		}
-		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(head), nil))
+		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(n.requestHead(ctx, req)), nil))
 	}
 	return func() (common.Upstream, error) {
 		for len(rest) > 0 {
