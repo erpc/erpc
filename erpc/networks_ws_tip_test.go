@@ -648,8 +648,8 @@ func TestNetworkIntake_FallbackHeadsHeldWhilePrimariesStream(t *testing.T) {
 // before the poller takes it. Until then it must not vote: a head from an
 // endpoint now answering for another chain must never reach clients. A
 // proven mismatch cordons the upstream, and while it is cordoned even its
-// small advances and held blocks are withheld (spec §5); only the recheck's
-// 2 matches lift the cordon, after which its heads vote again.
+// small advances are withheld (spec §5); only the recheck's 2 matches lift
+// the cordon, after which its heads vote again.
 func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -690,8 +690,6 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	require.Never(t, func() bool {
 		return u.EvmStatePoller().LatestBlock() != 1000 || pinned(network) > 1000
 	}, 300*time.Millisecond, 20*time.Millisecond, "a cordoned upstream's small advances are withheld")
-	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "b", 999), Kind: evm.HeaderHeld, SentAt: time.Now(), RecvAt: time.Now()}),
-		"a cordoned upstream's held block below its counter does not pass")
 
 	// Endpoint fixed: the recheck lifts the cordon and its heads vote again.
 	fixed.Store(true)
@@ -701,60 +699,6 @@ func TestNetworkIntake_WithholdsUnacceptedMajorJump(t *testing.T) {
 	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	network.intake.Observe(evm.Observation{Upstream: "rpc2", Header: polledHead(t, "a", 1002), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyPinned(t, network, 1002, "the next heads of the right chain vote after the lift")
-}
-
-// An endpoint cross-wired to a lower chain answers headers older than its
-// vote, so intake reads them as behind the vote, not as a move. Far below
-// its counter, such a header still faces the chain-identity check: it does
-// not pass, so it seeds no cache entry, and the mismatch cordons the
-// upstream.
-func TestNetworkIntake_BehindHeaderFarBelowCounterChecksChainId(t *testing.T) {
-	util.ResetGock()
-	t.Cleanup(util.ResetGock)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	network, u := setupWsTipNetwork(t, ctx, "rpc7", "http://rpc7.localhost")
-	u.EvmStatePoller().SuggestLatestBlock(5000, time.Now())
-	network.intake.Observe(evm.Observation{Upstream: "rpc7", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
-	eventuallyPinned(t, network, 5000, "the source pins 5000")
-
-	util.ResetGock()
-	gock.New("http://rpc7.localhost").Post("").Persist().
-		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `eth_chainId`) }).
-		Reply(200).JSON([]byte(`{"result":"0x1"}`))
-
-	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc7", Header: polledHead(t, "c", 100), Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()}),
-		"a header far below the counter does not pass before its check")
-	require.Eventually(t, func() bool {
-		return u.EvmStatePoller().(interface{ ChainIdCordoned() bool }).ChainIdCordoned()
-	}, 2*time.Second, 10*time.Millisecond, "the lower chain's header cordons its endpoint")
-	assert.Equal(t, int64(5000), u.EvmStatePoller().LatestBlock())
-}
-
-// A push source reconnects and sends its current vote again, but its
-// counter moved far above that vote meanwhile (another instance's polls):
-// the header waits for its chain-identity check, and until it passes, it
-// renews no hash vote the closed socket expired.
-func TestNetworkIntake_RejectedCurrentHeaderRenewsNoVote(t *testing.T) {
-	util.ResetGock()
-	t.Cleanup(util.ResetGock)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	network, u := setupWsTipNetwork(t, ctx, "rpc8", "http://rpc8.localhost")
-	u.EvmStatePoller().SuggestLatestBlock(5000, time.Now())
-	network.intake.Observe(evm.Observation{Upstream: "rpc8", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
-	eventuallyPinned(t, network, 5000, "the source pins 5000")
-	u.EvmStatePoller().SuggestLatestBlock(7100, time.Now())
-	require.Eventually(t, func() bool { return u.EvmStatePoller().LatestBlock() == 7100 }, 2*time.Second, 10*time.Millisecond)
-
-	network.intake.disconnected("rpc8")
-	assert.False(t, network.intake.Observe(evm.Observation{Upstream: "rpc8", Header: polledHead(t, "a", 5000), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()}),
-		"the drop's first header waits for its check")
-	v, ok := network.intake.hashVote(u)
-	require.True(t, ok)
-	assert.True(t, v.Expired, "a header that did not pass renews no hash vote")
 }
 
 // An indexer backfills blocks through the tracker while a source votes:

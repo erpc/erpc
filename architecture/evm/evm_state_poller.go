@@ -180,26 +180,6 @@ type EvmStatePoller struct {
 	// keep-fresh advances never touch this.
 	latestMajorVerifyInProgress sync.Mutex
 
-	// downVerified is 1 + the lowest height far below the counter whose
-	// chain-identity check passed, 0 while none: a header no more than the
-	// threshold below it passes with no check of its own, so a node
-	// lagging its counter costs one eth_chainId per drop, not one per
-	// header (the counter never follows a header down), and a check per
-	// chainIdVerifyChainProgress while the drop lasts. downCheckAt and
-	// downFailAt are the unix nanoseconds the last check started and the
-	// last check failed without proof; downGen counts the clears (a cordon
-	// set or lifted, a jump), so a check that ran across one stores
-	// nothing; downMu guards downGen and the store.
-	// downVerifyInProgress keeps the check single-flight and off intake's
-	// goroutine: a push source's socket reader runs intake and delivers the
-	// check's answer too.
-	downVerified         atomic.Int64
-	downCheckAt          atomic.Int64
-	downFailAt           atomic.Int64
-	downMu               sync.Mutex
-	downGen              uint64
-	downVerifyInProgress sync.Mutex
-
 	// Earliest per probe tracking
 	earliestByProbe              map[common.EvmAvailabilityProbeType]data.CounterInt64SharedVariable
 	earliestSchedulerStarted     map[common.EvmAvailabilityProbeType]bool
@@ -1396,98 +1376,28 @@ func (e *EvmStatePoller) RewindLatestBlock(blockNumber int64) {
 }
 
 // ObserveHead is the per-upstream part of intake for a source header's
-// height n, its evidence taken at at. A cordoned endpoint's header never
-// passes. A major jump waits for its chain-identity check, so a header
-// that passes it votes now: the background check of SuggestLatestBlock
-// moves only the counter, and the header it held back would never vote.
-// A major drop is checked too, since an endpoint cross-wired to a lower
-// chain reports heads far below its counter: a header further down than
-// the lowest checked drop is dropped while its check runs in the
-// background (verifyDrop); a header at most the threshold below it
-// passes, and starts a recheck once chainIdVerifyChainProgress passed
-// since the last check. Only a move up raises the counter. accepted: the
-// counter holds n now.
+// height n, its evidence taken at at. A major move, up or down, waits for
+// its chain-identity check, as the poll's own check did before intake
+// took the polls (#977): a header that passes it votes now, and the
+// counter takes it either way, a drop through the counter's large
+// rollback rule. The background check of SuggestLatestBlock moves only
+// the counter, and the header it held back would never vote. accepted:
+// the counter holds n now.
 func (e *EvmStatePoller) ObserveHead(n int64, at time.Time) (accepted bool) {
-	if n < 0 || e.ChainIdCordoned() {
+	if n < 0 {
 		return false
 	}
-	current, threshold := e.latestBlockShared.GetValue(), e.majorHeadMoveThreshold()
-	switch {
-	case current > 0 && n-current > threshold:
+	if current := e.latestBlockShared.GetValue(); current > 0 && absInt64(n-current) > e.majorHeadMoveThreshold() {
 		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
 		defer cancel()
 		if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
 			return false
 		}
-		e.clearDrop()
 		e.latestBlockShared.TryUpdate(e.appCtx, n, at)
-	case current > 0 && current-n > threshold:
-		if v := e.downVerified.Load() - 1; v < 0 || v-n > threshold {
-			e.verifyDrop(current, n, true)
-			return false
-		}
-		e.verifyDrop(current, n, false)
-		return true
-	case n >= current:
-		e.latestBlockShared.TryUpdate(e.appCtx, n, at)
+	} else {
+		e.SuggestLatestBlock(n, at)
 	}
 	return e.LatestBlock() >= n
-}
-
-// verifyDrop checks the chain identity behind n, a header far below the
-// counter current, on its own goroutine, one check at a time: a new drop
-// (fresh) no sooner than chainIdCheckTimeout after a check that failed
-// without proof, a recheck of a checked drop no sooner than
-// chainIdVerifyChainProgress after the last check, so neither sends one
-// per header. A match of a new drop lets the headers down to the
-// threshold below n pass (downVerified), unless a clear came meanwhile; a
-// mismatch cordons.
-func (e *EvmStatePoller) verifyDrop(current, n int64, fresh bool) {
-	now := time.Now().UnixNano()
-	last, wait := e.downCheckAt.Load(), int64(chainIdVerifyChainProgress)
-	if fresh {
-		last, wait = e.downFailAt.Load(), int64(chainIdCheckTimeout)
-	}
-	if last != 0 && now-last < wait {
-		return
-	}
-	if !e.downVerifyInProgress.TryLock() {
-		return
-	}
-	e.downCheckAt.Store(now)
-	e.downMu.Lock()
-	gen := e.downGen
-	e.downMu.Unlock()
-	if !e.bg.Go(func() {
-		defer e.downVerifyInProgress.Unlock()
-		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
-		defer cancel()
-		if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
-			if !e.ChainIdCordoned() {
-				e.downFailAt.Store(time.Now().UnixNano())
-			}
-			return
-		}
-		if !fresh {
-			return
-		}
-		e.downMu.Lock()
-		defer e.downMu.Unlock()
-		if e.downGen == gen && !e.ChainIdCordoned() {
-			e.downVerified.Store(n + 1)
-		}
-	}) {
-		e.downVerifyInProgress.Unlock()
-	}
-}
-
-// clearDrop forgets the checked drop: the cordon was set or lifted, or
-// the counter jumped, so a header far below it is a new drop again.
-func (e *EvmStatePoller) clearDrop() {
-	e.downMu.Lock()
-	defer e.downMu.Unlock()
-	e.downGen++
-	e.downVerified.Store(0)
 }
 
 // pollSource is where a poller's latest headers go.
@@ -1888,7 +1798,6 @@ func (e *EvmStatePoller) cordonForChainIdMismatch(tag string, current, polled in
 	defer e.chainIdRecheckMu.Unlock()
 	e.chainIdCordonReason.Store(reason)
 	e.chainIdMatches = 0
-	e.clearDrop()
 	common.CordonClassed(e.upstream, "*", reason, common.CordonClassAvailability)
 	e.chainIdCordonChanged()
 	if e.chainIdRecheck != nil || e.appCtx.Err() != nil {
@@ -1964,7 +1873,6 @@ func (e *EvmStatePoller) recheckChainIdCordon() {
 	e.chainIdMatches = 0
 	e.chainIdRecheck = nil
 	e.chainIdRecheckUnwatch()
-	e.clearDrop()
 	e.chainIdCordonReason.Store("")
 	if cordoned {
 		common.UncordonClassed(e.upstream, "*", "evm state poller: chain identity re-validated after mismatch", common.CordonClassAvailability)
