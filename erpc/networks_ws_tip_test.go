@@ -1084,12 +1084,10 @@ func TestNetworkIntake_PushedMajorJumpChecksItsChainOnTheSameSocket(t *testing.T
 	defer close(pushed)
 
 	srv, addr, cancel := startTestERPCServer(t, standardWsConfig("ws"+strings.TrimPrefix(mockSrv.URL, "http")))
-	defer cancel()
-	// A client's newHeads tap is the demand that subscribes the source.
-	client := dialWs(t, addr)
-	defer client.Close()
-	resp := sendAndReceive(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
-	require.Nil(t, resp["error"], "subscribe: %v", resp["error"])
+	defer func() {
+		_ = srv.Shutdown(&log.Logger)
+		cancel()
+	}()
 	nw, err := srv.erpc.GetNetwork(context.Background(), "test_ws", "evm:123")
 	require.NoError(t, err)
 	var ws *upstream.Upstream
@@ -1102,6 +1100,12 @@ func TestNetworkIntake_PushedMajorJumpChecksItsChainOnTheSameSocket(t *testing.T
 		}
 		return false
 	}, 10*time.Second, 20*time.Millisecond, "ws-upstream polls 0x100 over its socket")
+	// A client's newHeads tap is the demand that subscribes the source:
+	// its pushes start only once the counter holds 0x100.
+	client := dialWs(t, addr)
+	defer client.Close()
+	resp := sendAndReceive(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+	require.Nil(t, resp["error"], "subscribe: %v", resp["error"])
 
 	start := time.Now()
 	require.Eventually(t, func() bool { return ws.EvmStatePoller().LatestBlock() == jump }, 10*time.Second, 10*time.Millisecond,
