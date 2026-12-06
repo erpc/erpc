@@ -964,6 +964,18 @@ type bandSweep struct {
 	since   time.Time
 }
 
+// bandMiss records u's miss of the leg's block in sw: the head u reached
+// then, under credit, which it returns. The leg's first miss starts the
+// sweep, whose wait ends W after it.
+func (n *Network) bandMiss(ctx context.Context, req *common.NormalizedRequest, sw *bandSweep, u common.Upstream) (credit int64) {
+	credit = creditCap(n.requestHead(ctx, req))
+	if sw.missed == nil {
+		sw.missed, sw.guessed, sw.since = map[string]int64{}, map[string]bool{}, time.Now()
+	}
+	sw.missed[u.Id()] = n.reachedHead(u, credit)
+	return credit
+}
+
 // bandNext is the leg's next pick for req's block after u answered it
 // empty or missing (spec §6.4 band sweep): at once, the routed upstreams
 // the leg has not tried, in hold-evidence order (bandOrder), each the
@@ -971,11 +983,7 @@ type bandSweep struct {
 // tried, the first that shows the block since its miss (awaitBandHolder).
 // nil: none within W, and the last answer is the request's.
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
-	credit := creditCap(n.requestHead(ctx, req))
-	if sw.missed == nil {
-		sw.missed, sw.guessed, sw.since = map[string]int64{}, map[string]bool{}, time.Now()
-	}
-	sw.missed[u.Id()] = n.reachedHead(u, credit)
+	credit := n.bandMiss(ctx, req, sw, u)
 	var next []common.Upstream
 	for _, r := range req.Upstreams() {
 		if _, seen := attempted[r.Id()]; !seen {
@@ -983,7 +991,7 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 		}
 	}
 	if len(next) > 0 {
-		next = n.bandOrder(req, next, block, credit)
+		next = n.bandOrder(ctx, req, next, block, credit)
 	} else {
 		r := n.awaitBandHolder(ctx, req, sw, block, credit)
 		if r == nil {
@@ -1007,8 +1015,10 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): those
 // whose evidence may hold it first (mayHold), then by when each most
 // likely holds it (ChainTracker.HeldAt), then the rest; equals by round
-// trip (byRoundTrip).
-func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64) []common.Upstream {
+// trip (byRoundTrip). Upstreams short of an eth_call's gas (gasFit) go
+// after all others, as in every other order: lowered to the cap, the call
+// runs out of gas, an answer never retried.
+func (n *Network) bandOrder(ctx context.Context, req *common.NormalizedRequest, ups []common.Upstream, block, credit int64) []common.Upstream {
 	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	never := time.Unix(1<<40, 0)
@@ -1024,7 +1034,10 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 		}
 		at[u.Id()] = a
 	}
-	slices.SortStableFunc(ups, func(a, b common.Upstream) int { return at[a.Id()].Compare(at[b.Id()]) })
+	fit := callGasFit(ctx, req)
+	slices.SortStableFunc(ups, func(a, b common.Upstream) int {
+		return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
+	})
 	return ups
 }
 
@@ -1118,6 +1131,13 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			moved, credited = t.Changed(), t.CreditMoved()
 		}
 		now := time.Now()
+		if !now.Before(deadline) {
+			// Past W no evidence retries: each upstream whose head moved
+			// since its last miss was asked again, so a block every
+			// upstream missed kept the leg asking until the client's
+			// context ended.
+			return nil
+		}
 		due := deadline
 		for _, u := range req.Upstreams() {
 			// Only an upstream that answered: one the availability gate
