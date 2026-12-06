@@ -1599,11 +1599,25 @@ func (t *ChainTracker) branchOf(nd *node) *node {
 	return nd
 }
 
-// disputeOf is the round key of a vote nd off the pins: the pin at its
-// branch's height against that branch.
+// rival is the pin that b, a branch's first block off the pins, disputes:
+// the pin above b's parent, where the two part, though a null round
+// leaves no pin at b's height or puts b above the head (spec §19 C20);
+// for a tree that does not link, the pin at b's height. nil when none.
+func (t *ChainTracker) rival(b *node) *node {
+	if b.parent == nil {
+		return t.pinNode(b.h.number)
+	}
+	if i, ok := position(t.pins, b.parent.h.number); ok && i+1 < len(t.pins) {
+		return t.pins[i+1]
+	}
+	return nil
+}
+
+// disputeOf is the round key of a vote nd off the pins: the pin its
+// branch disputes (rival) against that branch.
 func (t *ChainTracker) disputeOf(nd *node) roundKey {
 	b := t.branchOf(nd)
-	return keyOf(t.pinNode(b.h.number), []*node{b})
+	return keyOf(t.rival(b), []*node{b})
 }
 
 // tieKey is the round key of a rule 4 tie: its pinned block, if any,
