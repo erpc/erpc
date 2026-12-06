@@ -838,8 +838,9 @@ func (n *Network) EvmPinned(selector string, block int64) bool {
 // (HeadRefusal.Held), by when each holds it, and waits for the first
 // (spec §6.4 held): those whose evidence shows bn now first (mayHold),
 // then by bn's first sight plus each one's held wait (ChainTracker.
-// HeldAt), when it most likely holds it, one with no held bound at once,
-// so its answer measures it. The order is read again at each head pass
+// HeldAt), when it most likely holds it, one with no bound at once, so
+// its answer measures it, one whose bounds only saw it lack blocks last
+// (OnlyLacked). The order is read again at each head pass
 // and each publish of hold evidence: a holder's counter or a by-number
 // answer reaching bn ends the wait (mayHold), as q of them reach the
 // lane's Firm: celo's held `eth_call`s slept a lack spike's estimate to W
@@ -877,7 +878,7 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			case n.mayHold(u, bn, credit, nil):
 			case ok:
 				a = held
-			case retry:
+			case retry || t.OnlyLacked(u.Id()):
 				a = limit
 			}
 			at[u.Id()] = a

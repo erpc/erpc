@@ -19,6 +19,7 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
+	"github.com/erpc/erpc/upstream"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
@@ -442,7 +443,9 @@ func TestNetworkCacheHead_OffServesTheView(t *testing.T) {
 // (spec §6.4 held): an upstream the block clock never fetched goes at once
 // on a held read's first attempt, as one with no bound, and its answer is
 // its first hold bound. Dropped, such an upstream went first on every
-// block's held read and missed each time.
+// block's held read and missed each time. One whose answers only lacked
+// the block goes after the likely holders: a miss gives no held wait, and
+// read as no bound it went first again on every block.
 func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 	n := newCacheHeadNode(t, fmt.Sprintf("bds-measure-%d", time.Now().UnixNano()), 3*time.Second, false)
 	tip := n.chain.Tip().Number
@@ -459,7 +462,40 @@ func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 		at, ok := n.nw.chainTracker.HeldAt(id, tip, false)
 		return ok && at.Equal(sent)
 	}, 5*time.Second, 20*time.Millisecond, "its held answer is its held wait: tip's next held read orders it by that bound")
+
+	// http-low, 5 blocks behind, only missed tip; the voters hold it.
+	reg := n.nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), n.nw.networkId)
+	require.Len(t, reg, 2)
+	low := lowUpstream{Upstream: reg[0], id: "http-low", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(low.Id(), tip, time.Now(), false)
+	n.nw.chainTracker.MarkRead()
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, tip)))
+	require.Eventually(t, func() bool {
+		got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, reg[0], reg[1]}, int64(tip), false)
+		return got[len(got)-1].Id() == low.Id()
+	}, 5*time.Second, 20*time.Millisecond, "an upstream that only missed goes after the voters that hold tip")
 }
+
+// lowUpstream is an upstream under another id whose polled head stands at
+// head.
+type lowUpstream struct {
+	*upstream.Upstream
+	id   string
+	head int64
+}
+
+func (u lowUpstream) Id() string { return u.id }
+
+func (u lowUpstream) EvmStatePoller() common.EvmStatePoller {
+	return lowPoller{EvmStatePoller: u.Upstream.EvmStatePoller(), head: u.head}
+}
+
+type lowPoller struct {
+	common.EvmStatePoller
+	head int64
+}
+
+func (p lowPoller) LatestBlock() int64 { return p.head }
 
 // A log search that runs past the cache's newest block misses the cache
 // whole: Prism refuses it. The cache then serves every block up to its head
