@@ -467,22 +467,50 @@ func (t *ChainTracker) runFetcher() {
 	}
 }
 
+// aimSights is how many of the newest sights the aim projects: few, so a
+// block time a little off moves no aim for long.
+const aimSights = 4
+
 // aim is when a tick fetches the block above the top sight, on a lane no
 // push leads whose period p is a third of a block (period): a quarter
-// period past the top sight's lower edge (low) a block time on, at most
-// the top sight's evidence a block on. False while pushes lead, with a
-// period over a third of a block, or with no lower edge: a sight a late
-// tick brought, or a probe that found the block come early, leaves the
-// next block to the ticks, whose misses give it one. Older sights'
-// edges, projected, let one late block hold the aims of the next 4 late
-// (review round 6).
+// period past the latest lower edge (low) of the newest aimSights sights,
+// each projected a block time per number, at most the top sight's
+// evidence a block on. A sight whose block came after its projection
+// moves the aim on, by what the answer without it showed; one a late tick
+// brought, or a probe skipped for the budget, has no edge and moves
+// nothing: with the top sight's edge alone, those blocks went unaimed,
+// and P20-asym-slow's sights came 0.2 s later and its polls fetched 0.2 a
+// block more. A later sight evidenced before an edge's projected aim (a
+// probe found its block) shows that edge late: it and older ones project
+// nothing, else one late block held the next 4 aims late (review round
+// 6). False while pushes lead, with a period over a third of a block, or
+// with no lower edge.
 func (c *headFetcher) aim(p, bt time.Duration) (time.Time, bool) {
 	n := len(c.sights)
-	if n == 0 || 3*p > bt || c.pushLed() || c.sights[n-1].low.IsZero() {
+	if n == 0 || 3*p > bt || c.pushLed() {
 		return time.Time{}, false
 	}
 	top := c.sights[n-1]
-	if a := top.low.Add(bt + p/4); a.Before(top.from.Add(bt)) {
+	at := func(s headSight, number uint64) time.Time {
+		return s.low.Add(time.Duration(number-s.number)*bt + p/4)
+	}
+	var a time.Time
+	for i := n - 1; i >= max(n-aimSights, 0); i-- {
+		s := c.sights[i]
+		if s.low.IsZero() {
+			continue
+		}
+		if slices.ContainsFunc(c.sights[i+1:], func(l headSight) bool { return l.from.Before(at(s, l.number)) }) {
+			break
+		}
+		if sa := at(s, top.number+1); sa.After(a) {
+			a = sa
+		}
+	}
+	if a.IsZero() {
+		return time.Time{}, false
+	}
+	if a.Before(top.from.Add(bt)) {
 		return a, true
 	}
 	return top.from.Add(bt), true

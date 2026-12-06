@@ -1023,16 +1023,23 @@ func TestHeadFetcher_Loop(t *testing.T) {
 			require.Equal(t, []string{"c:tick"}, out(f), "a tick 200 ms past the aim")
 			assert.WithinDuration(t, time.Now().Add(bt/3), c.fetchDue(), 30*time.Millisecond, "no retry fits before a period past the aim: the next tick a period on, not a wakeup at a + P that fetched nothing (review round 6)")
 		}},
-		{"the aim projects the top sight's lower edge alone", func(t *testing.T, c *ChainTracker, f *headFetcher) {
+		{"the aim projects the newest lower edges no later block came before", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
 			p := bt / 3
 			f.sights = []headSight{
-				{number: 9, at: now.Add(-time.Second), from: now.Add(-time.Second), low: now.Add(-500 * time.Millisecond)},
+				{number: 9, at: now.Add(-500 * time.Millisecond), from: now.Add(-500 * time.Millisecond), low: now.Add(-600 * time.Millisecond)},
 				{number: 10, at: now, from: now, low: now.Add(-100 * time.Millisecond)},
 			}
 			a, ok := f.aim(p, bt)
 			require.True(t, ok)
-			assert.Equal(t, now.Add(900*time.Millisecond+p/4), a, "9 came late: projected 2 blocks on it held the aims of the next 4 blocks late (review round 6)")
+			assert.Equal(t, now.Add(900*time.Millisecond+p/4), a, "9 came late, and 10 came before 9's edge projected it: 9's edge held the aims of the next 4 blocks late (review round 6)")
+			f.sights = []headSight{
+				{number: 9, at: now.Add(-1100 * time.Millisecond), from: now.Add(-1100 * time.Millisecond), low: now.Add(-1200 * time.Millisecond)},
+				{number: 10, at: now, from: now},
+			}
+			a, ok = f.aim(p, bt)
+			require.True(t, ok, "10 came with no miss before it (the budget skipped the probe): with the top sight's edge alone it went unaimed, and P20-asym-slow's sights came 0.2 s later")
+			assert.Equal(t, now.Add(800*time.Millisecond+p/4), a)
 		}},
 		{"the fastest voter is one whose last answer lacked no block sighted before it", func(t *testing.T, c *ChainTracker, f *headFetcher) {
 			now := time.Now()
