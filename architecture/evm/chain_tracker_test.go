@@ -1917,4 +1917,47 @@ func TestChainTracker_ForkedVotes(t *testing.T) {
 		c.Observe("b", testHeader(9, testHash("c", 9), testHash("e", 8)), true)
 		forkedTo(t, c, net, map[string]int64{"b": 8}, "b shares the pins up to 8, below its root")
 	})
+
+	// b's branch links under the pins' head at a height no pin holds: the
+	// pins' 9 was a null round, or b's 9 was one and the pins end at 9. It
+	// disputes the pins all the same (spec §6.3, §19 C20), and once a
+	// follows it, both votes move the pins there: the fork is 8's second
+	// child, though no height holds two blocks.
+	t.Run("a fork at a height the pins do not hold", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			pin, forkAt uint64
+			forkMsg     string
+		}{
+			{"the pins' null round", 10, 9, "b's 9 disputes the pins' 10 over their null round 9"},
+			{"above the pins' head", 9, 10, "b's 10 over its null round 9 disputes the pins' 9"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				net := &forkWatch{servedChain: newServedChain(t, "evm:forked-unheld")}
+				c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+				net.null(t, 9)
+				for _, u := range []string{"a", "b"} {
+					voteChain(t, c, u, "a", 1, 8, testHash("f", 0))
+					c.Observe(u, testHeader(tc.pin, testHash("a", tc.pin), testHash("a", 8)), true)
+				}
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					h, ok := c.View().Head()
+					return ok && h.Number == tc.pin
+				}, 5*time.Second, 10*time.Millisecond, "a and b pin %d", tc.pin)
+
+				fork := testHeader(tc.forkAt, testHash("b", tc.forkAt), testHash("a", 8))
+				c.Observe("b", fork, true)
+				forkedTo(t, c, net, map[string]int64{"b": 8}, tc.forkMsg)
+
+				c.Observe("a", fork, true)
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					v, _ := c.HashAt(int64(tc.forkAt))
+					return v == testHash("b", tc.forkAt)
+				}, 5*time.Second, 10*time.Millisecond, "a and b on b's %d move the pins there", tc.forkAt)
+				forkedTo(t, c, net, map[string]int64{}, "on the pins, no voter is forked")
+			})
+		}
+	})
 }
