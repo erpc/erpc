@@ -1772,7 +1772,7 @@ func (t *ChainTracker) choose() {
 	if len(tie) > 0 && t.extends() && t.startTie(t.tieKey(tie)) {
 		return
 	}
-	t.apply(path)
+	t.apply(path, nil)
 }
 
 // pick is rule 4: the tree with the most votes, then from its root the
@@ -2071,8 +2071,9 @@ func (t *ChainTracker) countVotes(counted []voter) *voteCounts {
 // window, the state to publish and the move's outcome are computed first,
 // then committed and published together, and only then signalled, so a
 // panic computing any of them leaves the pins and their record as they
-// were.
-func (t *ChainTracker) apply(path []*node) {
+// were. onPins, if set, runs once the pins are path, before the view is
+// counted on them, also when they already were.
+func (t *ChainTracker) apply(path []*node, onPins func()) {
 	head := path[len(path)-1].h
 	i := 0
 	for i < len(path)-1 && !t.holds(head, path[i].h) {
@@ -2081,20 +2082,38 @@ func (t *ChainTracker) apply(path []*node) {
 	path = path[i:]
 	pub := t.state.Load()
 	if len(pub.pins) == len(path) && pub.pins[0] == path[0].h && pub.head() == head {
+		if onPins != nil {
+			onPins()
+		}
 		return
 	}
 	mv := t.moveOf(pub.pins, path)
 	// The view is counted on the pins it shows: backingOf weighs votes,
 	// disputes and a decided settle's answers against t.pins, so they are
-	// path while it counts. A panic before the commit puts the old pins
-	// back.
+	// path while it counts. Counting follows the spine to path's head, so
+	// a panic before the commit follows it back to the old pins' head, and
+	// old pins that were a slice of the spine are that slice again.
 	prev, committed := t.pins, false
+	var prevHead *node
+	onSpine := len(prev) > 0 && t.spine.holds(prev)
+	if len(prev) > 0 {
+		prevHead = prev[len(prev)-1]
+	}
 	defer func() {
-		if !committed {
-			t.pins = prev
+		if committed {
+			return
 		}
+		t.spineTop = t.spine.follow(prevHead, t.spineTop)
+		if onSpine {
+			sp := t.spine.nodes()
+			prev = slices.Clip(sp[len(sp)-len(prev):])
+		}
+		t.pins = prev
 	}()
 	t.pins = path
+	if onPins != nil {
+		onPins()
+	}
 	s := t.newFeedState(path)
 	t.setView(s)
 	s.logs = t.logsHeadOf(s)

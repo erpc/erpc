@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/big"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -1351,7 +1352,8 @@ type settleNetwork struct {
 	hv     HashVoters
 	latest map[string]json.RawMessage // target -> its latest header
 	smu    sync.Mutex
-	forks  int // head Asks with a fork need
+	forks  int     // head Asks with a fork need
+	views  []int64 // each view Head the tracker published, in order
 }
 
 func newSettleNetwork(t *testing.T, hv HashVoters, latest map[string]json.RawMessage) *settleNetwork {
@@ -1377,6 +1379,18 @@ func (n *settleNetwork) forkAsks() int {
 	return n.forks
 }
 
+func (n *settleNetwork) EvmViewHeadMoved(number, _ int64) {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	n.views = append(n.views, number)
+}
+
+func (n *settleNetwork) viewHeads() []int64 {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	return slices.Clone(n.views)
+}
+
 // A non-voter's settle answer is one more vote for its decision only
 // (spec §6.5 rule 5): once the voters leave that tie for a branch that forks
 // below it, the answers no longer hold the pins on the old winner. A tap
@@ -1392,14 +1406,21 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
 
 	// bb is pinned first and the tie keeps it while the round is out, so
-	// only the round's decision pins aa.
+	// only the round's decision pins aa. The move to aa publishes aa at
+	// once: its view counts the round's answers, so b's vote on bb never
+	// disputes it and the Head never steps back to 10.
 	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Sync(context.Background())
 	c.Observe("a", x, true)
 	require.Eventually(t, func() bool {
 		c.Sync(context.Background())
 		v, _ := c.HashAt(11)
 		return v == testHash("aa", 11)
 	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	views := net.viewHeads()
+	first := slices.Index(views, 11)
+	require.GreaterOrEqual(t, first, 0, "bb was the Head: %v", views)
+	assert.Equal(t, []int64{11, 11}, views[first:], "Head 11bb, then 11aa, nothing between")
 
 	z := testHeader(11, testHash("cc", 11), testHash("0", 10))
 	c.Observe("a", z, true)
@@ -1413,7 +1434,8 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 // makes: the decided round's key no longer stands there, so its
 // non-voters' answers back none of them. Counted on the pins it left,
 // they backed the new pins below the fork, and a Head they lifted over a
-// dispute stayed by rule 5's ratchet.
+// dispute stayed by rule 5's ratchet. A move that panics while it counts
+// leaves the pins and the spine under them as they were.
 func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	x := testHeader(11, testHash("aa", 11), testHash("0", 10))
 	net := newSettleNetwork(t, HashVoters{Voters: []string{"a", "b"}, Hash: []string{"a", "b"}, Need: 2, Others: []string{"c", "d", "e"},
@@ -1430,19 +1452,54 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 		v, _ := c.HashAt(11)
 		return v == testHash("aa", 11)
 	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// 12aa is held, an answer, so no vote moves the pins to it.
+	c.Observe("c", testHeader(12, testHash("aa", 12), testHash("aa", 11)), false)
+	c.Sync(context.Background())
 
-	var bb [32]byte
+	var aa12, bb [32]byte
+	require.True(t, decodeHex32(testHash("aa", 12), &aa12))
 	require.True(t, decodeHex32(testHash("bb", 11), &bb))
 	var answers int
+	var recovered any
+	var before, after []*node
+	var spineTop *node
 	var backs []pinBack
 	onTracker(c, func() {
 		answers = len(c.decidedAnswers(c.baseVotes()))
-		path := append(slices.Clone(c.pins[:len(c.pins)-1]), c.nodes[bb])
-		c.apply(path)
+		// The move to 12aa counts the decided round's answers, which
+		// follows the spine to 12aa; a need of 5 has it read the
+		// network's config for 11aa's proof after that, which panics.
+		before = slices.Clone(c.pins)
+		need := c.voters.Need
+		c.voters.Need, c.network = 5, configPanics{net}
+		func() {
+			defer func() { recovered = recover() }()
+			c.apply(append(slices.Clone(before), c.nodes[aa12]), nil)
+		}()
+		c.voters.Need, c.network = need, net
+		after = slices.Clone(c.pins)
+		sp := c.spine.nodes()
+		spineTop = sp[len(sp)-1]
+
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), c.nodes[bb]), nil)
 		backs = c.state.Load().backing.backs
 	})
 	require.Equal(t, 3, answers, "the decided answers back 11aa")
+	require.Equal(t, "proof", recovered, "the move panicked while it counted")
+	assert.Equal(t, before, after, "the panicked move left the pins")
+	assert.Equal(t, before[len(before)-1], spineTop, "and the spine under them")
 	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
+}
+
+// configPanics is settleNetwork whose config read panics inside a header
+// proof.
+type configPanics struct{ *settleNetwork }
+
+func (n configPanics) Config() *common.NetworkConfig {
+	if strings.Contains(string(debug.Stack()), ".servesAlone(") {
+		panic("proof")
+	}
+	return n.settleNetwork.Config()
 }
 
 // rewindNetwork records the network-wide tracker's rollback writes; its

@@ -884,20 +884,38 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 // count, and the path came from votes alone. A round whose every Ask was
 // refused or backed off is deferred. A tie, or no answer, allows the next
 // round over its key after the targets' Ask backoff. The pins move before
-// the waiters hear the outcome, so they read the pins it left.
+// the waiters hear the outcome, so they read the pins it left. A decided
+// round is decided on the pins it made before the move counts its view:
+// its answers count there, so the losing vote never disputes the block it
+// chose and the move publishes that block at once.
 func (t *ChainTracker) endSettle(s *settleState) {
 	s.inflight = false
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
-	if path != nil {
-		t.apply(path)
-	}
 	answered := 0
 	for _, a := range s.answers {
 		if t.alive(a) && !t.walking(a) {
 			answered++
 		}
+	}
+	decided := stands && answered > 0 && len(tie) == 0
+	var onPins func()
+	if decided {
+		// The decision is the key now: the block it pinned is its pinned
+		// side, so its answers count while that stands.
+		onPins = func() {
+			s.decided, s.key = true, t.rekey(s.key)
+			if len(t.pins) > 0 {
+				s.head = t.pins[len(t.pins)-1]
+			}
+		}
+	}
+	switch {
+	case path != nil:
+		t.apply(path, onPins)
+	case onPins != nil:
+		onPins()
 	}
 	switch {
 	case !stands:
@@ -909,12 +927,6 @@ func (t *ChainTracker) endSettle(s *settleState) {
 	case len(tie) > 0:
 		t.undecided(s, settleTied)
 	default:
-		// The decision is the key now: the block it pinned is its pinned
-		// side, so its answers count while that stands.
-		s.decided, s.key = true, t.rekey(s.key)
-		if len(t.pins) > 0 {
-			s.head = t.pins[len(t.pins)-1]
-		}
 		delete(t.retryAt, s.key.name)
 		t.settleCount(s, "decided")
 		t.logSettle(s, settleDecided)
