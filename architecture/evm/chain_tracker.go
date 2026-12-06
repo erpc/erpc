@@ -2072,8 +2072,9 @@ func (t *ChainTracker) countVotes(counted []voter) *voteCounts {
 // then committed and published together, and only then signalled, so a
 // panic computing any of them leaves the pins and their record as they
 // were. onPins, if set, runs once the pins are path, before the view is
-// counted on them, also when they already were.
-func (t *ChainTracker) apply(path []*node, onPins func()) {
+// counted on them, also when they already were; the undo it returns runs
+// if that panics, before the old pins are back.
+func (t *ChainTracker) apply(path []*node, onPins func() (undo func())) {
 	head := path[len(path)-1].h
 	i := 0
 	for i < len(path)-1 && !t.holds(head, path[i].h) {
@@ -2099,9 +2100,13 @@ func (t *ChainTracker) apply(path []*node, onPins func()) {
 	if len(prev) > 0 {
 		prevHead = prev[len(prev)-1]
 	}
+	var undo func()
 	defer func() {
 		if committed {
 			return
+		}
+		if undo != nil {
+			undo()
 		}
 		t.spineTop = t.spine.follow(prevHead, t.spineTop)
 		if onSpine {
@@ -2112,7 +2117,7 @@ func (t *ChainTracker) apply(path []*node, onPins func()) {
 	}()
 	t.pins = path
 	if onPins != nil {
-		onPins()
+		undo = onPins()
 	}
 	s := t.newFeedState(path)
 	t.setView(s)

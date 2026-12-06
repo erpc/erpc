@@ -1417,6 +1417,9 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 		v, _ := c.HashAt(11)
 		return v == testHash("aa", 11)
 	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// The pins swap before the move's view Head is reported: the update
+	// that made them reports it before the next Sync returns.
+	c.Sync(context.Background())
 	views := net.viewHeads()
 	first := slices.Index(views, 11)
 	require.GreaterOrEqual(t, first, 0, "bb was the Head: %v", views)
@@ -1460,10 +1463,12 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 	require.True(t, decodeHex32(testHash("aa", 12), &aa12))
 	require.True(t, decodeHex32(testHash("bb", 11), &bb))
 	var answers int
-	var recovered any
+	var recovered, roundRecovered any
 	var before, after []*node
 	var spineTop *node
 	var backs []pinBack
+	var round, evicted *settleState
+	var roundKey string
 	onTracker(c, func() {
 		answers = len(c.decidedAnswers(c.baseVotes()))
 		// The move to 12aa counts the decided round's answers, which
@@ -1476,19 +1481,47 @@ func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
 			defer func() { recovered = recover() }()
 			c.apply(append(slices.Clone(before), c.nodes[aa12]), nil)
 		}()
-		c.voters.Need, c.network = need, net
 		after = slices.Clone(c.pins)
 		sp := c.spine.nodes()
 		spineTop = sp[len(sp)-1]
 
+		// A re-check of 11aa whose answer, 12aa, moves the pins there
+		// ends in that move, which panics: the round stays undecided.
+		decided := c.settle
+		round = &settleState{key: keyOf(c.pins[len(c.pins)-1], nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": c.nodes[aa12]}}
+		roundKey = round.key.name
+		c.settle = round
+		func() {
+			defer func() { roundRecovered = recover() }()
+			c.endSettle(round)
+		}()
+		c.voters.Need, c.network, c.settle = need, net, decided
+
 		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), c.nodes[bb]), nil)
 		backs = c.state.Load().backing.backs
+
+		// Both voters on 11bb: a re-check whose one answer, block 2, the
+		// move it ends in evicts (a window of 3 leaves only the blocks
+		// from 8) has no answer: it is not decided.
+		var two [32]byte
+		decodeHex32(testHash("0", 2), &two)
+		evicted = &settleState{key: keyOf(nil, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": c.nodes[two]}}
+		c.votes["a"] = c.nodes[bb]
+		c.settle, c.window = evicted, 3
+		c.endSettle(evicted)
+		c.settle, c.window = decided, 32
 	})
 	require.Equal(t, 3, answers, "the decided answers back 11aa")
 	require.Equal(t, "proof", recovered, "the move panicked while it counted")
 	assert.Equal(t, before, after, "the panicked move left the pins")
 	assert.Equal(t, before[len(before)-1], spineTop, "and the spine under them")
+	require.Equal(t, "proof", roundRecovered, "the round's move panicked")
+	assert.False(t, round.decided, "the round whose move panicked is not decided")
+	assert.Equal(t, roundKey, round.key.name, "and keeps its key")
 	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
+	assert.False(t, evicted.decided, "a round whose answers the move evicted is not decided")
 }
 
 // configPanics is settleNetwork whose config read panics inside a header
