@@ -5226,7 +5226,13 @@ func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds fu
 // known head may hold any block; one whose hash vote left the pins holds
 // none above its fork point, however high its branch runs (EvmVotesForked).
 func (n *Network) mayHold(u common.Upstream, bn, credit int64, holds func(common.Upstream) bool) bool {
-	if n.forkedBelow(u, bn) {
+	return n.mayHoldIn(n.forked.Load(), u, bn, credit, holds)
+}
+
+// mayHoldIn is mayHold on one read of the forked set, for an order that
+// also partitions on it (forkedLast).
+func (n *Network) mayHoldIn(forked *map[string]int64, u common.Upstream, bn, credit int64, holds func(common.Upstream) bool) bool {
+	if forkedIn(forked, u, bn) {
 		return false
 	}
 	head := n.reachedHead(u, credit)

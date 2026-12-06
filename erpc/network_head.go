@@ -873,10 +873,12 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 	out := slices.Clone(ups)
 	for {
 		computed, moved := n.headsComputed(), t.CreditMoved()
+		// One read of the forked set orders the pass and partitions it.
+		forked := n.forked.Load()
 		for _, u := range out {
 			var a time.Time
 			switch held, ok := t.HeldAt(u.Id(), uint64(bn), retry); {
-			case n.mayHold(u, bn, credit, nil):
+			case n.mayHoldIn(forked, u, bn, credit, nil):
 			case ok:
 				a = held
 			case retry:
@@ -887,7 +889,6 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), at[a.Id()].Compare(at[b.Id()]))
 		})
-		forked := n.forked.Load()
 		out = forkedLast(forked, out, bn)
 		if forkedIn(forked, out[0], bn) {
 			// Every upstream forked below bn while it waited: no holder
@@ -1021,10 +1022,11 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	never := time.Unix(1<<40, 0)
+	forked := n.forked.Load()
 	at := make(map[string]time.Time, len(ups))
 	for _, u := range ups {
 		a := never
-		if n.mayHold(u, block, credit, nil) {
+		if n.mayHoldIn(forked, u, block, credit, nil) {
 			a = time.Time{}
 		} else if t != nil {
 			if held, ok := t.HeldAt(u.Id(), uint64(block), false); ok {
@@ -1034,7 +1036,7 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 		at[u.Id()] = a
 	}
 	slices.SortStableFunc(ups, func(a, b common.Upstream) int { return at[a.Id()].Compare(at[b.Id()]) })
-	return forkedLast(n.forked.Load(), ups, block)
+	return forkedLast(forked, ups, block)
 }
 
 // forkedLast moves the upstreams whose hash vote left the pins below block
