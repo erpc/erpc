@@ -1640,18 +1640,25 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // waits, and tags pass through (§7). A head number (number) never waits:
 // it answers from the view at once, as the old image answered from its
 // pollers, and the edge's fetch moves the view for the next read (§7).
+// The read is marked after its edge opens: a read that finds the mark
+// finds the edge too. Marked first, a read racing the edge's opener took
+// the clock for a running one and served the view from before the idle
+// spell without waiting.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
-	prev := t.latestReadAt.Swap(now.UnixNano())
+	prev := t.latestReadAt.Load()
 	edge := t.edge.Load()
+	opened := false
 	if edge == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
 		if pace, ok := t.demand(); !ok || pace > 0 {
 			ch := make(chan struct{})
-			if t.edge.CompareAndSwap(nil, &ch) {
-				t.mb.put(trackerMsg{kind: msgTick})
-			}
+			opened = t.edge.CompareAndSwap(nil, &ch)
 			edge = t.edge.Load()
 		}
+	}
+	t.latestReadAt.Store(now.UnixNano())
+	if opened {
+		t.mb.put(trackerMsg{kind: msgTick})
 	}
 	if number || edge == nil || t.state.Load().viewHead() == nil {
 		return
