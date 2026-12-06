@@ -341,9 +341,10 @@ func (c *headClock) saw(number uint64, at, from time.Time, via HeaderKind, bt ti
 		if c.scheduled {
 			c.skips++
 		}
-		// A shared early fetch sent before S_k answered leaves S_k unrun;
-		// a proof's probe or held fetch, the whole ladder.
-		if c.ladder && c.provedFor != c.target && c.heldFor != c.target && (c.aheadFor != c.target || c.kEarly) {
+		// A shared early fetch or a proof's held fetch sent before S_k
+		// answered leaves S_k unrun; sent after S_k answered early, it took
+		// the tail's place. A proof's probe takes the whole ladder's.
+		if c.ladder && c.provedFor != c.target && (c.kEarly || c.aheadFor != c.target && c.heldFor != c.target) {
 			switch {
 			case c.arrival && from.After(c.slotAt.Add(bt/4)):
 			case c.arrival && c.kEarly:

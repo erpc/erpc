@@ -277,15 +277,20 @@ func TestBlockClockTarget(t *testing.T) {
 	// probe): its voter's fetch of 6 by number (held) takes the ladder's
 	// place, so 6's sight moves no offset and skips no probe. Taken for
 	// the ladder's, each such sight stepped the offset down and counted a
-	// skipped probe; on a cache-fed lane the cache's poll brings 6, so the
-	// proof only moves the planned probe of its voter to now.
+	// skipped probe. One that only took the tail's place, S_k having
+	// answered below 6 (kEarly), moves it up as the tail's fetch would;
+	// on a cache-fed lane the cache's poll brings 6, so the proof only
+	// moves the planned probe of its voter to now.
 	for _, tc := range []struct {
-		name  string
-		via   HeaderKind
-		kinds []string // the fires the proof sent
+		name   string
+		via    HeaderKind
+		kEarly bool
+		kinds  []string // the fires the proof sent
+		moved  float64  // the offset's move at 6's sight
 	}{
-		{"a proof's held fetch moves no offset", HeaderPolled, []string{"held"}},
-		{"a cache-fed lane's proof sends no held fetch", HeaderCached, nil},
+		{"a proof's held fetch moves no offset", HeaderPolled, false, []string{"held"}, 0},
+		{"a held fetch after an early S_k moves the offset up", HeaderPolled, true, []string{"held"}, 32.0 / 400},
+		{"a cache-fed lane's proof sends no held fetch", HeaderCached, false, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newClockNet(t, "evm:clock-proof", laneVoter{id: "node-a", interval: 500 * time.Millisecond, rtt: 20 * time.Millisecond})
@@ -305,6 +310,7 @@ func TestBlockClockTarget(t *testing.T) {
 				cands := n.c.clockCandidates()
 				c.target = 6
 				n.c.plan(cands, bt, 0)
+				c.kEarly = tc.kEarly
 				off := c.off
 				now := time.Now()
 				c.proven, c.provenBy, c.provenHeld, c.provenAt = 6, "node-a", true, now
@@ -324,7 +330,7 @@ func TestBlockClockTarget(t *testing.T) {
 				assert.False(t, rungs[0].at.After(time.Now()), "the planned probe stands, moved to now")
 				return
 			}
-			assert.Zero(t, moved, "the held fetch's sight moves no offset")
+			assert.InDelta(t, tc.moved, moved, 1e-9, "the held fetch's sight moves the offset only after an early S_k")
 			assert.Zero(t, skips, "the held fetch skipped no probe")
 		})
 	}
