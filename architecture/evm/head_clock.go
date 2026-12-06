@@ -1643,21 +1643,27 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // The read is marked after its edge opens: a read that finds the mark
 // finds the edge too. Marked first, a read racing the edge's opener took
 // the clock for a running one and served the view from before the idle
-// spell without waiting.
+// spell without waiting. A read that found the mark stale ticks the
+// tracker after marking, edge or not: a clock that stopped on the stale
+// mark meanwhile (an edge closing, the last tap gone) starts again. It
+// opens an edge only while the mark is still the one it found: another
+// read marked it, and its edge, open or already served, is this read's
+// too.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Load()
 	edge := t.edge.Load()
+	stale := prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()
 	opened := false
-	if edge == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
-		if pace, ok := t.demand(); !ok || pace > 0 {
+	if edge == nil && stale {
+		if pace, ok := t.demand(); (!ok || pace > 0) && t.latestReadAt.Load() == prev {
 			ch := make(chan struct{})
 			opened = t.edge.CompareAndSwap(nil, &ch)
-			edge = t.edge.Load()
 		}
+		edge = t.edge.Load()
 	}
 	t.latestReadAt.Store(now.UnixNano())
-	if opened {
+	if opened || stale {
 		t.mb.put(trackerMsg{kind: msgTick})
 	}
 	if number || edge == nil || t.state.Load().viewHead() == nil {
