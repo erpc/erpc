@@ -3565,6 +3565,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						effectiveReq.ClearLastValidResponseIf(r)
 						r, err, emptyAnswer = nil, common.NewErrEndpointMissingData(fmt.Errorf("upstream answered null for existing block %d", refusal.Block), u), false
 					}
+					// Only a node's missing-data error, or an
+					// eth_getBlockByNumber's null (made one above), says it
+					// lacks a held block: an index lookup's null is the
+					// block's answer, and a range gate's refusal our own.
+					heldSweep := refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData)
 					switch {
 					case refusal.Rule == common.HeadBand && evm.AnswersAtOnce(effectiveReq):
 						// An eth_getBlockByNumber above Latest asks the
@@ -3613,14 +3618,24 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							verdict, nextUpstream = common.MissRetry, next
 						}
 					case verdict == common.MissRetry:
+						if heldSweep {
+							// The sweep's wait may retry u once its
+							// evidence shows the block: not recorded, the
+							// leg's first upstream was never asked again.
+							n.bandMiss(loopCtx, effectiveReq, &sweep, u)
+						}
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && evm.AnswersAtOnce(effectiveReq):
-						// A held block's eth_getBlockByNumber missed on its
-						// retry too: the block exists, so the leg sweeps
-						// for a holder, at most W, as a thin miss does
+					case heldSweep:
+						// A held block's read missed on its retry too: the
+						// block exists, so the leg sweeps for a holder, at
+						// most W from the retry's miss, as a thin miss does
 						// (spec §6.4 held). Served as final, the retry's
 						// null said a block we announced did not exist
-						// (P23-band: 1-5 per pod).
+						// (P23-band: 1-5 per pod), and an eth_call's
+						// missing-data error failed a read at the block
+						// latest had just answered: the retry's
+						// longest-bound guess still came early (§19
+						// P21-avax: 0-3 failed reads a run).
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}

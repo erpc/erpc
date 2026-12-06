@@ -967,11 +967,23 @@ func (n *Network) readAhead(selector string, block int64) {
 // bandSweep is one leg's band or thin retries of its block (spec §6.4
 // band): per routed upstream that answered it empty or missing, the head
 // it reached then (missed); the upstreams whose hold time was tried
-// (guessed); and the leg's first miss (since), whose wait ends W after.
+// (guessed); and the sweep's start (since), whose wait ends W after.
 type bandSweep struct {
 	missed  map[string]int64
 	guessed map[string]bool
 	since   time.Time
+}
+
+// bandMiss records u's miss of the leg's block in sw: the head u reached
+// then, under credit, which it returns. A miss before the sweep starts
+// (a held read's first) keeps u one its wait may ask again.
+func (n *Network) bandMiss(ctx context.Context, req *common.NormalizedRequest, sw *bandSweep, u common.Upstream) (credit int64) {
+	credit = creditCap(n.requestHead(ctx, req))
+	if sw.missed == nil {
+		sw.missed, sw.guessed = map[string]int64{}, map[string]bool{}
+	}
+	sw.missed[u.Id()] = n.reachedHead(u, credit)
+	return credit
 }
 
 // bandNext is the leg's next pick for req's block after u answered it
@@ -979,16 +991,20 @@ type bandSweep struct {
 // the leg has not tried, in hold-evidence order (bandOrder), each the
 // client's own request, as the old image's sweep was; with every one
 // tried, the first that shows the block since its miss (awaitBandHolder).
-// nil: none within W, and the last answer is the request's.
+// nil: none within W of the sweep's start, and the last answer is the
+// request's. While an upstream gives an eth_call's gas (gasFit), the
+// sweep asks none short of it: lowered to its cap, the call runs out of
+// gas, an answer never retried, where the leg's last answer was the
+// block's missing data.
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
-	credit := creditCap(n.requestHead(ctx, req))
-	if sw.missed == nil {
-		sw.missed, sw.guessed, sw.since = map[string]int64{}, map[string]bool{}, time.Now()
+	credit := n.bandMiss(ctx, req, sw, u)
+	if sw.since.IsZero() {
+		sw.since = time.Now()
 	}
-	sw.missed[u.Id()] = n.reachedHead(u, credit)
+	short := sweepShort(ctx, req)
 	var next []common.Upstream
 	for _, r := range req.Upstreams() {
-		if _, seen := attempted[r.Id()]; !seen {
+		if _, seen := attempted[r.Id()]; !seen && !short(r) {
 			next = append(next, r)
 		}
 	}
@@ -1012,6 +1028,17 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 		}
 		return nil, common.NewErrNoUpstreamsLeftToSelect(req, "no upstream left for the band sweep")
 	}
+}
+
+// sweepShort reports the upstreams a sweep of req skips: those short of an
+// eth_call's gas (gasFit) while one of req's routed upstreams gives it;
+// none otherwise.
+func sweepShort(ctx context.Context, req *common.NormalizedRequest) func(common.Upstream) bool {
+	fit := callGasFit(ctx, req)
+	if fit == 0 || !slices.ContainsFunc(req.Upstreams(), func(u common.Upstream) bool { return !fit.short(u) }) {
+		return func(common.Upstream) bool { return false }
+	}
+	return fit.short
 }
 
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): those
@@ -1120,11 +1147,12 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // hold it now: its evidence reached the block since its miss (reachedHead:
 // its counter, a by-number answer here or a push's hash vote), or, once
 // per upstream, its longest hold bound passed since the block's first
-// sight (ChainTracker.HeldAt, surely). An upstream forked below the block
-// (forkedBelow) is no holder: its node holds another branch there; with
-// only those, none can come. It waits at most W from the leg's first
-// miss, or until ctx ends; nil then. Without a span the wait was a gap in
-// a trace between the miss and the retry.
+// sight (ChainTracker.HeldAt, surely); never one short of an eth_call's
+// gas while another gives it (sweepShort). An upstream forked below the
+// block (forkedBelow) is no holder: its node holds another branch there;
+// with only those, none can come. It waits at most W from the sweep's
+// start, or until ctx ends; nil then. Without a span the wait was a gap
+// in a trace between the miss and the retry.
 func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, sw *bandSweep, block, credit int64) common.Upstream {
 	start := time.Now()
 	ctx, span := common.StartSpan(ctx, "Network.awaitBandHolder", trace.WithAttributes(attribute.Int64("block", block)))
@@ -1134,6 +1162,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 		span.End()
 	}()
 	t := n.laneTracker(selectorOf(req))
+	short := sweepShort(ctx, req)
 	deadline := sw.since.Add(health.FreshnessWindow(n.EvmBlockTime()))
 	for {
 		computed := n.headsComputed()
@@ -1142,6 +1171,13 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			moved, credited = t.Changed(), t.CreditMoved()
 		}
 		now := time.Now()
+		if !now.Before(deadline) {
+			// Past W no evidence retries: each upstream whose head moved
+			// since its last miss was asked again, so a block every
+			// upstream missed kept the leg asking until the client's
+			// context ended.
+			return nil
+		}
 		due, open := deadline, false
 		// One read of the forked set per pass: read per upstream, a swap
 		// mid-pass could skip every upstream and end the wait.
@@ -1150,7 +1186,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			// Only an upstream that answered: one the availability gate
 			// skipped would be skipped again.
 			was, missed := sw.missed[u.Id()]
-			if !missed || forkedIn(forked, u, block) {
+			if !missed || short(u) || forkedIn(forked, u, block) {
 				continue
 			}
 			open = true
