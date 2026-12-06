@@ -20,6 +20,7 @@ import (
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
 	"github.com/erpc/erpc/upstream"
+	"github.com/erpc/erpc/util"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
@@ -593,4 +594,52 @@ func TestNetwork_AwaitHolder_NoHolderCanCome(t *testing.T) {
 	got := n.nw.awaitHolder(context.Background(), req, ups, tip, true)
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "no holder can come, so the read does not wait")
 	assert.ElementsMatch(t, ups, got)
+}
+
+// A held read waiting for a holder wakes when a forked vote returns to the
+// pins: u1, the only upstream at the block, may hold it again, and the read
+// goes to it at once, not at the next head pass (spec §6.4 held, §6.1
+// reached N).
+func TestNetwork_AwaitHolder_WakesWhenAVoteReturnsToThePins(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// No head pass on a timer: only a wake ends the wait before its bound.
+	nw, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "u1", chainID: 123, latestBlock: 1001},
+		{id: "u2", chainID: 123, latestBlock: 1000},
+	}, nil, time.Hour, nil)
+	require.Equal(t, int64(1001), ups[0].EvmStatePoller().LatestBlock())
+	routed := []common.Upstream{ups[0], ups[1]}
+	// Each held 1000 3 s after its first sight: by their bounds neither
+	// holds 1001 before then.
+	tr := nw.laneTracker("")
+	for _, u := range ups {
+		tr.ObserveHold(u.Id(), 1000, time.Now().Add(3*time.Second), true)
+	}
+	tr.Sync(ctx)
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x3e9",false]}`))
+	nw.EvmVotesForked(map[string]int64{"u1": 1000})
+	t.Cleanup(func() { nw.EvmVotesForked(nil) })
+
+	done := make(chan []common.Upstream, 1)
+	go func() { done <- nw.awaitHolder(ctx, req, routed, 1001, true) }()
+	select {
+	case <-done:
+		t.Fatal("no upstream may hold 1001 while u1 is forked below it: the read waits")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	unforked := time.Now()
+	nw.EvmVotesForked(nil)
+	select {
+	case got := <-done:
+		assert.Less(t, time.Since(unforked), 100*time.Millisecond, "the wait ends when u1's vote returns to the pins")
+		assert.Equal(t, "u1", got[0].Id(), "u1 holds 1001, so it goes first")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait never ended")
+	}
 }
