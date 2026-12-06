@@ -318,7 +318,8 @@ func TestBlockClockColdStart(t *testing.T) {
 // unset) over the blocks the pins lack, which the walk links: an idle
 // edge's fetch slower than its hedge, with no other voter to hedge it
 // with. With far set, voter "rogue" answers block far at once, off any
-// held chain. need is the lane's q.
+// held chain; voter "lag" answers the view's block 5 at once. need is the
+// lane's q.
 type edgeNet struct {
 	*servedChain
 	ups     []common.Upstream
@@ -382,9 +383,12 @@ func (n *edgeNet) EvmHashVoters(string, time.Duration) HashVoters {
 func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, _ common.AskReason) common.HeadAnswer {
 	sent := time.Now()
 	var raw json.RawMessage
-	if n.far > 0 && id == "rogue" {
+	switch {
+	case n.far > 0 && id == "rogue":
 		raw = n.header("e", n.far)
-	} else {
+	case id == "lag":
+		raw = n.header("c", 5)
+	default:
 		select {
 		case <-n.answer:
 		case <-ctx.Done():
@@ -452,6 +456,8 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 	}{
 		{"asks the next voter after an answer above the window", edgeNet{far: 30_000_000, need: 1}, []string{"rogue", "node-a"}, 300 * time.Millisecond, true, 10},
 		{"waits for the fetch beside an answer above the window", edgeNet{far: 30_000_000, need: 2}, []string{"rogue", "node-a", "node-b"}, 300 * time.Millisecond, true, 10},
+		// As main: an answer at the view ends the edge, its others out.
+		{"ends at an answer at the view", edgeNet{need: 2}, []string{"lag", "node-a"}, 0, false, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newEdgeNet(t, tc.lane, tc.voters...)

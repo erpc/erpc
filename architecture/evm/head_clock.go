@@ -120,14 +120,16 @@ type headClock struct {
 	// taken is, per voter, the At of the last answer the clock took from
 	// it: the next fetch must be newer (Ask's after).
 	taken map[string]time.Time
-	// edge are the fetches that answer the first read after an idle W
-	// (ChainTracker.LatestRead): the first, the voters sent beside it and
-	// a hedge's. The highest head one brought that the chain may have
-	// made (near) sets edgeTo: the edge ends once the view reaches it, or
-	// at edgeBy, W after the first such answer, when it never does (a
-	// fork, a walk that fails); with none, it ends once all answered.
-	// edgeDone ends it at the next run.
-	edge     []*clockFire
+	// edge is the fetch that answers the first read after an idle W
+	// (ChainTracker.LatestRead). Its answer sets edgeTo, the number it
+	// brought: the edge ends once the view reaches it, or at edgeBy, W
+	// after the answer, when it never does (a fork, a walk that fails);
+	// edgeDone ends it at the next run. An answer the chain cannot have
+	// made yet (near), or after one a failed one, passes the edge to a
+	// fetch sent beside it, else to a voter not asked yet; edgePassed are
+	// the voters it passed from.
+	edge       *clockFire
+	edgePassed []string
 	edgeTo   uint64
 	edgeBy   time.Time
 	edgeDone bool
@@ -858,7 +860,7 @@ func (t *ChainTracker) runClock() {
 	if edge != nil && c.edgeDone {
 		close(*edge)
 		t.edge.Store(nil)
-		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
+		edge, c.edge, c.edgePassed, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, nil, false, 0, time.Time{}
 	}
 	waiting := edge != nil && c.edgeTo == 0
 	c.nextAt = time.Time{}
@@ -875,8 +877,8 @@ func (t *ChainTracker) runClock() {
 	}
 	cands = t.sendHeld(cands, now)
 	if c.out != nil && !c.out.hedged {
-		if waiting {
-			c.edgeOn(c.out)
+		if waiting && c.edge == nil {
+			c.edge = c.out
 		}
 		if at := c.out.sent.Add(c.hedgeAfter(c.out.id, bt)); now.Before(at) {
 			c.nextAt = at
@@ -893,12 +895,11 @@ func (t *ChainTracker) runClock() {
 		// the pins only with more votes than the older one (rule 4), so one
 		// after another costs a round trip each.
 		if c.out = t.fire(stale[0].id, now, "catch_up"); c.out != nil {
-			fires := []*clockFire{c.out}
 			for _, cand := range stale[1:] {
-				fires = append(fires, t.fire(cand.id, now, "catch_up"))
+				t.fire(cand.id, now, "catch_up")
 			}
 			if waiting {
-				c.edgeOn(fires...)
+				c.edge = c.out
 			}
 			return
 		}
@@ -906,7 +907,7 @@ func (t *ChainTracker) runClock() {
 	if cand, ok := t.cappingVoter(free); ok {
 		if c.out = t.fire(cand.id, now, "guarantee"); c.out != nil {
 			if waiting {
-				c.edgeOn(c.out)
+				c.edge = c.out
 			}
 			return
 		}
@@ -914,29 +915,29 @@ func (t *ChainTracker) runClock() {
 	if holders := t.holderVoters(free); len(holders) > 0 {
 		// All at once: the pin serves once q counted votes back it.
 		if c.out = t.fire(holders[0].id, now, "holder"); c.out != nil {
-			fires := []*clockFire{c.out}
 			for _, cand := range holders[1:] {
-				fires = append(fires, t.fire(cand.id, now, "holder"))
+				t.fire(cand.id, now, "holder")
 			}
 			if waiting {
-				c.edgeOn(fires...)
+				c.edge = c.out
 			}
 			return
 		}
 	}
 	if waiting || len(c.sights) == 0 {
-		// An edge asks each voter once: one that answered a head far
-		// ahead would answer it again.
-		untried := slices.DeleteFunc(slices.Clone(cands), func(cand clockCandidate) bool {
-			return slices.ContainsFunc(c.edge, func(f *clockFire) bool { return f.id == cand.id })
-		})
-		cand, ok := c.fastest(untried)
+		// A voter that answered a head far ahead would answer it again: the
+		// edge asks another, alone, as its first fetch's others are out.
+		left := cands
+		if waiting {
+			left = slices.DeleteFunc(slices.Clone(cands), func(cand clockCandidate) bool { return slices.Contains(c.edgePassed, cand.id) })
+		}
+		cand, ok := c.fastest(left)
 		if !ok {
 			// A hedged edge fetch is still the edge's answer: on a lane
 			// whose every voter it holds busy, ending the edge here served
 			// the read the view from before the idle W, a moment before the
 			// fetch brought the head.
-			if edge != nil && !slices.ContainsFunc(c.edge, func(f *clockFire) bool { return !f.done }) {
+			if edge != nil && (c.edge == nil || c.edge.done) {
 				c.edgeDone = true
 				c.nextAt = now
 			}
@@ -948,9 +949,11 @@ func (t *ChainTracker) runClock() {
 		}
 		c.out = t.fire(cand.id, now, kind)
 		if waiting {
-			c.edgeOn(c.out)
-			for _, id := range t.edgeVoters(untried, cand.id) {
-				c.edgeOn(t.fire(id, now, "edge"))
+			c.edge = c.out
+			if len(c.edgePassed) == 0 {
+				for _, id := range t.edgeVoters(cands, cand.id) {
+					t.fire(id, now, "edge")
+				}
 			}
 		}
 		return
@@ -1571,7 +1574,7 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	if v := c.ups[f.id]; v != nil && v.out == f {
 		v.out = nil
 	}
-	edge := slices.Contains(c.edge, f)
+	edge := f == c.edge
 	now := time.Now()
 	// A block fetch (held, ahead) is no head fetch: its round trip is a
 	// block read's, its block says nothing of what the voter lacked, and
@@ -1587,29 +1590,29 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	}
 	sh, ok := a.Header.(SourceHeader)
 	if edge {
-		// The edge waits for the view to reach the highest head its
-		// fetches brought: a jump over blocks the pins lack reaches it only
-		// once linked. A block the chain cannot have made yet never does
-		// (near): one voter's head far ahead held every read of the edge W.
-		// Ended at that answer, the edge served the view from before the
-		// idle spell while the fetches beside it were still out, or without
-		// asking any other voter: the next run asks one it has not asked.
-		pending := slices.IndexFunc(c.edge, func(f *clockFire) bool { return !f.done })
+		// The edge waits for the view to reach what its fetch brought: a
+		// jump over blocks the pins lack reaches it only once linked. A
+		// block the chain cannot have made yet never does (near): one
+		// voter's head far ahead held every read of the edge W. Such an
+		// answer, or after one a failed one, passes the edge to a fetch
+		// sent beside it, else to a voter not asked yet (runClock): ended
+		// there, the edge served the view from before the idle spell.
 		h := t.state.Load().viewHead()
-		above := a.Err == nil && ok && sh.h != nil && (h == nil || sh.h.number > h.number)
+		valid := a.Err == nil && ok && sh.h != nil
+		far := valid && !t.near(sh.h.number, now)
 		switch {
-		case above && t.near(sh.h.number, now):
-			if c.edgeTo == 0 {
-				c.edgeBy = now.Add(t.W())
+		case valid && !far && (h == nil || sh.h.number > h.number):
+			c.edgeTo, c.edgeBy = sh.h.number, now.Add(t.W())
+		case far || !valid && len(c.edgePassed) > 0:
+			c.edge, c.edgePassed = nil, append(c.edgePassed, f.id)
+			for _, v := range c.ups {
+				if g := v.out; g != nil && g.kind == "edge" && !g.hedged && (c.edge == nil || c.score(g.id) < c.score(c.edge.id)) {
+					c.edge = g
+				}
 			}
-			c.edgeTo = max(c.edgeTo, sh.h.number)
-		case c.edgeTo > 0:
-		case pending >= 0:
-			// The clock waits for that fetch, not a new one.
-			if c.out == nil {
-				c.out = c.edge[pending]
+			if c.edge != nil && (c.out == nil || c.out.hedged) {
+				c.out = c.edge
 			}
-		case above:
 		default:
 			c.edgeDone = true
 		}
@@ -1649,15 +1652,6 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 		c.lastDone = now
 	}
 	t.countFire(f, a, outcome)
-}
-
-// edgeOn adds fires sent for the idle edge, leaving out those not sent.
-func (c *headClock) edgeOn(fires ...*clockFire) {
-	for _, f := range fires {
-		if f != nil && !slices.Contains(c.edge, f) {
-			c.edge = append(c.edge, f)
-		}
-	}
 }
 
 // near reports whether number may be a block of the lane's chain at now
