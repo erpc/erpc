@@ -316,7 +316,7 @@ push u:  newPendingTransactions:<v>     while demand has it and admitted(u)
 |---|---|---|---|
 | 0 | Parse number, hash and parentHash into fixed types; timestamp (hex, decimal string or integer, as main reads it), logsBloom, transactionsRoot and gasUsed too, when present: one that does not parse counts as absent. A header without them still votes: it gives no block time sample, no bloom verdict and no receipts skip, and an empty receipts answer for it is a failed fetch (§11). With integrity on, such a header still faces check 1, where its hash must recompute | network intake | drop; `outcome="malformed"` |
 | 1 | Header integrity, while integrity is on (§13) | network intake | drop; `erpc_integrity_violation_total` |
-| 2 | Chain identity on a major move, up or down (a cordoned endpoint's header drops at once) | poller, `ObserveHead` | the header waits for its `eth_chainId` check and votes once it passes; drop when it fails, `outcome="gated_identity"`. A move down never lowers the counter. Client answers check in the background (`SuggestLatestBlock`) |
+| 2 | Chain identity on a major move, up or down (a cordoned endpoint's header drops at once) | poller, `ObserveHead` | a jump waits for its `eth_chainId` check and votes once it passes; a drop's first header, behind the vote or not, is dropped while its check runs in the background, one at a time, and the headers within the threshold of it pass once it did, so a lagging node costs one check per drop; drop when it fails, `outcome="gated_identity"`. A move down never lowers the counter. Client answers check in the background (`SuggestLatestBlock`) |
 | 3 | Per-upstream head counter | poller | — |
 | 4 | `voter(u)` (§6.2) | network intake | held, no hash vote |
 

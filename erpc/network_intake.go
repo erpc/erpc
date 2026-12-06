@@ -268,18 +268,21 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		if current && stream {
 			in.noteStream(upstreamId, int64(cur.Number))
 		}
-		in.count(upstreamId, "duplicate")
 		passed = current || evm.CheckSourceHeader(in.nw, u, sh)
 		// A header at the counter's height is evidence of the node's head
 		// when it was taken, so it dates the report (spec §6.4 ceiling); on
 		// a halted chain no newer header would. One below the counter never
 		// does (§6.8), nor a held header at it: the node holds that block,
 		// its head may be above it, and a re-dated report lowered the reach.
+		// One far below faces the chain-identity check: a cross-wired
+		// endpoint's lower chain is behind every path whose vote is newer.
 		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
-			if n, c := int64(cur.Number), p.LatestBlock(); n > c || n == c && kind != evm.HeaderHeld {
-				p.ObserveHead(n, at)
+			if n := int64(cur.Number); (n > p.LatestBlock() || kind != evm.HeaderHeld) && !p.ObserveHead(n, at) {
+				in.count(upstreamId, "gated_identity")
+				return false
 			}
 		}
+		in.count(upstreamId, "duplicate")
 		return passed
 	}
 	if !evm.CheckSourceHeader(in.nw, u, sh) {

@@ -180,6 +180,16 @@ type EvmStatePoller struct {
 	// keep-fresh advances never touch this.
 	latestMajorVerifyInProgress sync.Mutex
 
+	// downVerified is the height of the last header far below the counter
+	// whose chain-identity check passed, 0 while none: headers within the
+	// threshold of it pass with no other check, so a node lagging its
+	// counter costs one eth_chainId per drop, not one per header (the
+	// counter never follows a header down). downVerifyInProgress keeps
+	// that check single-flight and off intake's goroutine: a push source's
+	// socket reader runs intake and delivers the check's answer too.
+	downVerified         atomic.Int64
+	downVerifyInProgress sync.Mutex
+
 	// Earliest per probe tracking
 	earliestByProbe              map[common.EvmAvailabilityProbeType]data.CounterInt64SharedVariable
 	earliestSchedulerStarted     map[common.EvmAvailabilityProbeType]bool
@@ -1377,28 +1387,65 @@ func (e *EvmStatePoller) RewindLatestBlock(blockNumber int64) {
 
 // ObserveHead is the per-upstream part of intake for a source header's
 // height n, its evidence taken at at. A cordoned endpoint's header never
-// passes. A major move waits for its chain-identity check, so a header
+// passes. A major jump waits for its chain-identity check, so a header
 // that passes it votes now: the background check of SuggestLatestBlock
-// moves only the counter, and the header it held back would never vote. A
-// move down is checked too: an endpoint cross-wired to a lower chain
-// reports heads far below its counter. Only a move up raises the counter.
-// accepted: the counter holds n now.
+// moves only the counter, and the header it held back would never vote.
+// A major drop is checked too, since an endpoint cross-wired to a lower
+// chain reports heads far below its counter: the first header of a drop
+// is dropped while its check runs in the background (verifyDrop), and the
+// headers near it pass once the check did. Only a move up raises the
+// counter. accepted: the counter holds n now.
 func (e *EvmStatePoller) ObserveHead(n int64, at time.Time) (accepted bool) {
 	if n < 0 || e.ChainIdCordoned() {
 		return false
 	}
-	current := e.latestBlockShared.GetValue()
-	if current > 0 && absInt64(n-current) > e.majorHeadMoveThreshold() {
+	current, threshold := e.latestBlockShared.GetValue(), e.majorHeadMoveThreshold()
+	switch {
+	case current > 0 && n-current > threshold:
 		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
 		defer cancel()
 		if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
 			return false
 		}
-	}
-	if n >= current {
 		e.latestBlockShared.TryUpdate(e.appCtx, n, at)
+	case current > 0 && current-n > threshold:
+		v := e.downVerified.Load()
+		if v <= 0 || absInt64(n-v) > threshold {
+			e.verifyDrop(current, n)
+			return false
+		}
+		if n > v {
+			e.downVerified.CompareAndSwap(v, n)
+		}
+		return true
+	default:
+		if e.downVerified.Load() != 0 {
+			e.downVerified.Store(0)
+		}
+		if n >= current {
+			e.latestBlockShared.TryUpdate(e.appCtx, n, at)
+		}
 	}
 	return e.LatestBlock() >= n
+}
+
+// verifyDrop checks the chain identity behind n, a header far below the
+// counter current, on its own goroutine, one check at a time: a match
+// lets the headers near n pass (downVerified), a mismatch cordons.
+func (e *EvmStatePoller) verifyDrop(current, n int64) {
+	if !e.downVerifyInProgress.TryLock() {
+		return
+	}
+	if !e.bg.Go(func() {
+		defer e.downVerifyInProgress.Unlock()
+		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
+		defer cancel()
+		if e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
+			e.downVerified.Store(n)
+		}
+	}) {
+		e.downVerifyInProgress.Unlock()
+	}
 }
 
 // pollSource is where a poller's latest headers go.
@@ -1799,6 +1846,7 @@ func (e *EvmStatePoller) cordonForChainIdMismatch(tag string, current, polled in
 	defer e.chainIdRecheckMu.Unlock()
 	e.chainIdCordonReason.Store(reason)
 	e.chainIdMatches = 0
+	e.downVerified.Store(0)
 	common.CordonClassed(e.upstream, "*", reason, common.CordonClassAvailability)
 	e.chainIdCordonChanged()
 	if e.chainIdRecheck != nil || e.appCtx.Err() != nil {
