@@ -138,17 +138,42 @@ func ReadsLatest(ctx context.Context, network common.Network, nrq *common.Normal
 	}
 	jrq.RLock()
 	defer jrq.RUnlock()
-	if hasAbsentSelector(method, jrq.Params) {
-		return true, false
-	}
+	// As NormalizeHttpJsonRpc reads them: a selector a ReqRef holds means
+	// a state method's slot past it is no absent selector (trace_call's
+	// block in its trace types' place).
+	selectorSeen := false
 	for _, ref := range cfg.ReqRefs {
-		if v, err := jrq.PeekByPath(ref...); err == nil {
-			if _, ok := selectsLatest(v); ok {
-				return true, false
-			}
+		v, err := jrq.PeekByPath(ref...)
+		if err != nil {
+			continue
 		}
+		if leaf, ok := eip1898Leaf(ref, v); ok {
+			v = leaf
+		}
+		blockRef, blockNum, err := common.ParseEvmBlockParam(v)
+		if err != nil {
+			continue
+		}
+		if blockRef == "latest" {
+			return true, false
+		}
+		selectorSeen = selectorSeen || blockRef != "" || blockNum > 0
 	}
-	return false, false
+	if _, ok := stateBlockParam[method]; ok && selectorSeen {
+		return false, false
+	}
+	return hasAbsentSelector(method, jrq.Params), false
+}
+
+// eip1898Leaf is the blockNumber leaf of an EIP-1898 object at a
+// top-level ReqRef, which selects the block in its place.
+func eip1898Leaf(ref []interface{}, v interface{}) (interface{}, bool) {
+	m, ok := v.(map[string]interface{})
+	if !ok || len(ref) != 1 || m["blockHash"] != nil {
+		return nil, false
+	}
+	leaf, ok := m["blockNumber"]
+	return leaf, ok
 }
 
 func namesFinalized(v interface{}) bool {
@@ -419,12 +444,9 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 			newVal  interface{}
 			changed bool
 		)
-		// An EIP-1898 object selects its block by its blockNumber leaf.
-		if m, ok := p.value.(map[string]interface{}); ok && len(p.path) == 1 && m["blockHash"] == nil {
-			if leaf, ok := m["blockNumber"]; ok {
-				p.path = []interface{}{p.path[0], "blockNumber"}
-				p.value = leaf
-			}
+		if leaf, ok := eip1898Leaf(p.path, p.value); ok {
+			p.path = []interface{}{p.path[0], "blockNumber"}
+			p.value = leaf
 		}
 		// Avoid replacing entire object params; prefer leaf updates when refs include nested keys.
 		isTopLevelParamOfMap := false
