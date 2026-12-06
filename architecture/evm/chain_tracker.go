@@ -503,10 +503,11 @@ type anchorEntry struct {
 	agreed bool
 }
 
-// mailbox never blocks a sender. It sheds only client answers and source
-// headers: when they fill it, answers drop first, then each source keeps
-// only its newest header. Fetch results and receipts never drop; at most
-// one tick waits.
+// mailbox never blocks a sender. It sheds only client answers, headers
+// behind their source's vote (msgBehind, shed as answers are) and source
+// headers: when they fill it, answers and behind headers drop first, then
+// each source keeps only its newest header. Fetch results and receipts
+// never drop; at most one tick waits.
 type mailbox struct {
 	mu    sync.Mutex
 	queue []trackerMsg
@@ -516,7 +517,7 @@ type mailbox struct {
 }
 
 func sheddable(msg trackerMsg) bool {
-	return msg.kind == msgHeader
+	return msg.kind == msgHeader || msg.kind == msgBehind
 }
 
 func (m *mailbox) put(msg trackerMsg) {
@@ -1037,15 +1038,15 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 
 // behind takes a voter's header behind its vote (ObserveBehind): no vote,
 // yet block clock evidence (spec §6.8). A fetch's answer bounds the
-// voter's hold as a vote's does (headClock.answered); the cache's poll of
-// a block a fetch sighted first confirms that sight (headClock.confirmed).
+// voter's lack of the blocks above it (headClock.lacked); the cache's poll
+// of a block a fetch sighted first confirms that sight (headClock.confirmed).
 func (t *ChainTracker) behind(msg trackerMsg) {
 	if !t.counts(msg.upstream) && !slices.Contains(t.voters.Voters, msg.upstream) {
 		return
 	}
 	n := uint64(msg.number)
 	if msg.via != HeaderCached {
-		t.clock.answered(msg.upstream, n, msg.at)
+		t.clock.lacked(msg.upstream, n, msg.at)
 		return
 	}
 	if top := t.clock.top(); top > 0 && n <= top {

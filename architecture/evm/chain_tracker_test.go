@@ -891,6 +891,8 @@ func TestChainTracker_NarrowAnchors(t *testing.T) {
 	// An indexer backfilling finalized receipts and old blocks while the
 	// tracker is busy: integrity records each anchor on the request path,
 	// and an answer below the window never reaches the mailbox (spec §3).
+	// Headers behind their sources' votes, one per client read of latest,
+	// shed as answers do: at most the cap waits.
 	t.Run("a burst of anchors and old answers queues nothing on a stalled tracker", func(t *testing.T) {
 		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 8, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
 		voteChain(t, c, "a", "c", 0x20, 0x30, testHash("c", 0x1f))
@@ -913,9 +915,16 @@ func TestChainTracker_NarrowAnchors(t *testing.T) {
 		c.mb.mu.Lock()
 		queued := len(c.mb.queue)
 		c.mb.mu.Unlock()
+		for range 2 * mailboxHeaderCap {
+			c.mb.put(trackerMsg{kind: msgBehind, upstream: "a", number: 0x2f, at: time.Now(), via: HeaderPolled})
+		}
+		c.mb.mu.Lock()
+		behind := len(c.mb.queue)
+		c.mb.mu.Unlock()
 		close(release)
 		c.Sync(context.Background())
 		assert.Zero(t, queued, "anchors and answers below the window wait in no mailbox")
+		assert.LessOrEqual(t, behind, mailboxHeaderCap, "headers behind the votes shed as answers do")
 		v, ok := c.HashAt(0x10)
 		require.True(t, ok)
 		assert.Equal(t, testHash("b", 0x10), v, "the anchors are recorded")

@@ -217,8 +217,10 @@ func (f *clockFire) ladder() bool {
 // latest p99 95 ms against 35 ms). A held block's attempts, held votes and
 // rung scores read the bounds apart (heldWait). asked and askedAt are its
 // last fetch's answer and send time, open until a first sight above it
-// decides whether it lagged (answered). firedAt is the send of the
-// clock's last fetch of it, out that fetch while unanswered.
+// decides whether it lagged (answered). lackOf is the first sight's
+// evidence time the newest bound, a lack, was taken against (lacked).
+// firedAt is the send of the clock's last fetch of it, out that fetch
+// while unanswered.
 type clockVoter struct {
 	rtt, dev time.Duration
 	bounds   []holdBound
@@ -226,6 +228,7 @@ type clockVoter struct {
 	asked    uint64
 	askedAt  time.Time
 	open     bool
+	lackOf   time.Time
 	firedAt  time.Time
 	out      *clockFire
 }
@@ -473,6 +476,39 @@ func (c *headClock) answered(id string, number uint64, sent time.Time) {
 	}
 }
 
+// lacked takes voter id's answer sent at sent that brought number behind
+// its vote (ChainTracker.behind): only a lack, of the first sight above
+// number by sent. As a held bound of number it would time how long the
+// chain stayed at number, not when the voter got it. Repeats against one
+// sight keep one bound, the longest, so a burst of reads of a lagging
+// voter evicts no held bound. An answer sent before the voter's last one
+// leaves its open answer as it is.
+func (c *headClock) lacked(id string, number uint64, sent time.Time) {
+	v := c.voter(id)
+	var from time.Time
+	for _, s := range c.sights {
+		if s.number > number && (from.IsZero() || s.from.Before(from)) {
+			from = s.from
+		}
+	}
+	if from.IsZero() {
+		if sent.After(v.askedAt) {
+			v.asked, v.askedAt, v.open = number, sent, true
+		}
+		return
+	}
+	if !sent.After(from) {
+		return
+	}
+	d := sent.Sub(from)
+	if n := len(v.bounds); n > 0 && !v.bounds[n-1].held && v.lackOf.Equal(from) {
+		v.bounds[n-1].d = max(v.bounds[n-1].d, d)
+		return
+	}
+	c.bound(id, d, false)
+	v.lackOf = from
+}
+
 // bound keeps d, how long after a block's first sight voter id was seen
 // with it (held, an upper bound) or without it (a lower bound), among its
 // last clockFit hold bounds.
@@ -482,6 +518,7 @@ func (c *headClock) bound(id string, d time.Duration, held bool) {
 		v.bounds = append(v.bounds[:0], v.bounds[1:]...)
 	}
 	v.bounds = append(v.bounds, holdBound{d, held})
+	v.lackOf = time.Time{}
 }
 
 // phasePoint reports whether sight s moves the phase. A fetch answer only

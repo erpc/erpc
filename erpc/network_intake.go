@@ -309,7 +309,12 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		return false
 	}
 	if !in.accept(upstreamId, sh, replay, fresh) {
+		// Another header of the upstream moved the vote meanwhile: this
+		// one is behind it now.
 		in.count(upstreamId, "duplicate")
+		if !replay {
+			evm.ObserveBehind(in.nw, u, cur.Number, at, kind)
+		}
 		return true
 	}
 	in.recordHashVote(u, cur, replay)

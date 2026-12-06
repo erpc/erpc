@@ -496,9 +496,11 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderStreamed, SentAt: time.Now(), RecvAt: time.Now()})
 	eventuallyLatest(t, ctx, network, 1001, "a quorum of eligible sources lifts latest")
 
-	// primary-2's poll, sent 400 ms after primary-1's sighted 1002, still
-	// answers 1001: no vote, yet primary-2 lacked 1002 then, so a held
-	// read waits for it at least that long.
+	// A block later, primary-2's poll, sent 400 ms after primary-1's
+	// sighted 1002, still answers 1001: no vote, yet primary-2 lacked 1002
+	// then, so a held read waits for it that long, not the block's 1 s for
+	// which the chain stayed at 1001.
+	time.Sleep(time.Second)
 	sight := time.Now()
 	network.intake.Observe(evm.Observation{Upstream: "primary-1", Header: polledHead(t, "a", 1002), Kind: evm.HeaderPolled, SentAt: sight, RecvAt: sight})
 	eventuallyPinned(t, network, 1002, "primary-1's poll pins 1002")
@@ -507,6 +509,18 @@ func TestNetworkIntake_EligibleSourceLiftsLatest(t *testing.T) {
 	at, ok := network.chainTracker.HeldAt("primary-2", 1002, false)
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, at.Sub(sight), 400*time.Millisecond, "primary-2 holds 1002 no sooner than its lack")
+	assert.Less(t, at.Sub(sight), 700*time.Millisecond, "a poll behind the vote bounds no hold of 1001")
+
+	// 8 client reads of latest, as many as the window keeps, still find
+	// 1001 there: one lack, so primary-2 stays measured.
+	for i := range 8 {
+		sent := sight.Add(time.Duration(410+10*i) * time.Millisecond)
+		network.intake.Observe(evm.Observation{Upstream: "primary-2", Header: polledHead(t, "a", 1001), Kind: evm.HeaderPolled, SentAt: sent, RecvAt: time.Now()})
+	}
+	evm.SyncTrackersForTest(ctx, network)
+	at, ok = network.chainTracker.HeldAt("primary-2", 1002, false)
+	require.True(t, ok, "repeat lacks of one block evict no hold of primary-2")
+	assert.GreaterOrEqual(t, at.Sub(sight), 480*time.Millisecond, "the longest of the repeat lacks stands")
 }
 
 // An upstream the selection policy excludes never reaches clients: its own
