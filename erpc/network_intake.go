@@ -1040,13 +1040,15 @@ func (n *Network) EvmForkDemoted(ids []string) {
 
 // EvmVotesForked takes the network-wide tracker's voters whose hash vote
 // is off the pins, each with the highest number it shares with the pins
-// (spec §6.1): routing reads it at once, before any demotion.
+// (spec §6.1): routing reads it at once, before any demotion, and a held
+// read waiting for a holder wakes to read it (awaitHolder).
 func (n *Network) EvmVotesForked(at map[string]int64) {
 	if len(at) == 0 {
 		n.forked.Store(nil)
 	} else {
 		n.forked.Store(&at)
 	}
+	n.headsChanged()
 }
 
 // forkedBelow reports whether u's hash vote left the pins below block bn,
