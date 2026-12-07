@@ -316,14 +316,14 @@ type SharedStateConfig struct {
 	ClusterKey string `yaml:"clusterKey,omitempty" json:"clusterKey"`
 	// Connector contains the storage driver configuration (redis, postgresql, dynamodb, memory)
 	Connector *ConnectorConfig `yaml:"connector,omitempty" json:"connector"`
-	// FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+	// FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
 	// It is a seconds-scale network timeout and NOT a foreground latency budget.
 	FallbackTimeout Duration `yaml:"fallbackTimeout,omitempty" json:"fallbackTimeout" tstype:"Duration"`
 	// LockTtl is the expiration for the distributed lock key in the backing store.
 	// Should comfortably exceed the expected duration of remote writes.
 	LockTtl Duration `yaml:"lockTtl,omitempty" json:"lockTtl" tstype:"Duration"`
-	// LockMaxWait caps how long the foreground path will wait to acquire the lock
-	// before proceeding locally and deferring the remote write to background.
+	// LockMaxWait caps how long a background counter push waits for a lock another
+	// instance holds (retrying every lockRetryInterval) before it relies on its publish.
 	LockMaxWait Duration `yaml:"lockMaxWait,omitempty" json:"lockMaxWait" tstype:"Duration"`
 	// UpdateMaxWait caps how long the foreground path will spend computing a new value
 	// (e.g., polling latest block) before returning the current local value.
@@ -3731,6 +3731,14 @@ type MetricsCustomizationConfig struct {
 type MetricLabelCustomizationConfig struct {
 	Subject string                    `yaml:"subject" json:"subject"`
 	Action  MetricCustomizationAction `yaml:"action" json:"action" tstype:"'keep' | 'drop'"`
+
+	// When applies the rule only to series whose value of each named label is
+	// one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+	// Values are matched exactly against the label's full value, before any
+	// rule drops it, so a key may name a dropped label. A label some series keep
+	// stays on the family; series that drop it carry it as "" and collapse
+	// together as an unconditional drop collapses them.
+	When map[string][]string `yaml:"when,omitempty" json:"when,omitempty"`
 }
 
 // TelemetryOptions maps the metrics config onto what the telemetry manager
@@ -3765,6 +3773,7 @@ func (m *MetricsConfig) TelemetryOptions() *telemetry.Options {
 			tc.Labels = append(tc.Labels, telemetry.LabelCustomization{
 				Subject: l.Subject,
 				Action:  string(l.Action),
+				When:    l.When,
 			})
 		}
 		o.Customizations = append(o.Customizations, tc)

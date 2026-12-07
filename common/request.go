@@ -388,6 +388,9 @@ type NormalizedRequest struct {
 	evmHead atomic.Pointer[EvmHead]
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
+	// evmPinned is whether the view pinned its block when first asked
+	// (EvmPinned).
+	evmPinned atomic.Int32
 	// tagStateSkips are the upstreams the tag-state gate skips for this
 	// request (spec §6.11); nil unless it is a family-3 tag request.
 	tagStateSkips atomic.Pointer[map[string]bool]
@@ -1204,6 +1207,15 @@ func (r *NormalizedRequest) ClientIP() string {
 	return "n/a"
 }
 
+// Agent names of requests eRPC builds itself, so metrics tell them apart from
+// client calls that send no User-Agent ("unknown").
+const (
+	AgentNameStatePoller  = "erpc/state-poller"
+	AgentNameChainTracker = "erpc/chain-tracker"
+	AgentNameIntegrity    = "erpc/integrity"
+	AgentNameProbe        = "erpc/probe"
+)
+
 // SetAgentName stores the agent name directly without HTTP-specific parsing
 func (r *NormalizedRequest) SetAgentName(name string) {
 	if r == nil || name == "" {
@@ -1294,6 +1306,34 @@ func (r *NormalizedRequest) TakeHeadRefusal(v *HeadRefusal) *HeadRefusal {
 	}
 	return r.headRefusal.Load()
 }
+
+// EvmPinned is whether the lane's view pinned r's block when r first
+// asked, by pinned; a nil r asks pinned each time. r's multiplexer key and
+// its refusal verdict read this one answer, a follower's verdict taken
+// after its leader's answer too: a pin while it waited never turns the
+// null its side shares into missing data (spec §7).
+func (r *NormalizedRequest) EvmPinned(pinned func() bool) bool {
+	if r == nil {
+		return pinned()
+	}
+	if v := r.evmPinned.Load(); v != 0 {
+		return v == pinnedYes
+	}
+	v := pinnedNo
+	if pinned() {
+		v = pinnedYes
+	}
+	if r.evmPinned.CompareAndSwap(0, v) {
+		return v == pinnedYes
+	}
+	return r.evmPinned.Load() == pinnedYes
+}
+
+// evmPinned values: 0 before r asked.
+const (
+	pinnedNo int32 = iota + 1
+	pinnedYes
+)
 
 // TagStateSkips is r's tag-state decision: the upstream ids the gate skips,
 // nil unless r is a family-3 request whose "latest" reaches upstreams as the

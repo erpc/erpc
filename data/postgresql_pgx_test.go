@@ -85,7 +85,7 @@ func TestPostgreSQLConnector_LegacyV4URIKeysConnect(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, val, got)
 
-			lock, err := c.Lock(ctx, "legacy-lock", time.Second)
+			lock, err := c.Lock(ctx, "legacy-lock", time.Second, 0)
 			require.NoError(t, err)
 			require.NoError(t, lock.Unlock(ctx))
 

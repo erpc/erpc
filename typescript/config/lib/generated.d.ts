@@ -506,7 +506,7 @@ export interface SharedStateConfig {
      */
     connector?: ConnectorConfig;
     /**
-     * FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+     * FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
      * It is a seconds-scale network timeout and NOT a foreground latency budget.
      */
     fallbackTimeout?: Duration;
@@ -516,8 +516,8 @@ export interface SharedStateConfig {
      */
     lockTtl?: Duration;
     /**
-     * LockMaxWait caps how long the foreground path will wait to acquire the lock
-     * before proceeding locally and deferring the remote write to background.
+     * LockMaxWait caps how long a background counter push waits for a lock another
+     * instance holds (retrying every lockRetryInterval) before it relies on its publish.
      */
     lockMaxWait?: Duration;
     /**
@@ -2588,6 +2588,17 @@ export interface MetricsCustomizationConfig {
 export interface MetricLabelCustomizationConfig {
     subject: string;
     action: 'keep' | 'drop';
+    /**
+     * When applies the rule only to series whose value of each named label is
+     * one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+     * Values are matched exactly against the label's full value, before any
+     * rule drops it, so a key may name a dropped label. A label some series keep
+     * stays on the family; series that drop it carry it as "" and collapse
+     * together as an unconditional drop collapses them.
+     */
+    when?: {
+        [key: string]: string[];
+    };
 }
 /**
  * RateLimitStoreConfig defines where rate limit counters are stored
