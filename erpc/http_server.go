@@ -842,6 +842,12 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					return
 				}
 
+				if err := project.CheckMethodAllowed(networkId, nq, method, headers, queryArgs); err != nil {
+					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
+					common.EndRequestSpan(requestCtx, nil, err)
+					return
+				}
+
 				nw, err := project.GetNetwork(httpCtx, networkId)
 				if err != nil {
 					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
@@ -852,12 +858,6 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 
 				applyRequestDirectives(project, nw, nq, headers, queryArgs)
 				rlg.Trace().Interface("directives", nq.Directives()).Msgf("applied request directives")
-
-				if err := project.CheckMethodAllowed(nw, nq, method); err != nil {
-					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
-					common.EndRequestSpan(requestCtx, nil, err)
-					return
-				}
 
 				resp, err := project.Forward(requestCtx, networkId, nq)
 				if err != nil {

@@ -403,16 +403,16 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 		nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
 	}
 
+	if err := project.CheckMethodAllowed(wsc.networkId, nq, method, headers, queryArgs); err != nil {
+		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
+	}
+
 	nw, err := project.GetNetwork(requestCtx, wsc.networkId)
 	if err != nil {
 		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 	nq.SetNetwork(nw)
 	applyRequestDirectives(project, nw, nq, headers, queryArgs)
-
-	if err := project.CheckMethodAllowed(nw, nq, method); err != nil {
-		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
-	}
 
 	var resp *common.NormalizedResponse
 	switch {

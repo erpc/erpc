@@ -8081,7 +8081,7 @@ func TestHttpServer_IgnoredMethodAfterAuthRecordsMetrics(t *testing.T) {
 		RateLimiters: &common.RateLimiterConfig{},
 	}
 
-	sendRequest, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
+	sendRequest, _, baseURL, shutdown, erpcInst := createServerTestFixtures(cfg, t)
 	defer shutdown()
 
 	recvCounter := telemetry.CounterHandle(
@@ -8146,7 +8146,33 @@ func TestHttpServer_IgnoredMethodAfterAuthRecordsMetrics(t *testing.T) {
 	assert.Equal(t, failBefore+1, testutil.ToFloat64(failCounter))
 	assert.Equal(t, durBefore, histCount(durObs), "denied methods must not record duration observations")
 
-	// 3. Allowed method succeeds for authenticated caller.
+	// 3. Denied method targeting an unconfigured networkId must NOT trigger lazy
+	// network bootstrap and must collapse the network label to "<unknown>".
+	unknownFailCounter := telemetry.CounterHandle(
+		telemetry.MetricNetworkFailedRequests,
+		projectId, "<unknown>", deniedMet, "0", string(common.ErrCodeProjectMethodIgnored), string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), userId, agentName,
+	)
+	unknownFailBefore := testutil.ToFloat64(unknownFailCounter)
+	reqUnknown, err := http.NewRequest(http.MethodPost, baseURL+"/test_project/evm/999999", strings.NewReader(
+		fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":[],"id":13}`, deniedMet),
+	))
+	require.NoError(t, err)
+	reqUnknown.Header.Set("Content-Type", "application/json")
+	reqUnknown.Header.Set("X-ERPC-Secret-Token", secretVal)
+	reqUnknown.Header.Set("User-Agent", "curl/8.5.0")
+	httpResp, err := http.DefaultClient.Do(reqUnknown)
+	require.NoError(t, err)
+	rawUnknown, err := io.ReadAll(httpResp.Body)
+	httpResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, httpResp.StatusCode, string(rawUnknown))
+	assert.Contains(t, string(rawUnknown), fmt.Sprintf(`"message":"method not supported: %s"`, deniedMet))
+	assert.Equal(t, unknownFailBefore+1, testutil.ToFloat64(unknownFailCounter))
+	prj, err := erpcInst.GetProject(projectId)
+	require.NoError(t, err)
+	assert.Nil(t, prj.networksRegistry.GetPreparedNetwork("evm:999999"), "denied method must not lazily bootstrap unconfigured networks")
+
+	// 4. Allowed method succeeds for authenticated caller.
 	statusCode, _, body = sendRequest(
 		`{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":12}`,
 		map[string]string{"X-ERPC-Secret-Token": secretVal},

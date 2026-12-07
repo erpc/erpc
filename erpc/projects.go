@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -136,12 +137,31 @@ func (p *PreparedProject) AcceptsConsumerPayload(ctx context.Context, req *commo
 	return nil
 }
 
+// networkLabelIfKnown resolves the metric label for an already-configured or
+// prepared network without triggering lazy network bootstrap. Unconfigured
+// network IDs collapse to "<unknown>" to bound network label cardinality.
+func (p *PreparedProject) networkLabelIfKnown(networkId string) string {
+	if nw := p.networksRegistry.GetPreparedNetwork(networkId); nw != nil {
+		return nw.Label()
+	}
+	if canonicalId, ok := util.CanonicalNetworkId(networkId); ok {
+		if cfg := p.FindNetworkConfig(canonicalId); cfg != nil {
+			if cfg.Alias != "" {
+				return cfg.Alias
+			}
+			return canonicalId
+		}
+	}
+	return "<unknown>"
+}
+
 // CheckMethodAllowed enforces project-level ignoreMethods / allowMethods after
-// authentication, network resolution, and HTTP directive enrichment so denied
-// requests are attributed to user, network, and agent_name on the standard
+// authentication and network ID parsing, but before lazy network bootstrap so
+// denied requests never trigger upstream probing or poller startup. Denied
+// calls are attributed to user, known network, and agent_name on the standard
 // network request counters without consuming project rate-limit permits or
 // skewing request duration histograms.
-func (p *PreparedProject) CheckMethodAllowed(nw *Network, nq *common.NormalizedRequest, method string) error {
+func (p *PreparedProject) CheckMethodAllowed(networkId string, nq *common.NormalizedRequest, method string, headers http.Header, queryArgs map[string][]string) error {
 	allowed, err := isMethodAllowed(p, method)
 	if err != nil {
 		return err
@@ -150,14 +170,20 @@ func (p *PreparedProject) CheckMethodAllowed(nw *Network, nq *common.NormalizedR
 		return nil
 	}
 	deniedErr := common.NewErrProjectMethodIgnored(p.Config.Id, method)
-	if nw != nil && nq != nil {
+	if nq != nil {
+		uaMode := common.UserAgentTrackingModeSimplified
+		if p.Config != nil && p.Config.UserAgentMode != "" {
+			uaMode = p.Config.UserAgentMode
+		}
+		nq.EnrichFromHttp(headers, queryArgs, uaMode)
+		networkLabel := p.networkLabelIfKnown(networkId)
 		finality := common.DataFinalityStateUnknown.String()
 		telemetry.CounterHandle(telemetry.MetricNetworkRequestsReceived,
-			p.Config.Id, nw.Label(), method, finality, nq.UserId(), nq.AgentName(),
+			p.Config.Id, networkLabel, method, finality, nq.UserId(), nq.AgentName(),
 		).Inc()
 		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
 			p.Config.Id,
-			nw.Label(),
+			networkLabel,
 			method,
 			"0",
 			common.ErrorFingerprint(deniedErr),
