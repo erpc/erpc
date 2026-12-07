@@ -323,10 +323,15 @@ func u18() spec {
 		}}
 }
 
-// rankFirst is a selectionPolicy that ranks the upstream of vendor key
-// first and keeps every upstream eligible.
-func rankFirst(key string) map[string]interface{} {
-	return map[string]interface{}{"evalFunc": fmt.Sprintf(`(upstreams, ctx) => upstreams.filter(u => true).sort((a, b) => (b.id.endsWith('-%[1]s') ? 1 : 0) - (a.id.endsWith('-%[1]s') ? 1 : 0))`, key)}
+// rankFirst is a selectionPolicy that ranks the upstreams of vendor keys
+// first, in that order, and keeps every upstream eligible.
+func rankFirst(keys ...string) map[string]interface{} {
+	list := ""
+	for _, k := range keys {
+		list += fmt.Sprintf("'-%s',", k)
+	}
+	rank := fmt.Sprintf("((([%s].findIndex(k => %%[1]s.id.endsWith(k))) + 1) || 99)", list)
+	return map[string]interface{}{"evalFunc": fmt.Sprintf(`(upstreams, ctx) => upstreams.filter(u => true).sort((a, b) => %s - %s)`, fmt.Sprintf(rank, "a"), fmt.Sprintf(rank, "b"))}
 }
 
 // requireNoMinority reads a block by tag or number on pod and fails on a

@@ -132,8 +132,8 @@ type Connector interface {
 // CacheHeadReporter is an optional capability implemented by read-through connectors that know the
 // newest block they serve per network. The realtime cache age guard reads it for responses that
 // carry no block timestamp of their own (eth_blockNumber, eth_gasPrice, eth_getLogs); a network
-// takes each new head as the poll of the upstream at the same server when it is a voter, else as a
-// sighting of its block for the block clock; and a network with evm.servedTip.followCacheHead
+// takes each new head as the poll of the upstream at the same server when it is a voter; and a
+// network with evm.servedTip.followCacheHead
 // serves its tags at it while that guard would admit it. Connectors that serve locally-written data
 // do not implement it.
 type CacheHeadReporter interface {

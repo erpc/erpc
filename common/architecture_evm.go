@@ -38,14 +38,12 @@ const (
 type AskReason string
 
 const (
-	// AskClock: a lane's block clock (spec §6.8); every such fetch is a
-	// fire erpc_head_clock_total counts by kind.
-	AskClock AskReason = "clock"
-	// AskPoll: the latest part of an upstream's full poll, every
-	// statePollerInterval; a head the upstream pushed or a clock fetch
-	// within the interval meets it, within the interval plus a block, at
-	// most two intervals, while the clock has a turn of the upstream
-	// planned (ClockTurn).
+	// AskFetcher: a lane's head loop (spec §6.8); every such fetch is one
+	// erpc_head_fetch_total counts by kind.
+	AskFetcher AskReason = "fetcher"
+	// AskPoll: the latest part of an upstream's health poll, every
+	// statePollerInterval; a head the upstream pushed or any local fetch
+	// within the interval meets it.
 	AskPoll    AskReason = "poll"
 	AskRefusal AskReason = "refusal"
 	AskSettle  AskReason = "settle"
@@ -265,14 +263,10 @@ type EvmStatePoller interface {
 	// LatestAskAt is the send time of this instance's last Ask fetch of
 	// latest, zero before any: the Ask half of EvidenceAt.
 	LatestAskAt() time.Time
-	// ClockTurn tells the upstream's full poll that its lane's block
-	// clock planned a turn of it by by (spec §6.8): till then a full
-	// poll's latest part is met by a local fetch sent within its interval
-	// plus a block, at most two intervals.
-	ClockTurn(by time.Time)
 	// HeadBackingOff reports whether the upstream's head fetches back off
 	// after node failures in a row, or answers in a row that brought a
-	// benched upstream no new head: an Ask now fetches nothing.
+	// benched upstream no new head, or latest was given up: an Ask now
+	// fetches nothing.
 	HeadBackingOff() bool
 	// CallGasCap is the most gas the upstream lets one eth_call use, as
 	// measured; 0 while unknown. measuring is true until the first probe

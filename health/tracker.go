@@ -1910,6 +1910,20 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 	return max(period, debounce)
 }
 
+// headReportPeriod is how long ups's latest head report stands before its
+// next: its poll period, or longer while a head loop's visits hold its
+// health poll back (EvmStatePoller.HeadReportPeriod). Credited the poll
+// period alone, a report the loop held back read as lag.
+func headReportPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	if eu, ok := ups.(common.EvmUpstream); ok {
+		if p, ok := eu.EvmStatePoller().(interface{ HeadReportPeriod() time.Duration }); ok {
+			period = max(period, p.HeadReportPeriod())
+		}
+	}
+	return period
+}
+
 // headReport is an upstream's last head report on one axis: when it came and
 // the network head right after it. A stored head ages between polls by
 // design; counting that age as lag made a healthy upstream polled every 10s
@@ -2646,7 +2660,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	lagHead := func(ups common.Upstream, meta *NetworkMetadata) int64 {
 		h := meta.evmLatestBlockNumber.Load()
 		if !meta.headBenched.Load() {
-			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
+			return meta.headReport.presumed(h, ntwBn, now, headReportPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
 			return min(h, meta.headBenchRef)

@@ -124,7 +124,7 @@ func (t *ChainTracker) extends() bool {
 }
 
 // walks reports whether the tracker walks a vote's tree down to the pins:
-// it extends, or its lane has demand (clockDemand). A tracker no history
+// it extends, or its lane has demand (headDemand). A tracker no history
 // serves walks too while its view is read: a vote that skipped a block
 // the tracker never fetched links by one fetch, where a root at once held
 // the view below it until a voter majority re-anchored the pins. It never
@@ -133,7 +133,7 @@ func (t *ChainTracker) walks() bool {
 	if t.extends() {
 		return true
 	}
-	_, demanded := t.clockDemand(time.Now())
+	_, demanded := t.headDemand(time.Now())
 	return demanded && t.canFetch()
 }
 
@@ -780,29 +780,6 @@ func (t *ChainTracker) askHead(id string, need common.HeadNeed, pace time.Durati
 	return true
 }
 
-// heldFetcher is the network's fetch of one block by number from one
-// upstream for the block clock (EvmStatePoller.FetchHeld, spec §6.4,
-// §6.8).
-type heldFetcher interface {
-	EvmFetchHeld(ctx context.Context, upstreamId string, number uint64) common.HeadAnswer
-}
-
-// fetchHeld fetches block number from upstream id (heldFetcher) off the
-// tracker's goroutine; done runs on it with the answer, after the vote it
-// carried. A panic in the fetch is a failed answer. false: the network
-// has no such fetch.
-func (t *ChainTracker) fetchHeld(id string, number uint64, done func(common.HeadAnswer)) bool {
-	n, ok := t.network.(heldFetcher)
-	if !ok || t.fetch == nil {
-		return false
-	}
-	return t.fetch.bg.Go(func() {
-		a := common.HeadAnswer{Err: errHeadAskPanicked}
-		t.callNetwork("held-fetch", func() { a = n.EvmFetchHeld(t.ctx, id, number) })
-		t.mb.put(trackerMsg{kind: msgCall, fn: func() { done(a) }})
-	})
-}
-
 // heldAnswer holds an Ask's header; nil for a failed Ask.
 func (t *ChainTracker) heldAnswer(a common.HeadAnswer) *node {
 	sh, ok := a.Header.(SourceHeader)
@@ -1156,14 +1133,14 @@ func (t *ChainTracker) conflicts(nd *node) bool {
 	return t.pinNode(t.branchOf(nd).h.number) != nil
 }
 
-// rearm ticks the tracker at its next deadline: the block clock's next
-// fire, the end of a settle round's W or of an undecided round's backoff,
+// rearm ticks the tracker at its next deadline: the head loop's next
+// tick or fresh read's end, the end of a settle round's W or of an undecided round's backoff,
 // the moment the soonest hash voter's hash age passes W, or the moment a
 // vote off the pins has been off for W (minority fork). It runs after
 // every batch, so a deadline that fires never hides a later one.
 func (t *ChainTracker) rearm() {
 	now := time.Now()
-	at := t.clock.due()
+	at := t.fetchDue()
 	if s := t.settle; s != nil {
 		due := t.retryAt[s.key.name]
 		if s.inflight {
@@ -1196,7 +1173,7 @@ func (t *ChainTracker) rearm() {
 
 // follow runs the integrity follow tap (spec §13) from the network's first
 // client request (ClientRequested): it holds newHeads demand at
-// integrity.follow.interval's pace, so the block clock runs while clients
+// integrity.follow.interval's pace, so the head fetcher runs while clients
 // are quiet, hands each new head to the state prober and sets the tap's
 // lag behind the view's Head. Out of range restarts it after the head.
 func (t *ChainTracker) follow(ctx context.Context) {

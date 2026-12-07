@@ -90,16 +90,14 @@ export const HeadNeedFork: HeadNeed = 2;
  */
 export type AskReason = string;
 /**
- * AskClock: a lane's block clock (spec §6.8); every such fetch is a
- * fire erpc_head_clock_total counts by kind.
+ * AskFetcher: a lane's head loop (spec §6.8); every such fetch is one
+ * erpc_head_fetch_total counts by kind.
  */
-export const AskClock: AskReason = "clock";
+export const AskFetcher: AskReason = "fetcher";
 /**
- * AskPoll: the latest part of an upstream's full poll, every
- * statePollerInterval; a head the upstream pushed or a clock fetch
- * within the interval meets it, within the interval plus a block, at
- * most two intervals, while the clock has a turn of the upstream
- * planned (ClockTurn).
+ * AskPoll: the latest part of an upstream's health poll, every
+ * statePollerInterval; a head the upstream pushed or any local fetch
+ * within the interval meets it.
  */
 export const AskPoll: AskReason = "poll";
 export const AskRefusal: AskReason = "refusal";
@@ -1230,7 +1228,7 @@ export interface EvmUpstreamConfig {
    * the chain tracker: off, onDemand (while a client tap needs every
    * block: eth_subscribe newHeads or logs, a gRPC block stream; it stops
    * 60s after the last one ends) or always (from network init). Anything
-   * but off on another endpoint is refused at load: the block clock
+   * but off on another endpoint is refused at load: the head fetcher
    * fetches every upstream's head. Unset: onDemand for ws/wss endpoints,
    * off otherwise.
    */

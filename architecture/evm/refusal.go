@@ -12,13 +12,13 @@ import (
 
 // headRefuser is the network's side of the refusal rule (spec §6.4, §6.8):
 // its block time, whether its lane's view pins a block, the near-future
-// wait for the ceiling, and the band block's read ahead
-// (ChainTracker.ReadAhead). None of them Asks an upstream.
+// wait for the ceiling, and the band block's wait, the lane's demand
+// (ChainTracker.MarkRead). None of them Asks an upstream.
 type headRefuser interface {
 	EvmBlockTime() time.Duration
 	EvmPinned(selector string, block int64) bool
 	EvmAwaitCeiling(ctx context.Context, selector string, block int64) (ceiling int64, oldestReportAt time.Time)
-	EvmAskBand(selector string, block int64)
+	EvmAskBand(selector string)
 }
 
 // HeadRefusalOf is the refusal verdict for rq's block, decided once: by the
@@ -121,12 +121,12 @@ func IsRangeQuery(method string) bool {
 // upstream can hold it yet, however stale its report, and none is Asked.
 // A report age that is unknown bounds nothing, and until the first block
 // time sample none is known (spec §6.4). With wait, an n in the near future
-// waits for the ceiling to reach it, at most W, as the lane's read ahead,
-// whose one head fetch every such read shares, and is decided again on
+// waits for the ceiling to reach it, at most W, as the lane's demand,
+// whose head loop brings it for every such read, and is decided again on
 // the ceiling the wait saw: still above it, n is future; Latest stays the
 // request's own (spec §7). Without wait, a near n above a report 1 bt old
 // or older, or at most 2 above the ceiling, is in the band, the cheaper way
-// to be wrong. A band block is the lane's read ahead too, in the background.
+// to be wrong. A band block is the lane's demand too, in the background.
 // rq, the request whose block n is, reads the pin once for all its readers
 // (NormalizedRequest.EvmPinned); nil for a range's bound.
 func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool, rq *common.NormalizedRequest) *common.HeadRefusal {
@@ -170,7 +170,7 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 	}
 	v.Ceiling = h.Ceiling
 	if v.Rule == common.HeadBand && net != nil {
-		net.EvmAskBand(sel, n)
+		net.EvmAskBand(sel)
 	}
 	return v
 }
