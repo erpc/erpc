@@ -1968,15 +1968,15 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 // ("networkId"), so a batch spanning networks is held to each network's own
 // limit. Requests whose network does not resolve fail on their own later.
 func clientBatchCapError(ctx context.Context, project *PreparedProject, requests []json.RawMessage, architecture, chainId string) (common.NetworkArchitecture, error) {
+	if !projectHasClientBatchCap(project.Config) {
+		return "", nil
+	}
 	if architecture != "" && chainId != "" {
 		nw, err := project.GetNetwork(ctx, architecture+":"+chainId)
 		if err != nil {
 			return "", nil
 		}
 		return networkBatchCapError(nw, len(requests))
-	}
-	if !projectHasClientBatchCap(project.Config) {
-		return "", nil
 	}
 	byHint := make(map[string]int)
 	for _, raw := range requests {

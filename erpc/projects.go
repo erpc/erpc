@@ -178,15 +178,25 @@ func (p *PreparedProject) CheckMethodAllowed(networkId string, nq *common.Normal
 		nq.EnrichFromHttp(headers, queryArgs, uaMode)
 		networkLabel := p.networkLabelIfKnown(networkId)
 		finality := common.DataFinalityStateUnknown.String()
+		// Keep raw method attribution for identified callers (auth strategy or
+		// trusted header), but collapse anonymous denials on no-auth projects to
+		// "<ignored>" so unauthenticated random methods cannot explode Prometheus
+		// series cardinality in either compact or verbose errorLabelMode.
+		category := method
+		metricErr := deniedErr
+		if nq.User() == nil {
+			category = "<ignored>"
+			metricErr = common.NewErrProjectMethodIgnored(p.Config.Id, "<ignored>")
+		}
 		telemetry.CounterHandle(telemetry.MetricNetworkRequestsReceived,
-			p.Config.Id, networkLabel, method, finality, nq.UserId(), nq.AgentName(),
+			p.Config.Id, networkLabel, category, finality, nq.UserId(), nq.AgentName(),
 		).Inc()
 		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
 			p.Config.Id,
 			networkLabel,
-			method,
+			category,
 			"0",
-			common.ErrorFingerprint(deniedErr),
+			common.ErrorFingerprint(metricErr),
 			string(common.ClassifySeverity(deniedErr)),
 			finality,
 			nq.UserId(),

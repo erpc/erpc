@@ -8172,7 +8172,26 @@ func TestHttpServer_IgnoredMethodAfterAuthRecordsMetrics(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, prj.networksRegistry.GetPreparedNetwork("evm:999999"), "denied method must not lazily bootstrap unconfigured networks")
 
-	// 4. Allowed method succeeds for authenticated caller.
+	// 4. Denied batch targeting an unconfigured networkId (without maxClientBatchSize)
+	// must also skip lazy network bootstrap and collapse network to "<unknown>".
+	reqBatchUnknown, err := http.NewRequest(http.MethodPost, baseURL+"/test_project/evm/999998", strings.NewReader(
+		fmt.Sprintf(`[{"jsonrpc":"2.0","method":"%s","params":[],"id":14}]`, deniedMet),
+	))
+	require.NoError(t, err)
+	reqBatchUnknown.Header.Set("Content-Type", "application/json")
+	reqBatchUnknown.Header.Set("X-ERPC-Secret-Token", secretVal)
+	reqBatchUnknown.Header.Set("User-Agent", "curl/8.5.0")
+	batchResp, err := http.DefaultClient.Do(reqBatchUnknown)
+	require.NoError(t, err)
+	rawBatchUnknown, err := io.ReadAll(batchResp.Body)
+	batchResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, batchResp.StatusCode, string(rawBatchUnknown))
+	assert.Contains(t, string(rawBatchUnknown), fmt.Sprintf(`"message":"method not supported: %s"`, deniedMet))
+	assert.Equal(t, unknownFailBefore+2, testutil.ToFloat64(unknownFailCounter))
+	assert.Nil(t, prj.networksRegistry.GetPreparedNetwork("evm:999998"), "denied batch must not lazily bootstrap unconfigured networks when no batch cap is set")
+
+	// 5. Allowed method succeeds for authenticated caller.
 	statusCode, _, body = sendRequest(
 		`{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":12}`,
 		map[string]string{"X-ERPC-Secret-Token": secretVal},
@@ -8180,6 +8199,75 @@ func TestHttpServer_IgnoredMethodAfterAuthRecordsMetrics(t *testing.T) {
 	)
 	assert.Equal(t, http.StatusOK, statusCode)
 	assert.Contains(t, body, `"result":"0x7b"`)
+}
+
+func TestHttpServer_IgnoredMethodAnonymousBoundsCardinality(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	common.SetErrorLabelMode(common.ErrorLabelModeVerbose)
+	t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
+
+	cfg := &common.Config{
+		Server: &common.ServerConfig{
+			MaxTimeout: common.Duration(5 * time.Second).Ptr(),
+		},
+		Projects: []*common.ProjectConfig{
+			{
+				Id:            "test_project",
+				IgnoreMethods: []string{"*"},
+				AllowMethods:  []string{"eth_chainId"},
+				Networks: []*common.NetworkConfig{
+					{
+						Architecture: common.ArchitectureEvm,
+						Evm:          &common.EvmNetworkConfig{ChainId: 123},
+					},
+				},
+				Upstreams: []*common.UpstreamConfig{
+					{
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc1.localhost",
+						Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+					},
+				},
+			},
+		},
+		RateLimiters: &common.RateLimiterConfig{},
+	}
+
+	sendRequest, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
+	defer shutdown()
+
+	ignoredErrLabel := common.ErrorFingerprint(common.NewErrProjectMethodIgnored("test_project", "<ignored>"))
+	recvIgnored := telemetry.CounterHandle(
+		telemetry.MetricNetworkRequestsReceived,
+		"test_project", "evm:123", "<ignored>", common.DataFinalityStateUnknown.String(), "n/a", "curl",
+	)
+	failIgnored := telemetry.CounterHandle(
+		telemetry.MetricNetworkFailedRequests,
+		"test_project", "evm:123", "<ignored>", "0", ignoredErrLabel, string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), "n/a", "curl",
+	)
+	rawFail1 := telemetry.CounterHandle(
+		telemetry.MetricNetworkFailedRequests,
+		"test_project", "evm:123", "random_probe_1", "0", common.ErrorFingerprint(common.NewErrProjectMethodIgnored("test_project", "random_probe_1")), string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), "n/a", "curl",
+	)
+	recvBefore := testutil.ToFloat64(recvIgnored)
+	failBefore := testutil.ToFloat64(failIgnored)
+	rawBefore := testutil.ToFloat64(rawFail1)
+
+	for i, m := range []string{"random_probe_1", "random_probe_2"} {
+		statusCode, _, body := sendRequest(
+			fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":[],"id":%d}`, m, 20+i),
+			map[string]string{"User-Agent": "curl/8.5.0"},
+			nil,
+		)
+		assert.Equal(t, http.StatusOK, statusCode)
+		assert.Contains(t, body, fmt.Sprintf(`"message":"method not supported: %s"`, m))
+	}
+
+	assert.Equal(t, recvBefore+2, testutil.ToFloat64(recvIgnored))
+	assert.Equal(t, failBefore+2, testutil.ToFloat64(failIgnored))
+	assert.Equal(t, rawBefore, testutil.ToFloat64(rawFail1), "anonymous project must not mint per-method series")
 }
 
 func TestHttpServer_AdminMethodFilter(t *testing.T) {
