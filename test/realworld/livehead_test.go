@@ -1018,14 +1018,12 @@ func p20Asym() spec {
 }
 
 // P20-asym-slow: P20-asym with the cache on and the selection policy
-// ranking vendor-g, the slowest, first, as the shadow's base-sepolia
-// policy ranks vendors 63-158 ms away above one 9 ms away. A latest read
-// that misses the cache seed at a fresh Head reads the Head's block, which
-// every holder serves, so it goes to the holder the clock measured
-// fastest: the new image's latest-read latency p90 within P19's p90 slack
-// of vendor-a's round trip; as P20-asym, served age within P19's slacks
-// of the old image's, which reads vendor-g, at most p20AsymFetchBound
-// head fetches per new block.
+// ranking vendor-g, the slowest, first. A latest read that misses the
+// cache seed at a fresh Head reads the Head's block in selection order
+// among holders (vendor-g first, not jumping ahead to faster vendor-a),
+// while served age and latency stay within P19's slacks of the old
+// image's (which also reads vendor-g), at most p20AsymFetchBound head
+// fetches per new block and no more upstream requests.
 func p20AsymSlow() spec {
 	sp := p20Asym()
 	sp.name = "P20-asym-slow"
@@ -1039,23 +1037,21 @@ func p20AsymSlow() spec {
 		s.judgeAgeLatency(&b, reads, imgs, from, to)
 		s.judgeFetches(&b, "over the run", all, p20AsymFetchBound)
 		s.judgeRequests(&b, all)
-		bound := p20FastRTT + p19P90Slack
-		for i, rd := range reads {
-			if rd.name != viewLatest {
+		for _, p := range s.h.pods {
+			if p.old {
 				continue
 			}
-			var took []time.Duration
-			for _, im := range imgs[i] {
-				if s.h.pods[im.pod].old {
-					continue
+			var fastReads, firstReads float64
+			for name, count := range all.numbered[p.idx] {
+				switch {
+				case strings.HasSuffix(name, "-http-a"):
+					fastReads += count
+				case strings.HasSuffix(name, "-http-g"):
+					firstReads += count
 				}
-				im.mu.Lock()
-				took = append(took, im.took...)
-				im.mu.Unlock()
 			}
-			slices.Sort(took)
-			if p90 := pctl(took, 90); p90 > bound {
-				s.violate(s.name, "%s", s.h.host.verdict(from, to, fmt.Sprintf("new image %s latency p90 %s, above vendor-a's round trip + P19's p90 slack, %s", rd.name, p90, bound)))
+			if fastReads > firstReads {
+				s.violate(s.name, "pod-%d: numbered head reads jumped ahead of policy-first http-g (%.0f) to faster http-a (%.0f)", p.idx+1, firstReads, fastReads)
 			}
 		}
 		s.logf("%s", b.String())
@@ -1114,7 +1110,7 @@ func p20Zora() spec {
 // block p20ZoraLagBlocks blocks late, as unichain-testnet's flashblocks
 // vendor (61 ms, the fastest) stood 5 blocks behind the Head. Its fresh
 // reports show it behind, so latest reads go to the vendors holding the
-// Head, fastest first; read first, its answer below the Head made each
+// Head, in selection order; read first, its answer below the Head made each
 // read a second call by number. Same bounds as P20-zora.
 func p20ZoraLag() spec {
 	ups := append(slices.Clone(p20ZoraUps), freshUp{"http-e", "vendor-e", 2 * time.Millisecond, 10 * time.Second, 0, p20ZoraLagBlocks * p20AsymBlockTime})

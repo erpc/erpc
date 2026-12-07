@@ -181,18 +181,26 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 	}
 	nw.servedTipAll.head.Store(&common.EvmHead{Latest: 520, Finalized: step - 1})
 
-	// Quorum 2: voter-lead is already at step=500, so stepRound lacks 1 voter.
-	// Selection order puts voter-policy-first ahead of faster voter-policy-second.
 	s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
 	require.Equal(t, 3, s.count())
 
+	// Warmup at quorum 3 polls both voter-policy-first (15ms) and
+	// voter-policy-second (<1ms). Even after voter-policy-second measures
+	// much lower finalized RTT, a quorum-2 stepRound must still poll
+	// voter-policy-first ahead of voter-policy-second.
+	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(3), time.Second, 0, step)
+	assert.Equal(t, int32(1), slowPolls.Load())
+	assert.Equal(t, int32(1), fastPolls.Load())
+
+	// Quorum 2: voter-lead is already at step=500, so stepRound lacks 1 voter.
+	// Selection order puts voter-policy-first ahead of faster voter-policy-second.
 	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-	assert.Equal(t, int32(1), slowPolls.Load(), "stepRound must poll policy-first voter")
-	assert.Equal(t, int32(0), fastPolls.Load(), "stepRound must not jump ahead to faster policy-second voter")
+	assert.Equal(t, int32(2), slowPolls.Load(), "stepRound must poll policy-first voter")
+	assert.Equal(t, int32(1), fastPolls.Load(), "stepRound must not jump ahead to faster policy-second voter")
 
 	// When the policy-first voter fails to refresh, stepRound falls through to the next voter.
 	slowFails.Store(true)
 	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-	assert.Equal(t, int32(2), slowPolls.Load())
-	assert.Equal(t, int32(1), fastPolls.Load(), "stepRound falls through to next voter when policy-first does not poll")
+	assert.Equal(t, int32(3), slowPolls.Load())
+	assert.Equal(t, int32(2), fastPolls.Load(), "stepRound falls through to next voter when policy-first does not poll")
 }
