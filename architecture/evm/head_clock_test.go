@@ -292,6 +292,20 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.LessOrEqual(t, n.early(), 2.0, "early answers stop with the trailing target: %v", got)
 	})
 
+	// A held read's miss gives a voter the clock never fetched its first
+	// bound, a lack: no evidence it holds a block, so no rung's credit.
+	// Scored on its 5 ms lack and the unknown round trip, it took the
+	// probe ahead of a measured holder 30 ms away that holds blocks 250
+	// ms after their sight.
+	t.Run("a voter whose only bound is a lack gets no rung's credit", func(t *testing.T) {
+		var c headClock
+		c.reset()
+		c.sampleRTT("v-good", 30*time.Millisecond)
+		c.bound("v-good", 250*time.Millisecond, true)
+		c.bound("v-lag", 5*time.Millisecond, false)
+		assert.Equal(t, 280*time.Millisecond, c.bestScore([]clockCandidate{{id: "v-good"}, {id: "v-lag"}}), "the measured holder's score")
+	})
+
 	// A by-hash answer above the view proves block 6 (spec §6.8 proof
 	// probe): its voter's fetch of 6 by number (held) takes the ladder's
 	// place, so 6's sight moves no offset and skips no probe. Taken for

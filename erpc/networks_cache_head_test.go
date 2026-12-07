@@ -19,6 +19,7 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
+	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -438,6 +439,82 @@ func TestNetworkCacheHead_OffServesTheView(t *testing.T) {
 	assert.Equal(t, tip, number)
 	assert.Equal(t, n.chain.CanonAt(tip).Hash.Hex(), hash)
 }
+
+// A held read's answer measures every upstream it tried, a voter or not
+// (spec §6.4 held): an upstream the block clock never fetched goes at once
+// on a held read's first attempt, as one with no bound, and its answer is
+// its first hold bound. Dropped, such an upstream went first on every
+// block's held read and missed each time. One whose answers only lacked
+// the block goes after the likely holders: a miss gives no held wait, and
+// read as no bound it went first again on every block.
+func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
+	n := newCacheHeadNode(t, fmt.Sprintf("bds-measure-%d", time.Now().UnixNano()), 3*time.Second, false)
+	tip := n.chain.Tip().Number
+	const id = "rpc-nonvoter"
+	_, ok := n.nw.chainTracker.HeldAt(id, tip, false)
+	require.False(t, ok, "no bound yet")
+
+	// It lacked tip at its first answer, held it at its second.
+	sent := time.Now()
+	n.nw.chainTracker.ObserveHold(id, tip, sent.Add(-100*time.Millisecond), false)
+	n.nw.chainTracker.ObserveHold(id, tip, sent, true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		at, ok := n.nw.chainTracker.HeldAt(id, tip, false)
+		return ok && at.Equal(sent)
+	}, 5*time.Second, 20*time.Millisecond, "its held answer is its held wait: tip's next held read orders it by that bound")
+
+	// http-low, 5 blocks behind, only missed tip; the voters hold it.
+	reg := n.nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), n.nw.networkId)
+	require.Len(t, reg, 2)
+	low := lowUpstream{Upstream: reg[0], id: "http-low", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(low.Id(), tip, time.Now(), false)
+	n.nw.chainTracker.MarkRead()
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, tip)))
+	require.Eventually(t, func() bool {
+		got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, reg[0], reg[1]}, int64(tip), false)
+		return got[len(got)-1].Id() == low.Id()
+	}, 5*time.Second, 20*time.Millisecond, "an upstream that only missed goes after the voters that hold tip")
+
+	// Alone, it goes at once, as with no bound: a wait of a block time
+	// would date its next held bound a block late.
+	start := time.Now()
+	n.nw.awaitHolder(context.Background(), req, []common.Upstream{low}, int64(tip), false)
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "only an upstream that lacked: no wait")
+
+	// It goes after a holder whose held wait passes the first attempt's
+	// wait too: http-slow, as far behind, held tip 5 s after its sight.
+	slow := lowUpstream{Upstream: reg[1], id: "http-slow", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(slow.Id(), tip, time.Now().Add(5*time.Second), true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		_, ok := n.nw.chainTracker.HeldAt(slow.Id(), tip, false)
+		return ok
+	}, 5*time.Second, 20*time.Millisecond, "http-slow's held wait is published")
+	got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, slow}, int64(tip), false)
+	assert.Equal(t, slow.Id(), got[0].Id(), "the holder first, though its held wait is past a block time")
+}
+
+// lowUpstream is an upstream under another id whose polled head stands at
+// head.
+type lowUpstream struct {
+	*upstream.Upstream
+	id   string
+	head int64
+}
+
+func (u lowUpstream) Id() string { return u.id }
+
+func (u lowUpstream) EvmStatePoller() common.EvmStatePoller {
+	return lowPoller{EvmStatePoller: u.Upstream.EvmStatePoller(), head: u.head}
+}
+
+type lowPoller struct {
+	common.EvmStatePoller
+	head int64
+}
+
+func (p lowPoller) LatestBlock() int64 { return p.head }
 
 // A log search that runs past the cache's newest block misses the cache
 // whole: Prism refuses it. The cache then serves every block up to its head

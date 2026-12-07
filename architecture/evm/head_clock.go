@@ -279,6 +279,16 @@ func (v *clockVoter) holdAfter() (time.Duration, bool) {
 	return d, held
 }
 
+// measured reports whether a current hold bound of v saw it hold a block:
+// only then does its score (round trip plus held wait) rank it for a
+// rung. A lack alone, which a held read's miss gives a voter the clock
+// never fetched, scored it on its lack and an unknown round trip, ahead
+// of a measured holder.
+func (v *clockVoter) measured() bool {
+	_, held := v.holdAfter()
+	return held
+}
+
 // heldWait is how long after a block's first sight v most likely holds it,
 // for a held block's attempts (spec §6.4 held): of its current bounds, the
 // shortest held bound at or past its longest lack, else that lack, 0 with
@@ -1036,7 +1046,7 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	}
 	var turns []clockCandidate
 	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+		if v := c.ups[cand.id]; v != nil && v.measured() && c.score(cand.id) <= best+bt/4 {
 			turns = append(turns, cand)
 		} else {
 			c.votes = append(c.votes, cand.id)
@@ -1132,7 +1142,7 @@ func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt t
 	best := c.bestScore(cands)
 	due, _ := c.dueTurns(cands, sk, bt)
 	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+		if v := c.ups[cand.id]; v != nil && v.measured() && c.score(cand.id) <= best+bt/4 {
 			r := clockRung{id: cand.id, at: sk.Add(-c.rttOf(cand.id)), kind: "probe", turn: true}
 			c.ladder, c.rungs = true, []clockRung{r}
 			cand.poller.ClockTurn(r.at)
@@ -1142,12 +1152,12 @@ func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt t
 	c.rungs = []clockRung{{at: p.Add(c.pushLate(bt)), kind: "probe"}}
 }
 
-// bestScore is the lowest score among cands with hold bounds, -1 with
-// none.
+// bestScore is the lowest score among cands that held a block (measured),
+// -1 with none.
 func (c *headClock) bestScore(cands []clockCandidate) time.Duration {
 	best := time.Duration(-1)
 	for _, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
+		if v := c.ups[cand.id]; v != nil && v.measured() {
 			if s := c.score(cand.id); best < 0 || s < best {
 				best = s
 			}
@@ -2016,11 +2026,11 @@ func (c *headClock) aheadSpread(bt time.Duration) time.Duration {
 // holdCredit is what the clock published for readers on other goroutines:
 // its recent first sights, how long after a first sight each voter with
 // hold bounds holds the block (holdAfter), and how long a held block's
-// attempt waits for each (heldWait); sure, the holdAfter of each voter
-// whose bounds fill the window (clockFit), which a miss's retry reads:
-// 1-7 bounds undercut a vendor's lag in a pod's first seconds
-// (P21-avax). moved is closed when the next publish replaces it, so a
-// held block's wait wakes on new hold evidence.
+// attempt waits for each upstream with any hold bound (heldWait); sure,
+// the holdAfter of each voter whose bounds fill the window (clockFit),
+// which a miss's retry reads: 1-7 bounds undercut a vendor's lag in a
+// pod's first seconds (P21-avax). moved is closed when the next publish
+// replaces it, so a held block's wait wakes on new hold evidence.
 type holdCredit struct {
 	sights            []clockSight
 	after, wait, sure map[string]time.Duration
@@ -2031,8 +2041,8 @@ type holdCredit struct {
 // when any moved since the last publish.
 func (t *ChainTracker) publishCredit() {
 	c := &t.clock
-	if p := t.credit.Load(); p != nil && slices.Equal(p.sights, c.sights) && len(p.wait) == len(c.ups) {
-		same, known, full := true, 0, 0
+	if p := t.credit.Load(); p != nil && slices.Equal(p.sights, c.sights) {
+		same, known, full, bounded := true, 0, 0, 0
 		for id, v := range c.ups {
 			d, ok := v.holdAfter()
 			if ok {
@@ -2042,21 +2052,27 @@ func (t *ChainTracker) publishCredit() {
 			if isSure {
 				full++
 			}
-			wait, voted := p.wait[id]
-			if was, had := p.after[id]; !voted || had != ok || ok && was != d || wait != v.heldWait() ||
+			has := len(v.bounds) > 0
+			if has {
+				bounded++
+			}
+			wait, waits := p.wait[id]
+			if was, had := p.after[id]; waits != has || had != ok || ok && was != d || waits && wait != v.heldWait() ||
 				isSure != (ok && len(v.bounds) == clockFit) || isSure && sure != d {
 				same = false
 				break
 			}
 		}
-		if same && known == len(p.after) && full == len(p.sure) {
+		if same && known == len(p.after) && full == len(p.sure) && bounded == len(p.wait) {
 			return
 		}
 	}
 	p := &holdCredit{sights: slices.Clone(c.sights), after: make(map[string]time.Duration, len(c.ups)),
 		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
 	for id, v := range c.ups {
-		p.wait[id] = v.heldWait()
+		if len(v.bounds) > 0 {
+			p.wait[id] = v.heldWait()
+		}
 		if d, ok := v.holdAfter(); ok {
 			p.after[id] = d
 			if len(v.bounds) == clockFit {
@@ -2156,37 +2172,50 @@ func (p *holdCredit) holdsLikely(id string, s clockSight, now time.Time) bool {
 // not among the recent sights, or id has no such bound: no evidence says
 // when it holds a block.
 func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
+	at, ok, _ := t.HoldOf(id, n, surely)
+	return at, ok
+}
+
+// HoldOf is HeldAt, and whether every hold bound of upstream id saw it
+// lack a block (lacked): measured, it held none yet, from the same
+// publish. Such an upstream goes after the likely holders on a held
+// read, not at once as one with no bound: a miss gives only its lack, so
+// one that only ever missed went first on every block's held read and
+// missed again.
+func (t *ChainTracker) HoldOf(id string, n uint64, surely bool) (at time.Time, ok, lacked bool) {
 	p := t.credit.Load()
 	if p == nil {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
+	_, bounded := p.wait[id]
 	after, held := p.after[id]
+	lacked = bounded && !held
 	if surely {
 		after, held = p.sure[id]
 	} else {
 		after = p.wait[id]
 	}
 	if !held {
-		return time.Time{}, false
+		return time.Time{}, false, lacked
 	}
 	for _, s := range p.sights {
 		if s.number == n {
-			return s.from.Add(after), true
+			return s.from.Add(after), true, lacked
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, false, lacked
 }
 
-// ObserveHold takes a request's answer from voter id for block n, sent at
-// sent, that served it (held) or lacked it (spec §6.4 held): a hold bound
-// of id, how long after n's first sight it held n or still lacked it, as
-// a clock fetch's answer is. Free evidence: no fetch is sent for it.
+// ObserveHold takes a request's answer from upstream id for block n, sent
+// at sent, that served it (held) or lacked it (spec §6.4 held): a hold
+// bound of id, how long after n's first sight it held n or still lacked
+// it, as a clock fetch's answer is. Free evidence: no fetch is sent for
+// it. Any upstream a held read tried is measured, a voter or not: dropped,
+// a non-voter stayed one with no bound, which goes first on every held
+// read, and missed on every block (OnlyLacked).
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.clock
-		if c.ups[id] == nil {
-			return
-		}
 		for _, s := range c.sights {
 			if s.number == n {
 				c.bound(id, max(sent.Sub(s.from), 0), held)
