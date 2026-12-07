@@ -838,12 +838,13 @@ func (c *upstreamVendors) of(ups []*upstream.Upstream) bool {
 
 // freshVote reports whether a voter with vote v is a hash voter: its hash
 // age is at most w and its socket stayed up since (spec §6.1, §15.1). at
-// is when it stops being one, zero while its age does not run.
-func freshVote(v health.HashVote, voted bool, w time.Duration, now time.Time) (ok bool, at time.Time) {
+// is when it stops being one, zero while its age does not run (runs
+// false, or no age yet).
+func freshVote(v health.HashVote, voted bool, w time.Duration, runs bool, now time.Time) (ok bool, at time.Time) {
 	if !voted || v.Expired || v.Age > w {
 		return false, time.Time{}
 	}
-	if v.Age > 0 {
+	if runs && v.Age > 0 {
 		at = now.Add(w - v.Age)
 	}
 	return true, at
@@ -956,12 +957,17 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 	// network first saw a block above the voter's vote, less that time for
 	// the lane's top vote. A lane whose upstreams all trail the
 	// network-wide reference (a lagging group, §19 P10) would else lose
-	// every hash voter after W, and its view would stand.
-	laneAge := func(v health.HashVote) time.Duration { return v.Age }
+	// every hash voter after W, and its view would stand. That difference
+	// runs only while nothing stands above the lane's top vote; else it
+	// stands, and a wake for it would find the same age.
+	laneAge := func(v health.HashVote) (time.Duration, bool) { return v.Age, true }
 	if selector != "" && laneTop > 0 && n.metricsTracker != nil {
 		mt, topLag := n.metricsTracker, n.metricsTracker.HashAgeAt(n.networkId, laneTop)
-		laneAge = func(v health.HashVote) time.Duration {
-			return min(v.Age, max(0, mt.HashAgeAt(n.networkId, v.Number)-topLag))
+		laneAge = func(v health.HashVote) (time.Duration, bool) {
+			if l := max(0, mt.HashAgeAt(n.networkId, v.Number)-topLag); l < v.Age {
+				return l, topLag == 0
+			}
+			return v.Age, true
 		}
 	}
 	var stale []string
@@ -973,8 +979,9 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 		if voted[i] && (v.Expired || v.Age > w) && n.sources.pushSource(u.Id()) {
 			stale = append(stale, u.Id())
 		}
-		v.Age = laneAge(v)
-		ok, at := freshVote(v, voted[i], w, now)
+		var runs bool
+		v.Age, runs = laneAge(v)
+		ok, at := freshVote(v, voted[i], w, runs, now)
 		if !ok {
 			continue
 		}
