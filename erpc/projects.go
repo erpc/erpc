@@ -136,6 +136,40 @@ func (p *PreparedProject) AcceptsConsumerPayload(ctx context.Context, req *commo
 	return nil
 }
 
+// CheckMethodAllowed enforces project-level ignoreMethods / allowMethods after
+// authentication, network resolution, and HTTP directive enrichment so denied
+// requests are attributed to user, network, and agent_name on the standard
+// network request counters without consuming project rate-limit permits or
+// skewing request duration histograms.
+func (p *PreparedProject) CheckMethodAllowed(nw *Network, nq *common.NormalizedRequest, method string) error {
+	allowed, err := isMethodAllowed(p, method)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+	deniedErr := common.NewErrProjectMethodIgnored(p.Config.Id, method)
+	if nw != nil && nq != nil {
+		finality := common.DataFinalityStateUnknown.String()
+		telemetry.CounterHandle(telemetry.MetricNetworkRequestsReceived,
+			p.Config.Id, nw.Label(), method, finality, nq.UserId(), nq.AgentName(),
+		).Inc()
+		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
+			p.Config.Id,
+			nw.Label(),
+			method,
+			"0",
+			common.ErrorFingerprint(deniedErr),
+			string(common.ClassifySeverity(deniedErr)),
+			finality,
+			nq.UserId(),
+			nq.AgentName(),
+		).Inc()
+	}
+	return deniedErr
+}
+
 func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	start := time.Now()
 	ctx, span := common.StartDetailSpan(ctx, "Project.Forward")

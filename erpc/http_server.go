@@ -712,35 +712,8 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					return
 				}
 
-				shouldHandleMethod, err := isMethodAllowed(project, method)
-				if err != nil {
-					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, &common.TRUE)
-					common.EndRequestSpan(requestCtx, nil, err)
-					return
-				}
-
-				if !shouldHandleMethod {
-					jsonrpcVersion := "2.0"
-					var reqId interface{}
-					if jrr, _ := nq.JsonRpcRequest(); jrr != nil {
-						jsonrpcVersion = jrr.JSONRPC
-						reqId = jrr.ResponseID(isSvmRequest(nq, common.NetworkArchitecture(architecture)))
-					}
-					responses[index] = &HttpJsonRpcErrorResponse{
-						Jsonrpc: jsonrpcVersion,
-						Id:      reqId,
-						Error: map[string]interface{}{
-							"code":    int(common.JsonRpcErrorUnsupportedException),
-							"message": fmt.Sprintf("method not supported: %s", method),
-						},
-						Cause:   nil,
-						Request: nq,
-					}
-					common.EndRequestSpan(requestCtx, nil, nil)
-					return
-				}
-
 				var ap *auth.AuthPayload
+				var err error
 
 				if project != nil {
 					ap, err = auth.NewPayloadFromHttp(method, r.RemoteAddr, headers, queryArgs)
@@ -879,6 +852,12 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 
 				applyRequestDirectives(project, nw, nq, headers, queryArgs)
 				rlg.Trace().Interface("directives", nq.Directives()).Msgf("applied request directives")
+
+				if err := project.CheckMethodAllowed(nw, nq, method); err != nil {
+					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
+					common.EndRequestSpan(requestCtx, nil, err)
+					return
+				}
 
 				resp, err := project.Forward(requestCtx, networkId, nq)
 				if err != nil {
@@ -1960,6 +1939,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeRequestBodyTooLarge,
 			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
+			common.ErrCodeProjectMethodIgnored,
 		) {
 			logger.Debug().Err(err).Object("request", nq).Object("response", respMarshaler).Msg("forward request errored with client-side exception")
 		} else if errors.Is(err, context.Canceled) {

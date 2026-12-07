@@ -28,10 +28,14 @@ import (
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -8014,6 +8018,142 @@ func TestHttpServer_IgnoredMethodKeepsRequestId(t *testing.T) {
 	assert.Equal(t, float64(7), resp["id"], "the error response must echo the request id")
 	errMap, _ := resp["error"].(map[string]interface{})
 	assert.Contains(t, errMap["message"], "method not supported")
+}
+
+func TestHttpServer_IgnoredMethodAfterAuthRecordsMetrics(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	common.SetErrorLabelMode(common.ErrorLabelModeCompact)
+	t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
+
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).
+		Reply(200).
+		JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x7b"}`))
+
+	const (
+		projectId = "test_project"
+		networkId = "evm:123"
+		userId    = "circle-user"
+		secretVal = "circle-secret"
+		deniedMet = "debug_traceCall"
+		agentName = "curl"
+	)
+
+	cfg := &common.Config{
+		Server: &common.ServerConfig{
+			MaxTimeout: common.Duration(5 * time.Second).Ptr(),
+		},
+		Projects: []*common.ProjectConfig{
+			{
+				Id:            projectId,
+				IgnoreMethods: []string{"*"},
+				AllowMethods:  []string{"eth_chainId"},
+				Auth: &common.AuthConfig{
+					Strategies: []*common.AuthStrategyConfig{
+						{
+							Type: common.AuthTypeSecret,
+							Secret: &common.SecretStrategyConfig{
+								Id:    userId,
+								Value: secretVal,
+							},
+						},
+					},
+				},
+				Networks: []*common.NetworkConfig{
+					{
+						Architecture: common.ArchitectureEvm,
+						Evm:          &common.EvmNetworkConfig{ChainId: 123},
+					},
+				},
+				Upstreams: []*common.UpstreamConfig{
+					{
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc1.localhost",
+						Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+					},
+				},
+			},
+		},
+		RateLimiters: &common.RateLimiterConfig{},
+	}
+
+	sendRequest, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
+	defer shutdown()
+
+	recvCounter := telemetry.CounterHandle(
+		telemetry.MetricNetworkRequestsReceived,
+		projectId, networkId, deniedMet, common.DataFinalityStateUnknown.String(), userId, agentName,
+	)
+	failCounter := telemetry.CounterHandle(
+		telemetry.MetricNetworkFailedRequests,
+		projectId, networkId, deniedMet, "0", string(common.ErrCodeProjectMethodIgnored), string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), userId, agentName,
+	)
+	anonFailCounter := telemetry.CounterHandle(
+		telemetry.MetricNetworkFailedRequests,
+		projectId, networkId, deniedMet, "0", string(common.ErrCodeProjectMethodIgnored), string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), "n/a", agentName,
+	)
+	durObs := telemetry.ObserverHandle(
+		telemetry.MetricNetworkRequestDuration,
+		projectId, networkId, "<error>", "<error>", deniedMet, common.DataFinalityStateUnknown.String(), userId,
+	)
+	histCount := func(obs prometheus.Observer) uint64 {
+		var m dto.Metric
+		if pm, ok := obs.(prometheus.Metric); ok {
+			require.NoError(t, pm.Write(&m))
+			return m.GetHistogram().GetSampleCount()
+		}
+		return 0
+	}
+
+	recvBefore := testutil.ToFloat64(recvCounter)
+	failBefore := testutil.ToFloat64(failCounter)
+	anonFailBefore := testutil.ToFloat64(anonFailCounter)
+	durBefore := histCount(durObs)
+
+	// 1. Unauthenticated caller hitting a denied method gets 401 and emits no network denial metrics.
+	statusCode, _, body := sendRequest(
+		fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":[],"id":10}`, deniedMet),
+		map[string]string{"User-Agent": "curl/8.5.0"},
+		nil,
+	)
+	assert.Equal(t, http.StatusUnauthorized, statusCode, body)
+	assert.Equal(t, anonFailBefore, testutil.ToFloat64(anonFailCounter))
+	assert.Equal(t, failBefore, testutil.ToFloat64(failCounter))
+
+	// 2. Authenticated caller hitting a denied method gets HTTP 200 + JSON-RPC -32601
+	// and increments both received and failed counters with user/agent_name/info, skipping duration.
+	statusCode, _, body = sendRequest(
+		fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":[],"id":11}`, deniedMet),
+		map[string]string{
+			"X-ERPC-Secret-Token": secretVal,
+			"User-Agent":          "curl/8.5.0",
+		},
+		nil,
+	)
+	assert.Equal(t, http.StatusOK, statusCode)
+	var resp map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+	assert.Equal(t, float64(11), resp["id"])
+	errMap, _ := resp["error"].(map[string]interface{})
+	assert.Equal(t, float64(common.JsonRpcErrorUnsupportedException), errMap["code"])
+	assert.Equal(t, fmt.Sprintf("method not supported: %s", deniedMet), errMap["message"])
+
+	assert.Equal(t, recvBefore+1, testutil.ToFloat64(recvCounter))
+	assert.Equal(t, failBefore+1, testutil.ToFloat64(failCounter))
+	assert.Equal(t, durBefore, histCount(durObs), "denied methods must not record duration observations")
+
+	// 3. Allowed method succeeds for authenticated caller.
+	statusCode, _, body = sendRequest(
+		`{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":12}`,
+		map[string]string{"X-ERPC-Secret-Token": secretVal},
+		nil,
+	)
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Contains(t, body, `"result":"0x7b"`)
 }
 
 func TestHttpServer_AdminMethodFilter(t *testing.T) {

@@ -711,6 +711,27 @@ func (e *ErrProjectNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
 }
 
+type ErrProjectMethodIgnored struct{ BaseError }
+
+const ErrCodeProjectMethodIgnored ErrorCode = "ErrProjectMethodIgnored"
+
+var NewErrProjectMethodIgnored = func(projectId string, method string) error {
+	return &ErrProjectMethodIgnored{
+		BaseError{
+			Code:    ErrCodeProjectMethodIgnored,
+			Message: fmt.Sprintf("method not supported: %s", method),
+			Details: map[string]interface{}{
+				"projectId": projectId,
+				"method":    method,
+			},
+		},
+	}
+}
+
+func (e *ErrProjectMethodIgnored) ErrorStatusCode() int {
+	return http.StatusOK
+}
+
 type ErrProjectAlreadyExists struct{ BaseError }
 
 var NewErrProjectAlreadyExists = func(projectId string) error {
@@ -2952,6 +2973,7 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeProjectMethodIgnored,
 	))
 }
 
