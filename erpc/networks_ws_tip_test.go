@@ -28,6 +28,7 @@ import (
 	"github.com/erpc/erpc/util"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/gorilla/websocket"
 	"github.com/h2non/gock"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog/log"
@@ -1038,6 +1039,80 @@ func TestNetworkIntake_PolledVoterEndsOnlyOnNodeFailuresSpanningW(t *testing.T) 
 	wg.Wait()
 	require.Greater(t, vendor.latestPolls.Load(), polled, "client traffic uses up the budget: the Asks still reach the node")
 	require.True(t, keptVote, "the vote holds while clients use up the budget")
+}
+
+// A push that jumps far above the upstream's counter is checked for its
+// chain (eth_chainId) before it votes. The check rides the upstream's own
+// socket, whose reader delivered the push: intake runs off that reader, so
+// the check's answer arrives and the jump votes at once, not after the
+// check's 5 s timeout drops it (spec §5.3).
+func TestNetworkIntake_PushedMajorJumpChecksItsChainOnTheSameSocket(t *testing.T) {
+	setupGock()
+	t.Cleanup(util.ResetGock)
+
+	// Past the major-move threshold (1024 blocks before a block time).
+	const jump = int64(0x100 + 100_000)
+	pushed := make(chan struct{})
+	mockSrv := mockWsUpstream(t, func(conn *websocket.Conn) {
+		standardMockWsHandler(conn, func(method string, id interface{}, _ map[string]interface{}) {
+			if method != "eth_subscribe" {
+				mockWriteJSON(conn, map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": "0x1"})
+				return
+			}
+			mockWriteJSON(conn, map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": "0xjump"})
+			go func() {
+				// The subscribe answer and the handler's registration race
+				// the first push: push until the test stops it.
+				for {
+					select {
+					case <-pushed:
+						return
+					case <-time.After(200 * time.Millisecond):
+					}
+					if mockWriteJSON(conn, map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "eth_subscription",
+						"params":  map[string]interface{}{"subscription": "0xjump", "result": mockHead(jump)},
+					}) != nil {
+						return
+					}
+				}
+			}()
+		})
+	})
+	defer mockSrv.Close()
+	defer close(pushed)
+
+	srv, addr, cancel := startTestERPCServer(t, standardWsConfig("ws"+strings.TrimPrefix(mockSrv.URL, "http")))
+	defer func() {
+		_ = srv.Shutdown(&log.Logger)
+		cancel()
+	}()
+	nw, err := srv.erpc.GetNetwork(context.Background(), "test_ws", "evm:123")
+	require.NoError(t, err)
+	var ws *upstream.Upstream
+	require.Eventually(t, func() bool {
+		for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), nw.Id()) {
+			if u.Id() == "ws-upstream" && u.EvmStatePoller() != nil && u.EvmStatePoller().LatestBlock() == 0x100 {
+				ws = u
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 20*time.Millisecond, "ws-upstream polls 0x100 over its socket")
+	// A client's newHeads tap is the demand that subscribes the source:
+	// its pushes start only once the counter holds 0x100.
+	client := dialWs(t, addr)
+	defer client.Close()
+	resp := sendAndReceive(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+	require.Nil(t, resp["error"], "subscribe: %v", resp["error"])
+
+	start := time.Now()
+	require.Eventually(t, func() bool { return ws.EvmStatePoller().LatestBlock() == jump }, 10*time.Second, 10*time.Millisecond,
+		"the pushed jump passes its chain check and moves the counter")
+	assert.Less(t, time.Since(start), 2*time.Second, "the check's answer is not held behind the push that asked it")
+	assert.Zero(t, testutil.ToFloat64(telemetry.MetricChainTrackerSourceHeadsTotal.WithLabelValues("test_ws", nw.Label(), "ws-upstream", "gated_identity")),
+		"no push timed out its chain check")
 }
 
 // A lagging group's lane measures hash age from its own top vote (§19
