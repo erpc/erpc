@@ -38,10 +38,11 @@ type networkIntake struct {
 	last map[string]votePath
 	// streams is each source's newest header number from its own channel
 	// (spec §6.2): a push for a push source, a poll at its cadence for a
-	// poll source. streamingSince is, per primary voter, since when it has
-	// streamed without a break, as the reconciler's passes saw it.
-	streams        map[string]int64
-	streamingSince map[string]time.Time
+	// poll source. primarySince is since when the primary sources have
+	// streamed without a break, as the reconciler's passes saw it: at every
+	// pass at least one of them streamed (zero: none streams now).
+	streams      map[string]int64
+	primarySince time.Time
 	// admitted is the voters topic admission admits, as the last pass
 	// read them, for per-transaction checks that take no lock.
 	admitted atomic.Pointer[[]string]
@@ -81,13 +82,13 @@ type rejectedHeader struct {
 // rejectedKept bounds the headers integrity held back that intake keeps.
 const rejectedKept = 64
 
-// primaryLeadAfter is how long a primary source must stream, without a
+// primaryLeadAfter is how long the primary sources must stream, without a
 // break, before topic admission stops admitting the fallback tier (spec
-// §6.2).
+// §6.2). The sources may take turns: a break is a pass where none streams.
 var primaryLeadAfter = util.NewDuration(60 * time.Second)
 
 func newNetworkIntake(nw *Network) *networkIntake {
-	return &networkIntake{nw: nw, last: make(map[string]votePath), streams: make(map[string]int64), streamingSince: make(map[string]time.Time), polls: make(map[string]pollRecord)}
+	return &networkIntake{nw: nw, last: make(map[string]votePath), streams: make(map[string]int64), polls: make(map[string]pollRecord)}
 }
 
 // pushIntake is a push source's channel into intake: its headers are the
@@ -530,7 +531,6 @@ func (in *networkIntake) forget(upstreamId string) {
 	defer in.mu.Unlock()
 	delete(in.last, upstreamId)
 	delete(in.streams, upstreamId)
-	delete(in.streamingSince, upstreamId)
 	delete(in.polls, upstreamId)
 }
 
@@ -850,15 +850,19 @@ func freshVote(v health.HashVote, voted bool, w time.Duration, now time.Time) (o
 }
 
 // admit is topic admission (spec §6.2), run by each reconciler pass, at
-// least every W: it notes which primary sources stream, whether one has
-// streamed for primaryLeadAfter without a break, and publishes the
-// admitted voters:
+// least every W: it notes whether a primary source streams, whether the
+// primaries have streamed for primaryLeadAfter without a break, and
+// publishes the admitted voters:
 //
 //	admitted(u) = voter(u) and (failover off, or u is not fallback tier,
-//	                            or no primary source has streamed for 60s without a break)
+//	                            or the primary sources have not streamed for 60s without a break)
 //
-// A source streams while its stream head's hash age is at most w. next is
-// when a primary's streaming or lead next changes, 0 when no clock runs.
+// A source streams while its stream head's hash age is at most w; the
+// primaries stream while one of them does, so primaries that take turns
+// falling behind keep the lead. next is when that or the lead next
+// changes: the latest deadline among the streaming primaries (the
+// freshest source's), since the tier streams until the last of them goes
+// stale; 0 when no clock runs.
 func (in *networkIntake) admit(now time.Time, w time.Duration) (next time.Duration) {
 	voters := in.nw.voters(tipScope{}, voterQuery{kind: admissionVote}).list()
 	soonest := func(d time.Duration) {
@@ -869,7 +873,8 @@ func (in *networkIntake) admit(now time.Time, w time.Duration) (next time.Durati
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	lead := primaryLeadAfter.Load()
-	leads := false
+	streaming := false
+	var fresh time.Duration // the longest any streaming primary stays fresh
 	for _, u := range voters {
 		if isFallbackTier(u) {
 			continue
@@ -880,26 +885,31 @@ func (in *networkIntake) admit(now time.Time, w time.Duration) (next time.Durati
 			age = in.nw.metricsTracker.HashAgeAt(in.nw.networkId, head)
 		}
 		if !ok || age > w {
-			delete(in.streamingSince, u.Id())
 			continue
 		}
+		streaming = true
 		if age > 0 {
-			soonest(w - age)
+			// A stream head with nothing above it yet has no deadline: it
+			// stays fresh until a newer head arrives, which wakes a pass.
+			fresh = max(fresh, w-age)
+		} else {
+			fresh = w
 		}
-		since, seen := in.streamingSince[u.Id()]
-		if !seen {
-			since = now
-			in.streamingSince[u.Id()] = now
+	}
+	leads := false
+	if !streaming {
+		in.primarySince = time.Time{}
+	} else {
+		if in.primarySince.IsZero() {
+			in.primarySince = now
 		}
-		if left := lead - now.Sub(since); left > 0 {
+		if fresh < w {
+			soonest(fresh)
+		}
+		if left := lead - now.Sub(in.primarySince); left > 0 {
 			soonest(left)
 		} else {
 			leads = true
-		}
-	}
-	for id := range in.streamingSince {
-		if !slices.ContainsFunc(voters, func(u common.Upstream) bool { return u.Id() == id }) {
-			delete(in.streamingSince, id)
 		}
 	}
 	tiers := in.nw.cfg != nil && in.nw.cfg.Failover.Enabled()
