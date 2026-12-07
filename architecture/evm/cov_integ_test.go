@@ -492,12 +492,14 @@ func TestCovInteg_StateProber(t *testing.T) {
 			ignore  bool
 			want    probeOutcome
 			forward bool
+			latch   bool
 		}{
 			{name: "match", sc: script{callRes: atHead}, want: probeMatch, forward: true},
-			{name: "eth_call excluded by config", ignore: true, want: probeUnknown},
+			{name: "eth_call excluded by config", ignore: true, want: probeUnknown, latch: true},
 			{name: "transport error", sc: script{callErr: errors.New("dial tcp: i/o timeout")}, want: probeUnknown, forward: true},
+			{name: "endpoint-unsupported error latches", sc: script{callErr: common.NewErrEndpointUnsupported(errors.New("nope"))}, want: probeUnknown, forward: true, latch: true},
 			{name: "nil response", sc: script{callNil: true}, want: probeUnknown, forward: true},
-			{name: "no returndata", sc: script{callRes: `"0x"`}, want: probeUnknown, forward: true},
+			{name: "no returndata", sc: script{callRes: `"0x"`}, want: probeUnknown, forward: true, latch: true},
 			{name: "unparseable returndata", sc: script{callRes: `"0xzz"`}, want: probeUnknown, forward: true},
 		}
 		for _, tc := range cases {
@@ -510,6 +512,17 @@ func TestCovInteg_StateProber(t *testing.T) {
 				p := mkProber(net, 0)
 				assert.Equal(t, tc.want, p.probeContext(ctx, u, head))
 				assert.Equal(t, tc.forward, net.callCount() > 0)
+				assert.Equal(t, tc.latch, p.contextsOff("u1"))
+				if tc.latch {
+					calls := net.callCount()
+					assert.Equal(t, probeUnknown, p.probeContext(ctx, u, head), "latched upstream is not re-probed")
+					assert.Equal(t, calls, net.callCount())
+					p.contextOff.Store("u1", time.Now().Add(-time.Second))
+					assert.Equal(t, probeUnknown, p.probeContext(ctx, u, head), "expired backoff probes again")
+					if tc.forward {
+						assert.Greater(t, net.callCount(), calls)
+					}
+				}
 			})
 		}
 	})
@@ -606,7 +619,7 @@ func TestCovInteg_StateProber(t *testing.T) {
 		assert.Equal(t, head, u.proven.Load())
 	})
 
-	t.Run("latest probe without returndata is no evidence", func(t *testing.T) {
+	t.Run("latest probe without returndata is no evidence and backs off", func(t *testing.T) {
 		u := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(head, head-10)))
 		fleet := mkNet("cov-integ-sp-latest", &script{callRes: `"0x"`}, u)
 		fleet.cfg = &common.NetworkConfig{Methods: &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
@@ -619,6 +632,69 @@ func TestCovInteg_StateProber(t *testing.T) {
 		assert.True(t, fleet.lastDirs().SkipInterpolation, "the probe sends latest as the tag")
 		assert.Equal(t, tagNoEvidence, p.tagHead("u1", head, time.Now()).state)
 		assert.Zero(t, fakeTrackerOf(t, u).MisbehaviorCount)
+		assert.True(t, p.latestsOff("u1"), "empty returndata latches latest probe off")
+
+		// While backed off, probeTagStates skips the upstream without sending.
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		assert.Equal(t, 2, fleet.callCount())
+
+		// Once expired, probeLatest sends again (Multicall3 already decided -> +1 call).
+		p.latestOff.Store("u1", time.Now().Add(-time.Second))
+		p.probeLatest(ctx, u)
+		assert.Equal(t, 3, fleet.callCount())
+	})
+
+	t.Run("latest probe honors configured stateProbe interval above tagStateProbeFloor", func(t *testing.T) {
+		u := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(head, head-10)))
+		fleet := mkNet("cov-integ-sp-interval", &script{callRes: atHead}, u)
+		fleet.cfg = &common.NetworkConfig{Methods: &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
+			"eth_call": {TranslateLatestTag: util.BoolPtr(false)},
+		}}}
+		net := &covIntegFleetHeadNet{covIntegFleetNet: fleet, latest: head}
+		p := mkProber(net, 10*time.Second)
+
+		waitIdle := func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				p.tagMu.Lock()
+				defer p.tagMu.Unlock()
+				return len(p.tagInflight) == 0
+			}, 5*time.Second, time.Millisecond)
+		}
+
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		first := fleet.callCount()
+		require.Positive(t, first)
+
+		// 3s > tagStateProbeFloor (2s), but < configured interval (10s): must not re-probe.
+		p.tagMu.Lock()
+		p.tagSent["u1"] = time.Now().Add(-3 * time.Second)
+		p.tagMu.Unlock()
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		assert.Equal(t, first, fleet.callCount(), "latest probe must wait for stateProbe.interval, not only 2s tagStateProbeFloor")
+
+		// 11s > configured interval (10s): due again.
+		p.tagMu.Lock()
+		p.tagSent["u1"] = time.Now().Add(-11 * time.Second)
+		p.tagMu.Unlock()
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		assert.Greater(t, fleet.callCount(), first, "latest probe fires once stateProbe.interval elapses")
+
+		// Readmission window also tracks tagFloor() + W (not 2s + W).
+		_, w := p.tagTiming()
+		t0 := time.Now()
+		p.recordTagSample("u1", head-100, t0)
+		assert.Equal(t, tagStale, p.tagHead("u1", head, t0.Add(tagStateProbeFloor+w+time.Second)).state,
+			"still stale before configured interval + W elapses")
+		assert.Equal(t, tagNoEvidence, p.tagHead("u1", head, t0.Add(10*time.Second+w+time.Second)).state,
+			"readmits once configured interval + W elapses without stale evidence")
 	})
 
 	t.Run("latest probe with the Head unknown sends nothing", func(t *testing.T) {
@@ -755,6 +831,20 @@ func TestCovInteg_StartStateProber(t *testing.T) {
 	require.NotNil(t, p2)
 	assert.Equal(t, stateProbeMinInterval, p2.interval)
 	assert.False(t, p2.pinnedProbes, "without follow and stateProbe only the latest probe runs")
+
+	net3 := newCovIntegNet("cov-integ-start-latest-interval", &common.NetworkConfig{
+		Integrity: &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			StateProbe: &common.IntegrityStateProbeConfig{
+				Enabled:  util.BoolPtr(true),
+				Interval: common.Duration(10 * time.Second),
+			},
+		}},
+	}, nil)
+	startStateProber(ctx, net3, v1, nil)
+	p3 := stateProberFor(net3)
+	require.NotNil(t, p3)
+	assert.Equal(t, 10*time.Second, p3.interval, "stateProbe.interval applies to latest probes even when follow is off")
+	assert.False(t, p3.pinnedProbes)
 
 	twin := newCovIntegNet("cov-integ-start", cfg, nil)
 	startStateProber(ctx, twin, v2, nil)
