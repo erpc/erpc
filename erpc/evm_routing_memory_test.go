@@ -576,6 +576,56 @@ func TestEvmRoutingMemory_PendingStreakWindowAndNonWinnerReset(t *testing.T) {
 		"a non-winning consensus success must reset the pending streak")
 }
 
+func TestEvmRoutingMemory_PendingZeroValueNotCountedAsMiss(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Upstream A answers valid "0x0" (new account whose first tx hasn't reached A's mempool yet),
+	// while Upstream B answers "0x1" and wins under preferHighestValueFor.
+	// Valid zero-valued answers must never latch pending backoff.
+	zeroSrv, zeroCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		return "0x0", nil
+	})
+	oneSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		return "0x1", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id: "a-zero", Type: common.UpstreamTypeEvm, Endpoint: zeroSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+		{
+			Id: "b-one", Type: common.UpstreamTypeEvm, Endpoint: oneSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+	failsafe := []*common.FailsafeConfig{{
+		MatchMethod: "eth_getTransactionCount",
+		Consensus: &common.ConsensusPolicyConfig{
+			MaxParticipants:         2,
+			AgreementThreshold:      1,
+			DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
+			LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+			PreferHighestValueFor:   map[string][]string{"eth_getTransactionCount": {"result"}},
+		},
+	}}
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+
+	for i := 0; i < pendingMissingThreshold+2; i++ {
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0x0000000000000000000000000000000000000001","pending"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		resp.Release()
+	}
+	assert.False(t, network.pendingTagOff.isOff("a-zero", "eth_getTransactionCount", time.Now()),
+		"valid \"0x0\" pending answers must never trigger pending backoff")
+	assert.GreaterOrEqual(t, zeroCalls.Load(), int64(pendingMissingThreshold+2),
+		"a-zero must keep receiving pending requests")
+}
+
 type stubBlockCacheDAL struct {
 	hitResp func(req *common.NormalizedRequest) *common.NormalizedResponse
 }

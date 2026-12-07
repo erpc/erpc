@@ -3308,6 +3308,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// Build the per-execution upstream-loop closure. This is what the new
 	// network executor invokes (potentially multiple times for retry/hedge,
 	// and per-slot for consensus).
+	// realMissingUpstreams records upstreams that returned a real
+	// ErrEndpointMissingData error (as opposed to a valid zero/emptyish
+	// response synthesized into ErrorsByUpstream by MarkUpstreamCompleted).
+	var realMissingUpstreams sync.Map
 	sweepFn := func(execSpanCtx context.Context, effectiveReq *common.NormalizedRequest, oneUpstreamOnly bool) (*common.NormalizedResponse, error) {
 		snap := effectiveReq.ExecState().Snapshot()
 		_, execSpan := common.StartSpan(execSpanCtx, "Network.forwardAttempt",
@@ -3482,8 +3486,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					err = e
 				}
 				effectiveReq.MarkUpstreamCompleted(loopCtx, u, r, err)
-				if n.cfg.Architecture == common.ArchitectureEvm && err == nil && r != nil && !r.IsObjectNull(loopCtx) && !isEmptyNetworkResult(method, r) && evm.RequestBlockTag(loopCtx, effectiveReq) == "pending" {
-					n.pendingTagOff.noteSuccess(u.Id(), method)
+				if n.cfg.Architecture == common.ArchitectureEvm {
+					if err == nil && r != nil && !r.IsObjectNull(loopCtx) && evm.RequestBlockTag(loopCtx, effectiveReq) == "pending" {
+						// Any valid pending response (including "0x0" nonce/balance) proves
+						// pending support and resets any prior miss streak.
+						n.pendingTagOff.noteSuccess(u.Id(), method)
+					} else if err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) && !common.IsHistorySweepContinuation(err) {
+						realMissingUpstreams.Store(u.Id(), struct{}{})
+					}
 				}
 				readServed := false
 				readMissed := false
@@ -4033,10 +4043,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				return true
 			}
 			if u, ok := key.(common.Upstream); ok {
-				if !targetResolved {
-					targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+				if _, isRealErr := realMissingUpstreams.Load(u.Id()); isRealErr {
+					if !targetResolved {
+						targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+					}
+					n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
 				}
-				n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
 			}
 			// SVM history sweep uses MissingData to continue a sweep after an
 			// incomplete 200 — not evidence this upstream disagreed with the winner.
