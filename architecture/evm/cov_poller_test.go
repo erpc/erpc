@@ -1244,6 +1244,27 @@ func TestCovPoller_GetDiagnostics_OperatorSkipAndEarliest(t *testing.T) {
 	assert.Equal(t, int64(42), info.EarliestBlock)
 	assert.False(t, info.SchedulerRunning)
 	assert.Equal(t, int64(100), d.LatestBlock)
+	assert.False(t, d.Enabled)
+
+	// Health checks read diagnostics while an upstream bootstraps.
+	up.cfg.Evm.StatePollerInterval = common.Duration(time.Hour)
+	stop := make(chan struct{})
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = p.GetDiagnostics()
+			}
+		}
+	}()
+	_ = p.Bootstrap(ctx) // the scripted node answers no finalized tag
+	close(stop)
+	<-read
+	assert.True(t, p.GetDiagnostics().Enabled)
 }
 
 // ---------------------------------------------------------------------------

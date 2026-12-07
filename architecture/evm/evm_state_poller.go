@@ -75,7 +75,7 @@ var (
 var _ common.EvmStatePoller = &EvmStatePoller{}
 
 type EvmStatePoller struct {
-	Enabled bool
+	Enabled bool // stateMu guards it
 
 	// started guards the background ticker goroutine: Bootstrap may be called
 	// more than once on the same poller (upstream bootstrap tasks are retried
@@ -278,7 +278,9 @@ func (e *EvmStatePoller) Bootstrap(ctx context.Context) error {
 		// an up-to-date view.
 		return e.Poll(ctx)
 	}
+	e.stateMu.Lock()
 	e.Enabled = true
+	e.stateMu.Unlock()
 
 	err := e.Poll(ctx)
 	if err == nil {
