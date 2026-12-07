@@ -673,8 +673,11 @@ type headFetch struct {
 // the pins moved is no evidence of the fork (spec §6.3); else one sent
 // within the pace. Else it fetches latest, cache reads skipped and no rate
 // permit taken, its header to intake as a hash vote. It waits for that
-// fetch's answer, ctx's end or W, whichever comes first. While the
-// upstream backs off it fetches nothing and returns AskBackoff at once.
+// fetch's answer, ctx's end or W, whichever comes first. A client read it
+// met in flight that brought no block (errReadNoBlock) is no fetch: once
+// the read ends, the fetch before it is the last again (endFetch), and
+// the Ask is met again from there, debounce and backoff included. While
+// the upstream backs off it fetches nothing and returns AskBackoff at once.
 // The answer's Next is when an Ask at this pace may fetch again.
 func (e *EvmStatePoller) Ask(ctx context.Context, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) common.HeadAnswer {
 	if e.IsObjectNull() {
@@ -696,14 +699,36 @@ func (e *EvmStatePoller) Ask(ctx context.Context, need common.HeadNeed, pace tim
 	if f != nil {
 		w := time.NewTimer(e.freshnessWindow())
 		defer w.Stop()
-		select {
-		case <-f.done:
-			// A queued fork fetch is sent only once the one before ends.
-			a.Header, a.Err, a.At = f.header, f.err, f.sent
-		case <-ctx.Done():
-			a.Err = ctx.Err()
-		case <-w.C:
-			a.Err = context.DeadlineExceeded
+	wait:
+		for f != nil {
+			select {
+			case <-f.done:
+				if errors.Is(f.err, errReadNoBlock) {
+					// A hedge's cancel or a client's timeout: no evidence
+					// of the node's head. A caller gone or past W asks no
+					// more.
+					if err := ctx.Err(); err != nil {
+						a.Err = err
+						break wait
+					}
+					select {
+					case <-w.C:
+						a.Err = context.DeadlineExceeded
+						break wait
+					default:
+					}
+					f, a.Outcome, a.At = e.ask(ctx, need, pace, after, reason)
+					span.SetAttributes(attribute.String("outcome", string(a.Outcome)))
+					continue
+				}
+				// A queued fork fetch is sent only once the one before ends.
+				a.Header, a.Err, a.At = f.header, f.err, f.sent
+			case <-ctx.Done():
+				a.Err = ctx.Err()
+			case <-w.C:
+				a.Err = context.DeadlineExceeded
+			}
+			break wait
 		}
 	}
 	a.Next = e.askNext(need, pace)
