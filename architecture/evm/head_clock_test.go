@@ -498,7 +498,7 @@ func TestBlockClockColdStart(t *testing.T) {
 
 	// A voter's hash age that passed W a moment before each read of the
 	// voters (a lane age a lagging group froze, voters a recovered panic
-	// left unread) ticks the tracker once, not at every batch.
+	// left unread) does not spin rearm.
 	t.Run("a passed deadline that stands ticks once", func(t *testing.T) {
 		n := &staleNext{clockNet: newClockNet(t, "evm:clock-stale-next",
 			laneVoter{id: "node-a", interval: 30 * time.Second, rtt: 30 * time.Millisecond})}
@@ -506,6 +506,33 @@ func TestBlockClockColdStart(t *testing.T) {
 		c.mb.put(trackerMsg{kind: msgTick})
 		time.Sleep(300 * time.Millisecond)
 		assert.LessOrEqual(t, n.reads.Load(), int32(3), "batches in 300 ms")
+	})
+
+	// Deadlines that pass during consecutive batches each still arm a wake,
+	// whereas a deadline already past before batchStart is ignored.
+	t.Run("rearm ticks consecutive deadlines passed during batches", func(t *testing.T) {
+		n := newClockNet(t, "evm:rearm-batch-start",
+			laneVoter{id: "node-a", interval: 30 * time.Second, rtt: 30 * time.Millisecond})
+		c := newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
+		onTracker(c, func() {
+			// Batch 1: deadline passed during the batch -> armed.
+			start1 := time.Now().Add(-5 * time.Millisecond)
+			c.clock.nextAt = start1.Add(2 * time.Millisecond)
+			c.rearm(start1)
+			assert.False(t, c.wakeAt.IsZero(), "first deadline passing during batch arms wake")
+
+			// Batch 2: another deadline passed during this batch -> also armed.
+			start2 := time.Now().Add(-5 * time.Millisecond)
+			c.clock.nextAt = start2.Add(2 * time.Millisecond)
+			c.rearm(start2)
+			assert.False(t, c.wakeAt.IsZero(), "second consecutive deadline passing during batch arms wake")
+
+			// Batch 3: deadline already past before batchStart -> ignored (no spin).
+			start3 := time.Now()
+			c.clock.nextAt = start3.Add(-2 * time.Millisecond)
+			c.rearm(start3)
+			assert.True(t, c.wakeAt.IsZero(), "stale deadline before batchStart does not arm wake")
+		})
 	})
 }
 

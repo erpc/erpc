@@ -1029,12 +1029,14 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(2), "%s: its miss, and at most one retry on its hold wait", id)
 	}
 
-	// A held call some routed upstream is short of the gas for sweeps
-	// none: gc4 holds 0x65 by its counter but caps eth_call gas below the
-	// call's, and lowered to its cap the call would run out of gas, an
-	// answer never retried. gc1, gc2 and gc3 lack the block: the leg's
-	// answer is their missing data, not gc4's out-of-gas result.
+	// A held call sweeps only the upstreams whose gas cap fits it: gc4
+	// holds 0x65 by its counter but caps eth_call gas below the call's, and
+	// lowered to its cap the call would run out of gas, an answer never
+	// retried. When gc1, gc2 and gc3 all lack the block, the leg's answer
+	// is their missing data, never gc4's out-of-gas result. When gc3 holds
+	// the block, the sweep reaches gc3 and succeeds while still skipping gc4.
 	var shortCalls atomic.Int64
+	var gc3Ready atomic.Bool
 	answers := map[string]string{
 		"gc1": `"error":{"code":-32000,"message":"header not found"}`,
 		"gc2": `"error":{"code":-32000,"message":"header not found"}`,
@@ -1056,7 +1058,16 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 					return true
 				}).
 				Reply(200).
-				JSON([]byte(`{"jsonrpc":"2.0","id":1,` + answer + `}`))
+				Map(func(res *http.Response) *http.Response {
+					a := answer
+					if id == "gc3" && gc3Ready.Load() {
+						a = `"result":"0x2b"`
+					}
+					body := `{"jsonrpc":"2.0","id":1,` + a + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
 		})
 	}
 	gassed, gasUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
@@ -1082,6 +1093,18 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	require.Error(t, err, "the servers that give the gas lack the block")
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "their missing data: %v", err)
 	assert.Zero(t, shortCalls.Load(), "gc4, short of the gas, never asked")
+
+	// Once gc3 holds 0x65, the sweep reaches gc3 and serves its answer
+	// instead of disabling the sweep because gc4 is gas-short.
+	gc3Ready.Store(true)
+	callReq = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c","gas":"0x5f5e100"},"0x65"]}`))
+	callReq.SetNetwork(gassed)
+	resp, err = gassed.Forward(ctx, callReq)
+	require.NoError(t, err, "sweep reaches fit holder gc3 despite gas-short gc4")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x2b"`, string(jrr.GetResultBytes()))
+	assert.Zero(t, shortCalls.Load(), "gc4 still never asked")
 }
 
 // A band read whose retry lands on a vendor that holds the read until the
@@ -1220,6 +1243,47 @@ func TestForward_BandBlock_SweepKeepsToTheSelector(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, `"0x7"`, string(jrr.GetResultBytes()), "fa2 shows the block: the sweep waits for it")
 	assert.Zero(t, calls["nb1"].Load(), "nb1 is outside the selector")
+
+	// bandHolders also keeps to the selector: when nb1 (outside fa*)
+	// reports 102 and holds it while fa1 and fa2 answer null, bandHolders
+	// skips nb1 so the leg returns truthful null instead of failing on
+	// nb1's rejected reservation.
+	var blockCalls atomic.Int64
+	for _, id := range []string{"fa1", "fa2", "nb1"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+						return false
+					}
+					if id == "nb1" {
+						blockCalls.Add(1)
+					}
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+	}
+	nb1Ups := tip.upstreamsRegistry.GetNetworkUpstreams(ctx, tip.networkId)
+	for _, u := range nb1Ups {
+		if u.Id() == "nb1" || u.Id() == "fa1" {
+			u.EvmStatePoller().SuggestLatestBlock(102, time.Now())
+		}
+	}
+	require.Eventually(t, func() bool {
+		return tip.headFor(tipScope{sel: "fa*"}).Ceiling >= 102
+	}, time.Second, 10*time.Millisecond)
+	blkReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x66",false]}`))
+	blkReq.SetDirectives(&common.RequestDirectives{UseUpstream: "fa*"})
+	blkResp, err := tip.Forward(ctx, blkReq)
+	require.NoError(t, err, "bandHolders ignores non-matching nb1 and returns truthful null")
+	blkJrr, err := blkResp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", blkJrr.GetResultString())
+	assert.Zero(t, blockCalls.Load(), "nb1 outside selector never asked")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one

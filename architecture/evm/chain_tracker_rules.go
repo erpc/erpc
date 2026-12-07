@@ -893,10 +893,7 @@ func (t *ChainTracker) endSettle(s *settleState) {
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
-	var mv *move
-	if path != nil {
-		mv = t.movePins(path)
-	}
+	moved := path != nil && t.movePins(path)
 	answered := 0
 	for _, a := range s.answers {
 		if t.alive(a) && !t.walking(a) {
@@ -927,10 +924,9 @@ func (t *ChainTracker) endSettle(s *settleState) {
 	} else {
 		t.undecided(s, o)
 	}
-	if mv != nil {
-		t.publish(mv)
-	}
-	if o == settleDecided {
+	if moved {
+		t.publish()
+	} else if o == settleDecided {
 		// The decided answers back their branch now: waiters read that.
 		t.gateSend()
 	}
@@ -1172,34 +1168,33 @@ func (t *ChainTracker) conflicts(nd *node) bool {
 // fire, the end of a settle round's W or of an undecided round's backoff,
 // the moment the soonest hash voter's hash age passes W, or the moment a
 // vote off the pins has been off for W (minority fork). It runs after
-// every batch, so a deadline that fires never hides a later one. A round's
-// end, a voter's expiry or a demotion is due even once passed: the batch
-// read it before now, and one that passed in between stopped the wake
-// until the next message. A passed deadline ticks once: the run after
-// that tick arms none (lateTick), so one that stands (a frozen lane age,
-// voters a recovered panic left unread) does not spin the tracker.
-func (t *ChainTracker) rearm() {
+// every batch, so a deadline that fires never hides a later one. A
+// deadline that passed during this batch (batchStart <= due <= now) still
+// ticks once so it is never lost until the next message; one already past
+// before the batch began (a recovered panic, an idle retryAt, a frozen
+// clock) is ignored so the tracker never spins.
+func (t *ChainTracker) rearm(batchStart time.Time) {
 	now := time.Now()
-	at, late := t.clock.due(), t.lateTick
+	var at time.Time
 	soonest := func(due time.Time) {
-		if due.IsZero() || !due.After(now) && late {
+		if due.IsZero() || due.Before(batchStart) {
 			return
 		}
 		if at.IsZero() || due.Before(at) {
 			at = due
 		}
 	}
-	switch s := t.settle; {
-	case s == nil:
-	case s.inflight:
-		soonest(s.ends)
-	case t.retryAt[s.key.name].After(now):
-		soonest(t.retryAt[s.key.name])
+	soonest(t.clock.due())
+	if s := t.settle; s != nil {
+		if s.inflight {
+			soonest(s.ends)
+		} else {
+			soonest(t.retryAt[s.key.name])
+		}
 	}
 	soonest(t.voters.Next)
 	soonest(t.forkAt)
-	t.lateTick = !at.IsZero() && !at.After(now)
-	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now) || late) {
+	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now)) {
 		return
 	}
 	t.wakeAt = at
@@ -1209,9 +1204,9 @@ func (t *ChainTracker) rearm() {
 			t.wake.Stop()
 		}
 	case t.wake == nil:
-		t.wake = time.AfterFunc(at.Sub(now), func() { t.mb.put(trackerMsg{kind: msgTick}) })
+		t.wake = time.AfterFunc(max(at.Sub(now), 0), func() { t.mb.put(trackerMsg{kind: msgTick}) })
 	default:
-		t.wake.Reset(at.Sub(now))
+		t.wake.Reset(max(at.Sub(now), 0))
 	}
 }
 

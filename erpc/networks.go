@@ -901,9 +901,7 @@ func (n *Network) eligibleSet(ctx context.Context) (policy []common.Upstream, al
 // ctx (set at the top of Forward), or "" when there is no request/selector.
 func requestSelector(ctx context.Context) string {
 	if req, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && req != nil {
-		if d := req.Directives(); d != nil {
-			return d.UseUpstream
-		}
+		return selectorOf(req)
 	}
 	return ""
 }
@@ -1680,7 +1678,7 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case !slices.ContainsFunc(req.Upstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() && req.MatchesUseUpstream(r) }):
+	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
 		n.countLogsGate("maybe_alone")
 		return 0, false
@@ -1716,7 +1714,7 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := req.Upstreams()
+	ups := req.SelectableUpstreams()
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -3162,7 +3160,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// latest sent as the tag waits for none: any upstream answers its
 		// own head, the fastest first (spec §6.4 client read).
 		if v := evm.HeadRefusalOf(ctx, req); v != nil && v.Held && !tagReads {
-			req.SetUpstreams(n.awaitHolder(ctx, req, req.Upstreams(), v.Block, false))
+			if ups := req.SelectableUpstreams(); len(ups) > 0 {
+				req.SetUpstreams(n.awaitHolder(ctx, req, ups, v.Block, false))
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -3587,7 +3587,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
-							for _, up := range effectiveReq.Upstreams() {
+							for _, up := range effectiveReq.SelectableUpstreams() {
 								if !effectiveReq.Untried(up) {
 									asked[up.Id()] = struct{}{}
 								} else if _, seen := asked[up.Id()]; !seen {
@@ -3621,7 +3621,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) && !gasShortRouted(loopCtx, effectiveReq):
+					case refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
 						// A held block's read missed on its retry too: the
 						// block exists, so the leg sweeps for a holder, at
 						// most W, as a thin miss does (spec §6.4 held).
@@ -3633,9 +3633,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						// missing-data error, or an eth_getBlockByNumber's
 						// null (made one above), says it lacks the block: an
 						// index lookup's null is the block's answer, and a
-						// range gate's refusal our own. An eth_call some
-						// routed upstream is short of the gas for sweeps
-						// none (gasShortRouted).
+						// range gate's refusal our own. Upstreams short of
+						// an eth_call's gas are excluded by bandNext while
+						// any fitter selectable upstream exists.
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}
@@ -5178,7 +5178,7 @@ func isFallbackTier(u common.Upstream) bool {
 // escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
-	for _, u := range req.Upstreams() {
+	for _, u := range req.SelectableUpstreams() {
 		if _, seen := attempted[u.Id()]; !seen {
 			rest = append(rest, u)
 		}
@@ -5188,16 +5188,7 @@ func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, 
 	} else {
 		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(n.requestHead(ctx, req)), nil))
 	}
-	return func() (common.Upstream, error) {
-		for len(rest) > 0 {
-			u := rest[0]
-			rest = rest[1:]
-			if req.ReserveUpstream(u) {
-				return u, nil
-			}
-		}
-		return nil, common.NewErrNoUpstreamsLeftToSelect(req, "no upstream left for the refusal rule's retry")
-	}
+	return reserveFrom(req, rest, "no upstream left for the refusal rule's retry")
 }
 
 // creditCap is the highest head a credit may grant (creditedHead): Firm,

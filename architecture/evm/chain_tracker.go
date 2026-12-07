@@ -155,14 +155,14 @@ type ChainTracker struct {
 	pending   map[string]*node // source upstream id -> a vote its walk holds back
 	// voteAt and pendingAt are the evidence times of votes and pending
 	// votes: a poll's send time, a push's receive time (spec §6.4).
-	voteAt    map[string]time.Time
-	pendingAt map[string]time.Time
-	settle    *settleState // §6 rule 5; nil until the first round
-	pins      []*node      // root..head, parentHash-linked
-	maxHeld   *chainHeader
-	wakeAt    time.Time
-	lateTick  bool // the last rearm armed a passed deadline (rearm)
-	wake      *time.Timer
+	voteAt      map[string]time.Time
+	pendingAt   map[string]time.Time
+	settle      *settleState // §6 rule 5; nil until the first round
+	pins        []*node      // root..head, parentHash-linked
+	pendingMove *move        // committed move awaiting publish/signalMove
+	maxHeld     *chainHeader
+	wakeAt      time.Time
+	wake        *time.Timer
 	// clock is the lane's block clock (spec §6.8): it fetches the next
 	// block's head when no push brings it.
 	clock headClock
@@ -640,7 +640,7 @@ func (t *ChainTracker) clear() {
 	t.readAhead.Store(0)
 	t.readAheadAt.Store(0)
 	t.settle = nil
-	t.pins, t.maxHeld = nil, nil
+	t.pins, t.pendingMove, t.maxHeld = nil, nil, nil
 	t.offPins = make(map[string]time.Time)
 	t.refreshedAt = make(map[string]string)
 	t.retryAt = make(map[string]time.Time)
@@ -763,7 +763,9 @@ func (t *ChainTracker) handleBatch(batch []trackerMsg) {
 		}
 	}()
 	updates := slices.ContainsFunc(batch, func(msg trackerMsg) bool { return msg.kind != msgSync })
+	var batchStart time.Time
 	if updates {
+		batchStart = time.Now()
 		t.readVoters()
 		t.readServed()
 	}
@@ -778,7 +780,7 @@ func (t *ChainTracker) handleBatch(batch []trackerMsg) {
 			}
 		}
 	}
-	updated := !updates || t.update()
+	updated := !updates || t.update(batchStart)
 	for i, msg := range batch {
 		slot := panicSlot(msg)
 		if !slices.Contains(failed, i) && (updated || msg.kind == msgSync) {
@@ -890,7 +892,7 @@ func (t *ChainTracker) guard(step string, fn func(), onPanic func()) (ok bool) {
 // the view is published, the block clock fires or schedules its next
 // fetch (§6.8), the next deadline is armed and the trees are published
 // for Reads outside the pins.
-func (t *ChainTracker) update() bool {
+func (t *ChainTracker) update(batchStart time.Time) bool {
 	ok := t.guard("choose", func() {
 		t.moveVotes()
 		if s := t.settle; s != nil && s.inflight && (s.out == 0 && !t.anyWalking(s.answers) || !time.Now().Before(s.ends)) {
@@ -906,7 +908,7 @@ func (t *ChainTracker) update() bool {
 	ok = t.guard("clock", t.runClock, nil) && ok
 	ok = t.guard("trees", t.publishTrees, nil) && ok
 	ok = t.guard("receipts", t.planReceipts, nil) && ok
-	return t.guard("wake", t.rearm, nil) && ok
+	return t.guard("wake", func() { t.rearm(batchStart) }, nil) && ok
 }
 
 // publishTrees publishes the roots whose extension ended for good, once a
@@ -2090,18 +2092,19 @@ func (t *ChainTracker) countVotes(counted []voter) *voteCounts {
 
 // apply makes path the pins (movePins) and publishes their view.
 func (t *ChainTracker) apply(path []*node) {
-	if mv := t.movePins(path); mv != nil {
-		t.publish(mv)
+	if t.movePins(path) {
+		t.publish()
 	}
 }
 
 // movePins makes path the pins (spec §6.5): the pins inside the window
-// and the move's outcome are computed first, then committed, and the
+// and the move's outcome are computed first, then committed (with the
+// pending move kept on the tracker until publish signals it), and the
 // headers that left the window go. The view is counted after (publish), on
 // the pins it shows and without what they evicted: a vote, a settle's
-// answer or a branch the move drops backs and disputes nothing there. nil
-// when the published pins already are path.
-func (t *ChainTracker) movePins(path []*node) *move {
+// answer or a branch the move drops backs and disputes nothing there.
+// false when the published pins already are path.
+func (t *ChainTracker) movePins(path []*node) bool {
 	head := path[len(path)-1].h
 	i := 0
 	for i < len(path)-1 && !t.holds(head, path[i].h) {
@@ -2110,10 +2113,10 @@ func (t *ChainTracker) movePins(path []*node) *move {
 	path = path[i:]
 	pub := t.state.Load()
 	if pub.shows(path) {
-		return nil
+		return false
 	}
 	mv := t.moveOf(pub.pins, path)
-	t.pins, t.treesDirty, t.receiptsDirty = path, true, true
+	t.pins, t.pendingMove, t.treesDirty, t.receiptsDirty = path, &mv, true, true
 	t.unlinkedPins = mv.unlinked
 	if mv.rewinds {
 		t.rewindDue = mv.rewindDue
@@ -2122,7 +2125,7 @@ func (t *ChainTracker) movePins(path []*node) *move {
 		t.revertedFinal.Store(mv.revertedFinal)
 	}
 	t.evict()
-	return &mv
+	return true
 }
 
 // move is the outcome of moving the pins from old to the path headed by
@@ -2446,13 +2449,13 @@ func (t *ChainTracker) evict() {
 	var voted map[*node]bool
 	var out []*node
 	floor := ref.number - min(ref.number, uint64(t.window))
-	var deepForks, oddHeights []uint64
+	hasDeepFork, maxDeepFork := false, uint64(0)
 	for p := range t.forks {
-		if p.h.number < floor {
-			deepForks = append(deepForks, p.h.number)
+		if p.h.number < floor && (!hasDeepFork || p.h.number > maxDeepFork) {
+			hasDeepFork, maxDeepFork = true, p.h.number
 		}
 	}
-	slices.Sort(deepForks)
+	var oddHeights []uint64
 	for n := range t.odd {
 		oddHeights = append(oddHeights, n.h.number)
 	}
@@ -2471,9 +2474,8 @@ func (t *ChainTracker) evict() {
 		if n.h.number >= floor {
 			return true
 		}
-		k, _ := slices.BinarySearch(deepForks, n.h.number)
 		return t.pinned(n) && t.backfills(ref, n.h) &&
-			k == len(deepForks) && !above(oddHeights, n.h.number, ref.number)
+			(!hasDeepFork || maxDeepFork < n.h.number) && !above(oddHeights, n.h.number, ref.number)
 	}
 	for r := range t.exts {
 		var top *chainHeader
@@ -2615,9 +2617,9 @@ func (t *ChainTracker) unstamp(old []*chainHeader, s *feedState) {
 }
 
 // publish publishes the view of the pins, counted on them as they are now
-// (spec §6.5), with the pins they replaced unstamped. mv, when set, is the
-// move that made them, signalled once they are published.
-func (t *ChainTracker) publish(mv *move) {
+// (spec §6.5), with the pins they replaced unstamped, then signals the
+// committed move (pendingMove) if any.
+func (t *ChainTracker) publish() {
 	pub := t.state.Load()
 	s := t.newFeedState(t.pins)
 	t.setView(s)
@@ -2630,7 +2632,8 @@ func (t *ChainTracker) publish(mv *move) {
 	old := t.state.Swap(s)
 	close(old.changed)
 	t.published(old, s, true)
-	if mv != nil {
+	if mv := t.pendingMove; mv != nil {
+		t.pendingMove = nil
 		t.signalMove(*mv)
 	}
 }
@@ -3138,8 +3141,12 @@ func (t *ChainTracker) callNetwork(what string, fn func()) {
 func (t *ChainTracker) gateSend() {
 	pub := t.state.Load()
 	if len(t.pins) > 0 && !pub.shows(t.pins) {
-		t.publish(nil)
+		t.publish()
 		return
+	}
+	if mv := t.pendingMove; mv != nil {
+		t.pendingMove = nil
+		t.signalMove(*mv)
 	}
 	if len(pub.pins) == 0 {
 		return
@@ -3178,7 +3185,7 @@ func (t *ChainTracker) reset() {
 	t.anchors.Range(func(k, _ any) bool { t.anchors.Delete(k); return true })
 	t.anchorNumbers, t.anchorVotes = nil, nil
 	t.anchorMu.Unlock()
-	t.publish(nil)
+	t.publish()
 	t.publishTrees()
 }
 

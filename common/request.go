@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1571,8 +1572,29 @@ func (r *NormalizedRequest) Upstreams() []Upstream {
 	if len(r.upstreamList) == 0 {
 		return nil
 	}
-	out := make([]Upstream, len(r.upstreamList))
-	copy(out, r.upstreamList)
+	return slices.Clone(r.upstreamList)
+}
+
+// SelectableUpstreams returns a snapshot copy of the request's upstreams
+// matching its UseUpstream selector, in selection order.
+func (r *NormalizedRequest) SelectableUpstreams() []Upstream {
+	if r == nil {
+		return nil
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+	if len(r.upstreamList) == 0 {
+		return nil
+	}
+	if r.directives == nil || r.directives.UseUpstream == "" {
+		return slices.Clone(r.upstreamList)
+	}
+	out := make([]Upstream, 0, len(r.upstreamList))
+	for _, u := range r.upstreamList {
+		if r.matchesUseUpstreamLocked(u) {
+			out = append(out, u)
+		}
+	}
 	return out
 }
 

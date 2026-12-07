@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
+	archevm "github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
@@ -451,8 +452,8 @@ func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 	n := newCacheHeadNode(t, fmt.Sprintf("bds-measure-%d", time.Now().UnixNano()), 3*time.Second, false)
 	tip := n.chain.Tip().Number
 	const id = "rpc-nonvoter"
-	_, ok := n.nw.chainTracker.HeldAt(id, tip, false)
-	require.False(t, ok, "no bound yet")
+	_, status := n.nw.chainTracker.HoldAt(id, tip, false)
+	require.Equal(t, archevm.HoldUnknown, status, "no bound yet")
 
 	// It lacked tip at its first answer, held it at its second.
 	sent := time.Now()
@@ -460,8 +461,8 @@ func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 	n.nw.chainTracker.ObserveHold(id, tip, sent, true)
 	n.nw.chainTracker.MarkRead()
 	require.Eventually(t, func() bool {
-		at, ok := n.nw.chainTracker.HeldAt(id, tip, false)
-		return ok && at.Equal(sent)
+		at, status := n.nw.chainTracker.HoldAt(id, tip, false)
+		return status == archevm.HoldKnown && at.Equal(sent)
 	}, 5*time.Second, 20*time.Millisecond, "its held answer is its held wait: tip's next held read orders it by that bound")
 
 	// http-low, 5 blocks behind, only missed tip; the voters hold it.
@@ -488,8 +489,8 @@ func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
 	n.nw.chainTracker.ObserveHold(slow.Id(), tip, time.Now().Add(5*time.Second), true)
 	n.nw.chainTracker.MarkRead()
 	require.Eventually(t, func() bool {
-		_, ok := n.nw.chainTracker.HeldAt(slow.Id(), tip, false)
-		return ok
+		_, status := n.nw.chainTracker.HoldAt(slow.Id(), tip, false)
+		return status == archevm.HoldKnown
 	}, 5*time.Second, 20*time.Millisecond, "http-slow's held wait is published")
 	got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, slow}, int64(tip), false)
 	assert.Equal(t, slow.Id(), got[0].Id(), "the holder first, though its held wait is past a block time")

@@ -1166,6 +1166,18 @@ func TestCovPoller_Ask(t *testing.T) {
 		b, _ := joinBlocklessRead(t, failing, fctx)
 		assert.Equal(t, common.AskBackoff, b.Outcome, "the failure's backoff holds")
 		assert.Equal(t, 1, fup.callCount("eth_getBlockByNumber"), "a backoff fetches nothing")
+		// Even with no prior fork fetch (lastFork == nil), a fork Ask under
+		// failure backoff reports AskBackoff and a non-zero Next.
+		forkBackoff := failing.Ask(fctx, common.HeadNeedFork, cadence, time.Time{}, common.AskClock)
+		assert.Equal(t, common.AskBackoff, forkBackoff.Outcome)
+		assert.False(t, forkBackoff.Next.IsZero(), "fork Ask under backoff reports backoff end time")
+		// An in-flight client ReadLatest after an expired failure must not
+		// reset the failure's timestamp and make HeadBackingOff read true.
+		time.Sleep(2 * cadence)
+		require.False(t, failing.HeadBackingOff(), "backoff already ended")
+		endRead := failing.ReadLatest(time.Now())
+		assert.False(t, failing.HeadBackingOff(), "an in-flight client read does not revive an expired failure backoff")
+		endRead(nil, false)
 	})
 
 	t.Run("eRPC's own refusals are no failed poll and never back off", func(t *testing.T) {
@@ -1211,7 +1223,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		require.Eventually(t, func() bool {
 			p.headAsk.mu.Lock()
 			defer p.headAsk.mu.Unlock()
-			return p.headAsk.last != nil && p.headAsk.last.next != nil
+			return p.headAsk.inflight != nil && p.headAsk.inflight.next != nil
 		}, 5*time.Second, time.Millisecond)
 		end(nil, false)
 		fork := <-forked

@@ -2135,3 +2135,63 @@ func TestChainTracker_ForkedVotes(t *testing.T) {
 		}
 	})
 }
+
+// rewindWatch records EvmRewindHeads calls from the tracker.
+type rewindWatch struct {
+	*servedChain
+	mu  sync.Mutex
+	got []map[string]int64
+}
+
+func (n *rewindWatch) EvmRewindHeads(votes map[string]int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.got = append(n.got, maps.Clone(votes))
+}
+
+func (n *rewindWatch) calls() []map[string]int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.got)
+}
+
+// A move whose publish panicked before swapping the view leaves pins ahead of
+// state; gateSend then publishes the move and delivers its signals (including
+// EvmRewindHeads) instead of dropping them.
+func TestChainTracker_GateSendPublishesPendingMoveSignals(t *testing.T) {
+	net := &rewindWatch{servedChain: newServedChain(t, "evm:pending-move-signals")}
+	c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+	voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+	require.Equal(t, uint64(10), c.state.Load().head().number)
+
+	// Commit a rewinding move to a shorter branch at 8 without running publish,
+	// as if publish panicked before swapping state.
+	var rewound bool
+	onTracker(c, func() {
+		old := c.pins[:8] // 1..8
+		h8 := mustParseHeader(t, testHeader(8, testHash("b", 8), hexHash(old[6].h.hash)))
+		n8 := &node{h: h8, parent: old[6]}
+		path := append(slices.Clone(old[:7]), n8)
+		c.votes["a"] = n8
+		c.voteAt["a"] = time.Now()
+		rewound = c.movePins(path)
+		require.True(t, rewound)
+		require.NotNil(t, c.pendingMove)
+		require.Equal(t, uint64(10), c.state.Load().head().number, "state not yet swapped")
+		c.gateSend()
+		require.Nil(t, c.pendingMove, "pendingMove cleared after gateSend publishes it")
+	})
+
+	require.Equal(t, uint64(8), c.state.Load().head().number, "gateSend published the committed pins")
+	calls := net.calls()
+	require.Len(t, calls, 1, "EvmRewindHeads delivered once by gateSend")
+	assert.Equal(t, map[string]int64{"a": 8}, calls[0])
+}
+
+func mustParseHeader(t *testing.T, raw json.RawMessage) *chainHeader {
+	t.Helper()
+	h, err := parseChainHeader(raw)
+	require.NoError(t, err)
+	return h
+}

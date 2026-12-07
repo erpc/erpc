@@ -275,29 +275,41 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	if params.target != nil && *params.target == 0 {
 		return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
 	}
-	resolved := make(map[string]uint64, 2)
-	for _, b := range [...]struct{ key, ref string }{{"fromBlock", fromRef}, {"toBlock", toRef}} {
-		switch b.ref {
-		case "earliest", "latest", "finalized", "safe":
-			continue
-		}
-		n, ok := parseQueryQuantity(b.ref)
-		if !ok {
-			return nil, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, b.key)
-		}
-		resolved[b.ref] = n
+	type queryBound struct {
+		tag string
+		num uint64
 	}
-	if fromRef == "latest" || toRef == "latest" {
+	parseBound := func(key, ref string) (queryBound, error) {
+		switch ref {
+		case "earliest", "latest", "finalized", "safe":
+			return queryBound{tag: ref}, nil
+		}
+		n, ok := parseQueryQuantity(ref)
+		if !ok {
+			return queryBound{}, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
+		}
+		return queryBound{num: n}, nil
+	}
+	fromB, err := parseBound("fromBlock", fromRef)
+	if err != nil {
+		return nil, err
+	}
+	toB, err := parseBound("toBlock", toRef)
+	if err != nil {
+		return nil, err
+	}
+	if fromB.tag == "finalized" || toB.tag == "finalized" {
+		qe.network.refreshFinalized(ctx, requestSelector(ctx))
+	}
+	if fromB.tag == "latest" || toB.tag == "latest" {
 		qe.network.readLatest(ctx)
 	}
 	h := common.EvmHeadOf(qe.network, ctx, nil)
-	// resolve is a bound's block: a number resolved above, else a tag.
-	resolve := func(ref string) (uint64, error) {
-		if n, ok := resolved[ref]; ok {
-			return n, nil
-		}
+	resolve := func(b queryBound) (uint64, error) {
 		var head int64
-		switch ref {
+		switch b.tag {
+		case "":
+			return b.num, nil
 		case "earliest":
 			return 0, nil
 		case "latest":
@@ -310,16 +322,15 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 			}
 		}
 		if head <= 0 {
-			return 0, queryRangeUnavailable("the network has no known %q block yet", ref)
+			return 0, queryRangeUnavailable("the network has no known %q block yet", b.tag)
 		}
-		resolved[ref] = uint64(head)
 		return uint64(head), nil
 	}
-	from, err := resolve(fromRef)
+	from, err := resolve(fromB)
 	if err != nil {
 		return nil, err
 	}
-	to, err := resolve(toRef)
+	to, err := resolve(toB)
 	if err != nil {
 		return nil, err
 	}
@@ -396,13 +407,7 @@ func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan,
 		lo, hi = p.to, p.from
 	}
 	if hi <= math.MaxInt64 {
-		sel := ""
-		if rq, _ := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); rq != nil {
-			if d := rq.Directives(); d != nil {
-				sel = d.UseUpstream
-			}
-		}
-		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, sel, int64(hi), true, nil)
+		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, requestSelector(ctx), int64(hi), true, nil)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
