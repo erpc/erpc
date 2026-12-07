@@ -499,3 +499,182 @@ func TestEvmRoutingMemory_PendingTagBackoff_Consensus(t *testing.T) {
 	send("latest")
 	assert.Greater(t, readerCalls.Load(), rBefore, "latest tag stays on reader under consensus")
 }
+
+func TestEvmRoutingMemory_PendingStreakWindowAndNonWinnerReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Streak decays after pendingStreakWindow so sporadic misses never latch.
+	origWin := pendingStreakWindow
+	pendingStreakWindow = 25 * time.Millisecond
+	t.Cleanup(func() { pendingStreakWindow = origWin })
+
+	var pb pendingTagBackoff
+	t0 := time.Now()
+	assert.False(t, pb.noteMissing("u1", "eth_getTransactionCount", t0))
+	assert.False(t, pb.noteMissing("u1", "eth_getTransactionCount", t0.Add(5*time.Millisecond)))
+	// Gap exceeds pendingStreakWindow: resets streak to 1 instead of latching at 3.
+	assert.False(t, pb.noteMissing("u1", "eth_getTransactionCount", t0.Add(40*time.Millisecond)))
+	assert.False(t, pb.isOff("u1", "eth_getTransactionCount", t0.Add(40*time.Millisecond)))
+
+	// 2. Under consensus, a non-winner participant answering pending resets its streak.
+	pendingStreakWindow = time.Minute
+	var flakeyMiss atomic.Bool
+	flakeyMiss.Store(true)
+	fastWinnerSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		return "0x9", nil
+	})
+	slowCapableSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if flakeyMiss.Load() {
+			return nil, &jsonRpcErr{Code: -32000, Message: "requested data is not available"}
+		}
+		time.Sleep(15 * time.Millisecond)
+		return "0x9", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id: "a-fast", Type: common.UpstreamTypeEvm, Endpoint: fastWinnerSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+		{
+			Id: "b-capable", Type: common.UpstreamTypeEvm, Endpoint: slowCapableSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+	failsafe := []*common.FailsafeConfig{{
+		MatchMethod: "eth_getTransactionCount",
+		Consensus: &common.ConsensusPolicyConfig{
+			MaxParticipants:         2,
+			AgreementThreshold:      1,
+			DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
+			LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+			PreferHighestValueFor:   map[string][]string{"eth_getTransactionCount": {"result"}},
+		},
+	}}
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+	sendPending := func() {
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0x0000000000000000000000000000000000000001","pending"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		resp.Release()
+	}
+
+	// 2 misses on b-capable (below threshold 3)
+	sendPending()
+	sendPending()
+	// 1 agreement as non-winner (slower than a-fast) resets b-capable's streak
+	flakeyMiss.Store(false)
+	sendPending()
+	time.Sleep(40 * time.Millisecond) // allow consensus analyzer slot for b-capable to finish
+	// 1 more miss must not latch
+	flakeyMiss.Store(true)
+	sendPending()
+	assert.False(t, network.pendingTagOff.isOff("b-capable", "eth_getTransactionCount", time.Now()),
+		"a non-winning consensus success must reset the pending streak")
+}
+
+type stubBlockCacheDAL struct {
+	hitResp func(req *common.NormalizedRequest) *common.NormalizedResponse
+}
+
+func (s *stubBlockCacheDAL) Set(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) error {
+	return nil
+}
+func (s *stubBlockCacheDAL) Get(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	return s.hitResp(req), nil
+}
+func (s *stubBlockCacheDAL) IsObjectNull() bool { return false }
+
+func TestEvmRoutingMemory_CacheHitAndMethodPinIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	oldHash := "0x" + strings.Repeat("55", 32)
+	unseenHash := "0x" + strings.Repeat("66", 32)
+
+	readerSrv, readerCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getCode" || method == "eth_call" {
+			return nil, &jsonRpcErr{Code: -32000, Message: "requested data is not available on this reader"}
+		}
+		return "0x1", nil
+	})
+	archiveSrv, archiveCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		return "0x1234", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id: "a-reader", Type: common.UpstreamTypeEvm, Endpoint: readerSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+				BlockAvailability: &common.EvmBlockAvailabilityConfig{
+					Lower: &common.EvmAvailabilityBoundConfig{ExactBlock: i64(1000)},
+				},
+			},
+		},
+		{
+			Id: "b-archive", Type: common.UpstreamTypeEvm, Endpoint: archiveSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+	network.cacheDal = &stubBlockCacheDAL{
+		hitResp: func(req *common.NormalizedRequest) *common.NormalizedResponse {
+			m, _ := req.Method()
+			if m != "eth_getBlockByHash" {
+				return nil
+			}
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(fmt.Sprintf(`{"number":"0x64","hash":"%s"}`, oldHash)), nil),
+			)
+		},
+	}
+
+	// Cache hit on eth_getBlockByHash populates blockHashes with zero upstream calls.
+	rBefore, aBefore := readerCalls.Load(), archiveCalls.Load()
+	blkReq := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["%s",false]}`, oldHash)))
+	blkReq.SetNetwork(network)
+	resp, err := network.Forward(ctx, blkReq)
+	require.NoError(t, err)
+	resp.Release()
+	assert.Equal(t, rBefore, readerCalls.Load())
+	assert.Equal(t, aBefore, archiveCalls.Load())
+	assert.Equal(t, int64(100), network.resolveBlockHashNumber(oldHash), "cache hit must populate blockHash index")
+
+	// Subsequent eth_call with oldHash skips bounded reader.
+	callReq := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`, oldHash)))
+	callReq.SetNetwork(network)
+	resp, err = network.Forward(ctx, callReq)
+	require.NoError(t, err)
+	assert.Equal(t, "b-archive", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, rBefore, readerCalls.Load(), "old blockHash learned from cache hit must skip bounded reader")
+
+	// Missing-hash memory is scoped per method and bypassed for explicit UseUpstream pin.
+	codeReq := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":3,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001",{"blockHash":"%s"}]}`, unseenHash)))
+	codeReq.SetNetwork(network)
+	resp, err = network.Forward(ctx, codeReq)
+	require.NoError(t, err)
+	resp.Release()
+	assert.True(t, network.blockHashes.isMissing("a-reader", "eth_getCode", unseenHash, time.Now()))
+	assert.False(t, network.blockHashes.isMissing("a-reader", "eth_call", unseenHash, time.Now()), "missing-hash cache must be method-scoped")
+
+	// Explicit UseUpstream pin bypasses learned missing-hash skip.
+	rBefore = readerCalls.Load()
+	pinnedCode := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":4,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001",{"blockHash":"%s"}]}`, unseenHash)))
+	pinnedCode.SetDirectives(&common.RequestDirectives{UseUpstream: "a-reader"})
+	pinnedCode.SetNetwork(network)
+	resp, err = network.Forward(ctx, pinnedCode)
+	require.Error(t, err)
+	if resp != nil {
+		resp.Release()
+	}
+	assert.Equal(t, rBefore+1, readerCalls.Load(), "explicit UseUpstream pin must bypass learned missing-hash skip")
+}

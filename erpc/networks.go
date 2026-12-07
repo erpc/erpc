@@ -3482,6 +3482,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					err = e
 				}
 				effectiveReq.MarkUpstreamCompleted(loopCtx, u, r, err)
+				if n.cfg.Architecture == common.ArchitectureEvm && err == nil && r != nil && !r.IsObjectNull(loopCtx) && !isEmptyNetworkResult(method, r) && evm.RequestBlockTag(loopCtx, effectiveReq) == "pending" {
+					n.pendingTagOff.noteSuccess(u.Id(), method)
+				}
 				readServed := false
 				readMissed := false
 				if read != nil {
@@ -4546,7 +4549,16 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 		ref, bn = n.extractRequestBlockRefAndNumber(ctx, req)
 	}
 	if bn <= 0 {
-		if len(ref) == 66 && n.blockHashes.isMissing(eu.Id(), ref, time.Now()) {
+		pinnedUpstream := req.Directives() != nil && req.Directives().UseUpstream != ""
+		if !pinnedUpstream && len(ref) == 66 && n.blockHashes.isMissing(eu.Id(), method, ref, time.Now()) {
+			if n.logger != nil {
+				n.logger.Debug().
+					Str("network", n.Label()).
+					Str("upstream", eu.Id()).
+					Str("method", method).
+					Str("blockHash", ref).
+					Msg("missing block hash cache: skipping bounded upstream")
+			}
 			latestBlock, finalizedBlock := n.upstreamHeads(eu)
 			return common.NewErrUpstreamBlockUnavailable(eu.Id(), 0, latestBlock, finalizedBlock), false
 		}
@@ -4608,8 +4620,9 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 // It returns nil ("no lane scoping → use the full-pool wildcard slot") when:
 //   - the network isn't EVM, or the method has a dedicated range-availability
 //     hook (eth_getLogs / trace_filter, gated by CheckBlockRangeAvailability),
-//   - the block number can't be resolved (e.g. eth_getBlockByHash carries a
-//     hash, not a number) — same fail-open as checkUpstreamBlockAvailability,
+//   - the block number can't be resolved (e.g. a by-hash request whose hash
+//     has not been seen by the tracker or passive block-hash index yet) — same
+//     fail-open as checkUpstreamBlockAvailability,
 //   - no upstream advertises any bound (a single implicit lane = everything), or
 //   - every upstream is eligible (the lane equals the full pool, so the caller
 //     reuses the wildcard slot instead of spawning an identical duplicate).

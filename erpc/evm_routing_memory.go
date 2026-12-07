@@ -22,8 +22,9 @@ const (
 	missingBlockHashGenCap = 4096
 
 	// pendingMissingThreshold is how many consecutive ErrEndpointMissingData
-	// answers on "pending" requests (while a sibling upstream succeeded) stop
-	// routing "pending" requests of that method to the upstream.
+	// answers on "pending" requests within pendingStreakWindow (while a sibling
+	// upstream succeeded) stop routing "pending" requests of that method to the
+	// upstream.
 	pendingMissingThreshold = 3
 )
 
@@ -31,6 +32,7 @@ const (
 var (
 	missingBlockHashTTL = 60 * time.Second
 	pendingTagOffFor    = 10 * time.Minute
+	pendingStreakWindow = 1 * time.Minute
 )
 
 // blockHashIndex remembers immutable (blockHash -> blockNumber) mappings seen
@@ -48,6 +50,7 @@ type blockHashIndex struct {
 
 type missingHashKey struct {
 	upstreamId string
+	method     string
 	hash       [32]byte
 }
 
@@ -90,12 +93,12 @@ func (idx *blockHashIndex) record(ref string, bn int64) {
 	idx.mu.Unlock()
 }
 
-func (idx *blockHashIndex) isMissing(upstreamId, ref string, now time.Time) bool {
+func (idx *blockHashIndex) isMissing(upstreamId, method, ref string, now time.Time) bool {
 	h, ok := parseBlockHash32(ref)
 	if !ok {
 		return false
 	}
-	k := missingHashKey{upstreamId: upstreamId, hash: h}
+	k := missingHashKey{upstreamId: upstreamId, method: method, hash: h}
 	idx.missMu.RLock()
 	until, found := idx.missCurr[k]
 	if !found {
@@ -105,12 +108,12 @@ func (idx *blockHashIndex) isMissing(upstreamId, ref string, now time.Time) bool
 	return found && now.Before(until)
 }
 
-func (idx *blockHashIndex) noteMissing(upstreamId, ref string, now time.Time) {
+func (idx *blockHashIndex) noteMissing(upstreamId, method, ref string, now time.Time) {
 	h, ok := parseBlockHash32(ref)
 	if !ok {
 		return
 	}
-	k := missingHashKey{upstreamId: upstreamId, hash: h}
+	k := missingHashKey{upstreamId: upstreamId, method: method, hash: h}
 	until := now.Add(missingBlockHashTTL)
 	idx.missMu.Lock()
 	if idx.missCurr == nil {
@@ -129,13 +132,18 @@ func (idx *blockHashIndex) noteMissing(upstreamId, ref string, now time.Time) {
 // pendingTagOffFor before re-probing. Zero value is ready for use.
 type pendingTagBackoff struct {
 	mu     sync.RWMutex
-	streak map[pendingKey]int
+	streak map[pendingKey]pendingStreak
 	off    map[pendingKey]time.Time
 }
 
 type pendingKey struct {
 	upstreamId string
 	method     string
+}
+
+type pendingStreak struct {
+	count int
+	last  time.Time
 }
 
 func (p *pendingTagBackoff) isOff(upstreamId, method string, now time.Time) bool {
@@ -160,21 +168,30 @@ func (p *pendingTagBackoff) noteSuccess(upstreamId, method string) {
 	p.mu.Unlock()
 }
 
-func (p *pendingTagBackoff) noteMissing(upstreamId, method string, now time.Time) {
+func (p *pendingTagBackoff) noteMissing(upstreamId, method string, now time.Time) (latched bool) {
 	k := pendingKey{upstreamId: upstreamId, method: method}
 	p.mu.Lock()
 	if p.streak == nil {
-		p.streak = make(map[pendingKey]int)
+		p.streak = make(map[pendingKey]pendingStreak)
 	}
-	p.streak[k]++
-	if p.streak[k] >= pendingMissingThreshold {
+	st := p.streak[k]
+	if st.count > 0 && now.Sub(st.last) > pendingStreakWindow {
+		st.count = 0
+	}
+	st.count++
+	st.last = now
+	if st.count >= pendingMissingThreshold {
 		delete(p.streak, k)
 		if p.off == nil {
 			p.off = make(map[pendingKey]time.Time)
 		}
 		p.off[k] = now.Add(pendingTagOffFor)
+		latched = true
+	} else {
+		p.streak[k] = st
 	}
 	p.mu.Unlock()
+	return latched
 }
 
 // parseBlockHash32 parses a 66-char "0x..." hex block hash into a 32-byte
@@ -313,7 +330,14 @@ func (n *Network) recordEvmRoutingFeedback(ctx context.Context, req *common.Norm
 	}
 	now := time.Now()
 	if evm.RequestBlockTag(ctx, req) == "pending" {
-		n.pendingTagOff.noteMissing(u.Id(), method, now)
+		if n.pendingTagOff.noteMissing(u.Id(), method, now) && n.logger != nil {
+			n.logger.Debug().
+				Str("network", n.Label()).
+				Str("upstream", u.Id()).
+				Str("method", method).
+				Dur("for", pendingTagOffFor).
+				Msg("pending tag backoff: skipping upstream for pending requests")
+		}
 		return
 	}
 	if targetBlock <= 0 {
@@ -322,7 +346,7 @@ func (n *Network) recordEvmRoutingFeedback(ctx context.Context, req *common.Norm
 			if minBound != math.MinInt64 || maxBound != math.MaxInt64 {
 				ref, _ := n.extractRequestBlockRefAndNumber(ctx, req)
 				if len(ref) == 66 {
-					n.blockHashes.noteMissing(u.Id(), ref, now)
+					n.blockHashes.noteMissing(u.Id(), method, ref, now)
 				}
 			}
 		}
