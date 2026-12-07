@@ -1190,11 +1190,14 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		if f.fork {
 			kind = HeaderForkPolled
 		}
-		if e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
+		passed := e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv)
+		if passed {
 			header = b.header
 		}
+		// A header intake refused (a cordon, another chain, a failed
+		// check) is no report of the upstream's head.
 		counter := e.latestBlockShared.GetValue()
-		if counter >= b.number {
+		if passed && counter >= b.number {
 			e.tracker.SetLatestBlockNumber(e.upstream, b.number, b.timestamp)
 		}
 		e.logger.Debug().
