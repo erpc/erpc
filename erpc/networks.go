@@ -309,9 +309,8 @@ func (n *Network) publishFinalized(computed int64) {
 // seen to change — the advance-age watchdog's clock — and holds the regression
 // guard's last corroborated pick (see guardServedTipRegression).
 //
-// The first observed value does NOT count as a change (there is nothing to
-// compare against): the anchor stays unset until the process witnesses the
-// value actually move.
+// The first observed value starts the clock too: a process started on a
+// halted chain sees one value only, and its age must grow from that sight.
 //
 // IN-PROCESS ONLY, by design: nothing here is persisted or shared between
 // pods. A persisted anchor plus a strict clamp is exactly what produces the
@@ -372,8 +371,8 @@ func servedTipClock() time.Time {
 }
 
 // observe records v as the latest served value, stamping the anchor when the
-// value changed since the last observation. moved: this caller saw v replace
-// another value, the first one included.
+// value differs from the last observation, the first one included. moved:
+// this caller saw v replace another value, the first one included.
 //
 // LOAD FIRST: the served tip is read several times per request and is the same
 // value on almost every one of them, so the steady state must be a shared READ
@@ -384,15 +383,16 @@ func (a *servedTipAnchor) observe(v int64) (moved bool) {
 	if a.seenValue.Load() == v {
 		return false
 	}
-	old := a.seenValue.Swap(v)
-	if old != v && old != 0 {
-		a.changedAtMs.Store(time.Now().UnixMilli())
+	if a.seenValue.Swap(v) == v {
+		return false
 	}
-	return old != v
+	a.changedAtMs.Store(time.Now().UnixMilli())
+	return true
 }
 
-// age returns time since the last observed value change, or -1 when no change
-// has been observed yet (the advance-age gauge is skipped on -1).
+// age returns time since this process first saw a value or last saw it
+// change, or -1 before its first value (the advance-age gauge is skipped on
+// -1).
 func (a *servedTipAnchor) age() time.Duration {
 	if ms := a.changedAtMs.Load(); ms > 0 {
 		return time.Since(time.UnixMilli(ms))
@@ -2493,15 +2493,19 @@ type laneGauges struct {
 }
 
 type servedTipGauges struct {
-	block, lag, advanceAge prometheus.Gauge
+	block, lag prometheus.Gauge
+	// advanceAge is bound at its lane's first value: a series bound before
+	// would export 0, a tip that just moved. Set under the lane's mu.
+	advanceAge prometheus.Gauge
+	labels     [4]string
 }
 
 func (n *Network) bindLaneGauges(lane string) *laneGauges {
 	axis := func(axis string) servedTipGauges {
 		return servedTipGauges{
-			block:      telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			lag:        telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			advanceAge: telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			block:  telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			lag:    telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			labels: [4]string{n.projectId, n.Label(), lane, axis},
 		}
 	}
 	return &laneGauges{latest: axis("latest"), finalized: axis("finalized")}
@@ -2519,9 +2523,12 @@ func (g *servedTipGauges) observe(tip, freshest int64, advanceAge time.Duration)
 		// counter (…_regression_total).
 		g.lag.Set(float64(max(freshest-tip, 0)))
 	}
-	// Universal stuck-tip signal: seconds since this process last saw the
-	// served value change. Skipped until a first change is observed.
+	// Universal stuck-tip signal: seconds since this process first saw the
+	// served value or last saw it change. No series before a first value.
 	if advanceAge >= 0 {
+		if g.advanceAge == nil {
+			g.advanceAge = telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(g.labels[:]...)
+		}
 		g.advanceAge.Set(advanceAge.Seconds())
 	}
 }
