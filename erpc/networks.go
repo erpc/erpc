@@ -144,6 +144,13 @@ type Network struct {
 	// upstreams lack trace_block asks debug_traceBlockByNumber directly.
 	queryTraceSource atomic.Int32
 
+	// blockHashes caches immutable (blockHash -> blockNumber) mappings seen
+	// on responses/cache hits plus short-lived per-upstream missing-hash
+	// memory for bounded upstreams; pendingTagOff backs off upstreams that
+	// repeatedly return missing-data on "pending" requests.
+	blockHashes   blockHashIndex
+	pendingTagOff pendingTagBackoff
+
 	// chainTracker is the network-wide tracker; intake feeds it from the
 	// sources, which the reconciler sets; taps read it and are the demand.
 	// mempool holds the pending transactions intake admits. All nil on
@@ -3012,6 +3019,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			}
 			if n.cfg.Architecture == common.ArchitectureEvm {
 				n.byHashAboveLatest(ctx, req, resp)
+				n.noteBlockHash(ctx, req, resp)
 			}
 			if mlx != nil {
 				mlx.Close(ctx, resp, err)
@@ -3117,6 +3125,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			}
 		}
 	}
+
+	// Drop upstreams backed off for "pending" on this method when at least
+	// one alternative remains, so both failover and consensus avoid wasting
+	// attempts on stateless readers without a transaction pool.
+	upsList = n.filterPendingSupported(ctx, req, method, upsList)
 
 	// Set upstreams on the request. Candidates are the post-selection list;
 	// the registry snapshot is kept separately so the consensus-policy
@@ -3811,6 +3824,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						fallbacks = append(fallbacks, fb)
 					}
 				}
+				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
 				if len(fallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
 					// Keep bestResp: if every fallback fails, the routed
 					// upstreams' empty answer is still the result.
@@ -3962,6 +3976,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// A by-hash answer above Latest goes out as it came, uncached: its hash
 	// may be provisional (spec §6.4 by-hash answer).
 	uncached := n.cfg.Architecture == common.ArchitectureEvm && n.byHashAboveLatest(ctx, req, resp)
+	if n.cfg.Architecture == common.ArchitectureEvm {
+		n.noteBlockHash(ctx, req, resp)
+	}
 	if resp != nil {
 		// Under a customPolicy selector the store is shared across grades and
 		// with no-consensus routes on the same network (keys omit policy/auth).
@@ -4000,6 +4017,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// If response is not empty, but at least one upstream responded empty we track in a metric.
 		// Derived from ErrorsByUpstream entries with ErrEndpointMissingData code.
 		winner := resp.Upstream()
+		if n.cfg.Architecture == common.ArchitectureEvm && winner != nil && evm.RequestBlockTag(ctx, req) == "pending" {
+			n.pendingTagOff.noteSuccess(winner.Id(), method)
+		}
 		req.ErrorsByUpstream.Range(func(key, value any) bool {
 			// The winner's own earlier empty answer was a retry that later succeeded.
 			if key == winner {
@@ -4008,6 +4028,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			upstreamErr, ok := value.(error)
 			if !ok || !common.HasErrorCode(upstreamErr, common.ErrCodeEndpointMissingData) {
 				return true
+			}
+			if u, ok := key.(common.Upstream); ok {
+				if !targetResolved {
+					targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+				}
+				n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
 			}
 			// SVM history sweep uses MissingData to continue a sweep after an
 			// incomplete 200 — not evidence this upstream disagreed with the winner.
@@ -4513,19 +4539,17 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 	// (defensive: handles paths that bypass json_rpc.go's normalization, and
 	// methods whose params haven't been pre-cached yet).
 	var bn int64
+	var ref string
 	if _, height, pinned := evm.PinLatestTag(ctx, n, u, req); pinned {
 		bn = height
-	} else if v := req.EvmBlockNumber(); v != nil {
-		if n64, ok := v.(int64); ok {
-			bn = n64
-		}
+	} else {
+		ref, bn = n.extractRequestBlockRefAndNumber(ctx, req)
 	}
 	if bn <= 0 {
-		if _, x, ebn := evm.ExtractBlockReferenceFromRequest(ctx, req); ebn == nil && x > 0 {
-			bn = x
+		if len(ref) == 66 && n.blockHashes.isMissing(eu.Id(), ref, time.Now()) {
+			latestBlock, finalizedBlock := n.upstreamHeads(eu)
+			return common.NewErrUpstreamBlockUnavailable(eu.Id(), 0, latestBlock, finalizedBlock), false
 		}
-	}
-	if bn <= 0 {
 		// If still unknown, skip gating (fail-open)
 		return nil, false
 	}
@@ -4601,18 +4625,8 @@ func (n *Network) eligibleUpstreamIDsForBoundary(ctx context.Context, method str
 		return nil
 	}
 	// Resolve the request's block number (cached at normalization, with a
-	// defensive extraction fallback) — mirrors checkUpstreamBlockAvailability.
-	var bn int64
-	if v := req.EvmBlockNumber(); v != nil {
-		if n64, ok := v.(int64); ok {
-			bn = n64
-		}
-	}
-	if bn <= 0 {
-		if _, x, ebn := evm.ExtractBlockReferenceFromRequest(ctx, req); ebn == nil && x > 0 {
-			bn = x
-		}
-	}
+	// defensive extraction and blockHash-index fallback) — mirrors checkUpstreamBlockAvailability.
+	_, bn := n.extractRequestBlockRefAndNumber(ctx, req)
 	if bn <= 0 {
 		return nil
 	}
@@ -5387,8 +5401,7 @@ func (n *Network) routingBlockNumber(ctx context.Context, req *common.Normalized
 	case x > 0:
 		return x
 	case len(ref) == 66:
-		bn, _ := n.chainTracker.HeldNumber(ref)
-		return bn
+		return n.resolveBlockHashNumber(ref)
 	case ref == "latest":
 		if h := n.requestHead(ctx, req); h.Firm > 0 && h.Latest > h.Firm && evm.TagBlockNumber(ctx, req) == h.Latest {
 			return h.Latest

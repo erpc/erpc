@@ -1,0 +1,501 @@
+package erpc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/data"
+	"github.com/erpc/erpc/health"
+	"github.com/erpc/erpc/thirdparty"
+	"github.com/erpc/erpc/upstream"
+	"github.com/erpc/erpc/util"
+	"github.com/rs/zerolog/log"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newEvmRoutingTestNetwork(
+	t *testing.T,
+	ctx context.Context,
+	upCfgs []*common.UpstreamConfig,
+	failsafe []*common.FailsafeConfig,
+) *Network {
+	t.Helper()
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+	mt := health.NewTracker(&log.Logger, "prjA", 2*time.Second)
+	vr := thirdparty.NewVendorsRegistry()
+	pr, err := thirdparty.NewProvidersRegistry(&log.Logger, vr, nil, nil)
+	require.NoError(t, err)
+
+	sharedStateCfg := &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{
+				MaxItems:     100_000,
+				MaxTotalSize: "64MB",
+			},
+		},
+		LockMaxWait:     common.Duration(200 * time.Millisecond),
+		UpdateMaxWait:   common.Duration(200 * time.Millisecond),
+		FallbackTimeout: common.Duration(3 * time.Second),
+		LockTtl:         common.Duration(4 * time.Second),
+	}
+	require.NoError(t, sharedStateCfg.SetDefaults("test"))
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, sharedStateCfg)
+	require.NoError(t, err)
+
+	upr := upstream.NewUpstreamsRegistry(ctx, &log.Logger, "prjA", upCfgs, ssr, rlr, vr, pr, nil, mt, nil)
+	upr.Bootstrap(ctx)
+
+	ntwCfg := &common.NetworkConfig{
+		Architecture: common.ArchitectureEvm,
+		Evm: &common.EvmNetworkConfig{
+			ChainId: 8453,
+		},
+		Failsafe: failsafe,
+	}
+	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	require.NoError(t, err)
+	stopAtEnd(t, network)
+	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(8453)))
+	require.NoError(t, network.Bootstrap(ctx))
+	network.PinUpstreamOrderForTest()
+	return network
+}
+
+func startFakeEvmServer(t *testing.T, handler func(method string, params []json.RawMessage) (any, *jsonRpcErr)) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any               `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "eth_chainId":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "0x2105"})
+			return
+		case "eth_syncing":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": false})
+			return
+		case "eth_blockNumber":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "0x500"})
+			return
+		case "eth_getBlockByNumber":
+			if len(req.Params) > 0 {
+				var tag string
+				if json.Unmarshal(req.Params[0], &tag) == nil && (tag == "latest" || tag == "finalized") {
+					num := "0x500"
+					if tag == "finalized" {
+						num = "0x400"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0", "id": req.ID,
+						"result": map[string]any{"number": num, "hash": "0x" + strings.Repeat("aa", 32)},
+					})
+					return
+				}
+			}
+		}
+		calls.Add(1)
+		res, rpcErr := handler(req.Method, req.Params)
+		if rpcErr != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rpcErr})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+type jsonRpcErr struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func TestEvmRoutingMemory_BlockHashAvailabilityAndRecentPreserved(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	oldHash := "0x" + strings.Repeat("11", 32)
+	recentHash := "0x" + strings.Repeat("22", 32)
+	unseenHash := "0x" + strings.Repeat("33", 32)
+
+	origMissingTTL := missingBlockHashTTL
+	missingBlockHashTTL = 30 * time.Millisecond
+	t.Cleanup(func() { missingBlockHashTTL = origMissingTTL })
+
+	readerSrv, readerCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		switch method {
+		case "eth_getBlockByNumber":
+			return map[string]any{"number": "0x44c", "hash": recentHash}, nil
+		case "eth_call":
+			if strings.Contains(string(params[1]), unseenHash) {
+				return nil, &jsonRpcErr{Code: -32000, Message: "requested data is not available on this reader: unknown_hash"}
+			}
+			return "0x0000000000000000000000000000000000000000000000000000000000000001", nil
+		}
+		return nil, &jsonRpcErr{Code: -32000, Message: "missing"}
+	})
+	archiveSrv, archiveCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		switch method {
+		case "eth_getBlockByNumber":
+			return map[string]any{"number": "0x64", "hash": oldHash}, nil
+		case "eth_call":
+			return "0x0000000000000000000000000000000000000000000000000000000000000002", nil
+		}
+		return nil, &jsonRpcErr{Code: -32000, Message: "missing"}
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:       "a-reader",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: readerSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+				BlockAvailability: &common.EvmBlockAvailabilityConfig{
+					Lower: &common.EvmAvailabilityBoundConfig{ExactBlock: i64(1000)},
+				},
+			},
+		},
+		{
+			Id:       "b-archive",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: archiveSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+			},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+
+	// 1. Learn oldHash -> 100 (0x64) passively from eth_getBlockByNumber served by b-archive.
+	blkOldReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x64",false]}`))
+	blkOldReq.SetNetwork(network)
+	resp, err := network.Forward(ctx, blkOldReq)
+	require.NoError(t, err)
+	resp.Release()
+	assert.Equal(t, int64(100), network.resolveBlockHashNumber(oldHash))
+	assert.Equal(t, int64(100), network.resolveBlockHashNumber(strings.ToUpper(oldHash)))
+
+	// 2. Learn recentHash -> 1100 (0x44c) passively from eth_getBlockByNumber served by a-reader.
+	blkRecentReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x44c",false]}`))
+	blkRecentReq.SetNetwork(network)
+	resp, err = network.Forward(ctx, blkRecentReq)
+	require.NoError(t, err)
+	resp.Release()
+	assert.Equal(t, int64(1100), network.resolveBlockHashNumber(recentHash))
+
+	// 3. eth_call with EIP-1898 {"blockHash": oldHash} must skip bounded a-reader with 0 calls.
+	rBefore, aBefore := readerCalls.Load(), archiveCalls.Load()
+	oldCall := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`,
+		oldHash)))
+	oldCall.SetNetwork(network)
+	assert.Equal(t, []string{"b-archive"}, network.eligibleUpstreamIDsForBoundary(ctx, "eth_call", oldCall))
+	resp, err = network.Forward(ctx, oldCall)
+	require.NoError(t, err)
+	assert.Equal(t, "b-archive", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, rBefore, readerCalls.Load(), "old blockHash below lower bound must not hit a-reader")
+	assert.Equal(t, aBefore+1, archiveCalls.Load())
+
+	// 4. eth_call with EIP-1898 {"blockHash": recentHash} must still route to a-reader.
+	rBefore, aBefore = readerCalls.Load(), archiveCalls.Load()
+	recentCall := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`,
+		recentHash)))
+	recentCall.SetNetwork(network)
+	assert.Nil(t, network.eligibleUpstreamIDsForBoundary(ctx, "eth_call", recentCall), "both upstreams eligible -> wildcard lane")
+	resp, err = network.Forward(ctx, recentCall)
+	require.NoError(t, err)
+	assert.Equal(t, "a-reader", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, rBefore+1, readerCalls.Load(), "recent blockHash within lower bound stays on a-reader")
+	assert.Equal(t, aBefore, archiveCalls.Load())
+
+	// 5. Cold-pod unseen blockHash: first call bounces once off bounded a-reader and succeeds on b-archive;
+	// second call skips a-reader until missingBlockHashTTL expires.
+	rBefore, aBefore = readerCalls.Load(), archiveCalls.Load()
+	unseenCall1 := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":5,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`,
+		unseenHash)))
+	unseenCall1.SetNetwork(network)
+	resp, err = network.Forward(ctx, unseenCall1)
+	require.NoError(t, err)
+	assert.Equal(t, "b-archive", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, rBefore+1, readerCalls.Load())
+	assert.Equal(t, aBefore+1, archiveCalls.Load())
+
+	unseenCall2 := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`,
+		unseenHash)))
+	unseenCall2.SetNetwork(network)
+	resp, err = network.Forward(ctx, unseenCall2)
+	require.NoError(t, err)
+	assert.Equal(t, "b-archive", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, rBefore+1, readerCalls.Load(), "repeated unseen blockHash must skip bounded a-reader during TTL")
+	assert.Equal(t, aBefore+2, archiveCalls.Load())
+
+	time.Sleep(missingBlockHashTTL + 10*time.Millisecond)
+	unseenCall3 := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":7,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},{"blockHash":"%s"}]}`,
+		unseenHash)))
+	unseenCall3.SetNetwork(network)
+	resp, err = network.Forward(ctx, unseenCall3)
+	require.NoError(t, err)
+	resp.Release()
+	assert.Equal(t, rBefore+2, readerCalls.Load(), "expired missing-hash memory retries a-reader")
+}
+
+func TestEvmRoutingMemory_PendingTagBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origOff := pendingTagOffFor
+	pendingTagOffFor = 40 * time.Millisecond
+	t.Cleanup(func() { pendingTagOffFor = origOff })
+
+	var readerPendingSupported atomic.Bool
+	readerSrv, readerCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getTransactionCount" && len(params) >= 2 && strings.Contains(string(params[1]), `"pending"`) {
+			if !readerPendingSupported.Load() {
+				return nil, &jsonRpcErr{Code: -32000, Message: "requested data is not available on this reader: a pending nonce needs a transaction pool"}
+			}
+			return "0x9", nil
+		}
+		return "0x7", nil
+	})
+	fullSrv, fullCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getTransactionCount" && len(params) >= 2 && strings.Contains(string(params[1]), `"pending"`) {
+			return "0x9", nil
+		}
+		return "0x7", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:       "a-reader",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: readerSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+			},
+		},
+		{
+			Id:       "b-fullnode",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: fullSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+			},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+
+	sendTxCount := func(tag string, useUpstream string) (*common.NormalizedResponse, error) {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0x0000000000000000000000000000000000000001","%s"]}`,
+			tag)))
+		if useUpstream != "" {
+			req.SetDirectives(&common.RequestDirectives{UseUpstream: useUpstream})
+		}
+		req.SetNetwork(network)
+		return network.Forward(ctx, req)
+	}
+
+	// First pendingMissingThreshold requests bounce off a-reader and succeed on b-fullnode, latching backoff.
+	for i := 0; i < pendingMissingThreshold; i++ {
+		resp, err := sendTxCount("pending", "")
+		require.NoError(t, err)
+		assert.Equal(t, "b-fullnode", resp.UpstreamId())
+		resp.Release()
+	}
+	assert.Equal(t, int64(pendingMissingThreshold), readerCalls.Load())
+	assert.Equal(t, int64(pendingMissingThreshold), fullCalls.Load())
+
+	// Subsequent pending requests skip a-reader completely.
+	for i := 0; i < 4; i++ {
+		resp, err := sendTxCount("pending", "")
+		require.NoError(t, err)
+		assert.Equal(t, "b-fullnode", resp.UpstreamId())
+		resp.Release()
+	}
+	assert.Equal(t, int64(pendingMissingThreshold), readerCalls.Load(), "backed-off a-reader receives 0 pending requests")
+	assert.Equal(t, int64(pendingMissingThreshold+4), fullCalls.Load())
+
+	// Latest requests on the same method still route to a-reader normally.
+	resp, err := sendTxCount("latest", "")
+	require.NoError(t, err)
+	assert.Equal(t, "a-reader", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, int64(pendingMissingThreshold+1), readerCalls.Load(), "latest tag stays on a-reader")
+
+	// Explicit UseUpstream pin still reaches a-reader even while backed off.
+	resp, err = sendTxCount("pending", "a-reader")
+	require.Error(t, err)
+	if resp != nil {
+		resp.Release()
+	}
+	assert.Equal(t, int64(pendingMissingThreshold+2), readerCalls.Load(), "explicit UseUpstream pin is never dropped")
+
+	// After expiry, if a-reader starts serving pending, backoff clears and a-reader keeps serving it.
+	time.Sleep(pendingTagOffFor + 10*time.Millisecond)
+	readerPendingSupported.Store(true)
+	resp, err = sendTxCount("pending", "")
+	require.NoError(t, err)
+	assert.Equal(t, "a-reader", resp.UpstreamId())
+	resp.Release()
+	assert.False(t, network.pendingTagOff.isOff("a-reader", "eth_getTransactionCount", time.Now()))
+}
+
+func TestEvmRoutingMemory_BlockHashIndexUnit(t *testing.T) {
+	var idx blockHashIndex
+	h := "0x" + strings.Repeat("ab", 32)
+	assert.Equal(t, int64(0), idx.lookup("not-a-hash"))
+	assert.Equal(t, int64(0), idx.lookup(h))
+
+	idx.record(h, 42)
+	assert.Equal(t, int64(42), idx.lookup(h))
+	assert.Equal(t, int64(42), idx.lookup("0X"+strings.Repeat("AB", 32)))
+
+	// Fail-open when all upstreams are backed off for pending.
+	n := &Network{cfg: &common.NetworkConfig{Architecture: common.ArchitectureEvm}}
+	u1 := common.NewFakeUpstream("u1")
+	u2 := common.NewFakeUpstream("u2")
+	now := time.Now()
+	for i := 0; i < pendingMissingThreshold; i++ {
+		n.pendingTagOff.noteMissing("u1", "eth_getTransactionCount", now)
+		n.pendingTagOff.noteMissing("u2", "eth_getTransactionCount", now)
+	}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0x1","pending"]}`))
+	ups := []common.Upstream{u1, u2}
+	assert.Equal(t, ups, n.filterPendingSupported(context.Background(), req, "eth_getTransactionCount", ups),
+		"must fail open when every candidate upstream is backed off")
+
+	// Passive learning from eth_getTransactionReceipt and eth_getBlockReceipts responses (including cache hits).
+	txHash := "0x" + strings.Repeat("cc", 32)
+	receiptReq := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["%s"]}`, txHash)))
+	receiptReq.SetNetwork(n)
+	rcptHash := "0x" + strings.Repeat("dd", 32)
+	receiptResp := common.NewNormalizedResponse().WithRequest(receiptReq).WithJsonRpcResponse(
+		common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(fmt.Sprintf(`{"blockNumber":"0x12c","blockHash":"%s"}`, rcptHash)), nil),
+	)
+	n.noteBlockHash(context.Background(), receiptReq, receiptResp)
+	assert.Equal(t, int64(300), n.resolveBlockHashNumber(rcptHash))
+
+	blkRcptsReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockReceipts","params":["0x190"]}`))
+	blkRcptsReq.SetNetwork(n)
+	blkRcptsHash := "0x" + strings.Repeat("ee", 32)
+	blkRcptsResp := common.NewNormalizedResponse().WithRequest(blkRcptsReq).WithJsonRpcResponse(
+		common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(fmt.Sprintf(`[{"blockNumber":"0x190","blockHash":"%s"}]`, blkRcptsHash)), nil),
+	)
+	n.noteBlockHash(context.Background(), blkRcptsReq, blkRcptsResp)
+	assert.Equal(t, int64(400), n.resolveBlockHashNumber(blkRcptsHash))
+}
+
+func TestEvmRoutingMemory_PendingTagBackoff_Consensus(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origOff := pendingTagOffFor
+	pendingTagOffFor = time.Minute
+	t.Cleanup(func() { pendingTagOffFor = origOff })
+
+	readerSrv, readerCalls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getTransactionCount" && len(params) >= 2 && strings.Contains(string(params[1]), `"pending"`) {
+			return nil, &jsonRpcErr{Code: -32000, Message: "requested data is not available on this reader: a pending nonce needs a transaction pool"}
+		}
+		return "0x7", nil
+	})
+	full1Srv, full1Calls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		time.Sleep(15 * time.Millisecond)
+		return "0x9", nil
+	})
+	full2Srv, full2Calls := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		time.Sleep(15 * time.Millisecond)
+		return "0x9", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id: "a-reader", Type: common.UpstreamTypeEvm, Endpoint: readerSrv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+		{
+			Id: "b-full1", Type: common.UpstreamTypeEvm, Endpoint: full1Srv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+		{
+			Id: "c-full2", Type: common.UpstreamTypeEvm, Endpoint: full2Srv.URL,
+			Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+	failsafe := []*common.FailsafeConfig{{
+		MatchMethod: "eth_getTransactionCount",
+		Consensus: &common.ConsensusPolicyConfig{
+			MaxParticipants:         2,
+			AgreementThreshold:      1,
+			DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
+			LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+			PreferHighestValueFor:   map[string][]string{"eth_getTransactionCount": {"result"}},
+		},
+	}}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+
+	send := func(tag string) {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0x0000000000000000000000000000000000000001","%s"]}`, tag)))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		resp.Release()
+	}
+
+	// Latch backoff under consensus(1, 2).
+	for i := 0; i < pendingMissingThreshold; i++ {
+		send("pending")
+	}
+	require.Equal(t, int64(pendingMissingThreshold), readerCalls.Load())
+	assert.True(t, network.pendingTagOff.isOff("a-reader", "eth_getTransactionCount", time.Now()))
+
+	// After latching, pending skips a-reader and fills both consensus slots with b-full1 + c-full2.
+	rBefore := readerCalls.Load()
+	f1Before, f2Before := full1Calls.Load(), full2Calls.Load()
+	for i := 0; i < 3; i++ {
+		send("pending")
+	}
+	assert.Equal(t, rBefore, readerCalls.Load(), "consensus pending requests must skip backed-off reader")
+	assert.Greater(t, full1Calls.Load(), f1Before)
+	assert.Greater(t, full2Calls.Load(), f2Before, "consensus fills the freed slot with the next mempool-capable upstream")
+
+	// Latest still uses a-reader.
+	send("latest")
+	assert.Greater(t, readerCalls.Load(), rBefore, "latest tag stays on reader under consensus")
+}
