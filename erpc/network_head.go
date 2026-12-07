@@ -47,8 +47,8 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // of req gets that value, so retries, hedges, the cache key and
 // interpolation all see the same Latest. A request naming the finalized
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
-// Finality). A read of latest
-// (evm.ReadsLatest) is the block clock's demand (§6.8); the first after W
+// Finality). A read of latest (evm.ReadsLatest), one naming the finalized
+// tag too, is the block clock's demand (§6.8); the first after W
 // without demand waits for the view to reach the idle edge's fetch,
 // before the cache: a cache hit is pinned to that Head too. A head number
 // never waits. A network-wide client request's
@@ -68,7 +68,8 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 	s := n.requestScope(ctx, req)
 	if evm.NamesFinalizedTag(ctx, req) {
 		n.refreshFinalized(ctx, s.sel)
-	} else if reads, number := evm.ReadsLatest(ctx, n, req); reads {
+	}
+	if reads, number := evm.ReadsLatest(ctx, n, req); reads {
 		if t := n.laneTracker(s.sel); t != nil {
 			t.LatestRead(ctx, number)
 		}
