@@ -161,6 +161,7 @@ type ChainTracker struct {
 	pins      []*node      // root..head, parentHash-linked
 	maxHeld   *chainHeader
 	wakeAt    time.Time
+	lateTick  bool // the last rearm armed a passed deadline (rearm)
 	wake      *time.Timer
 	// clock is the lane's block clock (spec §6.8): it fetches the next
 	// block's head when no push brings it.

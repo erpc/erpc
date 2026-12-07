@@ -842,7 +842,10 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // then the next fire is its hedge. An idle edge whose fetch is out or due
 // fires at once and not as a rung; once answered, the clock runs as usual
 // while the edge waits for the view. A target a by-hash answer proved
-// takes its probe at once (proveTarget).
+// takes its probe at once (proveTarget). With demand, a run that set no
+// next fire looks again a block later, at most W: with every voter
+// backing off it lays none, and nothing else woke the tracker until the
+// next poll's vote, 30 s by default.
 func (t *ChainTracker) runClock() {
 	c := &t.clock
 	defer t.publishCredit()
@@ -869,6 +872,11 @@ func (t *ChainTracker) runClock() {
 		c.scheduled, c.planned, c.ladder, c.rungs, c.votes, c.held = false, false, false, nil, nil, nil
 		return
 	}
+	defer func() {
+		if c.nextAt.IsZero() {
+			c.nextAt = now.Add(min(bt, t.W()))
+		}
+	}()
 	var cands []clockCandidate
 	if target := c.top() + 1; target != c.target {
 		cands = t.clockCandidates()
