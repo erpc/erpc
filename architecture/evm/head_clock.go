@@ -1065,9 +1065,13 @@ func (c *headClock) arrivalSlot(bt time.Duration) (time.Duration, bool) {
 // sight it at sk, aim after the target's slot timestamp: the due turns as
 // rungs a step (delta, max(2 RTT, bt/40)) apart, the voter likeliest to
 // hold it first (byScore) last, as the probe; with no turn due, that
-// voter's one probe. When every fire answers below the target, retries
-// follow a step apart, at most a block's worth of turns of them, within a
-// quarter block after sk (addTail), then at the lane's turn rate.
+// voter's one probe. The rungs go by send time: each is sent its voter's
+// round trip before its sight, so a later rung to a voter further away
+// may go before an earlier one, and climb, which fires from the first,
+// held it until the earlier one's time.
+// When every fire answers below the target, retries follow a step apart,
+// at most a block's worth of turns of them, within a quarter block after
+// sk (addTail), then at the lane's turn rate.
 func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk time.Time) {
 	c := &t.clock
 	c.arrival, c.ladder, c.sk, c.slotAt, c.predicted = true, true, sk, sk, sk
@@ -1093,6 +1097,7 @@ func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk 
 		c.rungs = append(c.rungs, r)
 		cand.poller.ClockTurn(r.at)
 	}
+	slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
 }
 
 // cachedProbe lays a cache-fed lane's fire for the target, predicted at
