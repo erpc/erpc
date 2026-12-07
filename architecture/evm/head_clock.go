@@ -115,7 +115,8 @@ type headClock struct {
 	predicted             time.Time
 	nextAt, lastFire      time.Time
 	// scheduled: target's last rung was not sent when a sight brought
-	// target, which the next run counts as skipped_push.
+	// target, which the next run counts as skipped_push; a held or ahead
+	// fetch that took the rungs' place sent the target's fetch.
 	scheduled bool
 	skips     int
 	ups       map[string]*clockVoter
@@ -312,10 +313,11 @@ func (c *headClock) reset() {
 // up 32 when it did and the block's evidence was taken by the first tail
 // rung's send (byFirstTail), and not at all when a later fetch, poll or
 // push brought it: a late proposal, a missed slot or a halt says nothing
-// of the arrival spread; nor when a proof's probe took the ladder's place
-// (proveTarget), which fired off its rungs. A time bound of half a block
-// after the predicted sight left out most early last rungs on a 0.25 s
-// chain, whose first tail answers a gap and a round trip after S_k:
+// of the arrival spread; nor when a proof's probe or held fetch took the
+// ladder's place (proveTarget), which fired off its rungs. A time bound
+// of half a block after the predicted sight left out most early last
+// rungs on a 0.25 s chain, whose first tail answers a gap and a round
+// trip after S_k:
 // P20-flash, 8.5% of the blocks' probes early, 1.053 head fetches per
 // block. A sight a block or more after its predicted sight comes that
 // many slots later: the slots between were missed. bt is the sampled
@@ -341,8 +343,10 @@ func (c *headClock) saw(number uint64, at, from time.Time, via HeaderKind, bt ti
 		if c.scheduled {
 			c.skips++
 		}
-		// A shared early fetch sent before S_k answered leaves S_k unrun.
-		if c.ladder && c.provedFor != c.target && (c.aheadFor != c.target || c.kEarly) {
+		// A shared early fetch or a proof's held fetch sent before S_k
+		// answered leaves S_k unrun; sent after S_k answered early, it took
+		// the tail's place. A proof's probe takes the whole ladder's.
+		if c.ladder && c.provedFor != c.target && (c.kEarly || c.aheadFor != c.target && c.heldFor != c.target) {
 			switch {
 			case c.arrival && from.After(c.slotAt.Add(bt/4)):
 			case c.arrival && c.kEarly:
@@ -1791,6 +1795,20 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 		return id != "" && slices.ContainsFunc(cands, func(cand clockCandidate) bool { return cand.id == id })
 	}
 	free := func(id string) bool { return candidate(id) && !c.busy(id) }
+	if c.pushFed() && c.pushCached {
+		// The cache's poll brings the block, so a proof replaces nothing,
+		// with a held fetch neither (§6.8): the planned turn's probe
+		// keeps the time its offset corrects, and goes now only when its
+		// voter proved the block, which it then holds. Sent at a turn's
+		// held wait after a vendor's receipt proved the block, 16-21% of
+		// probes answered early, and the offset, which a proof's probe
+		// leaves, never corrected them (P21-avax-late).
+		if len(c.rungs) == 1 && c.rungs[0].turn && c.rungs[0].id == c.provenBy && free(c.provenBy) {
+			c.rungs[0].at, c.provedFor = now, c.target
+		}
+		c.proven, c.provenBy, c.provenHeld = 0, "", false
+		return
+	}
 	// A held fetch that failed or found no block leaves the proof to the
 	// head probe below: else the block waited for the tail, an explicit
 	// debounce's hour away.
@@ -1803,23 +1821,10 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 				}
 			}
 			c.votes = slices.DeleteFunc(append(c.votes, turns...), func(id string) bool { return id == c.provenBy })
-			c.rungs, c.heldFor = nil, c.target
+			c.rungs, c.heldFor, c.scheduled = nil, c.target, false
 			c.keep(f)
 			return
 		}
-	}
-	if c.pushFed() && c.pushCached {
-		// The cache's poll brings the block; the planned turn's probe
-		// keeps the time its offset corrects, and goes now only when its
-		// voter proved the block, which it then holds. Sent at a turn's
-		// held wait after a vendor's receipt proved the block, 16-21% of
-		// probes answered early, and the offset, which a proof's probe
-		// leaves, never corrected them (P21-avax-late).
-		if len(c.rungs) == 1 && c.rungs[0].turn && c.rungs[0].id == c.provenBy && free(c.provenBy) {
-			c.rungs[0].at, c.provedFor = now, c.target
-		}
-		c.proven, c.provenBy, c.provenHeld = 0, "", false
-		return
 	}
 	var rungTurns []string
 	for _, rr := range c.rungs {
@@ -1950,7 +1955,7 @@ func (t *ChainTracker) aheadProbe(cands []clockCandidate, now time.Time, bt time
 		}
 	}
 	c.votes = slices.DeleteFunc(append(c.votes, turns...), func(v string) bool { return v == id })
-	c.rungs, c.aheadFor, c.sk = nil, c.target, now
+	c.rungs, c.aheadFor, c.sk, c.scheduled = nil, c.target, now, false
 	c.keep(f)
 	return time.Time{}
 }
