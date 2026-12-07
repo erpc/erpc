@@ -1,7 +1,6 @@
 package erpc
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,9 +95,6 @@ type Network struct {
 	// finalizedStepTo is the highest finalized any voter reported, and
 	// finalizedStepAt (unix ns) when it last rose (finalizedStep).
 	finalizedStepTo, finalizedStepAt atomic.Int64
-	// finalizedRTT is, per upstream id, its finalized polls' round trip
-	// average in ns (*atomic.Int64): a due step polls the fastest first.
-	finalizedRTT sync.Map
 
 	// servedTipLanes holds lazily-materialized per-group lanes for
 	// use-upstream selectors that carve out a real sub-group (e.g.
@@ -1130,29 +1126,27 @@ func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel str
 // moves in steps, and any voter may see a step first: a voter's finality
 // depth is its own, and a replica may trail the nodes. A due step (step >
 // 0, dueFinalizedStep) polls as many of the voters below it as Finalized,
-// the q-th highest vote, lacks to reach it, fastest first, at once: one
-// round trip. Otherwise each refresh polls slots voters, those whose
-// finalized reports are oldest, at their poll cadence: successive
-// refreshes walk the voters. A voter finalized above every one reported
-// before, by any poll, starts a step: for W after, as many of the voters
-// still below it as Finalized lacks to reach it poll once since the step
-// began, fastest first, at once on the refresh that saw it too, so
-// Finalized follows within a round trip; a voter that has not reached the
-// step leaves the next one to the next refresh. Every voter with no
-// finalized number yet polls at its cadence, so a cold instance gets its
-// first ballot, or gives a tagless voter's tag up, as soon as it would
-// with every voter polled. Each poller joins a poll in flight, and has
-// none once its finalized tag is given up.
+// the q-th highest vote, lacks to reach it, in selection order, at once:
+// one round trip. Otherwise each refresh polls slots voters, those whose
+// finalized reports are oldest (ties in selection order), at their poll
+// cadence: successive refreshes walk the voters. A voter finalized above
+// every one reported before, by any poll, starts a step: for W after, as
+// many of the voters still below it as Finalized lacks to reach it poll
+// once since the step began, in selection order, at once on the refresh
+// that saw it too, so Finalized follows within a round trip while
+// respecting the selection policy; a voter that has not reached the step
+// leaves the next one to the next refresh. Every voter with no finalized
+// number yet polls at its cadence, so a cold instance gets its first
+// ballot, or gives a tagless voter's tag up, as soon as it would with
+// every voter polled. Each poller joins a poll in flight, and has none
+// once its finalized tag is given up.
 func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q common.ServedTipQuorum, w time.Duration, slots int, step int64) {
 	ctx, cancel := context.WithTimeout(ctx, w)
 	defer cancel()
 	var moved atomic.Bool
-	refresh := func(u common.Upstream, sp common.EvmStatePoller, maxAge time.Duration) (fetched bool) {
-		before, sent := sp.FinalizedBlock(), time.Now()
+	refresh := func(sp common.EvmStatePoller, maxAge time.Duration) (fetched bool) {
+		before := sp.FinalizedBlock()
 		fetched = sp.RefreshFinalized(ctx, maxAge)
-		if fetched {
-			n.finalizedRoundTrip(u.Id(), time.Since(sent))
-		}
 		if sp.FinalizedBlock() != before {
 			moved.Store(true)
 		}
@@ -1175,16 +1169,13 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 			}
 			return true
 		})
-		slices.SortFunc(below, func(a, b voter) int {
-			return cmp.Compare(n.finalizedRoundTripOf(a.u.Id()), n.finalizedRoundTripOf(b.u.Id()))
-		})
-		// Each slot polls the fastest voter left until one polls: a voter
-		// with no finalized poll (its tag given up) takes no slot.
+		// Each slot polls the next voter in selection order until one polls:
+		// a voter with no finalized poll (its tag given up) takes no slot.
 		var next atomic.Int32
 		for range max(0, min(lacks, len(below))) {
 			wg.Go(func() {
 				for i := int(next.Add(1)) - 1; i < len(below); i = int(next.Add(1)) - 1 {
-					if refresh(below[i].u, below[i].sp, time.Since(at)) {
+					if refresh(below[i].sp, time.Since(at)) {
 						return
 					}
 				}
@@ -1210,17 +1201,17 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 		if sp := u.(common.EvmUpstream).EvmStatePoller(); sp.FinalizedBlock() > 0 {
 			byAge = append(byAge, voter{u, sp})
 		} else {
-			wg.Go(func() { refresh(u, sp, 0) })
+			wg.Go(func() { refresh(sp, 0) })
 		}
 		return true
 	})
-	slices.SortFunc(byAge, func(a, b voter) int { return a.sp.FinalizedReportAt().Compare(b.sp.FinalizedReportAt()) })
+	slices.SortStableFunc(byAge, func(a, b voter) int { return a.sp.FinalizedReportAt().Compare(b.sp.FinalizedReportAt()) })
 	var next atomic.Int32
 	var polls sync.WaitGroup
 	for range min(slots, len(byAge)) {
 		polls.Go(func() {
 			for i := int(next.Add(1)) - 1; i < len(byAge); i = int(next.Add(1)) - 1 {
-				if refresh(byAge[i].u, byAge[i].sp, 0) {
+				if refresh(byAge[i].sp, 0) {
 					return
 				}
 			}
@@ -1236,26 +1227,6 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 	if l := n.laneFor(sel); moved.Load() && l != nil {
 		n.refreshLaneRecovered(l)
 	}
-}
-
-// finalizedRoundTrip records d, a finalized poll of upstream id, in its
-// round trip average (finalizedRoundTripOf).
-func (n *Network) finalizedRoundTrip(id string, d time.Duration) {
-	v, _ := n.finalizedRTT.LoadOrStore(id, new(atomic.Int64))
-	rtt := v.(*atomic.Int64)
-	if old := rtt.Load(); old > 0 {
-		d = (3*time.Duration(old) + d) / 4
-	}
-	rtt.Store(int64(d))
-}
-
-// finalizedRoundTripOf is upstream id's finalized poll round trip, a
-// moving average; 0 before its first, so an unmeasured voter goes first.
-func (n *Network) finalizedRoundTripOf(id string) time.Duration {
-	if v, ok := n.finalizedRTT.Load(id); ok {
-		return time.Duration(v.(*atomic.Int64).Load())
-	}
-	return 0
 }
 
 // finalizedStep is the finality step under way: the highest finalized a
@@ -2707,38 +2678,28 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // eligible: for bn, the block the client named (routingBlockNumber, read
 // before a tag is pinned to the Head, or the Head itself in the thin
 // region), upstreams that may hold it (mayHold: known to, or in the thin
-// region most likely to, thinHolds) first. A read of the Head's own block,
-// numbered or by a head tag (readsHeadTag; a miss of the cache seed at a fresh Head), takes
-// those by their measured round trip (byRoundTrip): any holder serves it,
-// so the fastest serves it soonest. With tag, a client read of latest sent
-// as the tag (bn its Head's Latest), only an upstream whose evidence shows
-// it behind bn goes last (tagHolds): its answer is its own head, served
-// once the view takes it. Then failover tiers, then voters with a stale
-// hash vote, and voters on a minority fork last. An eth_call that names
-// more gas than some upstreams give puts those after all others
-// (gasShortLast).
+// region most likely to, thinHolds) first, preserving selection order
+// within each half. With tag, a client read of latest sent as the tag
+// (bn its Head's Latest), only an upstream whose evidence shows it behind
+// bn goes last (tagHolds): its answer is its own head, served once the
+// view takes it. Preserving selection order among holders honors cost,
+// tier, and stickiness policies while still moving lagging upstreams
+// behind holders; a default fastest-first policy already ranks the fastest
+// holder first. Then failover tiers, then voters with a stale hash vote,
+// and voters on a minority fork last. An eth_call that names more gas than
+// some upstreams give puts those after all others (gasShortLast).
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
-	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && (bn > 0 || evm.ReadsBlock(method)) {
+	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && bn > 0 {
 		head := n.requestHead(ctx, req)
-		headBlock := head.Latest > 0 && (bn == head.Latest || bn == 0 && evm.ReadsBlock(method) && readsHeadTag(ctx, req, head.Latest))
 		var holds func(common.Upstream) bool
-		front, back := upsList, []common.Upstream(nil)
-		if bn > 0 {
-			if tag {
-				holds = n.tagHolds(req, bn)
-			} else {
-				holds = n.thinHolds(req, head, bn)
-			}
-			front, back = n.splitHolders(upsList, bn, creditCap(head), holds)
+		if tag {
+			holds = n.tagHolds(req, bn)
+		} else {
+			holds = n.thinHolds(req, head, bn)
 		}
-		if headBlock {
-			front = slices.Clone(front)
-			n.byRoundTrip(front)
-		}
+		front, back := n.splitHolders(upsList, bn, creditCap(head), holds)
 		upsList = append(front, back...)
-		if bn > 0 {
-			upsList = n.preferTipLeaderForNearTipGetBlock(upsList, method, bn, head.Leader, head.Latest, holds)
-		}
+		upsList = n.preferTipLeaderForNearTipGetBlock(upsList, method, bn, head.Leader, head.Latest, holds)
 	}
 
 	// Failover tiering: try default-tier upstreams before fallback-tier ones,
@@ -2749,54 +2710,12 @@ func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedReq
 	return gasShortLast(ctx, req, n.lateLast(upsList))
 }
 
-// readsHeadTag reports whether req's block tag reads the newest head
-// (latestHead): "latest" interpolated to it, or "pending", sent as is and
-// served from it. "finalized", "safe" and "earliest" read an older block,
-// which keeps the policy's order: by round trip a fast upstream that hung
-// finalized reads 2-3 s took them from a policy's first upstream at 30 ms.
-func readsHeadTag(ctx context.Context, req *common.NormalizedRequest, latestHead int64) bool {
-	switch evm.RequestBlockTag(ctx, req) {
-	case "latest":
-		return evm.TagBlockNumber(ctx, req) == latestHead
-	case "pending":
-		return true
-	}
-	return false
-}
-
 // headFamilyMethod is the method whose answers time an upstream's round
-// trip for byRoundTrip: the clock's fetches and the client reads of a
+// trip for aboveLatestBound: the clock's fetches and the client reads of a
 // block at or near the head both send it, so every upstream that serves
 // either has a sample, and its small fixed answer times the link, not
 // the work.
 const headFamilyMethod = "eth_getBlockByNumber"
-
-// byRoundTrip sorts ups in place by the median latency of their
-// headFamilyMethod answers the metrics tracker keeps, fastest first;
-// upstreams with no sample go after the others, and equals keep their
-// order. Only answers with a block count (the tracker leaves out errors
-// and empty answers), so a fast refusal never makes an upstream fastest.
-func (n *Network) byRoundTrip(ups []common.Upstream) {
-	if n.metricsTracker == nil {
-		return
-	}
-	type timed struct {
-		u common.Upstream
-		d time.Duration
-	}
-	by := make([]timed, len(ups))
-	for i, u := range ups {
-		d := n.metricsTracker.GetUpstreamMethodMetrics(u, headFamilyMethod, common.DataFinalityStateAll).ResponseQuantiles.GetQuantile(0.5)
-		if d <= 0 {
-			d = time.Duration(math.MaxInt64)
-		}
-		by[i] = timed{u, d}
-	}
-	slices.SortStableFunc(by, func(a, b timed) int { return cmp.Compare(a.d, b.d) })
-	for i, t := range by {
-		ups[i] = t.u
-	}
-}
 
 // thinHolds is, for bn in head's thin region (Firm < bn ≤ Latest), which
 // upstreams most likely hold bn although none of their evidence shows it
@@ -3056,7 +2975,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 	// A read of latest sent as the tag reaches the Head's block when its
 	// upstream's head does: upstreams whose evidence shows them behind go
-	// last, the rest by round trip (spec §6.4 client read).
+	// last, the rest in selection order (spec §6.4 client read).
 	if tagReads {
 		namedBlock = n.requestHead(ctx, req).Latest
 	}
@@ -3171,7 +3090,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// A block the view pins waits for its likeliest holder instead
 		// (spec §6.4 held): its first attempt goes there. A read of
 		// latest sent as the tag waits for none: any upstream answers its
-		// own head, the fastest first (spec §6.4 client read).
+		// own head, in selection order (spec §6.4 client read).
 		if v := evm.HeadRefusalOf(ctx, req); v != nil && v.Held && !tagReads {
 			if ups := req.SelectableUpstreams(); len(ups) > 0 {
 				req.SetUpstreams(n.awaitHolder(ctx, req, ups, v.Block, false))
