@@ -650,6 +650,41 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		assert.Equal(t, "4", h.Get("X-ERPC-Credits-Total"))
 		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
 	})
+
+	t.Run("a bound at latest is the lane's read of latest on both transports", func(t *testing.T) {
+		// An absent toBlock means latest (spec §7 family 4), and a read of
+		// latest is the block clock's demand (§6.8), whatever the range then
+		// resolves to; a numbered range is none.
+		shim := &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}
+		for _, transport := range []string{"json", "grpc"} {
+			nw := setupQueryTestNetwork(t, ctx, shim, nil)
+			tr := nw.laneTracker("")
+			require.NotNil(t, tr)
+			_, code := queryJson(t, ctx, nw, "eth_queryBlocks", `[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]`)
+			require.Zero(t, code)
+			require.False(t, tr.ClockRuns(), "%s: a numbered range reads no latest", transport)
+			if transport == "json" {
+				queryJson(t, ctx, nw, "eth_queryBlocks", `[{"fromBlock":"0x64","fields":{"blocks":["number"]}}]`)
+			} else {
+				client, gctx := queryGrpc(t, ctx, nw)
+				// gRPC hands newPlan the request unchecked: a bad bound or
+				// target is answered before any read of latest.
+				zero := uint32(0)
+				for _, bad := range []*bdsevm.QueryBlocksRequest{
+					{FromBlock: util.StringPtr("not-hex")},
+					{FromBlock: util.StringPtr("0x64"), Target: &zero},
+				} {
+					stream, err := client.QueryBlocks(gctx, bad)
+					_, code := grpcPages(t, stream, err)
+					require.Equal(t, codes.InvalidArgument, code, "%v", bad)
+				}
+				require.False(t, tr.ClockRuns(), "grpc: invalid params read no latest")
+				stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64")})
+				grpcPages(t, stream, err)
+			}
+			assert.True(t, tr.ClockRuns(), "%s: an absent toBlock reads latest", transport)
+		}
+	})
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
