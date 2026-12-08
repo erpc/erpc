@@ -3008,3 +3008,389 @@ func TestResultPresence_NonConsensusBroadcastSweepSkipsMalformedAck(t *testing.T
 		assert.Nil(t, resp)
 	})
 }
+
+// TestResultPresence_SkipConsensusFinalizedEmptyDoesNotRetry verifies that a
+// finalized read carrying X-ERPC-Skip-Consensus: true uses the non-consensus
+// retry/sweep fast path: a finalized empty sweep returns after a single sweep
+// without sleeping for a second empty-result retry, while a mixed null+503
+// sweep still recovers via the retryable peer error.
+func TestResultPresence_SkipConsensusFinalizedEmptyDoesNotRetry(t *testing.T) {
+	t.Run("FinalizedEmptySingleSweepWithSkipConsensus", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int32
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber") && strings.Contains(util.SafeReadBody(r), "0x10")
+			}).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber") && strings.Contains(util.SafeReadBody(r), "0x10")
+			}).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u2Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+		require.NoError(t, err)
+		reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+			Id: "skip_consensus_finalized_empty",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				DirectiveDefaults: &common.DirectiveDefaultsConfig{
+					RetryEmpty: util.BoolPtr(true),
+				},
+				Failsafe: []*common.FailsafeConfig{{
+					Consensus: &common.ConsensusPolicyConfig{
+						MaxParticipants:    2,
+						AgreementThreshold: 2,
+					},
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts:      3,
+						Delay:            common.Duration(10 * time.Millisecond),
+						EmptyResultDelay: common.Duration(500 * time.Millisecond),
+					},
+				}},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{
+					Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+				{
+					Id: "rpc2", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc2.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+			},
+		}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+		require.NoError(t, err)
+		reg.Bootstrap(ctx)
+		prj, err := reg.GetProject("skip_consensus_finalized_empty")
+		require.NoError(t, err)
+		nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+		require.NoError(t, err)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+			require.Eventually(t, func() bool {
+				return u.EvmStatePoller().FinalizedBlock() > 0x10
+			}, 3*time.Second, 10*time.Millisecond)
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true, SkipConsensus: true})
+
+		start := time.Now()
+		resp, err := nw.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, int32(1), u1Calls.Load(), "finalized skip-consensus empty read must not run a second sweep on rpc1")
+		assert.Equal(t, int32(1), u2Calls.Load(), "finalized skip-consensus empty read must not run a second sweep on rpc2")
+		assert.Less(t, elapsed, 400*time.Millisecond, "must not sleep EmptyResultDelay for finalized skip-consensus empty sweep")
+	})
+}
+
+// TestResultPresence_PointObjectScalarPlaceholderSweepsToValidObject verifies
+// that a scalar placeholder such as "0x" returned for a strict object-returning
+// lookup (eth_getTransactionByBlockNumberAndIndex) classifies as ResultAbsent
+// and continues sweeping until another upstream returns the transaction object.
+func TestResultPresence_PointObjectScalarPlaceholderSweepsToValidObject(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var u1Calls, u2Calls atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getTransactionByBlockNumberAndIndex")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { u1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x"})
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getTransactionByBlockNumberAndIndex")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { u2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]interface{}{"hash": "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890", "blockNumber": "0x10"},
+		})
+
+	nw := setupTestNetworkWithRetryConfig(t, ctx, &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}, nil)
+	nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByBlockNumberAndIndex","params":["0x10","0x0"]}`))
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Equal(t, int32(1), u1Calls.Load())
+	assert.Equal(t, int32(1), u2Calls.Load())
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	hash, perr := jrr.PeekStringByPath(ctx, "hash")
+	require.NoError(t, perr)
+	assert.Equal(t, "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890", hash)
+}
+
+// TestResultPresence_SharedConnectorMixedEmptyPolicies verifies that when one
+// shared cache connector has BOTH an `empty: only` policy (first) and an
+// `empty: ignore` policy (second), reads evaluate all eligible matching policies
+// for that connector so both present and absent cached entries hit cleanly.
+func TestResultPresence_SharedConnectorMixedEmptyPolicies(t *testing.T) {
+	t.Run("EvmSharedConnectorOnlyThenIgnore", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{
+				Id:     "shared-mem",
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 10_000, MaxTotalSize: "10MB"},
+			}},
+			Policies: []*common.CachePolicyConfig{
+				{
+					Network:   "*",
+					Method:    "*",
+					Finality:  common.DataFinalityStateFinalized,
+					Empty:     common.CacheEmptyBehaviorOnly,
+					TTL:       common.FixedDuration(5 * time.Minute),
+					Connector: "shared-mem",
+				},
+				{
+					Network:   "*",
+					Method:    "*",
+					Finality:  common.DataFinalityStateFinalized,
+					Empty:     common.CacheEmptyBehaviorIgnore,
+					TTL:       common.FixedDuration(5 * time.Minute),
+					Connector: "shared-mem",
+				},
+			},
+		}
+		require.NoError(t, cfg.SetDefaults())
+		cache, err := evm.NewEvmJsonRpcCache(ctx, &log.Logger, cfg)
+		require.NoError(t, err)
+
+		// 1. Write a present block response (admitted by policy 2: empty=ignore).
+		evmNet := &fakeEvmFinalityNetwork{finality: common.DataFinalityStateFinalized}
+		reqPresent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+		reqPresent.SetNetwork(evmNet)
+		respPresent := common.NewNormalizedResponse().WithRequest(reqPresent).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{"number":"0x10","hash":"0x1111111111111111111111111111111111111111111111111111111111111111"}`), nil),
+		)
+		require.NoError(t, cache.Set(ctx, reqPresent, respPresent))
+
+		// 2. Write an absent null response (admitted by policy 1: empty=only).
+		reqAbsent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x11",false]}`))
+		reqAbsent.SetNetwork(evmNet)
+		respAbsent := common.NewNormalizedResponse().WithRequest(reqAbsent).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`null`), nil),
+		)
+		require.NoError(t, cache.Set(ctx, reqAbsent, respAbsent))
+
+		// Both must hit cleanly despite policy 1 being empty=only and policy 2 being empty=ignore.
+		require.Eventually(t, func() bool {
+			got, gerr := cache.Get(ctx, reqPresent)
+			return gerr == nil && got != nil && got.ResultPresence(ctx) == common.ResultPresent
+		}, 2*time.Second, 10*time.Millisecond, "present entry written by policy 2 (empty: ignore) must hit when policy 1 (empty: only) precedes it on the same connector")
+
+		require.Eventually(t, func() bool {
+			got, gerr := cache.Get(ctx, reqAbsent)
+			return gerr == nil && got != nil && got.ResultPresence(ctx) == common.ResultAbsent
+		}, 2*time.Second, 10*time.Millisecond, "absent entry written by policy 1 (empty: only) must hit on the shared connector")
+	})
+
+	t.Run("SvmSharedConnectorOnlyThenIgnore", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{
+				Id:     "shared-svm-mem",
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 10_000, MaxTotalSize: "10MB"},
+			}},
+			Policies: []*common.CachePolicyConfig{
+				{
+					Network:   "*",
+					Method:    "*",
+					Finality:  common.DataFinalityStateFinalized,
+					Empty:     common.CacheEmptyBehaviorOnly,
+					TTL:       common.FixedDuration(5 * time.Minute),
+					Connector: "shared-svm-mem",
+				},
+				{
+					Network:   "*",
+					Method:    "*",
+					Finality:  common.DataFinalityStateFinalized,
+					Empty:     common.CacheEmptyBehaviorIgnore,
+					TTL:       common.FixedDuration(5 * time.Minute),
+					Connector: "shared-svm-mem",
+				},
+			},
+		}
+		require.NoError(t, cfg.SetDefaults())
+		cache, err := svm.NewSvmJsonRpcCache(ctx, &log.Logger, cfg)
+		require.NoError(t, err)
+
+		svmNet := &fakeSvmRootedNetwork{rootedSlot: 1000}
+		reqPresent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlockTime","params":[100]}`))
+		reqPresent.SetNetwork(svmNet)
+		respPresent := common.NewNormalizedResponse().WithRequest(reqPresent).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`1700000100`), nil),
+		)
+		require.NoError(t, cache.Set(ctx, reqPresent, respPresent))
+
+		reqAbsent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"getBlockTime","params":[101]}`))
+		reqAbsent.SetNetwork(svmNet)
+		respAbsent := common.NewNormalizedResponse().WithRequest(reqAbsent).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`null`), nil),
+		)
+		require.NoError(t, cache.Set(ctx, reqAbsent, respAbsent))
+
+		require.Eventually(t, func() bool {
+			got, gerr := cache.Get(ctx, reqPresent)
+			return gerr == nil && got != nil && got.ResultPresence(ctx) == common.ResultPresent
+		}, 2*time.Second, 10*time.Millisecond, "SVM present entry must hit when empty:only precedes empty:ignore on shared connector")
+
+		require.Eventually(t, func() bool {
+			got, gerr := cache.Get(ctx, reqAbsent)
+			return gerr == nil && got != nil && got.ResultPresence(ctx) == common.ResultAbsent
+		}, 2*time.Second, 10*time.Millisecond, "SVM absent entry must hit on shared connector")
+	})
+}
+
+// TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError verifies
+// that connection-scoped stateful filter methods (eth_uninstallFilter,
+// eth_getFilterChanges) configured as stateful in network method defaults are
+// never selected for shadow replay, even after a dispatched primary error.
+func TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var shadowCalls atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_uninstallFilter") || strings.Contains(b, "eth_getFilterChanges")
+		}).
+		Reply(503).
+		BodyString("primary backend timeout")
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_uninstallFilter") || strings.Contains(b, "eth_getFilterChanges")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { shadowCalls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": true})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	rate := 1.0
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_stateful_guard",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "primary1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+			},
+			{
+				Id:       "shadow1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				Shadow:   &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_stateful_guard")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		method string
+		body   string
+	}{
+		{"eth_uninstallFilter", `{"jsonrpc":"2.0","id":1,"method":"eth_uninstallFilter","params":["0x1"]}`},
+		{"eth_getFilterChanges", `{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["0x1"]}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			assert.Empty(t, prj.shadowTargets(nw, tc.method, nw.ShadowUpstreams()),
+				"%s is stateful and must never be targeted for shadow mirroring", tc.method)
+
+			req := common.NewNormalizedRequest([]byte(tc.body))
+			_, fwdErr := prj.Forward(ctx, nw.Id(), req)
+			require.Error(t, fwdErr)
+			time.Sleep(50 * time.Millisecond)
+			assert.Equal(t, int32(0), shadowCalls.Load(),
+				"stateful method %s must not be mirrored to shadow upstream on primary error", tc.method)
+		})
+	}
+}

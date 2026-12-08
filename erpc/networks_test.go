@@ -5977,10 +5977,11 @@ func TestNetwork_Forward(t *testing.T) {
 
 		var requestBytes = []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x1273c18"]}`)
 
+		const rpc1TxHash = "0x64d340d2470d2ed0ec979b72d79af9cd09fc4eb2b89ae98728d5fb07fd89baf9"
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Reply(200).
-			JSON([]byte(`{"result":{"hash":"0x64d340d2470d2ed0ec979b72d79af9cd09fc4eb2b89ae98728d5fb07fd89baf9","fromHost":"rpc1"}}`)).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + rpc1TxHash + `"}`)).
 			Delay(2000 * time.Millisecond)
 
 		log.Logger.Info().Msgf("Mocks registered: %d", len(gock.Pending()))
@@ -6116,9 +6117,11 @@ func TestNetwork_Forward(t *testing.T) {
 			t.Fatalf("Expected result, got nil")
 		}
 
-		fromHost, err := jrr.PeekStringByPath(context.TODO(), "fromHost")
-		if err != nil || fromHost != "rpc1" {
-			t.Errorf("Expected fromHost to be %v, got %v", "rpc1", fromHost)
+		if got := strings.Trim(jrr.GetResultString(), `"`); got != rpc1TxHash {
+			t.Errorf("Expected tx hash %v, got %v", rpc1TxHash, got)
+		}
+		if resp.UpstreamId() != "rpc1" {
+			t.Errorf("Expected upstream rpc1, got %v", resp.UpstreamId())
 		}
 	})
 

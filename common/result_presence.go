@@ -182,6 +182,48 @@ func IsTxLookupMethod(method string) bool {
 	}
 }
 
+// IsStrictObjectMethod reports whether method's documented non-null JSON-RPC
+// result is strictly a non-empty JSON object (`{...}`), so any non-object
+// value (including scalar placeholders like `"0x"`, `"0x0"`, `""`, `0`,
+// `false`, or `[]`) indicates absence rather than a present entity.
+func IsStrictObjectMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "eth_gettransactionbyhash",
+		"eth_gettransactionreceipt",
+		"eth_gettransactionbyblockhashandindex",
+		"eth_gettransactionbyblocknumberandindex",
+		"eth_getunclebyblockhashandindex",
+		"eth_getunclebyblocknumberandindex",
+		"gettransaction",
+		"getconfirmedtransaction":
+		return true
+	default:
+		return false
+	}
+}
+
+// isScalarEmptyPlaceholder reports whether trimmed JSON bytes b are a scalar
+// empty/zero placeholder (`"0x"`, `"0x0"`, `"0x00...0"`, `0`, or `false`).
+// Valid for scalar-returning methods, but treated as absence on point-object
+// lookups (excluding numeric point methods like getBlockTime).
+func isScalarEmptyPlaceholder(b []byte) bool {
+	if len(b) == 1 && b[0] == '0' {
+		return true
+	}
+	if len(b) == 5 && b[0] == 'f' && b[1] == 'a' && b[2] == 'l' && b[3] == 's' && b[4] == 'e' {
+		return true
+	}
+	if len(b) >= 4 && b[0] == '"' && b[len(b)-1] == '"' && b[1] == '0' && (b[2] == 'x' || b[2] == 'X') {
+		for i := 3; i < len(b)-1; i++ {
+			if b[i] != '0' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // IsPointObjectMethod reports whether method fetches a single entity object
 // (block, transaction, receipt, trace) where null or "{}" means absence.
 func IsPointObjectMethod(method string) bool {
@@ -233,6 +275,15 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 		if IsValidTxBroadcastAck(method, b) {
 			return ResultPresent
 		}
+		return ResultAbsent
+	}
+	if IsStrictObjectMethod(method) {
+		if b[0] != '{' || b[len(b)-1] != '}' || len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
+			return ResultAbsent
+		}
+		return ResultPresent
+	}
+	if IsPointObjectMethod(method) && !strings.EqualFold(method, "getblocktime") && isScalarEmptyPlaceholder(b) {
 		return ResultAbsent
 	}
 	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {

@@ -66,8 +66,14 @@ func TestClassifyResultBytes_Semantics(t *testing.T) {
 		{"getTransactionReceipt_empty_arr", "eth_getTransactionReceipt", `[]`, ResultAbsent},
 		{"getTransactionReceipt_null", "eth_getTransactionReceipt", `null`, ResultAbsent},
 		{"getTransactionByHash_null", "eth_getTransactionByHash", `null`, ResultAbsent},
+		{"getTransactionByBlockNumberAndIndex_scalar_0x", "eth_getTransactionByBlockNumberAndIndex", `"0x"`, ResultAbsent},
+		{"getTransactionByBlockNumberAndIndex_scalar_0x0", "eth_getTransactionByBlockNumberAndIndex", `"0x0"`, ResultAbsent},
+		{"getTransactionByBlockNumberAndIndex_valid_obj", "eth_getTransactionByBlockNumberAndIndex", `{"hash":"0xabc"}`, ResultPresent},
+		{"getBlockByNumber_scalar_0x", "eth_getBlockByNumber", `"0x"`, ResultAbsent},
 		{"svm_getTransaction_null", "getTransaction", `null`, ResultAbsent},
 		{"svm_getBlock_null", "getBlock", `null`, ResultAbsent},
+		{"svm_getBlockTime_timestamp", "getBlockTime", `1700000000`, ResultPresent},
+		{"svm_getBlockTime_zero", "getBlockTime", `0`, ResultPresent},
 
 		// Transaction broadcast methods require a protocol-valid tx hash or 64-byte base58 signature.
 		{"eth_sendRawTransaction_valid_hash", "eth_sendRawTransaction", `"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`, ResultPresent},

@@ -510,7 +510,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	resp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1"]}`,
 		`"0x64"`, "")
-	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 
 	shadowCmpAwait(t, "shadowcmp-skip-control", method, beforeControl, shadowCmpOutcome{identical: 1})
 	assert.Equal(t, 1, controlHits.count(), "control shadow is sent the request once")

@@ -140,11 +140,15 @@ func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
 	if !e.HasConsensus() || e.consensus == nil {
 		return false
 	}
-	if rds := req.Directives(); rds != nil && rds.SkipConsensus {
-		return false
+	if req != nil {
+		if rds := req.Directives(); rds != nil && rds.SkipConsensus {
+			return false
+		}
+		if m, err := req.Method(); err == nil && svm.IsSingleDispatchWriteMethod(m) {
+			return false
+		}
 	}
-	m, err := req.Method()
-	return err != nil || !svm.IsSingleDispatchWriteMethod(m)
+	return true
 }
 
 // consensusKeepsEmptyAsSlotVote reports whether the selected consensus policy
@@ -638,7 +642,7 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 					indexingInProgress := req != nil && req.Network() != nil &&
 						req.Network().Architecture() == common.ArchitectureSvm &&
 						svm.IsBlockStatusNotAvailableYet(err)
-					if !e.HasConsensus() && isFinalized && !indexingInProgress {
+					if !e.runsConsensus(req) && isFinalized && !indexingInProgress {
 						return ""
 					}
 					if req != nil {
@@ -667,7 +671,7 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 			// in-progress) or RetryEmpty=false.
 			// In a consensus slot (oneUpstreamOnly), allow rotating to another
 			// upstream on transient MissingData regardless of RetryEmpty.
-			if !e.HasConsensus() {
+			if !e.runsConsensus(req) {
 				indexingInProgress := req != nil && req.Network() != nil &&
 					req.Network().Architecture() == common.ArchitectureSvm &&
 					svm.IsBlockStatusNotAvailableYet(err)
@@ -705,16 +709,17 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 	if rds != nil && rds.RetryEmpty {
 		method, _ := req.Method()
 		if !e.acceptsResult(ctx, method, resp) {
-			// Finalized non-consensus requests already swept every selectable
-			// upstream + fallback tier once; never sleep blockTime to re-ask.
-			if !e.HasConsensus() && isFinalized {
+			// Finalized non-consensus requests (including requests that
+			// bypassed consensus via X-ERPC-Skip-Consensus) already swept every
+			// selectable upstream + fallback tier once; never sleep blockTime to re-ask.
+			if !e.runsConsensus(req) && isFinalized {
 				return ""
 			}
 			// Respect the shared "data not available yet" cap.
 			if e.dataUnavailableCapReached(attempt) {
 				return ""
 			}
-			if answeredNull(req, e.HasConsensus()) || evm.EmptyResultBeyondConfidence(ctx, req) {
+			if answeredNull(req, e.runsConsensus(req)) || evm.EmptyResultBeyondConfidence(ctx, req) {
 				return ""
 			}
 			return "empty_result"

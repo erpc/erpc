@@ -185,11 +185,11 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	}
 
 	finality := req.Finality(ctx)
-	policies, err := c.findGetPolicies(req.NetworkId(), rpcReq.Method, rpcReq.Params, finality)
+	policyGroups, err := c.findGetPolicyGroups(req.NetworkId(), rpcReq.Method, rpcReq.Params, finality)
 	if err != nil {
 		return nil, err
 	}
-	if len(policies) == 0 {
+	if len(policyGroups) == 0 {
 		telemetry.MetricCacheGetSkippedTotal.
 			WithLabelValues(c.projectId, req.NetworkLabel(), rpcReq.Method).
 			Inc()
@@ -202,8 +202,9 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	// hit-rate problem instead of a latency problem — the exact confusion the
 	// label was added to prevent.
 	sawMiss, sawError := false, false
-	for _, policy := range policies {
-		connector := policy.GetConnector()
+	for _, grp := range policyGroups {
+		connector := grp.connector
+		policy := grp.policies[0]
 		if req.ShouldSkipCacheRead(connector.Id()) {
 			continue
 		}
@@ -240,22 +241,35 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 			continue
 		}
 		if jrr != nil {
-			// Enforce policy.EmptyState() symmetrically with EvmJsonRpcCache.Get:
+			// Enforce policy.EmptyState() across all matching policies sharing
+			// this connector (single fetch per connector, symmetric with
+			// EvmJsonRpcCache.Get):
 			//  - EmptyState=Ignore: non-present cached values (null / []) miss.
 			//  - EmptyState=Only: present cached values (including legacy scalar
 			//    zeros persisted before ResultPresence) miss.
 			presence := jrr.ResultPresence(rpcReq.Method, ctx)
-			if (presence != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore) ||
-				(presence == common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorOnly) {
+			var matchedPolicy *data.CachePolicy
+			for _, candidate := range grp.policies {
+				if presence != common.ResultPresent && candidate.EmptyState() == common.CacheEmptyBehaviorIgnore {
+					continue
+				}
+				if presence == common.ResultPresent && candidate.EmptyState() == common.CacheEmptyBehaviorOnly {
+					continue
+				}
+				matchedPolicy = candidate
+				break
+			}
+			if matchedPolicy == nil {
 				continue
 			}
+			hitTTL := ttlString(matchedPolicy.GetTTL())
 			telemetry.MetricCacheGetSuccessHitTotal.WithLabelValues(
 				c.projectId, req.NetworkLabel(), rpcReq.Method,
-				connector.Id(), policy.String(), ttlLabel,
+				connector.Id(), matchedPolicy.String(), hitTTL,
 			).Inc()
 			telemetry.MetricCacheGetSuccessHitDuration.WithLabelValues(
 				c.projectId, req.NetworkLabel(), rpcReq.Method,
-				connector.Id(), policy.String(), ttlLabel,
+				connector.Id(), matchedPolicy.String(), hitTTL,
 			).Observe(time.Since(start).Seconds())
 			return common.NewNormalizedResponse().
 				WithRequest(req).
@@ -282,7 +296,7 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	case sawError:
 		missReason = "connector_error"
 	}
-	firstPolicy := policies[0]
+	firstPolicy := policyGroups[0].policies[0]
 	firstTTL := ttlString(firstPolicy.GetTTL())
 	telemetry.MetricCacheGetSuccessMissTotal.WithLabelValues(
 		c.projectId, req.NetworkLabel(), rpcReq.Method,
@@ -434,9 +448,14 @@ func (c *SvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 	return nil
 }
 
-func (c *SvmJsonRpcCache) findGetPolicies(networkId, method string, params []interface{}, finality common.DataFinalityState) ([]*data.CachePolicy, error) {
-	var matched []*data.CachePolicy
-	seen := make(map[data.Connector]bool)
+type svmConnectorPolicyGroup struct {
+	connector data.Connector
+	policies  []*data.CachePolicy
+}
+
+func (c *SvmJsonRpcCache) findGetPolicyGroups(networkId, method string, params []interface{}, finality common.DataFinalityState) ([]svmConnectorPolicyGroup, error) {
+	var groups []svmConnectorPolicyGroup
+	groupIdx := make(map[data.Connector]int)
 	for _, p := range c.policies {
 		ok, err := p.MatchesForGet(networkId, method, params, finality)
 		if err != nil {
@@ -444,11 +463,28 @@ func (c *SvmJsonRpcCache) findGetPolicies(networkId, method string, params []int
 		}
 		if ok {
 			conn := p.GetConnector()
-			if !seen[conn] {
-				matched = append(matched, p)
-				seen[conn] = true
+			if idx, exists := groupIdx[conn]; exists {
+				groups[idx].policies = append(groups[idx].policies, p)
+			} else {
+				groupIdx[conn] = len(groups)
+				groups = append(groups, svmConnectorPolicyGroup{
+					connector: conn,
+					policies:  []*data.CachePolicy{p},
+				})
 			}
 		}
+	}
+	return groups, nil
+}
+
+func (c *SvmJsonRpcCache) findGetPolicies(networkId, method string, params []interface{}, finality common.DataFinalityState) ([]*data.CachePolicy, error) {
+	groups, err := c.findGetPolicyGroups(networkId, method, params, finality)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]*data.CachePolicy, 0, len(groups))
+	for _, g := range groups {
+		matched = append(matched, g.policies[0])
 	}
 	return matched, nil
 }

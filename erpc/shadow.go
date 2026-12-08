@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"math/rand/v2"
 
@@ -19,13 +20,25 @@ import (
 // those that allow the method and win their sample roll. It runs in the
 // client's request path before the response is parsed and cloned, so a
 // request no shadow takes costs neither; nil when none does.
-func (p *PreparedProject) shadowTargets(method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
+func (p *PreparedProject) shadowTargets(network *Network, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
 	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
-	// EVM eth_sendTransaction and stateful filter creation) must never be
-	// replayed to shadow upstreams — even on a primary timeout after dispatch —
-	// because replaying them can execute a duplicate side effect on-chain.
+	// EVM eth_sendTransaction and stateful filter creation) and network-configured
+	// stateful methods (e.g. eth_uninstallFilter, eth_getFilterChanges) must never
+	// be replayed to shadow upstreams — even on a primary timeout after dispatch —
+	// because filter IDs are backend-local and replaying them can execute a
+	// duplicate side effect or mutate an unrelated backend filter.
 	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
 		return nil
+	}
+	for _, sm := range common.DefaultStatefulMethodNames {
+		if strings.EqualFold(method, sm) {
+			return nil
+		}
+	}
+	if network != nil && network.cfg != nil && network.cfg.Methods != nil {
+		if mc := network.cfg.Methods.FindMethodConfig(method); mc != nil && mc.Stateful {
+			return nil
+		}
 	}
 	var targets []*upstream.Upstream
 	for _, ups := range shadowUpstreams {

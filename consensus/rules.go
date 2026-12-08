@@ -661,7 +661,11 @@ var consensusRules = []consensusRule{
 					errAtBest++
 				}
 			}
-			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1
+			// Dispute any same-class tie (2x data-A vs 2x data-B, 2x null vs 2x [],
+			// 2x err-A vs 2x err-B) AND any empty-vs-consensus-error tie (2x null
+			// vs 2x revert), since preferNonEmpty does not distinguish absent
+			// results from execution errors.
+			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1 || (emptyAtBest > 0 && errAtBest > 0)
 		},
 		Action: func(a *consensusAnalysis) *slotResult {
 			return &slotResult{

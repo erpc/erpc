@@ -3034,7 +3034,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 	// A client read of latest goes upstream as the tag, each attempt its
 	// upstream's poll of latest (spec §6.4 client read).
-	tagReads := n.cfg.Architecture == common.ArchitectureEvm && n.tagsLatestRead(ctx, req, failsafeExecutor.HasConsensus())
+	tagReads := n.cfg.Architecture == common.ArchitectureEvm && n.tagsLatestRead(ctx, req, failsafeExecutor.runsConsensus(req))
 
 	upsList := n.selectionOrder(ctx, req, method)
 
@@ -3717,7 +3717,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				if err == nil && r != nil && !r.IsObjectNull(loopCtx) && !isMalformedBroadcastAck {
 					isNonPresent := presence != common.ResultPresent
 					acceptEmpty := !isNonPresent || finalEmpty ||
-						(!failsafeExecutor.HasConsensus() && (!refusal.AboveFirm() || !emptyAnswer) &&
+						(!failsafeExecutor.runsConsensus(effectiveReq) && (!refusal.AboveFirm() || !emptyAnswer) &&
 							failsafeExecutor.acceptsResult(loopCtx, method, r))
 					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
 						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
@@ -3748,7 +3748,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							}
 						}
 					}
-					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.HasConsensus() && evm.NullTxLookupOn(n, effectiveReq) {
+					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
 						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
 						if found == nil {
 							// No upstream left found it: the leg's answer
@@ -3868,7 +3868,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// escalate, and consensus keeps its fixed participant set.
 			if (bestResp == nil || (!failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
-				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() {
+				n.cfg.Failover.Enabled() && !failsafeExecutor.runsConsensus(effectiveReq) {
 				// A use-upstream pin narrows the escape exactly as it narrows
 				// NextUpstream.
 				var selector string
@@ -3928,7 +3928,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if rd := effectiveReq.Directives(); rd != nil && !rd.RetryEmpty {
 			retryEmptyDisabled = true
 		}
-		if bestResp != nil && (failsafeExecutor.HasConsensus() || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
+		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()
@@ -4012,7 +4012,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// Don't override consensus results with last valid response from individual upstreams
 		// For example if 1 upstream gives empty response another 3 give "reverted" error,
 		// we should still return reverted error, even though there was an empty response before.
-		if failsafeExecutor.HasConsensus() {
+		if failsafeExecutor.runsConsensus(req) {
 			if mlx != nil {
 				mlx.Close(ctx, nil, translatedErr)
 			}
@@ -4180,7 +4180,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 	// LVR is a borrowed pointer — consensus executor owns releasing non-winner responses.
 	// Just drop our reference so it doesn't outlive the response lifecycle.
-	if failsafeExecutor.HasConsensus() {
+	if failsafeExecutor.runsConsensus(req) {
 		req.ClearLastValidResponse()
 	}
 
