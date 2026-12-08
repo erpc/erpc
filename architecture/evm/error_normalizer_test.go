@@ -1022,6 +1022,13 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
+			name:          "-32602 mutually exclusive EIP-1898 blockHash + blockNumber stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockNumber":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: cannot specify both BlockHash and BlockNumber, choose one or the other",
+			wantRetryable: false,
+		},
+		{
 			name:          "-32602 invalid params stops sweep",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
 			code:          -32602,

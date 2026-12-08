@@ -1423,11 +1423,18 @@ func isValidEip1898SelectorObject(m map[string]interface{}) bool {
 			return false
 		}
 	}
-	if bh, exists := m["blockHash"]; exists {
+	bh, hasHash := m["blockHash"]
+	bn, hasNum := m["blockNumber"]
+	// Per EIP-1898 / Geth BlockNumberOrHash.UnmarshalJSON, blockHash and
+	// blockNumber are mutually exclusive; sending both is a malformed selector.
+	if hasHash && hasNum {
+		return false
+	}
+	if hasHash {
 		s, ok := bh.(string)
 		return ok && len(s) == 66 && isValidHexString(s)
 	}
-	if bn, exists := m["blockNumber"]; exists {
+	if hasNum {
 		s, ok := bn.(string)
 		if !ok {
 			return false
