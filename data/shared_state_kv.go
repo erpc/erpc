@@ -382,6 +382,9 @@ func (s *localEphemeralStore) compareAndSet(
 		s.deleteEntryLocked(key, entry)
 		return false, nil
 	}
+	if bytes.Equal(entry.value, newValue) {
+		return true, nil
+	}
 	if !bytes.Equal(entry.value, expectedOld) {
 		return false, nil
 	}

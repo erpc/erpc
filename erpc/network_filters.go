@@ -29,7 +29,6 @@ const (
 	virtualFilterSchemaVersion       = 1
 	maxVirtualFilterHistory          = 64
 	maxVirtualFilterRetainedLogBytes = 256 * 1024
-	maxFilterTouchDebounceEntries    = 16_384
 	virtualFilterLockTtl             = 30 * time.Second
 	virtualFilterLockWait            = 2 * time.Second
 )
@@ -77,6 +76,7 @@ type virtualFilterDeliveredBlock struct {
 type virtualFilterState struct {
 	Version  int    `json:"v"`
 	Revision uint64 `json:"rev,omitempty"`
+	CommitId string `json:"cid,omitempty"`
 	Kind     string `json:"k"`
 	UserId   string `json:"u,omitempty"`
 
@@ -308,12 +308,23 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 		}
 	}
 
-	// Validate address and topics using go-ethereum-compatible rules.
-	if _, err := logfilter.ParseSubscribe(obj); err != nil {
+	// Validate and canonicalize address/topics using go-ethereum-compatible
+	// rules (including normalizing topic OR-lists containing null into position
+	// wildcards and deduplicating hex values) so stored criteria match what
+	// downstream eth_getLogs validation accepts.
+	canonAddr, canonTopics, err := canonicalizeVirtualFilterCriteria(obj)
+	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeInvalidParams)
 		return nil, virtualFilterInvalidParams(err.Error())
 	}
-	if err := n.checkVirtualFilterLimits(obj); err != nil {
+	canonObj := make(map[string]interface{}, 2)
+	if canonAddr != nil {
+		canonObj["address"] = canonAddr
+	}
+	if canonTopics != nil {
+		canonObj["topics"] = canonTopics
+	}
+	if err := n.checkVirtualFilterLimits(canonObj); err != nil {
 		n.countVirtualFilter(method, vfOutcomeInvalidParams)
 		return nil, err
 	}
@@ -338,15 +349,15 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 	}
 
 	var addrBytes, topicsBytes json.RawMessage
-	if a, exists := obj["address"]; exists && a != nil {
-		addrBytes, err = common.SonicCfg.Marshal(a)
+	if canonAddr != nil {
+		addrBytes, err = common.SonicCfg.Marshal(canonAddr)
 		if err != nil {
 			n.countVirtualFilter(method, vfOutcomeInvalidParams)
 			return nil, virtualFilterInvalidParams("failed to encode address filter")
 		}
 	}
-	if ts, exists := obj["topics"]; exists && ts != nil {
-		topicsBytes, err = common.SonicCfg.Marshal(ts)
+	if canonTopics != nil {
+		topicsBytes, err = common.SonicCfg.Marshal(canonTopics)
 		if err != nil {
 			n.countVirtualFilter(method, vfOutcomeInvalidParams)
 			return nil, virtualFilterInvalidParams("failed to encode topics filter")
@@ -540,7 +551,6 @@ func (n *Network) handleVirtualUninstallFilter(ctx context.Context, req *common.
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
-	n.clearFilterTouchDebounce(filterID)
 	n.countVirtualFilter(method, vfOutcomeUninstalled)
 	return buildVirtualFilterResponse(req, true, common.SourceFilter, nil)
 }
@@ -1583,8 +1593,10 @@ func (n *Network) saveVirtualFilterState(ctx context.Context, filterID string, s
 
 // commitVirtualFilterState atomically commits an updated filter state fenced by
 // both the held distributed lock lease and the exact previously loaded record
-// bytes. If the lock lease expired or the filter was concurrently modified or
-// uninstalled, the commit is rejected without overwriting or resurrecting state.
+// bytes. Each commit embeds a fresh random CommitId so a retried CAS after a
+// lost storage reply is recognized as idempotent success while still fenced,
+// whereas an actual conflicting write or expired lease is rejected without
+// overwriting or resurrecting state.
 func (n *Network) commitVirtualFilterState(
 	ctx context.Context,
 	filterID string,
@@ -1596,19 +1608,33 @@ func (n *Network) commitVirtualFilterState(
 	if store == nil {
 		return errors.New("virtual filter store is unavailable")
 	}
+	commitID, err := generateVirtualFilterID()
+	if err != nil {
+		return err
+	}
 	st.Revision++
+	st.CommitId = commitID
 	st.TouchedAtMs = time.Now().UnixMilli()
 	rawNew, err := common.SonicCfg.Marshal(st)
 	if err != nil {
 		return err
 	}
-	swapped, err := store.CompareAndSetValue(ctx, n.virtualFilterKey(filterID), rawLoaded, rawNew, n.virtualFiltersTtl(), lock)
+	key := n.virtualFilterKey(filterID)
+	swapped, err := store.CompareAndSetValue(ctx, key, rawLoaded, rawNew, n.virtualFiltersTtl(), lock)
 	if err != nil {
+		if !errors.Is(err, data.ErrLockFenceLost) {
+			// If the first storage reply was lost after applying our unique
+			// CommitId (without automatic client retry), confirm whether rawNew
+			// is already persisted so we do not drop the consumed delta.
+			if cur, gerr := store.GetValue(ctx, key); gerr == nil && bytes.Equal(cur, rawNew) {
+				return nil
+			}
+		}
 		return err
 	}
 	if !swapped {
 		// Distinguish concurrent uninstall from concurrent modification.
-		if _, gerr := store.GetValue(ctx, n.virtualFilterKey(filterID)); gerr != nil && common.HasErrorCode(gerr, common.ErrCodeRecordNotFound) {
+		if _, gerr := store.GetValue(ctx, key); gerr != nil && common.HasErrorCode(gerr, common.ErrCodeRecordNotFound) {
 			return common.NewErrFilterNotFound(filterID)
 		}
 		return errors.New("virtual filter state modified concurrently; retry poll")
@@ -1640,14 +1666,12 @@ func (n *Network) invalidateVirtualFilterState(
 	}
 	if !deleted {
 		if _, gerr := store.GetValue(ctx, n.virtualFilterKey(filterID)); gerr != nil && common.HasErrorCode(gerr, common.ErrCodeRecordNotFound) {
-			n.clearFilterTouchDebounce(filterID)
 			n.countVirtualFilter(method, vfOutcomeNotFound)
 			return common.NewErrFilterNotFound(filterID)
 		}
 		n.countVirtualFilter(method, vfOutcomeError)
 		return errors.New("virtual filter state modified concurrently; retry poll")
 	}
-	n.clearFilterTouchDebounce(filterID)
 	n.countVirtualFilter(method, vfOutcomeNotFound)
 	return common.NewErrFilterNotFound(filterID)
 }
@@ -1660,23 +1684,13 @@ func (n *Network) deleteVirtualFilterState(ctx context.Context, filterID string)
 	return store.DeleteValue(ctx, n.virtualFilterKey(filterID))
 }
 
-// maybeTouchVirtualFilter lazily renews the filter's sliding TTL via an atomic
-// expiry-only TouchValue operation (never rewriting the record bytes), debounced
-// to at most once per quarter-TTL.
-func (n *Network) maybeTouchVirtualFilter(ctx context.Context, filterID string, st *virtualFilterState) {
+// maybeTouchVirtualFilter renews the filter's sliding idle TTL via an atomic
+// expiry-only TouchValue operation (never rewriting the record bytes) on every
+// qualifying access so any poll within the configured idle TTL keeps the filter
+// alive for a full TTL window thereafter.
+func (n *Network) maybeTouchVirtualFilter(ctx context.Context, filterID string, _ *virtualFilterState) {
 	ttl := n.virtualFiltersTtl()
 	if ttl <= 0 {
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	intervalMs := (ttl / 4).Milliseconds()
-	if intervalMs < 1 {
-		intervalMs = 1
-	}
-	if nowMs-st.TouchedAtMs < intervalMs {
-		return
-	}
-	if !n.claimFilterTouchDebounce(filterID, nowMs, intervalMs) {
 		return
 	}
 	store := n.virtualFilterStore()
@@ -1688,35 +1702,76 @@ func (n *Network) maybeTouchVirtualFilter(ctx context.Context, filterID string, 
 	}
 }
 
-func (n *Network) claimFilterTouchDebounce(filterID string, nowMs, intervalMs int64) bool {
-	n.filterTouchMu.Lock()
-	defer n.filterTouchMu.Unlock()
-	if n.filterTouchAt == nil {
-		n.filterTouchAt = make(map[string]int64)
+// canonicalizeVirtualFilterCriteria validates obj with logfilter.ParseSubscribe
+// and returns normalized, deduplicated address and topics criteria suitable for
+// eth_getLogs. Any topic OR-list containing null (or empty) is normalized to a
+// nil wildcard at that position, matching go-ethereum filter semantics.
+func canonicalizeVirtualFilterCriteria(obj map[string]interface{}) (interface{}, []interface{}, error) {
+	if _, err := logfilter.ParseSubscribe(obj); err != nil {
+		return nil, nil, err
 	}
-	if last, ok := n.filterTouchAt[filterID]; ok && nowMs-last < intervalMs {
-		return false
+
+	var canonAddr interface{}
+	switch a := obj["address"].(type) {
+	case nil:
+	case string:
+		canonAddr = strings.ToLower(strings.TrimSpace(a))
+	case []interface{}:
+		seen := make(map[string]struct{}, len(a))
+		uniq := make([]interface{}, 0, len(a))
+		for _, v := range a {
+			s := strings.ToLower(strings.TrimSpace(v.(string)))
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			uniq = append(uniq, s)
+		}
+		if len(uniq) == 1 {
+			canonAddr = uniq[0]
+		} else if len(uniq) > 1 {
+			canonAddr = uniq
+		}
 	}
-	if len(n.filterTouchAt) >= maxFilterTouchDebounceEntries {
-		for k, ts := range n.filterTouchAt {
-			if nowMs-ts >= intervalMs {
-				delete(n.filterTouchAt, k)
+
+	var canonTopics []interface{}
+	if ts, ok := obj["topics"].([]interface{}); ok && len(ts) > 0 {
+		canonTopics = make([]interface{}, len(ts))
+		for i, pos := range ts {
+			switch p := pos.(type) {
+			case nil:
+				canonTopics[i] = nil
+			case string:
+				canonTopics[i] = strings.ToLower(strings.TrimSpace(p))
+			case []interface{}:
+				wildcard := len(p) == 0
+				seen := make(map[string]struct{}, len(p))
+				uniq := make([]interface{}, 0, len(p))
+				for _, v := range p {
+					if v == nil {
+						wildcard = true
+						break
+					}
+					s := strings.ToLower(strings.TrimSpace(v.(string)))
+					if _, dup := seen[s]; dup {
+						continue
+					}
+					seen[s] = struct{}{}
+					uniq = append(uniq, s)
+				}
+				switch {
+				case wildcard:
+					canonTopics[i] = nil
+				case len(uniq) == 1:
+					canonTopics[i] = uniq[0]
+				default:
+					canonTopics[i] = uniq
+				}
 			}
 		}
-		if len(n.filterTouchAt) >= maxFilterTouchDebounceEntries {
-			n.filterTouchAt = make(map[string]int64)
-		}
 	}
-	n.filterTouchAt[filterID] = nowMs
-	return true
-}
 
-func (n *Network) clearFilterTouchDebounce(filterID string) {
-	n.filterTouchMu.Lock()
-	if n.filterTouchAt != nil {
-		delete(n.filterTouchAt, filterID)
-	}
-	n.filterTouchMu.Unlock()
+	return canonAddr, canonTopics, nil
 }
 
 // checkVirtualFilterLimits enforces the network's configured eth_getLogs

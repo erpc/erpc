@@ -65,8 +65,6 @@ type Network struct {
 	sharedState           data.SharedStateRegistry
 	filterFallbackOnce    sync.Once
 	filterFallback        data.SharedStateRegistry
-	filterTouchMu         sync.Mutex
-	filterTouchAt         map[string]int64
 	filterLockTtlOverride time.Duration
 	// callGasCapShown is the network eth_call gas cap the gauge shows
 	// (MetricNetworkCallGasCap), so callGasCap sets it only on a change.

@@ -187,9 +187,17 @@ func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
 	// Fenced CAS succeeds under matching lock and bytes.
 	lk1, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
 	require.NoError(t, err)
-	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2}`), 2*time.Minute, lk1)
+	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-1"}`), 2*time.Minute, lk1)
 	require.NoError(t, err)
 	assert.True(t, swapped)
+	// Replaying the exact same uniquely tagged commit while still fenced succeeds idempotently.
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-1"}`), 2*time.Minute, lk1)
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	// A different conflicting commit under the same expectedOld still fails.
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-conflict"}`), 2*time.Minute, lk1)
+	require.NoError(t, err)
+	assert.False(t, swapped)
 	require.NoError(t, lk1.Unlock(ctx))
 
 	// Stale expectedOld fails CAS cleanly without overwriting rev 2.
@@ -199,15 +207,19 @@ func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, swapped)
 
-	// Advancing clock past lk2 lease expires lk2: another holder acquires lock and lk2's commit fails with ErrLockFenceLost.
+	// Advancing clock past lk2 lease expires lk2: another holder acquires lock and lk2's commit fails with ErrLockFenceLost
+	// even when newValue matches the currently stored bytes.
 	now = now.Add(15 * time.Second)
 	lk3, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
 	require.NoError(t, err)
-	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":3}`), 2*time.Minute, lk2)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-1"}`), 2*time.Minute, lk2)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, swapped)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2,"cid":"op-1"}`), []byte(`{"rev":3}`), 2*time.Minute, lk2)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
 	// Expired lock also cannot CompareAndDeleteValue.
-	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk2)
+	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2,"cid":"op-1"}`), lk2)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, deleted)
 	// Stale expectedOld under valid lock also does not delete.
@@ -215,7 +227,7 @@ func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, deleted)
 	// Matching expectedOld under valid lock deletes atomically.
-	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk3)
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2,"cid":"op-1"}`), lk3)
 	require.NoError(t, err)
 	assert.True(t, deleted)
 	require.NoError(t, lk2.Unlock(ctx))
@@ -297,35 +309,49 @@ func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
 	// Fenced CAS succeeds while lock is valid.
 	lk1, err := ssr.LockKey(ctx, key, 150*time.Millisecond, time.Second)
 	require.NoError(t, err)
-	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2}`), 10*time.Second, lk1)
+	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-redis-1"}`), 10*time.Second, lk1)
 	require.NoError(t, err)
 	assert.True(t, swapped)
 
-	// Wait for lk1 lease to expire in Redis -> another caller acquires lock -> lk1 CAS fails with ErrLockFenceLost.
+	// Replaying the exact same commit while lk1 is still fenced (simulating a
+	// go-redis script retry after a dropped reply) returns true idempotently,
+	// whereas a conflicting commit with a different cid returns false.
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-redis-1"}`), 10*time.Second, lk1)
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-redis-conflict"}`), 10*time.Second, lk1)
+	require.NoError(t, err)
+	assert.False(t, swapped)
+
+	// Wait for lk1 lease to expire in Redis -> another caller acquires lock -> lk1 CAS fails with ErrLockFenceLost
+	// (even when replaying the already-applied bytes).
 	time.Sleep(220 * time.Millisecond)
 	lk2, err := ssr.LockKey(ctx, key, 2*time.Second, time.Second)
 	require.NoError(t, err)
 	defer func() { _ = lk2.Unlock(ctx) }()
 
-	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":99}`), 10*time.Second, lk1)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-redis-1"}`), 10*time.Second, lk1)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, swapped)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2,"cid":"op-redis-1"}`), []byte(`{"rev":99}`), 10*time.Second, lk1)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
 
 	// Expired lk1 also fails CompareAndDeleteValue with ErrLockFenceLost without deleting rev 2.
-	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk1)
+	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2,"cid":"op-redis-1"}`), lk1)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, deleted)
 
 	// Value in Redis is still rev 2 (stale holder never overwrote or deleted it).
 	got, err := ssr.GetValue(ctx, key)
 	require.NoError(t, err)
-	assert.Equal(t, `{"rev":2}`, string(got))
+	assert.Equal(t, `{"rev":2,"cid":"op-redis-1"}`, string(got))
 
 	// Valid lk2 with wrong bytes does not delete; matching bytes deletes atomically.
 	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":1}`), lk2)
 	require.NoError(t, err)
 	assert.False(t, deleted)
-	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk2)
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2,"cid":"op-redis-1"}`), lk2)
 	require.NoError(t, err)
 	assert.True(t, deleted)
 

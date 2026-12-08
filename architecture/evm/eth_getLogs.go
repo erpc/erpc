@@ -827,52 +827,79 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 		}
 	}
 
-	// If single block (numbered or EIP-234 blockHash), try splitting by address
-	addresses, ok := filter["address"].([]interface{})
-	if ok && len(addresses) > 1 {
-		mid := len(addresses) / 2
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"addresses",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
-		}
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[:mid], topics: filter["topics"]},
-			{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[mid:], topics: filter["topics"]},
-		}, nil
-	}
-
-	// If single address or no address, try splitting only topics[0] when it is an OR list
-	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
-		if t0arr, ok := topics[0].([]interface{}); ok && len(t0arr) > 1 {
-			mid := len(t0arr) / 2
+	// If single block (numbered or EIP-234 blockHash), try splitting by unique normalized addresses
+	if rawAddresses, ok := filter["address"].([]interface{}); ok && len(rawAddresses) > 1 {
+		addresses := uniqueNormalizedHexValues(rawAddresses)
+		if len(addresses) > 1 {
+			mid := len(addresses) / 2
 			if n != nil {
 				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
 					n.ProjectId(),
 					n.Label(),
-					"topics0",
+					"addresses",
 					r.UserId(),
 					r.AgentName(),
 				).Inc()
 			}
-			leftTopics := make([]interface{}, len(topics))
-			copy(leftTopics, topics)
-			rightTopics := make([]interface{}, len(topics))
-			copy(rightTopics, topics)
-			leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
-			rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
 			return []ethGetLogsSubRequest{
-				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: leftTopics},
-				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: rightTopics},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[:mid], topics: filter["topics"]},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[mid:], topics: filter["topics"]},
 			}, nil
 		}
 	}
 
+	// If single address or no address, try splitting only topics[0] when it is an OR list of unique normalized values
+	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
+		if rawT0, ok := topics[0].([]interface{}); ok && len(rawT0) > 1 {
+			t0arr := uniqueNormalizedHexValues(rawT0)
+			if len(t0arr) > 1 {
+				mid := len(t0arr) / 2
+				if n != nil {
+					telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+						n.ProjectId(),
+						n.Label(),
+						"topics0",
+						r.UserId(),
+						r.AgentName(),
+					).Inc()
+				}
+				leftTopics := make([]interface{}, len(topics))
+				copy(leftTopics, topics)
+				rightTopics := make([]interface{}, len(topics))
+				copy(rightTopics, topics)
+				leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
+				rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
+				return []ethGetLogsSubRequest{
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: leftTopics},
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: rightTopics},
+				}, nil
+			}
+		}
+	}
+
 	return nil, fmt.Errorf("request cannot be split further")
+}
+
+// uniqueNormalizedHexValues returns the case-insensitive unique string elements
+// of raw in first-seen order (normalized to lowercase) so address and topic0
+// split children form disjoint partitions without emitting duplicate logs.
+func uniqueNormalizedHexValues(raw []interface{}) []interface{} {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]interface{}, 0, len(raw))
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 func extractBlockRange(filter map[string]interface{}) (fromBlock, toBlock int64, err error) {

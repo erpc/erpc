@@ -384,6 +384,39 @@ func TestSplitEthGetLogsRequest(t *testing.T) {
 			}),
 			expectError: true,
 		},
+		{
+			name: "split blockHash deduplicates repeated addresses across cases",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+				"address":   []interface{}{"0xAaA", "0xBbB", "0xaaa"},
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x4444444444444444444444444444444444444444444444444444444444444444", address: []interface{}{"0xaaa"}, topics: []interface{}{"0xabc"}},
+				{blockHash: "0x4444444444444444444444444444444444444444444444444444444444444444", address: []interface{}{"0xbbb"}, topics: []interface{}{"0xabc"}},
+			},
+		},
+		{
+			name: "split blockHash deduplicates repeated topics0 OR list",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+				"address":   "0x123",
+				"topics":    []interface{}{[]interface{}{"0xAbC", "0xDeF", "0xabc"}},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x5555555555555555555555555555555555555555555555555555555555555555", address: "0x123", topics: []interface{}{[]interface{}{"0xabc"}}},
+				{blockHash: "0x5555555555555555555555555555555555555555555555555555555555555555", address: "0x123", topics: []interface{}{[]interface{}{"0xdef"}}},
+			},
+		},
+		{
+			name: "cannot split blockHash when duplicates collapse to single unique address",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+				"address":   []interface{}{"0xAbC", "0xabc"},
+				"topics":    []interface{}{"0x111"},
+			}),
+			expectError: true,
+		},
 	}
 
 	for _, tt := range tests {

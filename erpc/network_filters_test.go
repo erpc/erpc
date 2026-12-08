@@ -825,18 +825,25 @@ func TestVirtualFilters_BoundsValidationTenantIsolationAndWebSocket(t *testing.T
 	require.Nil(t, rangePoll2.Error)
 	assert.Empty(t, vfCountLogs(t, rangePoll2.Result), "bounded toBlock filter returns [] once toBlock is delivered")
 
-	// 6. Sliding TTL renewal while active, then expiration once idle past TTL (1200ms).
+	// 6. Sliding TTL renewal while active, including an early poll well inside
+	//    the first quarter of the TTL followed by a second poll past initial
+	//    expiry (within one full TTL of that early poll), then expiration once
+	//    idle past TTL (1200ms).
 	_, expCreate := vfPost(t, addr, nil, `{"jsonrpc":"2.0","id":40,"method":"eth_newBlockFilter","params":[]}`)
 	require.Nil(t, expCreate.Error)
 	var expID string
 	require.NoError(t, json.Unmarshal(expCreate.Result, &expID))
 
-	// Active polling every 400ms keeps the sliding 1200ms TTL alive beyond initial expiry.
-	for i := 0; i < 4; i++ {
-		time.Sleep(400 * time.Millisecond)
-		_, r := vfPost(t, addr, nil, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getFilterChanges","params":[%q]}`, 41+i, expID))
-		require.Nil(t, r.Error, "actively polled filter must stay alive via sliding TTL")
-	}
+	// Poll at 200ms (well below TTL/4 = 300ms), then wait 1050ms (< 1200ms TTL,
+	// total 1250ms > initial 1200ms expiry): must remain alive because the 200ms
+	// poll renewed the full 1200ms idle TTL.
+	time.Sleep(200 * time.Millisecond)
+	_, earlyPoll := vfPost(t, addr, nil, fmt.Sprintf(`{"jsonrpc":"2.0","id":41,"method":"eth_getFilterChanges","params":[%q]}`, expID))
+	require.Nil(t, earlyPoll.Error, "early poll inside first quarter of TTL must succeed")
+
+	time.Sleep(1050 * time.Millisecond)
+	_, afterInitialExpiry := vfPost(t, addr, nil, fmt.Sprintf(`{"jsonrpc":"2.0","id":42,"method":"eth_getFilterChanges","params":[%q]}`, expID))
+	require.Nil(t, afterInitialExpiry.Error, "filter accessed within TTL must not expire past initial creation TTL")
 
 	// Going idle past the 1200ms TTL expires the filter.
 	time.Sleep(1350 * time.Millisecond)
@@ -1281,10 +1288,12 @@ func TestVirtualFilters_SameHeightReorgAndReachedToBlockReorg(t *testing.T) {
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -1469,10 +1478,12 @@ func TestVirtualFilters_ToBlockFinalizedSafeAndEarliest(t *testing.T) {
 	require.Less(t, safeNum, tip)
 	safeBlockVal.Store(safeNum)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -1615,10 +1626,12 @@ func TestVirtualFilters_ConcurrentTouchUninstallAndLeaseExpiryFence(t *testing.T
 	}, 15*time.Second, 20*time.Millisecond)
 	t.Cleanup(nw.wait)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -1656,7 +1669,6 @@ func TestVirtualFilters_ConcurrentTouchUninstallAndLeaseExpiryFence(t *testing.T
 	require.NoError(t, err)
 
 	// Stale renewal must NOT rewind CursorBlock back to base.
-	nw.clearFilterTouchDebounce(filterID)
 	nw.maybeTouchVirtualFilter(ctx, filterID, staleSnapshot)
 	afterTouch, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
 	require.NoError(t, err)
@@ -1668,7 +1680,6 @@ func TestVirtualFilters_ConcurrentTouchUninstallAndLeaseExpiryFence(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, "true", string(bytes.TrimSpace(unRaw)))
 
-	nw.clearFilterTouchDebounce(filterID)
 	nw.maybeTouchVirtualFilter(ctx, filterID, staleSnapshot)
 	_, _, foundAfterUninstall, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
 	require.NoError(t, err)
@@ -1771,10 +1782,12 @@ func TestVirtualFilters_SplitMergedLogsNotDropped(t *testing.T) {
 	}, 15*time.Second, 20*time.Millisecond)
 	t.Cleanup(nw.wait)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -1902,10 +1915,12 @@ func TestVirtualFilters_PermanentNullRoundGapAndNetworkLogLimits(t *testing.T) {
 	}, 15*time.Second, 20*time.Millisecond)
 	t.Cleanup(nw.wait)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2141,10 +2156,12 @@ func TestVirtualFilters_BranchMismatchDuringPollRejectedWithoutCommit(t *testing
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2296,10 +2313,12 @@ func TestVirtualFilters_DeepReorgCrossingFloorInvalidatesFilter(t *testing.T) {
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2404,10 +2423,12 @@ func TestVirtualFilters_GetLogsSplitOnErrorRecovery(t *testing.T) {
 	}, 15*time.Second, 20*time.Millisecond)
 	t.Cleanup(nw.wait)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2495,10 +2516,12 @@ func TestVirtualFilters_ReorgFollowedByFinalityBeforeNextPoll(t *testing.T) {
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2609,10 +2632,12 @@ func TestVirtualFilters_FencedInvalidationDoesNotDeleteNewerCommit(t *testing.T)
 	}, 15*time.Second, 20*time.Millisecond)
 	t.Cleanup(nw.wait)
 
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2710,10 +2735,12 @@ func TestVirtualFilters_PreDeliveryTipReorgDoesNotInvalidate(t *testing.T) {
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2899,10 +2926,12 @@ func TestVirtualFilters_SingleBlockUnfinalizedSplitOnError(t *testing.T) {
 			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
 		}, 15*time.Second, 20*time.Millisecond)
 	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
 	call := func(method string, params []interface{}) ([]byte, error) {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
-		resp, cerr := nw.Forward(ctx, r)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -2942,6 +2971,14 @@ func TestVirtualFilters_SingleBlockUnfinalizedSplitOnError(t *testing.T) {
 		otherTopic0 = "0x000000000000000000000000000000000000000000000000000000000000beef"
 	}
 
+	logIDs := func(entries []map[string]interface{}) []string {
+		ids := make([]string, 0, len(entries))
+		for _, e := range entries {
+			ids = append(ids, fmt.Sprintf("%v|%v|%v", e["blockHash"], e["transactionHash"], e["logIndex"]))
+		}
+		return ids
+	}
+
 	// Case A: single unfinalized block with 2 addresses triggers blockHash address split.
 	fAddrRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{
 		"address": []interface{}{realAddr, otherAddr},
@@ -2959,9 +2996,28 @@ func TestVirtualFilters_SingleBlockUnfinalizedSplitOnError(t *testing.T) {
 	require.NoError(t, err, "single-block unfinalized blockHash poll must recover via address split-on-error")
 	assert.Greater(t, addrRejects.Load(), int64(0), "expected initial 2-address blockHash query to be rejected")
 	assert.GreaterOrEqual(t, splitBlockHashReads.Load(), int64(2), "expected both split child queries to preserve blockHash")
-	for _, entry := range vfCountLogs(t, addrChanges) {
+	addrLogs := vfCountLogs(t, addrChanges)
+	for _, entry := range addrLogs {
 		assert.Equal(t, h1, entry["blockHash"])
 	}
+	// Verify exact log identities against an unsplit numbered query with zero duplicates.
+	directH1Addr, err := call("eth_getLogs", []interface{}{map[string]interface{}{
+		"fromBlock": fmt.Sprintf("0x%x", base+1),
+		"toBlock":   fmt.Sprintf("0x%x", base+1),
+		"address":   []interface{}{realAddr, otherAddr},
+	}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, logIDs(vfCountLogs(t, directH1Addr)), logIDs(addrLogs), "address split must match exact log identities without duplicates")
+
+	// Also verify direct blockHash eth_getLogs with repeated mixed-case addresses
+	// splits into disjoint halves and never duplicates logs.
+	dupAddrRaw, err := call("eth_getLogs", []interface{}{map[string]interface{}{
+		"blockHash": h1,
+		"address":   []interface{}{realAddr, otherAddr, "0x" + strings.ToUpper(strings.TrimPrefix(realAddr, "0x"))},
+	}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, logIDs(vfCountLogs(t, directH1Addr)), logIDs(vfCountLogs(t, dupAddrRaw)),
+		"blockHash address split with repeated mixed-case values must form an exact duplicate-free union")
 
 	// Case B: single unfinalized block with 2 topics[0] triggers blockHash topic0 split.
 	beforeTopicSplits := splitBlockHashReads.Load()
@@ -2981,9 +3037,27 @@ func TestVirtualFilters_SingleBlockUnfinalizedSplitOnError(t *testing.T) {
 	require.NoError(t, err, "single-block unfinalized blockHash poll must recover via topic0 split-on-error")
 	assert.Greater(t, topicRejects.Load(), int64(0), "expected initial 2-topic0 blockHash query to be rejected")
 	assert.GreaterOrEqual(t, splitBlockHashReads.Load()-beforeTopicSplits, int64(2), "expected both topic-split child queries to preserve blockHash")
-	for _, entry := range vfCountLogs(t, topicChanges) {
+	topicLogs := vfCountLogs(t, topicChanges)
+	for _, entry := range topicLogs {
 		assert.Equal(t, h2, entry["blockHash"])
 	}
+	directH2Topic, err := call("eth_getLogs", []interface{}{map[string]interface{}{
+		"fromBlock": fmt.Sprintf("0x%x", base+2),
+		"toBlock":   fmt.Sprintf("0x%x", base+2),
+		"topics":    []interface{}{[]interface{}{realTopic0, otherTopic0}},
+	}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, logIDs(vfCountLogs(t, directH2Topic)), logIDs(topicLogs), "topic0 split must match exact log identities without duplicates")
+
+	// Direct blockHash eth_getLogs with repeated mixed-case topics[0] must also
+	// form an exact duplicate-free union across split children.
+	dupTopicRaw, err := call("eth_getLogs", []interface{}{map[string]interface{}{
+		"blockHash": h2,
+		"topics":    []interface{}{[]interface{}{realTopic0, otherTopic0, "0x" + strings.ToUpper(strings.TrimPrefix(realTopic0, "0x"))}},
+	}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, logIDs(vfCountLogs(t, directH2Topic)), logIDs(vfCountLogs(t, dupTopicRaw)),
+		"blockHash topic0 split with repeated mixed-case values must form an exact duplicate-free union")
 }
 
 // TestVirtualFilters_UseUpstreamScopedHeadAndPins verifies that virtual filter
@@ -3226,4 +3300,288 @@ func TestVirtualFilters_UseUpstreamScopedHeadAndPins(t *testing.T) {
 		assert.LessOrEqual(t, uint64(bn), base+1, "slow-a log filter must never deliver blocks above slowCap")
 	}
 	assert.Equal(t, int64(0), slowOvershoot.Load(), "slow-a log filter must never query past slowCap")
+}
+
+// TestVirtualFilters_WildcardNullInTopicORList verifies that eth_newFilter
+// canonicalizes a null inside a topic OR-list (accepted by logfilter.ParseSubscribe)
+// into a position wildcard before persisting, so subsequent eth_getFilterChanges
+// (including single-block blockHash queries) and eth_getFilterLogs pass
+// checkGetLogsFilterValues cleanly and return matching logs.
+func TestVirtualFilters_WildcardNullInTopicORList(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 127, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+	t.Cleanup(nw.wait)
+
+	// Install filter with a null inside topics[0] OR-list (valid per go-ethereum /
+	// logfilter.ParseSubscribe) and a concrete fromBlock for eth_getFilterLogs.
+	sampleTopic := "0x000000000000000000000000000000000000000000000000000000000000dead"
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{
+		"fromBlock": fmt.Sprintf("0x%x", base+1),
+		"topics":    []interface{}{[]interface{}{nil, sampleTopic}},
+	}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Stored topics must be canonicalized to [null] (no nested null in OR-list).
+	st, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.JSONEq(t, `[null]`, string(st.Topics))
+
+	// Single-block unfinalized poll (blockHash path) must succeed without checkGetLogsFilterValues error.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	h1 := chain.CanonAt(base + 1).Hash.Hex()
+	awaitView(base+1, h1)
+
+	ch1, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err, "single-block unfinalized blockHash poll must accept canonicalized wildcard topics")
+	assert.NotEmpty(t, vfCountLogs(t, ch1))
+
+	// Multi-block poll must also succeed.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 2)
+	h3 := chain.CanonAt(base + 3).Hash.Hex()
+	awaitView(base+3, h3)
+
+	ch2, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err, "multi-block poll must accept canonicalized wildcard topics")
+	assert.NotEmpty(t, vfCountLogs(t, ch2))
+
+	// eth_getFilterLogs on the same filter must also succeed.
+	allLogs, err := call("eth_getFilterLogs", []interface{}{filterID})
+	require.NoError(t, err, "eth_getFilterLogs must accept canonicalized wildcard topics")
+	assert.NotEmpty(t, vfCountLogs(t, allLogs))
+}
+
+type vfInterceptingStore struct {
+	data.SharedStateRegistry
+	onCAS func(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock data.DistributedLock) (bool, error)
+}
+
+func (s *vfInterceptingStore) CompareAndSetValue(
+	ctx context.Context,
+	key string,
+	expectedOld, newValue []byte,
+	ttl time.Duration,
+	lock data.DistributedLock,
+) (bool, error) {
+	if s.onCAS != nil {
+		return s.onCAS(ctx, key, expectedOld, newValue, ttl, lock)
+	}
+	return s.SharedStateRegistry.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+}
+
+// TestVirtualFilters_IdempotentCommitOnLostReplyVsConflict verifies that:
+//  1. When a fenced CAS applies the commit and is replayed (e.g., go-redis retry
+//     after a lost reply while the lease is still valid), the unique CommitId
+//     recognizes the replay as idempotent success and delivers the delta.
+//  2. When a fenced CAS applies the commit and fails with a dropped-reply I/O
+//     error without client retry, commitVirtualFilterState verifies the unique
+//     CommitId landed and delivers the delta instead of losing events.
+//  3. When a genuine conflicting commit wrote a different CommitId before our
+//     CAS, the poll fails cleanly without returning events or clobbering state.
+func TestVirtualFilters_IdempotentCommitOnLostReplyVsConflict(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 131, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+	t.Cleanup(nw.wait)
+
+	baseStore := nw.virtualFilterStore()
+	require.NotNil(t, baseStore)
+	interceptor := &vfInterceptingStore{SharedStateRegistry: baseStore}
+	nw.sharedState = interceptor
+
+	// Create a filter and advance 1 block for Case A (script replay after lost reply).
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	h1 := chain.CanonAt(base + 1).Hash.Hex()
+	awaitView(base+1, h1)
+
+	var replayTriggered atomic.Bool
+	interceptor.onCAS = func(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock data.DistributedLock) (bool, error) {
+		if replayTriggered.CompareAndSwap(false, true) {
+			// Apply write on server, discard first reply, then replay the exact
+			// same fenced CAS (as go-redis retries an EVALSHA on lost reply).
+			ok1, err1 := baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+			if err1 != nil || !ok1 {
+				return ok1, err1
+			}
+			return baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+		}
+		return baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+	}
+
+	deltaA, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err, "replayed fenced CAS after lost reply must succeed idempotently without dropping delta")
+	assert.True(t, replayTriggered.Load())
+	assert.NotEmpty(t, vfCountLogs(t, deltaA))
+
+	// Case B: write applies on server, then returns io.EOF (lost reply without
+	// client retry) -> commitVirtualFilterState confirms our CommitId landed and
+	// delivers the full delta.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	h2 := chain.CanonAt(base + 2).Hash.Hex()
+	awaitView(base+2, h2)
+
+	var eofTriggered atomic.Bool
+	interceptor.onCAS = func(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock data.DistributedLock) (bool, error) {
+		if eofTriggered.CompareAndSwap(false, true) {
+			ok1, err1 := baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+			if err1 != nil || !ok1 {
+				return ok1, err1
+			}
+			return false, io.EOF
+		}
+		return baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+	}
+
+	deltaB, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err, "applied write followed by lost-reply I/O error must confirm CommitId and deliver delta")
+	assert.True(t, eofTriggered.Load())
+	assert.NotEmpty(t, vfCountLogs(t, deltaB))
+
+	// Case C: actual conflicting write with a DIFFERENT CommitId lands before
+	// our CAS -> must fail cleanly without returning events or overwriting state.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	h3 := chain.CanonAt(base + 3).Hash.Hex()
+	awaitView(base+3, h3)
+
+	var conflictBytes []byte
+	var conflictTriggered atomic.Bool
+	interceptor.onCAS = func(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock data.DistributedLock) (bool, error) {
+		if conflictTriggered.CompareAndSwap(false, true) {
+			// Simulate a concurrent conflicting writer storing a distinct CommitId.
+			var conflicting virtualFilterState
+			require.NoError(t, common.SonicCfg.Unmarshal(newValue, &conflicting))
+			conflicting.CommitId = "conflicting-commit-id"
+			conflicting.CursorBlock = int64(base + 2)
+			var merr error
+			conflictBytes, merr = common.SonicCfg.Marshal(&conflicting)
+			require.NoError(t, merr)
+			require.NoError(t, baseStore.SetValue(ctx, key, conflictBytes, ttl))
+			return baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+		}
+		return baseStore.CompareAndSetValue(ctx, key, expectedOld, newValue, ttl, lock)
+	}
+
+	_, err = call("eth_getFilterChanges", []interface{}{filterID})
+	require.Error(t, err, "actual conflicting write with different CommitId must fail")
+	assert.True(t, conflictTriggered.Load())
+	storedAfter, gerr := baseStore.GetValue(ctx, nw.virtualFilterKey(filterID))
+	require.NoError(t, gerr)
+	assert.Equal(t, conflictBytes, storedAfter, "failed conflicting CAS must never overwrite the newer state")
 }

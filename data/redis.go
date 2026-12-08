@@ -737,6 +737,9 @@ func (r *RedisConnector) Expire(ctx context.Context, partitionKey, rangeKey stri
 
 var redisCompareAndSetScript = redis.NewScript(`
 local cur = redis.call("GET", KEYS[1])
+if cur == ARGV[2] then
+	return 1
+end
 if cur ~= ARGV[1] then
 	return 0
 end
@@ -754,6 +757,9 @@ if redis.call("GET", KEYS[2]) ~= ARGV[4] then
 	return -1
 end
 local cur = redis.call("GET", KEYS[1])
+if cur == ARGV[2] then
+	return 1
+end
 if cur ~= ARGV[1] then
 	return 0
 end
@@ -768,7 +774,10 @@ return 1
 
 // CompareAndSet atomically replaces partitionKey:rangeKey with newValue (and ttl)
 // only if the current stored value equals expectedOld and, when lock is non-nil,
-// the Redis lock key still holds this holder's token.
+// the Redis lock key still holds this holder's token. If the stored value already
+// equals newValue while the lock fence (when provided) still holds, the call
+// succeeds idempotently so a retried script after a lost reply does not fail a
+// uniquely tagged commit.
 func (r *RedisConnector) CompareAndSet(
 	ctx context.Context,
 	partitionKey, rangeKey string,
