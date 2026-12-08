@@ -1170,7 +1170,15 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
-			name:          "-32602 Nethermind invalid params with arity mismatch in data stays retryable",
+			name:          "-32602 Nethermind captured Invalid params with arity mismatch in data stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "Invalid params",
+			data:          "Incorrect parameters count, expected: 3, actual: 4",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 lowercase invalid params with arity mismatch in data stays retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}],"id":1}`,
 			code:          -32602,
 			message:       "invalid params",
@@ -1185,6 +1193,20 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			name:          "-32602 debug_storageRangeAt scalar block number rejected by Geth v1.12 common.Hash keeps default retry verdict",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 2, want 64 for common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 debug_storageRangeAt latest block tag rejected by Geth v1.12 common.Hash keeps default retry verdict",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["latest",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
 			name:          "-32602 eth_getLogs nested safe block bounds stay retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe"}],"id":1}`,
 			code:          -32602,
@@ -1196,6 +1218,20 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe","address":"0xbad"}],"id":1}`,
 			code:          -32602,
 			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 eth_getLogs contradictory blockHash and fromBlock safe stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 eth_getLogs contradictory blockHash and fromBlock safe stops sweep even with generic decoder wording",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: blockHash and fromBlock are mutually exclusive",
 			wantRetryable: false,
 		},
 	}
@@ -1246,5 +1282,24 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 		}
 		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["0xbad",false],"id":1}`, false)
 		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`, true)
+	})
+
+	t.Run("scalar hash-expected rejection keeps default retry verdict without forcing unconfigured sweep", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "invalid argument 0: hex string has length 2, want 64 for common.Hash", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("IsRetryableTowardNetwork = false, want true (default retry verdict)")
+		}
+		if common.IsExplicitlyRetryableTowardNetwork(err) {
+			t.Fatalf("IsExplicitlyRetryableTowardNetwork = true, want false (should not force unconfigured sweep)")
+		}
 	})
 }

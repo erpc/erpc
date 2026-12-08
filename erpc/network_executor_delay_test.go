@@ -587,6 +587,100 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		assert.Equal(t, int64(1), v113Calls.Load())
 	})
 
+	t.Run("debug_storageRangeAt with scalar block number recovers via configured network retry from Geth v1.12 to v1.13+", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var v112Calls, v113Calls atomic.Int64
+		v112Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_storageRangeAt" {
+				v112Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: hex string has length 2, want 64 for common.Hash"}
+			}
+			return "0x0", nil
+		})
+		v113Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_storageRangeAt" {
+				v113Calls.Add(1)
+				return map[string]any{"storage": map[string]any{}, "nextKey": nil}, nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-geth-v112", Type: common.UpstreamTypeEvm, Endpoint: v112Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-geth-v113", Type: common.UpstreamTypeEvm, Endpoint: v113Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "debug_storageRangeAt",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "debug_storageRangeAt with scalar block number must recover via configured network retry from Geth v1.12")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, jrr.GetResultString(), `"storage"`)
+		assert.Equal(t, int64(1), v112Calls.Load())
+		assert.Equal(t, int64(1), v113Calls.Load())
+	})
+
+	t.Run("eth_getLogs with contradictory blockHash and fromBlock safe stops without sweeping", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		u1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getLogs" {
+				u1Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other"}
+			}
+			return "0x0", nil
+		})
+		u2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getLogs" {
+				u2Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other"}
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-primary", Type: common.UpstreamTypeEvm, Endpoint: u1Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-secondary", Type: common.UpstreamTypeEvm, Endpoint: u2Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"safe"}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		if resp != nil {
+			defer resp.Release()
+		}
+		require.Error(t, err, "contradictory blockHash + fromBlock log filter must fail terminally")
+		assert.Equal(t, int64(1), u1Calls.Load(), "must stop after first upstream without sweeping")
+		assert.Equal(t, int64(0), u2Calls.Load(), "must not sweep secondary upstream on contradictory log filter")
+	})
+
 	t.Run("eth_getBalance with bare 32-byte block-hash selector fails over from legacy number-only Geth", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -634,56 +728,66 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 	})
 
 	t.Run("mixed-provider 4-arg eth_estimateGas recovers when Nethermind puts arity mismatch in error data", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		for _, tc := range []struct {
+			name    string
+			message string
+		}{
+			{name: "captured wire casing (Invalid params)", message: "Invalid params"},
+			{name: "lowercase variant (invalid params)", message: "invalid params"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-		var nethermindCalls, gethCalls atomic.Int64
-		nethermindSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_estimateGas" {
-				nethermindCalls.Add(1)
-				return nil, &jsonRpcErr{
-					Code:    -32602,
-					Message: "invalid params",
-					Data:    "Incorrect parameters count, expected: 3, actual: 4",
+				var nethermindCalls, gethCalls atomic.Int64
+				nethermindSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_estimateGas" {
+						nethermindCalls.Add(1)
+						return nil, &jsonRpcErr{
+							Code:    -32602,
+							Message: tc.message,
+							Data:    "Incorrect parameters count, expected: 3, actual: 4",
+						}
+					}
+					return "0x0", nil
+				})
+				gethSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_estimateGas" {
+						gethCalls.Add(1)
+						return "0x5208", nil
+					}
+					return "0x0", nil
+				})
+
+				upCfgs := []*common.UpstreamConfig{
+					{
+						Id: "a-nethermind", Type: common.UpstreamTypeEvm, Endpoint: nethermindSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+					{
+						Id: "b-geth", Type: common.UpstreamTypeEvm, Endpoint: gethSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
 				}
-			}
-			return "0x0", nil
-		})
-		gethSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_estimateGas" {
-				gethCalls.Add(1)
-				return "0x5208", nil
-			}
-			return "0x0", nil
-		})
+				netFailsafe := []*common.FailsafeConfig{{
+					MatchMethod: "eth_estimateGas",
+					Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+				}}
 
-		upCfgs := []*common.UpstreamConfig{
-			{
-				Id: "a-nethermind", Type: common.UpstreamTypeEvm, Endpoint: nethermindSrv.URL,
-				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
-			},
-			{
-				Id: "b-geth", Type: common.UpstreamTypeEvm, Endpoint: gethSrv.URL,
-				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
-			},
+				network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+				req := common.NewNormalizedRequest([]byte(
+					`{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}]}`))
+				req.SetNetwork(network)
+				resp, err := network.Forward(ctx, req)
+				require.NoError(t, err, "4-arg eth_estimateGas must recover via network retry when Nethermind returns arity mismatch in data")
+				defer resp.Release()
+
+				jrr, err := resp.JsonRpcResponse()
+				require.NoError(t, err)
+				assert.Equal(t, `"0x5208"`, jrr.GetResultString())
+				assert.Equal(t, int64(1), nethermindCalls.Load())
+				assert.Equal(t, int64(1), gethCalls.Load())
+			})
 		}
-		netFailsafe := []*common.FailsafeConfig{{
-			MatchMethod: "eth_estimateGas",
-			Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
-		}}
-
-		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
-		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}]}`))
-		req.SetNetwork(network)
-		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err, "4-arg eth_estimateGas must recover via network retry when Nethermind returns arity mismatch in data")
-		defer resp.Release()
-
-		jrr, err := resp.JsonRpcResponse()
-		require.NoError(t, err)
-		assert.Equal(t, `"0x5208"`, jrr.GetResultString())
-		assert.Equal(t, int64(1), nethermindCalls.Load())
-		assert.Equal(t, int64(1), gethCalls.Load())
 	})
 }
