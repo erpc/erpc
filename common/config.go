@@ -2103,14 +2103,15 @@ type ConsensusPolicyConfig struct {
 	fireAndForgetSet bool `yaml:"-" json:"-"`
 
 	// LazyParticipants, when true on a K-of-N policy (maxParticipants > agreementThreshold),
-	// launches only the minimum initial wave required for an unassailable quorum
-	// (max(agreementThreshold, ceil(maxParticipants/2), promotedRequiredParticipants))
+	// launches only the minimum initial wave required for a strictly unassailable quorum
+	// (max(agreementThreshold, floor(maxParticipants/2) + 1, promotedRequiredParticipants))
 	// and holds remaining tiebreaker slots in reserve. Reserve slots are launched
 	// immediately when the initial wave cannot short-circuit (upstream failure,
 	// empty response, disagreement, composition dispute) or when TiebreakerDelay
-	// (or half of an armed maxWaitOnResult cap) elapses while waiting on a slow
-	// participant. Automatically falls back to eager dispatch when fireAndForget,
-	// preferLargerResponses, preferHighestValueFor, or tx broadcast applies.
+	// (or half of an armed wait cap) elapses while waiting on a slow participant.
+	// Automatically falls back to eager dispatch when fireAndForget,
+	// preferLargerResponses, preferHighestValueFor, tx broadcast, or
+	// requiredParticipants with minAgreement > 0 applies.
 	// Default is false (eager dispatch of all maxParticipants).
 	LazyParticipants    bool `yaml:"lazyParticipants,omitempty" json:"lazyParticipants,omitempty"`
 	lazyParticipantsSet bool `yaml:"-" json:"-"`

@@ -1088,13 +1088,14 @@ func hasStrictLeadOverRemaining(a *consensusAnalysis, maxToSpawn int) bool {
 }
 
 // computeInitialParticipants returns the number of consensus participant slots
-// to launch at t=0. When lazyParticipants is disabled or short-circuiting is
-// structurally impossible (fireAndForget, preferLargerResponses, tx broadcasts,
-// or preferHighestValueFor on this method), it returns maxToSpawn (eager).
+// to launch at t=0. When lazyParticipants is disabled or short-circuiting /
+// wait-cap arming depends on full composition (fireAndForget,
+// preferLargerResponses, tx broadcasts, preferHighestValueFor on this method,
+// or requiredParticipants with minAgreement > 0), it returns maxToSpawn (eager).
 // Otherwise it returns the smallest wave that can satisfy agreementThreshold,
 // achieve a STRICT majority over all unspawned reserves (2*W > maxToSpawn, so
 // an even-N split quorum can never be suppressed), and include all promoted
-// requiredParticipants upfront.
+// participation-only requiredParticipants upfront.
 func (e *executor) computeInitialParticipants(maxToSpawn int, method string, promotedCount int) int {
 	if !e.config.lazyParticipants || maxToSpawn <= 1 {
 		return maxToSpawn
@@ -1103,6 +1104,9 @@ func (e *executor) computeInitialParticipants(maxToSpawn int, method string, pro
 		return maxToSpawn
 	}
 	if _, ok := methodFields(e.config.preferHighestValueFor, method); ok {
+		return maxToSpawn
+	}
+	if anyAgreementQuota(e.config.requiredParticipants) {
 		return maxToSpawn
 	}
 	threshold := e.config.agreementThreshold

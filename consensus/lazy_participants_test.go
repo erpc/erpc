@@ -481,7 +481,8 @@ func TestConsensus_LazyParticipants_RequiredParticipantsAndCompositionDispute(t 
 	defer resp.Release()
 	assert.Equal(t, int32(3), calls.Load(), "provisional composition dispute must spawn reserve slot 3 to satisfy minAgreement")
 
-	// Exercise real SetUpstreams + NextUpstream quota front-loading when promoted
+	// Exercise real SetUpstreams + NextUpstream quota front-loading for
+	// participation-only requiredParticipants (minAgreement == 0) when promoted
 	// count (4) exceeds the ordinary initial wave (5/2 + 1 = 3): all 4 tagged
 	// upstreams must be promoted and selected in wave 1 while the 5th stays unspawned.
 	t.Run("SetUpstreams + NextUpstream expands initial wave for promoted quotas", func(t *testing.T) {
@@ -492,8 +493,8 @@ func TestConsensus_LazyParticipants_RequiredParticipantsAndCompositionDispute(t 
 			WithLazyParticipants(true).
 			WithPreferLargerResponses(false).
 			WithRequiredParticipants([]*common.ConsensusRequiredParticipant{
-				{Tag: "role:archive", MinParticipants: 2, MinAgreement: 1},
-				{Tag: "role:canary", MinParticipants: 2, MinAgreement: 1},
+				{Tag: "role:archive", MinParticipants: 2},
+				{Tag: "role:canary", MinParticipants: 2},
 			}).
 			WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
 			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
@@ -510,33 +511,29 @@ func TestConsensus_LazyParticipants_RequiredParticipantsAndCompositionDispute(t 
 			newNamedTestUpstream("canary-2", "role:canary"),
 		})
 
+		ctx5, cancel5 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel5()
+
 		var mu sync.Mutex
 		selected := make([]string, 0, 5)
-		var waveReady sync.WaitGroup
-		waveReady.Add(4)
-		resp5, err := pol5.Run(context.Background(), req5, func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		allSelected := make(chan struct{})
+		resp5, err := pol5.Run(ctx5, req5, func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 			u, selErr := r.NextUpstream()
 			if selErr != nil {
 				return nil, selErr
 			}
 			mu.Lock()
 			selected = append(selected, u.Id())
-			n := len(selected)
+			if len(selected) == 4 {
+				close(allSelected)
+			}
 			mu.Unlock()
-			if n <= 4 {
-				waveReady.Done()
-				// Wait until all 4 wave-1 goroutines have recorded their selection
-				// so short-circuiting on 3 votes cannot race with the 4th append.
-				done := make(chan struct{})
-				go func() {
-					waveReady.Wait()
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
+			// Wait until all 4 wave-1 goroutines have recorded their selection
+			// so short-circuiting on 3 votes cannot race with the 4th append.
+			select {
+			case <-allSelected:
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 			return respWithUpstream("0xverified", u), nil
 		})
@@ -550,6 +547,58 @@ func TestConsensus_LazyParticipants_RequiredParticipantsAndCompositionDispute(t 
 		assert.ElementsMatch(t, []string{"archive-1", "archive-2", "canary-1", "canary-2"}, gotSelected,
 			"all 4 quota-promoted upstreams must run in wave 1 via NextUpstream while cheap-1 remains unspawned")
 		assert.Equal(t, int32(4), req5.ExecState().ConsensusSlots.Load())
+	})
+
+	// Policies with requiredParticipants.minAgreement > 0 fall back to eager
+	// dispatch so a slow promoted archive never strands a responsive reserve archive.
+	t.Run("minAgreement quota falls back to eager so slow promoted archive never strands responsive reserve", func(t *testing.T) {
+		pol5 := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(5).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithPreferLargerResponses(false).
+			WithMaxWaitOnEmpty(common.NewStaticDuration(100 * time.Millisecond)).
+			WithMaxWaitOnResult(common.NewStaticDuration(100 * time.Millisecond)).
+			WithRequiredParticipants([]*common.ConsensusRequiredParticipant{
+				{Tag: "role:archive", MinParticipants: 1, MinAgreement: 1},
+			}).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+			Build()
+
+		req5 := newTestRequest()
+		req5.SetUpstreams([]common.Upstream{
+			newNamedTestUpstream("ord-1"),
+			newNamedTestUpstream("ord-2"),
+			newNamedTestUpstream("ord-3"),
+			newNamedTestUpstream("archive-slow", "role:archive"),
+			newNamedTestUpstream("archive-fast", "role:archive"),
+		})
+
+		ctx5, cancel5 := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel5()
+
+		resp5, err := pol5.Run(ctx5, req5, func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			u, selErr := r.NextUpstream()
+			if selErr != nil {
+				return nil, selErr
+			}
+			if u.Id() == "archive-slow" {
+				// Stalled promoted archive that would otherwise strand the round.
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(5 * time.Second):
+					return respWithUpstream("0xverified", u), nil
+				}
+			}
+			return respWithUpstream("0xverified", u), nil
+		})
+		require.NoError(t, err, "provisional composition dispute must release archive-fast reserve instead of stranding on archive-slow")
+		require.NotNil(t, resp5)
+		defer resp5.Release()
+		assert.Equal(t, int32(5), req5.ExecState().ConsensusSlots.Load(), "reserve slot 5 (archive-fast) must have been dispatched")
 	})
 }
 
