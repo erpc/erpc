@@ -4,6 +4,7 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -257,9 +258,13 @@ func (p *PreparedProject) executeShadowRequests(
 					common.ShadowPresenceError,
 				).Inc()
 				primaryReverted := false
-				if resp != nil {
+				if resp != nil && primaryEnvelopeErr {
 					if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
-						primaryReverted = true
+						if network.Architecture() == common.ArchitectureEvm {
+							if evmErr := evm.ExtractJsonRpcError(&http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, resp, jrr, nil); evmErr != nil && common.HasErrorCode(evmErr, common.ErrCodeEndpointExecutionException) {
+								primaryReverted = true
+							}
+						}
 					}
 				} else if primaryErr != nil && common.HasErrorCode(primaryErr, common.ErrCodeEndpointExecutionException) {
 					primaryReverted = true
@@ -278,11 +283,12 @@ func (p *PreparedProject) executeShadowRequests(
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
 						Msg("shadow and primary both reached an execution verdict")
-				} else if resp == nil {
-					// Primary failed with a non-revert error (e.g. 503/timeout) while
-					// shadow reached an execution revert: neither side produced a
-					// result (error -> error already recorded above), so do not score
-					// this as a result-versus-revert mismatch.
+				} else if resp == nil || primaryEnvelopeErr {
+					// Primary failed with a non-execution error (e.g. 503/timeout or a
+					// staticResponses JSON-RPC -32603 error envelope) while shadow
+					// reached an execution revert: error -> error is already recorded
+					// in MetricShadowPresenceTransitionTotal, so neither count it as
+					// an identical verdict nor as a result-versus-revert mismatch.
 					p.Logger.Debug().
 						Err(errForward).
 						AnErr("primaryErr", primaryErr).
@@ -426,13 +432,23 @@ func (p *PreparedProject) executeShadowRequests(
 			// envelope such as staticResponses) while shadow produced a response.
 			if resp == nil || primaryEnvelopeErr {
 				if shadowEnvelopeErr {
-					telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
-						p.Config.Id,
-						ups.VendorName(),
-						network.Label(),
-						ups.Id(),
-						method,
-					).Inc()
+					sameErrCode := false
+					if resp != nil {
+						pjrr, pjerr := resp.JsonRpcResponse(ctx)
+						sjrr, sjerr := shadowResp.JsonRpcResponse(shadowCtx)
+						if pjerr == nil && pjrr != nil && pjrr.Error != nil && sjerr == nil && sjrr != nil && sjrr.Error != nil {
+							sameErrCode = pjrr.Error.Code == sjrr.Error.Code
+						}
+					}
+					if sameErrCode {
+						telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
+							p.Config.Id,
+							ups.VendorName(),
+							network.Label(),
+							ups.Id(),
+							method,
+						).Inc()
+					}
 					return
 				}
 				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(

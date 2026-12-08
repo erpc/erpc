@@ -1772,6 +1772,9 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 					req.ClearLastValidResponseIf(r)
 					r.Release()
 				}
+				if lv := req.LastValidResponse(); lv != nil && lv.ResultPresence(ctx) == common.ResultAbsent {
+					req.ClearLastValidResponseIf(lv)
+				}
 				r, err = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), block, upstreamLatestBlock(u), 0)
 			}
 			return done("maybe_reasked", r, err)
@@ -3744,9 +3747,20 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 						return vr, verr
 					}
-					if acceptEmpty && presence == common.ResultEmptySet && method == "eth_getLogs" {
+					isGateableLogsEmpty := presence == common.ResultEmptySet
+					if !isGateableLogsEmpty && !failsafeExecutor.runsConsensus(effectiveReq) && presence == common.ResultAbsent {
+						if jrr, jerr := r.JsonRpcResponse(loopCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
+							isGateableLogsEmpty = true
+						}
+					}
+					if acceptEmpty && isGateableLogsEmpty && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
+							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(loopCtx) == common.ResultAbsent {
+								effectiveReq.ClearLastValidResponseIf(lv)
+							}
+							r.Release()
+							r = nil
 							if refusal.AboveFirm() {
 								refusal.Miss(leg)
 							}
@@ -3755,6 +3769,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 								loopSpan.End()
 								return nil, err
 							}
+							presence = r.ResultPresence(loopCtx)
+							isNonPresent = presence != common.ResultPresent
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
@@ -3947,6 +3963,49 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			retryEmptyDisabled = true
 		}
 		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
+			// Before returning a final non-consensus literal JSON `null` for
+			// eth_getLogs (which the network post-forward hook will rewrite to
+			// `[]` for client compatibility), run the same logsGate / logsProbe
+			// corroboration used for `[]` so recent block-hash or range filters
+			// whose providers answered `null` while their log index catches up
+			// still probe holders or re-ask after the freshness window.
+			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
+				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
+					if bestUps := bestResp.Upstream(); bestUps != nil {
+						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps); maybe {
+							effectiveReq.ClearLastValidResponseIf(bestResp)
+							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
+								effectiveReq.ClearLastValidResponseIf(lv)
+							}
+							bestResp.Release()
+							bestResp = nil
+							if refusal := effectiveReq.HeadRefusal(); refusal.AboveFirm() {
+								refusal.Miss(leg)
+							}
+							snap := effectiveReq.ExecState().Snapshot()
+							sendProbe := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+								vlg := lg.With().Str("upstreamId", v.Id()).Logger()
+								vr, verr := tryForward(v, effectiveReq, c, &vlg, snap.Hedges, snap.Attempts, snap.Retries)
+								if e := n.normalizeResponse(c, effectiveReq, vr); e != nil {
+									verr = e
+								}
+								effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
+								if vr != nil {
+									vr.SetUpstream(v)
+									vr.WithRequest(effectiveReq)
+								}
+								return vr, verr
+							}
+							probed, probeErr := n.logsProbe(execSpanCtx, effectiveReq, bestUps, toBlock, sendProbe)
+							if probeErr != nil {
+								common.SetTraceSpanError(execSpan, probeErr)
+								return nil, probeErr
+							}
+							bestResp = probed
+						}
+					}
+				}
+			}
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()
@@ -3956,7 +4015,29 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			return bestResp, nil
 		}
 		if bestResp != nil {
-			effectiveReq.SetLastValidResponse(execSpanCtx, bestResp)
+			// Do not stash an uncorroborated eth_getLogs literal JSON null into
+			// LastValidResponse when logsGate says matching logs may exist:
+			// otherwise terminal fallback after retries exhaust could resurrect
+			// and rewrite it to [] without corroboration.
+			stashLVR := true
+			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
+				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
+					if bestUps := bestResp.Upstream(); bestUps != nil {
+						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps); maybe {
+							effectiveReq.ClearLastValidResponseIf(bestResp)
+							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
+								effectiveReq.ClearLastValidResponseIf(lv)
+							}
+							stashLVR = false
+						}
+					}
+				}
+			}
+			if stashLVR {
+				effectiveReq.SetLastValidResponse(execSpanCtx, bestResp)
+			} else {
+				bestResp.Release()
+			}
 		}
 
 		// For consensus, return the raw upstream error so the consensus

@@ -648,6 +648,7 @@ var consensusRules = []consensusRule{
 			nonEmptyAtBest := 0
 			emptyAtBest := 0
 			errAtBest := 0
+			nonMissingErrAtBest := 0
 			for _, g := range validGroups {
 				if g.Count != bestCount {
 					continue
@@ -659,13 +660,21 @@ var consensusRules = []consensusRule{
 					emptyAtBest++
 				case ResponseTypeConsensusError:
 					errAtBest++
+					if !groupIsMissingDataAbstention(g) {
+						nonMissingErrAtBest++
+					}
 				}
 			}
 			// Dispute any same-class tie (2x data-A vs 2x data-B, 2x null vs 2x [],
-			// 2x err-A vs 2x err-B) AND any empty-vs-consensus-error tie (2x null
-			// vs 2x revert), since preferNonEmpty does not distinguish absent
-			// results from execution errors.
-			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1 || (emptyAtBest > 0 && errAtBest > 0)
+			// 2x err-A vs 2x err-B), any empty-vs-consensus-error tie (2x null vs
+			// 2x revert), and any present-vs-non-missing-error tie (e.g. 2x eth_call
+			// success vs 2x execution revert), since preferNonEmpty under ReturnError
+			// must not mask an agreed execution error or pick by map iteration order.
+			// Missing-data abstentions without a waiver opt-in remain excluded so
+			// missing×2 + data×2 keeps its established default behavior.
+			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1 ||
+				(emptyAtBest > 0 && errAtBest > 0) ||
+				(nonEmptyAtBest > 0 && nonMissingErrAtBest > 0)
 		},
 		Action: func(a *consensusAnalysis) *slotResult {
 			return &slotResult{

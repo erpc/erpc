@@ -3717,3 +3717,251 @@ func TestResultPresence_ShadowSkipsSvmSendTransactionOnTimeout(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	assert.Equal(t, int32(0), shadowHits.Load(), "Solana sendTransaction must NEVER be mirrored to shadow after post-dispatch timeout")
 }
+
+// TestResultPresence_LogsGateCorroboratesFinalNullBlockHashFilter verifies that
+// a non-consensus eth_getLogs request by blockHash targeting a recent block
+// whose providers both return JSON null on the initial sweep still runs
+// logsGate + logsProbe before returning or rewriting null to []: the re-ask
+// after the freshness window recovers the indexed logs, and if the re-ask also
+// returns null the earlier peer null is cleared from LastValidResponse so no
+// fallback resurrects it into [].
+func TestResultPresence_LogsGateCorroboratesFinalNullBlockHashFilter(t *testing.T) {
+	const blockHash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	nonZeroBloom := "0x" + strings.Repeat("ff", 256)
+	recentHdrRaw := []byte(`{` +
+		`"number":"0x11118889",` +
+		`"hash":"` + blockHash + `",` +
+		`"parentHash":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",` +
+		`"transactionsRoot":"0x1111111111111111111111111111111111111111111111111111111111111111",` +
+		`"gasUsed":"0x5208",` +
+		`"logsBloom":"` + nonZeroBloom + `",` +
+		`"timestamp":"0x6702a8f2"` +
+		`}`)
+
+	runCase := func(t *testing.T, reaskResult interface{}) (*common.NormalizedRequest, *common.NormalizedResponse, error, int32, int32) {
+		t.Helper()
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var rpc1Calls, rpc2Calls atomic.Int32
+		// Call 1 to rpc1 returns JSON null; call 2 (logsProbe re-ask) returns reaskResult.
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": reaskResult})
+
+		// rpc2 returns JSON null on the initial sweep.
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+		require.NoError(t, err)
+
+		reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+			Id: "logs_gate_final_null_hash",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Integrity: &common.IntegrityConfig{
+					IntegritySettings: common.IntegritySettings{
+						Checks: map[string]*common.IntegrityCheckConfig{
+							"getLogsEmptyGate": {Enabled: util.BoolPtr(true)},
+						},
+					},
+				},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+				{Id: "rpc2", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+			},
+		}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+		require.NoError(t, err)
+		reg.Bootstrap(ctx)
+
+		prj, err := reg.GetProject("logs_gate_final_null_hash")
+		require.NoError(t, err)
+		nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+		require.NoError(t, err)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		// Seed sub-second block time so FreshnessWindow uses its 2s floor rather than 36s cold default.
+		nw.metricsTracker.SampleConfirmedHeaderTime(nw.Id(), nw.Label(), 0x11118885, 0x6702a8f0)
+		nw.metricsTracker.SampleConfirmedHeaderTime(nw.Id(), nw.Label(), 0x11118887, 0x6702a8f1)
+		nw.metricsTracker.SampleConfirmedHeaderTime(nw.Id(), nw.Label(), 0x11118889, 0x6702a8f2)
+
+		// Pin the recent non-empty header via intake so logsGate knows matching logs may exist at blockHash.
+		sh, perr := evm.ParseSourceHeader(recentHdrRaw)
+		require.NoError(t, perr)
+		ct := nw.laneTracker("")
+		require.NotNil(t, ct)
+		require.Eventually(t, func() bool {
+			nw.intake.Observe(evm.Observation{Upstream: "rpc1", Header: sh, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+			evm.SyncTrackersForTest(ctx, nw)
+			_, held := ct.HeaderByHash(blockHash)
+			return held
+		}, 2*time.Second, 10*time.Millisecond, "chain tracker must hold the observed recent block header")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"` + blockHash + `"}]}`))
+		resp, fwdErr := nw.Forward(ctx, req)
+		return req, resp, fwdErr, rpc1Calls.Load(), rpc2Calls.Load()
+	}
+
+	t.Run("ReaskRecoversIndexedLogs", func(t *testing.T) {
+		_, resp, fwdErr, rpc1Calls, rpc2Calls := runCase(t, []interface{}{map[string]interface{}{"logIndex": "0x0", "blockHash": blockHash}})
+		require.NoError(t, fwdErr)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, int32(2), rpc1Calls, "logsGate must re-ask rpc1 after initial nulls on a recent block-hash filter")
+		assert.Equal(t, int32(1), rpc2Calls)
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(context.Background()))
+		jrr, jerr := resp.JsonRpcResponse(context.Background())
+		require.NoError(t, jerr)
+		assert.True(t, jrr.HasNonEmptyArrayResult(), "re-asked logs must be returned instead of rewriting initial null to []")
+	})
+
+	t.Run("ReaskNullClearsPeerNullFromLastValidResponse", func(t *testing.T) {
+		req, resp, fwdErr, rpc1Calls, rpc2Calls := runCase(t, nil)
+		require.Error(t, fwdErr)
+		assert.True(t, common.HasErrorCode(fwdErr, common.ErrCodeUpstreamBlockUnavailable), "expected ErrUpstreamBlockUnavailable when re-ask also returns null, got %v", fwdErr)
+		assert.Nil(t, resp)
+		assert.Equal(t, int32(2), rpc1Calls)
+		assert.Equal(t, int32(1), rpc2Calls)
+		assert.Nil(t, req.LastValidResponse(), "peer null in LastValidResponse must be cleared so fallback cannot resurrect it into []")
+	})
+}
+
+// TestResultPresence_ShadowStaticInternalErrorVsRevertNotIdentical verifies
+// that a configured staticResponses JSON-RPC internal error (-32603) paired
+// with a shadow execution revert (code 3) emits error -> error in presence
+// telemetry WITHOUT counting as an identical verdict or result-vs-revert mismatch.
+func TestResultPresence_ShadowStaticInternalErrorVsRevertNotIdentical(t *testing.T) {
+	const shadowId = "shadow-static-internal-vs-revert"
+	const method = "eth_call"
+
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+		Reply(200).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error":   map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0x"},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	rate := 1.0
+	callParams := []interface{}{map[string]interface{}{"to": "0x0000000000000000000000000000000000000001", "data": "0x"}, "0x1"}
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_static_internal_vs_revert",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+			StaticResponses: []*common.StaticResponseConfig{{
+				Method: method,
+				Params: callParams,
+				Response: &common.StaticResponseBodyConfig{
+					Error: &common.StaticResponseErrorConfig{
+						Code:    -32603,
+						Message: "internal error",
+					},
+				},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+			{
+				Id:       shadowId,
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+				Shadow: &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_static_internal_vs_revert")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+	for _, su := range nw.ShadowUpstreams() {
+		require.Eventually(t, func() bool {
+			return su.EvmStatePoller().LatestBlock() >= 1
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+
+	beforeErrErr := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+		"upstream": shadowId, "category": method, "primary_presence": "error", "shadow_presence": "error",
+	})
+	beforeIdentical := shadowCmpCount(telemetry.MetricShadowResponseIdenticalTotal, map[string]string{
+		"upstream": shadowId, "category": method,
+	})
+	beforeMismatch := shadowCmpCount(telemetry.MetricShadowResponseMismatchTotal, map[string]string{
+		"upstream": shadowId, "category": method,
+	})
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x1"]}`))
+	resp, fwdErr := prj.Forward(ctx, nw.Id(), req)
+	require.NoError(t, fwdErr)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	require.Eventually(t, func() bool {
+		return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+			"upstream": shadowId, "category": method, "primary_presence": "error", "shadow_presence": "error",
+		}) >= beforeErrErr+1
+	}, 2*time.Second, 10*time.Millisecond, "static -32603 vs shadow revert must record error -> error presence transition")
+	assert.Equal(t, beforeIdentical, shadowCmpCount(telemetry.MetricShadowResponseIdenticalTotal, map[string]string{
+		"upstream": shadowId, "category": method,
+	}), "static -32603 internal error must NOT count as identical to a shadow execution revert")
+	assert.Equal(t, beforeMismatch, shadowCmpCount(telemetry.MetricShadowResponseMismatchTotal, map[string]string{
+		"upstream": shadowId, "category": method,
+	}), "error-vs-revert must NOT count as a result-vs-revert mismatch")
+}

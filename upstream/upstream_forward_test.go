@@ -155,15 +155,17 @@ func TestUpstreamForward_SuccessRecordsAttemptAndLastValidResponse(t *testing.T)
 func TestUpstreamForward_ResponseShapesClassifyOutcome(t *testing.T) {
 	cases := []struct {
 		name          string
+		method        string
 		resp          func(req *common.NormalizedRequest) *common.NormalizedResponse
 		wantOutcome   common.UpstreamAttemptOutcome
 		wantLastValid bool
 	}{
-		{"empty hex result is success", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeSuccess, true},
-		{"empty array on collection is empty", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `[]`) }, common.UpstreamOutcomeEmpty, true},
-		{"null result", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `null`) }, common.UpstreamOutcomeEmpty, true},
+		{"empty hex result on scalar method is success", "eth_call", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeSuccess, true},
+		{"scalar placeholder on strict array method is empty", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeEmpty, true},
+		{"empty array on collection is empty", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `[]`) }, common.UpstreamOutcomeEmpty, true},
+		{"null result", "eth_getLogs", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `null`) }, common.UpstreamOutcomeEmpty, true},
 		// An error body has no result: it reads as empty, and is never kept as the last valid response.
-		{"json-rpc error body", stubRpcError, common.UpstreamOutcomeEmpty, false},
+		{"json-rpc error body", "eth_getLogs", stubRpcError, common.UpstreamOutcomeEmpty, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,7 +174,7 @@ func TestUpstreamForward_ResponseShapesClassifyOutcome(t *testing.T) {
 				return tc.resp(req), nil
 			})
 			u := env.mustUpstream(t, &common.UpstreamConfig{Id: "fwd-shape"}, sc)
-			req := fwdReq("eth_getLogs")
+			req := fwdReq(tc.method)
 			resp, err := u.Forward(env.ctx, req, false, false)
 			require.NoError(t, err)
 			require.NotNil(t, resp)
