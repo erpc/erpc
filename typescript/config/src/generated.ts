@@ -693,6 +693,16 @@ export interface GrpcConnectorConfig {
    * to addresses reporting SERVING. Empty (default) disables health checking.
    */
   healthCheckService?: string;
+  /**
+   * ForwardUserId attaches the request's resolved user id as outgoing
+   * x-erpc-user-id gRPC metadata on every call (unary, streaming, and cache
+   * reads), unless grpc.headers pins that key. The id comes from whichever
+   * auth strategy resolved the caller (client IP or CIDR under network auth,
+   * wallet address under siwe, JWT sub, database user id, secret id) or from
+   * trustUserIdHeader. Enable only for trusted internal BDS backends; default
+   * false prevents leaking caller identities to third-party providers.
+   */
+  forwardUserId?: boolean;
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
@@ -1179,6 +1189,10 @@ export interface GrpcUpstreamConfig {
    * HealthCheckService: see GrpcConnectorConfig.HealthCheckService.
    */
   healthCheckService?: string;
+  /**
+   * ForwardUserId: see GrpcConnectorConfig.ForwardUserId.
+   */
+  forwardUserId?: boolean;
 }
 export interface EvmUpstreamConfig {
   chainId: number /* int64 */;
