@@ -3392,6 +3392,13 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 		base.FireAndForget = child.FireAndForget
 		base.fireAndForgetSet = true
 	}
+	if child.lazyParticipantsSet {
+		base.LazyParticipants = child.LazyParticipants
+		base.lazyParticipantsSet = true
+	}
+	if child.TiebreakerDelay != nil {
+		base.TiebreakerDelay = child.TiebreakerDelay.Copy()
+	}
 	if child.MaxWaitOnResult != nil {
 		base.MaxWaitOnResult = child.MaxWaitOnResult.Copy()
 	}

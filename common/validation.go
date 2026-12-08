@@ -1478,6 +1478,14 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	if c.MaxParticipants < c.AgreementThreshold {
 		return fmt.Errorf("consensus.maxParticipants must be greater than or equal to agreementThreshold")
 	}
+	if c.TiebreakerDelay != nil {
+		if c.TiebreakerDelay.Base < 0 || c.TiebreakerDelay.Min < 0 || c.TiebreakerDelay.Max < 0 {
+			return fmt.Errorf("consensus.tiebreakerDelay durations must not be negative")
+		}
+		if err := c.TiebreakerDelay.validate("consensus.tiebreakerDelay"); err != nil {
+			return err
+		}
+	}
 	if c.PunishMisbehavior != nil {
 		if err := c.PunishMisbehavior.Validate(); err != nil {
 			return err
