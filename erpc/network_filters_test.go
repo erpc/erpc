@@ -3585,3 +3585,346 @@ func TestVirtualFilters_IdempotentCommitOnLostReplyVsConflict(t *testing.T) {
 	require.NoError(t, gerr)
 	assert.Equal(t, conflictBytes, storedAfter, "failed conflicting CAS must never overwrite the newer state")
 }
+
+// TestVirtualFilters_BlockPollMidPollReorgRejectedWithoutMixedBranches verifies
+// that a multi-block eth_newBlockFilter poll rejects mixed-branch headers when
+// a reorg occurs between reading height N and height N+1, leaving the cursor
+// uncommitted so the retry cleanly emits both replacement hashes on branch B.
+func TestVirtualFilters_BlockPollMidPollReorgRejectedWithoutMixedBranches(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 137, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	httpA, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+	httpB, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	var stallHeight atomic.Uint64
+	var stallArmed atomic.Bool
+	blockEntered := make(chan struct{})
+	blockRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBlock := func() {
+		releaseOnce.Do(func() { close(blockRelease) })
+	}
+	defer releaseBlock()
+
+	hook := func(method string, _ json.RawMessage, params []json.RawMessage) ([]byte, bool) {
+		if method == "eth_getBlockByNumber" && len(params) >= 1 && stallArmed.Load() {
+			var tag string
+			if json.Unmarshal(params[0], &tag) == nil && strings.HasPrefix(tag, "0x") {
+				if bn, perr := common.HexToInt64(tag); perr == nil && uint64(bn) == stallHeight.Load() {
+					if stallArmed.CompareAndSwap(true, false) {
+						close(blockEntered)
+						<-blockRelease
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	urlA := vfHTTPProxy(t, httpA.URL(), hook)
+	urlB := vfHTTPProxy(t, httpB.URL(), hook)
+	// Registered after vfHTTPProxy so LIFO cleanup releases any blocked handler
+	// before httptest.Server.Close runs.
+	t.Cleanup(releaseBlock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Multiplexing = util.BoolPtr(false)
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(httpA.ID, urlA, common.SubscriptionSourceAlways), sourceUpstream(httpB.ID, urlB, common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
+	callPinned := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		// Pin to single upstream http-a so advanceBlocksFilter fetches headers
+		// by number (no global pin fast path) and exercises header parent-hash
+		// continuity across the mid-poll reorg.
+		r.SetDirectives(&common.RequestDirectives{UseUpstream: httpA.ID})
+		r.SetNetwork(nw)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+	t.Cleanup(nw.wait)
+
+	bfRaw, err := callPinned("eth_newBlockFilter", []interface{}{})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(bfRaw, &filterID))
+
+	// Advance 2 blocks on branch A: base+1 (H1_A) and base+2 (H2_A).
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 2)
+	h1A := chain.CanonAt(base + 1).Hash.Hex()
+	h2A := chain.CanonAt(base + 2).Hash.Hex()
+	awaitView(base+2, h2A)
+	for _, up := range nw.AllUpstreams() {
+		if up.Id() == httpA.ID {
+			if sp := up.EvmStatePoller(); sp != nil && !sp.IsObjectNull() {
+				_, _ = sp.PollLatestBlockNumber(ctx)
+			}
+		}
+	}
+	require.Eventually(t, func() bool {
+		h := nw.headFor(tipScope{sel: httpA.ID})
+		return h != nil && uint64(h.Latest) == base+2
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Stall the poll right before fetching base+2 (after base+1 already returned H1_A).
+	stallHeight.Store(base + 2)
+	stallArmed.Store(true)
+	pollErrCh := make(chan error, 1)
+	go func() {
+		_, perr := callPinned("eth_getFilterChanges", []interface{}{filterID})
+		pollErrCh <- perr
+	}()
+
+	select {
+	case <-blockEntered:
+	case perr := <-pollErrCh:
+		require.FailNowf(t, "block poll exited before reaching base+2 fetch hook", "err=%v", perr)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for block poll to reach base+2 fetch hook")
+	}
+
+	// Trigger a same-height 2-block reorg replacing BOTH base+1 and base+2 with
+	// branch B while base+2 fetch is paused.
+	chain.Rewind(2)
+	vfMint(chain, 2)
+	h1B := chain.CanonAt(base + 1).Hash.Hex()
+	h2B := chain.CanonAt(base + 2).Hash.Hex()
+	require.NotEqual(t, h1A, h1B)
+	require.NotEqual(t, h2A, h2B)
+	nw.chainTracker.MarkRead()
+	awaitView(base+2, h2B)
+
+	releaseBlock()
+	var midErr error
+	select {
+	case midErr = <-pollErrCh:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for block poll to finish after release")
+	}
+	require.Error(t, midErr, "block poll straddling a 2-block reorg must reject mixed branches without committing")
+	assert.ErrorIs(t, midErr, errVirtualFilterBranchMismatch)
+
+	// Cursor must remain at base (never committed H2_B over mixed [H1_A, H2_B]).
+	stAfter, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(base), stAfter.CursorBlock)
+
+	// Retry delivers both canonical hashes on branch B cleanly.
+	retryRaw, err := callPinned("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	assert.Equal(t, []string{h1B, h2B}, vfCountStrings(t, retryRaw))
+}
+
+// TestVirtualFilters_SparseCatchUpRetainsSubsequentPinsForTipReorg verifies
+// that merging log checkpoints from earlier blocks in a multi-block catch-up
+// poll never truncates confirmed pinned checkpoints for subsequent empty blocks,
+// so a later tip-only reorg within a small reorgWindow rewinds to endBlock-1
+// instead of losing intermediate pins and invalidating the filter.
+func TestVirtualFilters_SparseCatchUpRetainsSubsequentPinsForTipReorg(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 139, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	httpA, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+	httpB, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	// Return logs ONLY from sparseOnlyHeight during the catch-up poll so
+	// subsequent blocks (sparseOnlyHeight+1 .. sparseOnlyHeight+4) have zero
+	// logs and rely on their pinned checkpoints in state.History.
+	var sparseOnlyHeight atomic.Uint64
+	var sparseActive atomic.Bool
+	hook := func(method string, id json.RawMessage, params []json.RawMessage) ([]byte, bool) {
+		if method == "eth_getLogs" && sparseActive.Load() {
+			if len(params) >= 1 {
+				var obj map[string]interface{}
+				if json.Unmarshal(params[0], &obj) == nil {
+					if _, hasBH := obj["blockHash"]; hasBH {
+						out, _ := json.Marshal(map[string]interface{}{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  []interface{}{},
+						})
+						return out, true
+					}
+				}
+			}
+			bn := sparseOnlyHeight.Load()
+			blk := chain.CanonAt(bn)
+			if blk != nil {
+				out, _ := json.Marshal(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": []map[string]interface{}{{
+						"address":          "0x0000000000000000000000000000000000000001",
+						"topics":           []string{"0x0000000000000000000000000000000000000000000000000000000000000001"},
+						"data":             "0x",
+						"blockNumber":      fmt.Sprintf("0x%x", blk.Number),
+						"blockHash":        blk.Hash.Hex(),
+						"transactionHash":  "0x00000000000000000000000000000000000000000000000000000000000000bb",
+						"transactionIndex": "0x0",
+						"logIndex":         "0x0",
+						"removed":          false,
+					}},
+				})
+				return out, true
+			}
+		}
+		return nil, false
+	}
+	urlA := vfHTTPProxy(t, httpA.URL(), hook)
+	urlB := vfHTTPProxy(t, httpB.URL(), hook)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{
+			Enabled:     true,
+			ReorgWindow: 2,
+		}
+	}, sourceUpstream(httpA.ID, urlA, common.SubscriptionSourceAlways), sourceUpstream(httpB.ID, urlB, common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+	t.Cleanup(nw.wait)
+
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{
+		"address": "0x0000000000000000000000000000000000000001",
+	}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Advance 5 blocks: only base+1 has a matching log; base+2..base+5 have none.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 5)
+	h5Old := chain.CanonAt(base + 5).Hash.Hex()
+	awaitView(base+5, h5Old)
+
+	sparseOnlyHeight.Store(base + 1)
+	sparseActive.Store(true)
+	p1Raw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	p1Logs := vfCountLogs(t, p1Raw)
+	require.Len(t, p1Logs, 1)
+
+	// Confirm state.History preserved pinned checkpoints for base+2, base+3,
+	// base+4, and base+5 in ascending height order (not truncated by base+1).
+	st1, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	histMap := make(map[int64]string, len(st1.History))
+	var prevN int64 = -1
+	for _, cp := range st1.History {
+		assert.Greater(t, cp.Number, prevN, "state.History must stay strictly ascending")
+		prevN = cp.Number
+		histMap[cp.Number] = cp.Hash
+	}
+	for b := base + 1; b <= base+5; b++ {
+		assert.Equal(t, chain.CanonAt(b).Hash.Hex(), histMap[int64(b)], "checkpoint for block %d must be preserved", b)
+	}
+
+	// Now trigger a same-height 1-block tip-only reorg replacing ONLY base+5
+	// (with ReorgWindow=2 -> minFloor=base+3 > base+1). Because base+4's pin
+	// was preserved, walkback matches base+4 immediately and replays ONLY
+	// base+5 without invalidating the filter or re-emitting base+1.
+	sparseActive.Store(false)
+	chain.Rewind(1)
+	vfMint(chain, 1)
+	h5New := chain.CanonAt(base + 5).Hash.Hex()
+	require.NotEqual(t, h5Old, h5New)
+	nw.chainTracker.MarkRead()
+	awaitView(base+5, h5New)
+
+	p2Raw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err, "tip-only reorg after sparse catch-up must match preserved pin at base+4 without invalidating")
+	for _, entry := range vfCountLogs(t, p2Raw) {
+		assert.Equal(t, h5New, entry["blockHash"], "tip-only reorg must replay only base+5, not earlier surviving blocks")
+	}
+
+	st2, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(base+5), st2.CursorBlock)
+	assert.Equal(t, h5New, st2.CursorHash)
+}

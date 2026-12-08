@@ -940,6 +940,8 @@ func (n *Network) advanceLogsFilter(
 	}
 	// Record pinned unfinalized checkpoints across the advanced span so shallow
 	// reorgs find an exact surviving ancestor even on blocks with zero logs.
+	// Use upsertFilterCheckpoint so merging logs and pins in any order never
+	// discards higher confirmed checkpoints.
 	if endBlock > finalizedBlock && endBlock >= fromBlock {
 		unfinStart := fromBlock
 		if finalizedBlock+1 > unfinStart {
@@ -950,17 +952,17 @@ func (n *Network) advanceLogsFilter(
 		}
 		for b := unfinStart; b < endBlock; b++ {
 			if ph := n.pinnedBlockHash(req, b); ph != "" {
-				state.History = appendFilterCheckpoint(state.History, b, ph)
+				state.History = upsertFilterCheckpoint(state.History, b, ph)
 			}
 		}
 	}
 	for _, blk := range incomingBlocks {
 		if blk.Hash != "" {
-			state.History = appendFilterCheckpoint(state.History, blk.Number, blk.Hash)
+			state.History = upsertFilterCheckpoint(state.History, blk.Number, blk.Hash)
 		}
 	}
 	if endHash != "" {
-		state.History = appendFilterCheckpoint(state.History, endBlock, endHash)
+		state.History = upsertFilterCheckpoint(state.History, endBlock, endHash)
 	}
 
 	if err := n.commitVirtualFilterState(ctx, filterID, rawLoaded, state, lock); err != nil {
@@ -1017,6 +1019,45 @@ func (n *Network) advanceBlocksFilter(
 		}
 	}()
 
+	// Snapshot the scoped tracker view once before reading blocks so every pin
+	// lookup in this poll comes from a single branch view.
+	var snapView evm.View
+	hasSnapView := false
+	if t := n.virtualFilterTracker(req); t != nil {
+		snapView = t.View()
+		hasSnapView = true
+	}
+	snapPin := func(blockNum int64) string {
+		if !hasSnapView || blockNum < 0 {
+			return ""
+		}
+		c, pinned := snapView.PinAt(uint64(blockNum))
+		if !pinned || c.Hash == ([32]byte{}) {
+			return ""
+		}
+		return "0x" + hex.EncodeToString(c.Hash[:])
+	}
+
+	// Track parent-child continuity across consecutive blocks in this poll so a
+	// mid-poll reorg can never commit hashes from two different branches under
+	// a single cursor.
+	var (
+		prevBlockNum   int64
+		prevBlockHash  string
+		prevBlockValid bool
+	)
+	if !reorged && state.CursorBlock >= 0 && state.CursorHash != "" && fromBlock == state.CursorBlock+1 {
+		prevBlockNum = state.CursorBlock
+		prevBlockHash = state.CursorHash
+		prevBlockValid = true
+	} else if reorged && fromBlock > 0 {
+		if ph := snapPin(fromBlock - 1); ph != "" {
+			prevBlockNum = fromBlock - 1
+			prevBlockHash = ph
+			prevBlockValid = true
+		}
+	}
+
 	// Stop fetching early if we already made forward progress and the lock lease
 	// is nearing expiry, so we commit cleanly under a valid fence and let the
 	// next poll continue from lastDelivered + 1.
@@ -1031,22 +1072,32 @@ func (n *Network) advanceBlocksFilter(
 		if b > fromBlock && lastDelivered >= fromBlock && time.Now().After(softStop) {
 			break
 		}
-		if h := n.pinnedBlockHash(req, b); h != "" {
+		if h := snapPin(b); h != "" {
+			if prevBlockValid && prevBlockNum == b-1 && prevBlockHash != "" {
+				if prevPin := snapPin(b - 1); prevPin != "" && !strings.EqualFold(prevPin, prevBlockHash) {
+					n.countVirtualFilter(method, vfOutcomeError)
+					return nil, errVirtualFilterBranchMismatch
+				}
+			}
 			hashes = append(hashes, h)
 			if b > finalizedBlock {
 				deliveredCheckpoints = append(deliveredCheckpoints, virtualFilterCheckpoint{Number: b, Hash: h})
 			}
 			lastDelivered = b
 			lastHash = h
+			prevBlockNum = b
+			prevBlockHash = h
+			prevBlockValid = true
 			continue
 		}
-		h, subResp, err := n.fetchBlockHashByNumber(ctx, req, b)
+		h, parentHash, subResp, err := n.fetchBlockHeaderByNumber(ctx, req, b)
 		if err != nil {
 			if isConfirmedPermanentBlockGap(err) {
 				// Confirmed permanent chain gap (e.g. Filecoin null round): advance
 				// cursor past the empty height without emitting a block hash.
 				lastDelivered = b
 				lastHash = ""
+				prevBlockValid = false
 				continue
 			}
 			if lastSubResp != nil {
@@ -1070,18 +1121,50 @@ func (n *Network) advanceBlocksFilter(
 			// Block not available yet: stop cleanly before it so no block is skipped.
 			break
 		}
+		// Reject fetched headers that do not connect to the preceding block on
+		// the same branch (e.g., a reorg occurred between consecutive reads).
+		if prevBlockValid && prevBlockNum == b-1 && prevBlockHash != "" && parentHash != "" && !strings.EqualFold(parentHash, prevBlockHash) {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, errVirtualFilterBranchMismatch
+		}
 		hashes = append(hashes, h)
 		if b > finalizedBlock {
 			deliveredCheckpoints = append(deliveredCheckpoints, virtualFilterCheckpoint{Number: b, Hash: h})
 		}
 		lastDelivered = b
 		lastHash = h
+		prevBlockNum = b
+		prevBlockHash = h
+		prevBlockValid = true
 	}
 
 	if lastDelivered < fromBlock && (!reorged || endBlock >= fromBlock) {
 		n.maybeTouchVirtualFilter(ctx, filterID, state)
 		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
+	}
+
+	// Post-read branch verification for unfinalized blocks: confirm no mid-poll
+	// reorg invalidated any delivered unfinalized block or the committed cursor
+	// hash before committing state.
+	if lastDelivered >= fromBlock && len(deliveredCheckpoints) > 0 {
+		for _, cp := range deliveredCheckpoints {
+			if post := n.pinnedBlockHash(req, cp.Number); post != "" && !strings.EqualFold(post, cp.Hash) {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+		}
+		if lastDelivered > finalizedBlock && lastHash != "" {
+			postEndHash, herr := n.canonicalBlockHash(ctx, req, lastDelivered)
+			if herr != nil {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, herr
+			}
+			if postEndHash == "" || !strings.EqualFold(postEndHash, lastHash) {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+		}
 	}
 
 	if reorged {
@@ -1099,14 +1182,14 @@ func (n *Network) advanceBlocksFilter(
 	if len(deliveredCheckpoints) > 0 {
 		for _, cp := range deliveredCheckpoints {
 			if cp.Number > finalizedBlock && cp.Hash != "" {
-				state.History = appendFilterCheckpoint(state.History, cp.Number, cp.Hash)
+				state.History = upsertFilterCheckpoint(state.History, cp.Number, cp.Hash)
 			}
 		}
 	}
 	state.CursorBlock = lastDelivered
 	if lastDelivered > finalizedBlock && lastHash != "" {
 		state.CursorHash = lastHash
-		state.History = appendFilterCheckpoint(state.History, lastDelivered, lastHash)
+		state.History = upsertFilterCheckpoint(state.History, lastDelivered, lastHash)
 	} else {
 		state.CursorHash = ""
 	}
@@ -1416,43 +1499,44 @@ func (n *Network) canonicalBlockHash(ctx context.Context, req *common.Normalized
 	if h := n.pinnedBlockHash(req, blockNum); h != "" {
 		return h, nil
 	}
-	h, subResp, err := n.fetchBlockHashByNumber(ctx, req, blockNum)
+	h, _, subResp, err := n.fetchBlockHeaderByNumber(ctx, req, blockNum)
 	if subResp != nil {
 		subResp.Release()
 	}
 	return h, err
 }
 
-func (n *Network) fetchBlockHashByNumber(ctx context.Context, parentReq *common.NormalizedRequest, blockNum int64) (string, *common.NormalizedResponse, error) {
+func (n *Network) fetchBlockHeaderByNumber(ctx context.Context, parentReq *common.NormalizedRequest, blockNum int64) (string, string, *common.NormalizedResponse, error) {
 	subResp, err := n.forwardVirtualFilterSubRequest(ctx, parentReq, "eth_getBlockByNumber", []interface{}{formatHexUint64(uint64(blockNum)), false})
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	jrr, err := subResp.JsonRpcResponse(ctx)
 	if err != nil || jrr == nil {
 		subResp.Release()
 		if err != nil {
-			return "", nil, err
+			return "", "", nil, err
 		}
-		return "", nil, errors.New("empty eth_getBlockByNumber response")
+		return "", "", nil, errors.New("empty eth_getBlockByNumber response")
 	}
 	var buf bytes.Buffer
 	if _, err := jrr.WriteResultTo(&buf, false); err != nil {
 		subResp.Release()
-		return "", nil, err
+		return "", "", nil, err
 	}
 	raw := bytes.TrimSpace(buf.Bytes())
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return "", subResp, nil
+		return "", "", subResp, nil
 	}
 	var hdr struct {
-		Hash string `json:"hash"`
+		Hash       string `json:"hash"`
+		ParentHash string `json:"parentHash"`
 	}
 	if err := common.SonicCfg.Unmarshal(raw, &hdr); err != nil {
 		subResp.Release()
-		return "", nil, err
+		return "", "", nil, err
 	}
-	return strings.ToLower(strings.TrimSpace(hdr.Hash)), subResp, nil
+	return strings.ToLower(strings.TrimSpace(hdr.Hash)), strings.ToLower(strings.TrimSpace(hdr.ParentHash)), subResp, nil
 }
 
 func (n *Network) fetchBlockNumberByTag(ctx context.Context, parentReq *common.NormalizedRequest, tag string) (int64, error) {
@@ -2166,22 +2250,28 @@ func combineRemovedAndCanonicalLogs(removed []json.RawMessage, canonicalRaw []by
 	return common.SonicCfg.Marshal(all)
 }
 
-func appendFilterCheckpoint(history []virtualFilterCheckpoint, blockNum int64, hash string) []virtualFilterCheckpoint {
+// upsertFilterCheckpoint inserts or updates (blockNum, hash) in ascending
+// height order without discarding higher checkpoints, keeping at most the
+// newest maxVirtualFilterHistory entries.
+func upsertFilterCheckpoint(history []virtualFilterCheckpoint, blockNum int64, hash string) []virtualFilterCheckpoint {
 	if hash == "" {
 		return history
 	}
-	cut := 0
+	idx := len(history)
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].Number == blockNum {
 			history[i].Hash = hash
-			return history[:i+1]
+			return history
 		}
 		if history[i].Number < blockNum {
-			cut = i + 1
+			idx = i + 1
 			break
 		}
+		idx = i
 	}
-	history = append(history[:cut], virtualFilterCheckpoint{Number: blockNum, Hash: hash})
+	history = append(history, virtualFilterCheckpoint{})
+	copy(history[idx+1:], history[idx:])
+	history[idx] = virtualFilterCheckpoint{Number: blockNum, Hash: hash}
 	if len(history) > maxVirtualFilterHistory {
 		history = append([]virtualFilterCheckpoint(nil), history[len(history)-maxVirtualFilterHistory:]...)
 	}
