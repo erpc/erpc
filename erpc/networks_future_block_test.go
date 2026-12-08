@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -904,6 +905,206 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Less(t, took, 450*time.Millisecond, "the held attempt ends at its bound, and no hedge is waited for")
 	assert.Equal(t, int64(2), heldNull.Load(), "the cut and the one retry: both upstreams below the block")
 	assert.Equal(t, int64(1), held.Load(), "the holder, asked once")
+
+	// A held block's eth_call that misses on its retry too sweeps for a
+	// holder, as an eth_getBlockByNumber does: the view pins 0x65, so the
+	// block exists, and the retry's missing-data error was served at a
+	// block Latest had just announced (P21-avax: 0-3 failed reads a run).
+	// The first two eth_calls of it miss, whichever upstreams they reach;
+	// the third finds it.
+	var heldCalls atomic.Int64
+	for _, id := range []string{"hc1", "hc2", "hc3"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_call") && strings.Contains(body, "0x42cbb15c") && strings.Contains(body, `"0x65"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := `{"jsonrpc":"2.0","id":1,"result":"0x2a"}`
+					if heldCalls.Add(1) <= 2 {
+						body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`
+					}
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// hx1 and hx2 serve no eth_call: with hc1 they pin 0x65, while the
+	// call's Head is capped at the block 2 of its 3 servers hold, 100.
+	pinned, pinnedUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "hc1", chainID: 123, latestBlock: 100},
+		{id: "hc2", chainID: 123, latestBlock: 100},
+		{id: "hc3", chainID: 123, latestBlock: 100},
+		{id: "hx1", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+		{id: "hx2", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+	})
+	for _, u := range pinnedUps {
+		voteHead(t, pinned, u, 100)
+	}
+	for _, i := range []int{0, 3, 4} {
+		voteHead(t, pinned, pinnedUps[i], 0x65)
+	}
+	callReq = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
+	callReq.SetNetwork(pinned)
+	require.Equal(t, int64(100), pinned.requestHead(ctx, callReq).Latest, "the call's Head: 2 of its 3 servers hold 100")
+	require.True(t, pinned.EvmPinned("", 0x65), "the view pins the block: the call is held")
+	resp, err = pinned.Forward(ctx, callReq)
+	require.NoError(t, err, "a held block's call: a holder answers it")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x2a"`, string(jrr.GetResultBytes()), "the third attempt's answer")
+	assert.Equal(t, int64(3), heldCalls.Load(), "both misses, then the sweep's pick")
+
+	// On a network whose upstreams gave no answer at 0x65 yet: a held call
+	// every upstream misses asks each at most twice, its miss and one
+	// retry on its hold wait, and fails. And a held block's index lookup
+	// answered null is the block's answer (no transaction at that index),
+	// not a node lacking it: no sweep.
+	var indexCalls atomic.Int64
+	lackCalls := map[string]*atomic.Int64{"hl1": {}, "hl2": {}, "hl3": {}}
+	for _, id := range []string{"hl1", "hl2", "hl3"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getTransactionByBlockNumberAndIndex") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					indexCalls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_call") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					lackCalls[id].Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`))
+		})
+	}
+	lacking, lackUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "hl1", chainID: 123, latestBlock: 100},
+		{id: "hl2", chainID: 123, latestBlock: 100},
+		{id: "hl3", chainID: 123, latestBlock: 100},
+		{id: "hy1", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call", "eth_getTransactionByBlockNumberAndIndex"}},
+		{id: "hy2", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call", "eth_getTransactionByBlockNumberAndIndex"}},
+	})
+	for _, u := range lackUps {
+		voteHead(t, lacking, u, 100)
+	}
+	for _, i := range []int{0, 3, 4} {
+		voteHead(t, lacking, lackUps[i], 0x65)
+	}
+	heldReq := func(body string) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(body))
+		req.SetNetwork(lacking)
+		require.Equal(t, int64(100), lacking.requestHead(ctx, req).Latest, "2 of its 3 servers hold 100")
+		require.True(t, lacking.EvmPinned("", 0x65), "the view pins the block: the read is held")
+		return req
+	}
+	resp, err = lacking.Forward(ctx, heldReq(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByBlockNumberAndIndex","params":["0x65","0x99"]}`))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", jrr.GetResultString(), "no transaction at that index")
+	assert.Equal(t, int64(2), indexCalls.Load(), "the miss and its one retry: a null index lookup sweeps no further")
+
+	_, err = lacking.Forward(ctx, heldReq(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
+	require.Error(t, err, "no upstream holds the block")
+	for id, n := range lackCalls {
+		assert.LessOrEqual(t, n.Load(), int64(2), "%s: its miss, and at most one retry on its hold wait", id)
+	}
+
+	// A held call sweeps only the upstreams whose gas cap fits it: gc4
+	// holds 0x65 by its counter but caps eth_call gas below the call's, and
+	// lowered to its cap the call would run out of gas, an answer never
+	// retried. When gc1, gc2 and gc3 all lack the block, the leg's answer
+	// is their missing data, never gc4's out-of-gas result. When gc3 holds
+	// the block, the sweep reaches gc3 and succeeds while still skipping gc4.
+	var shortCalls atomic.Int64
+	var gc3Ready atomic.Bool
+	answers := map[string]string{
+		"gc1": `"error":{"code":-32000,"message":"header not found"}`,
+		"gc2": `"error":{"code":-32000,"message":"header not found"}`,
+		"gc3": `"error":{"code":-32000,"message":"header not found"}`,
+		"gc4": `"result":"0xdead"`,
+	}
+	for id, answer := range answers {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_call") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					if id == "gc4" {
+						shortCalls.Add(1)
+					}
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					a := answer
+					if id == "gc3" && gc3Ready.Load() {
+						a = `"result":"0x2b"`
+					}
+					body := `{"jsonrpc":"2.0","id":1,` + a + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	gassed, gasUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "gc1", chainID: 123, latestBlock: 100},
+		{id: "gc2", chainID: 123, latestBlock: 100},
+		{id: "gc3", chainID: 123, latestBlock: 100},
+		{id: "gc4", chainID: 123, latestBlock: 100},
+		{id: "gx1", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+		{id: "gx2", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_call"}},
+	})
+	gasUps[3].Config().Evm.CallGasCap = 50_000_000
+	for _, u := range gasUps {
+		voteHead(t, gassed, u, 100)
+	}
+	for _, i := range []int{0, 3, 4, 5} {
+		voteHead(t, gassed, gasUps[i], 0x65)
+	}
+	callReq = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c","gas":"0x5f5e100"},"0x65"]}`))
+	callReq.SetNetwork(gassed)
+	require.Equal(t, int64(100), gassed.requestHead(ctx, callReq).Latest, "2 of its 4 servers hold 0x65")
+	require.True(t, gassed.EvmPinned("", 0x65), "the view pins the block: the call is held")
+	_, err = gassed.Forward(ctx, callReq)
+	require.Error(t, err, "the servers that give the gas lack the block")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "their missing data: %v", err)
+	assert.Zero(t, shortCalls.Load(), "gc4, short of the gas, never asked")
+
+	// Once gc3 holds 0x65, the sweep reaches gc3 and serves its answer
+	// instead of disabling the sweep because gc4 is gas-short.
+	gc3Ready.Store(true)
+	callReq = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c","gas":"0x5f5e100"},"0x65"]}`))
+	callReq.SetNetwork(gassed)
+	resp, err = gassed.Forward(ctx, callReq)
+	require.NoError(t, err, "sweep reaches fit holder gc3 despite gas-short gc4")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x2b"`, string(jrr.GetResultBytes()))
+	assert.Zero(t, shortCalls.Load(), "gc4 still never asked")
 }
 
 // A band read whose retry lands on a vendor that holds the read until the
@@ -964,6 +1165,125 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 		assert.LessOrEqual(t, n.Load(), int64(1), "%s asked at most once", id)
 	}
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
+}
+
+// A band sweep under a use-upstream selector sweeps only the upstreams the
+// selector routes to: once both have missed, it waits for the one that
+// shows the block, never failing on an upstream the request may not use
+// (spec §6.4 band sweep).
+func TestForward_BandBlock_SweepKeepsToTheSelector(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := map[string]*atomic.Int64{"fa1": {}, "fa2": {}, "nb1": {}}
+	// fa2 lacks 101 when first asked; 300 ms after it answered null, well
+	// after the sweep took its miss, its poll reaches 101 and it holds it.
+	var fa2Holds atomic.Bool
+	var reach sync.Once
+	held := polledHead(t, "a", 101)
+	var tip *Network
+	var reachTimer *time.Timer
+	t.Cleanup(func() {
+		if reachTimer != nil {
+			reachTimer.Stop()
+		}
+	})
+	for id := range calls {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, "eth_getBlockTransactionCountByNumber") || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					calls[id].Add(1)
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					result := "null"
+					switch {
+					case id == "nb1" || id == "fa2" && fa2Holds.Load():
+						result = `"0x7"`
+					case id == "fa2":
+						reach.Do(func() {
+							reachTimer = time.AfterFunc(300*time.Millisecond, func() {
+								fa2Holds.Store(true)
+								tip.intake.Observe(evm.Observation{Upstream: "fa2", Header: held, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+							})
+						})
+					}
+					body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	// fa1 reports 101 but lacks it: 101 is in the band (Latest 100).
+	tip, _ = setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "fa1", chainID: 123, latestBlock: 101},
+		{id: "fa2", chainID: 123, latestBlock: 100},
+		{id: "nb1", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, tip)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockTransactionCountByNumber","params":["0x65"]}`))
+	req.SetDirectives(&common.RequestDirectives{UseUpstream: "fa*"})
+	resp, err := tip.Forward(ctx, req)
+	require.NoError(t, err)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x7"`, string(jrr.GetResultBytes()), "fa2 shows the block: the sweep waits for it")
+	assert.Zero(t, calls["nb1"].Load(), "nb1 is outside the selector")
+
+	// bandHolders also keeps to the selector: when nb1 (outside fa*)
+	// reports 102 and holds it while fa1 and fa2 answer null, bandHolders
+	// skips nb1 so the leg returns truthful null instead of failing on
+	// nb1's rejected reservation.
+	var blockCalls atomic.Int64
+	for _, id := range []string{"fa1", "fa2", "nb1"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x66"`) {
+						return false
+					}
+					if id == "nb1" {
+						blockCalls.Add(1)
+					}
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+	}
+	nb1Ups := tip.upstreamsRegistry.GetNetworkUpstreams(ctx, tip.networkId)
+	for _, u := range nb1Ups {
+		if u.Id() == "nb1" || u.Id() == "fa1" {
+			u.EvmStatePoller().SuggestLatestBlock(102, time.Now())
+		}
+	}
+	require.Eventually(t, func() bool {
+		return tip.headFor(tipScope{sel: "fa*"}).Ceiling >= 102
+	}, time.Second, 10*time.Millisecond)
+	blkReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x66",false]}`))
+	blkReq.SetDirectives(&common.RequestDirectives{UseUpstream: "fa*"})
+	blkResp, err := tip.Forward(ctx, blkReq)
+	require.NoError(t, err, "bandHolders ignores non-matching nb1 and returns truthful null")
+	blkJrr, err := blkResp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", blkJrr.GetResultString())
+	assert.Zero(t, blockCalls.Load(), "nb1 outside selector never asked")
 }
 
 // A future block dispatched (shortCircuitFutureBlocks off) takes one
@@ -1901,6 +2221,66 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	assert.Zero(t, ownCalls.Load(), "served from the cache")
 	require.Eventually(t, func() bool { return ownFetches.Load() > 0 }, time.Second, 5*time.Millisecond, "the answer's hint probed the cache's own voter")
 	assert.Equal(t, bdsHost, firstProbed.Load(), "the proof's probe went to the cache's own voter, not the one lacking the block")
+
+	// Instance 7: as instance 5, with integrity on, and the client asks
+	// block 101 by hash. The integrity hook hands the answer to the tracker
+	// before the proof: an answer is no vote, so it moves no clock sight,
+	// and the proof has that voter's block by number fetched at once.
+	var byHashHead atomic.Int64
+	byHashHead.Store(100)
+	var heldFetch atomic.Int64
+	for _, id := range []string{"hr1", "hr2"} {
+		for _, ref := range []string{`"latest"`, `"0x65"`} {
+			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+				req.Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, ref)
+					}).
+					Reply(200).
+					Map(func(res *http.Response) *http.Response {
+						n := uint64(byHashHead.Load())
+						if ref == `"0x65"` {
+							heldFetch.Add(1)
+							n = 101
+						}
+						body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, tipHead("a", n))
+						res.Body = io.NopCloser(strings.NewReader(body))
+						res.ContentLength = int64(len(body))
+						return res
+					})
+			})
+		}
+	}
+	byHash, byHashUps := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "hr1", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+		{id: "hr2", chainID: 123, latestBlock: 100, debounce: time.Hour, statePollerInterval: time.Hour},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nw *common.NetworkConfig) {
+		nw.Integrity = &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{"blockByHashIdentity": {Enabled: util.BoolPtr(true)}},
+		}}
+	})
+	byHash.sources.start(ctx)
+	for _, u := range byHashUps {
+		setServedTipFinalized(t, u, 90)
+	}
+	require.Eventually(t, func() bool { return servedHead(byHash, ctx).Finalized == 90 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(100), servedHead(byHash, ctx).Latest)
+	var blockCalls atomic.Int64
+	mockMethodAnswer("eth_getBlockByHash", string(tipHead("a", 101)), &blockCalls, "hr1", "hr2")
+	byHashHead.Store(101)
+	start = time.Now()
+	resp, err = byHash.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["`+tipHash("a", 101)+`",false]}`)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	require.Contains(t, jrr.GetResultString(), `"0x65"`, "block 101, as returned")
+	require.Positive(t, blockCalls.Load(), "an upstream answered it")
+	require.Eventually(t, func() bool { return servedHead(byHash, ctx).Latest == 101 }, 2*time.Second, 5*time.Millisecond,
+		"the proof's held fetch moves Latest: the client's answer took no clock sight")
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "Latest reaches 101 within a round trip of the answer")
+	assert.Positive(t, heldFetch.Load(), "block 101 by number from the voter that answered")
 }
 
 // sampleBlockTime gives network its first block time sample: before it,

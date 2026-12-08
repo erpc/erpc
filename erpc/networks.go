@@ -316,9 +316,8 @@ func (n *Network) publishFinalized(computed int64) {
 // seen to change — the advance-age watchdog's clock — and holds the regression
 // guard's last corroborated pick (see guardServedTipRegression).
 //
-// The first observed value does NOT count as a change (there is nothing to
-// compare against): the anchor stays unset until the process witnesses the
-// value actually move.
+// The first observed value starts the clock too: a process started on a
+// halted chain sees one value only, and its age must grow from that sight.
 //
 // IN-PROCESS ONLY, by design: nothing here is persisted or shared between
 // pods. A persisted anchor plus a strict clamp is exactly what produces the
@@ -379,8 +378,8 @@ func servedTipClock() time.Time {
 }
 
 // observe records v as the latest served value, stamping the anchor when the
-// value changed since the last observation. moved: this caller saw v replace
-// another value, the first one included.
+// value differs from the last observation, the first one included. moved:
+// this caller saw v replace another value, the first one included.
 //
 // LOAD FIRST: the served tip is read several times per request and is the same
 // value on almost every one of them, so the steady state must be a shared READ
@@ -391,15 +390,16 @@ func (a *servedTipAnchor) observe(v int64) (moved bool) {
 	if a.seenValue.Load() == v {
 		return false
 	}
-	old := a.seenValue.Swap(v)
-	if old != v && old != 0 {
-		a.changedAtMs.Store(time.Now().UnixMilli())
+	if a.seenValue.Swap(v) == v {
+		return false
 	}
-	return old != v
+	a.changedAtMs.Store(time.Now().UnixMilli())
+	return true
 }
 
-// age returns time since the last observed value change, or -1 when no change
-// has been observed yet (the advance-age gauge is skipped on -1).
+// age returns time since this process first saw a value or last saw it
+// change, or -1 before its first value (the advance-age gauge is skipped on
+// -1).
 func (a *servedTipAnchor) age() time.Duration {
 	if ms := a.changedAtMs.Load(); ms > 0 {
 		return time.Since(time.UnixMilli(ms))
@@ -908,9 +908,7 @@ func (n *Network) eligibleSet(ctx context.Context) (policy []common.Upstream, al
 // ctx (set at the top of Forward), or "" when there is no request/selector.
 func requestSelector(ctx context.Context) string {
 	if req, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && req != nil {
-		if d := req.Directives(); d != nil {
-			return d.UseUpstream
-		}
+		return selectorOf(req)
 	}
 	return ""
 }
@@ -1687,7 +1685,7 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case !slices.ContainsFunc(req.Upstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() && req.MatchesUseUpstream(r) }):
+	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
 		n.countLogsGate("maybe_alone")
 		return 0, false
@@ -1723,7 +1721,7 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := req.Upstreams()
+	ups := req.SelectableUpstreams()
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -2500,15 +2498,19 @@ type laneGauges struct {
 }
 
 type servedTipGauges struct {
-	block, lag, advanceAge prometheus.Gauge
+	block, lag prometheus.Gauge
+	// advanceAge is bound at its lane's first value: a series bound before
+	// would export 0, a tip that just moved. Set under the lane's mu.
+	advanceAge prometheus.Gauge
+	labels     [4]string
 }
 
 func (n *Network) bindLaneGauges(lane string) *laneGauges {
 	axis := func(axis string) servedTipGauges {
 		return servedTipGauges{
-			block:      telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			lag:        telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			advanceAge: telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			block:  telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			lag:    telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			labels: [4]string{n.projectId, n.Label(), lane, axis},
 		}
 	}
 	return &laneGauges{latest: axis("latest"), finalized: axis("finalized")}
@@ -2526,9 +2528,12 @@ func (g *servedTipGauges) observe(tip, freshest int64, advanceAge time.Duration)
 		// counter (…_regression_total).
 		g.lag.Set(float64(max(freshest-tip, 0)))
 	}
-	// Universal stuck-tip signal: seconds since this process last saw the
-	// served value change. Skipped until a first change is observed.
+	// Universal stuck-tip signal: seconds since this process first saw the
+	// served value or last saw it change. No series before a first value.
 	if advanceAge >= 0 {
+		if g.advanceAge == nil {
+			g.advanceAge = telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(g.labels[:]...)
+		}
 		g.advanceAge.Set(advanceAge.Seconds())
 	}
 }
@@ -3168,7 +3173,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// latest sent as the tag waits for none: any upstream answers its
 		// own head, the fastest first (spec §6.4 client read).
 		if v := evm.HeadRefusalOf(ctx, req); v != nil && v.Held && !tagReads {
-			req.SetUpstreams(n.awaitHolder(ctx, req, req.Upstreams(), v.Block, false))
+			if ups := req.SelectableUpstreams(); len(ups) > 0 {
+				req.SetUpstreams(n.awaitHolder(ctx, req, ups, v.Block, false))
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -3606,7 +3613,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
-							for _, up := range effectiveReq.Upstreams() {
+							for _, up := range effectiveReq.SelectableUpstreams() {
 								if !effectiveReq.Untried(up) {
 									asked[up.Id()] = struct{}{}
 								} else if _, seen := asked[up.Id()]; !seen {
@@ -3640,13 +3647,21 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && evm.AnswersAtOnce(effectiveReq):
-						// A held block's eth_getBlockByNumber missed on its
-						// retry too: the block exists, so the leg sweeps
-						// for a holder, at most W, as a thin miss does
-						// (spec §6.4 held). Served as final, the retry's
-						// null said a block we announced did not exist
-						// (P23-band: 1-5 per pod).
+					case refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
+						// A held block's read missed on its retry too: the
+						// block exists, so the leg sweeps for a holder, at
+						// most W, as a thin miss does (spec §6.4 held).
+						// Served as final, the retry's null said a block we
+						// announced did not exist (P23-band: 1-5 per pod),
+						// and an eth_call's missing-data error failed a
+						// read at the block latest had just answered (§19
+						// P21-avax: 0-3 failed reads a run). Only a node's
+						// missing-data error, or an eth_getBlockByNumber's
+						// null (made one above), says it lacks the block: an
+						// index lookup's null is the block's answer, and a
+						// range gate's refusal our own. Upstreams short of
+						// an eth_call's gas are excluded by bandNext while
+						// any fitter selectable upstream exists.
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}
@@ -5202,7 +5217,7 @@ func isFallbackTier(u common.Upstream) bool {
 // escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
-	for _, u := range req.Upstreams() {
+	for _, u := range req.SelectableUpstreams() {
 		if _, seen := attempted[u.Id()]; !seen {
 			rest = append(rest, u)
 		}
@@ -5212,16 +5227,7 @@ func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, 
 	} else {
 		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(n.requestHead(ctx, req)), nil))
 	}
-	return func() (common.Upstream, error) {
-		for len(rest) > 0 {
-			u := rest[0]
-			rest = rest[1:]
-			if req.ReserveUpstream(u) {
-				return u, nil
-			}
-		}
-		return nil, common.NewErrNoUpstreamsLeftToSelect(req, "no upstream left for the refusal rule's retry")
-	}
+	return reserveFrom(req, rest, "no upstream left for the refusal rule's retry")
 }
 
 // creditCap is the highest head a credit may grant (creditedHead): Firm,
