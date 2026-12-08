@@ -212,6 +212,7 @@ func createTracingGRPCExporter(ctx context.Context, cfg *TracingConfig) (*otlptr
 
 	opts := []otlptracegrpc.Option{
 		otlptracegrpc.WithEndpoint(cfg.Endpoint),
+		otlptracegrpc.WithCompressor("gzip"),
 		secureOption,
 	}
 	if len(cfg.Headers) > 0 {
@@ -227,6 +228,7 @@ func createTracingHTTPExporter(ctx context.Context, cfg *TracingConfig) (*otlptr
 	if err != nil {
 		return nil, err
 	}
+	opts = append(opts, otlptracehttp.WithCompression(otlptracehttp.GzipCompression))
 	if tlsEnabled {
 		tlsConfig, err := CreateTLSConfig(cfg.TLS)
 		if err != nil {
