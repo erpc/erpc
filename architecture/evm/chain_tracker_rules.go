@@ -135,15 +135,25 @@ const (
 	unservedCacheHeadWalkCap = 8
 )
 
-// followsCacheHead reports whether the network's served tip anchors reads to a
-// cache head (evm.servedTip.followCacheHead), which requires pinning a few
-// blocks behind the view head even on single-vendor or unserved lanes.
+// followsCacheHead reports whether the network anchors reads to a cache head
+// (via evm.servedTip.followCacheHead or evm.virtualFilters.followCacheHead),
+// which requires pinning a few blocks behind the view head even on single-vendor
+// or unserved lanes so clamped reads and empty polls resolve pins locally.
 func (t *ChainTracker) followsCacheHead() bool {
 	if t.network == nil {
 		return false
 	}
 	cfg := t.network.Config()
-	return cfg != nil && cfg.Evm != nil && cfg.Evm.ServedTip != nil && cfg.Evm.ServedTip.FollowCacheHead
+	if cfg == nil || cfg.Evm == nil {
+		return false
+	}
+	if cfg.Evm.ServedTip != nil && cfg.Evm.ServedTip.FollowCacheHead {
+		return true
+	}
+	if vf := cfg.Evm.VirtualFilters; vf != nil && vf.Enabled && (vf.FollowCacheHead == nil || *vf.FollowCacheHead) {
+		return true
+	}
+	return false
 }
 
 // walks reports whether the tracker walks a vote's tree down to the pins:
