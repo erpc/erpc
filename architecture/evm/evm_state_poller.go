@@ -75,7 +75,7 @@ var (
 var _ common.EvmStatePoller = &EvmStatePoller{}
 
 type EvmStatePoller struct {
-	Enabled bool
+	Enabled bool // stateMu guards it
 
 	// started guards the background ticker goroutine: Bootstrap may be called
 	// more than once on the same poller (upstream bootstrap tasks are retried
@@ -282,7 +282,9 @@ func (e *EvmStatePoller) Bootstrap(ctx context.Context) error {
 		// an up-to-date view.
 		return e.Poll(ctx)
 	}
+	e.stateMu.Lock()
 	e.Enabled = true
+	e.stateMu.Unlock()
 
 	err := e.Poll(ctx)
 	if err == nil {
@@ -649,8 +651,11 @@ func (e *EvmStatePoller) PollLatestBlockNumber(ctx context.Context) (int64, erro
 // one fetch of latest in flight, and one backoff.
 type headAsk struct {
 	mu sync.Mutex
-	// last is the newest fetch, in flight or answered, a client read's
-	// included (ReadLatest).
+	// inflight is the fetch currently in flight (a poller fetch or client
+	// ReadLatest); nil while none is.
+	inflight *headFetch
+	// last is the newest completed real fetch (a poller fetch, or a client
+	// ReadLatest that brought a block), used for debounce and backoff.
 	last *headFetch
 	// lastFork is the newest fork fetch, started: a fork need with a pace
 	// is met only by it, since a plain poll's header does not move a vote
@@ -685,8 +690,8 @@ func (e *EvmStatePoller) headBenched() bool {
 	return e.tracker != nil && e.tracker.IsHeadBenched(e.upstream)
 }
 
-// headFetch is one fetch of latest. answered, next and the answer are
-// guarded by headAsk.mu; header and err are final once done is closed.
+// headFetch is one fetch of latest. next and the answer are guarded by
+// headAsk.mu; header and err are final once done is closed.
 type headFetch struct {
 	sent time.Time
 	// recv: when its answer came; set by the fetch before it ends.
@@ -694,8 +699,9 @@ type headFetch struct {
 	done chan struct{}
 	// fork: a fork Ask started it, so its header goes to intake as
 	// HeaderForkPolled; set before it starts, never after.
-	fork     bool
-	answered bool
+	fork bool
+	// clientRead: started by a client ReadLatest rather than a poller Ask.
+	clientRead bool
 	// next is the fork fetch queued while this one was in flight: it
 	// starts once this one ends.
 	next   *headFetch
@@ -720,8 +726,11 @@ type headFetch struct {
 // the pins moved is no evidence of the fork (spec §6.3); else one sent
 // within the pace. Else it fetches latest, cache reads skipped and no rate
 // permit taken, its header to intake as a hash vote. It waits for that
-// fetch's answer, ctx's end or W, whichever comes first. While the
-// upstream backs off it fetches nothing and returns AskBackoff at once.
+// fetch's answer, ctx's end or W, whichever comes first. A client read it
+// met in flight that brought no block (errReadNoBlock) is no fetch: once
+// the read ends, the fetch before it is the last again (endFetch), and
+// the Ask is met again from there, debounce and backoff included. While
+// the upstream backs off it fetches nothing and returns AskBackoff at once.
 // The answer's Next is when an Ask at this pace may fetch again.
 func (e *EvmStatePoller) Ask(ctx context.Context, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) common.HeadAnswer {
 	if e.IsObjectNull() {
@@ -734,23 +743,51 @@ func (e *EvmStatePoller) Ask(ctx context.Context, need common.HeadNeed, pace tim
 		),
 	)
 	defer span.End()
-	f, outcome, at := e.ask(ctx, need, pace, after, reason)
-	span.SetAttributes(attribute.String("outcome", string(outcome)))
-	a := common.HeadAnswer{Outcome: outcome, At: at}
-	if !e.askable() {
-		return a
-	}
-	if f != nil {
-		w := time.NewTimer(e.freshnessWindow())
-		defer w.Stop()
+	var a common.HeadAnswer
+	var w *time.Timer
+	defer func() {
+		if w != nil {
+			w.Stop()
+		}
+	}()
+wait:
+	for {
+		var f *headFetch
+		f, a.Outcome, a.At = e.ask(ctx, need, pace, after, reason)
+		span.SetAttributes(attribute.String("outcome", string(a.Outcome)))
+		if !e.askable() {
+			return a
+		}
+		if f == nil {
+			break
+		}
+		if w == nil {
+			w = time.NewTimer(e.freshnessWindow())
+		}
 		select {
 		case <-f.done:
-			// A queued fork fetch is sent only once the one before ends.
-			a.Header, a.Err, a.At = f.header, f.err, f.sent
+			if !errors.Is(f.err, errReadNoBlock) {
+				// A queued fork fetch is sent only once the one before ends.
+				a.Header, a.Err, a.At = f.header, f.err, f.sent
+				break wait
+			}
+			// A hedge's cancel or client timeout is no evidence of the node's
+			// head. A caller gone or past W asks no more.
+			if a.Err = ctx.Err(); a.Err != nil {
+				break wait
+			}
+			select {
+			case <-w.C:
+				a.Err = context.DeadlineExceeded
+				break wait
+			default:
+			}
 		case <-ctx.Done():
 			a.Err = ctx.Err()
+			break wait
 		case <-w.C:
 			a.Err = context.DeadlineExceeded
+			break wait
 		}
 	}
 	a.Next = e.askNext(need, pace)
@@ -805,7 +842,8 @@ func (e *EvmStatePoller) AskBackground(need common.HeadNeed, pace time.Duration,
 // errReadNoBlock ends a client read's head fetch that brought no block:
 // its waiters take no header, and no node failure counts, since a
 // client's timeout or a hedge's cancel is no evidence its node failed a
-// poll (spec §6.1).
+// poll (spec §6.1). The fetch before it stays the last one (endFetch), so
+// no later Ask takes the read as evidence and skips its turn.
 var errReadNoBlock = errors.New("client read of latest brought no block")
 
 // ReadLatest is common.EvmStatePoller's: the read becomes the upstream's
@@ -820,9 +858,9 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 	var f *headFetch
 	held := e.latestBlockShared.GetValue()
 	a.mu.Lock()
-	if a.last == nil || a.last.answered {
-		f = &headFetch{sent: sent, done: make(chan struct{}), toIntake: true}
-		a.last = f
+	if a.inflight == nil {
+		f = &headFetch{sent: sent, done: make(chan struct{}), toIntake: true, clientRead: true}
+		a.inflight = f
 	}
 	a.mu.Unlock()
 	return func(block []byte, full bool) (header common.EvmHeader) {
@@ -1036,29 +1074,29 @@ func (e *EvmStatePoller) askFetch(parent trace.SpanContext, need common.HeadNeed
 func (a *headAsk) meet(need common.HeadNeed, pace time.Duration, after, now time.Time, cadence time.Duration, benched bool, parent trace.SpanContext) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand, start bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	f = a.last
 	switch {
 	case need == common.HeadNeedFork && a.lastFork != nil && withinPace(a.lastFork.sent, after, now, pace):
-		return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork.answered, false
-	case f != nil && !f.answered && need == common.HeadNeedFork:
-		if f.next == nil {
-			f.next = &headFetch{fork: true, done: make(chan struct{}), parent: parent}
+		return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork != a.inflight, false
+	case a.inflight != nil && need == common.HeadNeedFork:
+		if a.inflight.next == nil {
+			a.inflight.next = &headFetch{fork: true, done: make(chan struct{}), parent: parent}
 		}
-		return f.next, common.AskFetched, time.Time{}, false, false
-	case f != nil && !f.answered:
-		return f, common.AskInflight, f.sent, false, false
+		return a.inflight.next, common.AskFetched, time.Time{}, false, false
+	case a.inflight != nil:
+		return a.inflight, common.AskInflight, a.inflight.sent, false, false
 	// Any outcome debounces for the pace; node failures and a benched
-	// upstream's idle answers back off further.
-	case f != nil && need != common.HeadNeedFork && withinPace(f.sent, after, now, pace):
-		return f, common.AskInflight, f.sent, true, false
-	case f != nil && a.waits(benched) > 0 && withinPace(f.sent, after, now, backoffDelay(cadence, a.waits(benched))):
+	// upstream's idle answers back off further, by age alone: a caller
+	// whose after is that fetch's send still waits the backoff out.
+	case a.last != nil && need != common.HeadNeedFork && withinPace(a.last.sent, after, now, pace):
+		return a.last, common.AskInflight, a.last.sent, true, false
+	case a.last != nil && a.waits(benched) > 0 && now.Sub(a.last.sent) < backoffDelay(cadence, a.waits(benched)):
 		if a.failures == 0 {
 			return nil, askIdle, time.Time{}, false, false
 		}
 		return nil, common.AskBackoff, time.Time{}, false, false
 	}
 	f = &headFetch{sent: now, fork: need == common.HeadNeedFork, done: make(chan struct{}), parent: parent}
-	a.last = f
+	a.inflight = f
 	if f.fork {
 		a.lastFork = f
 	}
@@ -1077,14 +1115,15 @@ func (e *EvmStatePoller) startFetch(f *headFetch) {
 	}
 }
 
-// endFetch gives f's outcome to every waiter and starts the fork fetch
-// queued behind it. moved: the answer's head is above the head this
-// poller held as f was sent.
+// endFetch gives f's outcome to every waiter, records f as the last real
+// fetch (a client read that brought no block leaves last untouched), and
+// starts any fork fetch queued behind f. moved: the answer's head is above
+// the head this poller held as f was sent.
 func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answered, moved bool, err error) {
 	idle := answered && !moved && e.headBenched()
 	a := &e.headAsk
 	a.mu.Lock()
-	f.answered, f.header, f.err = true, header, err
+	f.header, f.err = header, err
 	switch {
 	case nodeFailedPoll(err):
 		a.failures++
@@ -1096,9 +1135,13 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 			a.idle = 0
 		}
 	}
+	if !errors.Is(err, errReadNoBlock) {
+		a.last = f
+	}
 	next := f.next
+	a.inflight = next
 	if next != nil {
-		next.sent, a.last, a.lastFork = time.Now(), next, next
+		next.sent, a.lastFork = time.Now(), next
 	}
 	// An intake bound while f was in flight saw no header (BindIntake).
 	src := e.pollSrc.Load()
@@ -1203,9 +1246,12 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		if f.fork {
 			kind = HeaderForkPolled
 		}
-		if e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
-			header = b.header
+		// A header intake refused (a cordon, another chain, a failed
+		// check) is no report of the upstream's head.
+		if !e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
+			return nil, 0, nil
 		}
+		header = b.header
 		counter := e.latestBlockShared.GetValue()
 		if counter >= b.number {
 			e.tracker.SetLatestBlockNumber(e.upstream, b.number, b.timestamp)
@@ -1270,22 +1316,31 @@ func (e *EvmStatePoller) HeadBackingOff() bool {
 }
 
 // askNext is when an Ask with need at pace may fetch again: the send of
-// the fetch that would meet it plus the pace or the backed-off cadence,
-// the longer; zero when it may now.
+// the fetch that meets the pace plus pace, or the last completed fetch's
+// send plus the backed-off cadence, whichever is later; zero when it may now.
 func (e *EvmStatePoller) askNext(need common.HeadNeed, pace time.Duration) time.Time {
 	cadence, benched := e.pollCadence(), e.headBenched()
 	pace = askPace(need, pace, cadence)
 	a := &e.headAsk
 	a.mu.Lock()
-	f, n := a.last, a.waits(benched)
+	var next time.Time
+	paced := a.last
+	if a.inflight != nil && !a.inflight.clientRead {
+		paced = a.inflight
+	}
 	if need == common.HeadNeedFork && pace > 0 {
-		f = a.lastFork
+		paced = a.lastFork
+	}
+	if paced != nil && pace > 0 {
+		next = paced.sent.Add(pace)
+	}
+	if n := a.waits(benched); n > 0 && a.last != nil {
+		if b := a.last.sent.Add(backoffDelay(cadence, n)); b.After(next) {
+			next = b
+		}
 	}
 	a.mu.Unlock()
-	if f == nil {
-		return time.Time{}
-	}
-	if next := f.sent.Add(max(pace, backoffDelay(cadence, n))); next.After(time.Now()) {
+	if next.After(time.Now()) {
 		return next
 	}
 	return time.Time{}
@@ -1555,10 +1610,10 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	}
 }
 
-// takeUnbound takes answered fetch f's header for src when no intake took
+// takeUnbound takes completed fetch f's header for src when no intake took
 // it yet; under headAsk.mu.
 func takeUnbound(f *headFetch, src *pollSource) (SourceHeader, bool) {
-	if src == nil || f == nil || !f.answered || f.toIntake {
+	if src == nil || f == nil || f.toIntake {
 		return SourceHeader{}, false
 	}
 	sh, ok := f.header.(SourceHeader)
@@ -1684,6 +1739,9 @@ func (e *EvmStatePoller) LatestAskAt() time.Time {
 	a := &e.headAsk
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.inflight != nil && !a.inflight.clientRead {
+		return a.inflight.sent
+	}
 	if a.last == nil {
 		return time.Time{}
 	}

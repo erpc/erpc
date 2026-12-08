@@ -709,10 +709,11 @@ func TestServedTip_SelectorScoped(t *testing.T) {
 	})
 }
 
-// The stuck-tip watchdog: the anchor stamps when the SERVED VALUE is seen to
-// change. The first observed value at boot deliberately does not stamp (there
-// is nothing to compare against); once the tip moves, the advance-age gauge
-// becomes live.
+// The stuck-tip watchdog: the anchor stamps when this process first sees the
+// SERVED VALUE and whenever it changes, so a process started on a halted
+// chain reports an age that grows from its first sight. Before a first value
+// the advance-age gauge exports no series: one bound early read 0, a fresh
+// tip.
 func TestServedTip_AnchorStampsOnServedValueChange(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -727,20 +728,33 @@ func TestServedTip_AnchorStampsOnServedValueChange(t *testing.T) {
 		{id: "u3", chainID: 123, latestBlock: 99},
 	})
 
-	// The setup's votes moved the served value block by block.
+	unsighted := network.bindLaneGauges("unsighted")
+	unsighted.latest.observe(0, 0, -1)
+	require.False(t, telemetry.MetricNetworkServedTipAdvanceAgeSeconds.DeleteLabelValues(network.projectId, network.Label(), "unsighted", "latest"),
+		"no advance-age series before a lane's first value")
+
+	// A process that boots on a halted chain: its first value never moves.
 	freshHeadMemory(network)
 	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
-	require.Negative(t, network.servedTipAll.latest.age(),
-		"first observation alone must not stamp the watchdog")
+	require.GreaterOrEqual(t, network.servedTipAll.latest.age(), time.Duration(0),
+		"the first value starts the watchdog")
+	if servedHead(network, ctx).Finalized > 0 {
+		require.GreaterOrEqual(t, network.servedTipAll.finalized.age(), time.Duration(0),
+			"the first finalized value starts the watchdog")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+	ageGauge := telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(network.projectId, network.Label(), "all", "latest")
+	require.GreaterOrEqual(t, promUtil.ToFloat64(ageGauge), 1.0,
+		"a tip that never moves after start ages from its first sight")
 
 	for _, u := range ups {
 		voteHead(t, network, u, 105)
 	}
 	require.Equal(t, int64(105), servedHead(network, ctx).Latest)
-	age := network.servedTipAll.latest.age()
-	require.GreaterOrEqual(t, age, time.Duration(0),
-		"watchdog must stamp once the served value moves")
-	require.Less(t, age, 5*time.Second)
+	require.Less(t, network.servedTipAll.latest.age(), time.Second,
+		"a change restarts the watchdog")
+	require.Less(t, promUtil.ToFloat64(ageGauge), 1.0)
 }
 
 // ─── Network-level scenarios the retired machinery existed for ───────────────

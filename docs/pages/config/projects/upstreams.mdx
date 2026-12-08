@@ -908,8 +908,14 @@ SVM upstream gets its own slot/health poller automatically:
 13. **`UniqueUpstreamKey` is order-unstable with ≥2 `jsonRpc.headers`** — Go map
     iteration is randomized, so two calls may produce different keys and re-create the
     client on each call.
-14. **Negative or zero block numbers pass block-availability checks** — extracted block
-    ≤ 0 is treated as "block not present in request" and the check is skipped (fail-open).
+14. **Negative or zero block numbers pass block-availability checks (with hash and pending-tag memory)** — extracted block
+    ≤ 0 fails open unless the request carries a 32-byte block hash whose number was learned by the
+    chain tracker or the bounded passive `blockHash -> blockNumber` index (`blockHashIndexGenCap = 32768` per generation),
+    or a bounded upstream recently returned a real `ErrEndpointMissingData` error for that `(method, blockHash)` while a sibling answered
+    (`missingBlockHashTTL = 60s`, bypassed when `UseUpstream` is pinned). Separately, upstreams that return real `ErrEndpointMissingData`
+    errors (never valid zero or empty results like `"0x0"`) on `"pending"` requests `pendingMissingThreshold = 3` times within
+    `pendingStreakWindow = 1m` while a sibling succeeds are backed off for that method for `pendingTagOffFor = 10m`
+    (failing open if none remain or `UseUpstream` is pinned).
 15. **Method-support results are cached forever per process.** `ShouldHandleMethod` caches
     per method name; later edits to Ignore/Allow lists don't invalidate existing entries.
     Only `IgnoreMethod` explicitly writes a `false` entry for its own case.

@@ -2188,9 +2188,28 @@ func TestInterpolation_EveryForm(t *testing.T) {
 		{name: "eth_getBlockReceipts latest", method: "eth_getBlockReceipts", params: `["latest"]`, key: "0x11118888",
 			want: []string{`"params":["0x11118888"]`}},
 	}
+	// Absent and mixed selectors: each reads latest, beside a number or the
+	// finalized tag too.
+	demand := []*form{
+		{name: "eth_call absent", method: "eth_call", params: `[{"to":"0x8"}]`,
+			want: []string{`"params":[{"to":"0x8"},"0x11118888"]`}},
+		{name: "eth_getLogs number to latest", method: "eth_getLogs", params: `[{"fromBlock":"0x11118880","toBlock":"latest","address":"0x0000000000000000000000000000000000000004"}]`, key: "0000000000000000000000000000000000000004",
+			want: []string{`"fromBlock":"0x11118880"`, `"toBlock":"0x11118888"`}},
+		{name: "eth_getLogs finalized to latest", method: "eth_getLogs", params: `[{"fromBlock":"finalized","toBlock":"latest","address":"0x0000000000000000000000000000000000000005"}]`, key: "0000000000000000000000000000000000000005",
+			want: []string{`"fromBlock":"0x11117777"`, `"toBlock":"0x11118888"`}},
+	}
+	// A state method's block selector in an earlier slot than its absent
+	// one (trace_call without trace types): the request names its block,
+	// so it reads no latest.
+	absolute := []*form{
+		{name: "trace_call number in second place", method: "trace_call", params: `[{"to":"0xa"},"0x100"]`,
+			want: []string{`"params":[{"to":"0xa"},"0x100"]`}},
+		{name: "trace_call finalized in second place", method: "trace_call", params: `[{"to":"0xb"},"finalized"]`,
+			want: []string{`"params":[{"to":"0xb"},"0x11117777"]`}},
+	}
 	// Every mock is registered before any network starts: gock's mocks are
 	// not safe to register while pollers match them.
-	for _, f := range slices.Concat(translated, off, family2) {
+	for _, f := range slices.Concat(translated, off, family2, demand, absolute) {
 		f.sent.Store("")
 		var result interface{} = "0x1"
 		if f.method == "eth_getLogs" || f.method == "eth_getBlockReceipts" {
@@ -2289,6 +2308,28 @@ func TestInterpolation_EveryForm(t *testing.T) {
 			}},
 		})
 		run(t, network, off)
+		assert.False(t, network.chainTracker.ClockRuns(), "a tag sent as is, in any form, reads no Head: no block clock demand")
+	})
+
+	// Every form that reads latest is the block clock's demand (spec
+	// §6.8): the first such read after an idle spell meets the idle edge,
+	// so it takes the tip a fetch brings, not the last poll's. Each form
+	// starts on an idle network.
+	t.Run("EveryLatestFormIsDemand", func(t *testing.T) {
+		for _, f := range demand {
+			t.Run(f.name, func(t *testing.T) {
+				network, _ := setupTestNetworkForInterpolation(t, ctx, nil)
+				require.False(t, network.chainTracker.ClockRuns(), "no read yet: the block clock is idle")
+				run(t, network, []*form{f})
+				assert.True(t, network.chainTracker.ClockRuns(), "a read of latest is the block clock's demand")
+			})
+		}
+	})
+
+	t.Run("NamedBlockIsNoDemand", func(t *testing.T) {
+		network, _ := setupTestNetworkForInterpolation(t, ctx, nil)
+		run(t, network, absolute)
+		assert.False(t, network.chainTracker.ClockRuns(), "a request that names its block reads no latest: no block clock demand")
 	})
 }
 

@@ -194,6 +194,92 @@ func TestNetworkAvailability_LowerLatestMinus_Skip(t *testing.T) {
 	}
 }
 
+// Upper bound: latestBlockMinus. An upstream whose margin keeps the tip out
+// of its range waits for the tip block to exist, not for its head to reach
+// tip plus margin: the tip exists, so a holder in its tier answers at once
+// (spec §6.4 range check). Waiting on tip plus margin, a future block, the
+// read waited W before the holder was asked.
+func TestNetworkAvailability_UpperLatestMinus_TipGoesToHolder(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var asked [2]atomic.Int64
+	for i, id := range []string{"lm-minus", "lm-holder"} {
+		host := id + ".localhost"
+		gockWhole("http://"+host, func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), "eth_getLogs") {
+						return false
+					}
+					asked[i].Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x64","logIndex":"0x0"}]}`))
+		})
+	}
+	network, _ := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "lm-minus", chainID: 123, latestBlock: 100, upperLatestMinus: i64(5)},
+		{id: "lm-holder", chainID: 123, latestBlock: 100},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(c *common.NetworkConfig) {
+		c.Evm.Integrity = &common.EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(true)}
+	})
+	network.PinUpstreamOrderForTest("lm-minus", "lm-holder")
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+	start := time.Now()
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Less(t, time.Since(start), time.Second, "the tip exists: the holder answers without the margin's wait")
+	require.Zero(t, asked[0].Load(), "the margin keeps the tip out of lm-minus's range")
+	require.Equal(t, int64(1), asked[1].Load())
+
+	// No holder: the margin's block does not exist yet, so lm-minus is
+	// Asked for nothing. Asked, its answer below toBlock plus the margin
+	// stayed as that block's answered Ask and failed its later checks.
+	var headFetches atomic.Int64
+	gockWhole("http://lm-alone.localhost", func(r *gock.Request) {
+		r.Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == "lm-alone.localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				headFetches.Add(1)
+				body := `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x` + strings.Repeat("ab", 32) + `","parentHash":"0x` + strings.Repeat("cd", 32) + `","timestamp":"0x6702a8f0"}}`
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	})
+	alone, _ := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "lm-alone", chainID: 123, latestBlock: 100, upperLatestMinus: i64(5)},
+		{id: "lm-nologs", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_getLogs"}},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(c *common.NetworkConfig) {
+		c.Evm.Integrity = &common.EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(true)}
+	})
+	require.Equal(t, int64(100), servedHead(alone, ctx).Latest)
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	fetched := headFetches.Load()
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+	_, _ = alone.Forward(short, req)
+	alone.rangeAskMu.Lock()
+	kept := alone.rangeAsks["lm-alone"]
+	alone.rangeAskMu.Unlock()
+	require.Nil(t, kept, "no Ask for a block above Latest")
+	require.Equal(t, fetched, headFetches.Load(), "no head fetch for a block above Latest")
+}
+
 // Lower bound: earliestBlockPlus, initialize earliest via binary search fast-path (block 0 present) then skip for below-bound request
 func TestNetworkAvailability_LowerEarliestPlus_InitAndSkip(t *testing.T) {
 	util.ResetGock()

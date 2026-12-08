@@ -884,32 +884,35 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 // whose key no longer stands never reports decided: its answers no longer
 // count, and the path came from votes alone. A round whose every Ask was
 // refused or backed off is deferred. A tie, or no answer, allows the next
-// round over its key after the targets' Ask backoff. The pins move before
-// the waiters hear the outcome, so they read the pins it left.
+// round over its key after the targets' Ask backoff. The round is decided,
+// and its outcome recorded, on the pins it moved, after the move evicted
+// what left the window and before their view is published: its answers
+// count there, so the losing vote never disputes the block it chose. The
+// waiters hear the outcome last, so they read the pins it left.
 func (t *ChainTracker) endSettle(s *settleState) {
 	s.inflight = false
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
-	if path != nil {
-		t.apply(path)
-	}
+	moved := path != nil && t.movePins(path)
 	answered := 0
 	for _, a := range s.answers {
 		if t.alive(a) && !t.walking(a) {
 			answered++
 		}
 	}
+	o := settleDecided
 	switch {
 	case !stands:
-		t.undecided(s, settleMoved)
+		o = settleMoved
 	case answered == 0 && s.asked > 0 && s.deferred == s.asked:
-		t.undecided(s, settleDeferred)
+		o = settleDeferred
 	case answered == 0:
-		t.undecided(s, settleUnanswered)
+		o = settleUnanswered
 	case len(tie) > 0:
-		t.undecided(s, settleTied)
-	default:
+		o = settleTied
+	}
+	if o == settleDecided {
 		// The decision is the key now: the block it pinned is its pinned
 		// side, so its answers count while that stands.
 		s.decided, s.key = true, t.rekey(s.key)
@@ -919,15 +922,21 @@ func (t *ChainTracker) endSettle(s *settleState) {
 		delete(t.retryAt, s.key.name)
 		t.settleCount(s, "decided")
 		t.logSettle(s, settleDecided)
+	} else {
+		t.undecided(s, o)
+	}
+	if moved {
+		t.publish()
+	} else if o == settleDecided {
 		// The decided answers back their branch now: waiters read that.
 		t.gateSend()
-		s.notify(settleDecided)
 	}
+	s.notify(o)
 }
 
-// undecided ends s without a decision. The next round over its key waits
-// for the soonest of its targets' Ask backoffs; with none, for one block
-// time.
+// undecided records s as ended without a decision. The next round over its
+// key waits for the soonest of its targets' Ask backoffs; with none, for
+// one block time.
 func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	now := time.Now()
 	for k, at := range t.retryAt {
@@ -942,7 +951,6 @@ func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	t.retryAt[s.key.name] = at
 	t.settleCount(s, "undecided")
 	t.logSettle(s, o)
-	s.notify(o)
 }
 
 // waits reports whether a round over k waits on its retry time.
@@ -1153,41 +1161,49 @@ func (t *ChainTracker) followInterval() time.Duration {
 	return common.DefaultIntegrityFollowInterval
 }
 
-// conflicts reports whether a vote is off the pins at a height they hold
-// (spec §6.3): neither pinned nor above the head on its branch, and its
-// first block off the pins is at a pinned height. A tree that does not
-// link, above the head or below the pins' first block, is no evidence of
-// a fork: a tracker that does not walk holds every poll's vote that way.
+// conflicts reports whether a vote is off the pins (spec §6.3): neither
+// pinned nor above the head on its branch, and its branch disputes a pin
+// (rival). A tree that does not link, above the head or below the pins'
+// first block, is no evidence of a fork: a tracker that does not walk
+// holds every poll's vote that way.
 func (t *ChainTracker) conflicts(nd *node) bool {
 	if len(t.pins) == 0 || t.pinned(nd) || isAncestor(t.pins[len(t.pins)-1], nd) {
 		return false
 	}
-	return t.pinNode(t.branchOf(nd).h.number) != nil
+	return t.rival(t.branchOf(nd)) != nil
 }
 
 // rearm ticks the tracker at its next deadline: the block clock's next
 // fire, the end of a settle round's W or of an undecided round's backoff,
 // the moment the soonest hash voter's hash age passes W, or the moment a
 // vote off the pins has been off for W (minority fork). It runs after
-// every batch, so a deadline that fires never hides a later one.
-func (t *ChainTracker) rearm() {
+// every batch, so a deadline that fires never hides a later one. A
+// deadline that passed during this batch (batchStart <= due <= now) still
+// ticks once so it is never lost until the next message; one already past
+// before the batch began (a recovered panic, an idle retryAt, a frozen
+// clock) is ignored so the tracker never spins.
+func (t *ChainTracker) rearm(batchStart time.Time) {
 	now := time.Now()
-	at := t.clock.due()
+	var at time.Time
+	soonest := func(due time.Time) {
+		if due.IsZero() || due.Before(batchStart) {
+			return
+		}
+		if at.IsZero() || due.Before(at) {
+			at = due
+		}
+	}
+	soonest(t.clock.due())
 	if s := t.settle; s != nil {
-		due := t.retryAt[s.key.name]
 		if s.inflight {
-			due = s.ends
-		}
-		if due.After(now) && (at.IsZero() || due.Before(at)) {
-			at = due
-		}
-	}
-	for _, due := range []time.Time{t.voters.Next, t.forkAt} {
-		if due.After(now) && (at.IsZero() || due.Before(at)) {
-			at = due
+			soonest(s.ends)
+		} else {
+			soonest(t.retryAt[s.key.name])
 		}
 	}
-	if at.Equal(t.wakeAt) {
+	soonest(t.voters.Next)
+	soonest(t.forkAt)
+	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now)) {
 		return
 	}
 	t.wakeAt = at
@@ -1197,9 +1213,9 @@ func (t *ChainTracker) rearm() {
 			t.wake.Stop()
 		}
 	case t.wake == nil:
-		t.wake = time.AfterFunc(at.Sub(now), func() { t.mb.put(trackerMsg{kind: msgTick}) })
+		t.wake = time.AfterFunc(max(at.Sub(now), 0), func() { t.mb.put(trackerMsg{kind: msgTick}) })
 	default:
-		t.wake.Reset(at.Sub(now))
+		t.wake.Reset(max(at.Sub(now), 0))
 	}
 }
 

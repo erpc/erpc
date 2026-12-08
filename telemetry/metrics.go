@@ -403,17 +403,18 @@ var (
 	}, []string{"project", "network", "lane", "axis"})
 
 	// MetricNetworkServedTipAdvanceAgeSeconds is the time since this process
-	// last observed the served-tip VALUE change, exported at pick time. This
-	// is the universal stuck-tip detector: regardless of WHICH mechanism would
-	// freeze the tip (a failure mode nobody predicted included), a healthy
-	// network advances every block or two, so `age >> block time` on the
-	// network-wide lane, which is evaluated every second whatever the
-	// traffic, is always alert-worthy. Absent until the process
-	// observes its first change.
+	// first observed the served-tip VALUE or last observed it change, exported
+	// at pick time. This is the universal stuck-tip detector: regardless of
+	// WHICH mechanism would freeze the tip (a failure mode nobody predicted
+	// included), a healthy network advances every block or two, so
+	// `age >> block time` on the network-wide lane, which is evaluated every
+	// second whatever the traffic, is always alert-worthy. A process started
+	// on a halted chain reads its age from its first value; absent until the
+	// process observes a first value.
 	MetricNetworkServedTipAdvanceAgeSeconds = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "network_served_tip_advance_age_seconds",
-		Help:      "Seconds since the served-tip value last changed (observed in-process, exported at pick time); sustained high values on a live chain = stuck tip.",
+		Help:      "Seconds since this process first saw the served-tip value or last saw it change (exported at pick time); absent before a first value; sustained high values on a live chain = stuck tip.",
 	}, []string{"project", "network", "lane", "axis"})
 
 	// MetricNetworkServedTipRegressionTotal counts the TRANSITIONS into a guard
