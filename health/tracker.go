@@ -1912,19 +1912,21 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 
 // finalizedPollPeriod is how often an upstream's finalized block is fetched:
 // at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
-// poller, at least finalizedPollerDebounce + statePollerInterval. Because the
-// periodic ticker runs independently of when the last attempt completed (or of
-// an off-phase demand refresh), the first tick after an attempt may arrive
-// before finalizedPollerDebounce elapses and skip; d + interval is the tight
-// upper bound until the next eligible periodic tick.
+// poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
+// statePollerInterval. Because the periodic ticker runs independently of when
+// the last attempt completed (or of an off-phase demand refresh), the first
+// tick after an attempt may arrive before the effective periodic debounce
+// elapses and skip; effective + interval is the tight upper bound until the
+// next eligible periodic tick.
 func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 	period := pollPeriod(ups, blockTime)
 	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
 		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
 			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
-				period = max(period, d+interval)
+				period = max(period, effective+interval)
 			} else {
-				period = max(period, d)
+				period = max(period, effective)
 			}
 		}
 	}

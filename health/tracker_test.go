@@ -566,6 +566,42 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
 			"past d+interval (75s), missing reports count as finalization lag")
 	})
+
+	t.Run("longer base statePollerDebounce wins tick slack calculation", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("base-a")
+		b := common.NewFakeUpstream("base-b")
+		slow := common.NewFakeUpstream("base-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			StatePollerDebounce:     common.Duration(45 * time.Second),
+			FinalizedPollerDebounce: common.Duration(10 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// Effective periodic debounce is max(10s, 45s) = 45s; +30s tick skips and
+		// next eligible tick is +60s (tight upper bound 45s+30s = 75s).
+		dt = 50 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 at +50s while waiting for the next eligible tick past 45s base debounce")
+
+		dt = 80 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past effective+interval (75s), missing reports count as finalization lag")
+	})
 }
 
 // TestWildcardLagMirroredForPeerUpstreams is the regression test for the

@@ -789,19 +789,17 @@ func TestCovPoller_FinalizedPollerDebounce(t *testing.T) {
 }
 
 // Covers the boundary case where finalizedPollerDebounce equals statePollerInterval
-// and the RPC completion timestamp lands after the tick start: the next periodic
-// tick arrives less than finalizedPollerDebounce after the recorded attempt timestamp
-// and skips, yet health.Tracker keeps FinalizationLag at 0 until the following tick.
+// and the next periodic tick arrives inside the debounce window after the recorded
+// attempt timestamp and skips: health.Tracker must keep FinalizationLag at 0 strictly
+// beyond the old 1x-interval deadline until d + statePollerInterval elapses.
 func TestCovPoller_FinalizedPollerDebounce_SkippedBoundaryTickKeepsLagCredit(t *testing.T) {
 	var finCalls atomic.Int32
 	var finVal atomic.Int64
 	finVal.Store(100)
-	const rpcDelay = 20 * time.Millisecond
-	const tickInterval = 60 * time.Millisecond
+	const tickInterval = 30 * time.Second
 
 	h := func(method string, params []interface{}) (*common.NormalizedResponse, error) {
 		if method == "eth_getBlockByNumber" && len(params) > 0 && params[0] == "finalized" {
-			time.Sleep(rpcDelay)
 			finCalls.Add(1)
 			return covPollerResult(fmt.Sprintf(`{"number":"0x%x","timestamp":"0x67000000"}`, finVal.Load())), nil
 		}
@@ -812,44 +810,49 @@ func TestCovPoller_FinalizedPollerDebounce_SkippedBoundaryTickKeepsLagCredit(t *
 	up.cfg.Evm.StatePollerInterval = common.Duration(tickInterval)
 	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(tickInterval)
 
+	// Drive the tracker clock explicitly so the assertions are independent of
+	// OS scheduler timing and strictly beyond the old 30s deadline.
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	p.tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
 	// Two peer reporters advance the corroborated network finalized block.
 	peerA := common.NewFakeUpstream("peer-a")
 	peerB := common.NewFakeUpstream("peer-b")
 	p.tracker.SetFinalizedBlockNumber(peerA, 100)
 	p.tracker.SetFinalizedBlockNumber(peerB, 100)
 
-	// Tick 0 starts at t=0; completion stamps attemptAt ~t+20ms.
-	tick0 := time.Now()
+	// Initial poll records a real attempt/report timestamp on finalizedBlockShared
+	// and reports finalized 100 to the tracker at elapsed=0.
 	v, err := p.PollFinalizedBlockNumber(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, int64(100), v)
 	assert.Equal(t, int32(1), finCalls.Load())
 
-	// Tick 1 arrives at tick0 + 60ms (~40ms after completion < 60ms debounce):
-	// PollFinalizedBlockNumber skips, and peers advance finalized to 120.
+	// Next periodic tick arrives inside the 30s debounce window after completion
+	// and deterministically skips without fetching the new finalized block 120.
 	finVal.Store(120)
-	time.Sleep(time.Until(tick0.Add(tickInterval)))
 	v, err = p.PollFinalizedBlockNumber(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(100), v, "boundary tick <60ms after attempt completion must skip")
+	assert.Equal(t, int64(100), v, "periodic tick inside finalizedPollerDebounce must skip")
 	assert.Equal(t, int32(1), finCalls.Load())
 
-	// Wait past 1x interval from report (70ms after tick0), still before tick 2 (120ms):
-	// tracker must keep FinalizationLag == 0 across the skipped boundary tick.
-	time.Sleep(15 * time.Millisecond)
+	// Advance tracker clock strictly past the old 30s credit deadline (45s > 30s),
+	// still inside finalizedPollerDebounce + statePollerInterval (60s): lag stays 0.
+	elapsed = 45 * time.Second
 	p.tracker.SetFinalizedBlockNumber(peerA, 120)
 	p.tracker.SetFinalizedBlockNumber(peerB, 120)
 	assert.Equal(t, int64(0),
 		p.tracker.GetUpstreamMethodMetrics(up, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
-		"healthy upstream keeps zero finalization lag across skipped boundary tick")
+		"healthy upstream keeps zero finalization lag past 30s while waiting for the +60s tick")
 
-	// Tick 2 arrives at tick0 + 2*tickInterval (120ms, ~100ms after completion > 60ms):
-	// finalized poll runs and catches up to 120.
-	time.Sleep(time.Until(tick0.Add(2*tickInterval + 5*time.Millisecond)))
-	v, err = p.PollFinalizedBlockNumber(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, int64(120), v)
-	assert.Equal(t, int32(2), finCalls.Load())
+	// Past d + interval (65s > 60s), missing reports accrue honest finalization lag.
+	elapsed = 65 * time.Second
+	p.tracker.SetFinalizedBlockNumber(peerA, 150)
+	p.tracker.SetFinalizedBlockNumber(peerB, 150)
+	assert.Equal(t, int64(30),
+		p.tracker.GetUpstreamMethodMetrics(up, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"past finalizedPollerDebounce + statePollerInterval, missing reports count as lag")
 }
 
 // ---------------------------------------------------------------------------
