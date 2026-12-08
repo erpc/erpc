@@ -1779,19 +1779,19 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			hedge.Reset(n.logsHedgeDelay(v, w))
 		}
 		if late && out == 0 {
-			if peersExcluded {
-				// This speculative hedge leg actually excluded tagged peer(s)
-				// from the routed pool and could not corroborate the empty
-				// eth_getLogs within W; do not re-ask u and return an
-				// uncorroborated [] that would cancel the primary.
-				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
-			}
 			r, err := probe(ctx, u)
 			if parent.Err() != nil {
 				return canceled()
 			}
 			if err == nil && r.IsObjectNull() {
 				r, err = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), block, upstreamLatestBlock(u), 0)
+			}
+			if peersExcluded && err == nil && r != nil && isEmptyNetworkResult("eth_getLogs", r) {
+				// This speculative hedge leg excluded tagged peer(s) and re-asking
+				// the allowed upstream u still yielded empty []; drop it from
+				// LastValidResponse and return non-winning so the primary is not cancelled.
+				req.ClearLastValidResponseIf(r)
+				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
 			}
 			return done("maybe_reasked", r, err)
 		}
@@ -3902,13 +3902,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// a usable result, sweep the untried fallback tier once per
 			// request. Errors non-retryable toward the network do not
 			// escalate, consensus keeps its fixed participant set, and a
-			// tag-filtered speculative hedge leg never escalates so it cannot
-			// consume the request-wide MarkEscalatedToFallbacks() CAS before
-			// the primary leg gets to try tagged fallback upstreams.
+			// tag-filtered speculative hedge leg only escalates when the full
+			// eligible escape pool survives skipTags filtering (so it can never
+			// consume the request-wide MarkEscalatedToFallbacks() CAS while
+			// excluding a tagged fallback the primary leg still needs).
 			if (bestResp == nil || (isEmptyNetworkResult(method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
-				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() &&
-				len(hedgeSkipTags) == 0 {
+				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() {
 				// A use-upstream pin narrows the escape exactly as it narrows
 				// NextUpstream.
 				var selector string
@@ -3926,9 +3926,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						fallbacks = append(fallbacks, fb)
 					}
 				}
-				fallbacks = filterHedgeSkipTags(execSpanCtx, fallbacks)
 				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
-				if len(fallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
+				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+					fallbacks = filteredFallbacks
 					// Keep bestResp: if every fallback fails, the routed
 					// upstreams' empty answer is still the result.
 					lastErr = nil

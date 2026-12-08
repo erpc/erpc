@@ -933,4 +933,147 @@ func TestNetwork_HedgeSkipTags_IntegrityAndRefusalSafety(t *testing.T) {
 		assert.Contains(t, jrr.GetResultString(), "0xdeadbeef", "recovery hedge must fire and recover receipt instead of turning inconclusive null into success")
 		assert.GreaterOrEqual(t, holderCalls.Load(), int64(2), "holder upstream must be retried by the scheduled recovery hedge")
 	})
+
+	t.Run("stopOnFastFailure keeps recovery hedge on fast 503 sweep when maxAttempts is 1", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var upCalls atomic.Int64
+		upSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				if upCalls.Add(1) == 1 {
+					return nil, &jsonRpcErr{Code: -32000, Message: "temporary 503 failure"}
+				}
+				return "0xrecovered", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-up1", Type: common.UpstreamTypeEvm, Endpoint: upSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		failsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 1},
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(40 * time.Millisecond),
+				StopOnFastFailure: true,
+			},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "scheduled recovery hedge must fire on a fast retryable error when no retry attempt remains")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0xrecovered"`, jrr.GetResultString())
+		assert.Equal(t, int64(2), upCalls.Load())
+	})
+
+	t.Run("logsProbe when peer is excluded still re-asks allowed upstream for real logs but rejects empty re-ask", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cheapSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) { return "0x1", nil })
+		expSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) { return "0x1", nil })
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-cheap", Type: common.UpstreamTypeEvm, Endpoint: cheapSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-expensive", Type: common.UpstreamTypeEvm, Endpoint: expSrv.URL,
+				Tags: []string{"tier:expensive"},
+				Evm:  &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		sampleBlockTime(t, network)
+
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
+		asIface := make([]common.Upstream, len(ups))
+		for i, u := range ups {
+			asIface[i] = u
+		}
+		hedgeCtx := common.WithHedgeSkipTags(ctx, []string{"tier:expensive"})
+
+		// Case 1: re-asking allowed a-cheap after W returns non-empty logs -> accepted.
+		req1 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req1.SetNetwork(network)
+		req1.SetUpstreams(asIface)
+		resp1, err := network.logsProbe(hedgeCtx, req1, asIface[0], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			require.Equal(t, "a-cheap", v.Id(), "must only re-ask allowed a-cheap, never b-expensive")
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"blockNumber":"0x400"}]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req1).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err, "non-empty logs from re-asking allowed upstream must be returned")
+		require.NotNil(t, resp1)
+		resp1.Release()
+
+		// Case 2: re-asking allowed a-cheap still returns empty [] -> cleared from LVR and rejected.
+		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req2.SetNetwork(network)
+		req2.SetUpstreams(asIface)
+		resp2, err := network.logsProbe(hedgeCtx, req2, asIface[0], 1024, func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			require.Equal(t, "a-cheap", v.Id())
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`[]`), nil)
+			nr := common.NewNormalizedResponse().WithRequest(req2).WithJsonRpcResponse(jrr).SetUpstream(v)
+			req2.SetLastValidResponse(c, nr)
+			return nr, nil
+		})
+		require.Error(t, err, "uncorroborated empty re-ask with excluded tagged peer must be rejected")
+		assert.Nil(t, resp2)
+		assert.Nil(t, req2.LastValidResponse(), "rejected empty re-ask must be cleared from LastValidResponse")
+	})
+
+	t.Run("filtered hedge still claims fallback escape when all eligible fallbacks survive skipTags", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var fb1Calls atomic.Int64
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			enableFailover: true,
+			configure: func(cfgs []*common.UpstreamConfig) {
+				unboundedAll(cfgs)
+				// Neither fallback carries tier:expensive; only a routed primary does.
+				cfgs[0].Tags = append(cfgs[0].Tags, "tier:expensive")
+			},
+			failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "eth_call",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(15 * time.Millisecond),
+					SkipTags: []string{"tier:expensive"},
+				},
+			}},
+			mocks: func() {
+				// Primary leg stays busy on primary-1 for 300ms while hedge exhausts primary-2
+				// and immediately escalates to cheap fallback-1.
+				ethCallMock("rpc1.localhost", 300*time.Millisecond, missingDataBody)
+				ethCallMock("rpc2.localhost", 0, missingDataBody)
+				countEthCalls("rpc3.localhost", &fb1Calls)
+				ethCallMock("rpc3.localhost", 0, `{"jsonrpc":"2.0","id":1,"result":"0x3333"}`)
+				ethCallMock("rpc4.localhost", 0, missingDataBody)
+			},
+		})
+
+		start := time.Now()
+		result, err := forwardEthCall(t, ctx, network, 1, "0x3e8")
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.Equal(t, "0x3333", result)
+		assert.Less(t, elapsed, 220*time.Millisecond, "hedge must race cheap fallback-1 immediately instead of waiting 300ms for primary-1")
+		assert.GreaterOrEqual(t, fb1Calls.Load(), int64(1))
+	})
 }
