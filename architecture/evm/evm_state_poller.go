@@ -49,6 +49,13 @@ const (
 	// whose measured block time is longer than the window itself.
 	chainIdVerifyMinBlocks = 2
 
+	// chainIdVerifySlowPollerMaxBlocks caps the scaled threshold when an
+	// upstream explicitly configures a slow poll cadence (2*period > 60s, such
+	// as 60s-300s fallback/testnet pollers or 5m finalizedPollerDebounce) so
+	// fast chains advance cleanly without triggering eth_chainId on every poll
+	// while cross-wired endpoints stay caught.
+	chainIdVerifySlowPollerMaxBlocks = 50_000
+
 	// chainIdCordonMatches is how many matching eth_chainId checks in a row,
 	// ChainIdCordonRecheck apart, lift a chain-identity cordon: one match
 	// can be a load balancer's right backend among wrong ones.
@@ -1774,16 +1781,53 @@ func (e *EvmStatePoller) chainIdCordonChanged() {
 // start) it falls back to that constant, so nothing changes until there is a
 // measurement to act on.
 func (e *EvmStatePoller) majorHeadMoveThreshold() int64 {
+	return e.majorHeadMoveThresholdFor("latest")
+}
+
+// configuredVerifyWindow returns the expected head-advance window for tag:
+// at least chainIdVerifyChainProgress (60s, i.e. 2x the default 30s poller),
+// scaled to 2x the upstream's configured poll period when explicitly slower
+// (and including finalizedPollerDebounce for finalized polls) so slow pollers
+// do not trigger eth_chainId on every healthy tick.
+func (e *EvmStatePoller) configuredVerifyWindow(tag string) time.Duration {
+	window := chainIdVerifyChainProgress
+	cfg := e.upstream.Config()
+	if cfg == nil || cfg.Evm == nil {
+		return window
+	}
+	period := max(cfg.Evm.StatePollerInterval.Duration(), cfg.Evm.StatePollerDebounce.Duration())
+	if tag == "finalized" {
+		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
+			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
+				period = max(period, effective+interval)
+			} else {
+				period = max(period, effective)
+			}
+		}
+	}
+	if scaled := 2 * period; scaled > window {
+		window = scaled
+	}
+	return window
+}
+
+func (e *EvmStatePoller) majorHeadMoveThresholdFor(tag string) int64 {
 	blockTime := e.tracker.GetNetworkBlockTime(e.upstream.NetworkId())
 	if blockTime <= 0 {
 		return common.DefaultToleratedBlockHeadRollback
 	}
-	blocks := int64(chainIdVerifyChainProgress / blockTime)
+	window := e.configuredVerifyWindow(tag)
+	blocks := int64(window / blockTime)
 	if blocks < chainIdVerifyMinBlocks {
 		return chainIdVerifyMinBlocks
 	}
-	if blocks > common.DefaultToleratedBlockHeadRollback {
-		return common.DefaultToleratedBlockHeadRollback
+	capBlocks := int64(common.DefaultToleratedBlockHeadRollback)
+	if window > chainIdVerifyChainProgress {
+		capBlocks = chainIdVerifySlowPollerMaxBlocks
+	}
+	if blocks > capBlocks {
+		return capBlocks
 	}
 	return blocks
 }
@@ -1795,7 +1839,7 @@ func (e *EvmStatePoller) verifyChainIdOnMajorHeadMove(ctx context.Context, tag s
 	if e.ChainIdCordoned() {
 		return false
 	}
-	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThreshold() {
+	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThresholdFor(tag) {
 		return true
 	}
 	mismatch, err := e.checkChainId(ctx)
@@ -2098,7 +2142,7 @@ func (e *EvmStatePoller) SuggestFinalizedBlock(blockNumber int64, at time.Time) 
 		// cross-wired endpoint reporting another chain's height must not enter the
 		// shared finalized counter. Already off the hot path here (own goroutine),
 		// so the live eth_chainId call is safe to make.
-		if blockNumber-currentValue > e.majorHeadMoveThreshold() &&
+		if blockNumber-currentValue > e.majorHeadMoveThresholdFor("finalized") &&
 			!e.verifyChainIdOnMajorHeadMove(ctx, "finalized", currentValue, blockNumber) {
 			e.logger.Warn().
 				Int64("blockNumber", blockNumber).
