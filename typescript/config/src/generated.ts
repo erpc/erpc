@@ -1470,6 +1470,26 @@ export interface TimeoutPolicyConfig {
 export interface HedgePolicyConfig {
   delay?: Duration | AdaptiveDuration;
   maxCount: number /* int */;
+  /**
+   * SkipTags excludes upstreams carrying any matching tag (exact or glob, e.g.
+   * "tier:expensive") from speculative hedge attempts (idx > 0). Primary and
+   * failover attempts are unaffected, so expensive upstreams remain available
+   * for genuine failover while speculative latency hedges stay on cheaper tiers.
+   */
+  skipTags?: string[];
+  /**
+   * SkipOnRetry, when true, skips hedging on network retry attempts
+   * (attempt > 0). Attempt 0 still hedges for tail-latency protection while
+   * retries run directly without multiplying load by retries × (1 + maxCount).
+   */
+  skipOnRetry?: boolean;
+  /**
+   * StopOnFastFailure, when true, ends the hedge race immediately on a
+   * non-consensus sweep when all in-flight attempts finish (pending == 0)
+   * before the next hedge timer fires, returning straight to the outer retry
+   * policy instead of sleeping for hedgeDelay to run a duplicate full sweep.
+   */
+  stopOnFastFailure?: boolean;
 }
 export type ConsensusLowParticipantsBehavior = string;
 export const ConsensusLowParticipantsBehaviorReturnError: ConsensusLowParticipantsBehavior = "returnError";

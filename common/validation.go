@@ -1454,6 +1454,11 @@ func (h *HedgePolicyConfig) Validate() error {
 	if h.Delay == nil || h.Delay.IsZero() {
 		return fmt.Errorf("failsafe.hedge.delay is required")
 	}
+	for i, tag := range h.SkipTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("failsafe.hedge.skipTags[%d] must not be empty", i)
+		}
+	}
 	return h.Delay.validate("failsafe.hedge.delay")
 }
 
