@@ -2166,30 +2166,35 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 		{id: "fin-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
 	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
 
-	// Seed fin-0-slow first so its FinalizedReportAt is oldest (first in byAge)
-	// AND its id sorts first alphabetically (first in stepRound while RTTs are
-	// unmeasured). Both regular refresh and step rounds must inspect and pass over it.
+	// Seed fin-0-slow first so its FinalizedReportAt is oldest (first in byAge),
+	// and seed its measured finalized RTT strictly faster than fin-b's so it is
+	// deterministically first in stepRound's below list too.
 	setServedTipFinalized(t, ups[0], 9_998)
 	time.Sleep(15 * time.Millisecond)
 	setServedTipFinalized(t, ups[1], 9_998)
+	time.Sleep(5 * time.Millisecond)
 	setServedTipFinalized(t, ups[2], 9_998)
 	time.Sleep(15 * time.Millisecond)
+	network.finalizedRoundTrip("fin-0-slow", time.Millisecond)
+	network.finalizedRoundTrip("fin-b", 50*time.Millisecond)
 
-	// Advance chain finalized to 9999 and issue finalized tag reads.
+	// Advance chain finalized to 9999 and issue EXACTLY ONE finalized tag read.
+	// Observing network.servedTipAll.published() without issuing further reads
+	// proves that the same single pollFinalized round passed over fin-0-slow in
+	// byAge (to poll fin-a) AND passed over fin-0-slow in stepRound (to poll fin-b).
 	stage.Store(1)
 	before := finalizedPolls()
-	tagRead := func() common.EvmHead {
-		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
-		r.SetNetwork(network)
-		return network.EvmHead(ctx, r)
-	}
-	assert.Eventually(t, func() bool { return tagRead().Finalized == 9_999 },
+	r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+	r.SetNetwork(network)
+	_ = network.EvmHead(ctx, r)
+
+	assert.Eventually(t, func() bool { return network.servedTipAll.published().Finalized == 9_999 },
 		health.FreshnessWindow(network.EvmBlockTime()), 10*time.Millisecond,
-		"un-debounced voters advance Finalized to 9999")
+		"single refresh + step round advances Finalized to 9999 without additional finalized reads")
 	time.Sleep(50 * time.Millisecond)
 	now := finalizedPolls()
 	assert.Equal(t, before["fin-0-slow"], now["fin-0-slow"],
 		"debounced voter is not polled within finalizedPollerDebounce even when first in byAge and stepRound (polls %v → %v)", before, now)
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
-		"un-debounced voters carry the finalized refresh after passing over fin-0-slow (polls %v → %v)", before, now)
+		"same round moves past fin-0-slow to poll both un-debounced voters (polls %v → %v)", before, now)
 }

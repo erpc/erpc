@@ -1340,13 +1340,17 @@ func nodeFailedPoll(err error) bool {
 }
 
 // RefreshFinalized polls the finalized block when the stored one was
-// reported more than maxAge ago (0: the poll cadence), or joins the poll
-// in flight, and waits for it until ctx ends (spec §6.4 Finality),
-// however long past the shared state's foreground budget it takes. The
-// poll itself runs on the app's context, so a waiter that leaves ends no
-// other waiter's poll. fetched is false when the stored one is fresh, a
-// refresh ended within maxAge, or the upstream has no finalized poll to
-// refresh: its finalized tag is given up (spec §6.8).
+// reported more than the effective maxAge ago, or joins the poll in flight,
+// and waits for it until ctx ends (spec §6.4 Finality), however long past the
+// shared state's foreground budget it takes. For nonpositive maxAge, the base
+// maxAge is the upstream's pollCadence(); for positive maxAge (e.g. a finality
+// step round), the caller's maxAge is used directly. In both cases the floor
+// is max(maxAge, finalizedPollerDebounce) (depth-derived debounce and head
+// backoff apply only to periodic polls). The poll itself runs on the app's
+// context, so a waiter that leaves ends no other waiter's poll. fetched is
+// false when the stored one is fresh, a refresh ended within maxAge, or the
+// upstream has no finalized poll to refresh: its finalized tag is given up
+// (spec §6.8).
 func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
 	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.givenUp(&e.finalizedGiveUp) {
 		return false

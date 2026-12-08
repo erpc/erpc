@@ -494,8 +494,44 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
 		"once past finalizedPollerDebounce, missing reports count as finalization lag")
 
-	// Non-multiple debounce/interval (30s interval, 45s debounce): the +30s tick skips,
-	// so the next eligible periodic poll is at +60s. Credit must hold at +50s and expire by +65s.
+	// Non-multiple and equal debounce/interval cases: because the periodic ticker
+	// runs independently of when the last attempt completed (or of an off-phase
+	// demand refresh), credit must cover finalizedPollerDebounce + statePollerInterval.
+	t.Run("equal debounce and interval credits across a skipped boundary tick", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("eq-a")
+		b := common.NewFakeUpstream("eq-b")
+		slow := common.NewFakeUpstream("eq-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			FinalizedPollerDebounce: common.Duration(30 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// First tick at +30s can arrive <30s after attempt completion and skip;
+		// next eligible tick is at +60s, so lag stays 0 at +45s.
+		dt = 45 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 while waiting for the next eligible tick past the 30s boundary")
+
+		dt = 65 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past d+interval (60s), missing reports count as finalization lag")
+	})
+
 	t.Run("non-multiple debounce credits through next eligible poll tick", func(t *testing.T) {
 		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
 		var dt time.Duration
@@ -514,19 +550,21 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 		tr.SetFinalizedBlockNumber(b, 1000)
 		tr.SetFinalizedBlockNumber(slow, 1000)
 
-		dt = 50 * time.Second
+		// Even after an off-phase demand refresh, d+interval (75s) bounds the wait
+		// until the next eligible periodic tick.
+		dt = 70 * time.Second
 		tr.SetFinalizedBlockNumber(a, 1040)
 		tr.SetFinalizedBlockNumber(b, 1040)
 		assert.Equal(t, int64(0),
 			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
-			"lag stays 0 between debounce expiry (45s) and next eligible periodic tick (60s)")
+			"lag stays 0 within d+interval (75s)")
 
-		dt = 65 * time.Second
+		dt = 80 * time.Second
 		tr.SetFinalizedBlockNumber(a, 1070)
 		tr.SetFinalizedBlockNumber(b, 1070)
 		assert.Equal(t, int64(30),
 			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
-			"past the +60s tick boundary, missing reports count as finalization lag")
+			"past d+interval (75s), missing reports count as finalization lag")
 	})
 }
 
