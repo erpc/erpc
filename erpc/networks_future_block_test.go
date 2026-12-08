@@ -2479,8 +2479,12 @@ func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.
 	assert.Zero(t, receipts103EarlyCalls.Load(), "Ceiling+3 never dispatched before ceiling reached 0x67")
 	assert.Equal(t, int64(1), receipts103Calls.Load())
 
-	// 2) Unhappy path: eth_getBlockReceipts at Ceiling+2 when neither upstream holds it at t=0
-	// must NOT short-circuit to null; bandNext sweeps and waits until a holder shows the block.
+	// 2) Unhappy paths on a 3-upstream network at Ceiling=100:
+	//    (a) eth_getBlockReceipts at Ceiling+2 when no upstream holds it at t=0:
+	//        must NOT spray all 3 upstreams on the miss — asks 1 upstream, waits in
+	//        awaitBandHolder until nc4 shows 0x66, then asks nc4 (2 calls total, 0 to nc5).
+	//    (b) eth_getBlockReceipts at Ceiling+1 on a halted chain where no upstream ever
+	//        reaches 0x65 within W: asks only 1 upstream total (never fans out to nc4/nc5).
 	var nc4Holds atomic.Bool
 	var triggerOnce sync.Once
 	var bandNet *Network
@@ -2492,13 +2496,20 @@ func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.
 	})
 	const receipt102 = `[{"blockNumber":"0x66","transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000066","status":"0x1","logs":[]}]`
 	held102 := polledHead(t, "a", 0x66)
-	for _, id := range []string{"nc3", "nc4"} {
+	bandIds := []string{"nc3", "nc4", "nc5"}
+	miss102Calls := map[string]*atomic.Int64{"nc3": {}, "nc4": {}, "nc5": {}}
+	var halted101Calls atomic.Int64
+	for _, id := range bandIds {
 		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
 			req.Post("").
 				Persist().
 				Filter(func(r *http.Request) bool {
 					body := util.SafeReadBody(r)
-					return r.URL.Host == id+".localhost" && strings.Contains(body, `"eth_getBlockReceipts"`) && strings.Contains(body, `"0x66"`)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getBlockReceipts"`) || !strings.Contains(body, `"0x66"`) {
+						return false
+					}
+					miss102Calls[id].Add(1)
+					return true
 				}).
 				Reply(200).
 				Map(func(res *http.Response) *http.Response {
@@ -2519,19 +2530,50 @@ func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.
 					return res
 				})
 		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getBlockReceipts"`) || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					halted101Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
 	}
 	bandNet, _ = setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "nc3", chainID: 123, latestBlock: 100},
 		{id: "nc4", chainID: 123, latestBlock: 100},
+		{id: "nc5", chainID: 123, latestBlock: 100},
 	})
 	sampleBlockTime(t, bandNet)
 	require.Equal(t, int64(100), servedHead(bandNet, ctx).Ceiling)
 
+	// (b) First, while all 3 upstreams stay at 100, a halted-chain read at Ceiling+1 (0x65)
+	// sends only 1 upstream call (no blind K-upstream fan-out) and waits W before returning null.
+	start = time.Now()
+	resp, err = bandNet.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x65"]}`)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "null", jrr.GetResultString())
+	assert.GreaterOrEqual(t, time.Since(start), 2500*time.Millisecond, "waited W for a holder")
+	assert.Equal(t, int64(1), halted101Calls.Load(), "above-ceiling miss must not fan out across all 3 upstreams")
+
+	// (a) Next, eth_getBlockReceipts at Ceiling+2 (0x66): 1 initial miss, waits in awaitBandHolder
+	// without spraying untried upstreams, then 1 call to nc4 once nc4's evidence reaches 0x66.
 	resp, err = bandNet.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x66"]}`)))
 	require.NoError(t, err)
 	jrr, err = resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
-	assert.Contains(t, jrr.GetResultString(), `"0x66"`, "band sweep waits for a holder instead of short-circuiting to null")
+	assert.Contains(t, jrr.GetResultString(), `"0x66"`, "band wait finds nc4 once it holds 0x66")
+	total102 := miss102Calls["nc3"].Load() + miss102Calls["nc4"].Load() + miss102Calls["nc5"].Load()
+	assert.Equal(t, int64(2), total102, "1 initial miss + 1 call to proven holder nc4 (no blind sweep across all 3 upstreams)")
+	assert.GreaterOrEqual(t, miss102Calls["nc4"].Load(), int64(1), "nc4 called once it reached 0x66")
 }
 
 // sampleBlockTime gives network its first block time sample: before it,

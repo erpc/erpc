@@ -1045,16 +1045,27 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
 	fit := callGasFit(ctx, req)
 	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// When the read began above the lane's ceiling (no counted report reached
+	// block yet), do not spray every untried upstream on a miss: try only
+	// untried upstreams whose own evidence already reaches block, else wait in
+	// awaitBandHolder for the first selectable upstream to reach it.
+	refusal := req.HeadRefusal()
+	aboveCeiling := refusal != nil && refusal.Ceiling > 0 && block > refusal.Ceiling
 	var next []common.Upstream
 	for _, r := range selectable {
 		if _, seen := attempted[r.Id()]; !seen && !(skipShort && fit.short(r)) {
+			if aboveCeiling {
+				if head := n.reachedHead(r, credit); head < block || n.forkedBelow(r, block) {
+					continue
+				}
+			}
 			next = append(next, r)
 		}
 	}
 	if len(next) > 0 {
 		next = n.bandOrder(req, next, block, credit, fit)
 	} else {
-		r := n.awaitBandHolder(ctx, req, selectable, sw, block, credit, fit, skipShort)
+		r := n.awaitBandHolder(ctx, req, selectable, attempted, sw, block, credit, fit, skipShort, aboveCeiling)
 		if r == nil {
 			return nil
 		}
@@ -1156,7 +1167,7 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // sight (ChainTracker.HoldAt, surely). It waits at most W from the leg's
 // first miss, or until ctx ends; nil then. Without a span the wait was a
 // gap in a trace between the miss and the retry.
-func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, sw *bandSweep, block, credit int64, fit gasFit, skipShort bool) common.Upstream {
+func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, attempted map[string]struct{}, sw *bandSweep, block, credit int64, fit gasFit, skipShort, aboveCeiling bool) common.Upstream {
 	start := time.Now()
 	ctx, span := common.StartSpan(ctx, "Network.awaitBandHolder", trace.WithAttributes(attribute.Int64("block", block)))
 	outcome := "timeout"
@@ -1185,10 +1196,22 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			if skipShort && fit.short(u) {
 				continue
 			}
-			// Only an upstream that answered: one the availability gate
-			// skipped would be skipped again.
+			// Only an upstream that answered (or, when aboveCeiling skipped
+			// the upfront sweep, an untried upstream whose own evidence now
+			// reaches block): one the availability gate skipped would be
+			// skipped again.
 			was, missed := sw.missed[u.Id()]
 			if !missed {
+				if !aboveCeiling {
+					continue
+				}
+				if _, seen := attempted[u.Id()]; seen {
+					continue
+				}
+				if head := n.reachedHead(u, credit); head >= block && !n.forkedBelow(u, block) {
+					outcome = "holder"
+					return u
+				}
 				continue
 			}
 			if head := n.reachedHead(u, credit); head > was && common.EvmHeadReaches(u, head, block) {
