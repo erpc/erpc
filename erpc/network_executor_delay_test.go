@@ -255,17 +255,17 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 }
 
 // End-to-end dispatch verification for PR #1677:
-// 1. Malformed -32602 "invalid argument" (including when an unrelated selector
-//    is "safe") stops upstream retry, network retry, failover sweep, and hedging
-//    at a single upstream call.
-// 2. Specific "invalid params" and generic unrecognized -32602 do not sweep
-//    remaining upstreams when network retry and hedge are disabled, while arity
-//    rejections ("too many arguments", "missing value for required argument")
-//    stay on the generic -32602 retryable path for mixed-signature fleets.
-// 3. Provider-specific block-selector compatibility rejections (EIP-1898 object
-//    selectors, bare 32-byte block hashes, nested eth_getLogs block tags, and
-//    non-allowlisted methods like debug_storageRangeAt) fail over immediately
-//    to a compatible upstream even with no network retry policy.
+//  1. Malformed -32602 "invalid argument" (including when an unrelated selector
+//     is "safe") stops upstream retry, network retry, failover sweep, and hedging
+//     at a single upstream call.
+//  2. Specific "invalid params" and generic unrecognized -32602 do not sweep
+//     remaining upstreams when network retry and hedge are disabled, while arity
+//     rejections ("too many arguments", "missing value for required argument")
+//     stay on the generic -32602 retryable path for mixed-signature fleets.
+//  3. Provider-specific block-selector compatibility rejections (EIP-1898 object
+//     selectors, bare 32-byte block hashes, nested eth_getLogs block tags, and
+//     non-allowlisted methods like debug_storageRangeAt) fail over immediately
+//     to a compatible upstream even with no network retry policy.
 func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 	t.Run("malformed invalid argument stops upstream retry, network retry, and hedge even with safe tag", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

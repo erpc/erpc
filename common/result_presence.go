@@ -136,14 +136,14 @@ var methodKinds = map[string]methodKind{
 	"getblockswithlimit":      mkRangeQuery | mkStrictArray,
 
 	// Block collections (and empty-block provable subset)
-	"eth_getblockreceipts":           mkBlockCollection | mkEmptyBlockProvable,
-	"debug_getrawreceipts":           mkBlockCollection | mkEmptyBlockProvable,
-	"debug_traceblock":               mkBlockCollection,
-	"debug_traceblockbynumber":       mkBlockCollection | mkEmptyBlockProvable,
-	"debug_traceblockbyhash":         mkBlockCollection | mkEmptyBlockProvable,
-	"trace_block":                    mkBlockCollection,
-	"arbtrace_block":                 mkBlockCollection | mkEmptyBlockProvable,
-	"trace_replayblocktransactions":  mkBlockCollection,
+	"eth_getblockreceipts":             mkBlockCollection | mkEmptyBlockProvable,
+	"debug_getrawreceipts":             mkBlockCollection | mkEmptyBlockProvable,
+	"debug_traceblock":                 mkBlockCollection,
+	"debug_traceblockbynumber":         mkBlockCollection | mkEmptyBlockProvable,
+	"debug_traceblockbyhash":           mkBlockCollection | mkEmptyBlockProvable,
+	"trace_block":                      mkBlockCollection,
+	"arbtrace_block":                   mkBlockCollection | mkEmptyBlockProvable,
+	"trace_replayblocktransactions":    mkBlockCollection,
 	"arbtrace_replayblocktransactions": mkBlockCollection,
 
 	// Transaction lookups (strict object + point object)

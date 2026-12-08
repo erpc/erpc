@@ -4334,3 +4334,50 @@ func TestResultPresence_ShadowTransitionUsesPrimaryFinalityWhenShadowLags(t *tes
 		}) >= finErrBefore+1
 	}, 2*time.Second, 10*time.Millisecond, "shadow error must record under the same primary finalized label")
 }
+
+// TestResultPresence_AboveFirmHeldNonEmptyStillRetriesEmpty verifies that
+// keeping the above-Firm non-miss [] shortcut scoped to unpinned blocks inside
+// Network.Forward preserves both:
+//  1. Retry/hedge safety under retryEmpty: true when a Held or unverified
+//     above-Firm block returns [] for eth_getBlockReceipts (acceptsResult stays
+//     header-proof-only, so shouldRetryWithReason still returns "empty_result").
+//  2. No blind acceptance of [] for a Held above-Firm block whose pinned header
+//     has transactions.
+func TestResultPresence_AboveFirmHeldNonEmptyStillRetriesEmpty(t *testing.T) {
+	ctx := context.Background()
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            3,
+				EmptyResultMaxAttempts: 2,
+				EmptyResultDelay:       common.Duration(10 * time.Millisecond),
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		rule common.HeadRule
+		held bool
+	}{
+		{name: "AboveFirmHeldBlock", rule: common.HeadThin, held: true},
+		{name: "AboveFirmUnpinnedBandBlock", rule: common.HeadBand, held: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x66"]}`))
+			req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+			req.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateUnfinalized})
+			req.TakeHeadRefusal(&common.HeadRefusal{Rule: tc.rule, Block: 0x66, Ceiling: 0x64, Held: tc.held})
+
+			emptyResp := common.NewNormalizedResponse().
+				WithRequest(req).
+				WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+			defer emptyResp.Release()
+
+			assert.False(t, exec.acceptsResult(ctx, "eth_getBlockReceipts", emptyResp),
+				"acceptsResult must require verified empty header even above Firm")
+			assert.Equal(t, "empty_result", exec.shouldRetryWithReason(ctx, req, emptyResp, nil, 0),
+				"retryEmpty: true must still retry unproven [] for above-Firm eth_getBlockReceipts")
+		})
+	}
+}
