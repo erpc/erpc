@@ -1037,6 +1037,13 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			name:          "-32602 EIP-1898 object selector rejected as string unmarshal stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			wantRetryable: true,
+		},
+		{
 			name:          "-32602 finalized tag rejected as hex string stays retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["finalized",false],"id":1}`,
 			code:          -32602,
@@ -1074,6 +1081,9 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			}
 			if got := common.IsRetryableTowardNetwork(err); got != tc.wantRetryable {
 				t.Fatalf("IsRetryableTowardNetwork: got %v, want %v (err=%v)", got, tc.wantRetryable, err)
+			}
+			if !tc.wantRetryable && common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("IsRetryableTowardsUpstream: expected false for non-retryable client error (err=%v)", err)
 			}
 		})
 	}

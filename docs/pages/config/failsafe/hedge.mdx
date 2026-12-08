@@ -158,7 +158,10 @@ write methods, checking both architectures' guards. `evm.IsNonRetryableWriteMeth
 `eth_sendTransaction`,
 `eth_createAccessList`, `eth_submitTransaction`, `eth_submitWork`, `eth_newFilter`,
 `eth_newBlockFilter`, `eth_newPendingTransactionFilter`. `eth_sendRawTransaction` is
-intentionally NOT excluded — it supports idempotent broadcast under hedge.
+intentionally NOT excluded for standalone or single-slot (`maxParticipants: 1`) policies —
+it supports idempotent broadcast under hedge — **except** inside multi-slot consensus
+broadcasts (`ConsensusSlots > 1`), where consensus already fans out across participants in
+parallel and per-slot hedging would multiply duplicate broadcasts by `slots × (1 + maxCount)`.
 `svm.IsNonRetryableWriteMethod`: `sendTransaction`, `sendRawTransaction`, `requestAirdrop`.
 **Note the asymmetry** — the SVM raw-transaction path *is* excluded, so the hedged-broadcast
 pattern below is EVM-only. Solana broadcasts are same-signature idempotent on-chain, but

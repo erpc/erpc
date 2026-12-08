@@ -708,14 +708,16 @@ func (e *networkExecutor) runHedge(
 		return inner(ctx, req)
 	}
 	// Write methods are not safe to hedge (non-idempotent broadcasts cause
-	// duplicate side-effects). Inside a consensus round, eth_sendRawTransaction
-	// already has its own parallel fan-out across consensus slots — hedging
-	// each slot multiplies broadcast traffic by slots × (1 + maxHedges) × retries.
-	// Standalone (non-consensus) eth_sendRawTransaction remains hedgeable due to
+	// duplicate side-effects). Inside a multi-slot consensus round
+	// (ConsensusSlots > 1), eth_sendRawTransaction already fans out in parallel
+	// across consensus slots — hedging each slot multiplies broadcast traffic by
+	// slots × (1 + maxHedges) × retries. Standalone or single-slot
+	// (maxParticipants == 1) eth_sendRawTransaction remains hedgeable due to
 	// idempotency handling. SVM names are bare (sendTransaction, requestAirdrop),
 	// so both architecture sets are checked.
 	if req != nil {
-		if m, _ := req.Method(); m != "" && (evm.IsNonRetryableWriteMethod(m) || svm.IsNonRetryableWriteMethod(m) || (consensusSlot && strings.EqualFold(m, "eth_sendRawTransaction"))) {
+		consensusFansOut := consensusSlot && req.ExecState() != nil && req.ExecState().ConsensusSlots.Load() > 1
+		if m, _ := req.Method(); m != "" && (evm.IsNonRetryableWriteMethod(m) || svm.IsNonRetryableWriteMethod(m) || (consensusFansOut && strings.EqualFold(m, "eth_sendRawTransaction"))) {
 			return inner(ctx, req)
 		}
 	}

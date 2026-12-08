@@ -293,11 +293,11 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 15b | same outer AND ("header"\|"block"\|"transaction"\|"state") | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 15c | same outer, neither 15a nor 15b | `ErrEndpointClientSideException` | −32600 | yes | yes |
 | 16 | status 415/405, code −32601/−32004/−32001, "Unsupported method", "not supported", "method is not whitelisted" — **must follow "not found" rules** | `ErrEndpointUnsupported` | −32601 | no | yes |
-| 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | 18a | "tx of type", Envio type errors | `ErrEndpointClientSideException` | −32601 | yes | yes |
 | 18b | code == −32600 AND data contains "validation errors in batch" | `ErrEndpointClientSideException` | −32000 | yes | yes |
-| 18c | code == −32602 or −32600 (generic) | `ErrEndpointClientSideException` | −32602 | yes | yes |
-| 18d | "param is required", "Invalid Request", "invalid argument", "invalid params" | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| 18c | "param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "Bad request input parameters" (checked before generic −32602; EIP-1898 object-selector / tag rejections stay retryable) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
+| 18d | code == −32602 (generic unrecognized) | `ErrEndpointClientSideException` | −32602 | yes | yes |
 | 19 | status 401/403, "invalid api key", "key is inactive", "unauthorized" | `ErrEndpointUnauthorized` | −32016 | no | yes |
 | 20 | Fallback (everything else) | `ErrEndpointServerSideException` | passthrough vendor code | yes | yes |
 | 21 | 200-OK result begins with `0x08c379a0` at `dt[1:11]` (index 0 is JSON quote) | `ErrEndpointExecutionException` | 3 | no | no |

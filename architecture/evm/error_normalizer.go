@@ -978,15 +978,16 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			// this branch and retried malformed client requests across every upstream
 			// and retry/hedge cycle.
 			//
-			// Some older nodes do not understand EIP-1898 block tags ("finalized",
-			// "safe", "pending") and reject them with -32602 "invalid argument N:
-			// hex string without 0x prefix" / "invalid number". Keep those retryable
-			// so another upstream that supports the tag can answer.
-			tagRejection := false
-			if nr != nil && nr.Request() != nil {
+			// Some older nodes reject valid EIP-1898 object block selectors
+			// ({"blockHash": ...} / {"blockNumber": ...}) or block tags ("finalized",
+			// "safe", "pending") with -32602 "invalid argument N: ...". Keep those
+			// provider-compatibility rejections retryable so another upstream in a
+			// mixed fleet can answer.
+			providerIncompatible := strings.Contains(ml, "cannot unmarshal object into")
+			if !providerIncompatible && nr != nil && nr.Request() != nil {
 				if tag := RequestBlockTag(context.Background(), nr.Request()); tag == "finalized" || tag == "safe" || tag == "pending" {
 					if strings.Contains(ml, "hex string") || strings.Contains(ml, "invalid number") || strings.Contains(ml, "block") {
-						tagRejection = true
+						providerIncompatible = true
 					}
 				}
 			}
@@ -999,7 +1000,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
-			if !tagRejection {
+			if !providerIncompatible {
 				// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
 				// has done, and retrying another upstream would not help.
 				return clientErr.WithRetryableTowardNetwork(false)

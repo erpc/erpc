@@ -2920,6 +2920,12 @@ func IsRetryableTowardsUpstream(err error) bool {
 		return false
 	}
 
+	// A client-side error explicitly marked non-retryable toward the network
+	// (malformed arguments/payload) will fail identically on the same upstream too.
+	if HasErrorCode(err, ErrCodeEndpointClientSideException) && !IsRetryableTowardNetwork(err) {
+		return false
+	}
+
 	// If the upstream is hitting capacity limits -> no retry
 	if IsCapacityIssue(err) {
 		return false

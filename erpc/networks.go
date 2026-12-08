@@ -3768,12 +3768,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 
-				// Deterministic errors: client faults and execution reverts are the
-				// same on every upstream — no point trying others. An execution
-				// exception marked retryable toward the network is only as fresh
-				// as this node's state, so the sweep asks the next upstream even
-				// when no network retry policy is configured.
-				if common.IsClientError(err) ||
+				// Deterministic errors: non-retryable client faults and execution reverts are
+				// the same on every upstream — no point trying others. A client error or
+				// execution exception that remains retryable toward the network (e.g. an older
+				// node rejecting EIP-1898 object selectors or block tags) asks the next
+				// upstream even when no network retry policy is configured.
+				if (common.IsClientError(err) && !common.IsRetryableTowardNetwork(err)) ||
 					(common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) && !common.IsRetryableExecutionException(err)) {
 					common.SetTraceSpanError(loopSpan, err)
 					loopSpan.End()
