@@ -2047,6 +2047,17 @@ func (e *EvmNetworkConfig) Validate() error {
 			return fmt.Errorf("network.*.evm.chainTracker.maxBackfill must be >= 0")
 		}
 	}
+	if vf := e.VirtualFilters; vf != nil {
+		if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
+			return fmt.Errorf("network.*.evm.virtualFilters.ttl must be >= 1s")
+		}
+		if vf.MaxBlockSpan < 0 {
+			return fmt.Errorf("network.*.evm.virtualFilters.maxBlockSpan must be >= 0")
+		}
+		if vf.ReorgWindow < 0 {
+			return fmt.Errorf("network.*.evm.virtualFilters.reorgWindow must be >= 0")
+		}
+	}
 	if e.SafeBlockSource != "" {
 		if err := ValidatePattern(e.SafeBlockSource); err != nil {
 			return fmt.Errorf("network.*.evm.safeBlockSource has invalid selector %q: %w", e.SafeBlockSource, err)

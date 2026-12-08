@@ -60,6 +60,11 @@ type Network struct {
 	// last, its Clamp's floor.
 	cacheHead    *evm.CacheHead
 	servedLatest atomic.Int64
+	// sharedState stores cross-replica shared records (such as virtual EVM
+	// filter cursors). Populated from upstreamsRegistry.SharedStateRegistry().
+	sharedState        data.SharedStateRegistry
+	filterFallbackOnce sync.Once
+	filterFallback     data.SharedStateRegistry
 	// callGasCapShown is the network eth_call gas cap the gauge shows
 	// (MetricNetworkCallGasCap), so callGasCap sets it only on a change.
 	callGasCapShown   atomic.Uint64
@@ -2943,6 +2948,19 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				common.SetTraceSpanError(forwardSpan, err)
 			}
 			return resp, err
+		}
+
+		// eRPC-managed virtual EVM filters: backed by SharedStateRegistry,
+		// CacheHead, and stateless eth_getLogs / eth_getBlockByNumber reads
+		// for both HTTP and WebSocket transports.
+		if n.virtualFiltersEnabled() {
+			if filterMethod := canonicalVirtualFilterMethod(method); filterMethod != "" {
+				resp, err := n.forwardVirtualFilter(ctx, req, filterMethod)
+				if err != nil {
+					common.SetTraceSpanError(forwardSpan, err)
+				}
+				return resp, err
+			}
 		}
 	}
 	// Taken before any dispatch: a block a tap writes while the read runs

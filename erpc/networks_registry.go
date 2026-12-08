@@ -190,6 +190,7 @@ func NewNetwork(
 	network.servedTipAll.label = "all"
 	if upstreamsRegistry != nil {
 		if ssr := upstreamsRegistry.SharedStateRegistry(); ssr != nil {
+			network.sharedState = ssr
 			network.servedFinalizedShared = ssr.GetCounterInt64(
 				fmt.Sprintf("network/%s/%s/finalizedBlock", projectId, netId),
 				evm.DefaultToleratedBlockHeadRollback,

@@ -365,6 +365,8 @@ const (
 	SourceSplit = "<split>"
 	// SourceQuery: a page of an eth_query* request.
 	SourceQuery = "<query>"
+	// SourceFilter: an eRPC-managed virtual filter control response or empty poll.
+	SourceFilter = "<filter>"
 	// SourceIdempotent: eth_sendRawTransaction answered with the hash of a
 	// transaction the network already knows.
 	SourceIdempotent = "<idempotent>"

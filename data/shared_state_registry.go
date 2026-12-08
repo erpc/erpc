@@ -37,6 +37,15 @@ const CounterValueSchemaVersion = "v2"
 
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
+	// GetValue reads a shared record stored under key (scoped to clusterKey).
+	// Returns common.ErrCodeRecordNotFound when missing or expired.
+	GetValue(ctx context.Context, key string) ([]byte, error)
+	// SetValue stores value under key (scoped to clusterKey) with an optional TTL.
+	SetValue(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// DeleteValue removes key (scoped to clusterKey). Deleting an absent key returns nil.
+	DeleteValue(ctx context.Context, key string) error
+	// LockKey acquires a distributed lock for key (scoped to clusterKey).
+	LockKey(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error)
 	GetLockTtl() time.Duration
 	GetFallbackTimeout() time.Duration
 	GetUpdateMaxWait() time.Duration
@@ -52,6 +61,7 @@ type sharedStateRegistry struct {
 	clusterKey      string
 	instanceId      string
 	connector       Connector
+	localKV         *localEphemeralStore
 	variables       sync.Map // map[string]*counterInt64
 	fallbackTimeout time.Duration
 	lockTtl         time.Duration
@@ -95,12 +105,18 @@ func NewSharedStateRegistry(
 
 	instanceId := resolveSharedStateInstanceID()
 
+	var localKV *localEphemeralStore
+	if cfg.Connector.Driver == common.DriverMemory {
+		localKV = newLocalEphemeralStore()
+	}
+
 	return &sharedStateRegistry{
 		appCtx:          appCtx,
 		logger:          &lg,
 		clusterKey:      cfg.ClusterKey,
 		instanceId:      instanceId,
 		connector:       connector,
+		localKV:         localKV,
 		fallbackTimeout: fallbackTimeout,
 		lockTtl:         lockTtl,
 		lockMaxWait:     lockMaxWait,

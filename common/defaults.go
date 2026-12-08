@@ -2416,6 +2416,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 				cp := *defaults.Evm.ChainTracker
 				n.Evm.ChainTracker = &cp
 			}
+			if n.Evm.VirtualFilters == nil && defaults.Evm.VirtualFilters != nil {
+				cp := *defaults.Evm.VirtualFilters
+				n.Evm.VirtualFilters = &cp
+			}
 			if n.Evm.SafeBlockSource == "" {
 				n.Evm.SafeBlockSource = defaults.Evm.SafeBlockSource
 			}
@@ -2758,6 +2762,13 @@ func (s *SvmNetworkConfig) SetDefaults() error {
 	return nil
 }
 
+// Default bounds for eRPC-managed EVM virtual filters.
+const (
+	DefaultVirtualFilterTtl          = 5 * time.Minute
+	DefaultVirtualFilterMaxBlockSpan = int64(1000)
+	DefaultVirtualFilterReorgWindow  = 32
+)
+
 // SetDefaults fills the reorg window (32 blocks) and maxBackfill (5m).
 func (c *EvmChainTrackerConfig) SetDefaults() {
 	if c.ReorgWindow == 0 {
@@ -2765,6 +2776,21 @@ func (c *EvmChainTrackerConfig) SetDefaults() {
 	}
 	if c.MaxBackfill == 0 {
 		c.MaxBackfill = Duration(5 * time.Minute)
+	}
+}
+
+// SetDefaults fills virtual-filter bounds. ReorgWindow stays 0 when unset so
+// networks inheriting virtualFilters from networkDefaults automatically adopt
+// their own evm.chainTracker.reorgWindow (falling back to 32 at runtime).
+func (c *EvmVirtualFiltersConfig) SetDefaults() {
+	if c.Ttl == 0 {
+		c.Ttl = Duration(DefaultVirtualFilterTtl)
+	}
+	if c.MaxBlockSpan == 0 {
+		c.MaxBlockSpan = DefaultVirtualFilterMaxBlockSpan
+	}
+	if c.FollowCacheHead == nil {
+		c.FollowCacheHead = util.BoolPtr(true)
 	}
 }
 
@@ -2800,6 +2826,11 @@ func (e *EvmNetworkConfig) SetDefaults() error {
 		e.ChainTracker = &cp
 	}
 	e.ChainTracker.SetDefaults()
+	if e.VirtualFilters != nil {
+		cp := *e.VirtualFilters
+		cp.SetDefaults()
+		e.VirtualFilters = &cp
+	}
 	if e.Integrity == nil {
 		e.Integrity = &EvmIntegrityConfig{}
 	}
