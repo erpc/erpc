@@ -1169,13 +1169,38 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 		sp common.EvmStatePoller
 	}
 	stepRound := func(wg *sync.WaitGroup, top int64, at time.Time) {
-		lacks := q.Of(s.attesting())
+		// Match evmTipBallot / laneFinalized eligibility and effective heights
+		// so voters capped below top by blockAvailability upper bounds (such as
+		// latestBlockMinus or exactBlock) cannot satisfy quorum early.
+		fs := n.voters(tipScope{sel: sel}, voterQuery{kind: numberVote, finalized: true})
+		voteSource := fs
+		lacks := q.Of(fs.count())
+		if fs.count() == 0 {
+			voteSource = s
+			lacks = q.Of(s.attesting())
+		}
+		ballotReached := func(u common.Upstream) bool {
+			if fs.count() > 0 {
+				eff, rank, ok := fs.rank(u)
+				return ok && rank <= fs.best && eff >= top
+			}
+			eff, capped := evmTipObservation(u.(common.EvmUpstream), true)
+			return !capped && eff >= top
+		}
 		alreadyAtTop := 0
 		var below []voter
-		s.each(func(u common.Upstream, _ int64) bool {
-			switch sp := u.(common.EvmUpstream).EvmStatePoller(); {
-			case finalizedTagless(sp):
-			case sp.FinalizedBlock() >= top:
+		voteSource.each(func(u common.Upstream, effHead int64) bool {
+			eu := u.(common.EvmUpstream)
+			sp := eu.EvmStatePoller()
+			if finalizedTagless(sp) {
+				return true
+			}
+			eff := effHead
+			if fs.count() == 0 {
+				eff = eu.EvmEffectiveFinalizedBlock()
+			}
+			switch {
+			case eff >= top:
 				alreadyAtTop++
 				lacks--
 			case sp.FinalizedReportAt().Before(at):
@@ -1191,6 +1216,8 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 		// A bounded hedge launches overflow slots when an in-flight voter is
 		// slow, and cancels straggler waiters immediately once quorum confirms
 		// (the underlying shared-state refresh continues on the app context).
+		// Before any voter confirms top, total backup fan-out across both
+		// timer hedges and zero-in-flight fallback is capped at backupBudget.
 		wg.Go(func() {
 			roundCtx, roundCancel := context.WithCancel(ctx)
 			defer roundCancel()
@@ -1215,7 +1242,7 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 						fetched := refresh(roundCtx, v.sp, time.Since(at))
 						results <- pollResult{
 							fetched: fetched,
-							reached: v.sp.FinalizedBlock() >= top,
+							reached: ballotReached(v.u),
 						}
 					})
 				}
@@ -1256,14 +1283,22 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 					} else if !r.fetched || alreadyAtTop > 0 || confirmed > 0 {
 						// A voter with no finalized poll to run (fresh or tag
 						// given up) takes no slot; once the step is confirmed
-						// live, a failing or lagging voter yields its slot too.
+						// live, a failing, lagging, or bound-capped voter yields
+						// its slot too.
 						launch(1)
 					}
 				case <-timer.C:
 					if nextIdx < len(below) && inFlight > 0 {
-						launch(min(lacks-confirmed, len(below)-nextIdx))
-						if nextIdx < len(below) {
-							timer.Reset(hedgeDelay)
+						count := min(lacks-confirmed, len(below)-nextIdx)
+						if alreadyAtTop == 0 && confirmed == 0 {
+							count = min(count, backupBudget)
+							backupBudget -= count
+						}
+						if count > 0 {
+							launch(count)
+							if nextIdx < len(below) && (alreadyAtTop > 0 || confirmed > 0 || backupBudget > 0) {
+								timer.Reset(hedgeDelay)
+							}
 						}
 					}
 				case <-roundCtx.Done():

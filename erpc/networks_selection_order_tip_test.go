@@ -45,6 +45,22 @@ func (p *recordingFinalizedPoller) FinalizedReportAt() time.Time {
 	return time.Unix(0, p.reportAt.Load())
 }
 
+// cappedFinalizedUpstream models an upstream whose blockAvailability.upper
+// latestBlockMinus bound caps EvmEffectiveFinalizedBlock below the wire
+// FinalizedBlock reported by its state poller.
+type cappedFinalizedUpstream struct {
+	*common.FakeUpstream
+	maxEffective int64
+}
+
+func (u *cappedFinalizedUpstream) EvmEffectiveFinalizedBlock() int64 {
+	blk := u.FakeUpstream.EvmEffectiveFinalizedBlock()
+	if blk > u.maxEffective {
+		return u.maxEffective
+	}
+	return blk
+}
+
 func (p *recordingFinalizedPoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) bool {
 	if p.onPoll != nil {
 		return p.onPoll(ctx, p, maxAge)
@@ -171,21 +187,23 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 		const step = int64(500)
 		past := time.Now().Add(-time.Second)
 
+		var targetStep atomic.Int64
+		targetStep.Store(step - 1)
 		var primaryPolls, fastPolls atomic.Int32
-		leadPoller := newRecordingFinalizedPoller(520, step, time.Now(), nil)
-		primaryPoller := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+		leadPoller := newRecordingFinalizedPoller(520, step-1, past, nil)
+		primaryPoller := newRecordingFinalizedPoller(520, step-2, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
 			primaryPolls.Add(1)
 			select {
-			case <-time.After(15 * time.Millisecond):
-				p.finalized.Store(step)
+			case <-time.After(25 * time.Millisecond):
+				p.finalized.Store(targetStep.Load())
 				p.reportAt.Store(time.Now().UnixNano())
 			case <-rctx.Done():
 			}
 			return true
 		})
-		fastPoller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+		fastPoller := newRecordingFinalizedPoller(520, step-2, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
 			fastPolls.Add(1)
-			p.finalized.Store(step)
+			p.finalized.Store(targetStep.Load())
 			p.reportAt.Store(time.Now().UnixNano())
 			return true
 		})
@@ -194,13 +212,31 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 		primary := common.NewFakeUpstream("voter-policy-first", common.WithEvmStatePoller(primaryPoller))
 		fast := common.NewFakeUpstream("voter-policy-second", common.WithEvmStatePoller(fastPoller))
 
-		nw := newStepNetwork(t, []common.Upstream{lead, primary, fast}, []string{"voter-lead", "voter-policy-first", "voter-policy-second"}, step-1)
+		nw := newStepNetwork(t, []common.Upstream{lead, primary, fast}, []string{"voter-lead", "voter-policy-first", "voter-policy-second"}, step-2)
+		// Seed competing finalized latencies (and run a quorum-3 warmup round)
+		// so the backup has a much lower measured finalized RTT before testing
+		// that quorum-2 stepRound still follows selection order.
+		for range 10 {
+			nw.metricsTracker.RecordUpstreamDuration(primary, headFamilyMethod, 25*time.Millisecond, true, "none", common.DataFinalityStateFinalized, "n/a")
+			nw.metricsTracker.RecordUpstreamDuration(fast, headFamilyMethod, 1*time.Millisecond, true, "none", common.DataFinalityStateFinalized, "n/a")
+		}
 		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
 		require.Equal(t, 3, s.count())
 
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(3), time.Second, 0, step-1)
+		require.Equal(t, int32(1), primaryPolls.Load())
+		require.Equal(t, int32(1), fastPolls.Load())
+
+		// Advance lead to step and age both peers so quorum-2 lacks 1 voter.
+		leadPoller.finalized.Store(step)
+		leadPoller.reportAt.Store(time.Now().UnixNano())
+		primaryPoller.reportAt.Store(past.UnixNano())
+		fastPoller.reportAt.Store(past.UnixNano())
+		targetStep.Store(step)
+
 		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-		assert.Equal(t, int32(1), primaryPolls.Load(), "stepRound must poll policy-first voter")
-		assert.Equal(t, int32(0), fastPolls.Load(), "stepRound must not spill to faster backup while policy-first responds within hedge delay")
+		assert.Equal(t, int32(2), primaryPolls.Load(), "stepRound must poll policy-first voter despite slower measured finalized RTT")
+		assert.Equal(t, int32(1), fastPolls.Load(), "stepRound must not spill to faster backup while policy-first responds within hedge delay")
 		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish the confirmed finalized step")
 	})
 
@@ -367,6 +403,91 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 		assert.Equal(t, int32(1), polls[3].Load(), "bounded backup wave probes second lacks backup")
 		assert.Equal(t, int32(0), polls[4].Load(), "voters beyond the bounded backup wave must stay unpolled on an early due step")
 		assert.Equal(t, int32(0), polls[5].Load(), "voters beyond the bounded backup wave must stay unpolled on an early due step")
+		assert.Equal(t, step-1, nw.servedTipAll.published().Finalized)
+	})
+
+	t.Run("bound-capped policy-first voters reporting wire height still probe uncapped backups and publish step", func(t *testing.T) {
+		const step = int64(500)
+		past := time.Now().Add(-time.Second)
+
+		var capped1Polls, capped2Polls, ready1Polls, ready2Polls atomic.Int32
+		capped1Poller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			capped1Polls.Add(1)
+			// Wire FinalizedBlock reaches step, but effective height stays capped at step-1.
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
+		capped2Poller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			capped2Polls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
+		ready1Poller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			ready1Polls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
+		ready2Poller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			ready2Polls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
+
+		u1 := &cappedFinalizedUpstream{FakeUpstream: common.NewFakeUpstream("voter-capped-1", common.WithEvmStatePoller(capped1Poller)).(*common.FakeUpstream), maxEffective: step - 1}
+		u2 := &cappedFinalizedUpstream{FakeUpstream: common.NewFakeUpstream("voter-capped-2", common.WithEvmStatePoller(capped2Poller)).(*common.FakeUpstream), maxEffective: step - 1}
+		u3 := common.NewFakeUpstream("voter-uncapped-1", common.WithEvmStatePoller(ready1Poller))
+		u4 := common.NewFakeUpstream("voter-uncapped-2", common.WithEvmStatePoller(ready2Poller))
+
+		nw := newStepNetwork(t, []common.Upstream{u1, u2, u3, u4}, []string{"voter-capped-1", "voter-capped-2", "voter-uncapped-1", "voter-uncapped-2"}, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 4, s.count())
+
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
+		assert.Equal(t, int32(1), capped1Polls.Load())
+		assert.Equal(t, int32(1), capped2Polls.Load())
+		assert.Equal(t, int32(1), ready1Polls.Load(), "stepRound must probe uncapped backups when bound-capped primaries cannot advance ballot")
+		assert.Equal(t, int32(1), ready2Polls.Load(), "stepRound must confirm quorum on second uncapped backup")
+		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish finalized step from uncapped backups")
+	})
+
+	t.Run("slow stale responses across multiple hedge ticks stay capped at total backup budget", func(t *testing.T) {
+		const step = int64(500)
+		const w = 320 * time.Millisecond // hedgeDelay = 80ms; 3+ ticks would otherwise wake all 6 voters
+		past := time.Now().Add(-time.Second)
+
+		var polls [6]atomic.Int32
+		ups := make([]common.Upstream, 6)
+		order := make([]string, 6)
+		for i := range ups {
+			idx := i
+			id := "voter-slow-" + string(rune('a'+i))
+			order[i] = id
+			p := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+				polls[idx].Add(1)
+				select {
+				case <-time.After(220 * time.Millisecond):
+				case <-rctx.Done():
+				}
+				return true
+			})
+			ups[i] = common.NewFakeUpstream(id, common.WithEvmStatePoller(p))
+		}
+
+		nw := newStepNetwork(t, ups, order, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 6, s.count())
+
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), w, 0, step)
+		assert.Equal(t, int32(1), polls[0].Load())
+		assert.Equal(t, int32(1), polls[1].Load())
+		assert.Equal(t, int32(1), polls[2].Load(), "timer hedge may spend pre-confirmation backup budget")
+		assert.Equal(t, int32(1), polls[3].Load(), "timer hedge may spend pre-confirmation backup budget")
+		assert.Equal(t, int32(0), polls[4].Load(), "timer hedge must not exceed total pre-confirmation backup budget")
+		assert.Equal(t, int32(0), polls[5].Load(), "timer hedge must not exceed total pre-confirmation backup budget")
 		assert.Equal(t, step-1, nw.servedTipAll.published().Finalized)
 	})
 }

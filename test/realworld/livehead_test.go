@@ -1082,14 +1082,38 @@ func p20AsymSlow() spec {
 					s.blocks(1)
 					continue
 				}
-				// Ensure pod p holds fresh head evidence at head for both http-g
+				// Ensure pod p holds verified head evidence at head for both http-g
 				// and http-a (full=false so NumberCalls(..., true, ...) counts
-				// only the unpinned full=true client read below).
-				var warmRaw json.RawMessage
+				// only the unpinned full=true client read below). Retry setup
+				// unless both warm-ups return >= head AND pod p's per-upstream
+				// head metrics reflect >= head while the lane head stays steady.
+				warmOK := true
 				for _, wc := range []*rpc.Client{warmG, warmA} {
+					var hdr struct {
+						Number hexutil.Uint64 `json:"number"`
+					}
 					wctx, wcancel := context.WithTimeout(s.ctx, httpCheckWait)
-					_ = wc.CallContext(wctx, &warmRaw, "eth_getBlockByNumber", "latest", false)
+					werr := wc.CallContext(wctx, &hdr, "eth_getBlockByNumber", "latest", false)
 					wcancel()
+					if werr != nil || uint64(hdr.Number) < head {
+						warmOK = false
+						break
+					}
+				}
+				if !warmOK {
+					continue
+				}
+				bothHeld := false
+				for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(scrapeEvery) {
+					vG, okG := s.metric(p.idx, "erpc_upstream_latest_block_number", map[string]string{"upstream": s.upstream("http-g")})
+					vA, okA := s.metric(p.idx, "erpc_upstream_latest_block_number", map[string]string{"upstream": s.upstream("http-a")})
+					if okG && okA && vG >= float64(head) && vA >= float64(head) {
+						bothHeld = true
+						break
+					}
+				}
+				if !bothHeld {
+					continue
 				}
 				var bnAfter hexutil.Uint64
 				if err := s.call(p.idx, &bnAfter, "eth_blockNumber"); err != nil || uint64(bnAfter) != head {
