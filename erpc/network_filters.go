@@ -1742,7 +1742,6 @@ func (n *Network) advanceBlocksFilter(
 ) (*common.NormalizedResponse, error) {
 	const method = "eth_getFilterChanges"
 
-	hashBoundReplay := reorged || (state.ReorgReplayUntil > 0 && fromBlock <= state.ReorgReplayUntil)
 	targetReplayUntil := state.ReorgReplayUntil
 	if reorged {
 		affectedUntil := state.CursorBlock
@@ -1897,7 +1896,6 @@ func (n *Network) advanceBlocksFilter(
 		// Always bypass cache for unpinned eth_getBlockByNumber reads so
 		// pre-finality unfinalized cache policies or lagging replicas cannot
 		// serve stale old-branch headers for finalized or unfinalized heights.
-		_ = hashBoundReplay
 		h, parentHash, subResp, err := n.fetchBlockHeaderByNumber(unfinHdrCtx, req, b)
 		if err != nil {
 			if isConfirmedPermanentBlockGap(err) {
