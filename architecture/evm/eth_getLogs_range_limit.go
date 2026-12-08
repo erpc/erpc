@@ -194,9 +194,13 @@ func networkHasGetLogsConsensusPolicy(n common.Network) bool {
 // noteUpstreamGetLogsRangeLimit inspects a failed eth_getLogs upstream attempt
 // and, if the rejection is a deterministic block-range limit, records the cap
 // in n's GetLogsRangeMemory for u. Upstreams with proactive splitting disabled
-// (GetLogsAutoSplittingRangeThreshold <= 0) never learn a cap.
+// (GetLogsAutoSplittingRangeThreshold <= 0), consensus requests, and networks
+// that configure any eth_getLogs consensus policy never learn a cap.
 func noteUpstreamGetLogsRangeLimit(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, re error) {
 	if re == nil || rq == nil || u == nil {
+		return
+	}
+	if common.RunsConsensus(n, ctx, rq) || networkHasGetLogsConsensusPolicy(n) {
 		return
 	}
 	if ucfg := u.Config(); ucfg == nil || ucfg.Evm == nil || ucfg.Evm.GetLogsAutoSplittingRangeThreshold <= 0 {

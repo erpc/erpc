@@ -76,6 +76,11 @@ func newEvmRoutingTestNetwork(
 
 func startFakeEvmServer(t *testing.T, handler func(method string, params []json.RawMessage) (any, *jsonRpcErr)) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
+	return startFakeEvmServerWithHeads(t, "0x500", "0x400", handler)
+}
+
+func startFakeEvmServerWithHeads(t *testing.T, latestHex, finalizedHex string, handler func(method string, params []json.RawMessage) (any, *jsonRpcErr)) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -96,15 +101,15 @@ func startFakeEvmServer(t *testing.T, handler func(method string, params []json.
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": false})
 			return
 		case "eth_blockNumber":
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "0x500"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": latestHex})
 			return
 		case "eth_getBlockByNumber":
 			if len(req.Params) > 0 {
 				var tag string
 				if json.Unmarshal(req.Params[0], &tag) == nil && (tag == "latest" || tag == "finalized") {
-					num := "0x500"
+					num := latestHex
 					if tag == "finalized" {
-						num = "0x400"
+						num = finalizedHex
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"jsonrpc": "2.0", "id": req.ID,
@@ -1007,5 +1012,89 @@ func TestEvmRoutingMemory_GetLogsLearnedMaxRange_PreservesMixedFinalityConsensus
 		resp2.Release()
 		assert.Equal(t, int64(1), f1Calls.Load(), "unsplit parent goes whole to upstream 1")
 		assert.Equal(t, int64(0), f2Calls.Load())
+	})
+
+	// Differing provider finalized heights (provider a at 1200, provider b at 1000)
+	// on a finalized-only 2-of-2 quorum: range 1050..1150 is unfinalized at the
+	// network head (1000) yet finalized on provider a's own head (1200). Learned
+	// caps must neither split this request into single-upstream pinned finalized
+	// children nor learn new caps from consensus-configured networks.
+	t.Run("finalized-only consensus with differing provider heads skips learned split and learning", func(t *testing.T) {
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+
+		var aCalls, bCalls atomic.Int64
+		var rejectTooWide atomic.Bool
+		makeRangeHandler := func(counter *atomic.Int64) func(string, []json.RawMessage) (any, *jsonRpcErr) {
+			return func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_getLogs" {
+					counter.Add(1)
+					if rejectTooWide.Load() {
+						return nil, &jsonRpcErr{Code: -32602, Message: "query block range exceeds server limit, narrow your filter: 50"}
+					}
+				}
+				return []any{}, nil
+			}
+		}
+
+		// Provider a has finalized=1200 (0x4b0), provider b has finalized=1000 (0x3e8);
+		// both have latest=1400 (0x578). With a 2-upstream network, served finalized is 1000.
+		aSrv, _ := startFakeEvmServerWithHeads(t, "0x578", "0x4b0", makeRangeHandler(&aCalls))
+		bSrv, _ := startFakeEvmServerWithHeads(t, "0x578", "0x3e8", makeRangeHandler(&bCalls))
+
+		dUpCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-ahead-fin", Type: common.UpstreamTypeEvm, Endpoint: aSrv.URL,
+				Evm: &common.EvmUpstreamConfig{
+					ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+					GetLogsAutoSplittingRangeThreshold: 5000,
+				},
+			},
+			{
+				Id: "b-behind-fin", Type: common.UpstreamTypeEvm, Endpoint: bSrv.URL,
+				Evm: &common.EvmUpstreamConfig{
+					ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+					GetLogsAutoSplittingRangeThreshold: 5000,
+				},
+			},
+		}
+		dFailsafe := []*common.FailsafeConfig{{
+			MatchMethod:   "eth_getLogs",
+			MatchFinality: []common.DataFinalityState{common.DataFinalityStateFinalized},
+			Consensus: &common.ConsensusPolicyConfig{
+				MaxParticipants:         2,
+				AgreementThreshold:      2,
+				DisputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+				LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			},
+		}}
+
+		dNet := newEvmRoutingTestNetwork(t, ctx3, dUpCfgs, dFailsafe)
+		// Seed a tight learned cap (50) on a-ahead-fin (the first-picked upstream whose
+		// own finalized head 1200 is above the request range 1050..1150).
+		dNet.NoteGetLogsRangeLimit("a-ahead-fin", 50)
+
+		// 1050 (0x41a) .. 1150 (0x47e), width 101 (> learned 50, <= static 5000).
+		req3 := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x41a","toBlock":"0x47e"}]}`))
+		req3.SetNetwork(dNet)
+		resp3, err := dNet.Forward(ctx3, req3)
+		require.NoError(t, err, "differing provider finalized heads must not fail via single-upstream pinned split")
+		resp3.Release()
+		assert.Equal(t, int64(1), aCalls.Load(), "unsplit parent goes whole to a-ahead-fin")
+		assert.Equal(t, int64(0), bCalls.Load())
+
+		// Consensus range-limit rejection on a consensus-configured network must NOT record a learned cap.
+		rejectTooWide.Store(true)
+		req4 := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":4,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x12c"}]}`))
+		req4.SetNetwork(dNet)
+		resp4, err := dNet.Forward(ctx3, req4)
+		require.Error(t, err)
+		if resp4 != nil {
+			resp4.Release()
+		}
+		assert.Equal(t, int64(0), dNet.LearnedGetLogsMaxRange("b-behind-fin"),
+			"consensus-configured networks must not record learned caps from range-limit rejections")
 	})
 }

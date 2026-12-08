@@ -551,23 +551,13 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		}
 	}
 
-	// Determine effective split threshold after resolving bounds so we can ensure
-	// learned caps never change consensus policy matching across a finality boundary.
+	// Keep learned caps strictly off networks that configure any eth_getLogs
+	// consensus policy: a learned split pins each child via UseUpstream, which
+	// can shift finality classification (especially when providers report
+	// different finalized heights) and push a child into or out of a quorum.
 	threshold := staticThreshold
-	if !common.RunsConsensus(n, ctx, nrq) {
-		canUseLearned := true
-		if networkHasGetLogsConsensusPolicy(n) {
-			fin := common.EvmHeadOf(n, ctx, nrq).Finalized
-			if fin <= 0 || (fromBlock <= fin && fin < toBlock) {
-				// Range crosses (or cannot verify) the finalized boundary on a network
-				// with a finality-scoped consensus policy for eth_getLogs: keep static
-				// threshold so split pieces cannot enter or leave a consensus quorum.
-				canUseLearned = false
-			}
-		}
-		if canUseLearned {
-			threshold = effectiveGetLogsSplitThreshold(n, u)
-		}
+	if !common.RunsConsensus(n, ctx, nrq) && !networkHasGetLogsConsensusPolicy(n) {
+		threshold = effectiveGetLogsSplitThreshold(n, u)
 	}
 
 	// A range sent as a tag moves with the head: it goes whole.
