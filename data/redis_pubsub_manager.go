@@ -431,15 +431,13 @@ func (m *RedisPubSubManager) pollAllKeys() {
 		return true
 	})
 
-	if len(keys) == 0 {
-		return
-	}
+	if len(keys) > 0 {
+		m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
 
-	m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
-
-	for _, key := range keys {
-		if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
-			m.notifySubscribers(key, val)
+		for _, key := range keys {
+			if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
+				m.notifySubscribers(key, val)
+			}
 		}
 	}
 

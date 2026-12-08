@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	headMeshMaxClockDriftAge = 5 * time.Minute
+	headMeshMaxClockDriftAge = 15 * time.Minute
 	headMeshMaxOpTimeout     = 500 * time.Millisecond
-	headMeshMaxLeaseTtl      = 60 * time.Second
+	headMeshMaxLeaseTtl      = 10 * time.Minute
 )
 
 func (e *EvmStatePoller) initHeadMesh(sharedState data.SharedStateRegistry) {
@@ -58,10 +58,14 @@ func (e *EvmStatePoller) headMeshLeaseTtl(pace time.Duration) time.Duration {
 
 func (e *EvmStatePoller) headMeshSnapshotTtl() time.Duration {
 	ttl := 60 * time.Second
-	if e.headMeshCfg != nil {
-		if scaled := 3 * e.headMeshCfg.LeaseTtl.Duration(); scaled > ttl {
-			ttl = scaled
+	pace := e.pollCadence()
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
+		if iv := cfg.Evm.StatePollerInterval.Duration(); iv > pace {
+			pace = iv
 		}
+	}
+	if lease := e.headMeshLeaseTtl(pace); 3*lease > ttl {
+		ttl = min(3*lease, headMeshMaxClockDriftAge)
 	}
 	return ttl
 }
