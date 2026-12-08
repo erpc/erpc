@@ -186,6 +186,10 @@ func (c *EvmJsonRpcCache) observeGetLogsRange(ctx context.Context, req *common.N
 }
 
 func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	return c.get(ctx, req, "")
+}
+
+func (c *EvmJsonRpcCache) get(ctx context.Context, req *common.NormalizedRequest, onlyConnectorId string) (*common.NormalizedResponse, error) {
 	ctx, span := common.StartSpan(ctx, "Cache.Get",
 		trace.WithAttributes(
 			attribute.String("network.id", req.NetworkId()),
@@ -269,6 +273,9 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	useUpstream := useUpstreamSelector(req)
 	for _, p := range policies {
 		conn := p.GetConnector()
+		if onlyConnectorId != "" && conn.Id() != onlyConnectorId {
+			continue
+		}
 		if req.ShouldSkipCacheRead(conn.Id()) {
 			c.logger.Debug().Str("connector", conn.Id()).Interface("id", req.ID()).Msg("skipping cache connector due to skip-cache-read directive pattern")
 			continue
@@ -405,6 +412,11 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 			case <-fanCtx.Done():
 			}
 		}(p, conn)
+	}
+
+	if onlyConnectorId != "" && spawned == 0 {
+		span.SetAttributes(attribute.Bool("cache.hit", false))
+		return nil, nil
 	}
 
 	// Drain results until we get the first acceptable hit OR every spawned

@@ -2008,6 +2008,11 @@ func (n *NetworkDefaults) Validate() error {
 	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
 		return fmt.Errorf("networkDefaults.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
 	}
+	if n.Evm != nil {
+		if err := n.Evm.VirtualFilters.Validate("networkDefaults.evm.virtualFilters"); err != nil {
+			return err
+		}
+	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
 
@@ -2086,21 +2091,29 @@ func (e *EvmNetworkConfig) Validate() error {
 			return fmt.Errorf("network.*.evm.chainTracker.maxBackfill must be >= 0")
 		}
 	}
-	if vf := e.VirtualFilters; vf != nil {
-		if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
-			return fmt.Errorf("network.*.evm.virtualFilters.ttl must be >= 1s")
-		}
-		if vf.MaxBlockSpan < 0 {
-			return fmt.Errorf("network.*.evm.virtualFilters.maxBlockSpan must be >= 0")
-		}
-		if vf.ReorgWindow < 0 {
-			return fmt.Errorf("network.*.evm.virtualFilters.reorgWindow must be >= 0")
-		}
+	if err := e.VirtualFilters.Validate("network.*.evm.virtualFilters"); err != nil {
+		return err
 	}
 	if e.SafeBlockSource != "" {
 		if err := ValidatePattern(e.SafeBlockSource); err != nil {
 			return fmt.Errorf("network.*.evm.safeBlockSource has invalid selector %q: %w", e.SafeBlockSource, err)
 		}
+	}
+	return nil
+}
+
+func (vf *EvmVirtualFiltersConfig) Validate(prefix string) error {
+	if vf == nil {
+		return nil
+	}
+	if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
+		return fmt.Errorf("%s.ttl must be >= 1s", prefix)
+	}
+	if vf.MaxBlockSpan < 0 {
+		return fmt.Errorf("%s.maxBlockSpan must be >= 0", prefix)
+	}
+	if vf.ReorgWindow < 0 {
+		return fmt.Errorf("%s.reorgWindow must be >= 0", prefix)
 	}
 	return nil
 }

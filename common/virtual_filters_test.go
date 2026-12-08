@@ -103,6 +103,28 @@ func TestEvmVirtualFiltersConfig_Validation(t *testing.T) {
 			err := e.Validate()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
+
+			// Defaults-only project (no explicit networks) must also reject
+			// invalid virtualFilters before lazy/provider network creation.
+			cfg := &Config{
+				Projects: []*ProjectConfig{{
+					Id: "defaults-only",
+					NetworkDefaults: &NetworkDefaults{
+						Evm: &EvmNetworkConfig{
+							VirtualFilters: tc.vf,
+						},
+					},
+					Upstreams: []*UpstreamConfig{{
+						Id:       "up1",
+						Endpoint: "http://rpc1.localhost",
+						Evm:      &EvmUpstreamConfig{ChainId: 1},
+					}},
+				}},
+			}
+			require.NoError(t, cfg.SetDefaults(&DefaultOptions{}))
+			err = cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "networkDefaults.evm."+tc.want)
 		})
 	}
 }

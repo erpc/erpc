@@ -1007,6 +1007,10 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 
 			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
 			sbnrq.CopyHttpContextFrom(r)
+			// Roll every split child's upstream attempts (and any recursive
+			// splits) into the parent request's ExecState without changing
+			// X-ERPC-Billable so cost headers/frames attribute split credits.
+			defer r.ExecState().RecordSubrequest("eth_getLogs", false, sbnrq.ExecState())
 
 			rs, re := n.Forward(subCtx, sbnrq)
 			if re != nil {
