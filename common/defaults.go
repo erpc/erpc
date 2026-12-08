@@ -3058,6 +3058,16 @@ func (h *HedgePolicyConfig) SetDefaults(defaults *HedgePolicyConfig) error {
 			h.MaxCount = 1
 		}
 	}
+	if h.SkipTags == nil && defaults != nil && len(defaults.SkipTags) > 0 {
+		h.SkipTags = make([]string, len(defaults.SkipTags))
+		copy(h.SkipTags, defaults.SkipTags)
+	}
+	if !h.skipOnRetrySet && !h.SkipOnRetry && defaults != nil && defaults.SkipOnRetry {
+		h.SkipOnRetry = true
+	}
+	if !h.stopOnFastFailureSet && !h.StopOnFastFailure && defaults != nil && defaults.StopOnFastFailure {
+		h.StopOnFastFailure = true
+	}
 
 	return nil
 }

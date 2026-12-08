@@ -1690,6 +1690,9 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 		return 0, false
 	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
+		// Check the full routed pool rather than the hedge's tag-filtered
+		// subset so a filtered hedge distinguishes "no routed peer exists"
+		// from "every peer was excluded by skipTags on this leg".
 		n.countLogsGate("maybe_alone")
 		return 0, false
 	}
@@ -1724,7 +1727,9 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := req.SelectableUpstreams()
+	allUps := req.SelectableUpstreams()
+	ups := filterHedgeSkipTags(ctx, allUps)
+	peersExcluded := len(ups) < len(allUps)
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -1783,6 +1788,13 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			}
 			if err == nil && r.IsObjectNull() {
 				r, err = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), block, upstreamLatestBlock(u), 0)
+			}
+			if peersExcluded && err == nil && r != nil && isEmptyNetworkResult("eth_getLogs", r) {
+				// This speculative hedge leg excluded tagged peer(s) and re-asking
+				// the allowed upstream u still yielded empty []; drop it from
+				// LastValidResponse and return non-winning so the primary is not cancelled.
+				req.ClearLastValidResponseIf(r)
+				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
 			}
 			return done("maybe_reasked", r, err)
 		}
@@ -3373,8 +3385,22 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// by number (spec §6.4 client read).
 		tag := tagReads
 		// The fallback escape below swaps in its own picker, leaving the
-		// request's routed list untouched for later retries.
+		// request's routed list untouched for later retries. When a speculative
+		// hedge leg carries skipTags (e.g. "tier:expensive"), exclude matching
+		// upstreams without advancing the shared UpstreamIdx cursor so primary
+		// and failover legs keep full access to them.
+		hedgeSkipTags := common.HedgeSkipTagsOf(execSpanCtx)
 		nextUpstream := effectiveReq.NextUpstream
+		if len(hedgeSkipTags) > 0 {
+			nextUpstream = func() (common.Upstream, error) {
+				return effectiveReq.NextUpstreamWhere(func(u common.Upstream) bool {
+					if _, seen := attempted[u.Id()]; seen {
+						return false
+					}
+					return !common.UpstreamMatchesAnyTag(u, hedgeSkipTags)
+				})
+			}
+		}
 		// gas orders this leg's picks of an eth_call that names its gas.
 		gas := callGasFit(execSpanCtx, effectiveReq)
 		// An empty result is a miss (rather than a legitimate answer, like a
@@ -3589,7 +3615,27 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				finalEmpty := false
 				if refusal.AboveFirm() && missing {
 					var verdict common.MissVerdict
-					if cut {
+					if len(hedgeSkipTags) > 0 {
+						// Tag-filtered hedge legs only inspect a subset of upstreams, so
+						// track misses locally without mutating the shared HeadRefusal's
+						// answered/missed flags (which would otherwise cause runHedge to
+						// treat the hedge's error as a spentAnswer and cancel the primary).
+						// Also drop any raw null/empty response this filtered hedge leg
+						// recorded in LastValidResponse (including one recorded by
+						// Upstream.Forward before tryForward turned it into missing-data)
+						// so a rejected filtered null can never replace an unfiltered leg's
+						// error as the final client response.
+						if r != nil {
+							effectiveReq.ClearLastValidResponseIf(r)
+						} else if prev := effectiveReq.LastValidResponse(); prev != nil && prev.Upstream() == u && prev.IsResultEmptyish(loopCtx) {
+							effectiveReq.ClearLastValidResponseIf(prev)
+						}
+						if cut {
+							verdict = leg.MissCutLocal()
+						} else {
+							verdict = leg.MissLocal()
+						}
+					} else if cut {
 						verdict = refusal.MissCut(leg)
 					} else {
 						verdict = refusal.Miss(leg)
@@ -3616,7 +3662,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
-							for _, up := range effectiveReq.SelectableUpstreams() {
+							for _, up := range filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()) {
 								if !effectiveReq.Untried(up) {
 									asked[up.Id()] = struct{}{}
 								} else if _, seen := asked[up.Id()]; !seen {
@@ -3630,10 +3676,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						verdict = common.MissFinal
 						if next != nil {
 							verdict, nextUpstream = common.MissRetry, next
-						} else {
+						} else if len(hedgeSkipTags) == 0 {
 							// The truthful null, whatever form the miss
 							// took: a node's null, its missing-data error,
-							// or a held read cut at its bound.
+							// or a held read cut at its bound. Only an
+							// unfiltered leg may refuse request-wide so a
+							// tag-filtered hedge cannot close off a skipped
+							// upstream for the primary leg.
 							refusal.Refuse()
 							if nr, ok := evm.NullAnswer(effectiveReq, refusal.Block); ok && !emptyAnswer {
 								nr.SetUpstream(u)
@@ -3686,6 +3735,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
+						if len(hedgeSkipTags) > 0 {
+							// A tag-filtered hedge leg only inspected a subset of upstreams,
+							// so it must not declare a final empty/null answer that would
+							// cancel the primary leg while a skipped upstream may hold the block.
+							if err == nil {
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg exhausted non-skipped upstreams")
+							}
+							common.SetTraceSpanError(loopSpan, err)
+							loopSpan.End()
+							return nil, err
+						}
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
@@ -3732,7 +3792,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
-							if refusal.AboveFirm() {
+							if len(hedgeSkipTags) > 0 && !slices.ContainsFunc(filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()), func(v common.Upstream) bool { return v.Id() != u.Id() }) {
+								// A routed peer exists that may hold matching logs, but
+								// skipTags excluded every peer on this speculative hedge
+								// leg. Do not return an uncorroborated [] that would
+								// cancel the primary leg or remain as last-valid fallback.
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg cannot corroborate empty eth_getLogs")
+								common.SetTraceSpanError(loopSpan, err)
+								loopSpan.End()
+								return nil, err
+							}
+							if refusal.AboveFirm() && len(hedgeSkipTags) == 0 {
 								refusal.Miss(leg)
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
@@ -3834,7 +3904,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// Fallback escape: once the routed upstreams are exhausted without
 			// a usable result, sweep the untried fallback tier once per
 			// request. Errors non-retryable toward the network do not
-			// escalate, and consensus keeps its fixed participant set.
+			// escalate, consensus keeps its fixed participant set, and a
+			// tag-filtered speculative hedge leg only escalates when the full
+			// eligible escape pool survives skipTags filtering (so it can never
+			// consume the request-wide MarkEscalatedToFallbacks() CAS while
+			// excluding a tagged fallback the primary leg still needs).
 			if (bestResp == nil || (isEmptyNetworkResult(method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
 				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() {
@@ -3856,7 +3930,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
-				if len(fallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
+				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+					fallbacks = filteredFallbacks
 					// Keep bestResp: if every fallback fails, the routed
 					// upstreams' empty answer is still the result.
 					lastErr = nil
@@ -3897,6 +3973,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			bestResp.SetRetries(s.Retries)
 			bestResp.SetHedges(s.Hedges)
 			return bestResp, nil
+		}
+
+		// If a speculative hedge leg skipped every remaining upstream via
+		// hedge.skipTags and made zero attempts, return ErrNoUpstreamsLeftToSelect
+		// directly so runHedge treats this leg as a no-op without cancelling
+		// or overwriting the primary leg's outcome.
+		if len(attempted) == 0 && len(hedgeSkipTags) > 0 && lastErr == nil {
+			err := common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "no eligible non-skipped upstreams left for hedge")
+			common.SetTraceSpanError(execSpan, err)
+			return nil, err
 		}
 
 		// For consensus, return the raw upstream error so the consensus
@@ -5220,7 +5306,7 @@ func isFallbackTier(u common.Upstream) bool {
 // escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
-	for _, u := range req.SelectableUpstreams() {
+	for _, u := range filterHedgeSkipTags(ctx, req.SelectableUpstreams()) {
 		if _, seen := attempted[u.Id()]; !seen {
 			rest = append(rest, u)
 		}

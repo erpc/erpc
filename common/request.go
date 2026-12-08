@@ -55,6 +55,51 @@ func IsConsensusSlot(ctx context.Context) bool {
 	return v
 }
 
+type hedgeSkipTagsContextKey struct{}
+
+// WithHedgeSkipTags attaches upstream tag patterns that a speculative hedge
+// attempt (idx > 0) must skip when selecting an upstream. Primary and failover
+// attempts do not carry this context value.
+func WithHedgeSkipTags(ctx context.Context, tags []string) context.Context {
+	if len(tags) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, hedgeSkipTagsContextKey{}, tags)
+}
+
+// HedgeSkipTagsOf returns the tag patterns to exclude on a speculative hedge
+// attempt, or nil for primary / failover attempts.
+func HedgeSkipTagsOf(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	tags, _ := ctx.Value(hedgeSkipTagsContextKey{}).([]string)
+	return tags
+}
+
+// UpstreamMatchesAnyTag reports whether u carries any tag matching any pattern
+// in patterns (exact match first, then glob via WildcardMatch).
+func UpstreamMatchesAnyTag(u Upstream, patterns []string) bool {
+	if u == nil || len(patterns) == 0 {
+		return false
+	}
+	cfg := u.Config()
+	if cfg == nil || len(cfg.Tags) == 0 {
+		return false
+	}
+	for _, pat := range patterns {
+		for _, t := range cfg.Tags {
+			if t == pat {
+				return true
+			}
+			if m, err := WildcardMatch(pat, t); err == nil && m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // slotPaceContextKey carries the *SlotPace of one consensus participant slot.
 type slotPaceContextKey struct{}
 
@@ -1766,6 +1811,16 @@ func (r *NormalizedRequest) simplifyAgentName(userAgent string) string {
 }
 
 func (r *NormalizedRequest) NextUpstream() (Upstream, error) {
+	return r.NextUpstreamWhere(nil)
+}
+
+// NextUpstreamWhere selects and reserves the next available upstream for which
+// allow returns true (or any upstream when allow is nil). When allow is nil,
+// UpstreamIdx advances in normal round-robin order. When allow is non-nil (for
+// example, a speculative hedge leg filtering out skipTags), selection scans
+// from UpstreamIdx without advancing the shared cursor so primary/failover
+// sweeps do not skip over filtered upstreams.
+func (r *NormalizedRequest) NextUpstreamWhere(allow func(Upstream) bool) (Upstream, error) {
 	if r == nil {
 		return nil, fmt.Errorf("unexpected uninitialized request")
 	}
@@ -1783,15 +1838,29 @@ func (r *NormalizedRequest) NextUpstream() (Upstream, error) {
 
 	upstreamCount := len(r.upstreamList)
 
-	// Simple round-robin selection. The outer loop in networks.go is capped to prevent
-	// infinite loops. Retryable errors are removed from ConsumedUpstreams by
-	// MarkUpstreamCompleted, allowing re-selection on subsequent iterations.
-	for range upstreamCount {
-		idx := r.UpstreamIdx % uint32(upstreamCount)
-		r.UpstreamIdx++ // Guaranteed increment for next caller
+	if allow == nil {
+		// Simple round-robin selection. The outer loop in networks.go is capped to prevent
+		// infinite loops. Retryable errors are removed from ConsumedUpstreams by
+		// MarkUpstreamCompleted, allowing re-selection on subsequent iterations.
+		for range upstreamCount {
+			idx := r.UpstreamIdx % uint32(upstreamCount)
+			r.UpstreamIdx++ // Guaranteed increment for next caller
 
-		if upstream := r.upstreamList[idx]; r.reserveLocked(upstream) {
-			return upstream, nil
+			if upstream := r.upstreamList[idx]; r.reserveLocked(upstream) {
+				return upstream, nil
+			}
+		}
+	} else {
+		start := r.UpstreamIdx
+		for off := 0; off < upstreamCount; off++ {
+			idx := (start + uint32(off)) % uint32(upstreamCount)
+			upstream := r.upstreamList[idx]
+			if !allow(upstream) {
+				continue
+			}
+			if r.reserveLocked(upstream) {
+				return upstream, nil
+			}
 		}
 	}
 
