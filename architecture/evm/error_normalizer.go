@@ -314,7 +314,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					nil,
 					details,
 				),
-			)
+			).WithRetryableTowardNetwork(true)
 		}
 
 		//----------------------------------------------------------------
@@ -953,7 +953,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					nil,
 					details,
 				),
-			)
+			).WithRetryableTowardNetwork(true)
 		} else if isBatchValidationErr {
 			// Return a retryable client-side error so the caller might retry or split the batch.
 			return common.NewErrEndpointClientSideException(
@@ -970,6 +970,8 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "validation errors") ||
 			strings.Contains(msg, "invalid argument") ||
 			strings.Contains(msg, "invalid params") ||
+			strings.Contains(msg, "too many arguments") ||
+			strings.Contains(msg, "missing value for required argument") ||
 			strings.Contains(msg, "Bad request input parameters") {
 
 			// Specific invalid args/params errors must be checked BEFORE the generic
@@ -980,17 +982,18 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			//
 			// Some older nodes reject valid EIP-1898 object block selectors
 			// ({"blockHash": ...} / {"blockNumber": ...}) or block tags ("finalized",
-			// "safe", "pending") with -32602 "invalid argument N: ...". Keep those
-			// provider-compatibility rejections retryable so another upstream in a
-			// mixed fleet can answer.
-			providerIncompatible := strings.Contains(ml, "cannot unmarshal object into")
-			if !providerIncompatible && nr != nil && nr.Request() != nil {
-				if tag := RequestBlockTag(context.Background(), nr.Request()); tag == "finalized" || tag == "safe" || tag == "pending" {
-					if strings.Contains(ml, "hex string") || strings.Contains(ml, "invalid number") || strings.Contains(ml, "block") {
-						providerIncompatible = true
-					}
-				}
+			// "safe", "pending") with -32602 "invalid argument N: ..." regardless of
+			// decoder wording (e.g. Geth v1.8.27 "hex string without 0x prefix" or
+			// "cannot unmarshal object into Go value of type string"). Keep those
+			// selector-level provider-compatibility rejections explicitly retryable
+			// so another upstream in a mixed fleet answers immediately, while
+			// rejections on unrelated arguments (e.g. malformed address at arg 0
+			// alongside a "safe" tag at arg 1) stop immediately.
+			var req *common.NormalizedRequest
+			if nr != nil {
+				req = nr.Request()
 			}
+			providerIncompatible := isBlockSelectorCompatibilityRejection(req, ml)
 			clientErr := common.NewErrEndpointClientSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -1000,12 +1003,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
-			if !providerIncompatible {
-				// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
-				// has done, and retrying another upstream would not help.
-				return clientErr.WithRetryableTowardNetwork(false)
+			if providerIncompatible {
+				return clientErr.WithRetryableTowardNetwork(true)
 			}
-			return clientErr
+			// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
+			// has done, and retrying another upstream would not help.
+			return clientErr.WithRetryableTowardNetwork(false)
 		} else if code == -32602 {
 			// For generic invalid args/params errors, we retry.
 			return common.NewErrEndpointClientSideException(
@@ -1350,4 +1353,156 @@ func getVendorSpecificErrorIfAny(
 	}
 
 	return vn.GetVendorSpecificErrorIfAny(req, rp, jr, details)
+}
+
+// blockSelectorParamIndex returns the positional JSON-RPC parameter index that
+// carries a block number, block tag, or EIP-1898 object selector.
+func blockSelectorParamIndex(method string) (int, bool) {
+	if idx, ok := stateSelectorIndex(method); ok {
+		return idx, true
+	}
+	switch method {
+	case "eth_getBlockByNumber",
+		"eth_getBlockReceipts",
+		"eth_getBlockTransactionCountByNumber",
+		"eth_getUncleCountByBlockNumber",
+		"eth_getUncleByBlockNumberAndIndex",
+		"eth_getTransactionByBlockNumberAndIndex",
+		"eth_getHeaderByNumber",
+		"debug_traceBlockByNumber",
+		"trace_block":
+		return 0, true
+	case "eth_feeHistory":
+		return 1, true
+	}
+	return 0, false
+}
+
+// parseInvalidArgumentIndex extracts N from lowercased "invalid argument N: ..."
+// messages produced by Geth/Erigon/Reth-style JSON-RPC decoders.
+func parseInvalidArgumentIndex(ml string) (int, bool) {
+	const prefix = "invalid argument "
+	pos := strings.Index(ml, prefix)
+	if pos < 0 {
+		return 0, false
+	}
+	rest := ml[pos+len(prefix):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0, false
+	}
+	return idx, true
+}
+
+func isValidHexString(s string) bool {
+	if len(s) < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidEip1898SelectorObject(m map[string]interface{}) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if rc, exists := m["requireCanonical"]; exists {
+		if _, ok := rc.(bool); !ok {
+			return false
+		}
+	}
+	if bh, exists := m["blockHash"]; exists {
+		s, ok := bh.(string)
+		return ok && len(s) == 66 && isValidHexString(s)
+	}
+	if bn, exists := m["blockNumber"]; exists {
+		s, ok := bn.(string)
+		if !ok {
+			return false
+		}
+		switch s {
+		case "latest", "earliest", "pending", "safe", "finalized":
+			return true
+		default:
+			return isValidHexString(s)
+		}
+	}
+	return false
+}
+
+// isBlockSelectorCompatibilityRejection reports whether an invalid-argument
+// JSON-RPC error rejected a valid compatibility-sensitive block selector
+// (an EIP-1898 object selector or a "finalized"/"safe"/"pending" block tag)
+// rather than a genuinely malformed client parameter.
+func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml string) bool {
+	if req == nil {
+		return strings.Contains(ml, "cannot unmarshal object into")
+	}
+	jrq, err := req.JsonRpcRequest(context.Background())
+	if err != nil || jrq == nil {
+		return strings.Contains(ml, "cannot unmarshal object into")
+	}
+
+	jrq.RLock()
+	method := jrq.Method
+	selIdx, hasSel := blockSelectorParamIndex(method)
+	isObjectSelector := false
+	isCompatTag := false
+	if hasSel && len(jrq.Params) > selIdx {
+		switch v := jrq.Params[selIdx].(type) {
+		case map[string]interface{}:
+			isObjectSelector = isValidEip1898SelectorObject(v)
+		case string:
+			isCompatTag = v == "finalized" || v == "safe" || v == "pending"
+		}
+	}
+	jrq.RUnlock()
+
+	if !hasSel {
+		return false
+	}
+	if !isCompatTag {
+		if tag := RequestBlockTag(context.Background(), req); tag == "finalized" || tag == "safe" || tag == "pending" {
+			isCompatTag = true
+		}
+	}
+	if !isObjectSelector && !isCompatTag {
+		return false
+	}
+
+	// When the upstream explicitly names the rejected parameter index
+	// ("invalid argument N: ..."), accept ANY decoder wording on selIdx
+	// (including older Geth "hex string without 0x prefix" for EIP-1898 objects)
+	// and reject errors pointing at any other argument (e.g. malformed address
+	// at arg 0 when arg 1 happens to be "safe").
+	if argIdx, hasArgIdx := parseInvalidArgumentIndex(ml); hasArgIdx {
+		return argIdx == selIdx
+	}
+
+	if isObjectSelector && strings.Contains(ml, "cannot unmarshal object into") {
+		return true
+	}
+	if isCompatTag && (strings.Contains(ml, "unknown block") ||
+		strings.Contains(ml, "invalid block") ||
+		strings.Contains(ml, "unsupported block") ||
+		strings.Contains(ml, "block tag") ||
+		strings.Contains(ml, "blocknumber") ||
+		strings.Contains(ml, "finalized") ||
+		strings.Contains(ml, "safe") ||
+		strings.Contains(ml, "pending")) {
+		return true
+	}
+	return false
 }

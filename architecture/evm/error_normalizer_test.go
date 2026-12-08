@@ -994,6 +994,34 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
+			name:          "-32602 invalid argument 0 stops sweep even when unrelated selector is safe tag",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"safe"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 too many arguments stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest","extra"],"id":1}`,
+			code:          -32602,
+			message:       "too many arguments, want at most 2",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 missing value for required argument stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":[],"id":1}`,
+			code:          -32602,
+			message:       "missing value for required argument 0",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 malformed EIP-1898 blockHash object stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0xbad"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string has length 3, want 64 for common.Hash",
+			wantRetryable: false,
+		},
+		{
 			name:          "-32602 invalid params stops sweep",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
 			code:          -32602,
@@ -1030,7 +1058,7 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
-			name:          "-32602 generic unrecognized message stays retryable",
+			name:          "-32602 generic unrecognized message stays retryable without explicit sweep opt-in",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x123"}],"id":1}`,
 			code:          -32602,
 			message:       "value is not an object",
@@ -1041,6 +1069,13 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}],"id":1}`,
 			code:          -32602,
 			message:       "invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 object selector rejected by older Geth hex decoder stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
 			wantRetryable: true,
 		},
 		{

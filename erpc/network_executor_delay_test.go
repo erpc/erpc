@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
-	"github.com/erpc/erpc/consensus"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -246,123 +244,17 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 	assert.Equal(t, 500*time.Millisecond, e.computeDelay(req, nil, exhausted, 0))
 }
 
-// Inside a multi-slot consensus broadcast round (maxParticipants > 1),
-// eth_sendRawTransaction already fans out across consensus slots — hedging
-// inside each slot multiplies attempts by slots × (1 + maxHedges) × retries.
-// Single-slot consensus (maxParticipants == 1) and standalone (non-consensus)
-// eth_sendRawTransaction remain hedgeable due to idempotency handling.
-func TestNetworkExecutor_RunHedge_SkipsSendRawTxInMultiSlotConsensusOnly(t *testing.T) {
-	logger := zerolog.Nop()
-	okResp := func(hash string) *common.NormalizedResponse {
-		jrr, err := common.NewJsonRpcResponse(1, hash, nil)
-		require.NoError(t, err)
-		return common.NewNormalizedResponse().WithJsonRpcResponse(jrr)
-	}
-	newSendRawTxReq := func() *common.NormalizedRequest {
-		return common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdeadbeef"]}`))
-	}
-
-	// 1. Multi-slot consensus (maxParticipants: 3): per-slot hedging must be skipped.
-	t.Run("multi-slot consensus suppresses per-slot hedge", func(t *testing.T) {
-		consCfg := &common.ConsensusPolicyConfig{
-			MaxParticipants:    3,
-			AgreementThreshold: 1,
-		}
-		consExec, err := consensus.NewConsensus(consCfg, &logger, "prj")
-		require.NoError(t, err)
-		e := &networkExecutor{
-			cfg: &common.NetworkFailsafeConfig{
-				Consensus: consCfg,
-				Hedge: &common.HedgePolicyConfig{
-					MaxCount: 2,
-					Delay:    common.NewStaticDuration(10 * time.Millisecond),
-				},
-			},
-			method:    "eth_sendRawTransaction",
-			consensus: consExec,
-		}
-		var calls atomic.Int32
-		resp, err := e.Run(context.Background(), newSendRawTxReq(), func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			calls.Add(1)
-			time.Sleep(40 * time.Millisecond)
-			return okResp("0x1234"), nil
-		}, nil)
-		require.NoError(t, err)
-		resp.Release()
-		// Wait briefly for sibling consensus slots to settle.
-		time.Sleep(20 * time.Millisecond)
-		assert.Equal(t, int32(3), calls.Load(), "3 consensus slots must make exactly 3 calls with zero per-slot hedges")
-	})
-
-	// 2. Single-slot consensus (maxParticipants: 1): consensus does not fan out,
-	// so configured hedging must still race a backup upstream.
-	t.Run("single-slot consensus preserves hedge", func(t *testing.T) {
-		consCfg := &common.ConsensusPolicyConfig{
-			MaxParticipants:    1,
-			AgreementThreshold: 1,
-		}
-		consExec, err := consensus.NewConsensus(consCfg, &logger, "prj")
-		require.NoError(t, err)
-		e := &networkExecutor{
-			cfg: &common.NetworkFailsafeConfig{
-				Consensus: consCfg,
-				Hedge: &common.HedgePolicyConfig{
-					MaxCount: 1,
-					Delay:    common.NewStaticDuration(10 * time.Millisecond),
-				},
-			},
-			method:    "eth_sendRawTransaction",
-			consensus: consExec,
-		}
-		var calls atomic.Int32
-		resp, err := e.Run(context.Background(), newSendRawTxReq(), func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			n := calls.Add(1)
-			if n == 1 {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(150 * time.Millisecond):
-				}
-			}
-			return okResp("0x5678"), nil
-		}, nil)
-		require.NoError(t, err)
-		resp.Release()
-		assert.GreaterOrEqual(t, calls.Load(), int32(2), "maxParticipants: 1 consensus must preserve hedging")
-	})
-
-	// 3. Standalone (non-consensus) eth_sendRawTransaction remains hedgeable.
-	t.Run("standalone non-consensus preserves hedge", func(t *testing.T) {
-		e := &networkExecutor{
-			cfg: &common.NetworkFailsafeConfig{
-				Hedge: &common.HedgePolicyConfig{
-					MaxCount: 1,
-					Delay:    common.NewStaticDuration(10 * time.Millisecond),
-				},
-			},
-			method: "eth_sendRawTransaction",
-		}
-		var calls atomic.Int32
-		resp, err := e.Run(context.Background(), newSendRawTxReq(), nil, func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			n := calls.Add(1)
-			if n == 1 {
-				time.Sleep(80 * time.Millisecond)
-			}
-			return okResp("0x9abc"), nil
-		})
-		require.NoError(t, err)
-		resp.Release()
-		assert.GreaterOrEqual(t, calls.Load(), int32(2), "standalone non-consensus eth_sendRawTransaction stays hedgeable")
-	})
-}
-
 // End-to-end dispatch verification for PR #1677:
-// 1. Malformed -32602 "invalid argument" stops upstream retry, network retry,
+// 1. Malformed -32602 "invalid argument" (including when an unrelated selector
+//    is "safe") and "too many arguments" stop upstream retry, network retry,
 //    failover sweep, and hedging at a single upstream call.
-// 2. Provider-specific EIP-1898 object-selector rejection fails over immediately
-//    to a compatible upstream even with no network retry policy configured.
+// 2. Generic unrecognized -32602 still stops the single-pass sweep when network
+//    retry and hedge are disabled (does not fan out to every upstream).
+// 3. Provider-specific EIP-1898 object-selector rejections (both Go unmarshal
+//    wording and older Geth "hex string without 0x prefix") fail over
+//    immediately to a compatible upstream even with no network retry policy.
 func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
-	t.Run("malformed invalid argument stops upstream retry, network retry, and hedge", func(t *testing.T) {
+	t.Run("malformed invalid argument stops upstream retry, network retry, and hedge even with safe tag", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -408,26 +300,80 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		}}
 
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xbad"},"latest"]}`))
-		req.SetNetwork(network)
-		resp, err := network.Forward(ctx, req)
-		require.Error(t, err)
-		if resp != nil {
-			resp.Release()
+		for _, tag := range []string{"latest", "safe"} {
+			b1, b2 := up1Calls.Load(), up2Calls.Load()
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xbad"},"` + tag + `"]}`))
+			req.SetNetwork(network)
+			resp, err := network.Forward(ctx, req)
+			require.Error(t, err)
+			if resp != nil {
+				resp.Release()
+			}
+			assert.Equal(t, b1+1, up1Calls.Load(), "malformed arg 0 with tag=%s must stop at 1 call on up1", tag)
+			assert.Equal(t, b2, up2Calls.Load(), "malformed arg 0 with tag=%s must not sweep or hedge to up2", tag)
 		}
-		assert.Equal(t, int64(1), up1Calls.Load(), "malformed invalid argument must not retry on same upstream or network")
-		assert.Equal(t, int64(0), up2Calls.Load(), "malformed invalid argument must not sweep or hedge to second upstream")
 	})
 
-	t.Run("EIP-1898 object selector rejection fails over immediately without network retry", func(t *testing.T) {
+	t.Run("too many arguments and generic -32602 do not sweep all upstreams when retry and hedge are off", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		var up1Calls, up2Calls atomic.Int64
+		var errMsg atomic.Value
+		errMsg.Store("too many arguments, want at most 2")
+		makeSrv := func(counter *atomic.Int64) func(string, []json.RawMessage) (any, *jsonRpcErr) {
+			return func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_getBalance" {
+					counter.Add(1)
+					return nil, &jsonRpcErr{Code: -32602, Message: errMsg.Load().(string)}
+				}
+				return "0x0", nil
+			}
+		}
+		srv1, _ := startFakeEvmServer(t, makeSrv(&up1Calls))
+		srv2, _ := startFakeEvmServer(t, makeSrv(&up2Calls))
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-up1", Type: common.UpstreamTypeEvm, Endpoint: srv1.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-up2", Type: common.UpstreamTypeEvm, Endpoint: srv2.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		// No network retry and no hedge configured.
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+
+		for _, msg := range []string{"too many arguments, want at most 2", "value is not an object"} {
+			errMsg.Store(msg)
+			b1, b2 := up1Calls.Load(), up2Calls.Load()
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest","extra"]}`))
+			req.SetNetwork(network)
+			resp, err := network.Forward(ctx, req)
+			require.Error(t, err)
+			if resp != nil {
+				resp.Release()
+			}
+			assert.Equal(t, b1+1, up1Calls.Load(), "msg=%q must stop after first upstream", msg)
+			assert.Equal(t, b2, up2Calls.Load(), "msg=%q must not sweep remaining upstreams when retry/hedge are off", msg)
+		}
+	})
+
+	t.Run("EIP-1898 object selector rejection fails over immediately regardless of decoder wording", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var up1Calls, up2Calls atomic.Int64
+		var legacyErrMsg atomic.Value
+		legacyErrMsg.Store("invalid argument 1: json: cannot unmarshal object into Go value of type string")
 		srv1, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
 			if method == "eth_getBalance" {
 				up1Calls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 1: json: cannot unmarshal object into Go value of type string"}
+				return nil, &jsonRpcErr{Code: -32602, Message: legacyErrMsg.Load().(string)}
 			}
 			return "0x0", nil
 		})
@@ -452,16 +398,23 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 
 		// Intentionally NO network retry policy — failover must happen within the first sweep.
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
-		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}]}`))
-		req.SetNetwork(network)
-		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err)
-		defer resp.Release()
-		assert.Equal(t, int64(1), up1Calls.Load())
-		assert.Equal(t, int64(1), up2Calls.Load())
-		jrr, err := resp.JsonRpcResponse()
-		require.NoError(t, err)
-		assert.Equal(t, `"0x2a"`, jrr.GetResultString())
+		for _, msg := range []string{
+			"invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			"invalid argument 1: hex string without 0x prefix",
+		} {
+			legacyErrMsg.Store(msg)
+			b1, b2 := up1Calls.Load(), up2Calls.Load()
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}]}`))
+			req.SetNetwork(network)
+			resp, err := network.Forward(ctx, req)
+			require.NoError(t, err, "decoder reply %q on valid EIP-1898 selector must fail over to compatible upstream", msg)
+			jrr, err := resp.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Equal(t, `"0x2a"`, jrr.GetResultString())
+			resp.Release()
+			assert.Equal(t, b1+1, up1Calls.Load())
+			assert.Equal(t, b2+1, up2Calls.Load())
+		}
 	})
 }

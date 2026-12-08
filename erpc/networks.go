@@ -3768,12 +3768,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 
-				// Deterministic errors: non-retryable client faults and execution reverts are
-				// the same on every upstream — no point trying others. A client error or
-				// execution exception that remains retryable toward the network (e.g. an older
-				// node rejecting EIP-1898 object selectors or block tags) asks the next
-				// upstream even when no network retry policy is configured.
-				if (common.IsClientError(err) && !common.IsRetryableTowardNetwork(err)) ||
+				// Deterministic errors: client faults and execution reverts are the same
+				// on every upstream — no point trying others. Client errors explicitly
+				// marked retryableTowardNetwork=true (proven provider-compatibility
+				// rejections like EIP-1898 object selectors or unsupported block tags)
+				// and retryable execution exceptions ask the next upstream immediately.
+				if (common.IsClientError(err) && !common.IsExplicitlyRetryableTowardNetwork(err)) ||
 					(common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) && !common.IsRetryableExecutionException(err)) {
 					common.SetTraceSpanError(loopSpan, err)
 					loopSpan.End()
