@@ -1102,7 +1102,7 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	var next []common.Upstream
-	for _, u := range req.SelectableUpstreams() {
+	for _, u := range filterHedgeSkipTags(ctx, req.SelectableUpstreams()) {
 		if _, seen := attempted[u.Id()]; !seen && n.mayHold(u, block, credit, nil) {
 			next = append(next, u)
 		}

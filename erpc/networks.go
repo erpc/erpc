@@ -1685,7 +1685,7 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
+	case !slices.ContainsFunc(filterHedgeSkipTags(ctx, req.SelectableUpstreams()), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
 		n.countLogsGate("maybe_alone")
 		return 0, false
@@ -1721,7 +1721,7 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := req.SelectableUpstreams()
+	ups := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -3627,7 +3627,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
-							for _, up := range effectiveReq.SelectableUpstreams() {
+							for _, up := range filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()) {
 								if !effectiveReq.Untried(up) {
 									asked[up.Id()] = struct{}{}
 								} else if _, seen := asked[up.Id()]; !seen {
@@ -3641,10 +3641,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						verdict = common.MissFinal
 						if next != nil {
 							verdict, nextUpstream = common.MissRetry, next
-						} else {
+						} else if len(hedgeSkipTags) == 0 {
 							// The truthful null, whatever form the miss
 							// took: a node's null, its missing-data error,
-							// or a held read cut at its bound.
+							// or a held read cut at its bound. Only an
+							// unfiltered leg may refuse request-wide so a
+							// tag-filtered hedge cannot close off a skipped
+							// upstream for the primary leg.
 							refusal.Refuse()
 							if nr, ok := evm.NullAnswer(effectiveReq, refusal.Block); ok && !emptyAnswer {
 								nr.SetUpstream(u)
@@ -3697,6 +3700,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
+						if len(hedgeSkipTags) > 0 {
+							// A tag-filtered hedge leg only inspected a subset of upstreams,
+							// so it must not declare a final empty/null answer that would
+							// cancel the primary leg while a skipped upstream may hold the block.
+							if err == nil {
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg exhausted non-skipped upstreams")
+							}
+							common.SetTraceSpanError(loopSpan, err)
+							loopSpan.End()
+							return nil, err
+						}
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
@@ -3845,10 +3859,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// Fallback escape: once the routed upstreams are exhausted without
 			// a usable result, sweep the untried fallback tier once per
 			// request. Errors non-retryable toward the network do not
-			// escalate, and consensus keeps its fixed participant set.
+			// escalate, consensus keeps its fixed participant set, and a
+			// tag-filtered speculative hedge leg never escalates so it cannot
+			// consume the request-wide MarkEscalatedToFallbacks() CAS before
+			// the primary leg gets to try tagged fallback upstreams.
 			if (bestResp == nil || (isEmptyNetworkResult(method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
-				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() {
+				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() &&
+				len(hedgeSkipTags) == 0 {
 				// A use-upstream pin narrows the escape exactly as it narrows
 				// NextUpstream.
 				var selector string

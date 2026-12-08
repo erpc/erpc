@@ -65,13 +65,35 @@ stopOnFastFailure: true
 	assert.False(t, overriddenJSON.SkipOnRetry)
 	assert.False(t, overriddenJSON.StopOnFastFailure)
 
+	// Serialization round-trip (erpc dump -> reload -> SetDefaults) must preserve
+	// explicit skipTags: [], skipOnRetry: false, and stopOnFastFailure: false overrides.
+	dumpedYAML, err := yaml.Marshal(overriddenYAML)
+	require.NoError(t, err)
+	var reloadedYAML HedgePolicyConfig
+	require.NoError(t, yaml.Unmarshal(dumpedYAML, &reloadedYAML))
+	require.NoError(t, reloadedYAML.SetDefaults(defaults))
+	assert.NotNil(t, reloadedYAML.SkipTags)
+	assert.Empty(t, reloadedYAML.SkipTags, "YAML dump/reload must preserve explicit empty skipTags: []")
+	assert.False(t, reloadedYAML.SkipOnRetry, "YAML dump/reload must preserve explicit skipOnRetry: false")
+	assert.False(t, reloadedYAML.StopOnFastFailure, "YAML dump/reload must preserve explicit stopOnFastFailure: false")
+
+	dumpedJSON, err := SonicCfg.Marshal(overriddenJSON)
+	require.NoError(t, err)
+	var reloadedJSON HedgePolicyConfig
+	require.NoError(t, SonicCfg.Unmarshal(dumpedJSON, &reloadedJSON))
+	require.NoError(t, reloadedJSON.SetDefaults(defaults))
+	assert.NotNil(t, reloadedJSON.SkipTags)
+	assert.Empty(t, reloadedJSON.SkipTags, "JSON dump/reload must preserve explicit empty skipTags: []")
+	assert.False(t, reloadedJSON.SkipOnRetry, "JSON dump/reload must preserve explicit skipOnRetry: false")
+	assert.False(t, reloadedJSON.StopOnFastFailure, "JSON dump/reload must preserve explicit stopOnFastFailure: false")
+
 	// Blank skipTags entries must fail Validate().
 	bad := &HedgePolicyConfig{
 		Delay:    NewStaticDuration(100 * time.Millisecond),
 		MaxCount: 1,
 		SkipTags: []string{"tier:expensive", "   "},
 	}
-	err := bad.Validate()
+	err = bad.Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skipTags[1]")
 }

@@ -2079,6 +2079,47 @@ func (c *HedgePolicyConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// hedgePolicyWire is the presence-aware serialization form used by MarshalYAML
+// and MarshalJSON so explicit overrides (skipTags: [], skipOnRetry: false,
+// stopOnFastFailure: false) survive config dumps and reloads without
+// re-inheriting nonzero defaults.
+type hedgePolicyWire struct {
+	Delay             *AdaptiveDuration `yaml:"delay,omitempty" json:"delay,omitempty"`
+	MaxCount          int               `yaml:"maxCount" json:"maxCount"`
+	SkipTags          *[]string         `yaml:"skipTags,omitempty" json:"skipTags,omitempty"`
+	SkipOnRetry       *bool             `yaml:"skipOnRetry,omitempty" json:"skipOnRetry,omitempty"`
+	StopOnFastFailure *bool             `yaml:"stopOnFastFailure,omitempty" json:"stopOnFastFailure,omitempty"`
+}
+
+func (c HedgePolicyConfig) toWire() hedgePolicyWire {
+	w := hedgePolicyWire{
+		Delay:    c.Delay,
+		MaxCount: c.MaxCount,
+	}
+	if c.SkipTags != nil {
+		cp := make([]string, len(c.SkipTags))
+		copy(cp, c.SkipTags)
+		w.SkipTags = &cp
+	}
+	if c.SkipOnRetry || c.skipOnRetrySet {
+		v := c.SkipOnRetry
+		w.SkipOnRetry = &v
+	}
+	if c.StopOnFastFailure || c.stopOnFastFailureSet {
+		v := c.StopOnFastFailure
+		w.StopOnFastFailure = &v
+	}
+	return w
+}
+
+func (c HedgePolicyConfig) MarshalYAML() (interface{}, error) {
+	return c.toWire(), nil
+}
+
+func (c HedgePolicyConfig) MarshalJSON() ([]byte, error) {
+	return SonicCfg.Marshal(c.toWire())
+}
+
 func (c *HedgePolicyConfig) applyLegacySiblings(quantile float64, minD, maxD Duration) {
 	if quantile == 0 && minD == 0 && maxD == 0 {
 		return
