@@ -3,6 +3,7 @@ package erpc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,13 +42,15 @@ import (
 // logRanges records every range asked.
 type cacheHeadBds struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chain     *chainsim.Chain
-	logsChain *chainsim.Chain // optional divergent chain for GetLogs (simulates lagging BDS replica)
-	numbers   bool
-	mu        sync.Mutex
-	head      uint64
-	age       time.Duration
-	logRanges [][2]uint64
+	chain            *chainsim.Chain
+	logsChain        *chainsim.Chain // optional divergent chain for GetLogs (simulates lagging BDS replica)
+	numbers          bool
+	mu               sync.Mutex
+	head             uint64
+	age              time.Duration
+	logRanges        [][2]uint64
+	missBlockHashes  map[string]bool
+	missBlockNumbers map[uint64]bool
 }
 
 // startCacheHeadBds serves a cacheHeadBds of chain until the test ends.
@@ -87,7 +90,10 @@ func (s *cacheHeadBds) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNu
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, tag)
 		}
-		if !s.numbers || n > head {
+		s.mu.Lock()
+		missNum := s.missBlockNumbers[n]
+		s.mu.Unlock()
+		if !s.numbers || n > head || missNum {
 			return nil, status.Error(codes.NotFound, "block not ingested")
 		}
 		num = n
@@ -111,9 +117,14 @@ func (s *cacheHeadBds) GetLogs(_ context.Context, req *evm.GetLogsRequest) (*evm
 		lc = s.logsChain
 	}
 	if bh := req.GetBlockHash(); len(bh) > 0 {
+		bhHex := "0x" + strings.ToLower(hex.EncodeToString(bh))
 		s.mu.Lock()
 		head := s.head
+		missHash := s.missBlockHashes[bhHex]
 		s.mu.Unlock()
+		if missHash {
+			return nil, status.Errorf(codes.OutOfRange, "blockHash %s forced cache miss", bhHex)
+		}
 		var target *chainsim.Block
 		for n := head; n > 0; n-- {
 			b := lc.CanonAt(n)

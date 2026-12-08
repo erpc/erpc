@@ -580,12 +580,12 @@ func TestSharedStateRegistry_LocalKV_ExpiryCheckedAfterMutexAcquire(t *testing.T
 
 	go func() {
 		started <- struct{}{}
-		ok, cerr := s.compareAndSet("k-cas", []byte("v1"), []byte("v2"), 10*time.Second, lkCAS)
+		ok, cerr := s.compareAndSet(ctx, "k-cas", []byte("v1"), []byte("v2"), 10*time.Second, lkCAS)
 		casCh <- casRes{ok: ok, err: cerr}
 	}()
 	go func() {
 		started <- struct{}{}
-		ok, cerr := s.compareAndDelete("k-cad", []byte("v1"), lkCAD)
+		ok, cerr := s.compareAndDelete(ctx, "k-cad", []byte("v1"), lkCAD)
 		cadCh <- casRes{ok: ok, err: cerr}
 	}()
 	go func() {
@@ -621,4 +621,91 @@ func TestSharedStateRegistry_LocalKV_ExpiryCheckedAfterMutexAcquire(t *testing.T
 	assert.Equal(t, []byte("v1"), gotCAD)
 	_, err = s.get("k-touch")
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
+}
+
+// TestSharedStateRegistry_LocalKV_CanceledContextRejectsCommit verifies that
+// in-memory CompareAndSetValue and CompareAndDeleteValue reject new writes when
+// ctx is already canceled or cancels while waiting for s.mu, even while the
+// lock lease is still valid.
+func TestSharedStateRegistry_LocalKV_CanceledContextRejectsCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ssr, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey: "cluster-ctx-cancel",
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+		},
+	})
+	require.NoError(t, err)
+
+	key := "filters/{0xcancel}"
+	require.NoError(t, ssr.SetValue(ctx, key, []byte(`{"rev":1}`), 2*time.Minute))
+	lk, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
+	require.NoError(t, err)
+	defer func() { _ = lk.Unlock(ctx) }()
+
+	// 1. Pre-canceled context rejects both CAS and CAD while leaving value intact.
+	preCanceled, preCancel := context.WithCancel(ctx)
+	preCancel()
+
+	swapped, err := ssr.CompareAndSetValue(preCanceled, key, []byte(`{"rev":1}`), []byte(`{"rev":2}`), 2*time.Minute, lk)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, swapped)
+
+	deleted, err := ssr.CompareAndDeleteValue(preCanceled, key, []byte(`{"rev":1}`), lk)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, deleted)
+
+	got, err := ssr.GetValue(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, `{"rev":1}`, string(got))
+
+	// 2. Context canceled while blocked waiting on s.mu must still reject the write.
+	reg := ssr.(*sharedStateRegistry)
+	s := reg.localKV
+	fkey := reg.namespacedKey(key)
+
+	casCtx, casCancel := context.WithCancel(ctx)
+	cadCtx, cadCancel := context.WithCancel(ctx)
+
+	s.mu.Lock()
+	type res struct {
+		ok  bool
+		err error
+	}
+	casCh := make(chan res, 1)
+	cadCh := make(chan res, 1)
+	started := make(chan struct{}, 2)
+
+	go func() {
+		started <- struct{}{}
+		ok, cerr := s.compareAndSet(casCtx, fkey, []byte(`{"rev":1}`), []byte(`{"rev":3}`), 2*time.Minute, lk)
+		casCh <- res{ok: ok, err: cerr}
+	}()
+	go func() {
+		started <- struct{}{}
+		ok, cerr := s.compareAndDelete(cadCtx, fkey, []byte(`{"rev":1}`), lk)
+		cadCh <- res{ok: ok, err: cerr}
+	}()
+
+	<-started
+	<-started
+	time.Sleep(15 * time.Millisecond)
+	casCancel()
+	cadCancel()
+	s.mu.Unlock()
+
+	rCAS := <-casCh
+	require.ErrorIs(t, rCAS.err, context.Canceled)
+	assert.False(t, rCAS.ok)
+
+	rCAD := <-cadCh
+	require.ErrorIs(t, rCAD.err, context.Canceled)
+	assert.False(t, rCAD.ok)
+
+	got2, err := ssr.GetValue(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, `{"rev":1}`, string(got2), "canceled commits must not mutate stored state")
 }

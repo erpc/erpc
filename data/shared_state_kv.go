@@ -112,7 +112,7 @@ func (r *sharedStateRegistry) CompareAndSetValue(
 ) (bool, error) {
 	fkey := r.namespacedKey(key)
 	if r.useLocalKV() {
-		return r.ensureLocalKV().compareAndSet(fkey, expectedOld, newValue, ttl, lock)
+		return r.ensureLocalKV().compareAndSet(ctx, fkey, expectedOld, newValue, ttl, lock)
 	}
 	if cas, ok := r.connector.(valueCompareAndSetter); ok {
 		return cas.CompareAndSet(ctx, fkey, sharedKVRangeKey, expectedOld, newValue, ttl, lock)
@@ -131,7 +131,7 @@ func (r *sharedStateRegistry) CompareAndDeleteValue(
 ) (bool, error) {
 	fkey := r.namespacedKey(key)
 	if r.useLocalKV() {
-		return r.ensureLocalKV().compareAndDelete(fkey, expectedOld, lock)
+		return r.ensureLocalKV().compareAndDelete(ctx, fkey, expectedOld, lock)
 	}
 	if cad, ok := r.connector.(valueCompareAndDeleter); ok {
 		return cad.CompareAndDelete(ctx, fkey, sharedKVRangeKey, expectedOld, lock)
@@ -357,6 +357,7 @@ func (s *localEphemeralStore) touch(key string, ttl time.Duration) bool {
 }
 
 func (s *localEphemeralStore) compareAndSet(
+	ctx context.Context,
 	key string,
 	expectedOld, newValue []byte,
 	ttl time.Duration,
@@ -376,6 +377,11 @@ func (s *localEphemeralStore) compareAndSet(
 	entry, ok := s.entries[key]
 	if ok && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) && bytes.Equal(entry.value, newValue) {
 		return true, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 
 	if lock != nil && !lock.IsNil() {
@@ -406,12 +412,18 @@ func (s *localEphemeralStore) compareAndSet(
 }
 
 func (s *localEphemeralStore) compareAndDelete(
+	ctx context.Context,
 	key string,
 	expectedOld []byte,
 	lock DistributedLock,
 ) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	now := s.now()
 
 	if lock != nil && !lock.IsNil() {
