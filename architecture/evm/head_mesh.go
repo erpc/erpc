@@ -65,7 +65,7 @@ func (e *EvmStatePoller) headMeshSnapshotTtl() time.Duration {
 		}
 	}
 	if lease := e.headMeshLeaseTtl(pace); 3*lease > ttl {
-		ttl = 3 * lease
+		ttl = min(3*lease, headMeshMaxClockDriftAge)
 	}
 	return ttl
 }

@@ -384,5 +384,5 @@ func TestHeadMesh_SlowPollerLeaseAndSnapshotScaling(t *testing.T) {
 	assert.Equal(t, 10*time.Minute, p.headMeshLeaseTtl(300*time.Second))
 	assert.Equal(t, 6*time.Minute, p.headMeshLeaseTtl(180*time.Second))
 	assert.Equal(t, 15*time.Second, p.headMeshLeaseTtl(5*time.Second))
-	assert.Equal(t, 30*time.Minute, p.headMeshSnapshotTtl())
+	assert.Equal(t, headMeshMaxClockDriftAge, p.headMeshSnapshotTtl())
 }
