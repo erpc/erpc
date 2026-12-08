@@ -168,6 +168,15 @@ type EvmStatePoller struct {
 
 	sharedStateRegistry data.SharedStateRegistry
 
+	// Regional Redis Head Mesh (opt-in via sharedState.headMesh.enabled).
+	sharedHead        data.SharedHeadVariable
+	headMeshCfg       *common.HeadMeshConfig
+	headMeshMu        sync.RWMutex
+	sharedHeadHeader  SourceHeader
+	sharedHeadAt      time.Time
+	sharedHeadRecvAt  time.Time
+	headMeshStartedAt time.Time
+
 	stateMu sync.RWMutex
 
 	// Track if updates are in progress to avoid goroutine pile-up
@@ -249,6 +258,7 @@ func NewEvmStatePoller(
 	if tracker != nil {
 		tracker.SetFetchCadence(up, e.BackedOffCadence)
 	}
+	e.initHeadMesh(sharedState)
 
 	return e
 }
@@ -304,6 +314,9 @@ func (e *EvmStatePoller) startLoop(interval time.Duration) bool {
 // none starts after.
 func (e *EvmStatePoller) Wait() {
 	if e != nil {
+		if e.sharedHead != nil {
+			e.sharedHead.Close()
+		}
 		e.bg.Wait()
 	}
 }
@@ -710,6 +723,9 @@ wait:
 			return a
 		}
 		if f == nil {
+			if a.Outcome == common.AskSharedFresh && need == common.HeadNeedHash {
+				a.Header = e.latestSharedHeader()
+			}
 			break
 		}
 		if w == nil {
@@ -855,8 +871,12 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		if err == nil {
 			sh = SourceHeader{ch}
 		}
-		if !e.observe(bound, sh, err, kind, sent, time.Now()) {
+		recv := time.Now()
+		if !e.observe(bound, sh, err, kind, sent, recv) {
 			return nil
+		}
+		if !full {
+			e.publishSharedHead(sh, sent, recv)
 		}
 		if e.tracker != nil && e.latestBlockShared.GetValue() >= int64(ch.number) {
 			e.tracker.SetLatestBlockNumber(e.upstream, int64(ch.number), int64(ts))
@@ -934,7 +954,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	case reason == common.AskPoll && e.pushMeets(need, pace, after):
 		outcome, at, inHand = common.AskPushed, time.Unix(0, e.pushedAt.Load()), true
 	case e.askable():
-		f, outcome, at, inHand = e.askFetch(trace.SpanContextFromContext(ctx), need, pace, after)
+		f, outcome, at, inHand = e.askFetch(ctx, trace.SpanContextFromContext(ctx), need, pace, after, reason)
 	}
 	// An idle wait is a backoff to every caller; only the metric tells
 	// it apart.
@@ -999,7 +1019,7 @@ func withinPace(at, after, now time.Time, d time.Duration) bool {
 	return at.After(after) && now.Sub(at) < d
 }
 
-func (e *EvmStatePoller) askFetch(parent trace.SpanContext, need common.HeadNeed, pace time.Duration, after time.Time) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand bool) {
+func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand bool) {
 	if e.givenUp(&e.latestGiveUp) {
 		// The give-up after latest was refused as unsupported backs off
 		// until its re-check.
@@ -1011,6 +1031,9 @@ func (e *EvmStatePoller) askFetch(parent trace.SpanContext, need common.HeadNeed
 		if at := e.latestBlockShared.ReportAt(); withinPace(at, after, now, pace) {
 			return nil, common.AskSharedFresh, at, true
 		}
+	}
+	if at, ok := e.tryHeadMeshAnswer(ctx, need, pace, after, reason); ok {
+		return nil, common.AskSharedFresh, at, true
 	}
 	f, outcome, at, inHand, start := e.headAsk.meet(need, pace, after, now, cadence, e.headBenched(), parent)
 	if start {
@@ -1100,6 +1123,13 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 	a.mu.Unlock()
 	if late {
 		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
+	} else if e.sharedHead != nil {
+		e.headMeshMu.RLock()
+		msh, msent, mrecv := e.sharedHeadHeader, e.sharedHeadAt, e.sharedHeadRecvAt
+		e.headMeshMu.RUnlock()
+		if msh.h != nil {
+			e.observe(src, msh, nil, HeaderShared, msent, mrecv)
+		}
 	}
 	close(f.done)
 	if next != nil {
@@ -1202,6 +1232,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		if !e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
 			return nil, 0, nil
 		}
+		e.publishSharedHead(b.header, f.sent, f.recv)
 		header = b.header
 		counter := e.latestBlockShared.GetValue()
 		if counter >= b.number {
@@ -1222,6 +1253,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	}
 	if b.malformed == nil {
 		header = b.header
+		e.publishSharedHead(b.header, f.sent, f.recv)
 	}
 
 	// Directly update tracker with the correct timestamp for this locally-fetched block
@@ -1492,6 +1524,10 @@ const (
 	// it says nothing of the node's head above it, so it bounds no hold of
 	// a later block (§6.8 hold bounds).
 	HeaderHeld
+	// HeaderShared: a latest header fetched by a peer replica and broadcast
+	// over the Regional Redis Head Mesh. Votes as a poll does without marking
+	// the lane as a push stream.
+	HeaderShared
 )
 
 // pushed: no fetch of the voter brought the header, so to the block clock
@@ -1513,6 +1549,8 @@ func (k HeaderKind) label() string {
 		return "read"
 	case HeaderHeld:
 		return "held"
+	case HeaderShared:
+		return "mesh"
 	}
 	return "unknown"
 }
@@ -1565,6 +1603,13 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	a.mu.Unlock()
 	if late {
 		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
+	} else if e.sharedHead != nil {
+		e.headMeshMu.RLock()
+		msh, msent, mrecv := e.sharedHeadHeader, e.sharedHeadAt, e.sharedHeadRecvAt
+		e.headMeshMu.RUnlock()
+		if msh.h != nil {
+			e.observe(src, msh, nil, HeaderShared, msent, mrecv)
+		}
 	}
 }
 
