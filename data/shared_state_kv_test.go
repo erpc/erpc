@@ -480,8 +480,12 @@ func TestSharedStateRegistry_LocalKV_MemoryAdmissionBounds(t *testing.T) {
 
 	require.NoError(t, ssrItems.SetValue(ctx, "k1", []byte("a"), time.Minute))
 	require.NoError(t, ssrItems.SetValue(ctx, "k2", []byte("b"), time.Minute))
-	err = ssrItems.SetValue(ctx, "k3", []byte("c"), time.Minute)
-	require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+	sweepsBefore := regItems.localKV.sweepCount
+	for i := 0; i < 20; i++ {
+		err = ssrItems.SetValue(ctx, fmt.Sprintf("k-rej-%d", i), []byte("c"), time.Minute)
+		require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+	}
+	assert.Equal(t, sweepsBefore, regItems.localKV.sweepCount, "repeated rejected admissions while no entry can be expired must not rescan the store")
 
 	// Overwriting an existing key stays within MaxItems.
 	require.NoError(t, ssrItems.SetValue(ctx, "k1", []byte("a2"), time.Minute))
@@ -490,7 +494,25 @@ func TestSharedStateRegistry_LocalKV_MemoryAdmissionBounds(t *testing.T) {
 	require.NoError(t, ssrItems.DeleteValue(ctx, "k2"))
 	require.NoError(t, ssrItems.SetValue(ctx, "k3", []byte("c"), time.Minute))
 
-	// Advancing clock past TTL lets k4 sweep expired entries and succeed.
+	// Extend both live keys past t0+1m (so conservative nextExpiry is t0+1m while
+	// true minimum expiry is t0+2m): at t0+70s, at most ONE sweep recomputes
+	// nextExpiry, and subsequent rejected admissions perform zero rescans.
+	now = now.Add(30 * time.Second)
+	okT1, err := ssrItems.TouchValue(ctx, "k1", 90*time.Second)
+	require.NoError(t, err)
+	require.True(t, okT1)
+	okT3, err := ssrItems.TouchValue(ctx, "k3", 90*time.Second)
+	require.NoError(t, err)
+	require.True(t, okT3)
+	now = now.Add(40 * time.Second) // t0+70s: past old nextExpiry (t0+60s), before real expiry (t0+120s)
+	sweepsAtExtend := regItems.localKV.sweepCount
+	for i := 0; i < 20; i++ {
+		err = ssrItems.SetValue(ctx, fmt.Sprintf("k-still-full-%d", i), []byte("x"), time.Minute)
+		require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+	}
+	assert.LessOrEqual(t, regItems.localKV.sweepCount-sweepsAtExtend, uint64(1), "at most one sweep should recompute nextExpiry when store stays full")
+
+	// Advancing clock past real TTL lets k4 sweep expired entries and succeed.
 	now = now.Add(2 * time.Minute)
 	require.NoError(t, ssrItems.SetValue(ctx, "k4", []byte("d"), time.Minute))
 

@@ -190,6 +190,8 @@ type localEphemeralStore struct {
 	maxTotalBytes int64
 	nextToken     uint64
 	lastSweep     time.Time
+	nextExpiry    time.Time
+	sweepCount    uint64
 	now           func() time.Time
 }
 
@@ -232,16 +234,33 @@ func localKVEntryBytes(key string, val []byte) int64 {
 }
 
 func (s *localEphemeralStore) sweepExpiredLocked(now time.Time) {
+	var minExp time.Time
 	for k, e := range s.entries {
 		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
 			s.totalBytes -= localKVEntryBytes(k, e.value)
 			delete(s.entries, k)
+			continue
+		}
+		if !e.expiresAt.IsZero() && (minExp.IsZero() || e.expiresAt.Before(minExp)) {
+			minExp = e.expiresAt
 		}
 	}
 	if s.totalBytes < 0 {
 		s.totalBytes = 0
 	}
+	s.nextExpiry = minExp
 	s.lastSweep = now
+	s.sweepCount++
+}
+
+func (s *localEphemeralStore) recordExpiryLocked(exp time.Time) {
+	if !exp.IsZero() && (s.nextExpiry.IsZero() || exp.Before(s.nextExpiry)) {
+		s.nextExpiry = exp
+	}
+}
+
+func (s *localEphemeralStore) hasPotentiallyExpiredLocked(now time.Time) bool {
+	return !s.nextExpiry.IsZero() && !now.Before(s.nextExpiry)
 }
 
 func (s *localEphemeralStore) deleteEntryLocked(key string, entry localKVEntry) {
@@ -266,6 +285,9 @@ func (s *localEphemeralStore) checkAdmissionLocked(now time.Time, key string, ne
 	byteDelta := localKVEntryBytes(key, newVal) - oldBytes
 	if (s.maxItems > 0 && len(s.entries)+itemDelta > s.maxItems) ||
 		(s.maxTotalBytes > 0 && s.totalBytes+byteDelta > s.maxTotalBytes) {
+		if !s.hasPotentiallyExpiredLocked(now) {
+			return ErrSharedStateCapacityExceeded
+		}
 		s.sweepExpiredLocked(now)
 		// Recompute after sweep in case key itself was untouched while expired siblings freed room.
 		oldBytes = 0
@@ -292,6 +314,7 @@ func (s *localEphemeralStore) putEntryLocked(key string, cp []byte, exp time.Tim
 	if s.totalBytes < 0 {
 		s.totalBytes = 0
 	}
+	s.recordExpiryLocked(exp)
 }
 
 func (s *localEphemeralStore) get(key string) ([]byte, error) {
@@ -324,7 +347,7 @@ func (s *localEphemeralStore) set(key string, value []byte, ttl time.Duration) e
 		exp = now.Add(ttl)
 	}
 
-	if now.Sub(s.lastSweep) >= localKVSweepInterval && len(s.entries) > 0 {
+	if now.Sub(s.lastSweep) >= localKVSweepInterval && len(s.entries) > 0 && s.hasPotentiallyExpiredLocked(now) {
 		s.sweepExpiredLocked(now)
 	}
 	if err := s.checkAdmissionLocked(now, key, cp); err != nil {
@@ -352,6 +375,7 @@ func (s *localEphemeralStore) touch(key string, ttl time.Duration) bool {
 	}
 	entry.expiresAt = now.Add(ttl)
 	s.entries[key] = entry
+	s.recordExpiryLocked(entry.expiresAt)
 	s.mu.Unlock()
 	return true
 }

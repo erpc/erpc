@@ -2956,11 +2956,35 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 		// eRPC-managed virtual EVM filters: backed by SharedStateRegistry,
 		// CacheHead, and stateless eth_getLogs / eth_getBlockByNumber reads
-		// for both HTTP and WebSocket transports.
+		// for both HTTP and WebSocket transports. Honor any configured network
+		// failsafe timeout matched to the outer filter method without applying
+		// retry or hedge to the stateful filter mutation.
 		if n.virtualFiltersEnabled() {
 			if filterMethod := canonicalVirtualFilterMethod(method); filterMethod != "" {
-				resp, err := n.forwardVirtualFilter(ctx, req, filterMethod)
+				vfCtx := ctx
+				var vfCancel context.CancelFunc
+				var vfStart time.Time
+				if fe := n.getFailsafeExecutor(ctx, req); fe != nil && fe.HasTimeout() {
+					if td := fe.Timeout()(ctx, req); td != nil {
+						vfStart = time.Now()
+						vfCtx, vfCancel = context.WithTimeoutCause(ctx, *td, common.ErrDynamicTimeoutExceeded)
+						defer vfCancel()
+					}
+				}
+				resp, err := n.forwardVirtualFilter(vfCtx, req, filterMethod)
 				if err != nil {
+					if vfCancel != nil && ctx.Err() == nil && errors.Is(context.Cause(vfCtx), common.ErrDynamicTimeoutExceeded) {
+						if !common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded) {
+							telemetry.MetricNetworkTimeoutFiredTotal.WithLabelValues(
+								n.projectId,
+								req.NetworkLabel(),
+								filterMethod,
+								req.Finality(ctx).String(),
+								string(common.ScopeNetwork),
+							).Inc()
+							err = common.NewErrFailsafeTimeoutExceeded(common.ScopeNetwork, common.ErrDynamicTimeoutExceeded, &vfStart)
+						}
+					}
 					common.SetTraceSpanError(forwardSpan, err)
 				}
 				return resp, err
