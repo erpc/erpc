@@ -2435,7 +2435,10 @@ func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.
 	assert.Equal(t, `"0x2a"`, string(jrr.GetResultBytes()))
 	assert.Equal(t, int64(1), call101Calls.Load())
 
-	// Empty block receipts ([]) at Ceiling+2 returns immediately as valid non-miss data.
+	// Empty block receipts ([]) at Ceiling+2 dispatches at once without waiting
+	// in EvmAwaitCeiling or awaitBandHolder; without a verified empty-block
+	// header in ChainTracker, ResultEmptySet sweeps peers to confirm [] before
+	// returning.
 	start = time.Now()
 	resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x66"]}`)))
 	require.NoError(t, err)
@@ -2443,7 +2446,7 @@ func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.
 	jrr, err = resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "[]", jrr.GetResultString())
-	assert.Equal(t, int64(1), empty102Calls.Load())
+	assert.Equal(t, int64(len(ids)), empty102Calls.Load())
 
 	// Range query (eth_getLogs) even at Ceiling+1 still waits W in EvmAwaitCeiling and refuses future_after_wait without dispatching.
 	afterWait := func() float64 {
