@@ -712,10 +712,24 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			wantReason: "unassailable_lead",
 		},
 		{
-			name: "lead over a dissenter still unassailable with one slot left",
+			name: "lead of 1 over a dissenter with 1 slot left keeps waiting (could tie 2-2)",
 			cfg:  &config{maxParticipants: 4, agreementThreshold: 2},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), resultFrom(t, c, "0xb", 2)}
+			},
+		},
+		{
+			name: "2 data + 1 null with 1 slot left keeps waiting (4th null can tie 2-2 dispute)",
+			cfg:  &config{maxParticipants: 4, agreementThreshold: 2, disputeBehavior: common.ConsensusDisputeBehaviorReturnError, preferNonEmpty: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), emptyResultFrom(t, c, "null", 2)}
+			},
+		},
+		{
+			name: "lead of 3 over 0 with 1 slot left is strictly unassailable",
+			cfg:  &config{maxParticipants: 4, agreementThreshold: 2},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), resultFrom(t, c, "0xa", 2)}
 			},
 			wantReason: "unassailable_lead",
 		},

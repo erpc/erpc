@@ -65,6 +65,71 @@ func validResponseWithCloser(value string, closeCount *atomic.Int32) *common.Nor
 	return validResponseWithValue(value).WithBody(&trackingReadCloser{closeCount: closeCount})
 }
 
+// TestConsensus_FourParticipantsTwoDataTwoNullDisputesRegardlessOfOrder verifies
+// that a 4-participant threshold-2 round with default returnError/preferNonEmpty
+// (and preferLargerResponses=false) does NOT short-circuit on 2 data + 1 null
+// while the 4th participant is still in flight; once the 4th null lands, the
+// 2-2 tie produces ErrConsensusDispute regardless of arrival order.
+func TestConsensus_FourParticipantsTwoDataTwoNullDisputesRegardlessOfOrder(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := NewConsensusPolicyBuilder().
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+		WithPreferNonEmpty(true).
+		WithPreferLargerResponses(false).
+		WithLogger(&logger).
+		Build()
+
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["0x0000000000000000000000000000000000000000000000000000000000000001"]}`,
+	))
+	ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+	var idx atomic.Int32
+	threeDone := make(chan struct{})
+	var fastDone atomic.Int32
+
+	_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		slot := idx.Add(1)
+		ups := common.NewFakeUpstream("u-" + string(rune('a'+slot-1)))
+		switch slot {
+		case 1, 2:
+			jrpc, _ := common.NewJsonRpcResponse(1, map[string]interface{}{"hash": "0xabc"}, nil)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups)
+			if fastDone.Add(1) == 3 {
+				close(threeDone)
+			}
+			return resp, nil
+		case 3:
+			jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups)
+			if fastDone.Add(1) == 3 {
+				close(threeDone)
+			}
+			return resp, nil
+		default:
+			// Wait until the first 3 votes (2 data + 1 null) have been delivered,
+			// plus a brief window to prove unassailable_lead does NOT cancel slot 4.
+			select {
+			case <-threeDone:
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups), nil
+		}
+	})
+	require.Error(t, err, "2 data vs 2 null must dispute even when 2 data + 1 null arrive before the 4th null")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+}
+
 // TestConsensus_ContextCancelAfterExecution_DoesNotReturnLowParticipants verifies
 // the original bug fix: when the parent context is cancelled after every
 // participant has completed innerFn with a valid result, the consensus machinery

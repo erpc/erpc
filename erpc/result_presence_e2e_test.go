@@ -764,6 +764,25 @@ func TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries(t *testing.T)
 	)
 	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, rootedTimeReq, nil, transientRootedTime, 0),
 		"proven-rooted Solana getBlockTime slot must not sleep-retry after sweeping all upstreams")
+
+	// Even on an already-rooted slot (900 <= 1000), Agave's explicit
+	// indexing-in-progress verdict (-32014 BlockStatusNotAvailableYet) MUST keep
+	// retrying with catch-up delay until history finishes flushing.
+	var indexingErrMap sync.Map
+	indexingErrMap.Store(
+		common.NewFakeUpstream("sol-1"),
+		common.NewErrEndpointMissingData(
+			common.NewErrJsonRpcExceptionInternal(-32014, common.JsonRpcErrorMissingData, "Block status not available yet", nil, nil),
+			nil,
+		),
+	)
+	indexingRooted := common.NewErrUpstreamsExhausted(
+		rootedReq, &indexingErrMap, "prj", "svm:mainnet", "getBlock", 10*time.Millisecond, 1, 0, 0, 0,
+	)
+	assert.Equal(t, "missing_data", exec.shouldRetryWithReason(ctx, rootedReq, nil, indexingRooted, 0),
+		"rooted Solana slot returning -32014 BlockStatusNotAvailableYet must keep retrying")
+	assert.Equal(t, 400*time.Millisecond, exec.computeDelay(ctx, rootedReq, nil, indexingRooted, 0),
+		"rooted Solana slot returning -32014 BlockStatusNotAvailableYet must keep catch-up delay")
 }
 
 // TestResultPresence_HeldRangeNullSweepsToLogs verifies that on an above-Firm
@@ -1027,4 +1046,200 @@ func TestResultPresence_ShadowBothNullRangeQueryIdentical(t *testing.T) {
 		"both-null eth_getLogs must record empty_set -> empty_set")
 	assert.Equal(t, 0.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transDrift)-beforeDrift,
 		"both-null eth_getLogs must not record a spurious empty_set -> absent transition")
+}
+
+// TestResultPresence_DebugGetRawReceiptsEmptyArraySweepsToArchive verifies that
+// debug_getRawReceipts: [] classifies as ResultEmptySet (unproven block
+// collection), so an empty first upstream sweeps to a second archive upstream
+// returning actual raw receipts.
+func TestResultPresence_DebugGetRawReceiptsEmptyArraySweepsToArchive(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var rpc1Calls, rpc2Calls atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "debug_getRawReceipts") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "debug_getRawReceipts") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []string{"0x02f870"}})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "raw_receipts_sweep",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+			{Id: "rpc2", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("raw_receipts_sweep")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_getRawReceipts","params":["0x10"]}`))
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 must be tried first and return []")
+	assert.Equal(t, int32(1), rpc2Calls.Load(), "rpc2 must be queried after rpc1 returned unproven []")
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(jrr.GetResultBytes()), "0x02f870")
+}
+
+// TestResultPresence_RetryRetentionKeepsRankedFallbackAlive verifies that when
+// retry round 1 produces [] (ResultEmptySet) and round 2 produces null
+// (ResultAbsent), runRetry keeps the higher-ranked [] response alive and
+// un-released (matching LastValidResponse) even if the request times out during
+// the retry delay.
+func TestResultPresence_RetryRetentionKeepsRankedFallbackAlive(t *testing.T) {
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            3,
+				EmptyResultMaxAttempts: 3,
+				EmptyResultDelay:       common.Duration(120 * time.Millisecond),
+			},
+		},
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x10"]}`))
+	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	defer cancel()
+
+	var attempt atomic.Int32
+	resp, err := exec.runRetry(ctx, req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+		n := attempt.Add(1)
+		if n == 1 {
+			r1 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+			req.SetLastValidResponse(rctx, r1)
+			return r1, nil
+		}
+		r2 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
+		req.SetLastValidResponse(rctx, r2)
+		return r2, nil
+	}, &common.SlotPace{})
+
+	require.Error(t, err, "context deadline should expire during round 2 delay")
+	require.NotNil(t, resp, "runRetry must return the retained ranked fallback")
+	assert.False(t, resp.IsObjectNull(context.Background()), "retained [] fallback must NOT have been released by round 2 null")
+	assert.Same(t, resp, req.LastValidResponse(), "runRetry and LastValidResponse must agree on the ranked fallback")
+	assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(context.Background()))
+	resp.Release()
+}
+
+// TestResultPresence_ShadowSkipsSingleDispatchWriteTimeout verifies that a
+// single-dispatch Solana write method (requestAirdrop) is never replayed to
+// shadow upstreams even when the primary request times out after dispatch.
+func TestResultPresence_ShadowSkipsSingleDispatchWriteTimeout(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 990)
+	util.SetupMocksForSvmStatePoller("sol2.localhost", 1000, 990)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var primaryHits, shadowHits atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "sol1.localhost" && strings.Contains(util.SafeReadBody(r), "requestAirdrop") {
+				primaryHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		Delay(300 * time.Millisecond).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "sig1"})
+
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "sol2.localhost" && strings.Contains(util.SafeReadBody(r), "requestAirdrop") {
+				shadowHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "sig2"})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_svm_write_guard",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+			Failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "*",
+				Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(80 * time.Millisecond)},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol-shadow", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}, Shadow: &common.ShadowUpstreamConfig{Enabled: true}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_svm_write_guard")
+	require.NoError(t, err)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"requestAirdrop","params":["11111111111111111111111111111111",1000]}`))
+	_, err = prj.Forward(ctx, "svm:mainnet-beta", req)
+	require.Error(t, err)
+	assert.GreaterOrEqual(t, primaryHits.Load(), int32(1), "primary must have dispatched requestAirdrop before timing out")
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, int32(0), shadowHits.Load(), "single-dispatch write requestAirdrop must NEVER be mirrored to shadow")
 }

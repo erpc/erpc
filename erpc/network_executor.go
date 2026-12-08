@@ -393,10 +393,27 @@ func (e *networkExecutor) runRetry(
 			firstInformativeErr = err
 		}
 		if resp != nil {
-			if bestResp != nil {
-				bestResp.Release()
+			if bestResp == nil {
+				bestResp = resp
+			} else if resp != bestResp {
+				prevRank := 0
+				if !bestResp.IsObjectNull(ctx) {
+					prevRank = bestResp.ResultPresence(ctx).Rank()
+				}
+				newRank := 0
+				if !resp.IsObjectNull(ctx) {
+					newRank = resp.ResultPresence(ctx).Rank()
+				}
+				if newRank >= prevRank {
+					// Never release a response still borrowed by req.LastValidResponse.
+					if req == nil || req.LastValidResponse() != bestResp {
+						bestResp.Release()
+					}
+					bestResp = resp
+				} else if req == nil || req.LastValidResponse() != resp {
+					resp.Release()
+				}
 			}
-			bestResp = resp
 		}
 
 		d := e.computeDelay(ctx, req, resp, err, attempt)
@@ -552,7 +569,10 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 					}
 				}
 				if allMissing {
-					if !e.HasConsensus() && isFinalized {
+					indexingInProgress := req != nil && req.Network() != nil &&
+						req.Network().Architecture() == common.ArchitectureSvm &&
+						svm.IsBlockStatusNotAvailableYet(err)
+					if !e.HasConsensus() && isFinalized && !indexingInProgress {
 						return ""
 					}
 					if req != nil {
@@ -689,11 +709,14 @@ func (e *networkExecutor) computeDelay(ctx context.Context, req *common.Normaliz
 	// or an unaccepted ResultAbsent/ResultEmptySet) — wait about one block before
 	// retrying. Finalized data never takes a block-time catch-up sleep.
 	isFinalized := isConfirmedFinalized(ctx, req)
+	indexingInProgress := req != nil && req.Network() != nil &&
+		req.Network().Architecture() == common.ArchitectureSvm &&
+		svm.IsBlockStatusNotAvailableYet(err)
 	isBlockUnavailable := common.HasRetryableBlockUnavailable(err)
 	method, _ := req.Method()
 	isEmptyResult := (resp != nil && !resp.IsObjectNull(ctx) && !e.acceptsResult(ctx, method, resp)) ||
 		(err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData))
-	if !isFinalized && (isBlockUnavailable || isEmptyResult) {
+	if (!isFinalized || indexingInProgress) && (isBlockUnavailable || isEmptyResult) {
 		if e.dynamicBlockUnavailableDelay != nil {
 			if d := e.dynamicBlockUnavailableDelay(); d > 0 {
 				return d

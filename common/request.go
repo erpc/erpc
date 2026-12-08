@@ -541,26 +541,29 @@ func (r *NormalizedRequest) SetLastValidResponse(ctx context.Context, nrs *Norma
 	if nrs.IsIntegrityRejected() {
 		return false
 	}
-	prevLV := r.lastValidResponse.Load()
-	prevRank := 0
-	if prevLV != nil && !prevLV.IsObjectNull(ctx) {
-		prevRank = prevLV.ResultPresence(ctx).Rank()
-	}
 	newRank := 0
 	if !nrs.IsObjectNull(ctx) {
 		newRank = nrs.ResultPresence(ctx).Rank()
 	}
-	if newRank >= prevRank {
-		r.lastValidResponse.Store(nrs)
-		if !nrs.IsObjectNull(ctx) {
-			ups := nrs.Upstream()
-			if ups != nil {
-				r.SetLastUpstream(ups)
-			}
+	for {
+		prevLV := r.lastValidResponse.Load()
+		prevRank := 0
+		if prevLV != nil && !prevLV.IsObjectNull(ctx) {
+			prevRank = prevLV.ResultPresence(ctx).Rank()
 		}
-		return true
+		if newRank < prevRank {
+			return false
+		}
+		if r.lastValidResponse.CompareAndSwap(prevLV, nrs) {
+			if !nrs.IsObjectNull(ctx) {
+				ups := nrs.Upstream()
+				if ups != nil {
+					r.SetLastUpstream(ups)
+				}
+			}
+			return true
+		}
 	}
-	return false
 }
 
 func (r *NormalizedRequest) LastValidResponse() *NormalizedResponse {

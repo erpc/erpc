@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
@@ -19,6 +20,12 @@ import (
 // client's request path before the response is parsed and cloned, so a
 // request no shadow takes costs neither; nil when none does.
 func (p *PreparedProject) shadowTargets(method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
+	// Single-dispatch write methods (e.g. Solana requestAirdrop) must never be
+	// replayed to shadow upstreams — even on a primary timeout after dispatch —
+	// because replaying them can execute a duplicate side effect on-chain.
+	if svm.IsSingleDispatchWriteMethod(method) {
+		return nil
+	}
 	var targets []*upstream.Upstream
 	for _, ups := range shadowUpstreams {
 		allowed, err := ups.ShouldHandleMethod(method)

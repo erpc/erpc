@@ -1009,10 +1009,12 @@ var shortCircuitRules = []shortCircuitRule{
 			// Raw collected count, not deduplicated votes: a deduplicated
 			// duplicate consumed a slot and can no longer arrive.
 			remaining := a.config.maxParticipants - a.collectedResponses
-			// Without size preference, allow potential ties to short-circuit once threshold is met
-			// and the lead is unassailable by the number of remaining responses.
+			// Only short-circuit when remaining votes cannot even tie the current
+			// leader: a tie (leadOverSecond == remaining) can turn a 2-1 lead into
+			// a 2-2 dispute once the final vote lands (e.g. two data votes vs two
+			// null/empty votes under returnError).
 			leadOverSecond := best.Count - secondCount
-			return leadOverSecond >= remaining
+			return leadOverSecond > remaining
 		},
 	},
 }

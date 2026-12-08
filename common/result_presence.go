@@ -125,6 +125,7 @@ func IsRangeQueryMethod(method string) bool {
 func IsBlockCollectionMethod(method string) bool {
 	switch strings.ToLower(method) {
 	case "eth_getblockreceipts",
+		"debug_getrawreceipts",
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
 		"trace_block",
@@ -146,6 +147,7 @@ func IsBlockCollectionMethod(method string) bool {
 func IsEmptyBlockProvableMethod(method string) bool {
 	switch strings.ToLower(method) {
 	case "eth_getblockreceipts",
+		"debug_getrawreceipts",
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
 		"arbtrace_block",
