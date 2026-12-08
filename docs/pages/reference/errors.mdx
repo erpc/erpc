@@ -312,14 +312,14 @@ Entry point: <SourceLink file="common/grpc_errors.go" lines="12" />. BDS error c
 |---|---|---|---|---|
 | BDS `UNSUPPORTED_BLOCK_TAG`, `UNSUPPORTED_METHOD` | `ErrEndpointUnsupported` | −32601 | no | yes |
 | BDS `RANGE_OUTSIDE_AVAILABLE` | `ErrEndpointMissingData` | −32014 | yes | yes |
-| BDS `INVALID_PARAMETER`, `INVALID_REQUEST` | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| BDS `INVALID_PARAMETER`, `INVALID_REQUEST` | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | BDS `RATE_LIMITED` | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | BDS `TIMEOUT_ERROR` | `ErrEndpointRequestTimeout` | −32015 | yes | yes |
 | BDS `RANGE_TOO_LARGE` | `ErrEndpointRequestTooLarge` (`evm_block_range`) | −32012 | no | yes |
 | BDS `INTERNAL_ERROR` | `ErrEndpointServerSideException` | −32603 | yes | yes |
 | gRPC `Canceled` | `ErrEndpointRequestCanceled` | — | yes | yes |
 | gRPC `Unimplemented` | `ErrEndpointUnsupported` | −32601 | no | yes |
-| gRPC `InvalidArgument` | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| gRPC `InvalidArgument` | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | gRPC `ResourceExhausted` | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | gRPC `DeadlineExceeded` | `ErrEndpointRequestTimeout` | −32015 | yes | yes |
 | gRPC `Unauthenticated`, `PermissionDenied` | `ErrEndpointUnauthorized` | −32016 | no | yes |

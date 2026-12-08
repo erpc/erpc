@@ -1149,6 +1149,20 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			name:          "-32602 EIP-1898 uppercase 0X1 hex quantity stays retryable (Geth has0xPrefix compatibility)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0X1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 debug_storageRangeAt EIP-1898 object selector rejected by Geth v1.12 stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"},0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash",
+			wantRetryable: true,
+		},
+		{
 			name:          "-32602 eth_getLogs nested safe block bounds stay retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe"}],"id":1}`,
 			code:          -32602,

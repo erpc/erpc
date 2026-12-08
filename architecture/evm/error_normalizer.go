@@ -1370,29 +1370,6 @@ func getVendorSpecificErrorIfAny(
 	return vn.GetVendorSpecificErrorIfAny(req, rp, jr, details)
 }
 
-// blockSelectorParamIndex returns the positional JSON-RPC parameter index that
-// carries a block number, block tag, or EIP-1898 object selector.
-func blockSelectorParamIndex(method string) (int, bool) {
-	if idx, ok := stateSelectorIndex(method); ok {
-		return idx, true
-	}
-	switch method {
-	case "eth_getBlockByNumber",
-		"eth_getBlockReceipts",
-		"eth_getBlockTransactionCountByNumber",
-		"eth_getUncleCountByBlockNumber",
-		"eth_getUncleByBlockNumberAndIndex",
-		"eth_getTransactionByBlockNumberAndIndex",
-		"eth_getHeaderByNumber",
-		"debug_traceBlockByNumber",
-		"trace_block":
-		return 0, true
-	case "eth_feeHistory":
-		return 1, true
-	}
-	return 0, false
-}
-
 // parseInvalidArgumentIndex extracts N from lowercased "invalid argument N: ..."
 // messages produced by Geth/Erigon/Reth-style JSON-RPC decoders.
 func parseInvalidArgumentIndex(ml string) (int, bool) {
@@ -1430,10 +1407,10 @@ func isValidHexString(s string) bool {
 }
 
 // isValidHexQuantity reports whether s is a valid Ethereum JSON-RPC QUANTITY
-// (matching Geth hexutil.DecodeUint64: lowercase "0x", "0x0" or no leading zero
-// in multi-digit hex, at most 16 hex digits).
+// (matching Geth hexutil.DecodeUint64: "0x" or "0X" prefix, "0x0"/"0X0" or no
+// leading zero in multi-digit hex, at most 16 hex digits).
 func isValidHexQuantity(s string) bool {
-	if len(s) < 3 || s[0] != '0' || s[1] != 'x' {
+	if len(s) < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
 		return false
 	}
 	digits := s[2:]
@@ -1560,64 +1537,93 @@ func isValidFilterWithCompatTag(m map[string]interface{}) bool {
 	return true
 }
 
+// isCompatSelectorParam classifies a single JSON-RPC parameter value as a
+// compatibility-sensitive block selector: a valid EIP-1898 object selector,
+// a "finalized"/"safe"/"pending" block tag, or a filter object carrying valid
+// compatibility-sensitive fromBlock/toBlock tags.
+func isCompatSelectorParam(v interface{}) (isObjectSelector bool, isCompatTag bool) {
+	switch x := v.(type) {
+	case map[string]interface{}:
+		if isValidEip1898SelectorObject(x) {
+			return true, false
+		}
+		if isValidFilterWithCompatTag(x) {
+			return false, true
+		}
+	case string:
+		if isCompatBlockTag(x) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // isBlockSelectorCompatibilityRejection reports whether an invalid-argument
 // JSON-RPC error rejected a valid compatibility-sensitive block selector
 // (an EIP-1898 object selector or a "finalized"/"safe"/"pending" block tag,
-// including nested fromBlock/toBlock bounds on filter objects) rather than a
-// genuinely malformed client parameter.
+// including nested fromBlock/toBlock bounds on filter objects) on any method
+// rather than a genuinely malformed client parameter.
 func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml string) bool {
 	if req == nil {
-		return strings.Contains(ml, "cannot unmarshal object into")
+		return strings.Contains(ml, "cannot unmarshal object into") ||
+			strings.Contains(ml, "cannot unmarshal non-string into")
 	}
 	jrq, err := req.JsonRpcRequest(context.Background())
 	if err != nil || jrq == nil {
-		return strings.Contains(ml, "cannot unmarshal object into")
+		return strings.Contains(ml, "cannot unmarshal object into") ||
+			strings.Contains(ml, "cannot unmarshal non-string into")
 	}
 
-	jrq.RLock()
-	method := jrq.Method
-	selIdx, hasSel := blockSelectorParamIndex(method)
-	isObjectSelector := false
-	isCompatTag := false
-	if hasSel && len(jrq.Params) > selIdx {
-		switch v := jrq.Params[selIdx].(type) {
-		case map[string]interface{}:
-			isObjectSelector = isValidEip1898SelectorObject(v)
-		case string:
-			isCompatTag = isCompatBlockTag(v)
+	// When the upstream explicitly names the rejected parameter index
+	// ("invalid argument N: ..."), inspect jrq.Params[N] directly for ANY method
+	// (covering debug_storageRangeAt, eth_getLogs, custom L2 methods, etc. without
+	// a hardcoded method allowlist), while rejecting errors pointing at unrelated
+	// arguments (e.g. malformed address at arg 0 when arg 1 happens to be "safe").
+	if argIdx, hasArgIdx := parseInvalidArgumentIndex(ml); hasArgIdx {
+		jrq.RLock()
+		var param interface{}
+		inBounds := argIdx >= 0 && argIdx < len(jrq.Params)
+		if inBounds {
+			param = jrq.Params[argIdx]
 		}
-	} else if (method == "eth_getLogs" || method == "eth_newFilter" || method == "trace_filter") && len(jrq.Params) > 0 {
-		if m, ok := jrq.Params[0].(map[string]interface{}); ok && isValidFilterWithCompatTag(m) {
-			selIdx, hasSel, isCompatTag = 0, true, true
+		jrq.RUnlock()
+		if !inBounds {
+			return false
+		}
+		isObj, isTag := isCompatSelectorParam(param)
+		return isObj || isTag
+	}
+
+	// Without a positional index in the message, check whether any parameter carries
+	// a compatibility-sensitive selector and the message refers to object/block parsing.
+	jrq.RLock()
+	anyObjectSelector := false
+	anyCompatTag := false
+	for _, p := range jrq.Params {
+		isObj, isTag := isCompatSelectorParam(p)
+		if isObj {
+			anyObjectSelector = true
+		}
+		if isTag {
+			anyCompatTag = true
 		}
 	}
 	jrq.RUnlock()
 
-	if !hasSel {
-		return false
-	}
-	if !isCompatTag {
-		if tag := RequestBlockTag(context.Background(), req); tag == "finalized" || tag == "safe" || tag == "pending" {
-			isCompatTag = true
+	if !anyCompatTag {
+		if tag := RequestBlockTag(context.Background(), req); isCompatBlockTag(tag) {
+			anyCompatTag = true
 		}
 	}
-	if !isObjectSelector && !isCompatTag {
+	if !anyObjectSelector && !anyCompatTag {
 		return false
 	}
 
-	// When the upstream explicitly names the rejected parameter index
-	// ("invalid argument N: ..."), accept ANY decoder wording on selIdx
-	// (including older Geth "hex string without 0x prefix" for EIP-1898 objects)
-	// and reject errors pointing at any other argument (e.g. malformed address
-	// at arg 0 when arg 1 happens to be "safe").
-	if argIdx, hasArgIdx := parseInvalidArgumentIndex(ml); hasArgIdx {
-		return argIdx == selIdx
-	}
-
-	if isObjectSelector && strings.Contains(ml, "cannot unmarshal object into") {
+	if anyObjectSelector && (strings.Contains(ml, "cannot unmarshal object into") ||
+		strings.Contains(ml, "cannot unmarshal non-string into")) {
 		return true
 	}
-	if isCompatTag && (strings.Contains(ml, "unknown block") ||
+	if anyCompatTag && (strings.Contains(ml, "unknown block") ||
 		strings.Contains(ml, "invalid block") ||
 		strings.Contains(ml, "unsupported block") ||
 		strings.Contains(ml, "block tag") ||

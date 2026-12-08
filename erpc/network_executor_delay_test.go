@@ -537,4 +537,50 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		assert.Equal(t, int64(1), legacyCalls.Load())
 		assert.Equal(t, int64(1), modernCalls.Load())
 	})
+
+	t.Run("debug_storageRangeAt with EIP-1898 object selector fails over from Geth v1.12 to v1.13+", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var v112Calls, v113Calls atomic.Int64
+		v112Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_storageRangeAt" {
+				v112Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash"}
+			}
+			return "0x0", nil
+		})
+		v113Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_storageRangeAt" {
+				v113Calls.Add(1)
+				return map[string]any{"storage": map[string]any{}, "nextKey": nil}, nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-geth-v112", Type: common.UpstreamTypeEvm, Endpoint: v112Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-geth-v113", Type: common.UpstreamTypeEvm, Endpoint: v113Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"debug_storageRangeAt","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"},0,"0x0000000000000000000000000000000000000001","0x00",10]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "debug_storageRangeAt with EIP-1898 object selector must fail over from Geth v1.12")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, jrr.GetResultString(), `"storage"`)
+		assert.Equal(t, int64(1), v112Calls.Load())
+		assert.Equal(t, int64(1), v113Calls.Load())
+	})
 }
