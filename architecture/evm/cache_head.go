@@ -32,7 +32,6 @@ import (
 // and the tracker's fork choice, as any vote; a clamp only lowers what a
 // read takes. A cache that falls behind stops counting by itself.
 type CacheHead struct {
-	cache     *EvmJsonRpcCache
 	networkId string
 	blockTime func() time.Duration
 	policy    *data.CachePolicy
@@ -60,7 +59,7 @@ func (c *EvmJsonRpcCache) CacheHead(networkId string, blockTime func() time.Dura
 		if !ok || policy.ResolveTTL(0, defaultRealtimeColdStartTTL) <= 0 {
 			continue
 		}
-		return &CacheHead{cache: c, networkId: networkId, blockTime: blockTime, policy: policy, reporter: reporter}
+		return &CacheHead{networkId: networkId, blockTime: blockTime, policy: policy, reporter: reporter}
 	}
 	return nil
 }
@@ -69,29 +68,6 @@ func (c *EvmJsonRpcCache) CacheHead(networkId string, blockTime func() time.Dura
 // an upstream whose endpoint names it is the cache's own upstream.
 func (a *CacheHead) Server() string {
 	return a.reporter.CacheServer(a.networkId)
-}
-
-// ConnectorId returns the ID of the head-aware cache connector backing a, or
-// "" when unset. Nil-safe.
-func (a *CacheHead) ConnectorId() string {
-	if a == nil || a.policy == nil || a.policy.GetConnector() == nil {
-		return ""
-	}
-	return a.policy.GetConnector().Id()
-}
-
-// GetFromConnector performs a cache-only lookup against the specific connector
-// backing this CacheHead, honoring skip-cache-read directives and cache
-// policies without consulting peer connectors or upstreams.
-func (a *CacheHead) GetFromConnector(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-	if a == nil || a.cache == nil {
-		return nil, nil
-	}
-	connId := a.ConnectorId()
-	if connId == "" {
-		return nil, nil
-	}
-	return a.cache.get(ctx, req, connId)
 }
 
 // fresh is the cache's head while the policy's age guard would serve it.

@@ -535,3 +535,90 @@ func TestSharedStateRegistry_UnsupportedBackendRejectsAtomicKV(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnsupportedAtomicKV)
 	assert.False(t, deleted)
 }
+
+// TestSharedStateRegistry_LocalKV_ExpiryCheckedAfterMutexAcquire verifies that
+// compareAndSet, compareAndDelete, and touch sample the clock AFTER acquiring
+// s.mu so a caller blocked on s.mu across a lease or record expiry cannot pass
+// a stale timestamp through the fence or revive an expired entry.
+func TestSharedStateRegistry_LocalKV_ExpiryCheckedAfterMutexAcquire(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var clockMu sync.Mutex
+	s := newLocalEphemeralStore()
+	s.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctx := context.Background()
+	require.NoError(t, s.set("k-cas", []byte("v1"), 10*time.Second))
+	lkCAS, err := s.lock(ctx, "k-cas", 50*time.Millisecond, time.Second)
+	require.NoError(t, err)
+
+	require.NoError(t, s.set("k-cad", []byte("v1"), 10*time.Second))
+	lkCAD, err := s.lock(ctx, "k-cad", 50*time.Millisecond, time.Second)
+	require.NoError(t, err)
+
+	require.NoError(t, s.set("k-touch", []byte("v1"), 50*time.Millisecond))
+
+	// Hold s.mu before launching all three mutations so they enter their
+	// functions before the deadline, then cross the deadline while blocked on s.mu.
+	s.mu.Lock()
+	type casRes struct {
+		ok  bool
+		err error
+	}
+	casCh := make(chan casRes, 1)
+	cadCh := make(chan casRes, 1)
+	touchCh := make(chan bool, 1)
+	started := make(chan struct{}, 3)
+
+	go func() {
+		started <- struct{}{}
+		ok, cerr := s.compareAndSet("k-cas", []byte("v1"), []byte("v2"), 10*time.Second, lkCAS)
+		casCh <- casRes{ok: ok, err: cerr}
+	}()
+	go func() {
+		started <- struct{}{}
+		ok, cerr := s.compareAndDelete("k-cad", []byte("v1"), lkCAD)
+		cadCh <- casRes{ok: ok, err: cerr}
+	}()
+	go func() {
+		started <- struct{}{}
+		touchCh <- s.touch("k-touch", 10*time.Second)
+	}()
+
+	for i := 0; i < 3; i++ {
+		<-started
+	}
+	// Give goroutines a moment to block on s.mu.Lock(), then advance clock past expiry.
+	time.Sleep(15 * time.Millisecond)
+	advance(100 * time.Millisecond)
+	s.mu.Unlock()
+
+	rCAS := <-casCh
+	assert.ErrorIs(t, rCAS.err, ErrLockFenceLost, "CAS blocked across lease expiry must fail with ErrLockFenceLost")
+	assert.False(t, rCAS.ok)
+
+	rCAD := <-cadCh
+	assert.ErrorIs(t, rCAD.err, ErrLockFenceLost, "CAD blocked across lease expiry must fail with ErrLockFenceLost")
+	assert.False(t, rCAD.ok)
+
+	rTouch := <-touchCh
+	assert.False(t, rTouch, "touch blocked across record expiry must not revive expired record")
+
+	// Verify k-cas and k-cad were NOT mutated and k-touch was evicted as expired.
+	gotCAS, err := s.get("k-cas")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("v1"), gotCAS)
+	gotCAD, err := s.get("k-cad")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("v1"), gotCAD)
+	_, err = s.get("k-touch")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
+}

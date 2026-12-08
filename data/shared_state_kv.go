@@ -295,8 +295,8 @@ func (s *localEphemeralStore) putEntryLocked(key string, cp []byte, exp time.Tim
 }
 
 func (s *localEphemeralStore) get(key string) ([]byte, error) {
-	now := s.now()
 	s.mu.Lock()
+	now := s.now()
 	entry, ok := s.entries[key]
 	if !ok {
 		s.mu.Unlock()
@@ -314,15 +314,15 @@ func (s *localEphemeralStore) get(key string) ([]byte, error) {
 }
 
 func (s *localEphemeralStore) set(key string, value []byte, ttl time.Duration) error {
-	now := s.now()
 	cp := make([]byte, len(value))
 	copy(cp, value)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
 	var exp time.Time
 	if ttl > 0 {
 		exp = now.Add(ttl)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if now.Sub(s.lastSweep) >= localKVSweepInterval && len(s.entries) > 0 {
 		s.sweepExpiredLocked(now)
@@ -338,8 +338,8 @@ func (s *localEphemeralStore) touch(key string, ttl time.Duration) bool {
 	if ttl <= 0 {
 		return false
 	}
-	now := s.now()
 	s.mu.Lock()
+	now := s.now()
 	entry, ok := s.entries[key]
 	if !ok {
 		s.mu.Unlock()
@@ -362,16 +362,16 @@ func (s *localEphemeralStore) compareAndSet(
 	ttl time.Duration,
 	lock DistributedLock,
 ) (bool, error) {
-	now := s.now()
 	cp := make([]byte, len(newValue))
 	copy(cp, newValue)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
 	var exp time.Time
 	if ttl > 0 {
 		exp = now.Add(ttl)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	entry, ok := s.entries[key]
 	if ok && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) && bytes.Equal(entry.value, newValue) {
@@ -410,9 +410,9 @@ func (s *localEphemeralStore) compareAndDelete(
 	expectedOld []byte,
 	lock DistributedLock,
 ) (bool, error) {
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 
 	if lock != nil && !lock.IsNil() {
 		ll, ok := lock.(*localKeyLock)
