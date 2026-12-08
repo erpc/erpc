@@ -11,12 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// blockNumberLagAbove must exclude a lagging upstream at EVERY eval-scope grain,
-// not just the network (wildcard) grain. With per-finality tracking on, requests
-// recorded at a concrete (method, finality) register that specific bucket in the
-// (ups,method) dedup index; lag is a per-upstream value, but the optimized
-// lag-write only touched indexed keys — leaving the {method, All} rollup that
-// network/network-method slots read starved, so the predicate silently no-oped.
+// blockNumberLagAbove must exclude a lagging upstream at EVERY eval-scope grain
+// and finality, not just the network (wildcard) grain. Lag is a per-upstream
+// value, but with per-finality tracking on the tracker writes it only to the
+// {*, All} bucket and the buckets the (ups,method) dedup index holds; a slot
+// that reads another bucket ({*, realtime} under network-finality) saw lag 0
+// and the predicate silently no-oped.
 func TestSelectionPolicy_HeadLagExclusion_AllScopes(t *testing.T) {
 	const eval = `(upstreams, ctx) => upstreams.excludeIf(blockNumberLagAbove(16))`
 
@@ -24,10 +24,14 @@ func TestSelectionPolicy_HeadLagExclusion_AllScopes(t *testing.T) {
 		name     string
 		scope    common.EvalScope
 		tickMeth string // method to tick/read the slot at
+		tickFin  string // finality to tick/read the slot at
 	}{
-		{"network", common.EvalScopeNetwork, "*"},
-		{"network-method", common.EvalScopeNetworkMethod, "eth_getLogs"},
-		{"network-method-finality", common.EvalScopeNetworkMethodFinality, "eth_getLogs"},
+		{"network", common.EvalScopeNetwork, "*", "*"},
+		{"network-method", common.EvalScopeNetworkMethod, "eth_getLogs", "*"},
+		{"network-finality/realtime", common.EvalScopeNetworkFinality, "*", "realtime"},
+		{"network-finality/unfinalized", common.EvalScopeNetworkFinality, "*", "unfinalized"},
+		{"network-method-finality/realtime", common.EvalScopeNetworkMethodFinality, "eth_getLogs", "realtime"},
+		{"network-method-finality/unfinalized", common.EvalScopeNetworkMethodFinality, "eth_getLogs", "unfinalized"},
 	}
 
 	for _, sc := range scopes {
@@ -62,9 +66,9 @@ func TestSelectionPolicy_HeadLagExclusion_AllScopes(t *testing.T) {
 			tracker.SetLatestBlockNumber(ups[2], 1000, 0)
 			tracker.SetLatestBlockNumber(ups[0], 100, 0)
 
-			_ = engine.GetOrdered("evm:1", sc.tickMeth, "*") // lazy-create the per-grain slot
-			policy.TickForTest(engine, "evm:1", sc.tickMeth)
-			ordered := ids(engine.GetOrdered("evm:1", sc.tickMeth, "*"))
+			_ = engine.GetOrdered("evm:1", sc.tickMeth, sc.tickFin) // lazy-create the per-grain slot
+			policy.TickForTestAtScope(engine, "evm:1", sc.tickMeth, sc.tickFin)
+			ordered := ids(engine.GetOrdered("evm:1", sc.tickMeth, sc.tickFin))
 
 			require.NotContains(t, ordered, "rpc1",
 				"rpc1 (lag 900) must be excluded by blockNumberLagAbove(16) at %s grain (got %v)", sc.name, ordered)

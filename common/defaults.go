@@ -1038,22 +1038,54 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 	if c.ClusterKey == "" {
 		c.ClusterKey = defClusterKey
 	}
-	if err := c.Connector.SetDefaults(connectorScopeSharedState); err != nil {
-		return err
-	}
 	if c.FallbackTimeout == 0 {
-		// Default timeout for Redis operations (get/set/publish)
+		// Default timeout for Redis operations (lock/get/set/publish)
 		// Allow sufficient time for network latency to cloud Redis while still failing fast
 		c.FallbackTimeout = Duration(3 * time.Second)
 	}
-	if c.LockTtl == 0 {
-		// Lock TTL should be long enough to complete remote operations
-		// Provides 1s buffer beyond FallbackTimeout for get+set operations
-		c.LockTtl = Duration(4 * time.Second)
+	// Each remote call of a counter waits up to fallbackTimeout. The drivers' own
+	// get/set defaults (1s get) cut a slow backend's reconcile read short, and the
+	// push then wrote blind, so unset ones take fallbackTimeout here.
+	conn := c.Connector
+	switch conn.Driver {
+	case DriverRedis:
+		if conn.Redis == nil {
+			conn.Redis = &RedisConnectorConfig{}
+		}
+	case DriverPostgreSQL:
+		if conn.PostgreSQL == nil {
+			conn.PostgreSQL = &PostgreSQLConnectorConfig{}
+		}
+	case DriverDynamoDB:
+		if conn.DynamoDB == nil {
+			conn.DynamoDB = &DynamoDBConnectorConfig{}
+		}
 	}
-	// Foreground best-effort budgets
+	var timeouts []*Duration
+	if r := conn.Redis; r != nil {
+		timeouts = append(timeouts, &r.GetTimeout, &r.SetTimeout)
+	}
+	if p := conn.PostgreSQL; p != nil {
+		timeouts = append(timeouts, &p.GetTimeout, &p.SetTimeout)
+	}
+	if d := conn.DynamoDB; d != nil {
+		timeouts = append(timeouts, &d.GetTimeout, &d.SetTimeout)
+	}
+	for _, t := range timeouts {
+		if *t == 0 {
+			*t = c.FallbackTimeout
+		}
+	}
+	if err := conn.SetDefaults(connectorScopeSharedState); err != nil {
+		return err
+	}
+	if c.LockTtl == 0 {
+		// The lock covers the reconcile read and write, each up to fallbackTimeout,
+		// plus a 1s margin
+		c.LockTtl = 2*c.FallbackTimeout + Duration(time.Second)
+	}
 	if c.LockMaxWait == 0 {
-		// How long the foreground waits to acquire the lock before proceeding locally
+		// Below the default lockRetryInterval (500ms): a held lock gets one try
 		c.LockMaxWait = Duration(100 * time.Millisecond)
 	}
 	if c.UpdateMaxWait == 0 {
@@ -1896,6 +1928,9 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		if u.Evm.TraceFilterAutoSplittingRangeThreshold == 0 && defaults.Evm.TraceFilterAutoSplittingRangeThreshold != 0 {
 			u.Evm.TraceFilterAutoSplittingRangeThreshold = defaults.Evm.TraceFilterAutoSplittingRangeThreshold
 		}
+		if u.Evm.CallGasCap == 0 {
+			u.Evm.CallGasCap = defaults.Evm.CallGasCap
+		}
 	}
 	// Mirrors the evm branch above: upstreamDefaults.svm is a template, so an
 	// upstream that omits its own `svm` block inherits the whole thing (copied,
@@ -2130,6 +2165,9 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	if e.TraceFilterAutoSplittingRangeThreshold == 0 && defaults != nil {
 		e.TraceFilterAutoSplittingRangeThreshold = defaults.TraceFilterAutoSplittingRangeThreshold
 	}
+	if e.CallGasCap == 0 && defaults != nil {
+		e.CallGasCap = defaults.CallGasCap
+	}
 	if e.SubscriptionSource == "" && defaults != nil {
 		e.SubscriptionSource = defaults.SubscriptionSource
 	}
@@ -2351,6 +2389,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			}
 			if n.Evm.GetLogsMaxAllowedRange == 0 && defaults.Evm.GetLogsMaxAllowedRange != 0 {
 				n.Evm.GetLogsMaxAllowedRange = defaults.Evm.GetLogsMaxAllowedRange
+			}
+			if n.Evm.CallGasCap == 0 {
+				n.Evm.CallGasCap = defaults.Evm.CallGasCap
+			}
+			if n.Evm.CallGasCapQuorum == 0 {
+				n.Evm.CallGasCapQuorum = defaults.Evm.CallGasCapQuorum
 			}
 			if n.Evm.GetLogsSplitConcurrency == 0 && defaults.Evm.GetLogsSplitConcurrency != 0 {
 				n.Evm.GetLogsSplitConcurrency = defaults.Evm.GetLogsSplitConcurrency
@@ -2616,7 +2660,8 @@ func DefaultEmptyResultAccept() []string {
 // Note: eth_getBlockByHash is intentionally excluded because subgraph-based
 // upstreams commonly return empty for this method, which is expected behavior.
 // Note: eth_getTransactionReceipt is excluded as a quick remedy. Ideally we'd
-// only allow null for pending txs.
+// only allow null for pending txs. Where integrity enables the null tx lookup
+// (spec §6.4), eth_getTransactionByHash's null is no error either.
 // Note: eth_getBlockReceipts is excluded for the same reason as
 // eth_getTransactionReceipt — an empty array is the legitimate response for
 // blocks with zero transactions and should not be retried as missing data.

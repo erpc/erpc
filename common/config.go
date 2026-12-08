@@ -316,14 +316,14 @@ type SharedStateConfig struct {
 	ClusterKey string `yaml:"clusterKey,omitempty" json:"clusterKey"`
 	// Connector contains the storage driver configuration (redis, postgresql, dynamodb, memory)
 	Connector *ConnectorConfig `yaml:"connector,omitempty" json:"connector"`
-	// FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+	// FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
 	// It is a seconds-scale network timeout and NOT a foreground latency budget.
 	FallbackTimeout Duration `yaml:"fallbackTimeout,omitempty" json:"fallbackTimeout" tstype:"Duration"`
 	// LockTtl is the expiration for the distributed lock key in the backing store.
 	// Should comfortably exceed the expected duration of remote writes.
 	LockTtl Duration `yaml:"lockTtl,omitempty" json:"lockTtl" tstype:"Duration"`
-	// LockMaxWait caps how long the foreground path will wait to acquire the lock
-	// before proceeding locally and deferring the remote write to background.
+	// LockMaxWait caps how long a background counter push waits for a lock another
+	// instance holds (retrying every lockRetryInterval) before it relies on its publish.
 	LockMaxWait Duration `yaml:"lockMaxWait,omitempty" json:"lockMaxWait" tstype:"Duration"`
 	// UpdateMaxWait caps how long the foreground path will spend computing a new value
 	// (e.g., polling latest block) before returning the current local value.
@@ -1003,7 +1003,8 @@ type UpstreamConfig struct {
 	// CreditAllowance is the prepaid credit allowance of the vendor account
 	// this upstream bills to. When set and the vendor reports account usage
 	// (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-	// credits used this billing period over the pro-rata allowance so far.
+	// credits used this billing period over the allowance pro-rated to when
+	// the vendor's count is complete (common.CreditUsage.CountedThrough).
 	CreditAllowance *CreditAllowanceConfig `yaml:"creditAllowance,omitempty" json:"creditAllowance,omitempty"`
 	Shadow          *ShadowUpstreamConfig  `yaml:"shadow,omitempty" json:"shadow"`
 
@@ -1504,6 +1505,11 @@ type EvmUpstreamConfig struct {
 	// Multicall3 aggregate3 eth_call, so a vendor billed per request is billed once
 	// per pack. Nil (default) sends every eth_call alone.
 	Multicall3 *EvmMulticall3Config `yaml:"multicall3,omitempty" json:"multicall3"`
+	// CallGasCap is the most gas this upstream lets one eth_call use, in place
+	// of the cap eRPC measures. Set it for a node that refuses gas above its
+	// cap, which the probe cannot measure, or to correct a measure. 0
+	// (default) measures it.
+	CallGasCap uint64 `yaml:"callGasCap,omitempty" json:"callGasCap"`
 }
 
 // EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -3125,6 +3131,19 @@ type EvmNetworkConfig struct {
 	// TraceFilterSplitConcurrency caps in-flight sub-requests when a trace_filter
 	// or arbtrace_filter request is split. Zero falls back to 10.
 	TraceFilterSplitConcurrency int `yaml:"traceFilterSplitConcurrency,omitempty" json:"traceFilterSplitConcurrency"`
+	// CallGasCap is the most gas one eth_call may use on this network: eRPC
+	// lowers a larger gas to it, as a node lowers it to its own cap. 0
+	// (default) takes the highest cap that CallGasCapQuorum of the network's
+	// upstreams give (upstreams[].evm.callGasCap, else measured); routing
+	// sends a call to those first. A value above it is a promise fewer
+	// upstreams keep, so it fails sooner when they are down.
+	CallGasCap uint64 `yaml:"callGasCap,omitempty" json:"callGasCap"`
+	// CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+	// an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+	// DefaultServedTipQuorum (2), so one node's large cap is never promised
+	// alone. With fewer upstreams than the quorum, the cap is the one all of
+	// them give.
+	CallGasCapQuorum ServedTipQuorum `yaml:"callGasCapQuorum,omitempty" json:"callGasCapQuorum,omitempty" tstype:"number | 'majority'"`
 	// EnforceBlockAvailability controls whether the network should enforce per-upstream
 	// block availability bounds (upper/lower) for methods by default. Method-level config may override.
 	// When nil or true, enforcement is enabled.
@@ -3712,6 +3731,14 @@ type MetricsCustomizationConfig struct {
 type MetricLabelCustomizationConfig struct {
 	Subject string                    `yaml:"subject" json:"subject"`
 	Action  MetricCustomizationAction `yaml:"action" json:"action" tstype:"'keep' | 'drop'"`
+
+	// When applies the rule only to series whose value of each named label is
+	// one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+	// Values are matched exactly against the label's full value, before any
+	// rule drops it, so a key may name a dropped label. A label some series keep
+	// stays on the family; series that drop it carry it as "" and collapse
+	// together as an unconditional drop collapses them.
+	When map[string][]string `yaml:"when,omitempty" json:"when,omitempty"`
 }
 
 // TelemetryOptions maps the metrics config onto what the telemetry manager
@@ -3746,6 +3773,7 @@ func (m *MetricsConfig) TelemetryOptions() *telemetry.Options {
 			tc.Labels = append(tc.Labels, telemetry.LabelCustomization{
 				Subject: l.Subject,
 				Action:  string(l.Action),
+				When:    l.When,
 			})
 		}
 		o.Customizations = append(o.Customizations, tc)
@@ -3846,6 +3874,25 @@ func escapePartitionSegment(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// IsPartitionSegment reports whether s is one partition-key segment as
+// escapePartitionSegment writes it: no bare ':' and no dangling '\'. Connectors
+// that expand the trailing '*' of a CachePartitionKey match it against one
+// segment, so "evm:1:*" reads ref "5" but not suffix "systx" plus ref "5".
+func IsPartitionSegment(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ':':
+			return false
+		case '\\':
+			i++
+			if i == len(s) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c *NetworkConfig) NetworkId() string {

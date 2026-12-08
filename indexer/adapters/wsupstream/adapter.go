@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -77,6 +79,15 @@ type Adapter struct {
 	// intake takes every newHeads and pending-transaction push and every
 	// subscribe answer.
 	intake indexer.Intake
+	// pushes are newHeads pushes waiting for intake, in arrival order, and
+	// the socket's disconnect behind them, handed to intake off the
+	// socket's reader (drainHeads): intake may ask the upstream over this
+	// socket (a major jump's eth_chainId check, spec §5.3), whose answer
+	// only the reader delivers. draining: a goroutine drains them. Both
+	// guarded by pushesMu.
+	pushesMu sync.Mutex
+	pushes   []headEvent
+	draining bool
 
 	hooksOnce sync.Once
 
@@ -322,9 +333,7 @@ func (a *Adapter) attach() {
 				sub.clearLocked()
 			}
 			a.subsMu.Unlock()
-			if a.disconnected != nil {
-				a.disconnected()
-			}
+			a.socketClosed()
 		})
 		if a.hashAge != nil {
 			go a.watchHeads()
@@ -669,6 +678,17 @@ func (a *Adapter) countEvent(kind string, raw []byte) {
 	telemetry.CounterHandle(telemetry.MetricUpstreamSubscriptionEventBytesTotal, a.projectID, a.networkLabel, a.upstreamID, kind).Add(float64(len(raw)))
 }
 
+// maxQueuedHeads bounds the newHeads pushes waiting for intake; past it
+// the oldest goes, as a newer head supersedes it.
+const maxQueuedHeads = 64
+
+// headEvent is one entry of Adapter.pushes: a newHeads push's header, or
+// the socket's disconnect, which follows the head intake holds now.
+type headEvent struct {
+	raw        json.RawMessage
+	disconnect bool
+}
+
 func (a *Adapter) handleNewHeads(raw []byte) {
 	a.countEvent(indexer.SubTypeNewHeads, raw)
 	var outer notificationParams
@@ -678,7 +698,81 @@ func (a *Adapter) handleNewHeads(raw []byte) {
 	}
 	// Counted before intake: a source whose heads intake gates is not silent.
 	a.pushedAt.Store(time.Now().UnixNano())
-	a.intake.Header(a.upstreamID, outer.Result)
+	a.pushesMu.Lock()
+	if len(a.pushes) >= maxQueuedHeads {
+		if i := slices.IndexFunc(a.pushes, func(e headEvent) bool { return !e.disconnect }); i >= 0 {
+			a.pushes = slices.Delete(a.pushes, i, i+1)
+		}
+	}
+	a.pushes = append(a.pushes, headEvent{raw: outer.Result})
+	start := !a.draining
+	a.draining = true
+	a.pushesMu.Unlock()
+	if start {
+		go a.drainHeads()
+	}
+}
+
+// socketClosed orders the socket's disconnect after the head intake holds
+// now, if any, and drops the heads still queued: they came on the closed
+// socket, and intake would revive the source's expired vote with them
+// (spec §6.1).
+func (a *Adapter) socketClosed() {
+	a.pushesMu.Lock()
+	a.pushes = slices.DeleteFunc(a.pushes, func(e headEvent) bool { return !e.disconnect })
+	if a.disconnected == nil {
+		a.pushesMu.Unlock()
+		return
+	}
+	if a.draining {
+		if len(a.pushes) == 0 {
+			a.pushes = append(a.pushes, headEvent{disconnect: true})
+		}
+		a.pushesMu.Unlock()
+		return
+	}
+	a.pushesMu.Unlock()
+	a.disconnected()
+}
+
+// drainHeads hands the queued events to intake in arrival order until
+// none is left.
+func (a *Adapter) drainHeads() {
+	for {
+		a.pushesMu.Lock()
+		if len(a.pushes) == 0 {
+			a.draining = false
+			a.pushesMu.Unlock()
+			return
+		}
+		e := a.pushes[0]
+		a.pushes = slices.Delete(a.pushes, 0, 1)
+		a.pushesMu.Unlock()
+		a.deliver(e)
+	}
+}
+
+// deliver hands e to intake. A panic there is counted and logged, and the
+// next event still goes, as the socket's reader did for its handlers.
+func (a *Adapter) deliver(e headEvent) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
+				"ws-upstream-heads",
+				fmt.Sprintf("project:%s upstream:%s", a.projectID, a.upstreamID),
+				common.ErrorFingerprint(rec),
+			).Inc()
+			a.logger.Error().
+				Interface("panic", rec).
+				Str("stack", string(debug.Stack())).
+				Msg("unexpected panic handing a newHeads push to intake")
+		}
+	}()
+	if e.disconnect {
+		a.disconnected()
+		return
+	}
+	a.intake.Header(a.upstreamID, e.raw)
 }
 
 func (a *Adapter) handlePendingTx(sub *pendingSub, raw []byte) {

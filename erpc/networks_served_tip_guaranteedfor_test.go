@@ -6,8 +6,11 @@ import (
 	"testing"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func init() { util.ConfigureTestLogger() }
@@ -96,6 +99,23 @@ func TestGuaranteedFor_TracksTheActualLag(t *testing.T) {
 			assert.Equal(t, tc.want, servedHead(n, ctx).Latest)
 		})
 	}
+
+	// A group member leaving the ballot lowers the cap below the pinned Head:
+	// the view follows the cap, which is no regression of the view.
+	t.Run("cap drops below the pinned head", func(t *testing.T) {
+		util.SetupMocksForEvmStatePoller()
+		n, ups := setupServedTipNetworkWith(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{1000, 1000, 993}),
+			&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
+		voteChain(t, n, 1000, 1000, 1000, 1000, 1000, 993)
+		require.Equal(t, int64(1000), servedHead(n, ctx).Latest)
+		regressed := telemetry.MetricChainTrackerInvariantViolationsTotal.WithLabelValues("test", "evm:123", string(common.InvariantLatestRegressed))
+		before := testutil.ToFloat64(regressed)
+
+		ups[3].EvmStatePoller().SetSyncingState(common.EvmSyncingStateSyncing)
+		voteHead(t, n, ups[0], 1001) // a message makes the tracker read its voters
+		assert.Equal(t, int64(993), servedHead(n, ctx).Latest)
+		assert.Equal(t, before, testutil.ToFloat64(regressed), "latest_regressed counts a guarantee cap")
+	})
 }
 
 // The clamp is a group MAJORITY, not a group minimum: one frozen member is

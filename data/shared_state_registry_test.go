@@ -63,7 +63,7 @@ func TestSharedStateRegistry_UpdateCounter_Success(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -90,7 +90,7 @@ func TestSharedStateRegistry_UpdateCounter_Success(t *testing.T) {
 func TestSharedStateRegistry_UpdateCounter_LockFailure(t *testing.T) {
 	registry, connector, ctx := setupTest("my-dev")
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).
 		Return(nil, errors.New("lock acquisition failed"))
 	// Background push now publishes the current value even if lock acquisition fails.
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test", mock.Anything).Return(nil)
@@ -117,7 +117,7 @@ func TestSharedStateRegistry_UpdateCounter_GetFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(""), errors.New("get failed"))
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -146,7 +146,7 @@ func TestSharedStateRegistry_UpdateCounter_SetFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).
@@ -176,7 +176,7 @@ func TestSharedStateRegistry_UpdateCounter_PublishFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -206,7 +206,7 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 	lock.On("Unlock", mock.Anything).Return(nil)
 
 	remoteUpdatedAt := time.Now().UnixMilli() + 10_000
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(fmt.Sprintf(`{"v":15,"t":%d,"b":"test"}`, remoteUpdatedAt)), nil)
 	// Background publish is best-effort and may run multiple times.
@@ -241,7 +241,7 @@ func TestSharedStateRegistry_UpdateCounter_ConcurrentUpdates(t *testing.T) {
 
 	// Remote push is best-effort and deduped; for this test we only care about local correctness.
 	// Provide an optional Lock expectation to avoid unexpected-call panics if a background push runs.
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).
 		Return(nil, errors.New("lock acquisition failed")).Maybe()
 	// Background push also publishes best-effort for fast propagation.
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test", mock.Anything).
@@ -294,7 +294,7 @@ func TestSharedStateRegistry_GetCounterInt64_WatchFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Times(1)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)

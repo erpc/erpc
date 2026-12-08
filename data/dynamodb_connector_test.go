@@ -145,6 +145,11 @@ func TestDynamoDBConnector_ReverseIndexGet(t *testing.T) {
 	bad := ddbItem("evm:3:1", "bad-rk")
 	bad["value"] = &dynamodb.AttributeValue{N: aws.String("1")}
 	putRawItem(t, c, bad)
+	// A trailing '*' stands for the block ref only, never for a cacheKeySuffix.
+	require.NoError(t, c.Set(ctx, "evm:1:*", "receipt", []byte("unsuffixed"), nil))
+	require.NoError(t, c.Set(ctx, "evm:1:systx:*", "receipt", []byte("systx"), nil))
+	require.NoError(t, c.Set(ctx, "evm:4:systx:*", "receipt", []byte("systx-only"), nil))
+	require.NoError(t, c.Set(ctx, `evm:5:a\:b`, "receipt", []byte("escaped-ref"), nil))
 
 	cases := []struct {
 		name    string
@@ -162,6 +167,10 @@ func TestDynamoDBConnector_ReverseIndexGet(t *testing.T) {
 		{name: "empty range key rejected", pk: "evm:1:*", rk: "", errMsg: "rangeKey must be a non-empty string"},
 		{name: "wildcard range key rejected", pk: "evm:1:*", rk: "r*", errMsg: "not contain wildcards"},
 		{name: "value neither binary nor string", pk: "evm:3:*", rk: "bad-rk", errMsg: "neither binary nor string"},
+		{name: "prefix skips a cacheKeySuffix partition", pk: "evm:1:*", rk: "receipt", want: "unsuffixed"},
+		{name: "prefix reads its own cacheKeySuffix", pk: "evm:1:systx:*", rk: "receipt", want: "systx"},
+		{name: "prefix never falls back to a suffixed item", pk: "evm:4:*", rk: "receipt", missing: true},
+		{name: "prefix reads a ref with an escaped colon", pk: "evm:5:*", rk: "receipt", want: "escaped-ref"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,14 +314,14 @@ func TestDynamoDBConnector_GetSimpleValueShapes(t *testing.T) {
 func TestDynamoDBConnector_LockErrors(t *testing.T) {
 	ctx, c := newReadyDynamoConnector(t, ddbConnectorConfig(sharedDynamoEndpoint(t)))
 
-	lock, err := c.Lock(ctx, "k", time.Minute)
+	lock, err := c.Lock(ctx, "k", time.Minute, 0)
 	require.NoError(t, err)
 	assert.False(t, lock.IsNil())
 
 	t.Run("already cancelled context fails before trying", func(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err := c.Lock(cctx, "other", time.Minute)
+		_, err := c.Lock(cctx, "other", time.Minute, 0)
 		require.ErrorContains(t, err, "cancelled or timed out")
 	})
 
@@ -320,7 +329,7 @@ func TestDynamoDBConnector_LockErrors(t *testing.T) {
 		dctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, err := c.Lock(dctx, "k", time.Minute)
+		_, err := c.Lock(dctx, "k", time.Minute, time.Minute)
 		// The deadline lands either between retries or inside a PutItem
 		// attempt; both surface as a lock failure for this key, promptly.
 		require.ErrorContains(t, err, "for key 'k'")
@@ -338,7 +347,7 @@ func TestDynamoDBConnector_LockErrors(t *testing.T) {
 			logger: c.logger, writeClient: c.writeClient, table: "no_such_table_" + cfg.Table,
 			partitionKeyName: "pk", rangeKeyName: "rk", setTimeout: time.Second, lockRetryInterval: time.Millisecond,
 		}
-		_, err := broken.Lock(ctx, "k", time.Second)
+		_, err := broken.Lock(ctx, "k", time.Second, 0)
 		require.ErrorContains(t, err, "failed to acquire lock for key 'k' during attempt")
 
 		dl := &dynamoLock{connector: broken, lockKey: "k:lock"}
@@ -439,7 +448,7 @@ func TestDynamoDBConnector_InitFailures(t *testing.T) {
 		assert.ErrorContains(t, bare.Set(ctx, "pk", "rk", nil, nil), "not initialized")
 		_, err := bare.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 		assert.ErrorContains(t, err, "not initialized")
-		_, err = bare.Lock(ctx, "k", time.Second)
+		_, err = bare.Lock(ctx, "k", time.Second, 0)
 		assert.ErrorContains(t, err, "not initialized")
 		assert.ErrorContains(t, bare.Delete(ctx, "pk", "rk"), "not initialized")
 		_, _, err = bare.List(ctx, ConnectorMainIndex, 1, "")

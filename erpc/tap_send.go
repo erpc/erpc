@@ -94,12 +94,14 @@ func (d tapDelivery) done() {
 }
 
 // write writes blk, gated on snap, with fn. A block above the snapshot's
-// Head is a violation.
+// Head is a violation. blk raises the tap mark (noteTapSent) before fn
+// writes it, so a client's read after the write is judged against it.
 func (s *tapSends) write(blk indexer.Block, snap sendSnapshot, fn func(tapDelivery) error) error {
 	if !snap.headOK || blk.Number > snap.head.Number {
 		s.violate(common.InvariantSentAboveHead, blk).Uint64("head", snap.head.Number).Hex("headHash", snap.head.Hash[:]).
 			Msg("tap writes a block above its lane's Head")
 	}
+	s.nw.noteTapSent(blk.Number)
 	return fn(tapDelivery{obs: s.delivery, ready: blk.Ready})
 }
 
