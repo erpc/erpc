@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -682,49 +683,127 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 	})
 
 	t.Run("eth_getBalance with bare 32-byte block-hash selector fails over from legacy number-only Geth", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		var legacyCalls, modernCalls atomic.Int64
-		legacySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_getBalance" {
-				legacyCalls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 1: hex number > 64 bits"}
-			}
-			return "0x0", nil
-		})
-		modernSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_getBalance" {
-				modernCalls.Add(1)
-				return "0x7b", nil
-			}
-			return "0x0", nil
-		})
-
-		upCfgs := []*common.UpstreamConfig{
+		for _, tc := range []struct {
+			name      string
+			blockHash string
+			errMsg    string
+		}{
 			{
-				Id: "a-legacy-geth", Type: common.UpstreamTypeEvm, Endpoint: legacySrv.URL,
-				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+				name:      "non-zero-prefixed hash rejected as > 64 bits",
+				blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111",
+				errMsg:    "invalid argument 1: hex number > 64 bits",
 			},
 			{
-				Id: "b-modern-geth", Type: common.UpstreamTypeEvm, Endpoint: modernSrv.URL,
-				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+				name:      "zero-prefixed hash rejected as leading zero digits",
+				blockHash: "0x0000111111111111111111111111111111111111111111111111111111111111",
+				errMsg:    "invalid argument 1: hex number with leading zero digits",
 			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var legacyCalls, modernCalls atomic.Int64
+				legacySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getBalance" {
+						legacyCalls.Add(1)
+						return nil, &jsonRpcErr{Code: -32602, Message: tc.errMsg}
+					}
+					return "0x0", nil
+				})
+				modernSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getBalance" {
+						modernCalls.Add(1)
+						return "0x7b", nil
+					}
+					return "0x0", nil
+				})
+
+				upCfgs := []*common.UpstreamConfig{
+					{
+						Id: "a-legacy-geth", Type: common.UpstreamTypeEvm, Endpoint: legacySrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+					{
+						Id: "b-modern-geth", Type: common.UpstreamTypeEvm, Endpoint: modernSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+				}
+
+				network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+				req := common.NewNormalizedRequest([]byte(
+					`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","` + tc.blockHash + `"]}`))
+				req.SetNetwork(network)
+				resp, err := network.Forward(ctx, req)
+				require.NoError(t, err, "bare 32-byte block-hash selector must fail over from number-only legacy node")
+				defer resp.Release()
+
+				jrr, err := resp.JsonRpcResponse()
+				require.NoError(t, err)
+				assert.Equal(t, `"0x7b"`, jrr.GetResultString())
+				assert.Equal(t, int64(1), legacyCalls.Load())
+				assert.Equal(t, int64(1), modernCalls.Load())
+			})
 		}
+	})
 
-		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
-		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1111111111111111111111111111111111111111111111111111111111111111"]}`))
-		req.SetNetwork(network)
-		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err, "bare 32-byte block-hash selector must fail over from number-only legacy node")
-		defer resp.Release()
+	t.Run("upstream HTTP 401 and 403 with JSON-RPC -32600 Invalid Request fails over to healthy upstream", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			code   int
+			msg    string
+		}{
+			{name: "HTTP 401 with -32600 Invalid Request", status: http.StatusUnauthorized, code: -32600, msg: "Invalid Request"},
+			{name: "HTTP 403 with -32600 Invalid Request", status: http.StatusForbidden, code: -32600, msg: "Invalid Request"},
+			{name: "HTTP 401 with -32602 invalid argument", status: http.StatusUnauthorized, code: -32602, msg: "invalid argument 0: hex string has length 3, want 40 for common.Address"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-		jrr, err := resp.JsonRpcResponse()
-		require.NoError(t, err)
-		assert.Equal(t, `"0x7b"`, jrr.GetResultString())
-		assert.Equal(t, int64(1), legacyCalls.Load())
-		assert.Equal(t, int64(1), modernCalls.Load())
+				var authFailCalls, healthyCalls atomic.Int64
+				authFailSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getBalance" {
+						authFailCalls.Add(1)
+						return nil, &jsonRpcErr{HTTPStatus: tc.status, Code: tc.code, Message: tc.msg}
+					}
+					return "0x0", nil
+				})
+				healthySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getBalance" {
+						healthyCalls.Add(1)
+						return "0x99", nil
+					}
+					return "0x0", nil
+				})
+
+				upCfgs := []*common.UpstreamConfig{
+					{
+						Id: "a-bad-cred", Type: common.UpstreamTypeEvm, Endpoint: authFailSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+					{
+						Id: "b-healthy", Type: common.UpstreamTypeEvm, Endpoint: healthySrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+				}
+
+				network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+				req := common.NewNormalizedRequest([]byte(
+					`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`))
+				req.SetNetwork(network)
+				resp, err := network.Forward(ctx, req)
+				require.NoError(t, err, "HTTP 401/403 with JSON-RPC error must classify as ErrEndpointUnauthorized and fail over")
+				defer resp.Release()
+
+				jrr, err := resp.JsonRpcResponse()
+				require.NoError(t, err)
+				assert.Equal(t, `"0x99"`, jrr.GetResultString())
+				assert.Equal(t, int64(1), authFailCalls.Load())
+				assert.Equal(t, int64(1), healthyCalls.Load())
+			})
+		}
 	})
 
 	t.Run("mixed-provider 4-arg eth_estimateGas recovers when Nethermind puts arity mismatch in error data", func(t *testing.T) {

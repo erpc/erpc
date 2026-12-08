@@ -937,117 +937,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		}
 
 		//----------------------------------------------------------------
-		// "Invalid Argument / Params / Request" errors
-		//----------------------------------------------------------------
-
-		// Even though these errors have invalid argument or params, they are more about a lack of standard
-		// for certain args/params for certain methods, among different providers or clients. We will retry them.
-		//
-		// Examples:
-		isBatchValidationErr := false
-		if code == -32600 {
-			if dt, ok := err.Data.(map[string]interface{}); ok {
-				if innerMsg, ok := dt["message"].(string); ok {
-					isBatchValidationErr = strings.Contains(innerMsg, "validation errors in batch")
-				}
-			}
-		}
-		if strings.Contains(msg, "tx of type") || // Should be retried toward upstreams that support this tx type
-			strings.Contains(msg, "invalid type: map, expected BlockNumber, 'latest', or 'earliest'") { // Envio not supporting { blockNumber: XXX, blockHash: YYY } for eth_getBlockReceipts
-			return common.NewErrEndpointClientSideException(
-				common.NewErrJsonRpcExceptionInternal(
-					int(code),
-					common.JsonRpcErrorUnsupportedException,
-					err.Message,
-					nil,
-					details,
-				),
-			).WithRetryableTowardNetwork(true)
-		} else if isBatchValidationErr {
-			// Return a retryable client-side error so the caller might retry or split the batch.
-			return common.NewErrEndpointClientSideException(
-				common.NewErrJsonRpcExceptionInternal(
-					int(code),
-					common.JsonRpcErrorCallException,
-					err.Message,
-					nil,
-					details,
-				),
-			)
-		} else if !isArityMismatchMessage(ml) && (strings.Contains(msg, "param is required") ||
-			strings.Contains(msg, "Invalid Request") ||
-			strings.Contains(msg, "validation errors") ||
-			strings.Contains(msg, "invalid argument") ||
-			strings.Contains(msg, "invalid params") ||
-			strings.Contains(msg, "Bad request input parameters")) {
-
-			// Specific invalid args/params errors must be checked BEFORE the generic
-			// code == -32602 fallback below — standard JSON-RPC invalid-argument
-			// responses carry -32602/-32600, so placing the code check first shadowed
-			// this branch and retried malformed client requests across every upstream
-			// and retry/hedge cycle.
-			//
-			// Note: arity messages ("too many arguments", "missing value for required
-			// argument") are deliberately left on the generic -32602 retryable path
-			// below because optional parameter signatures evolve across client versions
-			// (e.g. Geth v1.10.26 requires arg 1 on eth_call and accepts at most 3 args,
-			// while Geth v1.15+ defaults omitted arg 1 to "latest" and accepts 4 args
-			// with blockOverrides); treating arity rejections as terminal would break
-			// mixed-signature fleets.
-			//
-			// Some older nodes reject valid EIP-1898 object block selectors
-			// ({"blockHash": ...} / {"blockNumber": ...}) or block tags ("finalized",
-			// "safe", "pending") with -32602 "invalid argument N: ..." regardless of
-			// decoder wording (e.g. Geth v1.8.27 "hex string without 0x prefix" or
-			// "cannot unmarshal object into Go value of type string"). Keep those
-			// selector-level provider-compatibility rejections explicitly retryable
-			// so another upstream in a mixed fleet answers immediately, while
-			// rejections on unrelated arguments (e.g. malformed address at arg 0
-			// alongside a "safe" tag at arg 1) stop immediately.
-			var req *common.NormalizedRequest
-			if nr != nil {
-				req = nr.Request()
-			}
-			clientErr := common.NewErrEndpointClientSideException(
-				common.NewErrJsonRpcExceptionInternal(
-					int(code),
-					common.JsonRpcErrorInvalidArgument,
-					err.Message,
-					nil,
-					details,
-				),
-			)
-			switch classifyBlockSelectorCompatibilityRejection(req, ml) {
-			case blockSelectorCompatExplicitSweep:
-				return clientErr.WithRetryableTowardNetwork(true)
-			case blockSelectorCompatDefaultRetry:
-				// The error only establishes the chosen provider's expected
-				// type (e.g. Geth v1.12 expecting common.Hash where v1.13+
-				// accepts a scalar block number or tag); keep the default
-				// generic -32602 retry verdict so configured network retry or
-				// hedge can still recover without forcing an unconfigured sweep.
-				return clientErr
-			default:
-				// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
-				// has done, and retrying another upstream would not help.
-				return clientErr.WithRetryableTowardNetwork(false)
-			}
-		} else if code == -32602 {
-			// For generic invalid args/params errors, we retry.
-			return common.NewErrEndpointClientSideException(
-				common.NewErrJsonRpcExceptionInternal(
-					int(code),
-					common.JsonRpcErrorInvalidArgument,
-					err.Message,
-					nil,
-					details,
-				),
-			)
-		}
-
-		//----------------------------------------------------------------
 		// "Unauthorized" errors
 		//----------------------------------------------------------------
+		// Checked before invalid-argument/params classification so upstream
+		// credential or gateway auth failures (e.g. HTTP 401/403 carrying a
+		// JSON-RPC -32600 "Invalid Request" or -32602 body) always classify as
+		// ErrEndpointUnauthorized and fail over to a healthy upstream.
 
 		if r.StatusCode == 401 || r.StatusCode == 403 ||
 			strings.Contains(msg, "not allowed to access") ||
@@ -1063,6 +958,103 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
+		}
+
+		//----------------------------------------------------------------
+		// "Invalid Argument / Params / Request" errors
+		//----------------------------------------------------------------
+
+		// Even though these errors have invalid argument or params, they are more about a lack of standard
+		// for certain args/params for certain methods, among different providers or clients. We will retry them.
+		//
+		// Examples:
+		if strings.Contains(msg, "tx of type") || // Should be retried toward upstreams that support this tx type
+			strings.Contains(msg, "invalid type: map, expected BlockNumber, 'latest', or 'earliest'") { // Envio not supporting { blockNumber: XXX, blockHash: YYY } for eth_getBlockReceipts
+			return common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorUnsupportedException,
+					err.Message,
+					nil,
+					details,
+				),
+			).WithRetryableTowardNetwork(true)
+		} else if code == -32600 {
+			if dt, ok := err.Data.(map[string]interface{}); ok {
+				if innerMsg, ok := dt["message"].(string); ok {
+					if strings.Contains(innerMsg, "validation errors in batch") {
+						// Return a retryable client-side error so the caller might retry or split the batch.
+						return common.NewErrEndpointClientSideException(
+							common.NewErrJsonRpcExceptionInternal(
+								int(code),
+								common.JsonRpcErrorCallException,
+								err.Message,
+								nil,
+								details,
+							),
+						)
+					}
+				}
+			}
+		} else if code == -32602 {
+			// Generic -32602 stays retryable by default so cross-client dialect
+			// differences (arity evolution, optional/unknown fields, scalar
+			// hash-vs-number selectors, vendor-specific phrasings) preserve
+			// configured network retry and hedge.
+			//
+			// We opt into immediate failover only when the request confirms a
+			// compatibility-sensitive block selector was rejected, and mark
+			// terminal (non-retryable toward network and upstream) only when
+			// HTTP status is non-5xx and the reply positively establishes
+			// malformed client input that no spec-compliant upstream can accept.
+			var req *common.NormalizedRequest
+			if nr != nil {
+				req = nr.Request()
+			}
+			clientErr := common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorInvalidArgument,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if r.StatusCode < 500 {
+				switch classifyBlockSelectorCompatibilityRejection(req, ml) {
+				case blockSelectorCompatExplicitSweep:
+					return clientErr.WithRetryableTowardNetwork(true)
+				case blockSelectorCompatDefaultRetry:
+					return clientErr
+				default:
+					if isEstablishedMalformedInvalidArg(req, ml) {
+						return clientErr.WithRetryableTowardNetwork(false)
+					}
+				}
+			}
+			return clientErr
+		} else if strings.Contains(msg, "param is required") ||
+			strings.Contains(msg, "Invalid Request") ||
+			strings.Contains(msg, "validation errors") ||
+			strings.Contains(msg, "invalid argument") ||
+			strings.Contains(msg, "invalid params") ||
+			strings.Contains(msg, "Bad request input parameters") {
+			// For non--32602/-32600 vendor codes (e.g. -32000) carrying explicit
+			// invalid-argument phrasing, keep the non-retryable verdict unless
+			// HTTP 5xx indicates a server failure.
+			clientErr := common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorInvalidArgument,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if r.StatusCode >= 500 {
+				return clientErr
+			}
+			return clientErr.WithRetryableTowardNetwork(false)
 		}
 
 		//----------------------------------------------------------------
@@ -1577,10 +1569,13 @@ func isArityMismatchMessage(ml string) bool {
 
 // isBareHashBlockNumberRejection reports whether a lowercased decoder error
 // indicates a number-only block selector rejected a 32-byte block hash (e.g.
-// Geth v1.8.27 "hex number > 64 bits"), rather than a non-selector type error
-// such as passing a 32-byte hash in an address slot ("want 40 for common.Address").
+// Geth v1.8.27 "hex number > 64 bits", or "hex number with leading zero digits"
+// when the 32-byte block hash starts with 0), rather than a non-selector type
+// error such as passing a 32-byte hash in an address slot ("want 40 for
+// common.Address").
 func isBareHashBlockNumberRejection(ml string) bool {
 	return strings.Contains(ml, "hex number > 64 bits") ||
+		strings.Contains(ml, "leading zero") ||
 		strings.Contains(ml, "blocknumber") ||
 		strings.Contains(ml, "block number") ||
 		strings.Contains(ml, "invalid number") ||
@@ -1588,6 +1583,167 @@ func isBareHashBlockNumberRejection(ml string) bool {
 		strings.Contains(ml, "unknown block") ||
 		strings.Contains(ml, "uint64") ||
 		strings.Contains(ml, "cannot unmarshal")
+}
+
+// isAllNullEip1898SelectorObject reports whether v is a JSON object containing
+// only EIP-1898 selector keys (blockHash/blockNumber/requireCanonical) where
+// every blockHash/blockNumber field present is explicitly null.
+func isAllNullEip1898SelectorObject(v interface{}) bool {
+	m, ok := v.(map[string]interface{})
+	if !ok || len(m) == 0 {
+		return false
+	}
+	hasSelectorKey := false
+	for k, val := range m {
+		switch k {
+		case "blockHash", "blockNumber":
+			hasSelectorKey = true
+			if val != nil {
+				return false
+			}
+		case "requireCanonical":
+		default:
+			return false
+		}
+	}
+	return hasSelectorKey
+}
+
+// isEstablishedMalformedInvalidArg reports whether a lowercased -32602
+// JSON-RPC error message positively establishes malformed client input that no
+// spec-compliant Ethereum upstream can accept (rather than a cross-client
+// dialect, arity, or version difference).
+//
+// Callers must run classifyBlockSelectorCompatibilityRejection first so valid
+// EIP-1898 objects, compat block tags, compat filters, bare 32-byte block
+// hashes, and scalar hash-vs-number selectors have already been classified.
+func isEstablishedMalformedInvalidArg(req *common.NormalizedRequest, ml string) bool {
+	if isArityMismatchMessage(ml) {
+		return false
+	}
+
+	// 1. Unambiguously malformed across all EVM clients regardless of method or
+	//    parameter position: malformed 20-byte address, contradictory EIP-1898 /
+	//    EIP-234 fields, invalid hex byte, empty hex, or >256-bit overflow.
+	if strings.Contains(ml, "want 40 for common.address") ||
+		strings.Contains(ml, "invalid hex address") ||
+		strings.Contains(ml, "expected 20 bytes") ||
+		strings.Contains(ml, "cannot specify both") ||
+		strings.Contains(ml, "mutually exclusive") ||
+		strings.Contains(ml, "invalid byte") ||
+		strings.Contains(ml, "empty hex string") ||
+		strings.Contains(ml, "hex number > 256 bits") {
+		return true
+	}
+
+	// Context-dependent decoder errors require inspecting the request parameters
+	// so valid block selectors, bare 32-byte hashes, or scalar quantities never
+	// lose failover. Without a parsed request, keep the default retry verdict.
+	if req == nil {
+		return false
+	}
+	jrq, err := req.JsonRpcRequest(context.Background())
+	if err != nil || jrq == nil {
+		return false
+	}
+
+	jrq.RLock()
+	paramsLen := len(jrq.Params)
+	var rejectedParam interface{}
+	argIdx, hasArgIdx := parseInvalidArgumentIndex(ml)
+	inBounds := hasArgIdx && argIdx >= 0 && argIdx < paramsLen
+	if inBounds {
+		rejectedParam = jrq.Params[argIdx]
+	}
+	var allParams []interface{}
+	if !hasArgIdx && paramsLen > 0 {
+		allParams = append([]interface{}(nil), jrq.Params...)
+	}
+	jrq.RUnlock()
+
+	// 2. Empty params array rejected as missing required param.
+	if paramsLen == 0 && (strings.Contains(ml, "param is required") ||
+		strings.Contains(ml, "missing required argument")) {
+		return true
+	}
+
+	var anyObj, anyCompatTag, anyBareHash, anyScalarQty, anyStdTag bool
+	var rejectedObj, rejectedCompatTag, rejectedBareHash, rejectedScalarQty, rejectedStdTag bool
+	var rejectedNullEip1898 bool
+	if inBounds {
+		rejectedObj, rejectedCompatTag, rejectedBareHash, rejectedScalarQty, rejectedStdTag = isCompatSelectorParam(rejectedParam)
+		rejectedNullEip1898 = isAllNullEip1898SelectorObject(rejectedParam)
+	} else if !hasArgIdx {
+		for _, p := range allParams {
+			o, t, h, q, st := isCompatSelectorParam(p)
+			anyObj = anyObj || o
+			anyCompatTag = anyCompatTag || t
+			anyBareHash = anyBareHash || h
+			anyScalarQty = anyScalarQty || q
+			anyStdTag = anyStdTag || st
+			if isAllNullEip1898SelectorObject(p) {
+				rejectedNullEip1898 = true
+			}
+		}
+	} else {
+		// Named argument index is out of bounds (e.g. omitted trailing arg);
+		// keep default retry in case another client treats the arg as optional.
+		return false
+	}
+
+	isBareHashParam := func() bool {
+		if inBounds {
+			return rejectedBareHash
+		}
+		return anyBareHash
+	}
+	isScalarQtyParam := func() bool {
+		if inBounds {
+			return rejectedScalarQty
+		}
+		return anyScalarQty
+	}
+	isSelectorOrTagParam := func() bool {
+		if inBounds {
+			return rejectedObj || rejectedCompatTag || rejectedStdTag
+		}
+		return anyObj || anyCompatTag || anyStdTag
+	}
+
+	// 3. All-null EIP-1898 selector object ({"blockHash": null, "blockNumber": null}).
+	if rejectedNullEip1898 {
+		return true
+	}
+
+	// 4. Leading-zero hex quantity (e.g. "0x00", "0x01") — never terminal for
+	//    a valid 32-byte bare hash (which legitimately starts with 0).
+	if strings.Contains(ml, "leading zero") && !isBareHashParam() {
+		return true
+	}
+
+	// 5. Missing 0x prefix — never terminal for a valid block selector or tag.
+	if (strings.Contains(ml, "hex string without 0x prefix") || strings.Contains(ml, "missing 0x prefix")) &&
+		!isSelectorOrTagParam() {
+		return true
+	}
+
+	// 6. Invalid hex syntax / odd-length byte string — never terminal for valid
+	//    block selectors/tags (or valid scalar hex quantities on odd length).
+	if strings.Contains(ml, "invalid hex") && !isSelectorOrTagParam() {
+		return true
+	}
+	if strings.Contains(ml, "hex string of odd length") && !isScalarQtyParam() && !isSelectorOrTagParam() {
+		return true
+	}
+
+	// 7. Fixed-width hash length error (want 64 for common.Hash) — never
+	//    terminal when the parameter is a valid scalar block-number quantity
+	//    (e.g. Geth v1.12 debug_storageRangeAt rejecting "0x10").
+	if strings.Contains(ml, "want 64 for common.hash") && !isScalarQtyParam() && !isSelectorOrTagParam() {
+		return true
+	}
+
+	return false
 }
 
 // isScalarBlockHashTypeRejection reports whether a lowercased decoder error

@@ -1092,17 +1092,31 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
-			name:          "-32600 Invalid Request stops sweep",
-			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
-			code:          -32600,
-			message:       "Invalid Request",
-			wantRetryable: false,
-		},
-		{
-			name:          "-32602 Bad request input parameters stops sweep",
+			name:          "-32602 Bad request input parameters stays retryable by default (does not positively establish malformed input)",
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
 			code:          -32602,
 			message:       "Bad request input parameters",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 unknown field on newer EIP param stays retryable by default",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","authorizationList":[]},"latest"],"id":1}`,
+			code:          -32602,
+			message:       `invalid argument 0: json: unknown field "authorizationList"`,
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 invalid hex byte stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0xzz"},"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: encoding/hex: invalid byte: U+007A 'z'",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 odd-length hex bytes inside tx object stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x123"},"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string of odd length",
 			wantRetryable: false,
 		},
 		{
@@ -1160,6 +1174,13 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1111111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
 			code:          -32602,
 			message:       "invalid argument 1: hex number > 64 bits",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 zero-prefixed bare 32-byte block-hash selector rejected as leading zero by legacy Geth stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x0000111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number with leading zero digits",
 			wantRetryable: true,
 		},
 		{
@@ -1300,6 +1321,67 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 		}
 		if common.IsExplicitlyRetryableTowardNetwork(err) {
 			t.Fatalf("IsExplicitlyRetryableTowardNetwork = true, want false (should not force unconfigured sweep)")
+		}
+	})
+
+	t.Run("HTTP 401 and 403 outrank JSON-RPC -32600 Invalid Request and -32602 invalid argument", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			status  int
+			code    int
+			message string
+		}{
+			{name: "401 with -32600 Invalid Request", status: 401, code: -32600, message: "Invalid Request"},
+			{name: "403 with -32600 Invalid Request", status: 403, code: -32600, message: "Invalid Request"},
+			{name: "401 with -32602 invalid argument", status: 401, code: -32602, message: "invalid argument 0: hex string has length 3, want 40 for common.Address"},
+			{name: "200 with -32600 Invalid Request and invalid api key", status: 200, code: -32600, message: "Invalid Request: invalid api key"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`))
+				nr := common.NewNormalizedResponse().WithRequest(req)
+				r := &http.Response{StatusCode: tc.status, Header: http.Header{}}
+				jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, ""))
+
+				err := ExtractJsonRpcError(r, nr, jr, nil)
+				if !common.HasErrorCode(err, common.ErrCodeEndpointUnauthorized) {
+					t.Fatalf("expected ErrEndpointUnauthorized, got %T: %v", err, err)
+				}
+				if !common.IsRetryableTowardNetwork(err) {
+					t.Fatalf("ErrEndpointUnauthorized must remain retryable toward network (err=%v)", err)
+				}
+			})
+		}
+	})
+
+	t.Run("non-batch -32600 Invalid Request on HTTP 200 preserves server-side fallback", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32600, "Invalid Request", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointServerSideException) {
+			t.Fatalf("expected ErrEndpointServerSideException for non-batch -32600, got %T: %v", err, err)
+		}
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("non-batch -32600 must remain retryable toward network (err=%v)", err)
+		}
+	})
+
+	t.Run("HTTP 5xx with -32602 invalid argument does not become terminal", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"latest"],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 502, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "invalid argument 0: hex string has length 3, want 40 for common.Address", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("HTTP 502 with -32602 must stay retryable toward network (err=%v)", err)
 		}
 	})
 }
