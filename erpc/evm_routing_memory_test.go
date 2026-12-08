@@ -115,6 +115,9 @@ func startFakeEvmServer(t *testing.T, handler func(method string, params []json.
 		calls.Add(1)
 		res, rpcErr := handler(req.Method, req.Params)
 		if rpcErr != nil {
+			if rpcErr.HTTPStatus != 0 {
+				w.WriteHeader(rpcErr.HTTPStatus)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rpcErr})
 			return
 		}
@@ -125,8 +128,10 @@ func startFakeEvmServer(t *testing.T, handler func(method string, params []json.
 }
 
 type jsonRpcErr struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	HTTPStatus int    `json:"-"`
+	Code       int    `json:"code"`
+	Message    string `json:"message"`
+	Data       any    `json:"data,omitempty"`
 }
 
 func TestEvmRoutingMemory_BlockHashAvailabilityAndRecentPreserved(t *testing.T) {
