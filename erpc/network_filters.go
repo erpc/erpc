@@ -2527,9 +2527,6 @@ func (n *Network) forwardVirtualFilterSubRequest(
 		// eth_getLogs / eth_getBlockByNumber rate-limit budgets stay isolated per
 		// caller rather than collapsing into a single shared bucket.
 		subReq.CopyHttpContextFrom(parentReq)
-		if ip := parentReq.ClientIP(); ip != "" && ip != "n/a" {
-			subReq.SetClientIP(ip)
-		}
 	}
 	if sc, ok := virtualFilterReadScopeFromContext(ctx); ok {
 		if sc.useUpstream != "" || sc.skipCacheRead {
