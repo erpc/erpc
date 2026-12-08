@@ -3565,8 +3565,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				// too, and an indexer served that loses the block's logs.
 				refusal := effectiveReq.HeadRefusal()
 				presence := common.ResultAbsent
+				isMalformedBroadcastAck := false
 				if err == nil && r != nil && !r.IsObjectNull(loopCtx) {
 					presence = r.ResultPresence(loopCtx)
+					if common.IsTxBroadcastMethod(method) && presence != common.ResultPresent {
+						isMalformedBroadcastAck = true
+					}
 				}
 				// rangeHeld applies ONLY to an actual empty array (ResultEmptySet).
 				// A holder returning JSON null (ResultAbsent) for a range query is
@@ -3710,7 +3714,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - A transaction lookup's null asks the upstreams left at once
 				//    (nullSweep, enabled by default unless RetryPending or opted out).
 				//  - Otherwise non-present results continue to the next upstream.
-				if err == nil && r != nil && !r.IsObjectNull(loopCtx) {
+				if err == nil && r != nil && !r.IsObjectNull(loopCtx) && !isMalformedBroadcastAck {
 					isNonPresent := presence != common.ResultPresent
 					acceptEmpty := !isNonPresent || finalEmpty ||
 						(!failsafeExecutor.HasConsensus() && (!refusal.AboveFirm() || !emptyAnswer) &&
@@ -3797,12 +3801,30 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 					common.SetTraceSpanError(loopSpan, err)
 				} else if r != nil {
-					bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r, false)
-					loopSpan.SetStatus(codes.Ok, "")
-					if !failsafeExecutor.acceptsResult(loopCtx, method, r) && n.cfg.Failover.Enabled() && emptyIsMiss(loopCtx) {
-						lastErr = common.NewErrEndpointMissingData(
-							fmt.Errorf("upstream responded %s", presence), u,
+					if isMalformedBroadcastAck {
+						// Do not save a malformed transaction broadcast ack (e.g.
+						// "0x0", "0x", short base58) as a successful fallback;
+						// record a content-validation error (retryable toward the
+						// network and classified as an infrastructure error in
+						// consensus) so the sweep continues to the next upstream
+						// and never falls back to a bogus tx hash.
+						effectiveReq.ClearLastValidResponseIf(r)
+						r.Release()
+						r = nil
+						lastErr = common.NewErrEndpointContentValidation(
+							fmt.Errorf("upstream responded malformed broadcast acknowledgment"), u,
 						)
+						effectiveReq.ErrorsByUpstream.Store(u, lastErr)
+						hasRetryablePeerErr.Store(true)
+						common.SetTraceSpanError(loopSpan, lastErr)
+					} else {
+						bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r, false)
+						loopSpan.SetStatus(codes.Ok, "")
+						if !failsafeExecutor.acceptsResult(loopCtx, method, r) && n.cfg.Failover.Enabled() && emptyIsMiss(loopCtx) {
+							lastErr = common.NewErrEndpointMissingData(
+								fmt.Errorf("upstream responded %s", presence), u,
+							)
+						}
 					}
 				}
 				loopSpan.End()

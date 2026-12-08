@@ -20,6 +20,12 @@ func NormalizeRangeAbsentResponse(
 	if rs == nil || rs.IsObjectNull(ctx) || rq == nil {
 		return rs, nil
 	}
+	// Preserve JSON-RPC error envelopes (e.g. configured staticResponses error
+	// rules returned with err == nil and a null result) intact.
+	jrr, err := rs.JsonRpcResponse(ctx)
+	if err != nil || jrr == nil || jrr.Error != nil {
+		return rs, nil
+	}
 	method, err := rq.Method()
 	if err != nil {
 		return rs, nil

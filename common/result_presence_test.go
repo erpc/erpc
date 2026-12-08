@@ -68,6 +68,14 @@ func TestClassifyResultBytes_Semantics(t *testing.T) {
 		{"getTransactionByHash_null", "eth_getTransactionByHash", `null`, ResultAbsent},
 		{"svm_getTransaction_null", "getTransaction", `null`, ResultAbsent},
 		{"svm_getBlock_null", "getBlock", `null`, ResultAbsent},
+
+		// Transaction broadcast methods require a protocol-valid tx hash or 64-byte base58 signature.
+		{"eth_sendRawTransaction_valid_hash", "eth_sendRawTransaction", `"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`, ResultPresent},
+		{"eth_sendRawTransaction_0x0", "eth_sendRawTransaction", `"0x0"`, ResultAbsent},
+		{"eth_sendRawTransaction_0x", "eth_sendRawTransaction", `"0x"`, ResultAbsent},
+		{"eth_sendRawTransaction_oversized_65_hex", "eth_sendRawTransaction", `"0x033469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`, ResultAbsent},
+		{"svm_sendTransaction_valid_sig", "sendTransaction", `"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"`, ResultPresent},
+		{"svm_sendTransaction_short_base58", "sendTransaction", `"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJj"`, ResultAbsent},
 	}
 
 	for _, tc := range cases {

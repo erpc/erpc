@@ -37,11 +37,14 @@ type chainHeader struct {
 	emptyTxs bool
 
 	// verified: a registered header format reproduces the hash, from this
-	// copy or another held copy of it; encodable: the chain's format
-	// encodes this copy (integrity.VerifyBlockHash). Set once by verify.
-	verifyOnce sync.Once
-	verified   atomic.Bool
-	encodable  bool
+	// copy or another held copy of it; verifiedCopy points to the exact
+	// copy whose hash recomputed so verified field checks (e.g. saysEmpty)
+	// never trust an earlier unverified copy's fields; encodable: the chain's
+	// format encodes this copy (integrity.VerifyBlockHash). Set once by verify.
+	verifyOnce   sync.Once
+	verified     atomic.Bool
+	verifiedCopy atomic.Pointer[chainHeader]
+	encodable    bool
 
 	// intakePassed: this header passed intake's header checks, so a source
 	// that sends the same hash is not validated again.
@@ -237,6 +240,7 @@ func (h *chainHeader) verify(chainID int64) {
 		format, encodable := integrity.VerifyBlockHash(chainID, h.raw)
 		h.encodable = encodable
 		if format != "" {
+			h.verifiedCopy.Store(h)
 			h.verified.Store(true)
 		}
 	})

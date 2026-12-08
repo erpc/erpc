@@ -327,6 +327,70 @@ func TestCovInteg_HasVerifiedEmptyBlock(t *testing.T) {
 		r.SetNetwork(net2)
 		assert.False(t, HasVerifiedEmptyBlock(r))
 	})
+
+	t.Run("forged empty copy followed by authentic non-empty copy with same hash is not proof", func(t *testing.T) {
+		net3 := &covIntegGroupNet{newCovIntegNet("cov-integ-forged-empty", nil, nil)}
+		ct := StartChainTrackers(ctx, net3)
+
+		// Authentic non-empty block header whose hash recomputes.
+		authHdr := &gethtypes.Header{
+			ParentHash:  gethcommon.Hash{0x40, 0xff},
+			UncleHash:   gethtypes.EmptyUncleHash,
+			TxHash:      gethcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111"),
+			ReceiptHash: gethtypes.EmptyReceiptsHash,
+			Difficulty:  big.NewInt(0),
+			Number:      big.NewInt(0x40),
+			GasLimit:    30_000_000,
+			GasUsed:     0x5208,
+			Time:        1_700_000_040,
+			BaseFee:     big.NewInt(7),
+		}
+		authRaw, err := authHdr.MarshalJSON()
+		require.NoError(t, err)
+
+		// Forged copy claiming the exact same hash but advertising empty
+		// transactionsRoot and zero gasUsed.
+		var forgedMap map[string]any
+		require.NoError(t, json.Unmarshal(authRaw, &forgedMap))
+		forgedMap["transactionsRoot"] = integrity.EmptyTrieRoot
+		forgedMap["gasUsed"] = "0x0"
+		forgedRaw, err := json.Marshal(forgedMap)
+		require.NoError(t, err)
+
+		// Pin the forged copy first, then observe the authentic copy with the same hash.
+		ct.Observe("spoof", forgedRaw, true)
+		ct.Sync(context.Background())
+		ct.Observe("honest", authRaw, true)
+		ct.Sync(context.Background())
+
+		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_getRawReceipts","params":["0x40"]}`))
+		r.SetNetwork(net3)
+		assert.False(t, HasVerifiedEmptyBlock(r),
+			"verifying a non-empty copy with the same hash must NOT certify an earlier forged empty copy's fields")
+	})
+
+	t.Run("incomplete copy followed by authentic empty copy with same hash is proof", func(t *testing.T) {
+		net4 := &covIntegGroupNet{newCovIntegNet("cov-integ-verified-empty-upgrade", nil, nil)}
+		ct := StartChainTrackers(ctx, net4)
+
+		authEmptyRaw := covIntegEmptyHeader(t, 0x41, 0)
+		// First copy claims the same hash but omits gasUsed so it fails hash recomputation and saysEmpty.
+		var incompleteMap map[string]any
+		require.NoError(t, json.Unmarshal(authEmptyRaw, &incompleteMap))
+		incompleteMap["gasUsed"] = "0x5208"
+		incompleteRaw, err := json.Marshal(incompleteMap)
+		require.NoError(t, err)
+
+		ct.Observe("bad", incompleteRaw, true)
+		ct.Sync(context.Background())
+		ct.Observe("good", authEmptyRaw, true)
+		ct.Sync(context.Background())
+
+		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_getRawReceipts","params":["0x41"]}`))
+		r.SetNetwork(net4)
+		assert.True(t, HasVerifiedEmptyBlock(r),
+			"an authentic verified empty copy arriving second should prove the block empty")
+	})
 }
 
 func TestCovInteg_ChainTrackerOf(t *testing.T) {

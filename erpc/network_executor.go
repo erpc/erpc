@@ -187,6 +187,10 @@ func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp
 	if resp == nil || resp.IsObjectNull(ctx) {
 		return false
 	}
+	if common.IsTxBroadcastMethod(method) {
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		return jerr == nil && jrr != nil && common.IsValidTxBroadcastAck(method, jrr.GetResultBytes())
+	}
 	switch resp.ResultPresence(ctx) {
 	case common.ResultPresent:
 		return true

@@ -968,9 +968,12 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if nd != nil && nd.h.number != h.number {
 		return
 	}
-	// A header verifies when any held copy of its hash does.
+	// A header verifies when any held copy of its hash does; record the exact
+	// copy whose hash recomputed so verified field checks (such as saysEmpty)
+	// read that authentic copy rather than an earlier unverified copy's fields.
 	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
 		if h.verify(t.chainID()); h.verified.Load() {
+			nd.h.verifiedCopy.Store(h)
 			nd.h.verified.Store(true)
 			t.headersVerified().Store(true)
 		}
@@ -4601,13 +4604,14 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 		return false
 	}
 	h := t.state.Load().pinAt(uint64(number))
-	if h == nil || !h.saysEmpty() || t.fetch.bloom.prof().emptyOff {
+	if h == nil || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
 	if proof, _ := t.headerProof(h); proof == "verified" {
-		return true
+		vh := h.verifiedCopy.Load()
+		return vh != nil && vh.saysEmpty()
 	}
-	return !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(n)
+	return h.saysEmpty() && !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(n)
 }
 
 // --- registry: one tracker per (network, group) ---

@@ -2815,3 +2815,196 @@ func TestResultPresence_HedgeDoesNotCancelBroadcastOnMalformedAck(t *testing.T) 
 	assert.Equal(t, validHash, string(jrr.GetResultBytes()),
 		"malformed \"0x0\" broadcast ack must NOT cancel sibling hedge leg delivering valid tx hash")
 }
+
+// TestResultPresence_StaticRangeErrorPreservedThroughProjectForward verifies
+// that a configured staticResponses JSON-RPC error envelope for eth_getLogs,
+// trace_filter, or arbtrace_filter is preserved intact through
+// PreparedProject.Forward instead of being rewritten to `[]` by
+// NormalizeRangeAbsentResponse.
+func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rangeParams := []interface{}{map[string]interface{}{"fromBlock": "0x1", "toBlock": "0x2"}}
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "static_range_error",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+			StaticResponses: []*common.StaticResponseConfig{
+				{
+					Method: "eth_getLogs",
+					Params: rangeParams,
+					Response: &common.StaticResponseBodyConfig{
+						Error: &common.StaticResponseErrorConfig{
+							Code:    -32000,
+							Message: "eth_getLogs disabled by static rule",
+						},
+					},
+				},
+				{
+					Method: "trace_filter",
+					Params: rangeParams,
+					Response: &common.StaticResponseBodyConfig{
+						Error: &common.StaticResponseErrorConfig{
+							Code:    -32000,
+							Message: "trace_filter disabled by static rule",
+						},
+					},
+				},
+				{
+					Method: "arbtrace_filter",
+					Params: rangeParams,
+					Response: &common.StaticResponseBodyConfig{
+						Error: &common.StaticResponseErrorConfig{
+							Code:    -32000,
+							Message: "arbtrace_filter disabled by static rule",
+						},
+					},
+				},
+			},
+		}},
+		Upstreams: []*common.UpstreamConfig{{
+			Id:       "rpc1",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: "http://rpc1.localhost",
+			Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+		}},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("static_range_error")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		method  string
+		body    string
+		wantMsg string
+	}{
+		{
+			method:  "eth_getLogs",
+			body:    `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`,
+			wantMsg: "eth_getLogs disabled by static rule",
+		},
+		{
+			method:  "trace_filter",
+			body:    `{"jsonrpc":"2.0","id":2,"method":"trace_filter","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`,
+			wantMsg: "trace_filter disabled by static rule",
+		},
+		{
+			method:  "arbtrace_filter",
+			body:    `{"jsonrpc":"2.0","id":3,"method":"arbtrace_filter","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`,
+			wantMsg: "arbtrace_filter disabled by static rule",
+		},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(tc.body))
+			resp, fwdErr := prj.Forward(ctx, nw.Id(), req)
+			require.NoError(t, fwdErr)
+			require.NotNil(t, resp)
+			defer resp.Release()
+
+			jrr, jerr := resp.JsonRpcResponse(ctx)
+			require.NoError(t, jerr)
+			require.NotNil(t, jrr.Error, "static JSON-RPC error envelope for %s must not be rewritten to []", tc.method)
+			assert.Equal(t, -32000, jrr.Error.Code)
+			assert.Equal(t, tc.wantMsg, jrr.Error.Message)
+		})
+	}
+}
+
+// TestResultPresence_NonConsensusBroadcastSweepSkipsMalformedAck verifies that
+// on a network with NO consensus and NO hedging, a malformed eth_sendRawTransaction
+// acknowledgment (e.g. "0x0") neither stops the sweep nor gets saved as a
+// successful fallback: the sweep continues to a peer that returns a valid hash,
+// or fails cleanly when no peer returns a valid acknowledgment.
+func TestResultPresence_NonConsensusBroadcastSweepSkipsMalformedAck(t *testing.T) {
+	validHash := "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+
+	t.Run("MalformedFirstValidSecond", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int32
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_sendRawTransaction") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x0"})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_sendRawTransaction") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u2Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": validHash})
+
+		nw := setupTestNetworkWithRetryConfig(t, ctx, nil, nil)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdead"]}`))
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		assert.Equal(t, `"`+validHash+`"`, string(jrr.GetResultBytes()),
+			"sweep must reject malformed \"0x0\" and return the valid 32-byte tx hash from rpc2")
+		assert.Equal(t, int32(1), u1Calls.Load())
+		assert.Equal(t, int32(1), u2Calls.Load())
+	})
+
+	t.Run("MalformedFirstPeerErrorSecondDoesNotFallbackToMalformed", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_sendRawTransaction") }).
+			Reply(200).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x0"})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_sendRawTransaction") }).
+			Reply(503).
+			BodyString("service unavailable")
+
+		nw := setupTestNetworkWithRetryConfig(t, ctx, nil, nil)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdead"]}`))
+		resp, err := nw.Forward(ctx, req)
+		require.Error(t, err, "malformed \"0x0\" broadcast ack must NOT be returned as a fallback success when rpc2 fails")
+		assert.Nil(t, resp)
+	})
+}

@@ -545,6 +545,13 @@ func (r *NormalizedRequest) SetLastValidResponse(ctx context.Context, nrs *Norma
 	if nrs.IsIntegrityRejected() {
 		return false
 	}
+	// Never save a malformed transaction broadcast acknowledgment (e.g. "0x0",
+	// "0x", short base58) as a successful fallback response.
+	if method, err := r.Method(); err == nil && IsTxBroadcastMethod(method) {
+		if jrr, jerr := nrs.JsonRpcResponse(ctx); jerr != nil || jrr == nil || !IsValidTxBroadcastAck(method, jrr.GetResultBytes()) {
+			return false
+		}
+	}
 	newRank := 0
 	if !nrs.IsObjectNull(ctx) {
 		newRank = nrs.ResultPresence(ctx).Rank()

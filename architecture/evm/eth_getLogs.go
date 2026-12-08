@@ -575,10 +575,7 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 // failover and never masquerades as a confirmed `[]` vote.
 func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		if rs != nil && !rs.IsObjectNull(ctx) && rs.ResultPresence(ctx) == common.ResultAbsent {
-			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
-		}
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.GetLogsSplitOnError == nil || !*ncfg.Evm.GetLogsSplitOnError {

@@ -700,3 +700,70 @@ func TestSvmSendTransaction_RejectsShortBase58AckBefore64ByteSignature(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, validSig, string(jrr.GetResultBytes()))
 }
+
+// TestSendRawTransaction_OversizedLeadingZeroHashDoesNotPoisonValidHashGroup
+// verifies that a malformed 65-hex-digit hash with an extra leading zero (which
+// would collide with the valid 64-digit hash under canonicalHexString quantity
+// normalization) is excluded before canonical hashing, never poisons the valid
+// hash's group or wins consensus, and lets the real 64-digit hash win immediately.
+func TestSendRawTransaction_OversizedLeadingZeroHashDoesNotPoisonValidHashGroup(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config{
+		maxParticipants:    3,
+		agreementThreshold: 2,
+		preferNonEmpty:     true,
+		disputeBehavior:    common.ConsensusDisputeBehaviorReturnError,
+	}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdead"]}`))
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+
+	mkResp := func(u common.Upstream, raw string, idx int) *execResult {
+		jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(raw), nil)
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
+		resp.SetUpstream(u)
+		return &execResult{Result: resp, Index: idx}
+	}
+
+	// 65 hex digits (extra leading zero) vs valid 64 hex digits: both would
+	// normalize to the same canonical hex quantity if hashed into valid groups.
+	oversizedHash := `"0x0abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"`
+	validHash := `"0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"`
+
+	lg := zerolog.Nop()
+	exec := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+
+	// Case 1: malformed 65-digit hash arrives first, valid 64-digit hash arrives second.
+	analysis := analyze(cfg, []*execResult{
+		mkResp(u1, oversizedHash, 0),
+		mkResp(u2, validHash, 1),
+	})
+	analysis.method = "eth_sendRawTransaction"
+
+	reason, ok := exec.shouldShortCircuit(nil, analysis)
+	assert.True(t, ok, "valid 64-digit hash must still short-circuit even after colliding oversized hash arrived first")
+	assert.Equal(t, "sendrawtx_first_success", reason)
+
+	winner := winnerOf(cfg, analysis)
+	require.NotNil(t, winner)
+	require.NoError(t, winner.Error)
+	require.NotNil(t, winner.Result)
+	jrr, err := winner.Result.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, validHash, string(jrr.GetResultBytes()),
+		"winner must be the valid 64-digit hash, never the colliding 65-digit malformed hash")
+
+	// Case 2: two malformed 65-digit hashes without any valid hash must NEVER
+	// form a consensus-valid group or return the oversized hash.
+	allMalformed := analyze(cfg, []*execResult{
+		mkResp(u1, oversizedHash, 0),
+		mkResp(u2, oversizedHash, 1),
+		mkResp(u3, `"0x0"`, 2),
+	})
+	allMalformed.method = "eth_sendRawTransaction"
+	assert.Equal(t, 0, allMalformed.validParticipants)
+	malformedWinner := winnerOf(cfg, allMalformed)
+	require.NotNil(t, malformedWinner)
+	require.Error(t, malformedWinner.Error, "malformed broadcast acks must not satisfy consensus threshold")
+}

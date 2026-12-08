@@ -130,6 +130,65 @@ func TestConsensus_FourParticipantsTwoDataTwoNullDisputesRegardlessOfOrder(t *te
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
 }
 
+// TestConsensus_FourParticipantsTwoDistinctErrorQuorumsDispute verifies through
+// the live consensus executor that a 4-participant threshold-2 round does NOT
+// short-circuit on the first 2 matching consensus-valid errors while 2 other
+// slots remain in flight that can produce a competing 2-vote consensus error
+// quorum (resulting in a 2-2 ErrConsensusDispute).
+func TestConsensus_FourParticipantsTwoDistinctErrorQuorumsDispute(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := NewConsensusPolicyBuilder().
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+		WithPreferNonEmpty(true).
+		WithPreferLargerResponses(false).
+		WithLogger(&logger).
+		Build()
+
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`,
+	))
+	ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+	errA := common.NewErrEndpointExecutionException(
+		common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+	)
+	errB := common.NewErrEndpointClientSideException(
+		common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorInvalidArgument, "invalid argument", nil, nil),
+	)
+
+	var idx atomic.Int32
+	twoErrADone := make(chan struct{})
+	var fastDone atomic.Int32
+
+	_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		slot := idx.Add(1)
+		switch slot {
+		case 1, 2:
+			if fastDone.Add(1) == 2 {
+				close(twoErrADone)
+			}
+			return nil, errA
+		default:
+			select {
+			case <-twoErrADone:
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			return nil, errB
+		}
+	})
+	require.Error(t, err, "2x errA vs 2x errB must dispute instead of short-circuiting to errA")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+}
+
 // TestConsensus_ContextCancelAfterExecution_DoesNotReturnLowParticipants verifies
 // the original bug fix: when the parent context is cancelled after every
 // participant has completed innerFn with a valid result, the consensus machinery

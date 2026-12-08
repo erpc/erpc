@@ -228,10 +228,7 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 // returns a range-too-large error for a trace_filter/arbtrace_filter request.
 func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		if rs != nil && !rs.IsObjectNull(ctx) && rs.ResultPresence(ctx) == common.ResultAbsent {
-			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
-		}
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.TraceFilterSplitOnError == nil || !*ncfg.Evm.TraceFilterSplitOnError {

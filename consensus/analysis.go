@@ -168,7 +168,7 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 
 	// Classify and hash all responses first so deduplication can rank them.
 	for _, r := range responses {
-		classifyAndHashResponse(r, ctx, config)
+		classifyAndHashResponseWithMethod(r, ctx, config, analysis.method)
 	}
 
 	// Deduplicate by upstream ID: hedge/retry can reselect an upstream that
@@ -590,6 +590,10 @@ func resultToJsonRpcResponse(result *common.NormalizedResponse, ctx context.Cont
 
 // classifyAndHashResponse computes and caches the response type, hash, and size for a result.
 func classifyAndHashResponse(r *execResult, ctx context.Context, config *config) {
+	classifyAndHashResponseWithMethod(r, ctx, config, "")
+}
+
+func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, config *config, method string) {
 	if r.Err != nil {
 		// ErrUpstreamsExhausted means no upstream was reachable — always infrastructure.
 		// Its Cause wraps the shared ErrorsByUpstream map which may contain errors from
@@ -617,6 +621,24 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 	if jr == nil {
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
+		return
+	}
+
+	if method == "" {
+		if req := r.Result.Request(); req != nil {
+			method, _ = req.Method()
+		} else if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
+			method, _ = originalReq.Method()
+		}
+	}
+	// Exclude malformed transaction broadcast acknowledgments BEFORE canonical
+	// hashing so an oversized hash with a leading zero (e.g. 65 hex digits)
+	// cannot collide with the valid 64-digit hash under quantity normalization,
+	// poison the group's ResponseType/LargestResult, or meet agreementThreshold.
+	if isTxBroadcastMethod(method) && !isValidTxBroadcastAck(method, r.Result) {
+		r.CachedResponseType = ResponseTypeInfrastructureError
+		r.CachedHash = "error:malformed_broadcast_ack"
+		r.CachedResponseSize = 0
 		return
 	}
 
@@ -657,13 +679,16 @@ func resultResponseType(ctx context.Context, result *common.NormalizedResponse) 
 	if result == nil {
 		return ResponseTypeEmpty
 	}
+	if req := result.Request(); req != nil {
+		if method, err := req.Method(); err == nil && isTxBroadcastMethod(method) {
+			if isValidTxBroadcastAck(method, result) {
+				return ResponseTypeNonEmpty
+			}
+			return ResponseTypeInfrastructureError
+		}
+	}
 	switch result.ResultPresence(ctx) {
 	case common.ResultPresent:
-		if req := result.Request(); req != nil {
-			if method, err := req.Method(); err == nil && isTxBroadcastMethod(method) && !isValidTxBroadcastAck(method, result) {
-				return ResponseTypeEmpty
-			}
-		}
 		return ResponseTypeNonEmpty
 	case common.ResultEmptySet:
 		if req := result.Request(); req != nil {

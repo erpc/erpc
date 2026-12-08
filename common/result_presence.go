@@ -229,6 +229,12 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 	if len(b) == 0 {
 		return ResultAbsent
 	}
+	if IsTxBroadcastMethod(method) {
+		if IsValidTxBroadcastAck(method, b) {
+			return ResultPresent
+		}
+		return ResultAbsent
+	}
 	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {
 		return ResultAbsent
 	}
