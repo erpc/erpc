@@ -3596,3 +3596,124 @@ func TestResultPresence_UnsplitRangeScalarPlaceholderSweepsAndNeverCaches(t *tes
 		assert.Nil(t, got, "scalar \"0x\" for eth_getLogs must never be cached or served under empty: ignore")
 	})
 }
+
+// TestResultPresence_LogsProbeReaskNullDoesNotResurrectFallback verifies that
+// when no other holder corroborates an initial [] and logsProbe re-asks the
+// original upstream which returns JSON null (stored in LastValidResponse by
+// Upstream.Forward), logsProbe clears the rejected null from LastValidResponse
+// so the terminal non-consensus fallback cannot resurrect it into [].
+func TestResultPresence_LogsProbeReaskNullDoesNotResurrectFallback(t *testing.T) {
+	ctx := context.Background()
+	lg := log.Logger
+	const block = int64(500)
+
+	u1 := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(block, block-10)))
+	nw := &Network{
+		networkId:      "evm:123",
+		projectId:      "test-logs-reask-lvr",
+		logger:         &lg,
+		cfg:            &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}},
+		metricsTracker: health.NewTracker(&lg, "test-logs-reask-lvr", time.Minute),
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1f4","toBlock":"0x1f4"}]}`))
+	req.SetUpstreams([]common.Upstream{u1})
+
+	var reaskCount atomic.Int32
+	got, err := nw.logsProbe(ctx, req, u1, block, func(pctx context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+		reaskCount.Add(1)
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil),
+		)
+		resp.SetUpstream(v)
+		// Simulate Upstream.Forward populating LastValidResponse before logsProbe inspects it.
+		req.SetLastValidResponse(pctx, resp)
+		return resp, nil
+	})
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamBlockUnavailable), "expected ErrUpstreamBlockUnavailable, got %v", err)
+	assert.Nil(t, got)
+	assert.Equal(t, int32(1), reaskCount.Load(), "should re-ask u1 once when no other holder exists")
+	assert.Nil(t, req.LastValidResponse(), "rejected null re-ask must be cleared from LastValidResponse so terminal fallback cannot resurrect it")
+}
+
+// TestResultPresence_ShadowSkipsSvmSendTransactionOnTimeout verifies that
+// Solana sendTransaction / sendRawTransaction are NEVER mirrored to shadow
+// upstreams even when a dispatched primary request hits a network timeout.
+func TestResultPresence_ShadowSkipsSvmSendTransactionOnTimeout(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 990)
+	util.SetupMocksForSvmStatePoller("sol2.localhost", 1000, 990)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var primaryHits, shadowHits atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "sol1.localhost" && strings.Contains(util.SafeReadBody(r), "sendTransaction") {
+				primaryHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		Delay(300 * time.Millisecond).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"})
+
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "sol2.localhost" && strings.Contains(util.SafeReadBody(r), "sendTransaction") {
+				shadowHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	rate := 1.0
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_svm_sendtx_guard",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+			Failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "*",
+				Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(80 * time.Millisecond)},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol-shadow", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}, Shadow: &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_svm_sendtx_guard")
+	require.NoError(t, err)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+	_, err = prj.Forward(ctx, "svm:mainnet-beta", req)
+	require.Error(t, err)
+	assert.GreaterOrEqual(t, primaryHits.Load(), int32(1), "primary must have dispatched sendTransaction before timing out")
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, int32(0), shadowHits.Load(), "Solana sendTransaction must NEVER be mirrored to shadow after post-dispatch timeout")
+}

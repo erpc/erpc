@@ -82,6 +82,14 @@ func TestClassifyResultBytes_Semantics(t *testing.T) {
 		{"svm_getBlockTime_timestamp", "getBlockTime", `1700000000`, ResultPresent},
 		{"svm_getBlockTime_zero", "getBlockTime", `0`, ResultPresent},
 
+		// Customizable transaction tracers (e.g. Geth JS tracers) can return
+		// legitimate scalar values such as false, 0, "0x0", or "0x".
+		{"debug_traceTransaction_custom_false", "debug_traceTransaction", `false`, ResultPresent},
+		{"debug_traceTransaction_custom_zero", "debug_traceTransaction", `0`, ResultPresent},
+		{"debug_traceTransaction_custom_0x0", "debug_traceTransaction", `"0x0"`, ResultPresent},
+		{"debug_traceTransaction_custom_0x", "debug_traceTransaction", `"0x"`, ResultPresent},
+		{"debug_traceTransaction_null", "debug_traceTransaction", `null`, ResultAbsent},
+
 		// Transaction broadcast methods require a protocol-valid tx hash or 64-byte base58 signature.
 		{"eth_sendRawTransaction_valid_hash", "eth_sendRawTransaction", `"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`, ResultPresent},
 		{"eth_sendRawTransaction_0x0", "eth_sendRawTransaction", `"0x0"`, ResultAbsent},
@@ -185,13 +193,16 @@ func TestConsensusPolicyDefaults_PreferLargerResponsesFalse(t *testing.T) {
 func TestIsEmptyBlockProvableMethod_ExcludesTraceBlock(t *testing.T) {
 	assert.True(t, IsBlockCollectionMethod("trace_block"), "trace_block [] still classifies as ResultEmptySet")
 	assert.False(t, IsEmptyBlockProvableMethod("trace_block"), "PoW reward traces mean empty tx root + 0 gasUsed does not prove trace_block is empty")
+	assert.True(t, IsBlockCollectionMethod("trace_replayBlockTransactions"), "trace_replayBlockTransactions [] still classifies as ResultEmptySet")
+	assert.False(t, IsEmptyBlockProvableMethod("trace_replayBlockTransactions"), "Erigon stateDiff+includeWithdrawals can emit synthetic entries on zero-tx blocks")
+	assert.False(t, IsEmptyBlockProvableMethod("arbtrace_replayBlockTransactions"))
 
 	for _, m := range []string{
 		"eth_getBlockReceipts",
+		"debug_getRawReceipts",
 		"debug_traceBlockByNumber",
 		"debug_traceBlockByHash",
 		"arbtrace_block",
-		"trace_replayBlockTransactions",
 	} {
 		assert.True(t, IsEmptyBlockProvableMethod(m), "%s should be provable empty by zero-tx/zero-gas header", m)
 	}

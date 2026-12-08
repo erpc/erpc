@@ -143,28 +143,30 @@ func IsBlockCollectionMethod(method string) bool {
 // zero-gas block header (transactionsRoot == EmptyTrieRoot && gasUsed == 0)
 // is sufficient proof that method's result is genuinely "[]".
 //
-// Notably, Parity/OpenEthereum/Reth `trace_block` is intentionally omitted:
-// on proof-of-work blocks it appends miner and ommer reward traces even when
-// a block has zero transactions and zero gasUsed.
+// Notably omitted:
+//   - Parity/OpenEthereum/Reth `trace_block`: on proof-of-work blocks it appends
+//     miner and ommer reward traces even with zero transactions and zero gasUsed.
+//   - Erigon `trace_replayBlockTransactions` / `arbtrace_replayBlockTransactions`:
+//     `stateDiff` + `includeWithdrawals` can append synthetic withdrawal entries
+//     even on zero-transaction, zero-gas blocks.
 func IsEmptyBlockProvableMethod(method string) bool {
 	switch strings.ToLower(method) {
 	case "eth_getblockreceipts",
 		"debug_getrawreceipts",
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
-		"arbtrace_block",
-		"trace_replayblocktransactions",
-		"arbtrace_replayblocktransactions":
+		"arbtrace_block":
 		return true
 	default:
 		return false
 	}
 }
 
-// IsStrictArrayMethod reports whether method's documented non-null JSON-RPC
-// result is strictly a JSON array (`[...]`), so any non-array scalar/object
-// value (e.g. `"0x"`, `"0x0"`, `{}`, `""`, `123`, `false`) indicates absence
-// rather than a present result.
+// IsStrictArrayMethod reports whether method is an array-only range query
+// (`eth_getLogs`, `trace_filter`, `arbtrace_filter`, `getSignaturesForAddress`,
+// `getBlocks`, `getBlocksWithLimit`) whose non-null JSON-RPC result must be a
+// JSON array (`[...]`), so any non-array value (e.g. `"0x"`, `"0x0"`, `{}`,
+// `""`, `123`, `false`) indicates absence rather than a present result.
 //
 // Solana `getProgramAccounts` is intentionally excluded because
 // `withContext: true` wraps its array inside `{"context":...,"value":[...]}`.
@@ -172,7 +174,7 @@ func IsStrictArrayMethod(method string) bool {
 	if strings.EqualFold(method, "getprogramaccounts") {
 		return false
 	}
-	return IsCollectionMethod(method)
+	return IsRangeQueryMethod(method)
 }
 
 // IsCollectionMethod reports whether method returns a JSON array collection
@@ -210,6 +212,23 @@ func IsStrictObjectMethod(method string) bool {
 		"eth_getunclebyblocknumberandindex",
 		"gettransaction",
 		"getconfirmedtransaction":
+		return true
+	default:
+		return false
+	}
+}
+
+// isBlockLookupMethod reports whether method fetches a single block object
+// where scalar zero/empty placeholders (`"0x"`, `"0x0"`, `0`, `false`) indicate
+// absence rather than a valid block. Customizable tracer methods such as
+// `debug_traceTransaction` are deliberately excluded so valid custom-tracer
+// scalar outputs (e.g. `false` or `0`) remain ResultPresent.
+func isBlockLookupMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "eth_getblockbynumber",
+		"eth_getblockbyhash",
+		"getblock",
+		"getconfirmedblock":
 		return true
 	default:
 		return false
@@ -306,10 +325,7 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 		}
 		return ResultPresent
 	}
-	if IsPointObjectMethod(method) && !strings.EqualFold(method, "getblocktime") && isScalarEmptyPlaceholder(b) {
-		return ResultAbsent
-	}
-	if strings.EqualFold(method, "getprogramaccounts") && isScalarEmptyPlaceholder(b) {
+	if (isBlockLookupMethod(method) || IsCollectionMethod(method)) && isScalarEmptyPlaceholder(b) {
 		return ResultAbsent
 	}
 	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {

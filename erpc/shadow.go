@@ -22,12 +22,13 @@ import (
 // request no shadow takes costs neither; nil when none does.
 func (p *PreparedProject) shadowTargets(network *Network, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
 	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
-	// EVM eth_sendTransaction and stateful filter creation) and network-configured
-	// stateful methods (e.g. eth_uninstallFilter, eth_getFilterChanges) must never
-	// be replayed to shadow upstreams — even on a primary timeout after dispatch —
-	// because filter IDs are backend-local and replaying them can execute a
-	// duplicate side effect or mutate an unrelated backend filter.
-	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
+	// EVM eth_sendTransaction and stateful filter creation), transaction
+	// broadcasts (EVM eth_sendRawTransaction and Solana sendTransaction /
+	// sendRawTransaction), and network-configured stateful methods (e.g.
+	// eth_uninstallFilter, eth_getFilterChanges) must never be replayed to
+	// shadow upstreams — even on a primary timeout after dispatch — because
+	// replaying them can broadcast twice or mutate an unrelated backend filter.
+	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) || common.IsTxBroadcastMethod(method) {
 		return nil
 	}
 	for _, sm := range common.DefaultStatefulMethodNames {
