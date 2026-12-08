@@ -2283,6 +2283,257 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	assert.Positive(t, heldFetch.Load(), "block 101 by number from the voter that answered")
 }
 
+// A single-block read within 2 blocks above the lane's ceiling (spec §6.4: a
+// node can hold such a block before a poll-only instance's report shows it)
+// enters HeadBand and dispatches at once instead of stalling in EvmAwaitCeiling,
+// while still sweeping and waiting for a holder via bandNext on a miss (never
+// short-circuiting to null like eth_getBlockByNumber). Range queries
+// (eth_getLogs) even 1 block above the ceiling and single-block reads more than
+// 2 blocks above the ceiling still wait in EvmAwaitCeiling before dispatch.
+func TestForward_NearCeilingSingleBlockRead_DispatchesWithoutWaiting(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1) Happy path + empty block + boundary + range query on a poll-only network
+	// whose latest reports stay at 100 while upstreams already hold 101 and 102.
+	ids := []string{"nc1", "nc2"}
+	var latestHead atomic.Int64
+	latestHead.Store(100)
+	var receipts101Calls, call101Calls, empty102Calls, logs101Calls atomic.Int64
+	var receipts103Calls, receipts103EarlyCalls atomic.Int64
+	const receipt101 = `[{"blockNumber":"0x65","transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000065","status":"0x1","logs":[]}]`
+	const receipt103 = `[{"blockNumber":"0x67","transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000067","status":"0x1","logs":[]}]`
+
+	for _, id := range ids {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x%x","timestamp":"0x6702a8f0"}}`, latestHead.Load())
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getBlockReceipts"`) || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					receipts101Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + receipt101 + `}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_call"`) || !strings.Contains(body, `"0x65"`) {
+						return false
+					}
+					call101Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x2a"}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getBlockReceipts"`) || !strings.Contains(body, `"0x66"`) {
+						return false
+					}
+					empty102Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getBlockReceipts"`) || !strings.Contains(body, `"0x67"`) {
+						return false
+					}
+					if latestHead.Load() < 0x67 {
+						receipts103EarlyCalls.Add(1)
+					}
+					receipts103Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					result := "null"
+					if latestHead.Load() >= 0x67 {
+						result = receipt103
+					}
+					body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host != id+".localhost" || !strings.Contains(body, `"eth_getLogs"`) {
+						return false
+					}
+					logs101Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+	}
+
+	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "nc1", chainID: 123, latestBlock: 100},
+		{id: "nc2", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, network) // bt 1s, W 3s
+	require.Equal(t, int64(100), servedHead(network, ctx).Ceiling)
+
+	// eth_getBlockReceipts(101) at Ceiling+1 dispatches immediately without waiting for the ceiling.
+	start := time.Now()
+	resp, err := network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x65"]}`)))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "eth_getBlockReceipts at Ceiling+1 must not block in EvmAwaitCeiling")
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), `"0x65"`)
+	assert.Equal(t, int64(1), receipts101Calls.Load())
+
+	// eth_call at Ceiling+1 also dispatches immediately without waiting for the ceiling.
+	start = time.Now()
+	resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`)))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "eth_call at Ceiling+1 must not block in EvmAwaitCeiling")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `"0x2a"`, string(jrr.GetResultBytes()))
+	assert.Equal(t, int64(1), call101Calls.Load())
+
+	// Empty block receipts ([]) at Ceiling+2 returns immediately as valid non-miss data.
+	start = time.Now()
+	resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x66"]}`)))
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "empty block eth_getBlockReceipts at Ceiling+2 dispatches at once")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "[]", jrr.GetResultString())
+	assert.Equal(t, int64(1), empty102Calls.Load())
+
+	// Range query (eth_getLogs) even at Ceiling+1 still waits W in EvmAwaitCeiling and refuses future_after_wait without dispatching.
+	afterWait := func() float64 {
+		return promUtil.ToFloat64(telemetry.MetricHeadRefusalTotal.WithLabelValues("test", network.Label(), "future_after_wait"))
+	}
+	beforeRefused := afterWait()
+	start = time.Now()
+	_, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`)))
+	require.Error(t, err, "eth_getLogs at Ceiling+1 must wait and refuse when ceiling stays at 100")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamBlockUnavailable), "got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), 2500*time.Millisecond, "range query waits full W")
+	assert.Zero(t, logs101Calls.Load(), "range query above ceiling never dispatches to lagging nodes")
+	assert.Equal(t, beforeRefused+1, afterWait(), "counted future_after_wait")
+
+	// Single-block read at Ceiling+3 (> 2 above ceiling) still waits in EvmAwaitCeiling until the ceiling reaches it.
+	var reach103Timer *time.Timer
+	t.Cleanup(func() {
+		if reach103Timer != nil {
+			reach103Timer.Stop()
+		}
+	})
+	reach103Timer = time.AfterFunc(300*time.Millisecond, func() {
+		latestHead.Store(0x67)
+		network.intake.Observe(evm.Observation{Upstream: "nc1", Header: polledHead(t, "a", 0x67), Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+	})
+	start = time.Now()
+	resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x67"]}`)))
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "Ceiling+3 waited for ceiling instead of dispatching early")
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), `"0x67"`)
+	assert.Zero(t, receipts103EarlyCalls.Load(), "Ceiling+3 never dispatched before ceiling reached 0x67")
+	assert.Equal(t, int64(1), receipts103Calls.Load())
+
+	// 2) Unhappy path: eth_getBlockReceipts at Ceiling+2 when neither upstream holds it at t=0
+	// must NOT short-circuit to null; bandNext sweeps and waits until a holder shows the block.
+	var nc4Holds atomic.Bool
+	var triggerOnce sync.Once
+	var bandNet *Network
+	var holdTimer *time.Timer
+	t.Cleanup(func() {
+		if holdTimer != nil {
+			holdTimer.Stop()
+		}
+	})
+	const receipt102 = `[{"blockNumber":"0x66","transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000066","status":"0x1","logs":[]}]`
+	held102 := polledHead(t, "a", 0x66)
+	for _, id := range []string{"nc3", "nc4"} {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == id+".localhost" && strings.Contains(body, `"eth_getBlockReceipts"`) && strings.Contains(body, `"0x66"`)
+				}).
+				Reply(200).
+				Map(func(res *http.Response) *http.Response {
+					result := "null"
+					if id == "nc4" && nc4Holds.Load() {
+						result = receipt102
+					} else {
+						triggerOnce.Do(func() {
+							holdTimer = time.AfterFunc(250*time.Millisecond, func() {
+								nc4Holds.Store(true)
+								bandNet.intake.Observe(evm.Observation{Upstream: "nc4", Header: held102, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+							})
+						})
+					}
+					body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+					res.Body = io.NopCloser(strings.NewReader(body))
+					res.ContentLength = int64(len(body))
+					return res
+				})
+		})
+	}
+	bandNet, _ = setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "nc3", chainID: 123, latestBlock: 100},
+		{id: "nc4", chainID: 123, latestBlock: 100},
+	})
+	sampleBlockTime(t, bandNet)
+	require.Equal(t, int64(100), servedHead(bandNet, ctx).Ceiling)
+
+	resp, err = bandNet.Forward(ctx, common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x66"]}`)))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), `"0x66"`, "band sweep waits for a holder instead of short-circuiting to null")
+}
+
 // sampleBlockTime gives network its first block time sample: before it,
 // every report counts as older than 1 bt, so no block is future (spec §6.4).
 func sampleBlockTime(t *testing.T, network *Network) {
