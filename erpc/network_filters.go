@@ -682,10 +682,7 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 	fromBlock, reorged, err := n.resolveFilterStartBlock(ctx, req, state, finalizedBlock)
 	if err != nil {
 		if errors.Is(err, errVirtualFilterHistoryLost) {
-			_ = n.deleteVirtualFilterState(ctx, filterID)
-			n.clearFilterTouchDebounce(filterID)
-			n.countVirtualFilter(method, vfOutcomeNotFound)
-			return nil, common.NewErrFilterNotFound(filterID)
+			return nil, n.invalidateVirtualFilterState(ctx, filterID, rawLoaded, lock)
 		}
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
@@ -735,12 +732,9 @@ func (n *Network) advanceLogsFilter(
 		if state.TruncatedUpTo >= fromBlock {
 			// Unfinalized delivered logs in the reorged range exceeded the
 			// per-filter retention cap, so we cannot emit complete
-			// `removed: true` retractions. Fail closed by invalidating the
-			// filter so the caller cleanly reinstalls and resyncs.
-			_ = n.deleteVirtualFilterState(ctx, filterID)
-			n.clearFilterTouchDebounce(filterID)
-			n.countVirtualFilter(method, vfOutcomeNotFound)
-			return nil, common.NewErrFilterNotFound(filterID)
+			// `removed: true` retractions. Fail closed via fenced invalidation
+			// so a stale holder can never delete a newer poll's filter.
+			return nil, n.invalidateVirtualFilterState(ctx, filterID, rawLoaded, lock)
 		}
 		var rerr error
 		removedLogs, rerr = collectRemovedLogsFromDelivered(state.Delivered, fromBlock)
@@ -1218,10 +1212,11 @@ func (n *Network) pinnedBlockHash(blockNum int64) string {
 	return "0x" + hex.EncodeToString(c.Hash[:])
 }
 
-// isCursorConfirmedUnchanged reports whether an unfinalized cursor's canonical
-// block hash still matches state.CursorHash. Used by the lock-free empty-poll
-// fast path so same-height tip replacements and reorgs at a reached numeric
-// toBlock are never masked.
+// isCursorConfirmedUnchanged reports whether a stored cursor hash still matches
+// the canonical chain. A non-empty CursorHash is ALWAYS checked even if
+// CursorBlock <= finalizedBlock, because CursorHash was recorded while that
+// block was unfinalized and a reorg could have replaced it before finality.
+// Already-finalized cursors store CursorHash == "" and take the O(1) fast path.
 func (n *Network) isCursorConfirmedUnchanged(
 	ctx context.Context,
 	req *common.NormalizedRequest,
@@ -1230,7 +1225,7 @@ func (n *Network) isCursorConfirmedUnchanged(
 	targetHash string,
 	finalizedBlock int64,
 ) (bool, error) {
-	if state.CursorBlock < 0 || state.CursorHash == "" || state.CursorBlock <= finalizedBlock {
+	if state.CursorBlock < 0 || state.CursorHash == "" {
 		return true, nil
 	}
 	if targetHead == state.CursorBlock && targetHash != "" {
@@ -1250,8 +1245,10 @@ func (n *Network) isCursorConfirmedUnchanged(
 }
 
 // resolveFilterStartBlock returns the next block number to deliver and whether
-// a tip reorganization rewound the cursor. When CursorBlock is at or below
-// finalizedBlock, the check is skipped because finalized blocks are immutable.
+// a tip reorganization rewound the cursor. A non-empty CursorHash is verified
+// even when finality has since advanced past CursorBlock, so a reorg that
+// finalized before the next poll is still detected and retracted (or invalidated
+// if no surviving checkpoint exists within the replay window).
 func (n *Network) resolveFilterStartBlock(
 	ctx context.Context,
 	req *common.NormalizedRequest,
@@ -1259,7 +1256,7 @@ func (n *Network) resolveFilterStartBlock(
 	finalizedBlock int64,
 ) (int64, bool, error) {
 	nextBlock := state.CursorBlock + 1
-	if state.CursorBlock < 0 || state.CursorHash == "" || state.CursorBlock <= finalizedBlock {
+	if state.CursorBlock < 0 || state.CursorHash == "" {
 		return nextBlock, false, nil
 	}
 
@@ -1272,12 +1269,12 @@ func (n *Network) resolveFilterStartBlock(
 	}
 
 	// Cursor block reorganized: find the highest surviving ancestor in History.
+	// Do NOT clamp minFloor upward to finalizedBlock: finality may have advanced
+	// on the replacement branch after the orphan cursor was written, so walkback
+	// must check retained checkpoints even below the current finalizedBlock.
 	minFloor := state.CursorBlock - int64(n.virtualFiltersReorgWindow())
 	if minFloor < 0 {
 		minFloor = 0
-	}
-	if finalizedBlock > minFloor {
-		minFloor = finalizedBlock
 	}
 	if state.FromBlockFloor != nil && *state.FromBlockFloor > minFloor {
 		minFloor = *state.FromBlockFloor
@@ -1302,10 +1299,10 @@ func (n *Network) resolveFilterStartBlock(
 
 	// No surviving checkpoint matched in retained History. Only allow replay
 	// from minFloor when we can prove no block below minFloor could have been
-	// orphaned (minFloor reached finalizedBlock, genesis, or the filter's own
-	// concrete fromBlock floor). Otherwise a reorg crossed the replay floor and
-	// we cannot guarantee complete removed:true retractions, so invalidate the filter.
-	if minFloor <= finalizedBlock || minFloor == 0 || (state.FromBlockFloor != nil && minFloor <= *state.FromBlockFloor) {
+	// orphaned (genesis or the filter's own concrete fromBlock floor, or a
+	// finalizedBlock strictly below CursorBlock that was already finalized when
+	// delivered). Otherwise invalidate the filter rather than returning a partial correction.
+	if minFloor == 0 || (state.FromBlockFloor != nil && minFloor <= *state.FromBlockFloor) {
 		return minFloor, true, nil
 	}
 	return 0, false, errVirtualFilterHistoryLost
@@ -1431,8 +1428,15 @@ func (n *Network) forwardVirtualFilterSubRequest(
 		// Deliberately leave ParentRequestId unset on first-level virtual filter
 		// reads so eth_getLogs sub-requests enter the normal network split and
 		// getLogsSplitOnError paths (only actual split child pieces set ParentRequestId).
+		// Preserve agent_name and verified AuthStrategy (so consensus policy
+		// selection matches direct reads) without copying User (so perUser rate
+		// limits are not double-charged on internal sub-requests).
 		if agentName := parentReq.AgentName(); agentName != "" && agentName != "unknown" {
 			subReq.SetAgentName(agentName)
+		}
+		if strat, ok := parentReq.ExecState().AuthStrategy(); ok {
+			s := strat
+			subReq.ExecState().SetAuthStrategy(&s)
 		}
 	}
 	subReq.SetNetwork(n)
@@ -1516,6 +1520,42 @@ func (n *Network) commitVirtualFilterState(
 		return errors.New("virtual filter state modified concurrently; retry poll")
 	}
 	return nil
+}
+
+// invalidateVirtualFilterState atomically deletes a filter whose reorg history
+// or retained log buffer cannot support a complete delta, fenced by both the
+// held distributed lock lease and the exact snapshot loaded under lock. If the
+// fence was lost or another replica already modified the filter, returns a
+// retryable error without deleting the newer state.
+func (n *Network) invalidateVirtualFilterState(
+	ctx context.Context,
+	filterID string,
+	rawLoaded []byte,
+	lock data.DistributedLock,
+) error {
+	const method = "eth_getFilterChanges"
+	store := n.virtualFilterStore()
+	if store == nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return errors.New("virtual filter store is unavailable")
+	}
+	deleted, err := store.CompareAndDeleteValue(ctx, n.virtualFilterKey(filterID), rawLoaded, lock)
+	if err != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return err
+	}
+	if !deleted {
+		if _, gerr := store.GetValue(ctx, n.virtualFilterKey(filterID)); gerr != nil && common.HasErrorCode(gerr, common.ErrCodeRecordNotFound) {
+			n.clearFilterTouchDebounce(filterID)
+			n.countVirtualFilter(method, vfOutcomeNotFound)
+			return common.NewErrFilterNotFound(filterID)
+		}
+		n.countVirtualFilter(method, vfOutcomeError)
+		return errors.New("virtual filter state modified concurrently; retry poll")
+	}
+	n.clearFilterTouchDebounce(filterID)
+	n.countVirtualFilter(method, vfOutcomeNotFound)
+	return common.NewErrFilterNotFound(filterID)
 }
 
 func (n *Network) deleteVirtualFilterState(ctx context.Context, filterID string) error {

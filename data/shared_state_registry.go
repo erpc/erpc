@@ -67,6 +67,11 @@ type SharedStateRegistry interface {
 	// lock is still held by this caller. Returns (false, ErrLockFenceLost) when the
 	// lock lease was lost, or (false, nil) when the record was deleted or modified.
 	CompareAndSetValue(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock DistributedLock) (bool, error)
+	// CompareAndDeleteValue atomically deletes key only when the current stored
+	// bytes equal expectedOld and, if lock is non-nil, lock is still held by this
+	// caller. Returns (false, ErrLockFenceLost) when the lock lease was lost, or
+	// (false, nil) when the record was already deleted or modified.
+	CompareAndDeleteValue(ctx context.Context, key string, expectedOld []byte, lock DistributedLock) (bool, error)
 	// DeleteValue removes key (scoped to clusterKey). Deleting an absent key returns nil.
 	DeleteValue(ctx context.Context, key string) error
 	// LockKey acquires a distributed lock for key (scoped to clusterKey).

@@ -206,11 +206,22 @@ func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
 	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":3}`), 2*time.Minute, lk2)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
+	// Expired lock also cannot CompareAndDeleteValue.
+	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk2)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, deleted)
+	// Stale expectedOld under valid lock also does not delete.
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":1}`), lk3)
+	require.NoError(t, err)
+	assert.False(t, deleted)
+	// Matching expectedOld under valid lock deletes atomically.
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk3)
+	require.NoError(t, err)
+	assert.True(t, deleted)
 	require.NoError(t, lk2.Unlock(ctx))
 	require.NoError(t, lk3.Unlock(ctx))
 
 	// Deleted key: TouchValue returns false (never resurrects) and CAS returns false.
-	require.NoError(t, ssr.DeleteValue(ctx, key))
 	ok, err = ssr.TouchValue(ctx, key, 2*time.Minute)
 	require.NoError(t, err)
 	assert.False(t, ok)
@@ -300,13 +311,25 @@ func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
 
-	// Value in Redis is still rev 2 (stale holder never overwrote it).
+	// Expired lk1 also fails CompareAndDeleteValue with ErrLockFenceLost without deleting rev 2.
+	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk1)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, deleted)
+
+	// Value in Redis is still rev 2 (stale holder never overwrote or deleted it).
 	got, err := ssr.GetValue(ctx, key)
 	require.NoError(t, err)
 	assert.Equal(t, `{"rev":2}`, string(got))
 
-	// Delete key -> TouchValue returns false (never resurrects) and CAS returns false.
-	require.NoError(t, ssr.DeleteValue(ctx, key))
+	// Valid lk2 with wrong bytes does not delete; matching bytes deletes atomically.
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":1}`), lk2)
+	require.NoError(t, err)
+	assert.False(t, deleted)
+	deleted, err = ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2}`), lk2)
+	require.NoError(t, err)
+	assert.True(t, deleted)
+
+	// Deleted key -> TouchValue returns false (never resurrects) and CAS returns false.
 	ok, err = ssr.TouchValue(ctx, key, 10*time.Second)
 	require.NoError(t, err)
 	assert.False(t, ok)
@@ -386,4 +409,8 @@ func TestSharedStateRegistry_UnsupportedBackendRejectsAtomicKV(t *testing.T) {
 	swapped, err := reg.CompareAndSetValue(ctx, "filters/1", []byte("old"), []byte("new"), time.Minute, nil)
 	require.ErrorIs(t, err, ErrUnsupportedAtomicKV)
 	assert.False(t, swapped)
+
+	deleted, err := reg.CompareAndDeleteValue(ctx, "filters/1", []byte("old"), nil)
+	require.ErrorIs(t, err, ErrUnsupportedAtomicKV)
+	assert.False(t, deleted)
 }

@@ -25,6 +25,10 @@ type valueCompareAndSetter interface {
 	CompareAndSet(ctx context.Context, partitionKey, rangeKey string, expectedOld, newValue []byte, ttl time.Duration, lock DistributedLock) (bool, error)
 }
 
+type valueCompareAndDeleter interface {
+	CompareAndDelete(ctx context.Context, partitionKey, rangeKey string, expectedOld []byte, lock DistributedLock) (bool, error)
+}
+
 func (r *sharedStateRegistry) namespacedKey(key string) string {
 	if r.clusterKey == "" {
 		return key
@@ -109,6 +113,22 @@ func (r *sharedStateRegistry) CompareAndSetValue(
 	}
 	if cas, ok := r.connector.(valueCompareAndSetter); ok {
 		return cas.CompareAndSet(ctx, fkey, sharedKVRangeKey, expectedOld, newValue, ttl, lock)
+	}
+	return false, ErrUnsupportedAtomicKV
+}
+
+func (r *sharedStateRegistry) CompareAndDeleteValue(
+	ctx context.Context,
+	key string,
+	expectedOld []byte,
+	lock DistributedLock,
+) (bool, error) {
+	fkey := r.namespacedKey(key)
+	if r.useLocalKV() {
+		return r.ensureLocalKV().compareAndDelete(fkey, expectedOld, lock)
+	}
+	if cad, ok := r.connector.(valueCompareAndDeleter); ok {
+		return cad.CompareAndDelete(ctx, fkey, sharedKVRangeKey, expectedOld, lock)
 	}
 	return false, ErrUnsupportedAtomicKV
 }
@@ -369,6 +389,40 @@ func (s *localEphemeralStore) compareAndSet(
 		return false, err
 	}
 	s.putEntryLocked(key, cp, exp)
+	return true, nil
+}
+
+func (s *localEphemeralStore) compareAndDelete(
+	key string,
+	expectedOld []byte,
+	lock DistributedLock,
+) (bool, error) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lock != nil && !lock.IsNil() {
+		ll, ok := lock.(*localKeyLock)
+		if !ok || ll.rl == nil || ll.key != key || ll.unlocked.Load() {
+			return false, ErrLockFenceLost
+		}
+		if ll.rl.holderToken != ll.token || (!ll.rl.expiresAt.IsZero() && !now.Before(ll.rl.expiresAt)) {
+			return false, ErrLockFenceLost
+		}
+	}
+
+	entry, ok := s.entries[key]
+	if !ok {
+		return false, nil
+	}
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		s.deleteEntryLocked(key, entry)
+		return false, nil
+	}
+	if !bytes.Equal(entry.value, expectedOld) {
+		return false, nil
+	}
+	s.deleteEntryLocked(key, entry)
 	return true, nil
 }
 

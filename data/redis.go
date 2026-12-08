@@ -837,6 +837,88 @@ func (r *RedisConnector) CompareAndSet(
 	}
 }
 
+var redisCompareAndDeleteScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if cur ~= ARGV[1] then
+	return 0
+end
+redis.call("DEL", KEYS[1])
+return 1
+`)
+
+var redisCompareAndDeleteFencedScript = redis.NewScript(`
+if redis.call("GET", KEYS[2]) ~= ARGV[2] then
+	return -1
+end
+local cur = redis.call("GET", KEYS[1])
+if cur ~= ARGV[1] then
+	return 0
+end
+redis.call("DEL", KEYS[1])
+return 1
+`)
+
+// CompareAndDelete atomically deletes partitionKey:rangeKey only if the current
+// stored value equals expectedOld and, when lock is non-nil, the Redis lock key
+// still holds this holder's token.
+func (r *RedisConnector) CompareAndDelete(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld []byte,
+	lock DistributedLock,
+) (bool, error) {
+	ctx, span := common.StartSpan(ctx, "RedisConnector.CompareAndDelete")
+	defer span.End()
+
+	if err := r.checkReady(); err != nil {
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+
+	valKey := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
+	ctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+
+	var (
+		status int64
+		err    error
+	)
+	if lock != nil && !lock.IsNil() {
+		rl, ok := lock.(*redisLock)
+		if !ok || rl.token == "" {
+			return false, ErrLockFenceLost
+		}
+		status, err = redisCompareAndDeleteFencedScript.Run(
+			ctx,
+			r.client.Load(),
+			[]string{valKey, redisLockKey(rl.key)},
+			expectedOld,
+			rl.token,
+		).Int64()
+	} else {
+		status, err = redisCompareAndDeleteScript.Run(
+			ctx,
+			r.client.Load(),
+			[]string{valKey},
+			expectedOld,
+		).Int64()
+	}
+	if err != nil {
+		r.logger.Warn().Err(err).Str("key", valKey).Msg("failed to CompareAndDelete in Redis")
+		r.markConnectionAsLostIfNecessary(err)
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+	switch status {
+	case 1:
+		return true, nil
+	case -1:
+		return false, ErrLockFenceLost
+	default:
+		return false, nil
+	}
+}
+
 func (r *RedisConnector) List(ctx context.Context, index string, limit int, paginationToken string) ([]KeyValuePair, string, error) {
 	ctx, span := common.StartSpan(ctx, "RedisConnector.List")
 	defer span.End()

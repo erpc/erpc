@@ -1033,13 +1033,17 @@ func TestVirtualFilters_RealRedisMultiPodHandoff(t *testing.T) {
 	assert.Equal(t, []string{chain.CanonAt(curTip + 1).Hash.Hex()}, vfCountStrings(t, jrr.GetResultBytes()))
 	resp.Release()
 
-	// Now Pod A attempts to commit its stale cursor using its expired Redis lock -> ErrLockFenceLost.
+	// Now Pod A attempts to commit or invalidate using its expired Redis lock -> ErrLockFenceLost.
 	stA.CursorBlock = int64(curTip)
 	err = podA.commitVirtualFilterState(ctx, fenceFilterID, rawA, stA, lockA)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, data.ErrLockFenceLost), "expired Redis lock must fail fenced commit with ErrLockFenceLost, got: %v", err)
 
-	// Redis still holds Pod B's cursor (curTip+1).
+	err = podA.invalidateVirtualFilterState(ctx, fenceFilterID, rawA, lockA)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, data.ErrLockFenceLost), "expired Redis lock must fail fenced invalidation with ErrLockFenceLost, got: %v", err)
+
+	// Redis still holds Pod B's filter and cursor (curTip+1).
 	stAfter, _, foundAfter, err := podB.loadVirtualFilterState(ctx, fenceFilterID, "n/a")
 	require.NoError(t, err)
 	require.True(t, foundAfter)
@@ -1057,8 +1061,35 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Configure a consensus selector on eth_getLogs that picks "fallback" (quorum 1)
+	// when ctx.user?.auth === "secret" and "strict" (quorum 3, unreachable with 2
+	// upstreams) otherwise. Proves virtual-filter synthetic eth_getLogs reads preserve
+	// the verified AuthStrategy stamp for consensus policy selection.
 	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
 		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+		nw.Failsafe = []*common.FailsafeConfig{{
+			MatchMethod: "eth_getLogs",
+			Consensus: &common.ConsensusPolicyConfig{
+				MaxParticipants:         3,
+				AgreementThreshold:      3,
+				LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+				CustomPolicy: &common.ConsensusCustomPolicyConfig{
+					EvalFunction: `(ctx) => ctx.user?.auth === "secret" ? "fallback" : "strict"`,
+				},
+				Policies: map[string]*common.ConsensusPolicyConfig{
+					"fallback": {
+						MaxParticipants:         1,
+						AgreementThreshold:      1,
+						LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+					},
+					"strict": {
+						MaxParticipants:         3,
+						AgreementThreshold:      3,
+						LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+					},
+				},
+			},
+		}}
 	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
 	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
 
@@ -1079,9 +1110,10 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 	t.Cleanup(nw.wait)
 
 	type seenSubreq struct {
-		user   string
-		agent  string
-		authOk bool
+		user     string
+		agent    string
+		authName string
+		authOk   bool
 	}
 	var (
 		mu       sync.Mutex
@@ -1093,12 +1125,13 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 			ClientInterface: baseClient,
 			onSend: func(r *common.NormalizedRequest) {
 				if m, merr := r.Method(); merr == nil && m == "eth_getLogs" {
-					_, authOk := r.ExecState().AuthStrategy()
+					authName, authOk := r.ExecState().AuthStrategy()
 					mu.Lock()
 					captured = append(captured, seenSubreq{
-						user:   r.UserId(),
-						agent:  r.AgentName(),
-						authOk: authOk,
+						user:     r.UserId(),
+						agent:    r.AgentName(),
+						authName: authName,
+						authOk:   authOk,
 					})
 					mu.Unlock()
 				}
@@ -1106,23 +1139,35 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 		}
 	}
 
-	makeReq := func(method string, params []interface{}) *common.NormalizedRequest {
+	makeReq := func(method string, params []interface{}, authStrat string) *common.NormalizedRequest {
 		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
 		r.SetNetwork(nw)
 		r.SetAgentName("viem-filter-client")
 		r.SetUser(&common.User{Id: "tenant_ctx"})
-		authStrat := "secret"
-		r.ExecState().SetAuthStrategy(&authStrat)
+		if authStrat != "" {
+			s := authStrat
+			r.ExecState().SetAuthStrategy(&s)
+		}
 		return r
 	}
 
-	createResp, err := nw.Forward(ctx, makeReq("eth_newFilter", []interface{}{map[string]interface{}{}}))
+	createResp, err := nw.Forward(ctx, makeReq("eth_newFilter", []interface{}{map[string]interface{}{}}, "secret"))
 	require.NoError(t, err)
 	defer createResp.Release()
 	jrr, err := createResp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	var filterID string
 	require.NoError(t, json.Unmarshal(jrr.GetResultBytes(), &filterID))
+
+	// Also create a second filter for an unauthenticated caller to confirm "strict"
+	// policy fails consensus while the authenticated caller's "fallback" policy succeeds.
+	unauthCreate, err := nw.Forward(ctx, makeReq("eth_newFilter", []interface{}{map[string]interface{}{}}, ""))
+	require.NoError(t, err)
+	defer unauthCreate.Release()
+	ujrr, err := unauthCreate.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	var unauthFilterID string
+	require.NoError(t, json.Unmarshal(ujrr.GetResultBytes(), &unauthFilterID))
 
 	base := chain.Tip().Number
 	nw.chainTracker.MarkRead()
@@ -1132,8 +1177,16 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 		return ok && h.Number == base+1
 	}, 10*time.Second, 20*time.Millisecond)
 
-	pollResp, err := nw.Forward(ctx, makeReq("eth_getFilterChanges", []interface{}{filterID}))
-	require.NoError(t, err)
+	// Unauthenticated poll hits the "strict" (3-of-3) consensus policy and fails.
+	_, unauthErr := nw.Forward(ctx, makeReq("eth_getFilterChanges", []interface{}{unauthFilterID}, ""))
+	require.Error(t, unauthErr, "unauthenticated filter poll must hit strict consensus policy and fail with 2 upstreams")
+
+	// Authenticated poll preserves AuthStrategy="secret", selects "fallback" (1-of-1), and succeeds.
+	mu.Lock()
+	captured = nil
+	mu.Unlock()
+	pollResp, err := nw.Forward(ctx, makeReq("eth_getFilterChanges", []interface{}{filterID}, "secret"))
+	require.NoError(t, err, "authenticated filter poll must select named fallback consensus policy and succeed")
 	pollResp.Release()
 
 	mu.Lock()
@@ -1143,7 +1196,8 @@ func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
 	for _, c := range got {
 		assert.Equal(t, "viem-filter-client", c.agent, "subrequest must inherit parent agent_name")
 		assert.Equal(t, "n/a", c.user, "subrequest must not leak parent user into per-user rate limiters")
-		assert.False(t, c.authOk, "subrequest must not leak parent auth strategy into consensus selector")
+		assert.True(t, c.authOk, "subrequest must preserve verified parent auth strategy for consensus policy selection")
+		assert.Equal(t, "secret", c.authName)
 	}
 }
 
@@ -2357,4 +2411,213 @@ func TestVirtualFilters_GetLogsSplitOnErrorRecovery(t *testing.T) {
 	for b := base + 1; b <= base+4; b++ {
 		assert.Greater(t, seenBlocks[b], 0, "split-on-error recovery missing logs from block %d", b)
 	}
+}
+
+// TestVirtualFilters_ReorgFollowedByFinalityBeforeNextPoll verifies that a
+// stored unfinalized CursorHash is still checked against the canonical block
+// even when finality has since advanced past CursorBlock on the replacement
+// branch (never skipping retractions/replays or pruning orphan logs first).
+func TestVirtualFilters_ReorgFollowedByFinalityBeforeNextPoll(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 101, History: 80, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{
+			Enabled:     true,
+			ReorgWindow: 32,
+		}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := nw.Forward(ctx, r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Poll 1: deliver unfinalized block base+1 on branch A.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	oldH := chain.CanonAt(base + 1).Hash.Hex()
+	awaitView(base+1, oldH)
+
+	p1Raw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	origLogs := vfCountLogs(t, p1Raw)
+	require.NotEmpty(t, origLogs)
+
+	// Reorg block base+1 to branch B, then mint 70 more blocks so finality
+	// advances strictly PAST base+1 BEFORE Poll 2 arrives!
+	_, _ = chain.Reorg(1)
+	newH := chain.CanonAt(base + 1).Hash.Hex()
+	require.NotEqual(t, oldH, newH)
+	vfMint(chain, 70)
+	finalTip := chain.Tip().Number
+	awaitView(finalTip, chain.CanonAt(finalTip).Hash.Hex())
+
+	nw.refreshFinalized(ctx, "")
+	require.Eventually(t, func() bool {
+		h := nw.headFor(tipScope{})
+		return h != nil && uint64(h.Finalized) >= base+1
+	}, 5*time.Second, 20*time.Millisecond, "finalizedBlock must advance past replaced CursorBlock before Poll 2")
+
+	// Poll 2 must STILL verify stored CursorHash (oldH != newH), retract oldH
+	// logs with removed:true, and emit canonical newH replacement logs.
+	p2Raw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	p2Logs := vfCountLogs(t, p2Raw)
+	require.NotEmpty(t, p2Logs)
+
+	removedCount := 0
+	seenNewH := false
+	seenCanonical := false
+	for _, entry := range p2Logs {
+		if rm, _ := entry["removed"].(bool); rm {
+			assert.False(t, seenCanonical, "removed:true retractions must precede canonical logs")
+			assert.Equal(t, oldH, entry["blockHash"])
+			removedCount++
+		} else {
+			seenCanonical = true
+			if entry["blockHash"] == newH {
+				seenNewH = true
+			}
+		}
+	}
+	assert.Equal(t, len(origLogs), removedCount, "every orphaned log delivered before finality must be retracted")
+	assert.True(t, seenNewH, "canonical replacement logs at base+1 must be delivered")
+}
+
+// TestVirtualFilters_FencedInvalidationDoesNotDeleteNewerCommit verifies that
+// automatic filter invalidation is fenced by both lock lease and snapshot bytes:
+// a stale holder whose lease expired while a newer poll advanced the cursor
+// fails with ErrLockFenceLost and never deletes the active filter.
+func TestVirtualFilters_FencedInvalidationDoesNotDeleteNewerCommit(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 103, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		var gerr error
+		nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+		if gerr != nil || nw == nil || nw.chainTracker == nil {
+			return false
+		}
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == chain.Tip().Number
+	}, 15*time.Second, 20*time.Millisecond)
+	t.Cleanup(nw.wait)
+
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := nw.Forward(ctx, r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	fRaw, err := call("eth_newBlockFilter", []interface{}{})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Holder A loads snapshot rawA under a short 100ms lease.
+	_, rawA, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	lockA, err := nw.virtualFilterStore().LockKey(ctx, nw.virtualFilterKey(filterID), 100*time.Millisecond, time.Second)
+	require.NoError(t, err)
+	defer func() { _ = lockA.Unlock(context.Background()) }()
+
+	// Lease expires while a newer poll advances the cursor cleanly.
+	time.Sleep(150 * time.Millisecond)
+	base := chain.Tip().Number
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	require.Eventually(t, func() bool {
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == base+1
+	}, 10*time.Second, 20*time.Millisecond)
+	_, err = call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+
+	// Stale Holder A attempts automatic invalidation -> must fail with ErrLockFenceLost
+	// and MUST NOT delete the filter or its newer cursor!
+	invErr := nw.invalidateVirtualFilterState(ctx, filterID, rawA, lockA)
+	require.Error(t, invErr)
+	assert.ErrorIs(t, invErr, data.ErrLockFenceLost)
+
+	stAfter, _, stillFound, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, stillFound, "fenced invalidation must never delete a filter advanced by a newer poll")
+	assert.Equal(t, int64(base+1), stAfter.CursorBlock)
 }
