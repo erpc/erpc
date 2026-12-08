@@ -89,11 +89,11 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
 					errorFrom(a, errors.New("dial timeout"), 0),
-					resultFrom(t, b, "0xhash", 1),
+					resultFrom(t, b, "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef", 1),
 					errorFrom(c, errors.New("connection reset"), 2),
 				}
 			},
-			wantValue: `"0xhash"`,
+			wantValue: `"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"`,
 		},
 		{
 			name:   "highest value wins only among values meeting the threshold",
@@ -895,5 +895,39 @@ func TestExtractFieldValues(t *testing.T) {
 				assert.Equal(t, w, got[i].Int64())
 			}
 		})
+	}
+}
+
+// TestConsensus_TiedPresentQuorumsDisputeUnderDefaults verifies that under the
+// default consensus settings (disputeBehavior=returnError, preferNonEmpty=true,
+// preferLargerResponses=false), a 4-participant threshold-2 split with two
+// votes for each of two different present results (of different sizes) MUST
+// dispute deterministically rather than letting Go map iteration pick a winner.
+func TestConsensus_TiedPresentQuorumsDisputeUnderDefaults(t *testing.T) {
+	cfg := &config{
+		maxParticipants:         4,
+		agreementThreshold:      2,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+		preferNonEmpty:          true,
+		preferLargerResponses:   false,
+	}
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+	u4 := common.NewFakeUpstream("rpc-4")
+
+	for i := 0; i < 50; i++ {
+		analysis := analyze(cfg, []*execResult{
+			resultFrom(t, u1, "0x1", 0),
+			resultFrom(t, u2, "0x1", 1),
+			resultFrom(t, u3, "0x1234567890abcdef", 2),
+			resultFrom(t, u4, "0x1234567890abcdef", 3),
+		})
+		winner := winnerOf(cfg, analysis)
+		require.NotNil(t, winner)
+		require.Error(t, winner.Error, "iter %d: tied 2-2 present quorums under defaults must dispute", i)
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
+		assert.Nil(t, winner.Result)
 	}
 }

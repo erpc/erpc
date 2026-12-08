@@ -55,12 +55,13 @@ func TestTxBroadcastExemptionCaseInsensitive(t *testing.T) {
 	assert.False(t, isTxBroadcastMethod("eth_call"))
 	assert.False(t, isTxBroadcastMethod("getBlock"))
 
-	txHash := "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-	jrpc, err := common.NewJsonRpcResponse(1, txHash, nil)
-	require.NoError(t, err)
-	resp := common.NewNormalizedResponse().WithJsonRpcResponse(jrpc)
+	evmHash := "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	svmSig := "5VERYFAKE58sigxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
-	mkAnalysis := func(method string) *consensusAnalysis {
+	mkAnalysis := func(method, ack string) *consensusAnalysis {
+		jrpc, err := common.NewJsonRpcResponse(1, ack, nil)
+		require.NoError(t, err)
+		resp := common.NewNormalizedResponse().WithJsonRpcResponse(jrpc)
 		return &consensusAnalysis{
 			config: &config{maxParticipants: 3, agreementThreshold: 2},
 			groups: map[string]*responseGroup{
@@ -81,14 +82,21 @@ func TestTxBroadcastExemptionCaseInsensitive(t *testing.T) {
 	// The first-valid-response rule fires for a mixed-case broadcast exactly as
 	// it does for canonical casing — one accepted broadcast propagates network
 	// wide, so waiting for a quorum proves nothing either way.
-	for _, casing := range []string{"eth_sendRawTransaction", "Eth_SendRawTransaction", "SENDTRANSACTION"} {
+	for _, tc := range []struct {
+		method string
+		ack    string
+	}{
+		{"eth_sendRawTransaction", evmHash},
+		{"Eth_SendRawTransaction", evmHash},
+		{"SENDTRANSACTION", svmSig},
+	} {
 		matched := false
 		for i := range consensusRules {
-			if consensusRules[i].Condition(mkAnalysis(casing)) {
+			if consensusRules[i].Condition(mkAnalysis(tc.method, tc.ack)) {
 				matched = consensusRules[i].Description == "tx broadcast: return first valid tx hash/signature response"
 				break
 			}
 		}
-		assert.True(t, matched, "casing %s must match the broadcast rule", casing)
+		assert.True(t, matched, "casing %s must match the broadcast rule", tc.method)
 	}
 }

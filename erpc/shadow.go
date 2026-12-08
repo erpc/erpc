@@ -114,24 +114,19 @@ func (p *PreparedProject) executeShadowRequests(
 			pinHeight = evm.LatestSentAs(ctx, origReq, resp.Upstream())
 		}
 	} else if network.Architecture() == common.ArchitectureEvm {
-		// Preserve the primary's block pin on error mirroring: first prefer an
-		// explicit latest-tag translation, then the request's pinned EvmHead
-		// (used by WithWireParams PinLatestTag dispatches whose parsed params
-		// kept "latest"), else the last attempted upstream's polled head.
+		// On a primary error, use ONLY a height the primary actually sent on
+		// the wire: an interpolated latest-tag height (TagBlockNumber) or an
+		// explicit WithWireParams PinLatestTag height (EvmWirePinHeight).
+		// Never infer a pin from the network head when the tag was left as
+		// "latest" (e.g. translateLatestTag: false or skipInterpolation: true):
+		// pin-required shadow targets skip the error sample below when unknown.
 		if evm.RequestBlockTag(ctx, origReq) == "latest" {
 			if n := evm.TagBlockNumber(ctx, origReq); n > 0 {
 				pinHeight = n
-			} else if h := origReq.EvmHead(); h != nil && h.Latest > 0 {
-				pinHeight = h.Latest
 			}
 		}
 		if pinHeight <= 0 {
-			pinHeight = evm.LatestSentAs(ctx, origReq, origReq.LastUpstream())
-		}
-		if pinHeight <= 0 {
-			if h := origReq.EvmHead(); h != nil && h.Latest > 0 {
-				pinHeight = h.Latest
-			}
+			pinHeight = origReq.EvmWirePinHeight()
 		}
 	}
 	finalityLabel := primaryFinality.String()

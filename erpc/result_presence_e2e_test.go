@@ -681,6 +681,9 @@ type fakeSvmRootedNetwork struct {
 
 var _ common.SvmNetwork = (*fakeSvmRootedNetwork)(nil)
 
+func (f *fakeSvmRootedNetwork) Id() string        { return "svm:mainnet-beta" }
+func (f *fakeSvmRootedNetwork) Label() string     { return "svm:mainnet-beta" }
+func (f *fakeSvmRootedNetwork) ProjectId() string { return "test-prj" }
 func (f *fakeSvmRootedNetwork) Architecture() common.NetworkArchitecture {
 	return common.ArchitectureSvm
 }
@@ -1589,6 +1592,7 @@ func (f *fakeEvmFinalityNetwork) Config() *common.NetworkConfig {
 	return &common.NetworkConfig{Architecture: common.ArchitectureEvm}
 }
 
+func (f *fakeEvmFinalityNetwork) Id() string        { return "evm:123" }
 func (f *fakeEvmFinalityNetwork) ProjectId() string { return "test-prj" }
 func (f *fakeEvmFinalityNetwork) Label() string     { return "evm:123" }
 
@@ -2184,57 +2188,108 @@ func TestResultPresence_TerminalRetryExhaustionKeepsHigherRankedEmptyArray(t *te
 // TestResultPresence_ShadowErrorMirroringPreservesPrimaryPinBlockTag verifies
 // that when a primary latest-state read (eth_call) pinned via PinLatestTag
 // fails with a non-client error, shadow error mirroring preserves the primary
-// block height pin instead of sending an unpinned "latest" tag.
+// block height pin instead of sending an unpinned "latest" tag — AND when the
+// primary left "latest" unpinned on the wire (translateLatestTag: false), a
+// PinBlockTag shadow skips the error sample rather than guessing network head.
 func TestResultPresence_ShadowErrorMirroringPreservesPrimaryPinBlockTag(t *testing.T) {
-	const head = "0x11118888"
-	const shadowId = "shadow-err-pin"
-	f := newShadowCmpFixture(t, "shadow_err_pin", func(primary *common.UpstreamConfig, network *common.NetworkConfig) {
-		primary.Evm.PinLatestTag = util.BoolPtr(true)
-	}, &common.UpstreamConfig{
-		Id:       shadowId,
-		Endpoint: "http://rpc2.localhost",
-		Shadow:   &common.ShadowUpstreamConfig{PinBlockTag: true},
+	t.Run("PreservesExplicitWirePin", func(t *testing.T) {
+		const head = "0x11118888"
+		const shadowId = "shadow-err-pin"
+		f := newShadowCmpFixture(t, "shadow_err_pin", func(primary *common.UpstreamConfig, network *common.NetworkConfig) {
+			primary.Evm.PinLatestTag = util.BoolPtr(true)
+		}, &common.UpstreamConfig{
+			Id:       shadowId,
+			Endpoint: "http://rpc2.localhost",
+			Shadow:   &common.ShadowUpstreamConfig{PinBlockTag: true},
+		})
+		for _, u := range f.prj.upstreamsRegistry.GetNetworkUpstreams(f.ctx, util.EvmNetworkId(123)) {
+			shadowCmpWaitHead(t, u, 0x11118888)
+			voteHead(t, f.network, u, 0x11118888)
+		}
+
+		var primaryBody atomic.Value
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				if strings.Contains(body, `"method":"eth_call"`) {
+					primaryBody.Store(body)
+					return true
+				}
+				return false
+			}).
+			Reply(500).
+			BodyString("primary backend failure")
+		shadowHits := shadowCmpMock("rpc2.localhost", "eth_call", `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
+
+		before := shadowCmpOutcomes(shadowId, "eth_call")
+		transErrToPresent := map[string]string{
+			"upstream":         shadowId,
+			"category":         "eth_call",
+			"primary_presence": "error",
+			"shadow_presence":  "present",
+		}
+		beforeTrans := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x97ce1c51"},"latest"]}`))
+		_, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), req)
+		require.Error(t, err)
+
+		shadowCmpAwait(t, shadowId, "eth_call", before, shadowCmpOutcome{mismatch: 1})
+		pBody, _ := primaryBody.Load().(string)
+		require.NotEmpty(t, pBody)
+		assert.Equal(t, head, shadowCmpBlockTag(t, pBody), "primary must have been pinned to head")
+		assert.Equal(t, head, shadowCmpBlockTag(t, shadowHits.last()), "shadow error mirror must preserve primary's pinned height instead of sending latest")
+		assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)-beforeTrans)
 	})
-	for _, u := range f.prj.upstreamsRegistry.GetNetworkUpstreams(f.ctx, util.EvmNetworkId(123)) {
-		shadowCmpWaitHead(t, u, 0x11118888)
-		voteHead(t, f.network, u, 0x11118888)
-	}
 
-	var primaryBody atomic.Value
-	gock.New("http://rpc1.localhost").
-		Post("").
-		Persist().
-		Filter(func(r *http.Request) bool {
-			body := util.SafeReadBody(r)
-			if strings.Contains(body, `"method":"eth_call"`) {
-				primaryBody.Store(body)
-				return true
+	t.Run("SkipsUnpinnedErrorWhenTranslateLatestTagFalse", func(t *testing.T) {
+		const shadowId = "shadow-err-unpinned"
+		f := newShadowCmpFixture(t, "shadow_err_unpinned", func(primary *common.UpstreamConfig, network *common.NetworkConfig) {
+			primary.Evm.PinLatestTag = util.BoolPtr(true)
+			network.Methods = &common.MethodsConfig{
+				PreserveDefaultMethods: true,
+				Definitions: map[string]*common.CacheMethodConfig{
+					"eth_call": {ReqRefs: [][]interface{}{{1}}, RespRefs: [][]interface{}{}, TranslateLatestTag: util.BoolPtr(false)},
+				},
 			}
-			return false
-		}).
-		Reply(500).
-		BodyString("primary backend failure")
-	shadowHits := shadowCmpMock("rpc2.localhost", "eth_call", `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
+		}, &common.UpstreamConfig{
+			Id:       shadowId,
+			Endpoint: "http://rpc2.localhost",
+			Shadow:   &common.ShadowUpstreamConfig{PinBlockTag: true},
+		})
+		for _, u := range f.prj.upstreamsRegistry.GetNetworkUpstreams(f.ctx, util.EvmNetworkId(123)) {
+			shadowCmpWaitHead(t, u, 0x11118888)
+			voteHead(t, f.network, u, 0x11118888)
+		}
 
-	before := shadowCmpOutcomes(shadowId, "eth_call")
-	transErrToPresent := map[string]string{
-		"upstream":         shadowId,
-		"category":         "eth_call",
-		"primary_presence": "error",
-		"shadow_presence":  "present",
-	}
-	beforeTrans := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)
+		var primaryBody atomic.Value
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				if strings.Contains(body, `"method":"eth_call"`) {
+					primaryBody.Store(body)
+					return true
+				}
+				return false
+			}).
+			Reply(500).
+			BodyString("primary backend failure")
+		shadowHits := shadowCmpMock("rpc2.localhost", "eth_call", `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
 
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x97ce1c51"},"latest"]}`))
-	_, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), req)
-	require.Error(t, err)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x97ce1c51"},"latest"]}`))
+		_, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), req)
+		require.Error(t, err)
 
-	shadowCmpAwait(t, shadowId, "eth_call", before, shadowCmpOutcome{mismatch: 1})
-	pBody, _ := primaryBody.Load().(string)
-	require.NotEmpty(t, pBody)
-	assert.Equal(t, head, shadowCmpBlockTag(t, pBody), "primary must have been pinned to head")
-	assert.Equal(t, head, shadowCmpBlockTag(t, shadowHits.last()), "shadow error mirror must preserve primary's pinned height instead of sending latest")
-	assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)-beforeTrans)
+		pBody, _ := primaryBody.Load().(string)
+		require.NotEmpty(t, pBody)
+		assert.Equal(t, "latest", shadowCmpBlockTag(t, pBody), "primary must have sent unpinned latest when translateLatestTag is false")
+		time.Sleep(150 * time.Millisecond)
+		assert.Equal(t, 0, shadowHits.count(), "pin-required shadow must skip unpinned primary error rather than inferring network head")
+	})
 }
 
 // TestResultPresence_SvmRootedNullAnd32014RecoversOnRetry verifies that on a
@@ -2340,4 +2395,165 @@ func TestResultPresence_SvmRootedNullAnd32014RecoversOnRetry(t *testing.T) {
 	jrr, jerr := resp.JsonRpcResponse(ctx)
 	require.NoError(t, jerr)
 	assert.Contains(t, string(jrr.GetResultBytes()), "hash900")
+}
+
+// TestResultPresence_ArbtraceReplayBlockTransactionsEmptySweepsToData verifies
+// that arbtrace_replayBlockTransactions classifies as a block collection, so an
+// unproven empty [] from rpc1 sweeps to rpc2 and returns its replay data.
+func TestResultPresence_ArbtraceReplayBlockTransactionsEmptySweepsToData(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var rpc1Calls, rpc2Calls atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "arbtrace_replayBlockTransactions")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "arbtrace_replayBlockTransactions")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  []map[string]interface{}{{"transactionHash": "0xarb1", "output": "0x"}},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "arbtrace_replay_sweep",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+			{Id: "rpc2", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("arbtrace_replay_sweep")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"arbtrace_replayBlockTransactions","params":["0x10",["trace"]]}`))
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 must be tried first and return []")
+	assert.Equal(t, int32(1), rpc2Calls.Load(), "rpc2 must be queried after rpc1 returned unproven []")
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(jrr.GetResultBytes()), "0xarb1")
+}
+
+// TestResultPresence_CacheEmptyOnlyRejectsPreExistingScalarZero verifies that
+// BOTH EvmJsonRpcCache.Get and SvmJsonRpcCache.Get enforce Empty=Only on reads,
+// rejecting legacy scalar-zero entries ("0x0" / 0) that may already exist in
+// durable storage from before ResultPresence.
+func TestResultPresence_CacheEmptyOnlyRejectsPreExistingScalarZero(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("EvmEmptyOnlyRejectsScalarZero", func(t *testing.T) {
+		conn, err := data.NewMemoryConnector(ctx, &log.Logger, "mem-evm-only", &common.MemoryConnectorConfig{
+			MaxItems: 1000, MaxTotalSize: "10MB",
+		})
+		require.NoError(t, err)
+		allowCfg := &common.CachePolicyConfig{Connector: "mem-evm-only", Network: "*", Method: "*", Finality: common.DataFinalityStateFinalized, Empty: common.CacheEmptyBehaviorAllow}
+		require.NoError(t, allowCfg.SetDefaults())
+		onlyCfg := &common.CachePolicyConfig{Connector: "mem-evm-only", Network: "*", Method: "*", Finality: common.DataFinalityStateFinalized, Empty: common.CacheEmptyBehaviorOnly}
+		require.NoError(t, onlyCfg.SetDefaults())
+		allowPolicy, err := data.NewCachePolicy(allowCfg, conn)
+		require.NoError(t, err)
+		onlyPolicy, err := data.NewCachePolicy(onlyCfg, conn)
+		require.NoError(t, err)
+
+		evmCache, err := evm.NewEvmJsonRpcCache(ctx, &log.Logger, &common.CacheConfig{})
+		require.NoError(t, err)
+		evmCache.SetPolicies([]*data.CachePolicy{allowPolicy})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x10"]}`))
+		req.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateFinalized})
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0"`), nil),
+		)
+		require.NoError(t, evmCache.Set(ctx, req, resp))
+
+		// Confirm entry exists under Allow, then enforce Empty=Only on read.
+		hitAllow, err := evmCache.Get(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, hitAllow)
+		hitAllow.Release()
+
+		evmCache.SetPolicies([]*data.CachePolicy{onlyPolicy})
+		hitOnly, err := evmCache.Get(ctx, req)
+		require.NoError(t, err)
+		assert.Nil(t, hitOnly, "empty: only must reject a pre-existing scalar zero \"0x0\" on read")
+	})
+
+	t.Run("SvmEmptyOnlyRejectsScalarZero", func(t *testing.T) {
+		conn, err := data.NewMemoryConnector(ctx, &log.Logger, "mem-svm-only", &common.MemoryConnectorConfig{
+			MaxItems: 1000, MaxTotalSize: "10MB",
+		})
+		require.NoError(t, err)
+		allowCfg := &common.CachePolicyConfig{Connector: "mem-svm-only", Network: "*", Method: "*", Finality: common.DataFinalityStateFinalized, Empty: common.CacheEmptyBehaviorAllow}
+		require.NoError(t, allowCfg.SetDefaults())
+		onlyCfg := &common.CachePolicyConfig{Connector: "mem-svm-only", Network: "*", Method: "*", Finality: common.DataFinalityStateFinalized, Empty: common.CacheEmptyBehaviorOnly}
+		require.NoError(t, onlyCfg.SetDefaults())
+		allowPolicy, err := data.NewCachePolicy(allowCfg, conn)
+		require.NoError(t, err)
+		onlyPolicy, err := data.NewCachePolicy(onlyCfg, conn)
+		require.NoError(t, err)
+
+		svmCache, err := svm.NewSvmJsonRpcCache(ctx, &log.Logger, &common.CacheConfig{})
+		require.NoError(t, err)
+		svmCache.SetPolicies([]*data.CachePolicy{allowPolicy})
+
+		net := &fakeSvmRootedNetwork{rootedSlot: 1000}
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlockTime","params":[900]}`))
+		req.SetNetwork(net)
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`0`), nil),
+		)
+		require.NoError(t, svmCache.Set(ctx, req, resp))
+
+		hitAllow, err := svmCache.Get(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, hitAllow)
+		hitAllow.Release()
+
+		svmCache.SetPolicies([]*data.CachePolicy{onlyPolicy})
+		hitOnly, err := svmCache.Get(ctx, req)
+		require.NoError(t, err)
+		assert.Nil(t, hitOnly, "SVM empty: only must reject a pre-existing scalar zero 0 on read")
+	})
 }

@@ -387,6 +387,10 @@ type NormalizedRequest struct {
 	evmBlockNumber      atomic.Value
 	// evmHead is the lane's Head this request took once (spec §7).
 	evmHead atomic.Pointer[EvmHead]
+	// evmWirePinHeight records the explicit block height pinned onto the wire
+	// by evm.PinLatestTag (WithWireParams) without altering parsed params, so
+	// error-path shadow mirroring can reuse the actual attempted wire pin.
+	evmWirePinHeight atomic.Int64
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
 	// evmPinned is whether the view pinned its block when first asked
@@ -1281,6 +1285,24 @@ func (r *NormalizedRequest) MarshalJSON() ([]byte, error) {
 	}
 
 	return nil, nil
+}
+
+// SetEvmWirePinHeight records the explicit block height pinned onto the wire
+// by evm.PinLatestTag for this request.
+func (r *NormalizedRequest) SetEvmWirePinHeight(h int64) {
+	if r == nil || h <= 0 {
+		return
+	}
+	r.evmWirePinHeight.Store(h)
+}
+
+// EvmWirePinHeight returns the explicit block height pinned onto the wire by
+// evm.PinLatestTag, or 0 if no wire pin was applied.
+func (r *NormalizedRequest) EvmWirePinHeight() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.evmWirePinHeight.Load()
 }
 
 // EvmHead is the Head r took, nil before it took one.

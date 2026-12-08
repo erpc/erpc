@@ -241,9 +241,12 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 		}
 		if jrr != nil {
 			// Enforce policy.EmptyState() symmetrically with EvmJsonRpcCache.Get:
-			// a non-present cached value (null / []) under CacheEmptyBehaviorIgnore
-			// is a miss for this policy rather than a cached hit.
-			if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
+			//  - EmptyState=Ignore: non-present cached values (null / []) miss.
+			//  - EmptyState=Only: present cached values (including legacy scalar
+			//    zeros persisted before ResultPresence) miss.
+			presence := jrr.ResultPresence(rpcReq.Method, ctx)
+			if (presence != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore) ||
+				(presence == common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorOnly) {
 				continue
 			}
 			telemetry.MetricCacheGetSuccessHitTotal.WithLabelValues(

@@ -1,6 +1,7 @@
 package consensus
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -590,4 +591,61 @@ func TestSendRawTransaction_FireAndForget_BehaviorDocs(t *testing.T) {
 		assert.False(t, cfg.fireAndForget,
 			"normal mode: remaining requests are cancelled after short-circuit to save resources")
 	})
+}
+
+// TestSendRawTransaction_RejectsMalformedAckBeforeValidHash verifies that a
+// malformed broadcast result such as "0x" or "0x0" does NOT trigger the
+// sendrawtx_first_success shortcut, and once a real 32-byte tx hash arrives
+// the valid hash wins rather than the malformed value.
+func TestSendRawTransaction_RejectsMalformedAckBeforeValidHash(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config{
+		maxParticipants:    3,
+		agreementThreshold: 2,
+		preferNonEmpty:     true,
+		disputeBehavior:    common.ConsensusDisputeBehaviorReturnError,
+	}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdead"]}`))
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+
+	mkResp := func(u common.Upstream, raw string, idx int) *execResult {
+		jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(raw), nil)
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
+		resp.SetUpstream(u)
+		return &execResult{Result: resp, Index: idx}
+	}
+
+	// Step 1: malformed "0x" arrives first with 1 participant still outstanding -> must NOT short-circuit.
+	lg := zerolog.Nop()
+	exec := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+	partial := analyze(cfg, []*execResult{
+		mkResp(u1, `"0x"`, 0),
+		mkResp(u2, `"0x0"`, 1),
+	})
+	partial.method = "eth_sendRawTransaction"
+	if reason, ok := exec.shouldShortCircuit(nil, partial); ok {
+		t.Fatalf("malformed broadcast acks \"0x\"/\"0x0\" must not short-circuit, got reason=%q", reason)
+	}
+
+	// Step 2: real 32-byte tx hash arrives from u3 -> short-circuits immediately and wins.
+	validHash := `"0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"`
+	complete := analyze(cfg, []*execResult{
+		mkResp(u1, `"0x"`, 0),
+		mkResp(u2, `"0x0"`, 1),
+		mkResp(u3, validHash, 2),
+	})
+	complete.method = "eth_sendRawTransaction"
+	reason, ok := exec.shouldShortCircuit(nil, complete)
+	assert.True(t, ok)
+	assert.Equal(t, "sendrawtx_first_success", reason)
+
+	winner := winnerOf(cfg, complete)
+	require.NotNil(t, winner)
+	require.NoError(t, winner.Error)
+	require.NotNil(t, winner.Result)
+	jrr, err := winner.Result.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, validHash, string(jrr.GetResultBytes()))
 }

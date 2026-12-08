@@ -4355,6 +4355,7 @@ func (n *Network) doForward(execSpanCtx context.Context, u common.Upstream, req 
 			}
 			return nil, common.NewErrUpstreamBlockUnavailable(u.Id(), 0, latest, finalized)
 		}
+		req.SetEvmWirePinHeight(height)
 		execSpanCtx = common.WithWireParams(execSpanCtx, req, params)
 	}
 

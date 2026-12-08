@@ -126,11 +126,13 @@ func IsBlockCollectionMethod(method string) bool {
 	switch strings.ToLower(method) {
 	case "eth_getblockreceipts",
 		"debug_getrawreceipts",
+		"debug_traceblock",
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
 		"trace_block",
 		"arbtrace_block",
-		"trace_replayblocktransactions":
+		"trace_replayblocktransactions",
+		"arbtrace_replayblocktransactions":
 		return true
 	default:
 		return false
@@ -151,7 +153,8 @@ func IsEmptyBlockProvableMethod(method string) bool {
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
 		"arbtrace_block",
-		"trace_replayblocktransactions":
+		"trace_replayblocktransactions",
+		"arbtrace_replayblocktransactions":
 		return true
 	default:
 		return false
@@ -193,6 +196,8 @@ func IsPointObjectMethod(method string) bool {
 		"eth_getunclebyblocknumberandindex",
 		"debug_tracetransaction",
 		"trace_transaction",
+		"trace_replaytransaction",
+		"arbtrace_replaytransaction",
 		"trace_get",
 		"getblock",
 		"getblocktime",

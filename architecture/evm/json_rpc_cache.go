@@ -384,12 +384,23 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 				}
 				return
 			}
-			// A non-present result (ResultAbsent / ResultEmptySet) under EmptyState=Ignore
-			// is a miss for THIS policy — report as miss and let peer connectors keep racing.
-			// Valid scalar zeros ("0x0", "0x", 0) classify as ResultPresent and are served
-			// normally under EmptyState=Ignore.
-			if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
+			// Enforce policy.EmptyState() on reads as well as writes:
+			//  - EmptyState=Ignore: non-present results (null / []) are a miss,
+			//    while valid scalar zeros ("0x0", "0x", 0) classify as
+			//    ResultPresent and are served normally.
+			//  - EmptyState=Only: present results (including scalar zeros that may
+			//    have been persisted under an earlier empty heuristic) are a miss.
+			presence := jrr.ResultPresence(rpcReq.Method, ctx)
+			if presence != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
 				policySpan.SetAttributes(attribute.String("cache.get_outcome", "empty_ignored"))
+				select {
+				case results <- fanResult{policy: policy, connector: connector, missReason: "empty_result"}:
+				case <-fanCtx.Done():
+				}
+				return
+			}
+			if presence == common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorOnly {
+				policySpan.SetAttributes(attribute.String("cache.get_outcome", "non_empty_ignored"))
 				select {
 				case results <- fanResult{policy: policy, connector: connector, missReason: "empty_result"}:
 				case <-fanCtx.Done():

@@ -659,6 +659,11 @@ func resultResponseType(ctx context.Context, result *common.NormalizedResponse) 
 	}
 	switch result.ResultPresence(ctx) {
 	case common.ResultPresent:
+		if req := result.Request(); req != nil {
+			if method, err := req.Method(); err == nil && isTxBroadcastMethod(method) && !isValidTxBroadcastAck(method, result) {
+				return ResponseTypeEmpty
+			}
+		}
 		return ResponseTypeNonEmpty
 	case common.ResultEmptySet:
 		if req := result.Request(); req != nil {
