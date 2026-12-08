@@ -479,6 +479,8 @@ func (e *executor) runAnalyzer(
 	tiebreakerDelay := e.config.tiebreakerDelay.ResolveForRequest(originalReq)
 	spawned := initialSpawned
 
+	var waitDeadline time.Time
+	var waitTimer *time.Timer
 	var tiebreakerDeadline time.Time
 	var tiebreakerTimer *time.Timer
 	stopTiebreakerTimer := func() {
@@ -523,12 +525,58 @@ func (e *executor) runAnalyzer(
 		}
 		return tiebreakerTimer.C
 	}
+	// extendWaitCapForReserve preserves the full wait-cap vote budget when a
+	// lazy reserve slot launches after an earlier participant already armed a
+	// wait cap, so an agreeing reserve with normal latency (< maxWaitOnResult)
+	// does not miss the cap and turn an eager quorum into low-participants.
+	extendWaitCapForReserve := func() {
+		if waitDeadline.IsZero() {
+			return
+		}
+		var budget time.Duration
+		hasNonEmpty := false
+		for _, r := range responses {
+			if r != nil && r.Err == nil && r.Result != nil && !r.Result.IsResultEmptyish(ctx) {
+				hasNonEmpty = true
+				break
+			}
+		}
+		if hasNonEmpty && maxWaitOnResult > 0 {
+			budget = maxWaitOnResult
+		} else if maxWaitOnEmpty > 0 {
+			budget = maxWaitOnEmpty
+		}
+		if budget <= 0 {
+			return
+		}
+		extended := time.Now().Add(budget)
+		if !extended.After(waitDeadline) {
+			return
+		}
+		waitDeadline = extended
+		remaining := time.Until(waitDeadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+		if waitTimer == nil {
+			waitTimer = time.NewTimer(remaining)
+		} else {
+			if !waitTimer.Stop() {
+				select {
+				case <-waitTimer.C:
+				default:
+				}
+			}
+			waitTimer.Reset(remaining)
+		}
+	}
 	spawnReserve := func() bool {
 		if spawned >= maxToSpawn || roundCtx.Err() != nil {
 			return false
 		}
 		spawnSlot(spawned)
 		spawned++
+		extendWaitCapForReserve()
 		if spawned >= maxToSpawn {
 			stopTiebreakerTimer()
 		}
@@ -542,8 +590,6 @@ func (e *executor) runAnalyzer(
 	//   - first-response-ever  + maxWaitOnEmpty   (only set when > 0)
 	//   - first-non-empty-resp + maxWaitOnResult  (only set when > 0)
 	// A zero value means "no cap, wait for every participant".
-	var waitDeadline time.Time
-	var waitTimer *time.Timer
 	defer func() {
 		if waitTimer != nil {
 			waitTimer.Stop()
@@ -749,7 +795,8 @@ func (e *executor) runAnalyzer(
 		analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
-		if reason, ok := e.shouldShortCircuit(winner, analysis); ok {
+		if reason, ok := e.shouldShortCircuit(winner, analysis); ok &&
+			(!lazyMode || spawned >= maxToSpawn || reason != "unassailable_lead" || hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
 			shortCircuited = true
 			shortCircuitReason = reason
 			stopTiebreakerTimer()
@@ -1027,12 +1074,39 @@ func (p *roundPace) idleThrough(deadline time.Time, received int, spawned int) b
 	return delivered == received && delivered < spawned
 }
 
+// hasStrictLeadOverRemaining reports whether the leading non-empty valid group
+// holds a STRICT lead over every other valid group plus all remaining
+// uncollected participants (lead > maxToSpawn - collected). Required before
+// skipping unspawned lazy reserves so an even-N split quorum (e.g. A/A vs B/B
+// in 2-of-4) cannot be silently suppressed.
+func hasStrictLeadOverRemaining(a *consensusAnalysis, maxToSpawn int) bool {
+	if a == nil {
+		return false
+	}
+	best := a.getBestByCount()
+	if best == nil || best.ResponseType != ResponseTypeNonEmpty {
+		return false
+	}
+	secondCount := 0
+	for _, g := range a.getValidGroups() {
+		if g.Hash == best.Hash {
+			continue
+		}
+		if g.Count > secondCount {
+			secondCount = g.Count
+		}
+	}
+	remaining := maxToSpawn - a.collectedResponses
+	return best.Count-secondCount > remaining
+}
+
 // computeInitialParticipants returns the number of consensus participant slots
 // to launch at t=0. When lazyParticipants is disabled or short-circuiting is
 // structurally impossible (fireAndForget, preferLargerResponses, tx broadcasts,
 // or preferHighestValueFor on this method), it returns maxToSpawn (eager).
 // Otherwise it returns the smallest wave that can satisfy agreementThreshold,
-// achieve an unassailable lead (2*W >= maxToSpawn), and include all promoted
+// achieve a STRICT majority over all unspawned reserves (2*W > maxToSpawn, so
+// an even-N split quorum can never be suppressed), and include all promoted
 // requiredParticipants upfront.
 func (e *executor) computeInitialParticipants(maxToSpawn int, method string, promotedCount int) int {
 	if !e.config.lazyParticipants || maxToSpawn <= 1 {
@@ -1049,8 +1123,8 @@ func (e *executor) computeInitialParticipants(maxToSpawn int, method string, pro
 		threshold = 1
 	}
 	initial := threshold
-	if unassailableMin := (maxToSpawn + 1) / 2; unassailableMin > initial {
-		initial = unassailableMin
+	if strictMajorityMin := maxToSpawn/2 + 1; strictMajorityMin > initial {
+		initial = strictMajorityMin
 	}
 	if promotedCount > initial {
 		initial = promotedCount
@@ -1062,9 +1136,9 @@ func (e *executor) computeInitialParticipants(maxToSpawn int, method string, pro
 }
 
 // neededParticipants computes the minimum total spawned participant count
-// needed for the round to still reach a short-circuitable quorum (or advance
-// after the current wave finishes without short-circuiting). Never shrinks
-// below spawned and never exceeds maxToSpawn.
+// needed for the round to still reach a strictly unassailable quorum (or
+// advance after the current wave finishes without short-circuiting). Never
+// shrinks below spawned and never exceeds maxToSpawn.
 func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spawned, maxToSpawn int) int {
 	target := spawned
 	if received >= spawned && spawned < maxToSpawn {
@@ -1103,7 +1177,10 @@ func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spa
 	}
 
 	needThreshold := received + max(threshold-bestNonEmpty, 0)
-	needLead := (maxToSpawn + received + secondOtherForNonEmpty - bestNonEmpty + 1) / 2
+	// Require strict lead over all remaining unspawned slots:
+	// (bestNonEmpty + spawned - received) - secondOther > maxToSpawn - spawned
+	// <=> 2*spawned > maxToSpawn + received + secondOther - bestNonEmpty
+	needLead := (maxToSpawn+received+secondOtherForNonEmpty-bestNonEmpty)/2 + 1
 	need := max(needThreshold, needLead)
 
 	acceptMostCommon := e.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
@@ -1116,9 +1193,14 @@ func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spa
 				bestErr = g.Count
 			}
 		}
-		needErr := received + max(threshold-bestErr, 0)
-		if needErr < need {
-			need = needErr
+		// Only let an actual observed consensus-error group reduce the
+		// replacement target; a hypothetical error quorum (bestErr == 0) must
+		// not postpone recovering from an infrastructure failure.
+		if bestErr > 0 {
+			needErr := received + max(threshold-bestErr, 0)
+			if needErr < need {
+				need = needErr
+			}
 		}
 	}
 
