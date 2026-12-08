@@ -36,6 +36,9 @@ type clockNet struct {
 	top   uint64
 	owed  *owedVote
 	asks  map[string]int // clock Asks per voter
+	// realDelay makes EvmAskHead wait for the voter's actual RTT instead of
+	// backdating At, so timed cadence tests observe real in-flight latency.
+	realDelay bool
 	// A timed chain's: block k is minted at t0 + k·mint, none above halt
 	// once it is set; heads counts the view heads, sampled is the third,
 	// the block time's first sample, and came each block's first answer.
@@ -71,6 +74,15 @@ type laneVoter struct {
 type justAsked struct{ common.EvmStatePoller }
 
 func (justAsked) LatestAskAt() time.Time { return time.Now() }
+
+// askedAt is a poller whose last local fetch happened at a fixed timestamp,
+// so tests can control dueTurns ordering deterministically.
+type askedAt struct {
+	common.EvmStatePoller
+	at time.Time
+}
+
+func (p askedAt) LatestAskAt() time.Time { return p.at }
 
 // backingOff is a poller whose head fetches back off until until.
 type backingOff struct {
@@ -176,8 +188,20 @@ func (n *clockNet) vote(id string, num uint64, sent time.Time) json.RawMessage {
 	return raw
 }
 
-func (n *clockNet) EvmAskHead(_ context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, reason common.AskReason) common.HeadAnswer {
+func (n *clockNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, reason common.AskReason) common.HeadAnswer {
 	sent := time.Now().Add(-n.rtt[id])
+	if n.realDelay {
+		sent = time.Now()
+		if d := n.rtt[id]; d > 0 {
+			timer := time.NewTimer(d)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return common.HeadAnswer{Outcome: common.AskFetched, At: sent, Err: ctx.Err()}
+			}
+		}
+	}
 	n.mu.Lock()
 	if reason == common.AskClock {
 		n.asks[id]++
@@ -268,14 +292,64 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 7, "each voter polled every block takes its turns: %v", got)
 	})
 
-	t.Run("with no turn due the first fresh voter in selection order takes the block's one fetch", func(t *testing.T) {
+	t.Run("with no turn due the first cadence-capable fresh voter in selection order takes the block's one fetch", func(t *testing.T) {
 		n := newClockNet(t, "evm:clock-fallback",
-			laneVoter{id: "vendor-slow", interval: 10 * time.Second, rtt: 600 * time.Millisecond, polled: true},
-			laneVoter{id: "vendor-fast", interval: 10 * time.Second, rtt: 200 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-primary", interval: 10 * time.Second, rtt: 300 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-fast", interval: 10 * time.Second, rtt: 20 * time.Millisecond, polled: true},
 		)
 		got := n.clockAsks(t, 10)
-		assert.Equal(t, 0, got["vendor-fast"], "the lower-ranked faster voter takes no fetch while the higher-ranked voter is fresh: %v", got)
-		assert.GreaterOrEqual(t, got["vendor-slow"], 9, "the policy-first voter takes the fetches: %v", got)
+		assert.Equal(t, 0, got["vendor-fast"], "the lower-ranked faster voter takes no fetch while the policy-first voter is fresh and sustains cadence: %v", got)
+		assert.GreaterOrEqual(t, got["vendor-primary"], 9, "the policy-first voter takes the fetches: %v", got)
+	})
+
+	t.Run("a policy-first voter whose RTT exceeds block time yields sole probe to a cadence-capable voter", func(t *testing.T) {
+		const chainBT = 100 * time.Millisecond
+		n := newClockNet(t, "evm:clock-over-cadence",
+			laneVoter{id: "vendor-over-bt", interval: 10 * time.Second, rtt: 160 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-keeps-up", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+		)
+		n.realDelay = true
+		n.mintEvery(chainBT)
+		// Wait until block time is sampled AND the cold-start 1s probe finishes
+		// so steady-state bt=100ms planning is active.
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		sampled := n.sampledAt()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= sampled+2
+		}, 10*time.Second, 10*time.Millisecond)
+		hStart, ok := n.c.View().Head()
+		require.True(t, ok)
+		startBlock := hStart.Number
+		n.mu.Lock()
+		baseSlow, baseFast := n.asks["vendor-over-bt"], n.asks["vendor-keeps-up"]
+		n.mu.Unlock()
+		// Keep continuous demand across 12 steady-state blocks (~1.2s).
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= startBlock+12
+		}, 10*time.Second, 15*time.Millisecond)
+		n.mu.Lock()
+		afterAsksSlow := n.asks["vendor-over-bt"] - baseSlow
+		afterAsksFast := n.asks["vendor-keeps-up"] - baseFast
+		n.mu.Unlock()
+		assert.GreaterOrEqual(t, afterAsksFast, 8, "cadence-capable voter must take steady-state probes when primary RTT > bt (slow=%d fast=%d)", afterAsksSlow, afterAsksFast)
+		assert.LessOrEqual(t, afterAsksSlow, 2, "primary whose RTT exceeds bt must not hold the sole probe after measurement (slow=%d fast=%d)", afterAsksSlow, afterAsksFast)
+		// Verify steady-state blocks arrive within a tight freshness budget.
+		var lags []time.Duration
+		for k := startBlock + 2; k <= startBlock+11; k++ {
+			if l, ok := n.lag(k); ok {
+				lags = append(lags, l)
+			}
+		}
+		require.NotEmpty(t, lags)
+		slices.Sort(lags)
+		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag should stay bounded once fast voter takes probes: %v", lags)
 	})
 
 	// node-a has the lowest round trip but gets each block 0.3 block after
@@ -343,7 +417,7 @@ func TestBlockClockTarget(t *testing.T) {
 				c.bound("node-a", 0, true)
 				cands := n.c.clockCandidates()
 				c.target = 6
-				n.c.plan(cands, bt, 0)
+				n.c.plan(cands, time.Now(), bt, 0)
 				c.kEarly = tc.kEarly
 				off := c.off
 				now := time.Now()
@@ -425,7 +499,7 @@ func TestBlockClockTarget(t *testing.T) {
 			c.sampleRTT("node-b", 20*time.Millisecond)
 			c.bound("node-b", 300*time.Millisecond, true)
 			cands := n.c.clockCandidates()
-			n.c.planArrival(cands, 2*time.Second, sk)
+			n.c.planArrival(cands, time.Now(), 2*time.Second, sk)
 			n.c.climb(cands, sk.Add(-150*time.Millisecond), 2*time.Second)
 			for _, f := range c.sent {
 				sent = append(sent, f.id+":"+f.kind)
@@ -674,7 +748,10 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		picked, ok := c.pick(cands, bt)
 		require.True(t, ok)
 		assert.Equal(t, "cheap-a", picked.id)
-		assert.Equal(t, 150*time.Millisecond, c.pickRTT(cands, bt))
+		now := time.Now()
+		probe := c.planProbe(cands, now.Add(bt), bt, 0)
+		assert.Equal(t, "cheap-a", probe.id)
+		assert.Equal(t, now.Add(bt-150*time.Millisecond), probe.at)
 		assert.Equal(t, "cheap-a", c.aheadVoter(cands, bt))
 
 		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
@@ -731,19 +808,109 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 			{id: "cheap-a", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
 			{id: "expensive-fast", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
 		}
-		tr.plan(dueCands, bt, 0)
+		tr.plan(dueCands, now, bt, 0)
 		require.Len(t, c.rungs, 1)
 		assert.Equal(t, "cheap-a", c.rungs[0].id, "high-RTT cheap due turn must not be disqualified by low-RTT expensive voter")
 		assert.Empty(t, c.votes)
 
-		// cachedProbe also picks cheap-a in selection order when both are due and fresh.
+		// cachedProbe picks cheap-a in selection order even when dueTurns admits
+		// BOTH voters (budget = 2 turns) and expensive-fast waited longer.
 		bothDue := []clockCandidate{
-			{id: "cheap-a", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
-			{id: "expensive-fast", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
+			{id: "cheap-a", interval: 200 * time.Millisecond, poller: askedAt{common.NewFakeEvmStatePoller(0, 0), now.Add(-1 * time.Second)}},
+			{id: "expensive-fast", interval: 200 * time.Millisecond, poller: askedAt{common.NewFakeEvmStatePoller(0, 0), now.Add(-5 * time.Second)}},
 		}
+		admitted, _ := c.dueTurns(bothDue, now.Add(25*time.Millisecond), bt)
+		require.Len(t, admitted, 2, "test requires >=2 admitted due turns so cachedProbe chooses between them")
+		require.Equal(t, "expensive-fast", admitted[0].id, "dueTurns must put longest-waiting expensive-fast first before inSelectionOrder")
 		tr.cachedProbe(bothDue, now, now.Add(25*time.Millisecond), bt)
 		require.Len(t, c.rungs, 1)
 		assert.Equal(t, "cheap-a", c.rungs[0].id)
+	})
+
+	t.Run("plan ties forecast probe send time to its voter and fireRung reschedules on replacement", func(t *testing.T) {
+		tr, cands := makeClock()
+		now := time.Now()
+
+		// Case 1: cheap-a (150ms) and cheap-b (120ms) are busy with votes at plan time,
+		// so plan selects expensive-fast (15ms) and binds r.id = "expensive-fast".
+		// When cheap-a frees up before fire time, fireRung keeps expensive-fast
+		// instead of firing cheap-a with only 15ms of lead.
+		var plannedID, firedID string
+		var plannedAt1, sk1 time.Time
+		tr.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c := &tr.clock
+			c.target = 10
+			c.sights = []clockSight{{number: 9, slot: 9, at: now}}
+			c.fit = []clockSight{{number: 9, slot: 9, at: now}}
+			c.voter("cheap-a").out = &clockFire{id: "cheap-a", top: 9}
+			c.voter("cheap-b").out = &clockFire{id: "cheap-b", top: 9}
+			tr.plan(cands, now, bt, 0)
+			if len(c.rungs) == 1 {
+				plannedID, plannedAt1, sk1 = c.rungs[0].id, c.rungs[0].at, c.sk
+				c.voter("cheap-a").out = nil
+				c.voter("cheap-b").out = nil
+				r := c.rungs[0]
+				c.rungs = nil
+				tr.fireRung(cands, r, plannedAt1, bt)
+				if len(c.sent) == 1 {
+					firedID = c.sent[0].id
+				}
+			}
+		}})
+		tr.Sync(t.Context())
+		assert.Equal(t, "expensive-fast", plannedID)
+		assert.Equal(t, sk1.Add(-15*time.Millisecond), plannedAt1)
+		assert.Equal(t, "expensive-fast", firedID, "fireRung must honor planned voter whose RTT timed the rung")
+
+		// Case 2: planned voter (cheap-a, 150ms) becomes busy by send time and
+		// cheap-b is also busy, so replacement is expensive-fast (15ms). Instead
+		// of sending 135ms early, fireRung reschedules to aim - 15ms (respecting floor).
+		tr2, cands2 := makeClock()
+		pace := 220 * time.Millisecond
+		var (
+			p2ID, reschedID        string
+			p2Aim, p2Floor, gotAt  time.Time
+			sentLen, rungsLen      int
+			stillScheduled         bool
+		)
+		tr2.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c2 := &tr2.clock
+			c2.target = 10
+			c2.sights = []clockSight{{number: 9, slot: 9, at: now}}
+			c2.fit = []clockSight{{number: 9, slot: 9, at: now}}
+			c2.lastFire = now
+			tr2.plan(cands2, now, bt, pace)
+			if len(c2.rungs) == 1 {
+				p2ID = c2.rungs[0].id
+				plannedAt := c2.rungs[0].at
+				p2Aim = c2.rungs[0].aim
+				p2Floor = c2.rungs[0].floor
+				c2.voter("cheap-a").out = &clockFire{id: "cheap-a", top: 9}
+				c2.voter("cheap-b").out = &clockFire{id: "cheap-b", top: 9}
+				r := c2.rungs[0]
+				c2.rungs = nil
+				tr2.fireRung(cands2, r, plannedAt, bt)
+				sentLen = len(c2.sent)
+				rungsLen = len(c2.rungs)
+				if rungsLen == 1 {
+					reschedID = c2.rungs[0].id
+					gotAt = c2.rungs[0].at
+				}
+				stillScheduled = c2.scheduled
+			}
+		}})
+		tr2.Sync(t.Context())
+		assert.Equal(t, "cheap-a", p2ID)
+		assert.Equal(t, now.Add(pace), p2Floor)
+		assert.Zero(t, sentLen, "replacement with shorter RTT must not fire early")
+		require.Equal(t, 1, rungsLen)
+		assert.Equal(t, "expensive-fast", reschedID)
+		wantAt := p2Aim.Add(-15 * time.Millisecond)
+		if wantAt.Before(p2Floor) {
+			wantAt = p2Floor
+		}
+		assert.Equal(t, wantAt, gotAt)
+		assert.True(t, stillScheduled, "rescheduled probe must remain marked scheduled")
 	})
 
 	t.Run("planArrival and addTail follow freshness-then-selection order", func(t *testing.T) {
@@ -753,7 +920,7 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		const slotBT = 2 * time.Second
 
 		// No turn due on slot chain -> probe goes to cheap-a (policy-first), not expensive-fast.
-		tr.planArrival(cands, slotBT, sk)
+		tr.planArrival(cands, time.Now(), slotBT, sk)
 		require.Len(t, c.rungs, 1)
 		assert.Equal(t, "cheap-a", c.rungs[0].id)
 		assert.Equal(t, sk.Add(-150*time.Millisecond), c.rungs[0].at)
