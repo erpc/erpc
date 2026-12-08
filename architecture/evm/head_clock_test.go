@@ -190,8 +190,10 @@ func (n *clockNet) vote(id string, num uint64, sent time.Time) json.RawMessage {
 
 func (n *clockNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, reason common.AskReason) common.HeadAnswer {
 	sent := time.Now().Add(-n.rtt[id])
+	queryAt := time.Now()
 	if n.realDelay {
 		sent = time.Now()
+		queryAt = sent
 		if d := n.rtt[id]; d > 0 {
 			timer := time.NewTimer(d)
 			select {
@@ -208,7 +210,7 @@ func (n *clockNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed,
 	}
 	if n.mint > 0 {
 		now := time.Now()
-		num := uint64(now.Sub(n.t0) / n.mint)
+		num := uint64(queryAt.Sub(n.t0) / n.mint)
 		if n.halt > 0 {
 			num = min(num, n.halt)
 		}
@@ -302,6 +304,96 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["vendor-primary"], 9, "the policy-first voter takes the fetches: %v", got)
 	})
 
+	t.Run("timed fixed-cadence lane keeps cadence-capable policy-first primary with bounded lag and no skipped blocks", func(t *testing.T) {
+		const chainBT = 100 * time.Millisecond
+		n := newClockNet(t, "evm:clock-timed-primary",
+			laneVoter{id: "vendor-primary", interval: 10 * time.Second, rtt: 45 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-fast", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+		)
+		n.realDelay = true
+		n.mintEvery(chainBT)
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		sampled := n.sampledAt()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= sampled+2
+		}, 10*time.Second, 10*time.Millisecond)
+		hStart, ok := n.c.View().Head()
+		require.True(t, ok)
+		startBlock := hStart.Number
+		n.mu.Lock()
+		basePrimary, baseFast := n.asks["vendor-primary"], n.asks["vendor-fast"]
+		n.mu.Unlock()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= startBlock+15
+		}, 10*time.Second, 15*time.Millisecond)
+		n.mu.Lock()
+		gotPrimary := n.asks["vendor-primary"] - basePrimary
+		gotFast := n.asks["vendor-fast"] - baseFast
+		n.mu.Unlock()
+		assert.GreaterOrEqual(t, gotPrimary, 8, "cadence-capable policy-first primary must stay selected under real delays (primary=%d fast=%d)", gotPrimary, gotFast)
+		assert.LessOrEqual(t, gotFast, 2, "lower-priority fast voter must not steal steady-state probes (primary=%d fast=%d)", gotPrimary, gotFast)
+		var lags []time.Duration
+		for k := startBlock + 2; k <= startBlock+14; k++ {
+			if l, ok := n.lag(k); ok {
+				lags = append(lags, l)
+			}
+		}
+		require.GreaterOrEqual(t, len(lags), 8, "steady-state blocks must be sighted with no collapse in cadence (primary=%d fast=%d lags=%v)", gotPrimary, gotFast, lags)
+		slices.Sort(lags)
+		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded with 45ms primary on 100ms blocks: %v", lags)
+	})
+
+	t.Run("an over-cadence due turn is kept as a vote at sight rather than becoming the sole forecast rung", func(t *testing.T) {
+		const chainBT = 100 * time.Millisecond
+		n := newClockNet(t, "evm:clock-due-over-cadence",
+			laneVoter{id: "vendor-slow-due", interval: chainBT, rtt: 160 * time.Millisecond},
+			laneVoter{id: "vendor-fast-peer", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+		)
+		n.realDelay = true
+		n.mintEvery(chainBT)
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		sampled := n.sampledAt()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= sampled+2
+		}, 10*time.Second, 10*time.Millisecond)
+		hStart, ok := n.c.View().Head()
+		require.True(t, ok)
+		startBlock := hStart.Number
+		n.mu.Lock()
+		baseFast := n.asks["vendor-fast-peer"]
+		n.mu.Unlock()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= startBlock+15
+		}, 10*time.Second, 15*time.Millisecond)
+		n.mu.Lock()
+		gotFast := n.asks["vendor-fast-peer"] - baseFast
+		n.mu.Unlock()
+		assert.GreaterOrEqual(t, gotFast, 8, "cadence-capable peer must take forecast probes instead of letting 160ms due turn monopolize 100ms lane (fast=%d)", gotFast)
+		var lags []time.Duration
+		for k := startBlock + 2; k <= startBlock+14; k++ {
+			if l, ok := n.lag(k); ok {
+				lags = append(lags, l)
+			}
+		}
+		require.GreaterOrEqual(t, len(lags), 8, "steady-state blocks must be sighted when slow due turn votes at sight: %v", lags)
+		slices.Sort(lags)
+		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded when slow due turn votes at sight: %v", lags)
+	})
+
 	t.Run("a policy-first voter whose RTT exceeds block time yields sole probe to a cadence-capable voter", func(t *testing.T) {
 		const chainBT = 100 * time.Millisecond
 		n := newClockNet(t, "evm:clock-over-cadence",
@@ -328,11 +420,11 @@ func TestBlockClockTarget(t *testing.T) {
 		n.mu.Lock()
 		baseSlow, baseFast := n.asks["vendor-over-bt"], n.asks["vendor-keeps-up"]
 		n.mu.Unlock()
-		// Keep continuous demand across 12 steady-state blocks (~1.2s).
+		// Keep continuous demand across 15 steady-state blocks (~1.5s).
 		require.Eventually(t, func() bool {
 			n.c.MarkRead()
 			h, ok := n.c.View().Head()
-			return ok && h.Number >= startBlock+12
+			return ok && h.Number >= startBlock+15
 		}, 10*time.Second, 15*time.Millisecond)
 		n.mu.Lock()
 		afterAsksSlow := n.asks["vendor-over-bt"] - baseSlow
@@ -342,12 +434,12 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.LessOrEqual(t, afterAsksSlow, 2, "primary whose RTT exceeds bt must not hold the sole probe after measurement (slow=%d fast=%d)", afterAsksSlow, afterAsksFast)
 		// Verify steady-state blocks arrive within a tight freshness budget.
 		var lags []time.Duration
-		for k := startBlock + 2; k <= startBlock+11; k++ {
+		for k := startBlock + 2; k <= startBlock+14; k++ {
 			if l, ok := n.lag(k); ok {
 				lags = append(lags, l)
 			}
 		}
-		require.NotEmpty(t, lags)
+		require.GreaterOrEqual(t, len(lags), 8, "steady-state blocks must be sighted once fast voter takes probes: %v", lags)
 		slices.Sort(lags)
 		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag should stay bounded once fast voter takes probes: %v", lags)
 	})
@@ -911,6 +1003,35 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		}
 		assert.Equal(t, wantAt, gotAt)
 		assert.True(t, stillScheduled, "rescheduled probe must remain marked scheduled")
+
+		// Case 3: paced lane with bt < RTT < pace (e.g. integrity follow paced at 1s
+		// on a 250ms chain, primary RTT 400ms vs secondary 15ms). planProbe AND fireRung
+		// must both evaluate against cadence = max(bt, pace) = 1s so fireRung keeps
+		// the 400ms primary instead of replacing it with the 15ms secondary.
+		tr3, cands3 := makeClock()
+		paceSlow := time.Second
+		var p3ID, f3ID string
+		tr3.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c3 := &tr3.clock
+			c3.voter("cheap-a").rtt, c3.voter("cheap-a").samples = 400*time.Millisecond, 2
+			c3.target = 10
+			c3.sights = []clockSight{{number: 9, slot: 9, at: now}}
+			c3.fit = []clockSight{{number: 9, slot: 9, at: now}}
+			c3.lastFire = now
+			tr3.plan(cands3, now, bt, paceSlow)
+			if len(c3.rungs) == 1 {
+				p3ID = c3.rungs[0].id
+				r := c3.rungs[0]
+				c3.rungs = nil
+				tr3.fireRung(cands3, r, r.at, bt)
+				if len(c3.sent) == 1 {
+					f3ID = c3.sent[0].id
+				}
+			}
+		}})
+		tr3.Sync(t.Context())
+		assert.Equal(t, "cheap-a", p3ID, "paced lane must plan primary when bt < RTT < pace")
+		assert.Equal(t, "cheap-a", f3ID, "fireRung must keep primary using the same paced cadence")
 	})
 
 	t.Run("planArrival and addTail follow freshness-then-selection order", func(t *testing.T) {
