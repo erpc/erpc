@@ -391,6 +391,35 @@ func TestCovInteg_HasVerifiedEmptyBlock(t *testing.T) {
 		assert.True(t, HasVerifiedEmptyBlock(r),
 			"an authentic verified empty copy arriving second should prove the block empty")
 	})
+
+	t.Run("debug_traceBlockByHash matches exact 32-byte pinned hash and rejects short hex", func(t *testing.T) {
+		net5 := &covIntegGroupNet{newCovIntegNet("cov-integ-byhash-empty", nil, nil)}
+		ct := StartChainTrackers(ctx, net5)
+
+		emptyRaw := covIntegEmptyHeader(t, 0x42, 0)
+		var hdrMap map[string]any
+		require.NoError(t, json.Unmarshal(emptyRaw, &hdrMap))
+		blockHash, _ := hdrMap["hash"].(string)
+		require.Len(t, blockHash, 66)
+
+		ct.Observe("a", emptyRaw, true)
+		ct.Sync(context.Background())
+
+		// Exact pinned 32-byte hash proves the block empty.
+		reqMatch := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["%s"]}`, blockHash)))
+		reqMatch.SetNetwork(net5)
+		assert.True(t, HasVerifiedEmptyBlock(reqMatch))
+
+		// Different 32-byte hash is not pinned -> false.
+		reqWrongHash := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["0x2222222222222222222222222222222222222222222222222222222222222222"]}`))
+		reqWrongHash.SetNetwork(net5)
+		assert.False(t, HasVerifiedEmptyBlock(reqWrongHash))
+
+		// Short height-like hex passed to debug_traceBlockByHash must NEVER match pinAt(0x42).
+		reqShortHex := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["0x42"]}`))
+		reqShortHex.SetNetwork(net5)
+		assert.False(t, HasVerifiedEmptyBlock(reqShortHex))
+	})
 }
 
 func TestCovInteg_ChainTrackerOf(t *testing.T) {

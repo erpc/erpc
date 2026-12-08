@@ -1832,6 +1832,27 @@ func TestCovPoller_CheckTraceDataProbe(t *testing.T) {
 			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
 		},
 		{
+			name:   "scalar placeholder replies do not stop trace probe",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`[{"trace":[]}]`)},
+			},
+			ok:    true,
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
+			name:   "all scalar placeholders report trace unavailable",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`"0x"`)},
+			},
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
 			name:   "block not found",
 			header: covPollerResult(`null`),
 		},

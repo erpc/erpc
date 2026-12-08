@@ -406,6 +406,16 @@ func (s *feedState) pinAt(n uint64) *chainHeader {
 	return nil
 }
 
+// pinByHash returns the pinned header whose full 32-byte hash equals want, or nil.
+func (s *feedState) pinByHash(want [32]byte) *chainHeader {
+	for i := len(s.pins) - 1; i >= 0; i-- {
+		if s.pins[i].hash == want {
+			return s.pins[i]
+		}
+	}
+	return nil
+}
+
 // pinned is c's header while c is pinned.
 func (s *feedState) pinned(c indexer.Cursor) *chainHeader {
 	if h := s.pinAt(c.Number); h != nil && h.hash == c.Hash {
@@ -4575,6 +4585,7 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 		return false
 	}
 	jrq.RLockWithTrace(ctx)
+	method := jrq.Method
 	var ref string
 	if len(jrq.Params) > 0 {
 		ref, _ = jrq.Params[0].(string)
@@ -4583,12 +4594,31 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if original, ok := req.EvmBlockRef().(string); ok && original != "" && original != "*" && (original[0] < '0' || original[0] > '9') {
 		return false
 	}
-	if _, ok := trimHexPrefix(ref); !ok || len(ref) < 3 {
+	digits, ok := trimHexPrefix(ref)
+	if !ok || len(ref) < 3 {
 		return false
 	}
-	number, err := common.HexToInt64(ref)
-	if err != nil || number < 0 {
-		return false
+	byHashOnly := strings.EqualFold(method, "debug_traceBlockByHash")
+	var (
+		useHash  bool
+		wantHash [32]byte
+		number   int64
+	)
+	if len(digits) == 64 {
+		if !decodeHex32(ref, &wantHash) {
+			return false
+		}
+		useHash = true
+	} else {
+		if byHashOnly {
+			// A by-hash request must supply a full 32-byte block hash; never
+			// reinterpret a short hex quantity as a block height.
+			return false
+		}
+		number, err = common.HexToInt64(ref)
+		if err != nil || number < 0 {
+			return false
+		}
 	}
 	n := req.Network()
 	groupKey := ""
@@ -4603,7 +4633,12 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if t == nil {
 		return false
 	}
-	h := t.state.Load().pinAt(uint64(number))
+	var h *chainHeader
+	if useHash {
+		h = t.state.Load().pinByHash(wantHash)
+	} else {
+		h = t.state.Load().pinAt(uint64(number))
+	}
 	if h == nil || t.fetch.bloom.prof().emptyOff {
 		return false
 	}

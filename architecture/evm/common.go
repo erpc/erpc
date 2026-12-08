@@ -32,7 +32,11 @@ func NormalizeRangeAbsentResponse(
 	}
 	switch strings.ToLower(method) {
 	case "eth_getlogs", "trace_filter", "arbtrace_filter":
-		if rs.ResultPresence(ctx) == common.ResultAbsent {
+		// Rewrite ONLY literal JSON null to [] for client compatibility;
+		// preserve malformed non-array payloads (e.g. `{"logs":[]}`) so
+		// downstream decoders surface a protocol error instead of silently
+		// serving an empty range.
+		if jrr.IsNullResult() {
 			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
 		}
 	}

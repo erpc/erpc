@@ -2841,6 +2841,17 @@ func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testin
 	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
 	require.NoError(t, err)
 
+	rate := 1.0
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_getLogs") || strings.Contains(b, "trace_filter") || strings.Contains(b, "arbtrace_filter")
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{map[string]interface{}{"logIndex": "0x0"}}})
+
 	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
 		Id: "static_range_error",
 		Networks: []*common.NetworkConfig{{
@@ -2879,12 +2890,25 @@ func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testin
 				},
 			},
 		}},
-		Upstreams: []*common.UpstreamConfig{{
-			Id:       "rpc1",
-			Type:     common.UpstreamTypeEvm,
-			Endpoint: "http://rpc1.localhost",
-			Evm:      &common.EvmUpstreamConfig{ChainId: 123},
-		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+			},
+			{
+				Id:       "shadow-static-range",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+				Shadow: &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate},
+			},
+		},
 	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
 	require.NoError(t, err)
 	reg.Bootstrap(ctx)
@@ -2893,6 +2917,11 @@ func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testin
 	require.NoError(t, err)
 	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
 	require.NoError(t, err)
+	for _, su := range nw.ShadowUpstreams() {
+		require.Eventually(t, func() bool {
+			return su.EvmStatePoller().LatestBlock() >= 2
+		}, 3*time.Second, 10*time.Millisecond)
+	}
 
 	for _, tc := range []struct {
 		method  string
@@ -2916,6 +2945,15 @@ func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testin
 		},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
+			beforeErrToPresent := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+				"upstream": "shadow-static-range", "category": tc.method,
+				"primary_presence": "error", "shadow_presence": "present",
+			})
+			beforeAbsentToPresent := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+				"upstream": "shadow-static-range", "category": tc.method,
+				"primary_presence": "absent", "shadow_presence": "present",
+			})
+
 			req := common.NewNormalizedRequest([]byte(tc.body))
 			resp, fwdErr := prj.Forward(ctx, nw.Id(), req)
 			require.NoError(t, fwdErr)
@@ -2927,6 +2965,17 @@ func TestResultPresence_StaticRangeErrorPreservedThroughProjectForward(t *testin
 			require.NotNil(t, jrr.Error, "static JSON-RPC error envelope for %s must not be rewritten to []", tc.method)
 			assert.Equal(t, -32000, jrr.Error.Code)
 			assert.Equal(t, tc.wantMsg, jrr.Error.Message)
+
+			require.Eventually(t, func() bool {
+				return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+					"upstream": "shadow-static-range", "category": tc.method,
+					"primary_presence": "error", "shadow_presence": "present",
+				}) >= beforeErrToPresent+1
+			}, 2*time.Second, 10*time.Millisecond, "static JSON-RPC error envelope must emit primary_presence=error transition")
+			assert.Equal(t, beforeAbsentToPresent, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+				"upstream": "shadow-static-range", "category": tc.method,
+				"primary_presence": "absent", "shadow_presence": "present",
+			}), "static JSON-RPC error envelope must NOT be classified as absent in shadow transition telemetry")
 		})
 	}
 }
@@ -3393,4 +3442,157 @@ func TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError(t *testin
 				"stateful method %s must not be mirrored to shadow upstream on primary error", tc.method)
 		})
 	}
+}
+
+// TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck
+// verifies that outside consensus, a Solana sendTransaction reply carrying a
+// malformed acknowledgment (short base58) surfaces a terminal validation error
+// without replaying the signed transaction to a second Solana peer.
+func TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 990)
+	util.SetupMocksForSvmStatePoller("sol2.localhost", 1000, 990)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const shortBase58 = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJj"
+	const validSig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+
+	var sol1Calls, sol2Calls atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "sendTransaction") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": shortBase58})
+
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "sendTransaction") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": validSig})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "svm_single_dispatch_malformed",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+			Failsafe: []*common.FailsafeConfig{{
+				Retry: &common.RetryPolicyConfig{MaxAttempts: 3, Delay: common.Duration(5 * time.Millisecond)},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol2", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("svm_single_dispatch_malformed")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("sol1", "sol2")
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+	resp, fwdErr := nw.Forward(ctx, req)
+	require.Error(t, fwdErr, "malformed Solana broadcast ack must surface a validation error")
+	assert.Nil(t, resp)
+	assert.Equal(t, int32(1), sol1Calls.Load(), "first Solana upstream must be called once")
+	assert.Equal(t, int32(0), sol2Calls.Load(), "second Solana upstream must NOT be called after dispatched malformed ack")
+}
+
+// TestResultPresence_UnsplitRangeScalarPlaceholderSweepsAndNeverCaches verifies
+// that an unsplit eth_getLogs (or trace_filter) scalar placeholder such as "0x"
+// classifies as ResultAbsent, sweeps to a healthy peer returning the array, and
+// cannot be stored or served under an `empty: ignore` cache policy.
+func TestResultPresence_UnsplitRangeScalarPlaceholderSweepsAndNeverCaches(t *testing.T) {
+	t.Run("SweepsPastScalarPlaceholderToValidArray", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int32
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x"})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { u2Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{map[string]interface{}{"logIndex": "0x0"}}})
+
+		nw := setupTestNetworkWithRetryConfig(t, ctx, &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}, nil)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x10","toBlock":"0x10"}]}`))
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, int32(1), u1Calls.Load())
+		assert.Equal(t, int32(1), u2Calls.Load())
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		assert.True(t, jrr.HasNonEmptyArrayResult(), "sweep must skip scalar \"0x\" and return rpc2's log array")
+	})
+
+	t.Run("ScalarPlaceholderNeverCachedUnderEmptyIgnore", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{
+				Id:     "mem-ignore-range",
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+			}},
+			Policies: []*common.CachePolicyConfig{{
+				Network:   "*",
+				Method:    "*",
+				Finality:  common.DataFinalityStateFinalized,
+				Empty:     common.CacheEmptyBehaviorIgnore,
+				TTL:       common.FixedDuration(5 * time.Minute),
+				Connector: "mem-ignore-range",
+			}},
+		}
+		require.NoError(t, cfg.SetDefaults())
+		cache, err := evm.NewEvmJsonRpcCache(ctx, &log.Logger, cfg)
+		require.NoError(t, err)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x10","toBlock":"0x10"}]}`))
+		req.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateFinalized})
+		badResp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x"`), nil),
+		)
+		require.NoError(t, cache.Set(ctx, req, badResp))
+		time.Sleep(50 * time.Millisecond)
+
+		got, gerr := cache.Get(ctx, req)
+		require.NoError(t, gerr)
+		assert.Nil(t, got, "scalar \"0x\" for eth_getLogs must never be cached or served under empty: ignore")
+	})
 }

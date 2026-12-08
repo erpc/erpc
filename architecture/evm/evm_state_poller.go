@@ -3027,7 +3027,11 @@ func (e *EvmStatePoller) checkTraceDataProbe(ctx context.Context, block int64) (
 			// Otherwise, treat as not available for this attempt
 			return false, false
 		}
-		if jrr.ResultPresence("trace_block", ctx) != common.ResultPresent {
+		// All three trace probe methods (trace_block, debug_traceBlockByHash,
+		// trace_replayBlockTransactions) return JSON arrays of trace records.
+		// Require a non-empty JSON array so scalar placeholders ("0x", "0x0")
+		// or empty arrays ("[]") never prematurely advance the trace floor.
+		if !jrr.HasNonEmptyArrayResult() {
 			return false, false
 		}
 		return true, false

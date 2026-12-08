@@ -3803,17 +3803,26 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				} else if r != nil {
 					if isMalformedBroadcastAck {
 						// Do not save a malformed transaction broadcast ack (e.g.
-						// "0x0", "0x", short base58) as a successful fallback;
-						// record a content-validation error (retryable toward the
-						// network and classified as an infrastructure error in
-						// consensus) so the sweep continues to the next upstream
-						// and never falls back to a bogus tx hash.
+						// "0x0", "0x", short base58) as a successful fallback.
 						effectiveReq.ClearLastValidResponseIf(r)
 						r.Release()
 						r = nil
 						lastErr = common.NewErrEndpointContentValidation(
 							fmt.Errorf("upstream responded malformed broadcast acknowledgment"), u,
 						)
+						// Outside consensus, Solana broadcasts enforce single
+						// dispatch: the node already returned HTTP 200 after
+						// receiving the signed transaction, so surface a
+						// non-retryable validation error instead of replaying
+						// to another vendor (keep EVM sweeps and explicit
+						// consensus broadcast voting intact).
+						if n.cfg.Architecture == common.ArchitectureSvm && !failsafeExecutor.runsConsensus(effectiveReq) {
+							lastErr = common.NewErrEndpointClientSideException(lastErr).WithRetryableTowardNetwork(false)
+							effectiveReq.ErrorsByUpstream.Store(u, lastErr)
+							common.SetTraceSpanError(loopSpan, lastErr)
+							loopSpan.End()
+							return nil, lastErr
+						}
 						effectiveReq.ErrorsByUpstream.Store(u, lastErr)
 						hasRetryablePeerErr.Store(true)
 						common.SetTraceSpanError(loopSpan, lastErr)

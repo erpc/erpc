@@ -161,6 +161,20 @@ func IsEmptyBlockProvableMethod(method string) bool {
 	}
 }
 
+// IsStrictArrayMethod reports whether method's documented non-null JSON-RPC
+// result is strictly a JSON array (`[...]`), so any non-array scalar/object
+// value (e.g. `"0x"`, `"0x0"`, `{}`, `""`, `123`, `false`) indicates absence
+// rather than a present result.
+//
+// Solana `getProgramAccounts` is intentionally excluded because
+// `withContext: true` wraps its array inside `{"context":...,"value":[...]}`.
+func IsStrictArrayMethod(method string) bool {
+	if strings.EqualFold(method, "getprogramaccounts") {
+		return false
+	}
+	return IsCollectionMethod(method)
+}
+
 // IsCollectionMethod reports whether method returns a JSON array collection
 // where "[]" should be classified as ResultEmptySet rather than ResultPresent.
 func IsCollectionMethod(method string) bool {
@@ -283,7 +297,19 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 		}
 		return ResultPresent
 	}
+	if IsStrictArrayMethod(method) {
+		if b[0] != '[' || b[len(b)-1] != ']' {
+			return ResultAbsent
+		}
+		if len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
+			return ResultEmptySet
+		}
+		return ResultPresent
+	}
 	if IsPointObjectMethod(method) && !strings.EqualFold(method, "getblocktime") && isScalarEmptyPlaceholder(b) {
+		return ResultAbsent
+	}
+	if strings.EqualFold(method, "getprogramaccounts") && isScalarEmptyPlaceholder(b) {
 		return ResultAbsent
 	}
 	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {

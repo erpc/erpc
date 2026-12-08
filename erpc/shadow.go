@@ -102,9 +102,10 @@ func (p *PreparedProject) executeShadowRequests(
 	method, _ := origReq.Method()
 
 	var (
-		originalSize    int
-		pinHeight       int64
-		primaryPresence = common.ShadowPresenceError
+		originalSize       int
+		pinHeight          int64
+		primaryPresence    = common.ShadowPresenceError
+		primaryEnvelopeErr bool
 	)
 	if resp != nil {
 		resp.RLockWithTrace(ctx)
@@ -115,7 +116,12 @@ func (p *PreparedProject) executeShadowRequests(
 			p.Logger.Error().Err(err).Msg("failed to compute size for original response while executing shadow requests")
 			return
 		}
-		primaryPresence = resp.ResultPresence(ctx).String()
+		if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
+			primaryEnvelopeErr = true
+			primaryPresence = common.ShadowPresenceError
+		} else {
+			primaryPresence = resp.ResultPresence(ctx).String()
+		}
 		resp.RUnlock()
 
 		// The block the primary was sent, read once at mirror entry, for the
@@ -389,9 +395,17 @@ func (p *PreparedProject) executeShadowRequests(
 				}
 			}()
 
-			shadowPresence := shadowResp.ResultPresence(shadowCtx)
-			shadowPresenceLabel := shadowPresence.String()
-			isShadowEmpty := shadowPresence != common.ResultPresent
+			shadowEnvelopeErr := false
+			if sjrr, sjerr := shadowResp.JsonRpcResponse(shadowCtx); sjerr == nil && sjrr != nil && sjrr.Error != nil {
+				shadowEnvelopeErr = true
+			}
+			shadowPresenceLabel := common.ShadowPresenceError
+			isShadowEmpty := true
+			if !shadowEnvelopeErr {
+				shadowPresence := shadowResp.ResultPresence(shadowCtx)
+				shadowPresenceLabel = shadowPresence.String()
+				isShadowEmpty = shadowPresence != common.ResultPresent
+			}
 			finality := finalityLabel
 			if sf := shadowResp.Finality(shadowCtx); sf != common.DataFinalityStateUnknown {
 				finality = sf.String()
@@ -407,8 +421,19 @@ func (p *PreparedProject) executeShadowRequests(
 				shadowPresenceLabel,
 			).Inc()
 
-			// Primary failed with a non-client error while shadow produced a result.
-			if resp == nil {
+			// Primary failed with a non-client error (or returned a JSON-RPC error
+			// envelope such as staticResponses) while shadow produced a response.
+			if resp == nil || primaryEnvelopeErr {
+				if shadowEnvelopeErr {
+					telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
+						p.Config.Id,
+						ups.VendorName(),
+						network.Label(),
+						ups.Id(),
+						method,
+					).Inc()
+					return
+				}
 				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -431,6 +456,19 @@ func (p *PreparedProject) executeShadowRequests(
 					Object("request", shadowReq).
 					Object("shadowResponse", shadowResp).
 					Msg("shadow returned result while primary errored")
+				return
+			}
+			if shadowEnvelopeErr {
+				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finality,
+					"false",
+					"false",
+				).Inc()
 				return
 			}
 
