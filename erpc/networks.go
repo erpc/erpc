@@ -23,6 +23,7 @@ import (
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
+	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
@@ -2916,6 +2917,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// for its own readers.
 	ctx = context.WithValue(ctx, common.RequestContextKey, req)
 
+	// Reset any enclosing hedge attempt index so nested forwards spawned by a
+	// hedge leg (e.g. eth_getLogs splits, trace_filter splits, or verification
+	// sub-requests) start as primary executions rather than inheriting the
+	// parent leg's hedge state.
+	if failsafe.HedgeAttemptIndex(ctx) != 0 {
+		ctx = failsafe.WithHedgeAttemptIndex(ctx, 0)
+	}
+
 	if common.IsTracingDetailed() {
 		forwardSpan.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
@@ -3340,9 +3349,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			trace.WithAttributes(
 				attribute.String("network.id", n.networkId),
 				attribute.String("request.method", method),
-				attribute.Int("execution.attempt", snap.Attempts),
-				attribute.Int("execution.retry", snap.Retries),
-				attribute.Int("execution.hedge", snap.Hedges),
+				attribute.Int("execution.attempt", snap.NetworkAttempts),
+				attribute.Int("execution.retry", snap.NetworkRetries),
+				attribute.Int("execution.hedge", snap.NetworkHedges),
 			),
 		)
 		defer execSpan.End()
@@ -3489,8 +3498,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					continue
 				}
 
-				hedges := snap.Hedges
-				attempts := snap.Attempts
+				hedges := failsafe.HedgeAttemptIndex(execSpanCtx)
+				attempts := snap.NetworkAttempts
 				if hedges > 0 {
 					finality := effectiveReq.Finality(loopCtx)
 					telemetry.CounterHandle(telemetry.MetricNetworkHedgedRequestTotal,
@@ -3508,7 +3517,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				} else if bound = n.aboveLatestBound(effectiveReq, u); bound > 0 {
 					fwdCtx, cancelBound = context.WithTimeoutCause(loopCtx, bound, errAboveLatestBound)
 				}
-				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.Retries)
+				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.NetworkRetries)
 				cut := err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound)
 				if cut {
 					// A vendor that holds a read until the block exists
@@ -3829,9 +3838,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						st := effectiveReq.ExecState()
 						st.MarkUpstreamAttemptWon(r.UpstreamId())
 						s := st.Snapshot()
-						r.SetAttempts(s.Attempts)
-						r.SetRetries(s.Retries)
-						r.SetHedges(s.Hedges)
+						r.SetAttempts(s.UpstreamAttempts)
+						r.SetRetries(s.UpstreamRetries + s.NetworkRetries)
+						r.SetHedges(s.UpstreamHedges + s.NetworkHedges)
 						loopSpan.SetStatus(codes.Ok, "")
 						if emptyish {
 							loopSpan.SetAttributes(attribute.Bool("emptyish_accepted", true))
@@ -3969,9 +3978,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()
-			bestResp.SetAttempts(s.Attempts)
-			bestResp.SetRetries(s.Retries)
-			bestResp.SetHedges(s.Hedges)
+			bestResp.SetAttempts(s.UpstreamAttempts)
+			bestResp.SetRetries(s.UpstreamRetries + s.NetworkRetries)
+			bestResp.SetHedges(s.UpstreamHedges + s.NetworkHedges)
 			return bestResp, nil
 		}
 
@@ -4000,9 +4009,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			n.networkId,
 			method,
 			time.Since(startTime),
-			s.Attempts,
-			s.Retries,
-			s.Hedges,
+			s.UpstreamAttempts,
+			s.UpstreamRetries+s.NetworkRetries,
+			s.UpstreamHedges+s.NetworkHedges,
 			len(upsList),
 		)
 		common.SetTraceSpanError(execSpan, exhaustedErr)
