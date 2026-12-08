@@ -526,10 +526,9 @@ func TestMethodsConfigStatefulMethodOverride(t *testing.T) {
 //
 // Under the new "user policies replace defaults" semantic, the merge step is
 // gone: any user-defined Failsafe entry stands on its own; defaults only fill
-// in for entries the user didn't define at all. This change has a real
-// production consequence (32 of 509 goldsky upstreams lose method-tier
-// failsafe customization when their `*` override is applied), but the team's
-// decision is to accept that for the simpler model. These tests pin that
+// in for entries the user didn't define at all. Upstreams that define a `*`
+// override no longer inherit method-tier failsafe defaults, which is an
+// accepted trade-off for the simpler model. These tests pin that
 // semantic so future refactors don't drift it.
 //
 // Replacement for PR #388 review item T-6.

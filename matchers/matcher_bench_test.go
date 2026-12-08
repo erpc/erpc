@@ -209,8 +209,8 @@ func BenchmarkMatch_TwoMatcher_ExcludeThenInclude(b *testing.B) {
 }
 
 func BenchmarkMatch_NineMatcherMethodTier(b *testing.B) {
-	// Mirrors goldsky-prod's actual upstreamDefaults.failsafe shape — 9
-	// method-tier matchers. Per goldsky's config, this runs on every request
+	// Mirrors a realistic production upstreamDefaults.failsafe shape — 9
+	// method-tier matchers. In multi-tier configs, this runs on every request
 	// to determine which executor's policies apply. Locks in the realistic
 	// per-request cost.
 	configs := []*common.MatcherConfig{

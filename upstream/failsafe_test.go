@@ -822,7 +822,7 @@ func TestFailsafeMatcher_Behavior(t *testing.T) {
 
 	t.Run("WildcardMethod_AllVariants", func(t *testing.T) {
 		// Lock in WildcardMatch's behavior at the matcher boundary. Pipe-OR
-		// patterns are common in production (goldsky's upstreamDefaults uses
+		// patterns are common in production (for example an upstreamDefaults rule matching
 		// `eth_getLogs|eth_getBlockReceipts|eth_getTransactionReceipt` shape).
 		t.Run("StarMatchesEverything", func(t *testing.T) {
 			cfg := &common.MatcherConfig{Method: "*", Action: common.MatcherInclude}
