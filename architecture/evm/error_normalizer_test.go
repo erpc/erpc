@@ -1163,6 +1163,21 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			name:          "-32602 32-byte value in address argument 0 stops sweep (not a block selector)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111111111111111111111111111","latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 64, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 Nethermind invalid params with arity mismatch in data stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid params",
+			data:          "Incorrect parameters count, expected: 3, actual: 4",
+			wantRetryable: true,
+		},
+		{
 			name:          "-32602 debug_storageRangeAt EIP-1898 object selector rejected by Geth v1.12 stays retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"},0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
 			code:          -32602,

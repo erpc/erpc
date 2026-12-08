@@ -974,12 +974,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
-		} else if strings.Contains(msg, "param is required") ||
+		} else if !isArityMismatchMessage(ml) && (strings.Contains(msg, "param is required") ||
 			strings.Contains(msg, "Invalid Request") ||
 			strings.Contains(msg, "validation errors") ||
 			strings.Contains(msg, "invalid argument") ||
 			strings.Contains(msg, "invalid params") ||
-			strings.Contains(msg, "Bad request input parameters") {
+			strings.Contains(msg, "Bad request input parameters")) {
 
 			// Specific invalid args/params errors must be checked BEFORE the generic
 			// code == -32602 fallback below — standard JSON-RPC invalid-argument
@@ -1537,31 +1537,68 @@ func isValidFilterWithCompatTag(m map[string]interface{}) bool {
 	return true
 }
 
+// isArityMismatchMessage reports whether a lowercased JSON-RPC error message
+// (including appended error.data) describes a parameter-count mismatch across
+// evolving method signatures (e.g. Geth "too many arguments" / "missing value
+// for required argument", Nethermind "incorrect parameters count, expected: 3,
+// actual: 4"). Such replies stay on the generic -32602 retryable path so
+// mixed-signature fleets can recover via configured network retry or hedge.
+func isArityMismatchMessage(ml string) bool {
+	return strings.Contains(ml, "too many arguments") ||
+		strings.Contains(ml, "missing value for required argument") ||
+		strings.Contains(ml, "incorrect parameters count") ||
+		strings.Contains(ml, "wrong number of arguments") ||
+		strings.Contains(ml, "invalid number of arguments") ||
+		strings.Contains(ml, "invalid params count") ||
+		strings.Contains(ml, "invalid argument count") ||
+		strings.Contains(ml, "unexpected number of arguments") ||
+		strings.Contains(ml, "not enough arguments")
+}
+
+// isBareHashBlockNumberRejection reports whether a lowercased decoder error
+// indicates a number-only block selector rejected a 32-byte block hash (e.g.
+// Geth v1.8.27 "hex number > 64 bits"), rather than a non-selector type error
+// such as passing a 32-byte hash in an address slot ("want 40 for common.Address").
+func isBareHashBlockNumberRejection(ml string) bool {
+	return strings.Contains(ml, "hex number > 64 bits") ||
+		strings.Contains(ml, "blocknumber") ||
+		strings.Contains(ml, "block number") ||
+		strings.Contains(ml, "invalid number") ||
+		strings.Contains(ml, "invalid block") ||
+		strings.Contains(ml, "unknown block") ||
+		strings.Contains(ml, "uint64") ||
+		strings.Contains(ml, "cannot unmarshal")
+}
+
 // isCompatSelectorParam classifies a single JSON-RPC parameter value as a
 // compatibility-sensitive block selector: a valid EIP-1898 object selector,
-// a bare 32-byte block-hash string (accepted by Geth BlockNumberOrHash),
-// a "finalized"/"safe"/"pending" block tag, or a filter object carrying valid
-// compatibility-sensitive fromBlock/toBlock tags.
-func isCompatSelectorParam(v interface{}) (isObjectSelector bool, isCompatTag bool) {
+// a "finalized"/"safe"/"pending" block tag (or filter object carrying valid
+// compatibility-sensitive fromBlock/toBlock tags), or a bare 32-byte hex string
+// (which Geth BlockNumberOrHash accepts as a block hash).
+func isCompatSelectorParam(v interface{}) (isObjectSelector bool, isCompatTag bool, isBareHash bool) {
 	switch x := v.(type) {
 	case map[string]interface{}:
 		if isValidEip1898SelectorObject(x) {
-			return true, false
+			return true, false, false
 		}
 		if isValidFilterWithCompatTag(x) {
-			return false, true
+			return false, true, false
 		}
 	case string:
-		if isCompatBlockTag(x) || (len(x) == 66 && isValidHexString(x)) {
-			return false, true
+		if isCompatBlockTag(x) {
+			return false, true, false
+		}
+		if len(x) == 66 && isValidHexString(x) {
+			return false, false, true
 		}
 	}
-	return false, false
+	return false, false, false
 }
 
 // isBlockSelectorCompatibilityRejection reports whether an invalid-argument
 // JSON-RPC error rejected a valid compatibility-sensitive block selector
-// (an EIP-1898 object selector or a "finalized"/"safe"/"pending" block tag,
+// (an EIP-1898 object selector, a bare 32-byte block hash rejected by a
+// block-number decoder, or a "finalized"/"safe"/"pending" block tag,
 // including nested fromBlock/toBlock bounds on filter objects) on any method
 // rather than a genuinely malformed client parameter.
 func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml string) bool {
@@ -1579,7 +1616,9 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 	// ("invalid argument N: ..."), inspect jrq.Params[N] directly for ANY method
 	// (covering debug_storageRangeAt, eth_getLogs, custom L2 methods, etc. without
 	// a hardcoded method allowlist), while rejecting errors pointing at unrelated
-	// arguments (e.g. malformed address at arg 0 when arg 1 happens to be "safe").
+	// arguments (e.g. malformed address at arg 0 when arg 1 happens to be "safe",
+	// or a 32-byte hash placed in an address slot where the decoder reports
+	// "want 40 for common.Address").
 	if argIdx, hasArgIdx := parseInvalidArgumentIndex(ml); hasArgIdx {
 		jrq.RLock()
 		var param interface{}
@@ -1591,8 +1630,11 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 		if !inBounds {
 			return false
 		}
-		isObj, isTag := isCompatSelectorParam(param)
-		return isObj || isTag
+		isObj, isTag, isHash := isCompatSelectorParam(param)
+		if isObj || isTag {
+			return true
+		}
+		return isHash && isBareHashBlockNumberRejection(ml)
 	}
 
 	// Without a positional index in the message, check whether any parameter carries
@@ -1600,13 +1642,17 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 	jrq.RLock()
 	anyObjectSelector := false
 	anyCompatTag := false
+	anyBareHash := false
 	for _, p := range jrq.Params {
-		isObj, isTag := isCompatSelectorParam(p)
+		isObj, isTag, isHash := isCompatSelectorParam(p)
 		if isObj {
 			anyObjectSelector = true
 		}
 		if isTag {
 			anyCompatTag = true
+		}
+		if isHash {
+			anyBareHash = true
 		}
 	}
 	jrq.RUnlock()
@@ -1616,7 +1662,7 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 			anyCompatTag = true
 		}
 	}
-	if !anyObjectSelector && !anyCompatTag {
+	if !anyObjectSelector && !anyCompatTag && !anyBareHash {
 		return false
 	}
 
@@ -1624,12 +1670,14 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 		strings.Contains(ml, "cannot unmarshal non-string into")) {
 		return true
 	}
+	if anyBareHash && isBareHashBlockNumberRejection(ml) {
+		return true
+	}
 	if anyCompatTag && (strings.Contains(ml, "unknown block") ||
 		strings.Contains(ml, "invalid block") ||
 		strings.Contains(ml, "unsupported block") ||
 		strings.Contains(ml, "block tag") ||
 		strings.Contains(ml, "blocknumber") ||
-		strings.Contains(ml, "hex number > 64 bits") ||
 		strings.Contains(ml, "finalized") ||
 		strings.Contains(ml, "safe") ||
 		strings.Contains(ml, "pending")) {

@@ -127,6 +127,7 @@ func startFakeEvmServer(t *testing.T, handler func(method string, params []json.
 type jsonRpcErr struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 func TestEvmRoutingMemory_BlockHashAvailabilityAndRecentPreserved(t *testing.T) {

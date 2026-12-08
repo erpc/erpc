@@ -632,4 +632,58 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		assert.Equal(t, int64(1), legacyCalls.Load())
 		assert.Equal(t, int64(1), modernCalls.Load())
 	})
+
+	t.Run("mixed-provider 4-arg eth_estimateGas recovers when Nethermind puts arity mismatch in error data", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var nethermindCalls, gethCalls atomic.Int64
+		nethermindSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_estimateGas" {
+				nethermindCalls.Add(1)
+				return nil, &jsonRpcErr{
+					Code:    -32602,
+					Message: "invalid params",
+					Data:    "Incorrect parameters count, expected: 3, actual: 4",
+				}
+			}
+			return "0x0", nil
+		})
+		gethSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_estimateGas" {
+				gethCalls.Add(1)
+				return "0x5208", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-nethermind", Type: common.UpstreamTypeEvm, Endpoint: nethermindSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-geth", Type: common.UpstreamTypeEvm, Endpoint: gethSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_estimateGas",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "4-arg eth_estimateGas must recover via network retry when Nethermind returns arity mismatch in data")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x5208"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), nethermindCalls.Load())
+		assert.Equal(t, int64(1), gethCalls.Load())
+	})
 }
