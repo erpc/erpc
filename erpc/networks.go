@@ -2917,6 +2917,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// for its own readers.
 	ctx = context.WithValue(ctx, common.RequestContextKey, req)
 
+	// Reset any enclosing hedge attempt index so nested forwards spawned by a
+	// hedge leg (e.g. eth_getLogs splits, trace_filter splits, or verification
+	// sub-requests) start as primary executions rather than inheriting the
+	// parent leg's hedge state.
+	if failsafe.HedgeAttemptIndex(ctx) != 0 {
+		ctx = failsafe.WithHedgeAttemptIndex(ctx, 0)
+	}
+
 	if common.IsTracingDetailed() {
 		forwardSpan.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),

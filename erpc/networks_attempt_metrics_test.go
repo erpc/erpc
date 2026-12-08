@@ -9,6 +9,7 @@ import (
 
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
@@ -458,4 +459,220 @@ func TestNetworkForward_CacheRetriesAndHedgesDoNotTaintUpstreamMetrics(t *testin
 	assert.False(t, attLog[0].IsHedge)
 	assert.False(t, attLog[0].IsRetry)
 	assert.Equal(t, common.SelectionReasonPrimary, attLog[0].Reason)
+}
+
+func TestNetworkForward_NestedForwardFromHedgeLegDoesNotInheritHedgeIndex(t *testing.T) {
+	t.Run("nested composite forward with hedge context starts as primary", func(t *testing.T) {
+		util.ResetGock()
+		defer util.ResetGock()
+		util.SetupMocksForEvmStatePoller()
+
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Times(1).
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getLogs")
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []interface{}{},
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetwork(t, ctx, []*common.UpstreamConfig{{
+			Id:       "att-nested-ctx-rpc1",
+			Endpoint: "http://rpc1.localhost",
+			Type:     common.UpstreamTypeEvm,
+			Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+		}}, &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		})
+
+		hedgedBefore := metricSum(telemetry.MetricNetworkHedgedRequestTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+		})
+		outcomePrimaryBefore := metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+			"is_hedge": "false",
+		})
+		outcomeHedgeBefore := metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+			"is_hedge": "true",
+		})
+
+		// Simulate a composite child request (e.g. eth_getLogs split piece) forwarded
+		// using an enclosing network hedge leg's context.
+		subReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`))
+		subReq.SetCompositeType(common.CompositeTypeLogsSplitOnError)
+		subReq.SetNetwork(network)
+		hedgeCtx := failsafe.WithHedgeAttemptIndex(ctx, 1)
+
+		resp, err := network.Forward(hedgeCtx, subReq)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, 1, resp.Attempts())
+		assert.Equal(t, 0, resp.Hedges())
+		assert.Equal(t, 0.0, metricSum(telemetry.MetricNetworkHedgedRequestTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+		})-hedgedBefore, "nested forward must not inherit enclosing hedge attempt index")
+		assert.Equal(t, 1.0, metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+			"is_hedge": "false",
+		})-outcomePrimaryBefore)
+		assert.Equal(t, 0.0, metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-nested-ctx-rpc1",
+			"category": "eth_getLogs",
+			"is_hedge": "true",
+		})-outcomeHedgeBefore)
+
+		attLog := subReq.ExecState().UpstreamAttemptLog()
+		require.Len(t, attLog, 1)
+		assert.Equal(t, 1, attLog[0].AttemptIdx)
+		assert.False(t, attLog[0].IsHedge)
+		assert.Equal(t, common.SelectionReasonPrimary, attLog[0].Reason)
+	})
+
+	t.Run("network hedge leg spawning eth_getLogs split sub-requests", func(t *testing.T) {
+		util.ResetGock()
+		defer util.ResetGock()
+		util.SetupMocksForEvmStatePoller()
+
+		// Primary leg on rpc1 stalls so the network hedge fires to rpc2.
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Times(1).
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getLogs")
+			}).
+			Reply(200).
+			Delay(250 * time.Millisecond).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []interface{}{},
+			})
+
+		// Hedge leg selects rpc2, whose GetLogsAutoSplittingRangeThreshold=2 splits
+		// [0x1, 0x4] into two nested Network.Forward sub-requests ([0x1,0x2] and [0x3,0x4]).
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Times(1).
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getLogs") &&
+					strings.Contains(body, `"fromBlock":"0x1"`) &&
+					strings.Contains(body, `"toBlock":"0x2"`)
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []interface{}{map[string]interface{}{"blockNumber": "0x1", "logIndex": "0x0"}},
+			})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Times(1).
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getLogs") &&
+					strings.Contains(body, `"fromBlock":"0x3"`) &&
+					strings.Contains(body, `"toBlock":"0x4"`)
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []interface{}{map[string]interface{}{"blockNumber": "0x3", "logIndex": "0x0"}},
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetwork(t, ctx, []*common.UpstreamConfig{{
+			Id:       "att-split-hedge-rpc1",
+			Endpoint: "http://rpc1.localhost",
+			Type:     common.UpstreamTypeEvm,
+			Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+		}, {
+			Id:       "att-split-hedge-rpc2",
+			Endpoint: "http://rpc2.localhost",
+			Type:     common.UpstreamTypeEvm,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:                            123,
+				GetLogsAutoSplittingRangeThreshold: 2,
+			},
+		}}, &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+			Failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "*",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(15 * time.Millisecond),
+				},
+			}},
+		})
+
+		var rpc2 common.Upstream
+		for _, u := range network.AllUpstreams() {
+			if u.Id() == "att-split-hedge-rpc2" {
+				rpc2 = u
+				break
+			}
+		}
+		require.NotNil(t, rpc2)
+
+		hedgedRpc2Before := metricSum(telemetry.MetricNetworkHedgedRequestTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+		})
+		outcomePrimaryRpc2Before := metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+			"is_hedge": "false",
+		})
+		outcomeHedgeRpc2Before := metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+			"is_hedge": "true",
+		})
+		trackerReqsBefore := network.metricsTracker.GetUpstreamMethodMetrics(rpc2, "eth_getLogs", common.DataFinalityStateAll).RequestsTotal.Load()
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x4"}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, 1.0, metricSum(telemetry.MetricNetworkHedgedRequestTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+		})-hedgedRpc2Before, "only the parent hedge leg counts as a network hedge, not the 2 split sub-requests")
+		assert.Equal(t, 2.0, metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+			"is_hedge": "false",
+		})-outcomePrimaryRpc2Before, "both split sub-requests must record is_hedge=false")
+		assert.Equal(t, 0.0, metricSum(telemetry.MetricUpstreamAttemptOutcomeTotal, map[string]string{
+			"upstream": "att-split-hedge-rpc2",
+			"category": "eth_getLogs",
+			"is_hedge": "true",
+		})-outcomeHedgeRpc2Before, "split sub-requests must not inherit is_hedge=true")
+		assert.Equal(t, trackerReqsBefore+2, network.metricsTracker.GetUpstreamMethodMetrics(rpc2, "eth_getLogs", common.DataFinalityStateAll).RequestsTotal.Load(),
+			"health tracker must record both split sub-requests as non-hedge calls")
+	})
 }
