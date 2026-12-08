@@ -449,7 +449,7 @@ func projectPreForward_getGenesisHash(ctx context.Context, n common.Network, r *
 	if err != nil {
 		return true, nil, fmt.Errorf("failed to build getGenesisHash response: %w", err)
 	}
-	nr := common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(jrr)
+	nr := common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(jrr).SetSource(common.SourceLocal)
 	return true, nr, nil
 }
 
@@ -1113,9 +1113,11 @@ func tipStalenessMargin(n common.Network) int64 {
 // we serve in exchange for nothing. Gating on the envelope methods keeps the
 // opportunistic harvest and drops the pointless walks.
 //
-// getProgramAccounts is included even though it only returns the envelope when
-// the caller passes withContext:true — its non-envelope form is a small array,
-// so the miss is cheap and the hit is worth having.
+// getProgramAccounts and the V2 scans are included even though they only
+// return the envelope when the caller passes withContext:true. A V2 miss costs
+// one pass over the page, as the cursor rewrite already does; the hit keeps an
+// upstream that just answered a page from ranking behind its own slot when the
+// next page asks for that slot as minContextSlot.
 var contextSlotMethods = map[string]struct{}{
 	"getAccountInfo":             {},
 	"getBalance":                 {},
@@ -1125,12 +1127,14 @@ var contextSlotMethods = map[string]struct{}{
 	"getLatestBlockhash":         {},
 	"getMultipleAccounts":        {},
 	"getProgramAccounts":         {},
+	"getProgramAccountsV2":       {},
 	"getSignatureStatuses":       {},
 	"getStakeMinimumDelegation":  {},
 	"getSupply":                  {},
 	"getTokenAccountBalance":     {},
 	"getTokenAccountsByDelegate": {},
 	"getTokenAccountsByOwner":    {},
+	"getTokenAccountsByOwnerV2":  {},
 	"getTokenLargestAccounts":    {},
 	"getTokenSupply":             {},
 	"isBlockhashValid":           {},
@@ -1402,7 +1406,7 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}
-	corrected := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(newJrr)
+	corrected := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(newJrr).SetSource(common.SourceHead)
 	if nr.FromCache() {
 		corrected.WithFromCache(true)
 	}

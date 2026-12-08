@@ -103,10 +103,49 @@ type consensusAnalysis struct {
 	cachedBestBySize   *responseGroup
 	cachedValidGroups  []*responseGroup
 
+	// evidence is the history-waiver evidence of the participants' chain
+	// architecture, resolved on first use by historyEvidence.
+	evidence         common.HistoryEvidence
+	evidenceResolved bool
+
 	// waiverBlocks memoizes waiverBlock per winning group: confirming a hash
 	// lookup's block is a network probe, and one determineWinner can ask
 	// for the same group more than once.
 	waiverBlocks map[*responseGroup]waiverBlockProof
+}
+
+// historyEvidence is the history-waiver evidence of the architecture the
+// participants' network id names, or nil when it has none: the waivers then
+// fail closed. Every participant serves the request's one network.
+func (a *consensusAnalysis) historyEvidence() common.HistoryEvidence {
+	if a == nil {
+		return nil
+	}
+	if a.evidenceResolved {
+		return a.evidence
+	}
+	a.evidenceResolved = true
+	for _, g := range a.groups {
+		for _, r := range g.Results {
+			if r != nil && r.Upstream != nil {
+				a.evidence = common.HistoryEvidenceOfNetworkId(r.Upstream.NetworkId())
+				return a.evidence
+			}
+		}
+	}
+	return nil
+}
+
+// upstreamsHistoryEvidence is the history-waiver evidence of the
+// architecture the upstreams' network id names. Every upstream of a request
+// serves its one network, so the first decides.
+func upstreamsHistoryEvidence(ups []common.Upstream) common.HistoryEvidence {
+	for _, u := range ups {
+		if u != nil {
+			return common.HistoryEvidenceOfNetworkId(u.NetworkId())
+		}
+	}
+	return nil
 }
 
 func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *config, responses []*execResult) *consensusAnalysis {
@@ -217,7 +256,7 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 // responseTypeVoteRank orders response types by their usefulness as a
 // consensus vote: a real result beats a consensus-valid error, which beats
 // an infrastructure error. Used by dedupeByUpstream to pick which of an
-// upstream's duplicate responses keeps its vote.
+// upstream's duplicate responses keeps its vote, and by SlotVoteRank.
 func responseTypeVoteRank(rt ResponseType) int {
 	switch rt {
 	case ResponseTypeNonEmpty:
@@ -564,13 +603,7 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 			return
 		}
 
-		// Classify agreed-upon JSON-RPC errors and execution exceptions as consensus-valid errors.
-		// Only true infrastructure issues (like timeouts, network/server failures) are infrastructure errors.
-		if isConsensusValidError(r.Err) || isAgreedUponError(r.Err) {
-			r.CachedResponseType = ResponseTypeConsensusError
-		} else {
-			r.CachedResponseType = ResponseTypeInfrastructureError
-		}
+		r.CachedResponseType = errorResponseType(r.Err)
 		r.CachedHash, _ = resultOrErrorToHash(r, ctx, config)
 		if r.CachedHash == "" {
 			r.CachedHash = "error:generic"
@@ -587,12 +620,7 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 		return
 	}
 
-	// Use NormalizedResponse-aware emptyish check to capture method-specific semantics (e.g., EVM logs)
-	if r.Result != nil && r.Result.IsResultEmptyish(ctx) {
-		r.CachedResponseType = ResponseTypeEmpty
-	} else {
-		r.CachedResponseType = ResponseTypeNonEmpty
-	}
+	r.CachedResponseType = resultResponseType(ctx, r.Result)
 
 	if size, err := jr.Size(ctx); err == nil {
 		r.CachedResponseSize = size
@@ -603,6 +631,44 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
 	}
+}
+
+// errorResponseType classifies an error answer that is not
+// ErrUpstreamsExhausted. Agreed-upon JSON-RPC errors and execution
+// exceptions are consensus-valid errors. Only true infrastructure issues
+// (like timeouts, network/server failures) are infrastructure errors.
+func errorResponseType(err error) ResponseType {
+	if isConsensusValidError(err) || isAgreedUponError(err) {
+		return ResponseTypeConsensusError
+	}
+	return ResponseTypeInfrastructureError
+}
+
+// resultResponseType classifies a result whose JSON-RPC body parsed, with the
+// NormalizedResponse-aware emptyish check that captures method-specific
+// semantics (e.g., EVM logs).
+func resultResponseType(ctx context.Context, result *common.NormalizedResponse) ResponseType {
+	if result != nil && result.IsResultEmptyish(ctx) {
+		return ResponseTypeEmpty
+	}
+	return ResponseTypeNonEmpty
+}
+
+// SlotVoteRank ranks one answer of a consensus slot by its value as a vote,
+// as classifyAndHashResponse and responseTypeVoteRank rank it. An answer
+// from no upstream at all (ErrUpstreamsExhausted, ErrNoUpstreamsLeftToSelect)
+// ranks below every upstream's own answer.
+func SlotVoteRank(ctx context.Context, result *common.NormalizedResponse, err error) int {
+	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted, common.ErrCodeNoUpstreamsLeftToSelect) {
+			return -1
+		}
+		return responseTypeVoteRank(errorResponseType(err))
+	}
+	if resultToJsonRpcResponse(result, ctx) == nil {
+		return responseTypeVoteRank(ResponseTypeInfrastructureError)
+	}
+	return responseTypeVoteRank(resultResponseType(ctx, result))
 }
 
 // resultOrErrorToHash computes a hash for a result, considering both success and error cases.

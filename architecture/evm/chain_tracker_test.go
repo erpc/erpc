@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/big"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -240,6 +241,47 @@ func TestChainTracker(t *testing.T) {
 		c.Sync(context.Background())
 		v, _ = c.HashAt(11)
 		assert.Equal(t, testHash("b", 11), v, "a tie keeps the pinned child")
+	})
+
+	// The move to 11bb is weighed against the pins it makes: c's vote on
+	// 11aa, pinned until then, disputes 11bb, which only 2 of q=3 votes
+	// back, so the Head stays on 10 (spec §6.5).
+	t.Run("a move's head is disputed by the vote on the branch it left", func(t *testing.T) {
+		ids := []string{"a", "b", "c", "d", "e"}
+		vendors := map[string]string{}
+		for _, u := range ids {
+			vendors[u] = "vendor-" + u
+		}
+		aa := testHeader(11, testHash("aa", 11), testHash("0", 10))
+		bb := testHeader(11, testHash("bb", 11), testHash("0", 10))
+		ten := testHeader(10, testHash("0", 10), testHash("0", 9))
+		net := newSettleNetwork(t, HashVoters{Voters: ids, Hash: ids, Need: 3, Vendors: &Vendors{Of: vendors, Distinct: 5}},
+			map[string]json.RawMessage{"a": bb, "b": bb, "c": aa, "d": ten, "e": ten})
+		c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+		for _, u := range ids {
+			voteChain(t, c, u, "0", 0, 10, testHash("f", 0))
+		}
+		for _, u := range []string{"a", "b", "c"} {
+			c.Observe(u, aa, true)
+		}
+		c.Sync(context.Background())
+		h, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, testHash("aa", 11), fmt.Sprintf("0x%x", h.Hash), "3 votes back 11aa")
+
+		c.Observe("a", bb, true)
+		c.Observe("b", bb, true)
+		// a's vote alone may start a round over 11aa|11bb that holds the
+		// pins until its answers are in.
+		require.Eventually(t, func() bool {
+			c.Sync(context.Background())
+			v, _ := c.HashAt(11)
+			return v == testHash("bb", 11)
+		}, 5*time.Second, 5*time.Millisecond, "2 votes against 1 move the pins")
+		h, ok = c.View().Head()
+		require.True(t, ok)
+		assert.Equal(t, uint64(10), h.Number, "c's vote on 11aa disputes 11bb")
 	})
 
 	// Both voters' votes decide the tie and no other upstream is eligible:
@@ -1310,7 +1352,8 @@ type settleNetwork struct {
 	hv     HashVoters
 	latest map[string]json.RawMessage // target -> its latest header
 	smu    sync.Mutex
-	forks  int // head Asks with a fork need
+	forks  int     // head Asks with a fork need
+	views  []int64 // each view Head the tracker published, in order
 }
 
 func newSettleNetwork(t *testing.T, hv HashVoters, latest map[string]json.RawMessage) *settleNetwork {
@@ -1336,6 +1379,18 @@ func (n *settleNetwork) forkAsks() int {
 	return n.forks
 }
 
+func (n *settleNetwork) EvmViewHeadMoved(number, _ int64) {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	n.views = append(n.views, number)
+}
+
+func (n *settleNetwork) viewHeads() []int64 {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	return slices.Clone(n.views)
+}
+
 // A non-voter's settle answer is one more vote for its decision only
 // (spec §6.5 rule 5): once the voters leave that tie for a branch that forks
 // below it, the answers no longer hold the pins on the old winner. A tap
@@ -1351,14 +1406,24 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
 
 	// bb is pinned first and the tie keeps it while the round is out, so
-	// only the round's decision pins aa.
+	// only the round's decision pins aa. The move to aa publishes aa at
+	// once: its view counts the round's answers, so b's vote on bb never
+	// disputes it and the Head never steps back to 10.
 	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Sync(context.Background())
 	c.Observe("a", x, true)
 	require.Eventually(t, func() bool {
 		c.Sync(context.Background())
 		v, _ := c.HashAt(11)
 		return v == testHash("aa", 11)
 	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// The pins swap before the move's view Head is reported: the update
+	// that made them reports it before the next Sync returns.
+	c.Sync(context.Background())
+	views := net.viewHeads()
+	first := slices.Index(views, 11)
+	require.GreaterOrEqual(t, first, 0, "bb was the Head: %v", views)
+	assert.Equal(t, []int64{11, 11}, views[first:], "Head 11bb, then 11aa, nothing between")
 
 	z := testHeader(11, testHash("cc", 11), testHash("0", 10))
 	c.Observe("a", z, true)
@@ -1366,6 +1431,115 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	c.Sync(context.Background())
 	v, _ := c.HashAt(11)
 	assert.Equal(t, testHash("cc", 11), v, "both voters left the tie: its answers no longer count")
+}
+
+// A move off the block a settle decided counts its view on the pins it
+// makes: the decided round's key no longer stands there, so its
+// non-voters' answers back none of them. Counted on the pins it left,
+// they backed the new pins below the fork, and a Head they lifted over a
+// dispute stayed by rule 5's ratchet. The view is counted after the move
+// evicted what left the window: a round whose answers or key it evicts
+// decides and backs nothing. A move whose publish panics is published by
+// the next send.
+func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
+	x := testHeader(11, testHash("aa", 11), testHash("0", 10))
+	net := newSettleNetwork(t, HashVoters{Voters: []string{"a", "b"}, Hash: []string{"a", "b"}, Need: 2, Others: []string{"c", "d", "e"},
+		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a", "b": "vendor-b", "c": "vendor-c", "d": "vendor-d", "e": "vendor-e"}, Distinct: 5}},
+		map[string]json.RawMessage{"c": x, "d": x, "e": x})
+	c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	t.Cleanup(c.Want(indexer.ReadOpts{}))
+	voteChain(t, c, "a", "0", 0, 10, testHash("f", 0))
+	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
+	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Observe("a", x, true)
+	require.Eventually(t, func() bool {
+		c.Sync(context.Background())
+		v, _ := c.HashAt(11)
+		return v == testHash("aa", 11)
+	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// 12aa is held, an answer, so no vote moves the pins to it.
+	c.Observe("c", testHeader(12, testHash("aa", 12), testHash("aa", 11)), false)
+	c.Sync(context.Background())
+
+	held := func(tag string, n uint64) *node {
+		var k [32]byte
+		require.True(t, decodeHex32(testHash(tag, n), &k))
+		return c.nodes[k]
+	}
+	var answers int
+	var recovered any
+	var republished, recorded bool
+	var backs []pinBack
+	var evicted *settleState
+	var doomedHead *chainHeader
+	onTracker(c, func() {
+		decided := c.settle
+		answers = len(c.decidedAnswers(c.baseVotes()))
+		aa11, aa12, bb11 := held("aa", 11), held("aa", 12), held("bb", 11)
+
+		// The move to 11bb counts a's and b's votes only.
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), bb11))
+		backs = c.state.Load().backing.backs
+
+		// A re-check of 11bb whose answer, 12aa, moves the pins there and
+		// decides it; the move's publish panics (a need of 5 reads the
+		// network's config for a proof, which panics). The round's
+		// outcome is recorded before the publish, and the next send
+		// publishes the moved pins.
+		round := &settleState{key: keyOf(bb11, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": aa12}}
+		c.settle, c.retryAt[keyOf(aa11, nil).name] = round, time.Now().Add(time.Hour)
+		need := c.voters.Need
+		c.voters.Need, c.network = 5, configPanics{net}
+		func() {
+			defer func() { recovered = recover() }()
+			c.endSettle(round)
+		}()
+		c.voters.Need, c.network, c.settle = need, net, decided
+		_, waits := c.retryAt[round.key.name]
+		recorded = round.decided && !waits
+		c.gateSend()
+		republished = c.state.Load().shows(c.pins) && c.head() == aa12.h
+
+		// Both voters on 11bb: a re-check whose one answer, block 2, the
+		// move it ends in evicts (a window of 3 leaves only the blocks
+		// from 9) has no answer: it is not decided.
+		evicted = &settleState{key: keyOf(nil, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": held("0", 2)}}
+		c.votes["a"], c.votes["b"] = bb11, bb11
+		c.settle, c.window = evicted, 3
+		c.endSettle(evicted)
+
+		// A decided tie of 11aa and 11bb with no pinned side, whose
+		// answers back 12aa: a window of 0 evicts both sides and both
+		// votes, so the move to 12aa counts no answer and no Head.
+		c.votes["a"] = aa11
+		c.settle = &settleState{decided: true, key: keyOf(nil, []*node{aa11, bb11}), head: aa12,
+			answers: map[string]*node{"c": aa12, "d": aa12, "e": aa12}}
+		c.window = 0
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), aa11, aa12))
+		c.gateSend()
+		doomedHead = c.state.Load().viewHead()
+		c.settle, c.window = decided, 32
+	})
+	require.Equal(t, 3, answers, "the decided answers back 11aa")
+	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
+	require.Equal(t, "proof", recovered, "the move's publish panicked")
+	assert.True(t, recorded, "the round was decided and recorded before the publish")
+	assert.True(t, republished, "the next send publishes the moved pins")
+	assert.False(t, evicted.decided, "a round whose answers the move evicted is not decided")
+	assert.Nil(t, doomedHead, "the evicted tie backs no Head")
+}
+
+// configPanics is settleNetwork whose config read panics inside a header
+// proof.
+type configPanics struct{ *settleNetwork }
+
+func (n configPanics) Config() *common.NetworkConfig {
+	if strings.Contains(string(debug.Stack()), ".servesAlone(") {
+		panic("proof")
+	}
+	return n.settleNetwork.Config()
 }
 
 // rewindNetwork records the network-wide tracker's rollback writes; its
@@ -1917,4 +2091,107 @@ func TestChainTracker_ForkedVotes(t *testing.T) {
 		c.Observe("b", testHeader(9, testHash("c", 9), testHash("e", 8)), true)
 		forkedTo(t, c, net, map[string]int64{"b": 8}, "b shares the pins up to 8, below its root")
 	})
+
+	// b's branch links under the pins' head at a height no pin holds: the
+	// pins' 9 was a null round, or b's 9 was one and the pins end at 9. It
+	// disputes the pins all the same (spec §6.3, §19 C20), and once a
+	// follows it, both votes move the pins there: the fork is 8's second
+	// child, though no height holds two blocks.
+	t.Run("a fork at a height the pins do not hold", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			pin, forkAt uint64
+			forkMsg     string
+		}{
+			{"the pins' null round", 10, 9, "b's 9 disputes the pins' 10 over their null round 9"},
+			{"above the pins' head", 9, 10, "b's 10 over its null round 9 disputes the pins' 9"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				net := &forkWatch{servedChain: newServedChain(t, "evm:forked-unheld")}
+				c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+				net.null(t, 9)
+				for _, u := range []string{"a", "b"} {
+					voteChain(t, c, u, "a", 1, 8, testHash("f", 0))
+					c.Observe(u, testHeader(tc.pin, testHash("a", tc.pin), testHash("a", 8)), true)
+				}
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					h, ok := c.View().Head()
+					return ok && h.Number == tc.pin
+				}, 5*time.Second, 10*time.Millisecond, "a and b pin %d", tc.pin)
+
+				fork := testHeader(tc.forkAt, testHash("b", tc.forkAt), testHash("a", 8))
+				c.Observe("b", fork, true)
+				forkedTo(t, c, net, map[string]int64{"b": 8}, tc.forkMsg)
+
+				c.Observe("a", fork, true)
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					v, _ := c.HashAt(int64(tc.forkAt))
+					return v == testHash("b", tc.forkAt)
+				}, 5*time.Second, 10*time.Millisecond, "a and b on b's %d move the pins there", tc.forkAt)
+				forkedTo(t, c, net, map[string]int64{}, "on the pins, no voter is forked")
+			})
+		}
+	})
+}
+
+// rewindWatch records EvmRewindHeads calls from the tracker.
+type rewindWatch struct {
+	*servedChain
+	mu  sync.Mutex
+	got []map[string]int64
+}
+
+func (n *rewindWatch) EvmRewindHeads(votes map[string]int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.got = append(n.got, maps.Clone(votes))
+}
+
+func (n *rewindWatch) calls() []map[string]int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.got)
+}
+
+// A move whose publish panicked before swapping the view leaves pins ahead of
+// state; gateSend then publishes the move and delivers its signals (including
+// EvmRewindHeads) instead of dropping them.
+func TestChainTracker_GateSendPublishesPendingMoveSignals(t *testing.T) {
+	net := &rewindWatch{servedChain: newServedChain(t, "evm:pending-move-signals")}
+	c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+	voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+	require.Equal(t, uint64(10), c.state.Load().head().number)
+
+	// Commit a rewinding move to a shorter branch at 8 without running publish,
+	// as if publish panicked before swapping state.
+	var rewound bool
+	onTracker(c, func() {
+		old := c.pins[:8] // 1..8
+		h8 := mustParseHeader(t, testHeader(8, testHash("b", 8), hexHash(old[6].h.hash)))
+		n8 := &node{h: h8, parent: old[6]}
+		path := append(slices.Clone(old[:7]), n8)
+		c.votes["a"] = n8
+		c.voteAt["a"] = time.Now()
+		rewound = c.movePins(path)
+		require.True(t, rewound)
+		require.NotNil(t, c.pendingMove)
+		require.Equal(t, uint64(10), c.state.Load().head().number, "state not yet swapped")
+		c.gateSend()
+		require.Nil(t, c.pendingMove, "pendingMove cleared after gateSend publishes it")
+	})
+
+	require.Equal(t, uint64(8), c.state.Load().head().number, "gateSend published the committed pins")
+	calls := net.calls()
+	require.Len(t, calls, 1, "EvmRewindHeads delivered once by gateSend")
+	assert.Equal(t, map[string]int64{"a": 8}, calls[0])
+}
+
+func mustParseHeader(t *testing.T, raw json.RawMessage) *chainHeader {
+	t.Helper()
+	h, err := parseChainHeader(raw)
+	require.NoError(t, err)
+	return h
 }

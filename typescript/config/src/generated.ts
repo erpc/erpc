@@ -547,7 +547,7 @@ export interface SharedStateConfig {
    */
   connector?: ConnectorConfig;
   /**
-   * FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+   * FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
    * It is a seconds-scale network timeout and NOT a foreground latency budget.
    */
   fallbackTimeout?: Duration;
@@ -557,8 +557,8 @@ export interface SharedStateConfig {
    */
   lockTtl?: Duration;
   /**
-   * LockMaxWait caps how long the foreground path will wait to acquire the lock
-   * before proceeding locally and deferring the remote write to background.
+   * LockMaxWait caps how long a background counter push waits for a lock another
+   * instance holds (retrying every lockRetryInterval) before it relies on its publish.
    */
   lockMaxWait?: Duration;
   /**
@@ -693,6 +693,16 @@ export interface GrpcConnectorConfig {
    * to addresses reporting SERVING. Empty (default) disables health checking.
    */
   healthCheckService?: string;
+  /**
+   * ForwardUserId attaches the request's resolved user id as outgoing
+   * x-erpc-user-id gRPC metadata on every call (unary, streaming, and cache
+   * reads), unless grpc.headers pins that key. The id comes from whichever
+   * auth strategy resolved the caller (client IP or CIDR under network auth,
+   * wallet address under siwe, JWT sub, database user id, secret id) or from
+   * trustUserIdHeader. Enable only for trusted internal BDS backends; default
+   * false prevents leaking caller identities to third-party providers.
+   */
+  forwardUserId?: boolean;
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
@@ -1012,7 +1022,8 @@ export interface UpstreamConfig {
    * CreditAllowance is the prepaid credit allowance of the vendor account
    * this upstream bills to. When set and the vendor reports account usage
    * (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-   * credits used this billing period over the pro-rata allowance so far.
+   * credits used this billing period over the allowance pro-rated to when
+   * the vendor's count is complete (common.CreditUsage.CountedThrough).
    */
   creditAllowance?: CreditAllowanceConfig;
   shadow?: ShadowUpstreamConfig;
@@ -1178,6 +1189,10 @@ export interface GrpcUpstreamConfig {
    * HealthCheckService: see GrpcConnectorConfig.HealthCheckService.
    */
   healthCheckService?: string;
+  /**
+   * ForwardUserId: see GrpcConnectorConfig.ForwardUserId.
+   */
+  forwardUserId?: boolean;
 }
 export interface EvmUpstreamConfig {
   chainId: number /* int64 */;
@@ -1254,6 +1269,13 @@ export interface EvmUpstreamConfig {
    * per pack. Nil (default) sends every eth_call alone.
    */
   multicall3?: EvmMulticall3Config;
+  /**
+   * CallGasCap is the most gas this upstream lets one eth_call use, in place
+   * of the cap eRPC measures. Set it for a node that refuses gas above its
+   * cap, which the probe cannot measure, or to correct a measure. 0
+   * (default) measures it.
+   */
+  callGasCap?: number /* uint64 */;
 }
 /**
  * EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -2040,6 +2062,23 @@ export interface EvmNetworkConfig {
    */
   traceFilterSplitConcurrency?: number /* int */;
   /**
+   * CallGasCap is the most gas one eth_call may use on this network: eRPC
+   * lowers a larger gas to it, as a node lowers it to its own cap. 0
+   * (default) takes the highest cap that CallGasCapQuorum of the network's
+   * upstreams give (upstreams[].evm.callGasCap, else measured); routing
+   * sends a call to those first. A value above it is a promise fewer
+   * upstreams keep, so it fails sooner when they are down.
+   */
+  callGasCap?: number /* uint64 */;
+  /**
+   * CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+   * an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+   * DefaultServedTipQuorum (2), so one node's large cap is never promised
+   * alone. With fewer upstreams than the quorum, the cap is the one all of
+   * them give.
+   */
+  callGasCapQuorum?: number | 'majority';
+  /**
    * EnforceBlockAvailability controls whether the network should enforce per-upstream
    * block availability bounds (upper/lower) for methods by default. Method-level config may override.
    * When nil or true, enforcement is enabled.
@@ -2568,6 +2607,15 @@ export interface MetricsCustomizationConfig {
 export interface MetricLabelCustomizationConfig {
   subject: string;
   action: 'keep' | 'drop';
+  /**
+   * When applies the rule only to series whose value of each named label is
+   * one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+   * Values are matched exactly against the label's full value, before any
+   * rule drops it, so a key may name a dropped label. A label some series keep
+   * stays on the family; series that drop it carry it as "" and collapse
+   * together as an unconditional drop collapses them.
+   */
+  when?: { [key: string]: string[]};
 }
 /**
  * RateLimitStoreConfig defines where rate limit counters are stored
@@ -3033,6 +3081,22 @@ export interface ExecStateSnapshot {
 }
 
 //////////
+// source: history_evidence.go
+
+/**
+ * HistoryEvidence is what an architecture tells the consensus history waivers
+ * (waiveAgreementOnEmptyOutsideRetention, waiveAgreementOnMissingData) about
+ * where data sits on its chain. A block is the chain's height unit: an EVM
+ * block number, an SVM slot. Every method fails closed: it answers 0, false or
+ * "" when it cannot tell, and the waiver then holds the quota.
+ */
+export type HistoryEvidence = any;
+
+//////////
+// source: history_evidence_evm.go
+
+
+//////////
 // source: network.go
 
 export type NetworkArchitecture = string;
@@ -3102,18 +3166,12 @@ export interface EvmHead {
   ceilingpeak: number /* int64 */;
   ceilingfellat: any /* time.Time */;
   /**
-   * LatestAt is when the lane's view first stood at Latest; zero when
-   * Latest is not the view's Head (a limit, a guarantee cap, the cache
-   * head's anchor lowered it) or unknown.
+   * Anchored is set when the read follows the cache's fresh head
+   * (evm.servedTip.followCacheHead): Latest is at most that head, and a
+   * read of latest is served from the cache or by number, never sent to
+   * an upstream as the tag. Unset with no cache head, or a stale one.
    */
-  latestat: any /* time.Time */;
-  /**
-   * NextAt is the earliest time the lane's next block may come: LatestAt
-   * plus the shorter of half a block and the shortest recent step of the
-   * view; zero while LatestAt is, or too few steps or no block time are
-   * known.
-   */
-  nextat: any /* time.Time */;
+  anchored: boolean;
 }
 /**
  * HeadRule is the refusal rule's row for block N on a request (spec §6.4).

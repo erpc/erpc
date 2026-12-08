@@ -99,6 +99,9 @@ type Slot struct {
 	// `selection_held_position` for. Touched only inside tickOnce and,
 	// once the ticker goroutine has exited, stop.
 	heldGauged []string
+	// creditGauged is the series the last tick set the credit gauges for;
+	// same access rule as heldGauged.
+	creditGauged []creditSeries
 
 	// Test-only overrides applied inside tickOnce after buildEvalContext.
 	// Zero values mean "no override". Guarded by `mu` along with the
@@ -217,6 +220,7 @@ func (s *Slot) stop() {
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
 	s.emitHeldPositions(nil, nil)
+	s.emitCreditGauges(nil)
 }
 
 // decisionsRingSize bounds the slot's in-memory decision history.
@@ -237,6 +241,7 @@ func (s *Slot) tickOnce() {
 
 	// Re-resolve upstreams each tick so newly-bootstrapped ones become visible.
 	ups := s.upstreamsFn()
+	s.emitCreditGauges(ups)
 
 	// 1. Snapshot metrics for every upstream.
 	metrics, metricsAcrossMethods, metricsByMethod := snapshotMetrics(s.engine.tracker, ups, s.method, parseFinality(s.finality))
@@ -520,6 +525,44 @@ func (s *Slot) emitHeldPositions(ups []common.Upstream, order []string) {
 		}
 	}
 	s.heldGauged = gauged
+}
+
+// creditSeries is the label pair that, with the slot's project and network,
+// names one series of the credit gauges.
+type creditSeries struct{ vendor, upstream string }
+
+// emitCreditGauges sets `upstream_credit_remaining` and `upstream_credit_pace`
+// to what policies read as `u.creditRemaining` and `u.creditPace`, and deletes
+// the series of upstreams that no longer have them. Only the network's
+// wildcard slot emits: the values are account-wide, so every other slot of
+// the network would write the same numbers.
+func (s *Slot) emitCreditGauges(ups []common.Upstream) {
+	if s.method != "*" || s.finality != "*" || s.boundary != "*" {
+		return
+	}
+	project := s.engine.projectID
+	var gauged []creditSeries
+	for _, u := range ups {
+		usage, allowance, ok := creditUsage(u)
+		if !ok {
+			continue
+		}
+		series := creditSeries{vendor: u.VendorName(), upstream: u.Id()}
+		telemetry.MetricUpstreamCreditRemaining.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(float64(allowance - usage.Used))
+		if pace, ok := usage.Pace(allowance); ok {
+			telemetry.MetricUpstreamCreditPace.WithLabelValues(project, series.vendor, s.networkLabel, series.upstream).Set(pace)
+		} else {
+			telemetry.MetricUpstreamCreditPace.DeleteLabelValues(project, series.vendor, s.networkLabel, series.upstream)
+		}
+		gauged = append(gauged, series)
+	}
+	for _, old := range s.creditGauged {
+		if !slices.Contains(gauged, old) {
+			telemetry.MetricUpstreamCreditRemaining.DeleteLabelValues(project, old.vendor, s.networkLabel, old.upstream)
+			telemetry.MetricUpstreamCreditPace.DeleteLabelValues(project, old.vendor, s.networkLabel, old.upstream)
+		}
+	}
+	s.creditGauged = gauged
 }
 
 // logStepTrail emits DEBUG-level structured logs for the per-step trail
@@ -807,7 +850,9 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 	} else {
 		acrossMethods = make(map[string]UpstreamMetrics, len(ups))
 		for _, u := range ups {
-			acrossMethods[u.Id()] = readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			across := readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			acrossMethods[u.Id()] = across
+			local[u.Id()] = withUpstreamLag(local[u.Id()], across)
 		}
 	}
 	byMethod = make(map[string]map[string]UpstreamMetrics, len(ups))
@@ -823,7 +868,7 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 			if m == "*" || tm == nil {
 				continue
 			}
-			um := convertTrackedMetrics(tr, u, m, tm)
+			um := withUpstreamLag(convertTrackedMetrics(tr, u, m, tm), acrossMethods[u.Id()])
 			if um.RequestsTotal == 0 {
 				continue
 			}
@@ -832,6 +877,17 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 		byMethod[u.Id()] = perMethod
 	}
 	return local, acrossMethods, byMethod
+}
+
+// withUpstreamLag copies the four lag fields of across, the {*, All}
+// bucket, into um. Lag is a property of the upstream, and the tracker
+// writes it to {*, All} for every upstream; other buckets get it only when
+// the (upstream, method) index holds their key, so a per-finality bucket
+// would read 0 for an upstream that is far behind.
+func withUpstreamLag(um, across UpstreamMetrics) UpstreamMetrics {
+	um.BlockHeadLag, um.FinalizationLag = across.BlockHeadLag, across.FinalizationLag
+	um.BlockHeadLagSeconds, um.FinalizationLagSeconds = across.BlockHeadLagSeconds, across.FinalizationLagSeconds
+	return um
 }
 
 // parseFinality maps a slot's string finality (the canonical

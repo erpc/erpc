@@ -202,6 +202,7 @@ Fixed transport parameters (not user-configurable; same values for direct and pr
 | `MaxConnsPerHost` | `0` (unlimited) — prevents connection queuing under high RPS / high latency |
 | `IdleConnTimeout` | `90s` |
 | `ResponseHeaderTimeout` | `30s` |
+| `defaultBodyIdleTimeout` (per-read body stall) | `10s` |
 | `TLSHandshakeTimeout` | `10s` |
 | `ExpectContinueTimeout` | `1s` |
 | `http.Client.Timeout` (end-to-end) | `60s` |
@@ -228,7 +229,7 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].rateLimitBudget` | string | `""` | References `rateLimiters.budgets[].id`. Checked before each `Forward`; trips `ErrUpstreamRateLimitRuleExceeded`. |
 | `upstreams[*].rateLimitCountMode` | `"request"` \| `"credit"` | `"request"` | How the upstream's `rateLimitBudget` counts a call. `"request"` charges a flat 1 hit; `"credit"` charges the request's resolved vendor credit-unit cost (same table as `X-ERPC-Credits`), so a heavy `eth_getLogs` drains the budget faster than a cheap `eth_blockNumber` — a `0`-CU method consumes nothing. Uses the pre-flight table estimate (real cost isn't known until after the call). In `"credit"` the budget is one pool shared by all methods rather than a counter per method. The referenced budget must not define its own `creditUnits` or rule-level `countMode`, which is a second cost source for the same counter and fails validation; budgets outside the upstream scope use those instead. |
 | `upstreams[*].creditUnits` | `map[string]int64` | `nil` | Per-method credit-unit overrides for the cost accounting behind `X-ERPC-Credits` (`server.costHeaders`) and `rateLimitCountMode: credit`, merged over the vendor's built-in `CreditUnitsProvider` table (`"*"` = fallback for unlisted methods). Usually set once per provider via `providers[].settings.creditUnits` instead of per upstream. |
-| `upstreams[*].creditAllowance` | `{credits: int64, apiKey: string}` | `nil` | Prepaid credits per billing period of the vendor account behind `apiKey` (that account's admin key). For vendors that report account usage, exposes `u.creditPace` and `u.creditRemaining` to the selection policy: account-wide credits used this period ÷ allowance pro-rated to now, and allowance − used. Readers, all off the request path: QuickNode reads `GET /v0/usage/rpc` every 5m and the account's endpoint list from `GET /v0/endpoints` hourly; Alchemy reads the team's `monthToDate` CU from `GET /v1/usage/summary` every 5m and the team's app keys from `GET /v1/apps` hourly (access key with Usage read and App Management read). Fields are set only when the upstream's endpoint is on that account (Alchemy: its `/v2/<key>` is a team app); an endpoint on another account bills elsewhere and is never paced. Pair with the `creditPace*` / `creditRemaining*` predicates. `apiKey` is redacted in config dumps. |
+| `upstreams[*].creditAllowance` | `{credits: int64, apiKey: string}` | `nil` | Prepaid credits per billing period of the vendor account behind `apiKey` (that account's admin key). For vendors that report account usage, exposes `u.creditPace` and `u.creditRemaining` to the selection policy: account-wide credits used this period ÷ allowance pro-rated to when the vendor's count is complete (QuickNode: 3 h before the reading; Alchemy: its `freshness.dataThrough`; no pace until the count covers part of the period), and allowance − used. Readers, all off the request path: QuickNode reads `GET /v0/usage/rpc` every 5m and the account's endpoint list from `GET /v0/endpoints` hourly; Alchemy reads the team's `monthToDate` CU from `GET /v1/usage/summary` every 5m and the team's app keys from `GET /v1/apps` hourly (access key with Usage read and App Management read). Fields are set only when the upstream's endpoint is on that account (Alchemy: its `/v2/<key>` is a team app); an endpoint on another account bills elsewhere and is never paced. Pair with the `creditPace*` / `creditRemaining*` predicates. `apiKey` is redacted in config dumps. |
 | `upstreams[*].rateLimitAutoTune.enabled` | `*bool` | `true` (<SourceLink file="common/defaults.go" lines="2490-2492" />) | Auto-created when `rateLimitBudget != ""`. |
 | `upstreams[*].rateLimitAutoTune.adjustmentPeriod` | Duration | `1m` (<SourceLink file="common/defaults.go" lines="2493-2495" />) | Tuning cadence. |
 | `upstreams[*].rateLimitAutoTune.errorRateThreshold` | float64 | `0.1` (<SourceLink file="common/defaults.go" lines="2496-2498" />) | Error-rate trigger for decrease. |
@@ -262,6 +263,7 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].evm.multicall3.maxWait` | Duration | `10ms` | A pack is sent this long after its first call. |
 | `upstreams[*].evm.multicall3.maxCalls` | int | `20` (min `2`) | A pack is sent at once when it holds this many calls. |
 | `upstreams[*].evm.multicall3.bypassContracts` | `[]string` | `[]` | Target addresses never packed: contracts that answer differently, without reverting, when the caller is Multicall3 (`msg.sender` or caller-code checks). A contract whose call reverts inside a pack but succeeds alone is learned at runtime (logged once, for the process lifetime) and needs no entry. |
+| `upstreams[*].evm.callGasCap` | `uint64` | `0` = measured (inherits `upstreamDefaults.evm.callGasCap`) | Most `gas` the upstream lets one `eth_call` use, in place of the cap eRPC measures (`erpc_upstream_call_gas_cap`). Set it for a node that refuses `gas` above its cap, which the probe cannot measure (Monad), or to correct a measure. The network's `callGasCap` and the gas order of upstreams read it. |
 | `upstreams[*].evm.blockAvailability.lower` / `.upper` | object | nil = unbounded side | Each bound sets exactly one of `exactBlock`, `latestBlockMinus`, `earliestBlockPlus`. Cross-bound validation: `latestBlockMinus` lower value must be ≥ upper value. |
 | `upstreams[*].evm.blockAvailability.{lower,upper}.latestBlockMinus` | `*int64` | nil | Bound = latest − N. Recomputed on each check from state poller. |
 | `upstreams[*].evm.blockAvailability.{lower,upper}.earliestBlockPlus` | `*int64` | nil | Bound = detected earliest block + N via probe. Earliest `0` before detection computes `0+N`. |
@@ -906,8 +908,14 @@ SVM upstream gets its own slot/health poller automatically:
 13. **`UniqueUpstreamKey` is order-unstable with ≥2 `jsonRpc.headers`** — Go map
     iteration is randomized, so two calls may produce different keys and re-create the
     client on each call.
-14. **Negative or zero block numbers pass block-availability checks** — extracted block
-    ≤ 0 is treated as "block not present in request" and the check is skipped (fail-open).
+14. **Negative or zero block numbers pass block-availability checks (with hash and pending-tag memory)** — extracted block
+    ≤ 0 fails open unless the request carries a 32-byte block hash whose number was learned by the
+    chain tracker or the bounded passive `blockHash -> blockNumber` index (`blockHashIndexGenCap = 32768` per generation),
+    or a bounded upstream recently returned a real `ErrEndpointMissingData` error for that `(method, blockHash)` while a sibling answered
+    (`missingBlockHashTTL = 60s`, bypassed when `UseUpstream` is pinned). Separately, upstreams that return real `ErrEndpointMissingData`
+    errors (never valid zero or empty results like `"0x0"`) on `"pending"` requests `pendingMissingThreshold = 3` times within
+    `pendingStreakWindow = 1m` while a sibling succeeds are backed off for that method for `pendingTagOffFor = 10m`
+    (failing open if none remain or `UseUpstream` is pinned).
 15. **Method-support results are cached forever per process.** `ShouldHandleMethod` caches
     per method name; later edits to Ignore/Allow lists don't invalidate existing entries.
     Only `IgnoreMethod` explicitly writes a `false` entry for its own case.

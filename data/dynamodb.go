@@ -447,15 +447,18 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 		}
 
 		// In the reverse index, the rangeKey is the HASH key and partitionKey is the RANGE key
+		segmentPrefix, segmentOnly := "", false
 		if partitionKey != "" && partitionKey != "*" {
-			if strings.HasSuffix(partitionKey, "*") {
+			prefix, wildcard := strings.CutSuffix(partitionKey, "*")
+			if wildcard {
 				keyCondition += " AND begins_with(#rkey, :rkey)"
+				segmentPrefix, segmentOnly = prefix, true
 			} else {
 				keyCondition += " AND #rkey = :rkey"
 			}
 			exprAttrNames["#rkey"] = aws.String(d.partitionKeyName)
 			exprAttrValues[":rkey"] = &dynamodb.AttributeValue{
-				S: aws.String(strings.TrimSuffix(partitionKey, "*")),
+				S: aws.String(prefix),
 			}
 		}
 
@@ -479,6 +482,10 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 		qi.ExpressionAttributeNames["#ttl"] = aws.String(d.ttlAttributeName)
 		qi.ExpressionAttributeValues[":now"] = &dynamodb.AttributeValue{N: aws.String(strconv.FormatInt(now, 10))}
 		qi.ExpressionAttributeValues[":zero"] = &dynamodb.AttributeValue{N: aws.String("0")}
+		if segmentOnly {
+			// begins_with lets "evm:1:" match "evm:1:systx:*"; the '*' stands for the block ref only.
+			qi.ProjectionExpression = aws.String("#val, #ttl, #rkey")
+		}
 
 		ctx, cancel := context.WithTimeout(ctx, d.getTimeout)
 		defer cancel()
@@ -492,6 +499,12 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 		// Find the first non-expired item from the page (FilterExpression already helps)
 		var chosen map[string]*dynamodb.AttributeValue
 		for _, it := range result.Items {
+			if segmentOnly {
+				pk := it[d.partitionKeyName]
+				if pk == nil || pk.S == nil || !common.IsPartitionSegment(strings.TrimPrefix(*pk.S, segmentPrefix)) {
+					continue
+				}
+			}
 			// Extra safeguard: client-side TTL validation
 			if ttl, exists := it[d.ttlAttributeName]; exists && ttl.N != nil && *ttl.N != "" && *ttl.N != "0" {
 				expirationTime, perr := strconv.ParseInt(*ttl.N, 10, 64)
@@ -575,7 +588,7 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 	return value, nil
 }
 
-func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "DynamoDBConnector.Lock",
 		trace.WithAttributes(
 			attribute.String("lock_key", key),
@@ -593,7 +606,8 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 	lockKey := fmt.Sprintf("%s:lock", key)
 
 	// The 'ttl' parameter defines how long the lock will be held if acquired.
-	// The overall acquisition timeout is governed by the parent 'ctx'.
+	// Retries stop once 'wait' has passed; 'ctx' bounds each attempt and the call.
+	giveUp := time.Now().Add(wait)
 
 	for {
 		// Check if the parent context is already done (e.g., request cancelled or timed out)
@@ -645,7 +659,9 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 			}, nil
 		}
 
-		// If an error occurred, check if it's a known AWS error we should retry on
+		// A held lock, or a store asking to slow down (throttling, a transient
+		// server error), is retried until wait: the SDK retries nothing at the
+		// default maxRetries 0. Any other error ends the call at once.
 		retryableError := false
 		if aerr, ok := err.(awserr.Error); ok {
 			switch aerr.Code() {
@@ -654,19 +670,20 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 					Msg("lock currently held or contention, will retry")
 				retryableError = true
 			case dynamodb.ErrCodeProvisionedThroughputExceededException,
-				dynamodb.ErrCodeInternalServerError,    // Often retryable for DynamoDB
-				dynamodb.ErrCodeLimitExceededException: // Covers various limits, potentially including some throttling
+				dynamodb.ErrCodeInternalServerError,
+				dynamodb.ErrCodeLimitExceededException:
 				d.logger.Warn().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
 					Dur("retryInterval", d.lockRetryInterval).
 					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
 				retryableError = true
-			default:
-				// Non-retryable AWS error for lock acquisition logic
-				d.logger.Error().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
-					Msg("non-retryable AWS error during lock acquisition attempt")
 			}
 		}
 
+		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
+			wrappedErr := fmt.Errorf("failed to acquire lock for key '%s' within %v: %w", key, wait, err)
+			common.SetTraceSpanError(span, wrappedErr)
+			return nil, wrappedErr
+		}
 		if retryableError {
 			// Wait for d.lockRetryInterval before retrying, but also respect parent context cancellation.
 			select {

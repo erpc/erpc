@@ -122,7 +122,7 @@ func TestRedisConnector_List(t *testing.T) {
 	require.NoError(t, c.Set(ctx, "b", "2", []byte("vb"), nil))
 	require.NoError(t, c.Set(rctx, "evm:1:100", "rk", []byte("vblock"), nil))
 
-	t.Run("main index lists primary keys split on the first colon", func(t *testing.T) {
+	t.Run("main index lists primary keys split on the last colon", func(t *testing.T) {
 		items, next, err := c.List(ctx, ConnectorMainIndex, 100, "")
 		require.NoError(t, err)
 		assert.Empty(t, next)
@@ -132,7 +132,7 @@ func TestRedisConnector_List(t *testing.T) {
 		}
 		assert.Equal(t, "va", got["a|1"])
 		assert.Equal(t, "vb", got["b|2"])
-		assert.Equal(t, "vblock", got["evm|1:100:rk"])
+		assert.Equal(t, "vblock", got["evm:1:100|rk"])
 	})
 
 	t.Run("reverse index lists only reverse entries", func(t *testing.T) {
@@ -177,39 +177,58 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	ctx, c, s := newReadyRedisConnector(t, nil)
 
 	t.Run("held lock fails fast once tries are exhausted", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "held", 300*time.Millisecond)
+		lock, err := c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.NoError(t, err)
 		assert.False(t, lock.IsNil())
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		start := time.Now()
-		_, err = c.Lock(ctx, "held", 300*time.Millisecond)
+		_, err = c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to acquire lock for key 'held'")
 		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
-	t.Run("deadline shorter than the operation buffer still bounds the wait", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second)
+	t.Run("the deadline bounds the wait for a held lock", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second, 0)
 		require.NoError(t, err)
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		dctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		_, err = c.Lock(dctx, "short-deadline", 5*time.Second)
+		_, err = c.Lock(dctx, "short-deadline", 5*time.Second, 5*time.Second)
 		require.Error(t, err)
 	})
 
-	t.Run("long deadline is capped by the lock ttl", func(t *testing.T) {
-		dctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		lock, err := c.Lock(dctx, "long-deadline", time.Second)
+	t.Run("a held lock is retried for wait, on the same connection", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "contended", 5*time.Second, 0)
 		require.NoError(t, err)
-		require.NoError(t, lock.Unlock(ctx))
+		defer func() { _ = lock.Unlock(ctx) }()
+
+		dials, cmds := c.client.Load().PoolStats().Misses, s.CommandCount()
+		start := time.Now()
+		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "lock already taken")
+		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
+		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
+		assert.Equal(t, dials, c.client.Load().PoolStats().Misses, "contention must not redial")
+		// Up to 7 tries; miniredis counts each script call and its SET and GET.
+		assert.LessOrEqual(t, s.CommandCount()-cmds, 7*3, "one lock script call per try, nothing to undo")
+	})
+
+	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {
+		// go-redis itself retries READONLY and LOADING; a plain ERR it does not.
+		s.SetError("ERR injected failure")
+		defer s.SetError("")
+		start := time.Now()
+		_, err := c.Lock(ctx, "erroring", 5*time.Second, 5*time.Second)
+		require.ErrorContains(t, err, "injected failure")
+		assert.Less(t, time.Since(start), 200*time.Millisecond, "no lock retry after a non-contention error")
 	})
 
 	t.Run("unlocking an expired lock reports an error", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "expires", time.Second)
+		lock, err := c.Lock(ctx, "expires", time.Second, 0)
 		require.NoError(t, err)
 		s.FastForward(2 * time.Second)
 		err = lock.Unlock(ctx)
@@ -217,7 +236,7 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	})
 
 	t.Run("unlocking a lock taken over by another owner is refused", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "stolen", 5*time.Second)
+		lock, err := c.Lock(ctx, "stolen", 5*time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, s.Set("lock:stolen", "someone-else"))
 		require.Error(t, lock.Unlock(ctx))
@@ -258,8 +277,8 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
 		malformed := rejectedTotal(rejectMalformed)
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, "garbage").Err())
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, "garbage").Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
 		valid := CounterInt64State{Value: 7, UpdatedAt: 300}
 		require.NoError(t, c.PublishCounterInt64(ctx, key, valid))
 		select {
@@ -428,9 +447,9 @@ func TestRedisConnector_MarkConnectionLost(t *testing.T) {
 	assert.Error(t, c.checkReady())
 
 	// The retry finds the existing client healthy and keeps it.
-	client := c.client
+	client := c.client.Load()
 	require.Eventually(t, func() bool { return c.initializer.State() == util.StateReady }, 20*time.Second, 50*time.Millisecond)
-	assert.Same(t, client, c.client, "a healthy client must be reused, not replaced")
+	assert.Same(t, client, c.client.Load(), "a healthy client must be reused, not replaced")
 
 	(&RedisConnector{}).markConnectionAsLostIfNecessary(errors.New("connection refused")) // nil initializer is a no-op
 }
@@ -441,14 +460,13 @@ func TestRedisConnector_NotReadyEntryPoints(t *testing.T) {
 	cases := map[string]*RedisConnector{
 		"nil initializer": {logger: &lg},
 		"no client":       {logger: &lg, initializer: readyInitializer(t)},
-		"no redsync":      {logger: &lg, initializer: readyInitializer(t), client: redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			assert.Error(t, c.Set(ctx, "pk", "rk", nil, nil))
 			_, err := c.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 			assert.Error(t, err)
-			_, err = c.Lock(ctx, "k", time.Second)
+			_, err = c.Lock(ctx, "k", time.Second, 0)
 			assert.Error(t, err)
 			assert.Error(t, c.Delete(ctx, "pk", "rk"))
 			_, _, err = c.List(ctx, ConnectorMainIndex, 1, "")

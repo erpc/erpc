@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,65 @@ func WithConsensusSlot(ctx context.Context) context.Context {
 func IsConsensusSlot(ctx context.Context) bool {
 	v, _ := ctx.Value(ConsensusSlotContextKey).(bool)
 	return v
+}
+
+// slotPaceContextKey carries the *SlotPace of one consensus participant slot.
+type slotPaceContextKey struct{}
+
+// SlotPace tells a consensus round when one participant slot can next
+// answer. A slot is idle while none of its attempts is in flight and the next
+// one waits on a timer (a hedge delay or a retry delay); it is busy otherwise.
+// The round stops waiting for slots that stay idle past its wait cap: their
+// answers could not arrive before the cap ends the round anyway, nor before a
+// request timeout that comes first.
+type SlotPace struct {
+	// idleUntil is when the slot's next attempt starts, in Unix nanoseconds;
+	// 0 while an attempt is in flight.
+	idleUntil atomic.Int64
+	wake      chan<- struct{}
+}
+
+// NewSlotPace returns a busy pace that signals wake, without blocking, each
+// time the slot goes idle. One wake channel serves every slot of a round.
+func NewSlotPace(wake chan<- struct{}) *SlotPace {
+	return &SlotPace{wake: wake}
+}
+
+// IdleUntil records that the slot starts no attempt before next.
+func (p *SlotPace) IdleUntil(next time.Time) {
+	if p == nil {
+		return
+	}
+	p.idleUntil.Store(next.UnixNano())
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Busy records that an attempt of the slot is in flight.
+func (p *SlotPace) Busy() {
+	if p == nil {
+		return
+	}
+	p.idleUntil.Store(0)
+}
+
+// IdleThrough reports whether the slot starts no attempt before t.
+func (p *SlotPace) IdleThrough(t time.Time) bool {
+	v := p.idleUntil.Load()
+	return v != 0 && v >= t.UnixNano()
+}
+
+// WithSlotPace returns ctx carrying the pace of its consensus slot.
+func WithSlotPace(ctx context.Context, p *SlotPace) context.Context {
+	return context.WithValue(ctx, slotPaceContextKey{}, p)
+}
+
+// SlotPaceOf returns the pace of ctx's consensus slot, or nil.
+func SlotPaceOf(ctx context.Context) *SlotPace {
+	p, _ := ctx.Value(slotPaceContextKey{}).(*SlotPace)
+	return p
 }
 
 // WithSweepIteration returns ctx marked as a non-first sweep pick.
@@ -329,6 +389,9 @@ type NormalizedRequest struct {
 	evmHead atomic.Pointer[EvmHead]
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
+	// evmPinned is whether the view pinned its block when first asked
+	// (EvmPinned).
+	evmPinned atomic.Int32
 	// tagStateSkips are the upstreams the tag-state gate skips for this
 	// request (spec §6.11); nil unless it is a family-3 tag request.
 	tagStateSkips atomic.Pointer[map[string]bool]
@@ -1145,6 +1208,15 @@ func (r *NormalizedRequest) ClientIP() string {
 	return "n/a"
 }
 
+// Agent names of requests eRPC builds itself, so metrics tell them apart from
+// client calls that send no User-Agent ("unknown").
+const (
+	AgentNameStatePoller  = "erpc/state-poller"
+	AgentNameChainTracker = "erpc/chain-tracker"
+	AgentNameIntegrity    = "erpc/integrity"
+	AgentNameProbe        = "erpc/probe"
+)
+
 // SetAgentName stores the agent name directly without HTTP-specific parsing
 func (r *NormalizedRequest) SetAgentName(name string) {
 	if r == nil || name == "" {
@@ -1235,6 +1307,34 @@ func (r *NormalizedRequest) TakeHeadRefusal(v *HeadRefusal) *HeadRefusal {
 	}
 	return r.headRefusal.Load()
 }
+
+// EvmPinned is whether the lane's view pinned r's block when r first
+// asked, by pinned; a nil r asks pinned each time. r's multiplexer key and
+// its refusal verdict read this one answer, a follower's verdict taken
+// after its leader's answer too: a pin while it waited never turns the
+// null its side shares into missing data (spec §7).
+func (r *NormalizedRequest) EvmPinned(pinned func() bool) bool {
+	if r == nil {
+		return pinned()
+	}
+	if v := r.evmPinned.Load(); v != 0 {
+		return v == pinnedYes
+	}
+	v := pinnedNo
+	if pinned() {
+		v = pinnedYes
+	}
+	if r.evmPinned.CompareAndSwap(0, v) {
+		return v == pinnedYes
+	}
+	return r.evmPinned.Load() == pinnedYes
+}
+
+// evmPinned values: 0 before r asked.
+const (
+	pinnedNo int32 = iota + 1
+	pinnedYes
+)
 
 // TagStateSkips is r's tag-state decision: the upstream ids the gate skips,
 // nil unless r is a family-3 request whose "latest" reaches upstreams as the
@@ -1472,8 +1572,29 @@ func (r *NormalizedRequest) Upstreams() []Upstream {
 	if len(r.upstreamList) == 0 {
 		return nil
 	}
-	out := make([]Upstream, len(r.upstreamList))
-	copy(out, r.upstreamList)
+	return slices.Clone(r.upstreamList)
+}
+
+// SelectableUpstreams returns a snapshot copy of the request's upstreams
+// matching its UseUpstream selector, in selection order.
+func (r *NormalizedRequest) SelectableUpstreams() []Upstream {
+	if r == nil {
+		return nil
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+	if len(r.upstreamList) == 0 {
+		return nil
+	}
+	if r.directives == nil || r.directives.UseUpstream == "" {
+		return slices.Clone(r.upstreamList)
+	}
+	out := make([]Upstream, 0, len(r.upstreamList))
+	for _, u := range r.upstreamList {
+		if r.matchesUseUpstreamLocked(u) {
+			out = append(out, u)
+		}
+	}
 	return out
 }
 
@@ -1689,6 +1810,22 @@ func (r *NormalizedRequest) ReserveUpstream(upstream Upstream) bool {
 	r.upstreamMutex.Lock()
 	defer r.upstreamMutex.Unlock()
 	return r.reserveLocked(upstream)
+}
+
+// Reserved reports whether this request selected upstream and holds it: the
+// attempt is in flight or answered for good. A cancelled or retryable miss
+// releases it.
+func (r *NormalizedRequest) Reserved(upstream Upstream) bool {
+	if r == nil {
+		return false
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+	if r.ConsumedUpstreams == nil {
+		return false
+	}
+	_, ok := r.ConsumedUpstreams.Load(upstream)
+	return ok
 }
 
 // Untried reports whether NextUpstream may still select upstream for a

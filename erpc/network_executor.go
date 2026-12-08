@@ -12,6 +12,7 @@ import (
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/consensus"
 	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/rs/zerolog"
@@ -171,18 +172,27 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 	return e.emptyResultAccept
 }
 
+// acceptsEmptyResult reports whether resp, an empty answer of method, is the
+// request's answer: method is in the accept list, or, while no explicit list
+// replaced the default, the pinned header proves the block empty.
 func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
 	if slices.Contains(e.EmptyResultAccept(), method) {
 		return true
 	}
-	if method != "debug_traceBlockByNumber" ||
+	if !emptyForEmptyBlock(method) ||
 		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
 		return false
 	}
-	return isEmptyTraceArray(resp) && evm.HasVerifiedEmptyTraceBlock(resp.Request())
+	return isEmptyArray(resp) && evm.HasVerifiedEmptyBlock(resp.Request())
 }
 
-func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
+// emptyForEmptyBlock reports whether method, asked by block number, answers
+// an empty array for a block with no transactions.
+func emptyForEmptyBlock(method string) bool {
+	return method == "debug_traceBlockByNumber" || method == "eth_getBlockReceipts"
+}
+
+func isEmptyArray(resp *common.NormalizedResponse) bool {
 	if resp == nil {
 		return false
 	}
@@ -204,7 +214,7 @@ func isEmptyTraceArray(resp *common.NormalizedResponse) bool {
 }
 
 func isEmptyNetworkResult(method string, resp *common.NormalizedResponse) bool {
-	return resp.IsResultEmptyish() || (method == "debug_traceBlockByNumber" && isEmptyTraceArray(resp))
+	return resp.IsResultEmptyish() || (emptyForEmptyBlock(method) && isEmptyArray(resp))
 }
 
 // HasHedge returns whether hedge is configured.
@@ -258,31 +268,36 @@ func (e *networkExecutor) Run(
 	// Consensus branch: each slot is retry(hedge(tryOneUpstream)).
 	if e.runsConsensus(req) {
 		slotInner := func(slotCtx context.Context, slotReq *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			return e.runRetryHedge(slotCtx, slotReq, tryOneUpstream, true)
+			return e.runRetryHedge(slotCtx, slotReq, tryOneUpstream, true, common.SlotPaceOf(slotCtx))
 		}
 		return e.consensus.Run(ctx, req, slotInner)
 	}
 
 	// Non-consensus branch: retry(hedge(runUpstreamSweep)).
-	return e.runRetryHedge(ctx, req, runUpstreamSweep, false)
+	return e.runRetryHedge(ctx, req, runUpstreamSweep, false, nil)
 }
 
+// runRetryHedge runs retry(hedge(inner)). pace, when set, learns each wait
+// with no attempt in flight, so a consensus round can stop waiting for a
+// slot that cannot answer before its wait cap.
 func (e *networkExecutor) runRetryHedge(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	hedgeWrapped := func(ctx context.Context) (*common.NormalizedResponse, error) {
-		return e.runHedge(ctx, req, inner, consensusSlot)
+		return e.runHedge(ctx, req, inner, consensusSlot, pace)
 	}
-	return e.runRetry(ctx, req, hedgeWrapped)
+	return e.runRetry(ctx, req, hedgeWrapped, pace)
 }
 
 func (e *networkExecutor) runRetry(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	hedged func(ctx context.Context) (*common.NormalizedResponse, error),
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	maxAttempts := 1
 	if e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.MaxAttempts > 0 {
@@ -406,7 +421,10 @@ func (e *networkExecutor) runRetry(
 					req.Finality(ctx).String(),
 				).Observe(d.Seconds())
 			}
-			if serr := failsafe.SleepCtx(ctx, d); serr != nil {
+			pace.IdleUntil(time.Now().Add(d))
+			serr := failsafe.SleepCtx(ctx, d)
+			pace.Busy()
+			if serr != nil {
 				// SleepCtx returns ctx.Err(). Get the cause for typed wrapping.
 				if cause := context.Cause(ctx); cause != nil {
 					return bestResp, cause
@@ -597,7 +615,7 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 			if e.dataUnavailableCapReached(attempt) {
 				return ""
 			}
-			if e.acceptsEmptyResult(method, resp) {
+			if e.acceptsEmptyResult(method, resp) || answeredNull(req, e.HasConsensus()) {
 				return ""
 			}
 			return "empty_result"
@@ -681,6 +699,7 @@ func (e *networkExecutor) runHedge(
 	req *common.NormalizedRequest,
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
+	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	if e.cfg == nil || e.cfg.Hedge == nil || e.cfg.Hedge.MaxCount <= 0 {
 		return inner(ctx, req)
@@ -703,7 +722,7 @@ func (e *networkExecutor) runHedge(
 	// ResolveForRequest looks up per-method latency via the network's
 	// QuantileTracker; returns Base alone when no data is available
 	// (cold start, no quantile, or no network on the request). Resolved
-	// once, so every fire and settledNull read the same delay.
+	// once, so every fire reads the same delay.
 	delay := e.cfg.Hedge.Delay.ResolveForRequest(req)
 	delayFn := func(int) time.Duration {
 		return delay
@@ -714,7 +733,25 @@ func (e *networkExecutor) runHedge(
 		_ = idx // hedge tag could be carried via a typed context value
 		return inner(hctx, req)
 	}
+	// A consensus slot casts one vote. The race returned its kept or last
+	// leg's answer, often a leg that re-asked another seat's failing
+	// upstream or found none left: that replaced this seat's own answer,
+	// and a tie's verdict then hung on which leg finished last. The slot
+	// never votes below the best answer it got, ranked as the round ranks
+	// votes (consensus.SlotVoteRank): the earliest on a tie, the race's
+	// answer over an equal one.
+	var (
+		vote     *common.NormalizedResponse
+		voteErr  error
+		voteRank int
+		voted    bool
+	)
 	keep := func(r *common.NormalizedResponse, err error) bool {
+		if consensusSlot {
+			if rank := consensus.SlotVoteRank(ctx, r, err); !voted || rank > voteRank {
+				vote, voteErr, voteRank, voted = r, err, rank, true
+			}
+		}
 		kept := false
 		defer func() {
 			if !kept || r == nil || r.Upstream() == nil {
@@ -735,11 +772,11 @@ func (e *networkExecutor) runHedge(
 				finality.String(),
 			).Inc()
 		}()
-		// A block or receipts read above Latest that the refusal rule
-		// spent has its answer, its null or missing data included (spec
-		// §6.4 band): no sibling hedge is waited for. Kept waiting, it
-		// answered a hedge delay late (optimism: 500 ms).
-		if v := req.HeadRefusal(); spentAnswer(req, err) && v.Block > v.Latest && evm.AnswersAtOnce(req) {
+		// A block or receipts read above Latest, unpinned, that the refusal
+		// rule spent has its answer, its null or missing data included
+		// (spec §6.4 band): no sibling hedge is waited for. Kept waiting,
+		// it answered a hedge delay late (optimism: 500 ms).
+		if v := req.HeadRefusal(); spentAnswer(req, err) && v.Unannounced() && evm.AnswersAtOnce(req) {
 			if m, _ := req.Method(); err != nil || r != nil && isEmptyNetworkResult(m, r) {
 				kept = true
 				return true
@@ -783,7 +820,7 @@ func (e *networkExecutor) runHedge(
 				kept = true
 				return true
 			}
-			if !e.acceptsEmptyResult(method, r) && !e.settledNull(req, consensusSlot, delay) {
+			if !e.acceptsEmptyResult(method, r) && !answeredNull(req, consensusSlot) {
 				return false
 			}
 		}
@@ -797,6 +834,7 @@ func (e *networkExecutor) runHedge(
 	}
 	hooks := failsafe.HedgeHooks{
 		OnFire: func(fireIdx int, d time.Duration) {
+			pace.Busy()
 			if st := req.ExecState(); st != nil {
 				// Each hedge fire is an extra inner invocation at the
 				// network scope: counts as both an attempt and a hedge.
@@ -805,30 +843,28 @@ func (e *networkExecutor) runHedge(
 				st.NetworkHedges.Add(1)
 			}
 		},
+		OnIdle: pace.IdleUntil,
 	}
-	return failsafe.RunHedged[*common.NormalizedResponse](
+	resp, err := failsafe.RunHedged[*common.NormalizedResponse](
 		ctx, e.cfg.Hedge.MaxCount, delayFn, wrapInner, keep, release, hooks,
 	)
+	if consensusSlot && voted && ctx.Err() == nil && consensus.SlotVoteRank(ctx, resp, err) < voteRank {
+		if resp != nil {
+			resp.Release()
+		}
+		return vote, voteErr
+	}
+	return resp, err
 }
 
-// settledNull reports whether req's empty result ends its hedge race: a
-// lookup whose null only a new block changes (evm.NullUntilMined), outside
-// a consensus slot, answered empty by every upstream it may select, on a
-// Head no block can move before the last hedge would fire, delay times
-// MaxCount (common.EvmHead.Settled, spec §6.4 settled head), whose view
-// has not moved and above which no data showed since the request took it
-// (laneStill). A hedge then asks every
-// upstream again for the answer the first sweep already had; an upstream
-// still in flight in a sibling leg, or one that failed transiently, may
-// hold what the others lack, so the race waits for it.
-func (e *networkExecutor) settledNull(req *common.NormalizedRequest, consensusSlot bool, delay time.Duration) bool {
-	if consensusSlot || !evm.NullUntilMined(req) || !req.EveryUpstreamAnsweredEmpty() {
-		return false
-	}
-	h := req.EvmHead()
-	if h == nil || !h.Settled(time.Now(), delay*time.Duration(e.cfg.Hedge.MaxCount)) {
-		return false
-	}
-	n, ok := req.Network().(*Network)
-	return ok && n.laneStill(req, h.Latest)
+// answeredNull reports whether req's empty result ends its hedge race: a
+// transaction lookup whose integrity enables integrity.NullTxLookup
+// (evm.NullTxLookupOn), outside a consensus slot, that every upstream it may
+// select answered empty, the answer itself (spec §6.4 null tx lookup). An
+// upstream still in flight in a sibling leg, or one that failed
+// transiently, may hold what the others lack, so the race waits for it.
+// Held for the hedge, every null waited a hedge delay and a second sweep for
+// a transaction that a block or mempool rarely brought within it.
+func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
+	return !consensusSlot && req.EveryUpstreamAnsweredEmpty() && evm.NullTxLookupOn(req.Network(), req)
 }

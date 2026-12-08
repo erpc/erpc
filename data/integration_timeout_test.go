@@ -112,7 +112,7 @@ func TestIntegrationTimeoutFlow(t *testing.T) {
 		defer lockCancel()
 
 		registry := ssr.(*sharedStateRegistry)
-		lock, err := registry.connector.Lock(lockCtx, "test/test-contention", 3*time.Second)
+		lock, err := registry.connector.Lock(lockCtx, "test/test-contention", 3*time.Second, 0)
 		require.NoError(t, err)
 
 		// Try to update while lock is held

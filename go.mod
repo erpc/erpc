@@ -16,13 +16,12 @@ require (
 	github.com/ethereum/go-ethereum v1.17.5
 	github.com/evanw/esbuild v0.28.1
 	github.com/go-logr/zerologr v1.2.3
-	github.com/go-redsync/redsync/v4 v4.17.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/grafana/sobek v0.0.0-20241024150027-d91f02b05e9b
 	github.com/h2non/gock v1.2.0
 	github.com/joho/godotenv v1.5.1
-	github.com/klauspost/compress v1.19.2
+	github.com/klauspost/compress v1.20.2
 	github.com/lyft/gostats v0.4.14
 	github.com/mediocregopher/radix/v3 v3.8.1
 	github.com/prometheus/client_golang v1.24.1

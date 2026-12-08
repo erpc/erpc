@@ -9,8 +9,11 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -103,6 +106,22 @@ func TestHttpServer_LocalAnswers(t *testing.T) {
 		require.NoError(t, sonic.UnmarshalString(upstreamAnswers[method], &v))
 		return v
 	}
+	// answeredBy counts the successful requests for method that the metrics
+	// name source answered, as both the vendor and the upstream.
+	answeredBy := func(source, method string) float64 {
+		return metricSum(telemetry.MetricNetworkSuccessfulRequests, map[string]string{
+			"project": "test_project", "vendor": source, "upstream": source, "category": method,
+		})
+	}
+	// answers is the sample count and sum of erpc_network_answer_duration_seconds
+	// for method, which times the upstream try that answered.
+	answers := func(method string) (uint64, float64) {
+		return histogramTotals(telemetry.MetricNetworkAnswerDuration, map[string]string{"project": "test_project", "category": method})
+	}
+	answerCount := func(method string) uint64 {
+		n, _ := answers(method)
+		return n
+	}
 
 	t.Run("on by default: eRPC answers, no upstream call", func(t *testing.T) {
 		mockUpstream()
@@ -111,8 +130,12 @@ func TestHttpServer_LocalAnswers(t *testing.T) {
 		defer shutdown()
 
 		for method := range upstreamAnswers {
+			before := answeredBy(common.SourceLocal, method)
+			tries := answerCount(method)
 			got, n := call(t, send, method, nil)
 			assert.Zero(t, n, "%s must not reach the upstream", method)
+			assert.Equal(t, 1.0, answeredBy(common.SourceLocal, method)-before, "%s is counted as a <local> answer", method)
+			assert.Equal(t, tries, answerCount(method), "%s: a local answer sent no try, so it has no answer duration", method)
 			if method == "web3_clientVersion" {
 				assert.True(t, strings.HasPrefix(got.(string), "erpc/"), "%s = %v", method, got)
 				continue
@@ -120,9 +143,11 @@ func TestHttpServer_LocalAnswers(t *testing.T) {
 			assert.Equal(t, localAnswers[method], got, method)
 		}
 
+		tries := answerCount("net_peerCount")
 		got, n := call(t, send, "net_peerCount", map[string]string{"X-ERPC-Skip-Cache-Read": "true"})
 		assert.Equal(t, 1, n, "skip-cache-read asks the upstream")
 		assert.Equal(t, upstreamValue(t, "net_peerCount"), got)
+		assert.Equal(t, tries+1, answerCount("net_peerCount"), "the upstream's answer times its try")
 	})
 
 	t.Run("off per method: routed to the upstream", func(t *testing.T) {
@@ -136,10 +161,85 @@ func TestHttpServer_LocalAnswers(t *testing.T) {
 		defer shutdown()
 
 		for method := range upstreamAnswers {
+			tries := answerCount(method)
 			got, n := call(t, send, method, nil)
 			assert.Equal(t, 1, n, "%s must reach the upstream", method)
 			assert.Equal(t, upstreamValue(t, method), got, method)
+			assert.Equal(t, tries+1, answerCount(method), "%s: the upstream's answer times its try", method)
 		}
+	})
+
+	t.Run("the answer duration times only the try that answered", func(t *testing.T) {
+		// The first try fails slowly, the retry answers at once, and the
+		// answer is then served from the cache.
+		const slow = 300 * time.Millisecond
+		mockUpstream()
+		defer util.ResetGock()
+		isBalance := func(r *http.Request) bool {
+			if r.URL.Host != "rpc1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getBalance"`) {
+				return false
+			}
+			mu.Lock()
+			calls["eth_getBalance"]++
+			mu.Unlock()
+			return true
+		}
+		gock.New("http://rpc1.localhost").Post("").Times(1).Filter(isBalance).
+			Reply(500).Delay(slow).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`))
+		gock.New("http://rpc1.localhost").Post("").Persist().Filter(isBalance).
+			Reply(200).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+
+		cfg := config(nil)
+		cfg.Projects[0].Networks[0].Failsafe = []*common.FailsafeConfig{{
+			MatchMethod: "*",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+		}}
+		cfg.Database = &common.DatabaseConfig{EvmJsonRpcCache: &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{
+				Id: "memory", Driver: common.DriverMemory,
+				Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+			}},
+			Policies: []*common.CachePolicyConfig{
+				{Network: "*", Method: "eth_getBalance", Finality: common.DataFinalityStateFinalized, Connector: "memory", TTL: common.FixedDuration(time.Minute)},
+				{Network: "*", Method: "eth_getBalance", Finality: common.DataFinalityStateUnknown, Connector: "memory", TTL: common.FixedDuration(time.Minute)},
+			},
+		}}
+		send, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
+		defer shutdown()
+
+		balance := `{"jsonrpc":"2.0","id":7,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1"]}`
+		get := func() int {
+			t.Helper()
+			before := callsOf("eth_getBalance")
+			status, _, body := send(balance, nil, nil)
+			require.Equal(t, http.StatusOK, status, body)
+			require.NotContains(t, body, `"error"`, body)
+			require.Contains(t, body, `"0x10"`, body)
+			return callsOf("eth_getBalance") - before
+		}
+
+		network := map[string]string{"project": "test_project", "upstream": "rpc1", "category": "eth_getBalance"}
+		netCount, netSum := histogramTotals(telemetry.MetricNetworkRequestDuration, network)
+		ansCount, ansSum := answers("eth_getBalance")
+		require.Equal(t, 2, get(), "the failed try and the retry both reach the upstream")
+		netCount2, netSum2 := histogramTotals(telemetry.MetricNetworkRequestDuration, network)
+		ansCount2, ansSum2 := answers("eth_getBalance")
+		assert.Equal(t, netCount+1, netCount2)
+		assert.Equal(t, ansCount+1, ansCount2, "one answer, one observation")
+		assert.GreaterOrEqual(t, netSum2-netSum, slow.Seconds(), "the request duration holds the failed try")
+		assert.Less(t, ansSum2-ansSum, slow.Seconds(), "the answer duration excludes the failed try")
+
+		// The cache write is asynchronous: repeat until an answer comes from it.
+		require.Eventually(t, func() bool {
+			before := answerCount("eth_getBalance")
+			if get() != 0 {
+				return false
+			}
+			assert.Equal(t, before, answerCount("eth_getBalance"), "a cache answer sent no try, so it has no answer duration")
+			return true
+		}, 5*time.Second, 50*time.Millisecond, "a later request is served from the cache")
 	})
 
 	t.Run("a network staticResponse wins over the local answer", func(t *testing.T) {
@@ -152,9 +252,11 @@ func TestHttpServer_LocalAnswers(t *testing.T) {
 		send, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
 		defer shutdown()
 
+		before := answeredBy(common.SourceStatic, "web3_clientVersion")
 		got, n := call(t, send, "web3_clientVersion", nil)
 		assert.Zero(t, n)
 		assert.Equal(t, "my-chain/v1", got)
+		assert.Equal(t, 1.0, answeredBy(common.SourceStatic, "web3_clientVersion")-before, "a static response is counted as <static>")
 
 		got, n = call(t, send, "net_version", nil)
 		assert.Zero(t, n)
@@ -175,4 +277,35 @@ func keys[V any](m map[string]V) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// histogramTotals sums the sample count and sum of c's series whose labels
+// include match.
+func histogramTotals(c prometheus.Collector, match map[string]string) (uint64, float64) {
+	ch := make(chan prometheus.Metric, 256)
+	go func() {
+		c.Collect(ch)
+		close(ch)
+	}()
+	var count uint64
+	var sum float64
+	for m := range ch {
+		var pb dto.Metric
+		if m.Write(&pb) != nil {
+			continue
+		}
+		have := make(map[string]string, len(pb.GetLabel()))
+		for _, l := range pb.GetLabel() {
+			have[l.GetName()] = l.GetValue()
+		}
+		ok := true
+		for k, v := range match {
+			ok = ok && have[k] == v
+		}
+		if ok {
+			count += pb.GetHistogram().GetSampleCount()
+			sum += pb.GetHistogram().GetSampleSum()
+		}
+	}
+	return count, sum
 }

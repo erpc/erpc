@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +57,42 @@ func TestWaitCap_MaxWaitOnResult_BoundsTailLatency(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Less(t, elapsed, 800*time.Millisecond,
 		"wait cap must bound elapsed time well below the straggler's 2s")
+}
+
+// TestWaitCap_KeepsReplyThatWaitedDuringAnalysis: the first reply takes longer
+// to parse than the cap, as a large Solana block does, and the second reply
+// arrives during that parse. The cap must not drop the second reply. Before
+// the fix, select picked the cap or the waiting reply at random, so the test
+// runs many rounds.
+func TestWaitCap_KeepsReplyThatWaitedDuringAnalysis(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := newBuilder().
+		WithLogger(&logger).
+		WithMaxParticipants(2).
+		WithAgreementThreshold(2).
+		WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+		WithMaxWaitOnResult(common.NewStaticDuration(5 * time.Millisecond)).
+		Build()
+
+	for round := 0; round < 12; round++ {
+		var slot atomic.Int32
+		_, err := pol.Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			if slot.Add(1) == 2 {
+				time.Sleep(5 * time.Millisecond)
+				return validResponseWithValue("0x1"), nil
+			}
+			// The analyzer parses this body lazily; it arrives after 60 ms.
+			body, w := io.Pipe()
+			go func() {
+				time.Sleep(60 * time.Millisecond)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":["0x1"]}`))
+				_ = w.Close()
+			}()
+			return common.NewNormalizedResponse().WithBody(body), nil
+		})
+		require.NoError(t, err, "round %d: the cap dropped a reply that arrived before it", round)
+	}
 }
 
 // TestWaitCap_MaxWaitOnEmpty_TighterFloor verifies that when ONLY empty

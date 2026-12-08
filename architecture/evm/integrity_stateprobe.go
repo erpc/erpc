@@ -102,6 +102,12 @@ type stateProber struct {
 	// a row. Context probes go on. The switch expires, as IgnoreMethod
 	// entries do, so a vendor that fixed its proofs is probed again.
 	proofOff sync.Map // upstream id -> time.Time
+	// contextOff and latestOff stop an upstream's context or latest probes
+	// for stateProbeProofOffFor when the upstream excludes eth_call, reports
+	// it unsupported, or returns no returndata ("0x"). They expire so a
+	// provider that adds support is probed again.
+	contextOff sync.Map // upstream id -> time.Time
+	latestOff  sync.Map // upstream id -> time.Time
 	// proofErrors counts an upstream's eth_getProof errors since its last
 	// proof answer.
 	proofErrors sync.Map // upstream id -> *atomic.Int64
@@ -146,6 +152,8 @@ func startStateProber(ctx context.Context, n common.Network, v *ChainTracker, cf
 	interval := stateProbeMinInterval
 	if cfg != nil && cfg.Interval > 0 {
 		interval = cfg.Interval.Duration()
+	} else if nc := n.Config(); nc != nil && nc.Integrity != nil && nc.Integrity.StateProbe != nil && nc.Integrity.StateProbe.Interval > 0 {
+		interval = nc.Integrity.StateProbe.Interval.Duration()
 	}
 	p := &stateProber{
 		network:      n,
@@ -293,7 +301,10 @@ const (
 // probeContext asks the upstream's EVM which block it executes in when pinned
 // at N. Stale state answers with the stale height.
 func (p *stateProber) probeContext(ctx context.Context, u common.Upstream, n int64) probeOutcome {
-	got, ok := p.executedBlock(ctx, u, "context", fmt.Sprintf("0x%x", n))
+	if p.contextsOff(u.Id()) {
+		return probeUnknown
+	}
+	got, ok := p.executedBlock(ctx, u, "context", fmt.Sprintf("0x%x", n), &p.contextOff)
 	if !ok {
 		return probeUnknown
 	}
@@ -390,10 +401,10 @@ func (h *tagStateHead) add(s tagSample) {
 
 // state judges h against ref, the reader's Latest, at now: stale from a
 // stale sample until tagStateFreshStreak fresh ones follow it, or until
-// tagStateProbeFloor + W pass after it with no stale one (W alone can fall
-// between two probes); then admitted, fresh once a sample came after that.
+// floor + W pass after it with no stale one (W alone can fall between two
+// probes); then admitted, fresh once a sample came after that.
 // No evidence before the first sample.
-func (h *tagStateHead) state(ref int64, now time.Time, bt, w time.Duration) tagState {
+func (h *tagStateHead) state(ref int64, now time.Time, bt, w, floor time.Duration) tagState {
 	if h.n == 0 {
 		return tagNoEvidence
 	}
@@ -402,7 +413,7 @@ func (h *tagStateHead) state(ref int64, now time.Time, bt, w time.Duration) tagS
 		if !s.staleAgainst(ref, now, bt, w) {
 			continue
 		}
-		readmit := s.sentAt.Add(tagStateProbeFloor + w)
+		readmit := s.sentAt.Add(floor + w)
 		switch {
 		case !now.After(readmit):
 			return tagStale
@@ -412,6 +423,15 @@ func (h *tagStateHead) state(ref int64, now time.Time, bt, w time.Duration) tagS
 		return tagNoEvidence
 	}
 	return tagFresh
+}
+
+// tagFloor is the least time between two tag-state samples of one upstream:
+// the configured stateProbe interval when larger than tagStateProbeFloor.
+func (p *stateProber) tagFloor() time.Duration {
+	if p.interval > tagStateProbeFloor {
+		return p.interval
+	}
+	return tagStateProbeFloor
 }
 
 // tagView is an upstream's tag-state head judged against one reference:
@@ -445,10 +465,11 @@ func (p *stateProber) publishTagStates(now time.Time) {
 		return
 	}
 	bt, w := p.tagTiming()
+	floor := p.tagFloor()
 	p.tagMu.Lock()
 	defer p.tagMu.Unlock()
 	for id, h := range p.tagHeads {
-		stale := h.state(ref, now, bt, w) == tagStale
+		stale := h.state(ref, now, bt, w, floor) == tagStale
 		p.setTagGauge(id, stale)
 		if stale != h.published {
 			h.published = stale
@@ -503,13 +524,14 @@ func (p *stateProber) recordTagSample(id string, block int64, sentAt time.Time) 
 // at now.
 func (p *stateProber) tagHead(id string, ref int64, now time.Time) tagView {
 	bt, w := p.tagTiming()
+	floor := p.tagFloor()
 	p.tagMu.Lock()
 	defer p.tagMu.Unlock()
 	h := p.tagHeads[id]
 	if h == nil || h.n == 0 {
 		return tagView{}
 	}
-	return tagView{tagSample: h.samples[h.n-1], state: h.state(ref, now, bt, w)}
+	return tagView{tagSample: h.samples[h.n-1], state: h.state(ref, now, bt, w, floor)}
 }
 
 // latestChanged asks for a tag-state pass: the network's Latest moved.
@@ -600,6 +622,7 @@ func (p *stateProber) probeTagStates(ctx context.Context) {
 		serves[u.Id()], _ = u.ShouldHandleMethod("eth_call")
 	}
 	now := time.Now()
+	floor := p.tagFloor()
 	p.publishTagStates(now)
 	var due []common.Upstream
 	var wakeIn time.Duration
@@ -614,7 +637,7 @@ func (p *stateProber) probeTagStates(ctx context.Context) {
 	}
 	for _, u := range ups {
 		id := u.Id()
-		if !serves[id] {
+		if !serves[id] || p.latestsOff(id) {
 			delete(p.tagAsked, id)
 			continue
 		}
@@ -623,7 +646,7 @@ func (p *stateProber) probeTagStates(ctx context.Context) {
 		if !(moved && gets || asked) || p.tagInflight[id] {
 			continue // a running probe's end wakes the pass for an ask
 		}
-		if wait := tagStateProbeFloor - now.Sub(p.tagSent[id]); wait > 0 {
+		if wait := floor - now.Sub(p.tagSent[id]); wait > 0 {
 			if asked && (wakeIn == 0 || wait < wakeIn) {
 				wakeIn = wait
 			}
@@ -663,11 +686,11 @@ func (p *stateProber) probeTagStates(ctx context.Context) {
 // tag, records the answer as a tag-state sample, and counts and logs it as
 // judged against the network-wide Latest.
 func (p *stateProber) probeLatest(ctx context.Context, u common.Upstream) {
-	if p.networkLatest() <= 0 {
-		return // Head unknown: tag requests are not gated, nothing to judge
+	if p.latestsOff(u.Id()) || p.networkLatest() <= 0 {
+		return // backed off or Head unknown: nothing to judge
 	}
 	sentAt := time.Now()
-	got, ok := p.executedBlock(ctx, u, "latest", "latest")
+	got, ok := p.executedBlock(ctx, u, "latest", "latest", &p.latestOff)
 	if !ok {
 		return
 	}
@@ -789,9 +812,12 @@ func TagStateSkip(n common.Network, u common.Upstream, r *common.NormalizedReque
 
 // executedBlock sends the network's context call at blockParam and returns
 // the block the upstream's EVM executed it in. ok is false when the answer
-// is no evidence; that outcome is already counted under probe.
-func (p *stateProber) executedBlock(ctx context.Context, u common.Upstream, probe, blockParam string) (int64, bool) {
+// is no evidence; that outcome is already counted under probe. When off is
+// non-nil, unsupported outcomes (config exclusion, unsupported method error,
+// or empty returndata) latch the upstream off for stateProbeProofOffFor.
+func (p *stateProber) executedBlock(ctx context.Context, u common.Upstream, probe, blockParam string, off *sync.Map) (int64, bool) {
 	if ok, _ := u.ShouldHandleMethod("eth_call"); !ok {
+		p.stopProbe(off, u.Id())
 		p.count(u, probe, "unsupported")
 		return 0, false
 	}
@@ -801,12 +827,18 @@ func (p *stateProber) executedBlock(ctx context.Context, u common.Upstream, prob
 			c.To, c.Data, blockParam))
 	})
 	if err != nil {
-		p.count(u, probe, "error")
+		if isMethodUnsupportedErr(err) {
+			p.stopProbe(off, u.Id())
+			p.count(u, probe, "unsupported")
+		} else {
+			p.count(u, probe, "error")
+		}
 		return 0, false
 	}
 	if r := strings.Trim(res, `"`); r == "" || r == "0x" {
 		// No returndata: the contract is not deployed on this chain (or
 		// this node prunes code) — no evidence, not a failure.
+		p.stopProbe(off, u.Id())
 		p.count(u, probe, "unsupported")
 		return 0, false
 	}
@@ -930,15 +962,39 @@ func (p *stateProber) probeProof(ctx context.Context, u common.Upstream, n int64
 	return probeMatch
 }
 
+func (p *stateProber) probeIsOff(off *sync.Map, id string) bool {
+	if off == nil {
+		return false
+	}
+	until, ok := off.Load(id)
+	return ok && time.Now().Before(until.(time.Time))
+}
+
+func (p *stateProber) stopProbe(off *sync.Map, id string) {
+	if off == nil {
+		return
+	}
+	off.Store(id, time.Now().Add(stateProbeProofOffFor))
+}
+
 // proofsOff reports whether upstream id's proof probes are stopped now.
 func (p *stateProber) proofsOff(id string) bool {
-	until, ok := p.proofOff.Load(id)
-	return ok && time.Now().Before(until.(time.Time))
+	return p.probeIsOff(&p.proofOff, id)
 }
 
 // stopProofs stops upstream id's proof probes for stateProbeProofOffFor.
 func (p *stateProber) stopProofs(id string) {
-	p.proofOff.Store(id, time.Now().Add(stateProbeProofOffFor))
+	p.stopProbe(&p.proofOff, id)
+}
+
+// contextsOff reports whether upstream id's context probes are stopped now.
+func (p *stateProber) contextsOff(id string) bool {
+	return p.probeIsOff(&p.contextOff, id)
+}
+
+// latestsOff reports whether upstream id's latest probes are stopped now.
+func (p *stateProber) latestsOff(id string) bool {
+	return p.probeIsOff(&p.latestOff, id)
 }
 
 // proofErred counts an eth_getProof error of u; the stateProbeProofErrors-th
@@ -964,6 +1020,7 @@ func (p *stateProber) proofErred(u common.Upstream) {
 // Use-Upstream request shares a multiplexer only with requests pinned to u.
 func (p *stateProber) forwardTo(ctx context.Context, u common.Upstream, body string) (string, error) {
 	req := common.NewNormalizedRequest([]byte(body))
+	req.SetAgentName(common.AgentNameIntegrity)
 	req.SetDirectives(&common.RequestDirectives{
 		UpstreamPolicies:  common.UpstreamPoliciesTimeoutOnly,
 		UseUpstream:       u.Id(),

@@ -79,30 +79,11 @@ type EvmHead struct {
 	// reports any more (spec §10.1, §19 C16).
 	CeilingPeak   int64
 	CeilingFellAt time.Time
-	// LatestAt is when the lane's view first stood at Latest; zero when
-	// Latest is not the view's Head (a limit, a guarantee cap, the cache
-	// head's anchor lowered it) or unknown.
-	LatestAt time.Time
 	// Anchored is set when the read follows the cache's fresh head
 	// (evm.servedTip.followCacheHead): Latest is at most that head, and a
 	// read of latest is served from the cache or by number, never sent to
 	// an upstream as the tag. Unset with no cache head, or a stale one.
 	Anchored bool
-	// NextAt is the earliest time the lane's next block may come: LatestAt
-	// plus the shorter of half a block and the shortest recent step of the
-	// view; zero while LatestAt is, or too few steps or no block time are
-	// known.
-	NextAt time.Time
-}
-
-// Settled reports whether no block can reach an upstream within d of now:
-// Latest stood at least d before now, and Latest+1 is due more than d
-// after it. A lookup asked again d later can only find what a block that
-// reached an upstream within d brought: one that just came (an upstream
-// slower than this instance's view) or one about to come. Either time
-// unknown: not settled.
-func (h EvmHead) Settled(now time.Time, d time.Duration) bool {
-	return !h.LatestAt.IsZero() && !h.NextAt.IsZero() && !now.Before(h.LatestAt.Add(d)) && h.NextAt.Sub(now) > d
 }
 
 // HeadRule is the refusal rule's row for block N on a request (spec §6.4).
@@ -125,20 +106,28 @@ const (
 	HeadStale
 )
 
+// Announces reports whether h announces block n: n ≤ Latest, or with no
+// view yet (cold start) n at most the ceiling, any n while it is unknown.
+// A node's null for an announced block is its missing data; for any
+// other, the refusal rule's band or future, the nodes' answer (spec §6.4).
+func (h EvmHead) Announces(n int64) bool {
+	if h.Latest <= 0 {
+		// No view yet (cold start): numbers reach upstreams unchanged,
+		// unless every counted upstream reported one below n.
+		return h.Ceiling <= 0 || n <= h.Ceiling
+	}
+	return n <= h.Latest
+}
+
 // Rule is the refusal rule's row for block n at now, bt the block time (> 0).
 func (h EvmHead) Rule(n int64, bt time.Duration, now time.Time) HeadRule {
 	switch {
-	case h.Latest <= 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
-		// No view yet (cold start): numbers reach upstreams unchanged,
-		// unless every counted upstream reported one below n.
-		return HeadServe
-	case h.Latest <= 0:
-	case n <= h.Latest:
-		if h.Firm <= 0 || n <= h.Firm {
+	case h.Announces(n):
+		if h.Latest <= 0 || h.Firm <= 0 || n <= h.Firm {
 			return HeadServe
 		}
 		return HeadThin
-	case h.Ceiling <= 0 || n <= h.Ceiling:
+	case h.Latest > 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
 		return HeadBand
 	}
 	switch {
@@ -184,7 +173,7 @@ func (r *HeadRefusal) FutureRule() string {
 
 // RefusalLeg is one execution of a request: a consensus slot, a hedge
 // leg, or a retry round's. One goroutine runs it.
-type RefusalLeg struct{ missed bool }
+type RefusalLeg struct{ missed, cut bool }
 
 // MissVerdict is what an empty or missing answer above Firm is to the leg
 // that got it.
@@ -216,6 +205,15 @@ func (r *HeadRefusal) Spent() bool {
 	return r != nil && r.answered.Load()
 }
 
+// Unannounced reports whether the request's block is one the Head it was
+// decided against does not announce (EvmHead.Announces) and not pinned:
+// a block we never announced, whose null is the nodes' answer (spec §6.4
+// band sweep). A pinned (Held) block exists: a node's null for it is
+// missing data.
+func (r *HeadRefusal) Unannounced() bool {
+	return r != nil && !r.Held && !(EvmHead{Latest: r.Latest, Ceiling: r.Ceiling}).Announces(r.Block)
+}
+
 // Miss records an empty or missing answer leg got for a block above Firm:
 // each leg's first is its retryable miss, so a miss in one leg never stops
 // another (spec §6.4: every leg gets the one retry); the leg's next is
@@ -228,6 +226,18 @@ func (r *HeadRefusal) Miss(leg *RefusalLeg) MissVerdict {
 	}
 	r.answered.Store(true)
 	return MissFinal
+}
+
+// MissCut is Miss for an attempt cut at its bound with no answer: the
+// leg's first cut leaves its retry, since a vendor that holds the read
+// until the block exists gave no answer about the block (spec §6.4 band).
+func (r *HeadRefusal) MissCut(leg *RefusalLeg) MissVerdict {
+	if !leg.cut {
+		leg.cut = true
+		r.missed.Store(true)
+		return MissRetry
+	}
+	return r.Miss(leg)
 }
 
 // Retried reports whether a leg of the request got its retryable miss.

@@ -82,7 +82,7 @@ func NewSharedStateRegistry(
 	}
 	lockTtl := cfg.LockTtl.Duration()
 	if lockTtl <= 0 {
-		lockTtl = 4 * time.Second
+		lockTtl = 2*fallbackTimeout + time.Second
 	}
 	lockMaxWait := cfg.LockMaxWait.Duration()
 	if lockMaxWait <= 0 {

@@ -230,7 +230,7 @@ func (e *pollAgeEnv) step(n int) {
 func (e *pollAgeEnv) report(id string, h int64) {
 	u := e.ups[id]
 	e.network.metricsTracker.SetLatestBlockNumber(u, h, 1_800_000_000+2*(h-1000))
-	e.network.intake.Polled(id, polledHead(e.t, "a", uint64(h)), nil, evm.HeaderPolled, servedTipClock())
+	e.network.intake.Observe(evm.Observation{Upstream: id, Header: polledHead(e.t, "a", uint64(h)), Kind: evm.HeaderPolled, SentAt: servedTipClock(), RecvAt: servedTipClock()})
 	evm.SyncTrackersForTest(e.ctx, e.network)
 }
 

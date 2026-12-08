@@ -30,9 +30,11 @@ import (
 // order and falls back to the query shim, which builds pages from standard
 // JSON-RPC sub-requests sent through Network.Forward.
 type EvmQueryExecutor struct {
-	network         *Network
-	logger          *zerolog.Logger
-	parentRequestId interface{}
+	network *Network
+	logger  *zerolog.Logger
+	// parent is the eth_query* request: shim sub-requests carry its id and
+	// roll their billing into it (ExecState.RecordSubrequest).
+	parent *common.NormalizedRequest
 	// projectShimPages clears unselected fields on shim pages for gRPC
 	// clients; the JSON renderer reads only the selected fields anyway.
 	projectShimPages bool
@@ -121,8 +123,9 @@ func (qe *EvmQueryExecutor) execute(ctx context.Context, method string, req prot
 	}
 
 	var nativeErr error
+	firstPage := qe.firstPageTimeout(ctx)
 	for _, ups := range natives {
-		err := qe.pipeThrough(ctx, ups, req, onPage)
+		err := qe.pipeThrough(ctx, ups, req, firstPage, onPage)
 		if err == nil {
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String("query.path", "native"), attribute.String("query.upstream", ups.Id()))
 			return nil
@@ -146,6 +149,24 @@ func (qe *EvmQueryExecutor) execute(ctx context.Context, method string, req prot
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String("query.path", "shim"))
 	return qe.runShim(ctx, plan, onPage)
+}
+
+// firstPageTimeout is how long a native upstream may take to send its first
+// page: the timeout of the network failsafe policy that matches the eth_query*
+// request (e.g. `matchMethod: eth_query*`), or 0 for none. The JSON-RPC path
+// skips the network executor, so this is where that policy applies.
+func (qe *EvmQueryExecutor) firstPageTimeout(ctx context.Context) time.Duration {
+	if qe.parent == nil {
+		return 0
+	}
+	fe := qe.network.getFailsafeExecutor(ctx, qe.parent)
+	if fe == nil || fe.timeout == nil {
+		return 0
+	}
+	if d := fe.timeout(ctx, qe.parent); d != nil {
+		return *d
+	}
+	return 0
 }
 
 // nativeUpstreams returns, in selection-policy order (registration order
@@ -249,15 +270,46 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	if params.toBlock != nil {
 		toRef = *params.toBlock
 	}
-
-	h := common.EvmHeadOf(qe.network, ctx, nil)
-	resolved := make(map[string]uint64, 2)
-	resolve := func(key, ref string) (uint64, error) {
-		if n, ok := resolved[ref]; ok {
-			return n, nil
-		}
-		var head int64
+	// Bad params are answered first: the read of latest below can wait W,
+	// and gRPC hands the request here unchecked.
+	if params.target != nil && *params.target == 0 {
+		return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
+	}
+	type queryBound struct {
+		tag string
+		num uint64
+	}
+	parseBound := func(key, ref string) (queryBound, error) {
 		switch ref {
+		case "earliest", "latest", "finalized", "safe":
+			return queryBound{tag: ref}, nil
+		}
+		n, ok := parseQueryQuantity(ref)
+		if !ok {
+			return queryBound{}, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
+		}
+		return queryBound{num: n}, nil
+	}
+	fromB, err := parseBound("fromBlock", fromRef)
+	if err != nil {
+		return nil, err
+	}
+	toB, err := parseBound("toBlock", toRef)
+	if err != nil {
+		return nil, err
+	}
+	if fromB.tag == "finalized" || toB.tag == "finalized" {
+		qe.network.refreshFinalized(ctx, requestSelector(ctx))
+	}
+	if fromB.tag == "latest" || toB.tag == "latest" {
+		qe.network.readLatest(ctx)
+	}
+	h := common.EvmHeadOf(qe.network, ctx, nil)
+	resolve := func(b queryBound) (uint64, error) {
+		var head int64
+		switch b.tag {
+		case "":
+			return b.num, nil
 		case "earliest":
 			return 0, nil
 		case "latest":
@@ -268,24 +320,17 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 			if head = h.Finalized; head <= 0 {
 				head = h.Latest
 			}
-		default:
-			n, ok := parseQueryQuantity(ref)
-			if !ok {
-				return 0, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
-			}
-			return n, nil
 		}
 		if head <= 0 {
-			return 0, queryRangeUnavailable("the network has no known %q block yet", ref)
+			return 0, queryRangeUnavailable("the network has no known %q block yet", b.tag)
 		}
-		resolved[ref] = uint64(head)
 		return uint64(head), nil
 	}
-	from, err := resolve("fromBlock", fromRef)
+	from, err := resolve(fromB)
 	if err != nil {
 		return nil, err
 	}
-	to, err := resolve("toBlock", toRef)
+	to, err := resolve(toB)
 	if err != nil {
 		return nil, err
 	}
@@ -294,9 +339,6 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	}
 	plan := &queryPlan{method: method, req: req, desc: desc, from: from, to: to, budget: budget, head: h}
 	if params.target != nil {
-		if *params.target == 0 {
-			return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
-		}
 		plan.target = *params.target
 	}
 	trace.SpanFromContext(ctx).SetAttributes(
@@ -365,13 +407,7 @@ func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan,
 		lo, hi = p.to, p.from
 	}
 	if hi <= math.MaxInt64 {
-		sel := ""
-		if rq, _ := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); rq != nil {
-			if d := rq.Directives(); d != nil {
-				sel = d.UseUpstream
-			}
-		}
-		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, sel, int64(hi), true)
+		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, requestSelector(ctx), int64(hi), true, nil)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -605,7 +641,7 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 
 	lg := n.logger.With().Str("method", method).Interface("id", req.ID()).Logger()
 	executor := NewEvmQueryExecutor(n, &lg)
-	executor.parentRequestId = req.ID()
+	executor.parent = req
 	var page proto.Message
 	err = executor.Execute(ctx, queryReq, func(p proto.Message) error {
 		page = p
@@ -622,5 +658,5 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 	if err != nil {
 		return nil, err
 	}
-	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr), nil
+	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetSource(common.SourceQuery), nil
 }
