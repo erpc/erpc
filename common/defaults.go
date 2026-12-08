@@ -1885,10 +1885,11 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 	// TODO Should we refactor so this won't happen?
 	if u.Evm == nil && defaults.Evm != nil {
 		u.Evm = &EvmUpstreamConfig{
-			ChainId:             defaults.Evm.ChainId,
-			NodeType:            defaults.Evm.NodeType,
-			StatePollerInterval: defaults.Evm.StatePollerInterval,
-			StatePollerDebounce: defaults.Evm.StatePollerDebounce,
+			ChainId:                 defaults.Evm.ChainId,
+			NodeType:                defaults.Evm.NodeType,
+			StatePollerInterval:     defaults.Evm.StatePollerInterval,
+			StatePollerDebounce:     defaults.Evm.StatePollerDebounce,
+			FinalizedPollerDebounce: defaults.Evm.FinalizedPollerDebounce,
 			// Carried here rather than left to SetDefaults: by the time SetDefaults
 			// runs, MaxAvailableRecentBlocks has already been copied onto this
 			// upstream, and the legacy back-compat mapping would otherwise
@@ -1909,6 +1910,9 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		}
 		if u.Evm.StatePollerDebounce == 0 && defaults.Evm.StatePollerDebounce != 0 {
 			u.Evm.StatePollerDebounce = defaults.Evm.StatePollerDebounce
+		}
+		if u.Evm.FinalizedPollerDebounce == 0 && defaults.Evm.FinalizedPollerDebounce != 0 {
+			u.Evm.FinalizedPollerDebounce = defaults.Evm.FinalizedPollerDebounce
 		}
 		// Must precede the MaxAvailableRecentBlocks copy below: once that value is
 		// inherited, this upstream is indistinguishable from one that set it itself,
@@ -2155,6 +2159,9 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	}
 	if e.StatePollerDebounce == 0 && defaults != nil && defaults.StatePollerDebounce != 0 {
 		e.StatePollerDebounce = defaults.StatePollerDebounce
+	}
+	if e.FinalizedPollerDebounce == 0 && defaults != nil && defaults.FinalizedPollerDebounce != 0 {
+		e.FinalizedPollerDebounce = defaults.FinalizedPollerDebounce
 	}
 	// Static and provider-generated upstreams both inherit here. eth_getLogs
 	// splits at each upstream's own threshold, so a provider upstream left at 0
@@ -3394,6 +3401,13 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 	if child.fireAndForgetSet {
 		base.FireAndForget = child.FireAndForget
 		base.fireAndForgetSet = true
+	}
+	if child.lazyParticipantsSet {
+		base.LazyParticipants = child.LazyParticipants
+		base.lazyParticipantsSet = true
+	}
+	if child.TiebreakerDelay != nil {
+		base.TiebreakerDelay = child.TiebreakerDelay.Copy()
 	}
 	if child.MaxWaitOnResult != nil {
 		base.MaxWaitOnResult = child.MaxWaitOnResult.Copy()
