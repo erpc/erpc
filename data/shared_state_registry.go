@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
@@ -35,6 +36,10 @@ import (
 // unaffected.
 const CounterValueSchemaVersion = "v2"
 
+// ErrLockFenceLost is returned by CompareAndSetValue when the caller's
+// distributed lock lease expired or was acquired by another holder before commit.
+var ErrLockFenceLost = errors.New("distributed lock lease lost before commit")
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
 	// GetValue reads a shared record stored under key (scoped to clusterKey).
@@ -42,6 +47,14 @@ type SharedStateRegistry interface {
 	GetValue(ctx context.Context, key string) ([]byte, error)
 	// SetValue stores value under key (scoped to clusterKey) with an optional TTL.
 	SetValue(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// TouchValue atomically renews key's TTL if and only if key currently exists.
+	// It never modifies the stored value and never recreates a deleted key.
+	TouchValue(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	// CompareAndSetValue atomically replaces key's value with newValue (and ttl)
+	// only when the current stored bytes equal expectedOld and, if lock is non-nil,
+	// lock is still held by this caller. Returns (false, ErrLockFenceLost) when the
+	// lock lease was lost, or (false, nil) when the record was deleted or modified.
+	CompareAndSetValue(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock DistributedLock) (bool, error)
 	// DeleteValue removes key (scoped to clusterKey). Deleting an absent key returns nil.
 	DeleteValue(ctx context.Context, key string) error
 	// LockKey acquires a distributed lock for key (scoped to clusterKey).

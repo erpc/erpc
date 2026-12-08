@@ -707,6 +707,136 @@ func (r *RedisConnector) Delete(ctx context.Context, partitionKey, rangeKey stri
 	return nil
 }
 
+// Expire atomically refreshes the TTL of an existing Redis key without modifying
+// its value or recreating a deleted key. Returns false when the key does not exist.
+func (r *RedisConnector) Expire(ctx context.Context, partitionKey, rangeKey string, ttl time.Duration) (bool, error) {
+	ctx, span := common.StartSpan(ctx, "RedisConnector.Expire")
+	defer span.End()
+
+	if err := r.checkReady(); err != nil {
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+	if ttl <= 0 {
+		return false, nil
+	}
+
+	key := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
+	ctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+
+	updated, err := r.client.Load().PExpire(ctx, key, ttl).Result()
+	if err != nil {
+		r.logger.Warn().Err(err).Str("key", key).Msg("failed to PEXPIRE in Redis")
+		r.markConnectionAsLostIfNecessary(err)
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+	return updated, nil
+}
+
+var redisCompareAndSetScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if cur ~= ARGV[1] then
+	return 0
+end
+local ttlMs = tonumber(ARGV[3])
+if ttlMs and ttlMs > 0 then
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ttlMs)
+else
+	redis.call("SET", KEYS[1], ARGV[2])
+end
+return 1
+`)
+
+var redisCompareAndSetFencedScript = redis.NewScript(`
+if redis.call("GET", KEYS[2]) ~= ARGV[4] then
+	return -1
+end
+local cur = redis.call("GET", KEYS[1])
+if cur ~= ARGV[1] then
+	return 0
+end
+local ttlMs = tonumber(ARGV[3])
+if ttlMs and ttlMs > 0 then
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ttlMs)
+else
+	redis.call("SET", KEYS[1], ARGV[2])
+end
+return 1
+`)
+
+// CompareAndSet atomically replaces partitionKey:rangeKey with newValue (and ttl)
+// only if the current stored value equals expectedOld and, when lock is non-nil,
+// the Redis lock key still holds this holder's token.
+func (r *RedisConnector) CompareAndSet(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld, newValue []byte,
+	ttl time.Duration,
+	lock DistributedLock,
+) (bool, error) {
+	ctx, span := common.StartSpan(ctx, "RedisConnector.CompareAndSet")
+	defer span.End()
+
+	if err := r.checkReady(); err != nil {
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+
+	valKey := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
+	ttlMs := ttl.Milliseconds()
+	if ttl > 0 && ttlMs <= 0 {
+		ttlMs = 1
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+
+	var (
+		status int64
+		err    error
+	)
+	if lock != nil && !lock.IsNil() {
+		rl, ok := lock.(*redisLock)
+		if !ok || rl.token == "" {
+			return false, ErrLockFenceLost
+		}
+		status, err = redisCompareAndSetFencedScript.Run(
+			ctx,
+			r.client.Load(),
+			[]string{valKey, redisLockKey(rl.key)},
+			expectedOld,
+			newValue,
+			ttlMs,
+			rl.token,
+		).Int64()
+	} else {
+		status, err = redisCompareAndSetScript.Run(
+			ctx,
+			r.client.Load(),
+			[]string{valKey},
+			expectedOld,
+			newValue,
+			ttlMs,
+		).Int64()
+	}
+	if err != nil {
+		r.logger.Warn().Err(err).Str("key", valKey).Msg("failed to CompareAndSet in Redis")
+		r.markConnectionAsLostIfNecessary(err)
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+	switch status {
+	case 1:
+		return true, nil
+	case -1:
+		return false, ErrLockFenceLost
+	default:
+		return false, nil
+	}
+}
+
 func (r *RedisConnector) List(ctx context.Context, index string, limit int, paginationToken string) ([]KeyValuePair, string, error) {
 	ctx, span := common.StartSpan(ctx, "RedisConnector.List")
 	defer span.End()

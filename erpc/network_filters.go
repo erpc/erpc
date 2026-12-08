@@ -25,10 +25,12 @@ const (
 	virtualFilterKindLogs   = "logs"
 	virtualFilterKindBlocks = "blocks"
 
-	virtualFilterSchemaVersion = 1
-	maxVirtualFilterHistory    = 16
-	virtualFilterLockTtl       = 10 * time.Second
-	virtualFilterLockWait      = 2 * time.Second
+	virtualFilterSchemaVersion       = 1
+	maxVirtualFilterHistory          = 32
+	maxVirtualFilterRetainedLogBytes = 256 * 1024
+	maxFilterTouchDebounceEntries    = 16_384
+	virtualFilterLockTtl             = 30 * time.Second
+	virtualFilterLockWait            = 2 * time.Second
 )
 
 // Outcome labels for MetricNetworkEvmVirtualFilterRequestsTotal.
@@ -50,10 +52,20 @@ type virtualFilterCheckpoint struct {
 	Hash   string `json:"h"`
 }
 
+// virtualFilterDeliveredBlock retains logs delivered from an unfinalized block
+// so a subsequent chain reorg can emit `removed: true` retractions before new
+// canonical logs (matching go-ethereum eth_getFilterChanges semantics).
+type virtualFilterDeliveredBlock struct {
+	Number int64             `json:"n"`
+	Hash   string            `json:"h,omitempty"`
+	Logs   []json.RawMessage `json:"l"`
+}
+
 type virtualFilterState struct {
-	Version int    `json:"v"`
-	Kind    string `json:"k"`
-	UserId  string `json:"u,omitempty"`
+	Version  int    `json:"v"`
+	Revision uint64 `json:"rev,omitempty"`
+	Kind     string `json:"k"`
+	UserId   string `json:"u,omitempty"`
 
 	// Stored eth_newFilter criteria (reused for eth_getFilterChanges and eth_getFilterLogs).
 	Address   json.RawMessage `json:"a,omitempty"`
@@ -61,8 +73,9 @@ type virtualFilterState struct {
 	FromBlock string          `json:"fb,omitempty"`
 	ToBlock   string          `json:"tb,omitempty"`
 
-	// Concrete upper block bound when eth_newFilter named a numeric toBlock.
-	ToBlockLimit *int64 `json:"tl,omitempty"`
+	// Concrete lower/upper block bounds when eth_newFilter named numeric blocks or "earliest".
+	FromBlockFloor *int64 `json:"fl,omitempty"`
+	ToBlockLimit   *int64 `json:"tl,omitempty"`
 
 	// CursorBlock is the highest block already delivered (-1 before block 0).
 	CursorBlock int64 `json:"cb"`
@@ -72,6 +85,13 @@ type virtualFilterState struct {
 	// History holds recent (Number, Hash) pairs (ascending) for common-ancestor
 	// walkback when the tip reorganizes.
 	History []virtualFilterCheckpoint `json:"hi,omitempty"`
+
+	// Delivered holds logs delivered for unfinalized blocks so reorgs can emit
+	// `removed: true` retractions. Pruned past finalizedBlock and bounded by
+	// maxVirtualFilterRetainedLogBytes; TruncatedUpTo records the highest block
+	// whose delivered logs were dropped due to the byte budget.
+	Delivered     []virtualFilterDeliveredBlock `json:"dl,omitempty"`
+	TruncatedUpTo int64                         `json:"tu,omitempty"`
 
 	TouchedAtMs int64 `json:"ts"`
 }
@@ -123,6 +143,16 @@ func (n *Network) virtualFiltersMaxBlockSpan() int64 {
 	return common.DefaultVirtualFilterMaxBlockSpan
 }
 
+func (n *Network) virtualFiltersEffectiveLogsSpan() int64 {
+	span := n.virtualFiltersMaxBlockSpan()
+	if n.cfg != nil && n.cfg.Evm != nil && n.cfg.Evm.GetLogsMaxAllowedRange > 0 {
+		if span <= 0 || n.cfg.Evm.GetLogsMaxAllowedRange < span {
+			span = n.cfg.Evm.GetLogsMaxAllowedRange
+		}
+	}
+	return span
+}
+
 func (n *Network) virtualFiltersReorgWindow() int {
 	if vf := n.virtualFiltersConfig(); vf != nil && vf.ReorgWindow > 0 {
 		return vf.ReorgWindow
@@ -138,6 +168,13 @@ func (n *Network) virtualFiltersFollowCacheHead() bool {
 		return *vf.FollowCacheHead
 	}
 	return true
+}
+
+func (n *Network) virtualFilterLockTtlDuration() time.Duration {
+	if n.filterLockTtlOverride > 0 {
+		return n.filterLockTtlOverride
+	}
+	return virtualFilterLockTtl
 }
 
 func (n *Network) virtualFilterStore() data.SharedStateRegistry {
@@ -162,8 +199,11 @@ func (n *Network) virtualFilterStore() data.SharedStateRegistry {
 	return n.filterFallback
 }
 
+// virtualFilterKey embeds filterID in a Redis Cluster hash tag ({filterID}) so
+// the record key and its companion distributed lock key always map to the same
+// hash slot for atomic multi-key Lua CompareAndSet scripts.
 func (n *Network) virtualFilterKey(filterID string) string {
-	return fmt.Sprintf("vfilter/v%d/%s/%s/%s", virtualFilterSchemaVersion, n.projectId, n.networkId, filterID)
+	return fmt.Sprintf("vfilter/v%d/%s/%s/{%s}", virtualFilterSchemaVersion, n.projectId, n.networkId, filterID)
 }
 
 func (n *Network) countVirtualFilter(method, outcome string) {
@@ -275,6 +315,10 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 		n.countVirtualFilter(method, vfOutcomeInvalidParams)
 		return nil, virtualFilterInvalidParams("fromBlock cannot be greater than toBlock")
 	}
+	if fromKind == blockParamConcrete && fromNum > 0 && toKind == blockParamEarliest {
+		n.countVirtualFilter(method, vfOutcomeInvalidParams)
+		return nil, virtualFilterInvalidParams("fromBlock cannot be greater than toBlock")
+	}
 
 	var addrBytes, topicsBytes json.RawMessage
 	if a, exists := obj["address"]; exists && a != nil {
@@ -301,17 +345,35 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 	var cursorBlock int64
 	var cursorHash string
 	var history []virtualFilterCheckpoint
+	var fromFloor *int64
 	switch fromKind {
 	case blockParamConcrete:
 		cursorBlock = fromNum - 1
+		floor := fromNum
+		fromFloor = &floor
+		if cursorBlock >= 0 && cursorBlock > finalizedBlock {
+			if h := n.pinnedBlockHash(cursorBlock); h != "" {
+				history = []virtualFilterCheckpoint{{Number: cursorBlock, Hash: h}}
+			}
+		}
 	case blockParamEarliest:
 		cursorBlock = -1
-	case blockParamFinalized, blockParamSafe:
-		start := finalizedBlock
-		if start <= 0 || start > headNum {
-			start = headNum
+		zero := int64(0)
+		fromFloor = &zero
+	case blockParamFinalized:
+		fin, ferr := n.resolveFinalizedBlock(ctx, req, finalizedBlock)
+		if ferr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, ferr
 		}
-		cursorBlock = start - 1
+		cursorBlock = fin - 1
+	case blockParamSafe:
+		safeNum, serr := n.fetchBlockNumberByTag(ctx, req, "safe")
+		if serr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, serr
+		}
+		cursorBlock = safeNum - 1
 	default:
 		// Omitted, "latest", or "pending": start watching from the next block.
 		cursorBlock = headNum
@@ -322,9 +384,13 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 	}
 
 	var toLimit *int64
-	if toKind == blockParamConcrete {
+	switch toKind {
+	case blockParamConcrete:
 		limit := toNum
 		toLimit = &limit
+	case blockParamEarliest:
+		zero := int64(0)
+		toLimit = &zero
 	}
 
 	filterID, err := generateVirtualFilterID()
@@ -334,18 +400,20 @@ func (n *Network) handleVirtualNewFilter(ctx context.Context, req *common.Normal
 	}
 
 	state := &virtualFilterState{
-		Version:      virtualFilterSchemaVersion,
-		Kind:         virtualFilterKindLogs,
-		UserId:       req.UserId(),
-		Address:      addrBytes,
-		Topics:       topicsBytes,
-		FromBlock:    fromRaw,
-		ToBlock:      toRaw,
-		ToBlockLimit: toLimit,
-		CursorBlock:  cursorBlock,
-		CursorHash:   cursorHash,
-		History:      history,
-		TouchedAtMs:  time.Now().UnixMilli(),
+		Version:        virtualFilterSchemaVersion,
+		Revision:       1,
+		Kind:           virtualFilterKindLogs,
+		UserId:         req.UserId(),
+		Address:        addrBytes,
+		Topics:         topicsBytes,
+		FromBlock:      fromRaw,
+		ToBlock:        toRaw,
+		FromBlockFloor: fromFloor,
+		ToBlockLimit:   toLimit,
+		CursorBlock:    cursorBlock,
+		CursorHash:     cursorHash,
+		History:        history,
+		TouchedAtMs:    time.Now().UnixMilli(),
 	}
 	if err := n.saveVirtualFilterState(ctx, filterID, state); err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
@@ -384,6 +452,7 @@ func (n *Network) handleVirtualNewBlockFilter(ctx context.Context, req *common.N
 
 	state := &virtualFilterState{
 		Version:     virtualFilterSchemaVersion,
+		Revision:    1,
 		Kind:        virtualFilterKindBlocks,
 		UserId:      req.UserId(),
 		CursorBlock: headNum,
@@ -408,7 +477,25 @@ func (n *Network) handleVirtualUninstallFilter(ctx context.Context, req *common.
 		return nil, err
 	}
 
-	state, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
+	store := n.virtualFilterStore()
+	if store == nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, errors.New("virtual filter store is unavailable")
+	}
+	// Serialize uninstall with in-flight cursor commits so a concurrent poll
+	// cannot observe a pre-delete snapshot and resurrect the filter.
+	lock, err := store.LockKey(ctx, n.virtualFilterKey(filterID), n.virtualFilterLockTtlDuration(), virtualFilterLockWait)
+	if err != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, fmt.Errorf("failed to acquire virtual filter lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = lock.Unlock(unlockCtx)
+	}()
+
+	state, _, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
@@ -422,6 +509,7 @@ func (n *Network) handleVirtualUninstallFilter(ctx context.Context, req *common.
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
+	n.clearFilterTouchDebounce(filterID)
 	n.countVirtualFilter(method, vfOutcomeUninstalled)
 	return buildVirtualFilterResponse(req, true, common.SourceFilter, nil)
 }
@@ -434,7 +522,7 @@ func (n *Network) handleVirtualGetFilterLogs(ctx context.Context, req *common.No
 		return nil, err
 	}
 
-	state, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
+	state, _, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
@@ -451,16 +539,34 @@ func (n *Network) handleVirtualGetFilterLogs(ctx context.Context, req *common.No
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
-	// If followCacheHead is active and toBlock is open-ended ("latest"/"pending"/omitted),
-	// pin toBlock to the cache-clamped head so eth_getFilterLogs also hits the cache.
-	if state.ToBlockLimit == nil && n.virtualFiltersFollowCacheHead() && n.cacheHead != nil {
-		if headNum, _, _, herr := n.virtualFilterHead(ctx, req); herr == nil && headNum > 0 {
-			hexHead := formatHexUint64(uint64(headNum))
-			filterObj["toBlock"] = hexHead
-			if state.FromBlock == "" || strings.EqualFold(state.FromBlock, "latest") || strings.EqualFold(state.FromBlock, "pending") {
-				filterObj["fromBlock"] = hexHead
-			}
+	if err := n.checkVirtualFilterLimits(filterObj); err != nil {
+		n.countVirtualFilter(method, vfOutcomeInvalidParams)
+		return nil, err
+	}
+
+	// Pin open-ended toBlock ("latest"/"pending"/omitted) to CacheHead when
+	// followCacheHead is active, and honor "finalized"/"safe"/"earliest" tags
+	// without widening them to the tip.
+	headNum, _, finalizedBlock, headErr := n.virtualFilterHead(ctx, req)
+	toOpenEnded := state.ToBlockLimit == nil && isOpenEndedBlockTag(state.ToBlock)
+	if toOpenEnded && n.virtualFiltersFollowCacheHead() && n.cacheHead != nil && headErr == nil && headNum > 0 {
+		hexHead := formatHexUint64(uint64(headNum))
+		filterObj["toBlock"] = hexHead
+		if isOpenEndedBlockTag(state.FromBlock) {
+			filterObj["fromBlock"] = hexHead
 		}
+	} else if strings.EqualFold(state.ToBlock, "finalized") {
+		if fin, ferr := n.resolveFinalizedBlock(ctx, req, finalizedBlock); ferr == nil && fin > 0 {
+			filterObj["toBlock"] = formatHexUint64(uint64(fin))
+		}
+	}
+
+	// Enforce the network's configured getLogsMaxAllowedRange because
+	// forwardVirtualFilterSubRequest sets ParentRequestId, which exempts
+	// internal sub-requests from networkPreForward_eth_getLogs range checks.
+	if err := n.checkVirtualFilterLogsRange(ctx, req, filterObj, headNum, finalizedBlock, headErr == nil); err != nil {
+		n.countVirtualFilter(method, vfOutcomeInvalidParams)
+		return nil, err
 	}
 
 	subResp, err := n.forwardVirtualFilterSubRequest(ctx, req, "eth_getLogs", []interface{}{filterObj})
@@ -491,8 +597,9 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 		return nil, err
 	}
 
-	// Fast lock-free read path: check whether any new block has arrived.
-	state, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
+	// Fast lock-free read path: check whether any new block has arrived and the
+	// unfinalized cursor hash (if any) is confirmed unchanged.
+	state, _, found, err := n.loadVirtualFilterState(ctx, filterID, req.UserId())
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
@@ -502,34 +609,39 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 		return nil, common.NewErrFilterNotFound(filterID)
 	}
 
-	targetHead, targetHash, finalizedBlock, err := n.virtualFilterHead(ctx, req)
+	targetHead, targetHash, finalizedBlock, err := n.resolveFilterTargetHead(ctx, req, state)
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
-	if state.ToBlockLimit != nil && targetHead > *state.ToBlockLimit {
-		targetHead = *state.ToBlockLimit
-		targetHash = ""
-	}
 
-	// Empty-poll fast path: zero locks, zero downstream calls, lazy TTL renewal.
 	if targetHead <= state.CursorBlock {
-		n.maybeTouchVirtualFilter(ctx, filterID, state)
-		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
-		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
+		unchanged, herr := n.isCursorConfirmedUnchanged(ctx, req, state, targetHead, targetHash, finalizedBlock)
+		if herr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, herr
+		}
+		if unchanged {
+			n.maybeTouchVirtualFilter(ctx, filterID, state)
+			n.countVirtualFilter(method, vfOutcomeEmptyPoll)
+			return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
+		}
 	}
 
-	// New blocks exist: serialize concurrent polls on the same filter ID.
+	// New blocks or a potential same-height reorg exist: serialize concurrent
+	// polls and uninstalls on the same filter ID.
 	store := n.virtualFilterStore()
 	if store == nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, errors.New("virtual filter store is unavailable")
 	}
-	lock, err := store.LockKey(ctx, n.virtualFilterKey(filterID), virtualFilterLockTtl, virtualFilterLockWait)
+	lockTtl := n.virtualFilterLockTtlDuration()
+	lock, err := store.LockKey(ctx, n.virtualFilterKey(filterID), lockTtl, virtualFilterLockWait)
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, fmt.Errorf("failed to acquire virtual filter lock: %w", err)
 	}
+	lockDeadline := time.Now().Add(lockTtl)
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -537,7 +649,8 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 	}()
 
 	// Re-read under lock in case another replica already advanced or uninstalled this filter.
-	state, found, err = n.loadVirtualFilterState(ctx, filterID, req.UserId())
+	var rawLoaded []byte
+	state, rawLoaded, found, err = n.loadVirtualFilterState(ctx, filterID, req.UserId())
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
@@ -546,32 +659,39 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 		n.countVirtualFilter(method, vfOutcomeNotFound)
 		return nil, common.NewErrFilterNotFound(filterID)
 	}
-	if state.ToBlockLimit != nil && targetHead > *state.ToBlockLimit {
-		targetHead = *state.ToBlockLimit
-		targetHash = ""
-	}
-	if targetHead <= state.CursorBlock {
-		n.maybeTouchVirtualFilter(ctx, filterID, state)
-		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
-		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
-	}
-
-	fromBlock, reorged, err := n.resolveFilterStartBlock(ctx, req, state, finalizedBlock)
+	targetHead, targetHash, finalizedBlock, err = n.resolveFilterTargetHead(ctx, req, state)
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
 
+	// Run reorg detection before short-circuiting empty polls so same-height
+	// tip replacements and reorgs at a reached numeric toBlock always replay.
+	fromBlock, reorged, err := n.resolveFilterStartBlock(ctx, req, state, finalizedBlock)
+	if err != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, err
+	}
+	if !reorged && targetHead <= state.CursorBlock {
+		n.maybeTouchVirtualFilter(ctx, filterID, state)
+		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
+		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
+	}
+
 	endBlock := targetHead
-	if maxSpan := n.virtualFiltersMaxBlockSpan(); maxSpan > 0 && endBlock-fromBlock+1 > maxSpan {
+	maxSpan := n.virtualFiltersMaxBlockSpan()
+	if state.Kind == virtualFilterKindLogs {
+		maxSpan = n.virtualFiltersEffectiveLogsSpan()
+	}
+	if maxSpan > 0 && endBlock >= fromBlock && endBlock-fromBlock+1 > maxSpan {
 		endBlock = fromBlock + maxSpan - 1
 	}
 
 	switch state.Kind {
 	case virtualFilterKindLogs:
-		return n.advanceLogsFilter(ctx, req, filterID, state, fromBlock, endBlock, targetHead, targetHash, finalizedBlock, reorged)
+		return n.advanceLogsFilter(ctx, req, filterID, rawLoaded, state, lock, fromBlock, endBlock, targetHead, targetHash, finalizedBlock, reorged)
 	case virtualFilterKindBlocks:
-		return n.advanceBlocksFilter(ctx, req, filterID, state, fromBlock, endBlock, finalizedBlock, reorged)
+		return n.advanceBlocksFilter(ctx, req, filterID, rawLoaded, state, lock, lockDeadline, fromBlock, endBlock, finalizedBlock, reorged)
 	default:
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, fmt.Errorf("unknown virtual filter kind %q", state.Kind)
@@ -582,7 +702,9 @@ func (n *Network) advanceLogsFilter(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	filterID string,
+	rawLoaded []byte,
 	state *virtualFilterState,
+	lock data.DistributedLock,
 	fromBlock, endBlock, targetHead int64,
 	targetHash string,
 	finalizedBlock int64,
@@ -590,26 +712,52 @@ func (n *Network) advanceLogsFilter(
 ) (*common.NormalizedResponse, error) {
 	const method = "eth_getFilterChanges"
 
-	filterObj, err := buildStoredLogsFilterObject(state)
-	if err != nil {
-		n.countVirtualFilter(method, vfOutcomeError)
-		return nil, err
+	var removedLogs []json.RawMessage
+	if reorged {
+		if state.TruncatedUpTo >= fromBlock {
+			// Unfinalized delivered logs in the reorged range exceeded the
+			// per-filter retention cap, so we cannot emit complete
+			// `removed: true` retractions. Fail closed by invalidating the
+			// filter so the caller cleanly reinstalls and resyncs.
+			_ = n.deleteVirtualFilterState(ctx, filterID)
+			n.clearFilterTouchDebounce(filterID)
+			n.countVirtualFilter(method, vfOutcomeNotFound)
+			return nil, common.NewErrFilterNotFound(filterID)
+		}
+		var rerr error
+		removedLogs, rerr = collectRemovedLogsFromDelivered(state.Delivered, fromBlock)
+		if rerr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, rerr
+		}
 	}
-	filterObj["fromBlock"] = formatHexUint64(uint64(fromBlock))
-	filterObj["toBlock"] = formatHexUint64(uint64(endBlock))
 
-	subResp, err := n.forwardVirtualFilterSubRequest(ctx, req, "eth_getLogs", []interface{}{filterObj})
-	if err != nil {
-		// Cursor is NOT advanced on failure, so client retry never loses logs.
-		n.countVirtualFilter(method, vfOutcomeError)
-		return nil, err
-	}
-	defer subResp.Release()
+	var (
+		rawLogs []byte = []byte("[]")
+		subResp *common.NormalizedResponse
+	)
+	if endBlock >= fromBlock {
+		filterObj, err := buildStoredLogsFilterObject(state)
+		if err != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, err
+		}
+		filterObj["fromBlock"] = formatHexUint64(uint64(fromBlock))
+		filterObj["toBlock"] = formatHexUint64(uint64(endBlock))
 
-	rawLogs, err := extractJSONArrayResult(ctx, subResp)
-	if err != nil {
-		n.countVirtualFilter(method, vfOutcomeError)
-		return nil, err
+		subResp, err = n.forwardVirtualFilterSubRequest(ctx, req, "eth_getLogs", []interface{}{filterObj})
+		if err != nil {
+			// Cursor is NOT advanced on failure, so client retry never loses logs.
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, err
+		}
+		defer subResp.Release()
+
+		rawLogs, err = extractJSONArrayResult(ctx, subResp)
+		if err != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, err
+		}
 	}
 
 	// Capture canonical hash at endBlock only while unfinalized (finalized blocks cannot reorg).
@@ -618,17 +766,43 @@ func (n *Network) advanceLogsFilter(
 		endHash = n.resolveBlockHashForCursor(ctx, req, endBlock, targetHead, targetHash, rawLogs)
 	}
 
+	// Update retained unfinalized delivered logs for future reorg retractions.
+	incomingBlocks, err := groupUnfinalizedLogsByBlock(rawLogs, finalizedBlock)
+	if err != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, err
+	}
+	retained := filterDeliveredBlocks(state.Delivered, finalizedBlock, reorged, fromBlock)
+	if state.TruncatedUpTo <= finalizedBlock {
+		state.TruncatedUpTo = 0
+	}
+	mergedDelivered, droppedUpTo := mergeDeliveredBlocksBounded(retained, incomingBlocks, maxVirtualFilterRetainedLogBytes)
+	if droppedUpTo > state.TruncatedUpTo {
+		state.TruncatedUpTo = droppedUpTo
+	}
+	state.Delivered = mergedDelivered
+
 	state.CursorBlock = endBlock
 	state.CursorHash = endHash
 	if reorged {
 		state.History = trimFilterHistoryBefore(state.History, fromBlock)
 	}
+	for _, blk := range incomingBlocks {
+		if blk.Hash != "" {
+			state.History = appendFilterCheckpoint(state.History, blk.Number, blk.Hash)
+		}
+	}
 	if endHash != "" {
 		state.History = appendFilterCheckpoint(state.History, endBlock, endHash)
 	}
-	state.TouchedAtMs = time.Now().UnixMilli()
 
-	if err := n.saveVirtualFilterState(ctx, filterID, state); err != nil {
+	if err := n.commitVirtualFilterState(ctx, filterID, rawLoaded, state, lock); err != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, err
+	}
+
+	outBytes, err := combineRemovedAndCanonicalLogs(removedLogs, rawLogs)
+	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
@@ -636,27 +810,35 @@ func (n *Network) advanceLogsFilter(
 	switch {
 	case reorged:
 		n.countVirtualFilter(method, vfOutcomeReorgReplay)
-	case subResp.FromCache():
+	case subResp != nil && subResp.FromCache():
 		n.countVirtualFilter(method, vfOutcomeCacheHit)
 	default:
 		n.countVirtualFilter(method, vfOutcomeUpstreamHit)
 	}
-	return buildVirtualFilterRawResponse(req, rawLogs, common.SourceFilter, subResp)
+	return buildVirtualFilterRawResponse(req, outBytes, common.SourceFilter, subResp)
 }
 
 func (n *Network) advanceBlocksFilter(
 	ctx context.Context,
 	req *common.NormalizedRequest,
 	filterID string,
+	rawLoaded []byte,
 	state *virtualFilterState,
+	lock data.DistributedLock,
+	lockDeadline time.Time,
 	fromBlock, endBlock int64,
 	finalizedBlock int64,
 	reorged bool,
 ) (*common.NormalizedResponse, error) {
 	const method = "eth_getFilterChanges"
 
-	hashes := make([]string, 0, endBlock-fromBlock+1)
-	var lastDelivered int64 = fromBlock - 1
+	var hashes []string
+	if endBlock >= fromBlock {
+		hashes = make([]string, 0, endBlock-fromBlock+1)
+	} else {
+		hashes = []string{}
+	}
+	lastDelivered := fromBlock - 1
 	var lastHash string
 	var lastSubResp *common.NormalizedResponse
 	allFromCache := true
@@ -667,7 +849,20 @@ func (n *Network) advanceBlocksFilter(
 		}
 	}()
 
+	// Stop fetching early if we already made forward progress and the lock lease
+	// is nearing expiry, so we commit cleanly under a valid fence and let the
+	// next poll continue from lastDelivered + 1.
+	lockTtl := n.virtualFilterLockTtlDuration()
+	safetyMargin := 3 * time.Second
+	if quarter := lockTtl / 4; quarter < safetyMargin {
+		safetyMargin = quarter
+	}
+	softStop := lockDeadline.Add(-safetyMargin)
+
 	for b := fromBlock; b <= endBlock; b++ {
+		if b > fromBlock && lastDelivered >= fromBlock && time.Now().After(softStop) {
+			break
+		}
 		if h := n.pinnedBlockHash(b); h != "" {
 			hashes = append(hashes, h)
 			lastDelivered = b
@@ -676,11 +871,18 @@ func (n *Network) advanceBlocksFilter(
 		}
 		h, subResp, err := n.fetchBlockHashByNumber(ctx, req, b)
 		if err != nil {
+			if isConfirmedPermanentBlockGap(err) {
+				// Confirmed permanent chain gap (e.g. Filecoin null round): advance
+				// cursor past the empty height without emitting a block hash.
+				lastDelivered = b
+				lastHash = ""
+				continue
+			}
 			if lastSubResp != nil {
 				lastSubResp.Release()
 				lastSubResp = nil
 			}
-			// Never advance cursor on fetch failure.
+			// Never advance cursor on transient fetch failure.
 			n.countVirtualFilter(method, vfOutcomeError)
 			return nil, err
 		}
@@ -702,7 +904,7 @@ func (n *Network) advanceBlocksFilter(
 		lastHash = h
 	}
 
-	if len(hashes) == 0 {
+	if lastDelivered < fromBlock && !reorged {
 		n.maybeTouchVirtualFilter(ctx, filterID, state)
 		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
@@ -711,6 +913,11 @@ func (n *Network) advanceBlocksFilter(
 	if reorged {
 		state.History = trimFilterHistoryBefore(state.History, fromBlock)
 	}
+	if lastDelivered < fromBlock {
+		// Rare chain-shrink reorg where endBlock < fromBlock.
+		lastDelivered = endBlock
+		lastHash = n.pinnedBlockHash(endBlock)
+	}
 	state.CursorBlock = lastDelivered
 	if lastDelivered > finalizedBlock && lastHash != "" {
 		state.CursorHash = lastHash
@@ -718,9 +925,8 @@ func (n *Network) advanceBlocksFilter(
 	} else {
 		state.CursorHash = ""
 	}
-	state.TouchedAtMs = time.Now().UnixMilli()
 
-	if err := n.saveVirtualFilterState(ctx, filterID, state); err != nil {
+	if err := n.commitVirtualFilterState(ctx, filterID, rawLoaded, state, lock); err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
@@ -728,6 +934,8 @@ func (n *Network) advanceBlocksFilter(
 	switch {
 	case reorged:
 		n.countVirtualFilter(method, vfOutcomeReorgReplay)
+	case len(hashes) == 0:
+		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 	case lastSubResp == nil || allFromCache:
 		n.countVirtualFilter(method, vfOutcomeCacheHit)
 	default:
@@ -741,11 +949,16 @@ func (n *Network) advanceBlocksFilter(
 // is enabled and a fresh head-aware cache connector is present, the target head
 // is clamped to the cache's newest block so steady-state polls stay inside the
 // cache's live window instead of overshooting into external upstreams.
+//
+// Demand is signaled asynchronously via MarkRead() rather than LatestRead() so
+// an empty poll after an idle period never blocks on a synchronous upstream head
+// fetch when a tracked head or fresh cache head is already available.
 func (n *Network) virtualFilterHead(ctx context.Context, req *common.NormalizedRequest) (int64, string, int64, error) {
-	// Keep the network's block clock and CacheHead poller active while filters poll.
-	n.readLatest(ctx)
+	if n.chainTracker != nil {
+		n.chainTracker.MarkRead()
+	}
 
-	h := n.EvmHead(ctx, req)
+	h := n.headFor(tipScope{})
 	target := h.Latest
 	var targetHash string
 	if target > 0 && h.LatestHash != ([32]byte{}) {
@@ -781,6 +994,64 @@ func (n *Network) virtualFilterHead(ctx context.Context, req *common.NormalizedR
 	return target, targetHash, finalized, nil
 }
 
+// resolveFilterTargetHead returns the effective upper block height for polling
+// state, enforcing numeric ToBlockLimit as well as dynamic "finalized" and
+// "safe" upper bounds so filters never deliver blocks past their configured
+// upper tag.
+func (n *Network) resolveFilterTargetHead(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	state *virtualFilterState,
+) (int64, string, int64, error) {
+	targetHead, targetHash, finalizedBlock, err := n.virtualFilterHead(ctx, req)
+	if err != nil {
+		return 0, "", 0, err
+	}
+
+	switch {
+	case strings.EqualFold(state.ToBlock, "finalized"):
+		fin, ferr := n.resolveFinalizedBlock(ctx, req, finalizedBlock)
+		if ferr != nil {
+			return 0, "", finalizedBlock, ferr
+		}
+		if fin < targetHead {
+			targetHead = fin
+		}
+		if fin > finalizedBlock {
+			finalizedBlock = fin
+		}
+		if finalizedBlock > targetHead {
+			finalizedBlock = targetHead
+		}
+		targetHash = ""
+	case strings.EqualFold(state.ToBlock, "safe"):
+		safeNum, serr := n.fetchBlockNumberByTag(ctx, req, "safe")
+		if serr != nil {
+			return 0, "", finalizedBlock, serr
+		}
+		if safeNum < targetHead {
+			targetHead = safeNum
+			targetHash = n.pinnedBlockHash(targetHead)
+		}
+	case state.ToBlockLimit != nil && targetHead > *state.ToBlockLimit:
+		targetHead = *state.ToBlockLimit
+		targetHash = n.pinnedBlockHash(targetHead)
+	}
+
+	return targetHead, targetHash, finalizedBlock, nil
+}
+
+func (n *Network) resolveFinalizedBlock(ctx context.Context, req *common.NormalizedRequest, knownFinalized int64) (int64, error) {
+	if knownFinalized > 0 {
+		return knownFinalized, nil
+	}
+	n.refreshFinalized(ctx, "")
+	if h := n.headFor(tipScope{}); h != nil && h.Finalized > 0 {
+		return h.Finalized, nil
+	}
+	return n.fetchBlockNumberByTag(ctx, req, "finalized")
+}
+
 func (n *Network) pinnedBlockHash(blockNum int64) string {
 	if blockNum < 0 || n.chainTracker == nil {
 		return ""
@@ -790,6 +1061,37 @@ func (n *Network) pinnedBlockHash(blockNum int64) string {
 		return ""
 	}
 	return "0x" + hex.EncodeToString(c.Hash[:])
+}
+
+// isCursorConfirmedUnchanged reports whether an unfinalized cursor's canonical
+// block hash still matches state.CursorHash. Used by the lock-free empty-poll
+// fast path so same-height tip replacements and reorgs at a reached numeric
+// toBlock are never masked.
+func (n *Network) isCursorConfirmedUnchanged(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	state *virtualFilterState,
+	targetHead int64,
+	targetHash string,
+	finalizedBlock int64,
+) (bool, error) {
+	if state.CursorBlock < 0 || state.CursorHash == "" || state.CursorBlock <= finalizedBlock {
+		return true, nil
+	}
+	if targetHead == state.CursorBlock && targetHash != "" {
+		return strings.EqualFold(targetHash, state.CursorHash), nil
+	}
+	if pinned := n.pinnedBlockHash(state.CursorBlock); pinned != "" {
+		return strings.EqualFold(pinned, state.CursorHash), nil
+	}
+	curHash, err := n.canonicalBlockHash(ctx, req, state.CursorBlock)
+	if err != nil {
+		return false, err
+	}
+	if curHash == "" {
+		return true, nil
+	}
+	return strings.EqualFold(curHash, state.CursorHash), nil
 }
 
 // resolveFilterStartBlock returns the next block number to deliver and whether
@@ -822,10 +1124,16 @@ func (n *Network) resolveFilterStartBlock(
 	if finalizedBlock > minFloor {
 		minFloor = finalizedBlock
 	}
+	if state.FromBlockFloor != nil && *state.FromBlockFloor > minFloor {
+		minFloor = *state.FromBlockFloor
+	}
 
 	for i := len(state.History) - 1; i >= 0; i-- {
 		cp := state.History[i]
-		if cp.Number >= state.CursorBlock || cp.Number < minFloor || cp.Hash == "" {
+		if cp.Number >= state.CursorBlock || cp.Hash == "" {
+			continue
+		}
+		if cp.Number+1 < minFloor {
 			continue
 		}
 		h, herr := n.canonicalBlockHash(ctx, req, cp.Number)
@@ -893,7 +1201,12 @@ func (n *Network) fetchBlockHashByNumber(ctx context.Context, parentReq *common.
 		}
 		return "", nil, errors.New("empty eth_getBlockByNumber response")
 	}
-	raw := bytes.TrimSpace(jrr.GetResultBytes())
+	var buf bytes.Buffer
+	if _, err := jrr.WriteResultTo(&buf, false); err != nil {
+		subResp.Release()
+		return "", nil, err
+	}
+	raw := bytes.TrimSpace(buf.Bytes())
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return "", subResp, nil
 	}
@@ -905,6 +1218,40 @@ func (n *Network) fetchBlockHashByNumber(ctx context.Context, parentReq *common.
 		return "", nil, err
 	}
 	return strings.ToLower(strings.TrimSpace(hdr.Hash)), subResp, nil
+}
+
+func (n *Network) fetchBlockNumberByTag(ctx context.Context, parentReq *common.NormalizedRequest, tag string) (int64, error) {
+	subResp, err := n.forwardVirtualFilterSubRequest(ctx, parentReq, "eth_getBlockByNumber", []interface{}{tag, false})
+	if err != nil {
+		return 0, err
+	}
+	defer subResp.Release()
+
+	jrr, err := subResp.JsonRpcResponse(ctx)
+	if err != nil || jrr == nil {
+		if err != nil {
+			return 0, err
+		}
+		return 0, fmt.Errorf("empty eth_getBlockByNumber(%q) response", tag)
+	}
+	var buf bytes.Buffer
+	if _, err := jrr.WriteResultTo(&buf, false); err != nil {
+		return 0, err
+	}
+	raw := bytes.TrimSpace(buf.Bytes())
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, fmt.Errorf("block tag %q is not available on this network", tag)
+	}
+	var hdr struct {
+		Number string `json:"number"`
+	}
+	if err := common.SonicCfg.Unmarshal(raw, &hdr); err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(hdr.Number) == "" {
+		return 0, fmt.Errorf("block tag %q response missing block number", tag)
+	}
+	return common.HexToInt64(hdr.Number)
 }
 
 func (n *Network) fetchBlockNumberFallback(ctx context.Context, parentReq *common.NormalizedRequest) (int64, error) {
@@ -921,8 +1268,12 @@ func (n *Network) fetchBlockNumberFallback(ctx context.Context, parentReq *commo
 		}
 		return 0, errors.New("empty eth_blockNumber response")
 	}
+	var buf bytes.Buffer
+	if _, err := jrr.WriteResultTo(&buf, false); err != nil {
+		return 0, err
+	}
 	var hexNum string
-	if err := common.SonicCfg.Unmarshal(jrr.GetResultBytes(), &hexNum); err != nil {
+	if err := common.SonicCfg.Unmarshal(bytes.TrimSpace(buf.Bytes()), &hexNum); err != nil {
 		return 0, err
 	}
 	return common.HexToInt64(hexNum)
@@ -935,7 +1286,9 @@ func (n *Network) forwardVirtualFilterSubRequest(
 	params []interface{},
 ) (*common.NormalizedResponse, error) {
 	srq := common.NewJsonRpcRequest(method, params)
-	srq.SetID(util.RandomID())
+	if err := srq.SetID(util.RandomID()); err != nil {
+		return nil, err
+	}
 	subReq := common.NewNormalizedRequestFromJsonRpcRequest(srq)
 	if parentReq != nil {
 		if dr := parentReq.Directives(); dr != nil {
@@ -960,26 +1313,26 @@ func (n *Network) forwardVirtualFilterSubRequest(
 	return resp, err
 }
 
-func (n *Network) loadVirtualFilterState(ctx context.Context, filterID, userId string) (*virtualFilterState, bool, error) {
+func (n *Network) loadVirtualFilterState(ctx context.Context, filterID, userId string) (*virtualFilterState, []byte, bool, error) {
 	store := n.virtualFilterStore()
 	if store == nil {
-		return nil, false, errors.New("virtual filter store is unavailable")
+		return nil, nil, false, errors.New("virtual filter store is unavailable")
 	}
 	raw, err := store.GetValue(ctx, n.virtualFilterKey(filterID))
 	if err != nil {
 		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	var st virtualFilterState
 	if err := common.SonicCfg.Unmarshal(raw, &st); err != nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if st.UserId != userId {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
-	return &st, true, nil
+	return &st, raw, true, nil
 }
 
 func (n *Network) saveVirtualFilterState(ctx context.Context, filterID string, st *virtualFilterState) error {
@@ -994,6 +1347,41 @@ func (n *Network) saveVirtualFilterState(ctx context.Context, filterID string, s
 	return store.SetValue(ctx, n.virtualFilterKey(filterID), raw, n.virtualFiltersTtl())
 }
 
+// commitVirtualFilterState atomically commits an updated filter state fenced by
+// both the held distributed lock lease and the exact previously loaded record
+// bytes. If the lock lease expired or the filter was concurrently modified or
+// uninstalled, the commit is rejected without overwriting or resurrecting state.
+func (n *Network) commitVirtualFilterState(
+	ctx context.Context,
+	filterID string,
+	rawLoaded []byte,
+	st *virtualFilterState,
+	lock data.DistributedLock,
+) error {
+	store := n.virtualFilterStore()
+	if store == nil {
+		return errors.New("virtual filter store is unavailable")
+	}
+	st.Revision++
+	st.TouchedAtMs = time.Now().UnixMilli()
+	rawNew, err := common.SonicCfg.Marshal(st)
+	if err != nil {
+		return err
+	}
+	swapped, err := store.CompareAndSetValue(ctx, n.virtualFilterKey(filterID), rawLoaded, rawNew, n.virtualFiltersTtl(), lock)
+	if err != nil {
+		return err
+	}
+	if !swapped {
+		// Distinguish concurrent uninstall from concurrent modification.
+		if _, gerr := store.GetValue(ctx, n.virtualFilterKey(filterID)); gerr != nil && common.HasErrorCode(gerr, common.ErrCodeRecordNotFound) {
+			return common.NewErrFilterNotFound(filterID)
+		}
+		return errors.New("virtual filter state modified concurrently; retry poll")
+	}
+	return nil
+}
+
 func (n *Network) deleteVirtualFilterState(ctx context.Context, filterID string) error {
 	store := n.virtualFilterStore()
 	if store == nil {
@@ -1002,82 +1390,199 @@ func (n *Network) deleteVirtualFilterState(ctx context.Context, filterID string)
 	return store.DeleteValue(ctx, n.virtualFilterKey(filterID))
 }
 
-// maybeTouchVirtualFilter lazily renews the filter's sliding TTL once at least
-// a quarter of the TTL has elapsed, avoiding a Redis write on every empty poll.
+// maybeTouchVirtualFilter lazily renews the filter's sliding TTL via an atomic
+// expiry-only TouchValue operation (never rewriting the record bytes), debounced
+// to at most once per quarter-TTL.
 func (n *Network) maybeTouchVirtualFilter(ctx context.Context, filterID string, st *virtualFilterState) {
 	ttl := n.virtualFiltersTtl()
 	if ttl <= 0 {
 		return
 	}
 	nowMs := time.Now().UnixMilli()
-	if nowMs-st.TouchedAtMs < (ttl / 4).Milliseconds() {
+	intervalMs := (ttl / 4).Milliseconds()
+	if intervalMs < 1 {
+		intervalMs = 1
+	}
+	if nowMs-st.TouchedAtMs < intervalMs {
 		return
 	}
-	st.TouchedAtMs = nowMs
-	if err := n.saveVirtualFilterState(ctx, filterID, st); err != nil {
+	if !n.claimFilterTouchDebounce(filterID, nowMs, intervalMs) {
+		return
+	}
+	store := n.virtualFilterStore()
+	if store == nil {
+		return
+	}
+	if _, err := store.TouchValue(ctx, n.virtualFilterKey(filterID), ttl); err != nil {
 		n.logger.Debug().Err(err).Str("filterId", filterID).Msg("failed to renew virtual filter TTL")
 	}
 }
 
+func (n *Network) claimFilterTouchDebounce(filterID string, nowMs, intervalMs int64) bool {
+	n.filterTouchMu.Lock()
+	defer n.filterTouchMu.Unlock()
+	if n.filterTouchAt == nil {
+		n.filterTouchAt = make(map[string]int64)
+	}
+	if last, ok := n.filterTouchAt[filterID]; ok && nowMs-last < intervalMs {
+		return false
+	}
+	if len(n.filterTouchAt) >= maxFilterTouchDebounceEntries {
+		for k, ts := range n.filterTouchAt {
+			if nowMs-ts >= intervalMs {
+				delete(n.filterTouchAt, k)
+			}
+		}
+		if len(n.filterTouchAt) >= maxFilterTouchDebounceEntries {
+			n.filterTouchAt = make(map[string]int64)
+		}
+	}
+	n.filterTouchAt[filterID] = nowMs
+	return true
+}
+
+func (n *Network) clearFilterTouchDebounce(filterID string) {
+	n.filterTouchMu.Lock()
+	if n.filterTouchAt != nil {
+		delete(n.filterTouchAt, filterID)
+	}
+	n.filterTouchMu.Unlock()
+}
+
+// checkVirtualFilterLimits enforces the network's configured eth_getLogs
+// address and topic0 OR-list caps using the same counting rules as
+// architecture/evm/eth_getLogs.go:getLogsFilterCounts.
 func (n *Network) checkVirtualFilterLimits(obj map[string]interface{}) error {
 	if n.cfg == nil || n.cfg.Evm == nil {
 		return nil
 	}
-	if maxAddr := n.cfg.Evm.GetLogsMaxAllowedAddresses; maxAddr > 0 {
-		if arr, ok := obj["address"].([]interface{}); ok && int64(len(arr)) > maxAddr {
-			return common.NewErrGetLogsExceededMaxAllowedAddresses(int64(len(arr)), maxAddr)
+	if maxAddrs := n.cfg.Evm.GetLogsMaxAllowedAddresses; maxAddrs > 0 {
+		if addrs, ok := obj["address"].([]interface{}); ok && int64(len(addrs)) > maxAddrs {
+			return common.NewErrGetLogsExceededMaxAllowedAddresses(int64(len(addrs)), maxAddrs)
 		}
 	}
 	if maxTopics := n.cfg.Evm.GetLogsMaxAllowedTopics; maxTopics > 0 {
-		if arr, ok := obj["topics"].([]interface{}); ok && int64(len(arr)) > maxTopics {
-			return common.NewErrGetLogsExceededMaxAllowedTopics(int64(len(arr)), maxTopics)
+		var topicCount int64
+		if tps, ok := obj["topics"].([]interface{}); ok && len(tps) > 0 {
+			if t0arr, ok := tps[0].([]interface{}); ok {
+				topicCount = int64(len(t0arr))
+			} else if tps[0] != nil {
+				topicCount = 1
+			}
+		}
+		if topicCount > maxTopics {
+			return common.NewErrGetLogsExceededMaxAllowedTopics(topicCount, maxTopics)
 		}
 	}
 	return nil
 }
 
-type blockParamKind uint8
+func (n *Network) checkVirtualFilterLogsRange(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	filterObj map[string]interface{},
+	headNum, finalizedBlock int64,
+	hasHead bool,
+) error {
+	if n.cfg == nil || n.cfg.Evm == nil || n.cfg.Evm.GetLogsMaxAllowedRange <= 0 {
+		return nil
+	}
+	maxRange := n.cfg.Evm.GetLogsMaxAllowedRange
+	fromNum, fromOK := n.resolveConcreteBlockForRangeCheck(ctx, req, filterObj["fromBlock"], headNum, finalizedBlock, hasHead)
+	toNum, toOK := n.resolveConcreteBlockForRangeCheck(ctx, req, filterObj["toBlock"], headNum, finalizedBlock, hasHead)
+	if !fromOK || !toOK || toNum < fromNum {
+		return nil
+	}
+	if reqRange := toNum - fromNum + 1; reqRange > maxRange {
+		return common.NewErrGetLogsExceededMaxAllowedRange(reqRange, maxRange)
+	}
+	return nil
+}
+
+func (n *Network) resolveConcreteBlockForRangeCheck(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	raw interface{},
+	headNum, finalizedBlock int64,
+	hasHead bool,
+) (int64, bool) {
+	_, kind, num, err := parseFilterBlockParam(raw)
+	if err != nil {
+		return 0, false
+	}
+	switch kind {
+	case blockParamConcrete:
+		return num, true
+	case blockParamEarliest:
+		return 0, true
+	case blockParamFinalized:
+		if finalizedBlock > 0 {
+			return finalizedBlock, true
+		}
+		if fin, ferr := n.resolveFinalizedBlock(ctx, req, finalizedBlock); ferr == nil && fin > 0 {
+			return fin, true
+		}
+		return 0, false
+	case blockParamSafe:
+		if safeNum, serr := n.fetchBlockNumberByTag(ctx, req, "safe"); serr == nil && safeNum >= 0 {
+			return safeNum, true
+		}
+		return 0, false
+	default:
+		if hasHead && headNum >= 0 {
+			return headNum, true
+		}
+		return 0, false
+	}
+}
+
+type blockParamKind int
 
 const (
-	blockParamDefault blockParamKind = iota
-	blockParamConcrete
-	blockParamEarliest
+	blockParamOmitted blockParamKind = iota
 	blockParamLatest
-	blockParamSafe
-	blockParamFinalized
 	blockParamPending
+	blockParamEarliest
+	blockParamFinalized
+	blockParamSafe
+	blockParamConcrete
 )
 
-func parseFilterBlockParam(v interface{}) (string, blockParamKind, int64, error) {
-	if v == nil {
-		return "", blockParamDefault, 0, nil
+func isOpenEndedBlockTag(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return s == "" || s == "latest" || s == "pending"
+}
+
+func parseFilterBlockParam(raw interface{}) (string, blockParamKind, int64, error) {
+	if raw == nil {
+		return "", blockParamOmitted, 0, nil
 	}
-	s, ok := v.(string)
+	s, ok := raw.(string)
 	if !ok {
-		return "", blockParamDefault, 0, fmt.Errorf("expected hex string or block tag")
+		return "", blockParamOmitted, 0, fmt.Errorf("expected string block parameter, got %T", raw)
 	}
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return "", blockParamDefault, 0, nil
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", blockParamOmitted, 0, nil
 	}
-	switch strings.ToLower(trimmed) {
-	case "earliest":
-		return "earliest", blockParamEarliest, 0, nil
+	switch strings.ToLower(s) {
 	case "latest":
 		return "latest", blockParamLatest, 0, nil
-	case "safe":
-		return "safe", blockParamSafe, 0, nil
-	case "finalized":
-		return "finalized", blockParamFinalized, 0, nil
 	case "pending":
 		return "pending", blockParamPending, 0, nil
+	case "earliest":
+		return "earliest", blockParamEarliest, 0, nil
+	case "finalized":
+		return "finalized", blockParamFinalized, 0, nil
+	case "safe":
+		return "safe", blockParamSafe, 0, nil
 	}
-	if !strings.HasPrefix(trimmed, "0x") && !strings.HasPrefix(trimmed, "0X") {
-		return "", blockParamDefault, 0, fmt.Errorf("invalid block parameter %q", s)
+	if !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X") {
+		return "", blockParamOmitted, 0, fmt.Errorf("block number %q must be 0x-prefixed hex or block tag", s)
 	}
-	n, err := common.HexToInt64(trimmed)
+	n, err := common.HexToInt64(s)
 	if err != nil || n < 0 {
-		return "", blockParamDefault, 0, fmt.Errorf("invalid hex block number %q", s)
+		return "", blockParamOmitted, 0, fmt.Errorf("invalid hex block number %q", s)
 	}
 	return formatHexUint64(uint64(n)), blockParamConcrete, n, nil
 }
@@ -1122,6 +1627,9 @@ func buildStoredLogsFilterObject(st *virtualFilterState) (map[string]interface{}
 	return obj, nil
 }
 
+// extractJSONArrayResult reads the JSON-RPC result array through WriteResultTo
+// so both raw byte results and writer-backed results (such as auto-split merged
+// eth_getLogs responses) are read completely and write errors are never masked.
 func extractJSONArrayResult(ctx context.Context, resp *common.NormalizedResponse) ([]byte, error) {
 	jrr, err := resp.JsonRpcResponse(ctx)
 	if err != nil {
@@ -1130,16 +1638,18 @@ func extractJSONArrayResult(ctx context.Context, resp *common.NormalizedResponse
 	if jrr == nil {
 		return []byte("[]"), nil
 	}
-	raw := bytes.TrimSpace(jrr.GetResultBytes())
+	var buf bytes.Buffer
+	if _, err := jrr.WriteResultTo(&buf, false); err != nil {
+		return nil, fmt.Errorf("failed to serialize eth_getLogs result: %w", err)
+	}
+	raw := bytes.TrimSpace(buf.Bytes())
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return []byte("[]"), nil
 	}
 	if raw[0] != '[' {
 		return nil, fmt.Errorf("unexpected non-array result from eth_getLogs")
 	}
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	return cp, nil
+	return raw, nil
 }
 
 func extractLastLogBlockHash(rawLogs []byte, targetBlock int64) string {
@@ -1163,6 +1673,172 @@ func extractLastLogBlockHash(rawLogs []byte, targetBlock int64) string {
 		}
 	}
 	return ""
+}
+
+func groupUnfinalizedLogsByBlock(rawLogs []byte, finalizedBlock int64) ([]virtualFilterDeliveredBlock, error) {
+	trimmed := bytes.TrimSpace(rawLogs)
+	if len(trimmed) < 3 || trimmed[0] != '[' {
+		return nil, nil
+	}
+	var rawItems []json.RawMessage
+	if err := common.SonicCfg.Unmarshal(trimmed, &rawItems); err != nil {
+		return nil, err
+	}
+	if len(rawItems) == 0 {
+		return nil, nil
+	}
+	var blocks []virtualFilterDeliveredBlock
+	byNum := make(map[int64]int)
+	for _, item := range rawItems {
+		var meta struct {
+			BlockNumber string `json:"blockNumber"`
+			BlockHash   string `json:"blockHash"`
+		}
+		if err := common.SonicCfg.Unmarshal(item, &meta); err != nil || meta.BlockNumber == "" {
+			continue
+		}
+		bn, err := common.HexToInt64(meta.BlockNumber)
+		if err != nil || bn <= finalizedBlock {
+			continue
+		}
+		bh := strings.ToLower(strings.TrimSpace(meta.BlockHash))
+		cp := make(json.RawMessage, len(item))
+		copy(cp, item)
+		if idx, ok := byNum[bn]; ok {
+			blocks[idx].Logs = append(blocks[idx].Logs, cp)
+			if blocks[idx].Hash == "" && bh != "" {
+				blocks[idx].Hash = bh
+			}
+		} else {
+			byNum[bn] = len(blocks)
+			blocks = append(blocks, virtualFilterDeliveredBlock{
+				Number: bn,
+				Hash:   bh,
+				Logs:   []json.RawMessage{cp},
+			})
+		}
+	}
+	return blocks, nil
+}
+
+func filterDeliveredBlocks(existing []virtualFilterDeliveredBlock, finalizedBlock int64, reorged bool, fromBlock int64) []virtualFilterDeliveredBlock {
+	if len(existing) == 0 {
+		return nil
+	}
+	out := make([]virtualFilterDeliveredBlock, 0, len(existing))
+	for _, blk := range existing {
+		if blk.Number <= finalizedBlock {
+			continue
+		}
+		if reorged && blk.Number >= fromBlock {
+			continue
+		}
+		out = append(out, blk)
+	}
+	return out
+}
+
+func mergeDeliveredBlocksBounded(
+	retained, incoming []virtualFilterDeliveredBlock,
+	maxBytes int,
+) ([]virtualFilterDeliveredBlock, int64) {
+	combined := make([]virtualFilterDeliveredBlock, 0, len(retained)+len(incoming))
+	combined = append(combined, retained...)
+	for _, inc := range incoming {
+		if n := len(combined); n > 0 && combined[n-1].Number == inc.Number {
+			combined[n-1].Logs = append(combined[n-1].Logs, inc.Logs...)
+			if inc.Hash != "" {
+				combined[n-1].Hash = inc.Hash
+			}
+			continue
+		}
+		combined = append(combined, inc)
+	}
+	if len(combined) == 0 || maxBytes <= 0 {
+		return combined, 0
+	}
+
+	totalBytes := 0
+	blockSizes := make([]int, len(combined))
+	for i, blk := range combined {
+		sz := 64 + len(blk.Hash)
+		for _, l := range blk.Logs {
+			sz += len(l) + 2
+		}
+		blockSizes[i] = sz
+		totalBytes += sz
+	}
+
+	var droppedUpTo int64
+	dropCount := 0
+	for dropCount < len(combined) && totalBytes > maxBytes {
+		totalBytes -= blockSizes[dropCount]
+		if combined[dropCount].Number > droppedUpTo {
+			droppedUpTo = combined[dropCount].Number
+		}
+		dropCount++
+	}
+	if dropCount == 0 {
+		return combined, 0
+	}
+	if dropCount >= len(combined) {
+		return nil, droppedUpTo
+	}
+	out := make([]virtualFilterDeliveredBlock, len(combined)-dropCount)
+	copy(out, combined[dropCount:])
+	return out, droppedUpTo
+}
+
+func collectRemovedLogsFromDelivered(delivered []virtualFilterDeliveredBlock, fromBlock int64) ([]json.RawMessage, error) {
+	if len(delivered) == 0 {
+		return nil, nil
+	}
+	var removed []json.RawMessage
+	// Unwind orphaned blocks newest-to-oldest (matching go-ethereum reorg removal order).
+	for i := len(delivered) - 1; i >= 0; i-- {
+		blk := delivered[i]
+		if blk.Number < fromBlock {
+			continue
+		}
+		for j := len(blk.Logs) - 1; j >= 0; j-- {
+			marked, err := markLogRemoved(blk.Logs[j])
+			if err != nil {
+				return nil, err
+			}
+			removed = append(removed, marked)
+		}
+	}
+	return removed, nil
+}
+
+func markLogRemoved(rawLog json.RawMessage) (json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if err := common.SonicCfg.Unmarshal(rawLog, &obj); err != nil {
+		return nil, err
+	}
+	obj["removed"] = json.RawMessage("true")
+	out, err := common.SonicCfg.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
+}
+
+func combineRemovedAndCanonicalLogs(removed []json.RawMessage, canonicalRaw []byte) ([]byte, error) {
+	if len(removed) == 0 {
+		return canonicalRaw, nil
+	}
+	var canonical []json.RawMessage
+	trimmed := bytes.TrimSpace(canonicalRaw)
+	if len(trimmed) > 2 && trimmed[0] == '[' {
+		if err := common.SonicCfg.Unmarshal(trimmed, &canonical); err != nil {
+			return nil, err
+		}
+	}
+	all := make([]json.RawMessage, 0, len(removed)+len(canonical))
+	all = append(all, removed...)
+	all = append(all, canonical...)
+	return common.SonicCfg.Marshal(all)
 }
 
 func appendFilterCheckpoint(history []virtualFilterCheckpoint, blockNum int64, hash string) []virtualFilterCheckpoint {
@@ -1195,6 +1871,35 @@ func trimFilterHistoryBefore(history []virtualFilterCheckpoint, fromBlock int64)
 		}
 	}
 	return out
+}
+
+// isConfirmedPermanentBlockGap reports whether err represents a confirmed
+// permanent chain gap (such as a Filecoin null round) across every tried
+// upstream. Any transient failure on any upstream returns false so blocks are
+// never skipped on partial outages.
+func isConfirmedPermanentBlockGap(err error) bool {
+	if err == nil {
+		return false
+	}
+	if common.IsPermanentlyMissingData(err) {
+		return true
+	}
+	var exh *common.ErrUpstreamsExhausted
+	if errors.As(err, &exh) && exh != nil {
+		if multi, ok := exh.GetCause().(interface{ Unwrap() []error }); ok {
+			errs := multi.Unwrap()
+			if len(errs) == 0 {
+				return false
+			}
+			for _, sub := range errs {
+				if !common.IsPermanentlyMissingData(sub) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func formatHexUint64(n uint64) string {

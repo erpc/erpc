@@ -2,6 +2,9 @@ package data
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -147,4 +150,169 @@ func TestSharedStateRegistry_DistributedConnector_KVAndLockDelegation(t *testing
 
 	mockConn.AssertExpectations(t)
 	mockLock.AssertExpectations(t)
+}
+
+func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ssr, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey: "cluster-cas",
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+		},
+	})
+	require.NoError(t, err)
+
+	reg := ssr.(*sharedStateRegistry)
+	now := time.Unix(1_700_000_000, 0)
+	reg.localKV.now = func() time.Time { return now }
+
+	key := "filters/{0x01}"
+	require.NoError(t, ssr.SetValue(ctx, key, []byte(`{"rev":1}`), 2*time.Minute))
+
+	// TouchValue extends expiry without touching value.
+	now = now.Add(time.Minute)
+	ok, err := ssr.TouchValue(ctx, key, 2*time.Minute)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// Past original expiry (+2m from t0), still alive because TouchValue extended to t0+3m.
+	now = now.Add(90 * time.Second)
+	got, err := ssr.GetValue(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, `{"rev":1}`, string(got))
+
+	// Fenced CAS succeeds under matching lock and bytes.
+	lk1, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
+	require.NoError(t, err)
+	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2}`), 2*time.Minute, lk1)
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	require.NoError(t, lk1.Unlock(ctx))
+
+	// Stale expectedOld fails CAS cleanly without overwriting rev 2.
+	lk2, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
+	require.NoError(t, err)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":99}`), 2*time.Minute, lk2)
+	require.NoError(t, err)
+	assert.False(t, swapped)
+
+	// Advancing clock past lk2 lease expires lk2: another holder acquires lock and lk2's commit fails with ErrLockFenceLost.
+	now = now.Add(15 * time.Second)
+	lk3, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
+	require.NoError(t, err)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":3}`), 2*time.Minute, lk2)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, swapped)
+	require.NoError(t, lk2.Unlock(ctx))
+	require.NoError(t, lk3.Unlock(ctx))
+
+	// Deleted key: TouchValue returns false (never resurrects) and CAS returns false.
+	require.NoError(t, ssr.DeleteValue(ctx, key))
+	ok, err = ssr.TouchValue(ctx, key, 2*time.Minute)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":3}`), 2*time.Minute, nil)
+	require.NoError(t, err)
+	assert.False(t, swapped)
+	_, err = ssr.GetValue(ctx, key)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
+}
+
+func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
+	redisBin, err := exec.LookPath("redis-server")
+	if err != nil {
+		t.Skip("redis-server not installed")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	redisCmd := exec.Command(redisBin, "--port", fmt.Sprintf("%d", port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--loglevel", "warning")
+	require.NoError(t, redisCmd.Start())
+	t.Cleanup(func() {
+		if redisCmd.Process != nil {
+			_ = redisCmd.Process.Kill()
+			_, _ = redisCmd.Process.Wait()
+		}
+	})
+
+	redisAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		c, derr := net.DialTimeout("tcp", redisAddr, 100*time.Millisecond)
+		if derr != nil {
+			return false
+		}
+		_ = c.Close()
+		return true
+	}, 5*time.Second, 25*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ssr, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey:      "redis-cas-test",
+		FallbackTimeout: common.Duration(3 * time.Second),
+		LockTtl:         common.Duration(5 * time.Second),
+		LockMaxWait:     common.Duration(500 * time.Millisecond),
+		Connector: &common.ConnectorConfig{
+			Id:     "redis-cas",
+			Driver: common.DriverRedis,
+			Redis: &common.RedisConnectorConfig{
+				URI:               "redis://" + redisAddr,
+				GetTimeout:        common.Duration(time.Second),
+				SetTimeout:        common.Duration(time.Second),
+				InitTimeout:       common.Duration(3 * time.Second),
+				LockRetryInterval: common.Duration(20 * time.Millisecond),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	key := "vfilter/v1/p/evm:1/{0xdeadbeef}"
+	require.Eventually(t, func() bool {
+		return ssr.SetValue(ctx, key, []byte(`{"rev":1}`), 2*time.Second) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+
+	// TouchValue extends TTL without touching value.
+	ok, err := ssr.TouchValue(ctx, key, 10*time.Second)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// Fenced CAS succeeds while lock is valid.
+	lk1, err := ssr.LockKey(ctx, key, 150*time.Millisecond, time.Second)
+	require.NoError(t, err)
+	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2}`), 10*time.Second, lk1)
+	require.NoError(t, err)
+	assert.True(t, swapped)
+
+	// Wait for lk1 lease to expire in Redis -> another caller acquires lock -> lk1 CAS fails with ErrLockFenceLost.
+	time.Sleep(220 * time.Millisecond)
+	lk2, err := ssr.LockKey(ctx, key, 2*time.Second, time.Second)
+	require.NoError(t, err)
+	defer func() { _ = lk2.Unlock(ctx) }()
+
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":99}`), 10*time.Second, lk1)
+	require.ErrorIs(t, err, ErrLockFenceLost)
+	assert.False(t, swapped)
+
+	// Value in Redis is still rev 2 (stale holder never overwrote it).
+	got, err := ssr.GetValue(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, `{"rev":2}`, string(got))
+
+	// Delete key -> TouchValue returns false (never resurrects) and CAS returns false.
+	require.NoError(t, ssr.DeleteValue(ctx, key))
+	ok, err = ssr.TouchValue(ctx, key, 10*time.Second)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2}`), []byte(`{"rev":3}`), 10*time.Second, lk2)
+	require.NoError(t, err)
+	assert.False(t, swapped)
+	_, err = ssr.GetValue(ctx, key)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
 }
