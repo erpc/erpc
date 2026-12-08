@@ -295,32 +295,38 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
 			Hedge: &common.HedgePolicyConfig{
 				MaxCount: 1,
-				Delay:    common.NewStaticDuration(15 * time.Millisecond),
+				// Large delay keeps this assertion independent of CI scheduling
+				// jitter while verifying the hedge race exits immediately rather
+				// than waiting for the timer when up1 returns a terminal error.
+				Delay: common.NewStaticDuration(5 * time.Second),
 			},
 		}}
 
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
 		for _, tag := range []string{"latest", "safe"} {
 			b1, b2 := up1Calls.Load(), up2Calls.Load()
+			start := time.Now()
 			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xbad"},"` + tag + `"]}`))
 			req.SetNetwork(network)
 			resp, err := network.Forward(ctx, req)
+			elapsed := time.Since(start)
 			require.Error(t, err)
 			if resp != nil {
 				resp.Release()
 			}
+			assert.Less(t, elapsed, 2*time.Second, "terminal invalid argument must return immediately without waiting out the 5s hedge timer")
 			assert.Equal(t, b1+1, up1Calls.Load(), "malformed arg 0 with tag=%s must stop at 1 call on up1", tag)
 			assert.Equal(t, b2, up2Calls.Load(), "malformed arg 0 with tag=%s must not sweep or hedge to up2", tag)
 		}
 	})
 
-	t.Run("missing required argument and generic -32602 do not sweep all upstreams when retry and hedge are off", func(t *testing.T) {
+	t.Run("invalid params and generic -32602 do not sweep all upstreams when retry and hedge are off", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		var up1Calls, up2Calls atomic.Int64
 		var errMsg atomic.Value
-		errMsg.Store("missing value for required argument 0")
+		errMsg.Store("invalid params: missing required argument")
 		makeSrv := func(counter *atomic.Int64) func(string, []json.RawMessage) (any, *jsonRpcErr) {
 			return func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
 				if method == "eth_getBalance" {
@@ -347,7 +353,7 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		// No network retry and no hedge configured.
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
 
-		for _, msg := range []string{"missing value for required argument 0", "value is not an object"} {
+		for _, msg := range []string{"invalid params: missing required argument", "value is not an object"} {
 			errMsg.Store(msg)
 			b1, b2 := up1Calls.Load(), up2Calls.Load()
 			req := common.NewNormalizedRequest([]byte(
@@ -363,15 +369,17 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("mixed-signature fleet recovers 4-arg eth_call when older upstream returns too many arguments", func(t *testing.T) {
+	t.Run("mixed-signature fleet recovers 4-arg and omitted-selector 1-arg eth_call on older upstream arity rejections", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		var legacyCalls, modernCalls atomic.Int64
+		var legacyErrMsg atomic.Value
+		legacyErrMsg.Store("too many arguments, want at most 3")
 		legacySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
 			if method == "eth_call" {
 				legacyCalls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "too many arguments, want at most 3"}
+				return nil, &jsonRpcErr{Code: -32602, Message: legacyErrMsg.Load().(string)}
 			}
 			return "0x0", nil
 		})
@@ -399,18 +407,34 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		}}
 
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
-		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}]}`))
-		req.SetNetwork(network)
-		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err, "4-arg eth_call must recover via network retry onto 4-arg upstream")
-		defer resp.Release()
 
-		jrr, err := resp.JsonRpcResponse()
+		// 1) 4-arg eth_call with blockOverrides rejected by 3-arg node.
+		legacyErrMsg.Store("too many arguments, want at most 3")
+		req4 := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}]}`))
+		req4.SetNetwork(network)
+		resp4, err := network.Forward(ctx, req4)
+		require.NoError(t, err, "4-arg eth_call must recover via network retry onto 4-arg upstream")
+		jrr4, err := resp4.JsonRpcResponse()
 		require.NoError(t, err)
-		assert.Equal(t, `"0xbeef"`, jrr.GetResultString())
-		assert.Equal(t, int64(1), legacyCalls.Load())
-		assert.Equal(t, int64(1), modernCalls.Load())
+		assert.Equal(t, `"0xbeef"`, jrr4.GetResultString())
+		resp4.Release()
+
+		// 2) 1-arg eth_call with skip-interpolation (omitted optional block selector) rejected by older Geth.
+		legacyErrMsg.Store("missing value for required argument 1")
+		req1 := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"}]}`))
+		req1.SetDirectives(&common.RequestDirectives{SkipInterpolation: true})
+		req1.SetNetwork(network)
+		resp1, err := network.Forward(ctx, req1)
+		require.NoError(t, err, "1-arg eth_call with skip-interpolation must recover via network retry onto modern upstream")
+		jrr1, err := resp1.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0xbeef"`, jrr1.GetResultString())
+		resp1.Release()
+
+		assert.Equal(t, int64(2), legacyCalls.Load())
+		assert.Equal(t, int64(2), modernCalls.Load())
 	})
 
 	t.Run("EIP-1898 object selector rejection fails over immediately regardless of decoder wording", func(t *testing.T) {

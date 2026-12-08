@@ -296,7 +296,7 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | 18a | "tx of type", Envio type errors | `ErrEndpointClientSideException` | −32601 | yes | yes |
 | 18b | code == −32600 AND data contains "validation errors in batch" | `ErrEndpointClientSideException` | −32000 | yes | yes |
-| 18c | "param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "too many arguments", "missing value for required argument", "Bad request input parameters" (checked before generic −32602; valid EIP-1898 object-selector / tag rejections on the block-selector parameter stay explicitly retryable across upstreams) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
+| 18c | "param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "Bad request input parameters" (checked before generic −32602; valid EIP-1898 object-selector / tag rejections on the block-selector parameter stay explicitly retryable across upstreams; arity replies such as "too many arguments" and "missing value for required argument" remain on 18d for mixed-signature fleets) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | 18d | code == −32602 (generic unrecognized) | `ErrEndpointClientSideException` | −32602 | yes | yes |
 | 19 | status 401/403, "invalid api key", "key is inactive", "unauthorized" | `ErrEndpointUnauthorized` | −32016 | no | yes |
 | 20 | Fallback (everything else) | `ErrEndpointServerSideException` | passthrough vendor code | yes | yes |

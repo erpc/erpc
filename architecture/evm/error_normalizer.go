@@ -970,7 +970,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "validation errors") ||
 			strings.Contains(msg, "invalid argument") ||
 			strings.Contains(msg, "invalid params") ||
-			strings.Contains(msg, "missing value for required argument") ||
 			strings.Contains(msg, "Bad request input parameters") {
 
 			// Specific invalid args/params errors must be checked BEFORE the generic
@@ -979,10 +978,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			// this branch and retried malformed client requests across every upstream
 			// and retry/hedge cycle.
 			//
-			// Note: "too many arguments" is deliberately left on the generic -32602
-			// retryable path below because method arity evolves across client versions
-			// (e.g. Geth v1.10.26 accepts 3 args for eth_call while Geth v1.15+ accepts
-			// 4 with blockOverrides); treating arity rejections as terminal would break
+			// Note: arity messages ("too many arguments", "missing value for required
+			// argument") are deliberately left on the generic -32602 retryable path
+			// below because optional parameter signatures evolve across client versions
+			// (e.g. Geth v1.10.26 requires arg 1 on eth_call and accepts at most 3 args,
+			// while Geth v1.15+ defaults omitted arg 1 to "latest" and accepts 4 args
+			// with blockOverrides); treating arity rejections as terminal would break
 			// mixed-signature fleets.
 			//
 			// Some older nodes reject valid EIP-1898 object block selectors
@@ -1419,6 +1420,29 @@ func isValidHexString(s string) bool {
 	return true
 }
 
+// isValidHexQuantity reports whether s is a valid Ethereum JSON-RPC QUANTITY
+// (matching Geth hexutil.DecodeUint64: lowercase "0x", "0x0" or no leading zero
+// in multi-digit hex, at most 16 hex digits).
+func isValidHexQuantity(s string) bool {
+	if len(s) < 3 || s[0] != '0' || s[1] != 'x' {
+		return false
+	}
+	digits := s[2:]
+	if len(digits) > 16 {
+		return false
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidEip1898SelectorObject(m map[string]interface{}) bool {
 	if len(m) == 0 {
 		return false
@@ -1451,7 +1475,7 @@ func isValidEip1898SelectorObject(m map[string]interface{}) bool {
 		case "latest", "earliest", "pending", "safe", "finalized":
 			return true
 		default:
-			return isValidHexString(s)
+			return isValidHexQuantity(s)
 		}
 	}
 	return false
