@@ -476,13 +476,16 @@ func TestCovJsonrpc_CanonicalizeEquivalences(t *testing.T) {
 		require.NoError(t, err)
 		return h
 	}
-	// Leading zeroes in hex strings, empties and key order do not matter.
-	assert.Equal(t, hash(`{"a":"0x01","b":[1,"",null,{}],"c":"0x0"}`), hash(`{"b":[1],"a":"0x1"}`))
-	// Arrays of only emptyish elements collapse like the empty array.
-	assert.Equal(t, hash(`{"a":[null,"0x00",[]],"b":1}`), hash(`{"b":1}`))
+	// Leading zeroes in hex strings, optional empty object fields, and key order do not matter.
+	assert.Equal(t, hash(`{"a":"0x01","b":[1],"c":"0x0","d":null,"e":[]}`), hash(`{"b":[1],"a":"0x1"}`))
+	// Positional array elements (0, "", null, {}) are preserved and never collide with shorter/empty arrays.
+	assert.NotEqual(t, hash(`{"a":[1,"",null,{}]}`), hash(`{"a":[1]}`))
+	assert.NotEqual(t, hash(`{"a":[null,"0x00",[]],"b":1}`), hash(`{"b":1}`))
+	assert.NotEqual(t, hash(`null`), hash(`"null"`))
+	assert.NotEqual(t, hash(`[]`), hash(`[0]`))
 	// Booleans are never empty.
 	assert.NotEqual(t, hash(`{"a":false}`), hash(`{}`))
-	// Numbers: zero vanishes, others kept.
+	// Optional zero object fields vanish; non-zero kept.
 	assert.Equal(t, hash(`{"a":0,"b":2}`), hash(`{"b":2}`))
 	assert.NotEqual(t, hash(`{"b":2}`), hash(`{"b":3}`))
 	// Nested arrays.
@@ -496,21 +499,20 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 		wrote bool
 	}{
 		{nil, "", false},
-		{"0x00ab", "ab", true},
+		{"0x00ab", `"0xab"`, true},
 		{"", "", false},
-		{[]byte("0x0012"), "12", true},
-		{[]byte(`"0x00"`), "", false},
-		{[]byte{}, "", false},
+		{[]byte("0x0012"), `"0x12"`, true},
 		{int64(7), "7", true},
 		{json.Number("0"), "", false},
-		{map[string]interface{}{"k": "v"}, `{"k":v}`, true},
+		{map[string]interface{}{"k": "v"}, `{"k":"v"}`, true},
 		{map[string]interface{}{"k": []interface{}{}}, "", false},
-		{[]interface{}{"x", true}, "[x,true]", true},
-		{[]interface{}{map[string]interface{}{"k": ""}, "y"}, "[y]", true},
+		{[]interface{}{"x", true}, `["x",true]`, true},
+		{[]interface{}{map[string]interface{}{"k": ""}, "y"}, `[{},"y"]`, true},
+		{[]interface{}{float64(0)}, `[0]`, true},
 	}
 	for _, tc := range cases {
 		var buf bytes.Buffer
-		wrote, err := canonicalizeTo(&buf, tc.in)
+		wrote, err := canonicalizeObjectFieldTo(&buf, tc.in)
 		require.NoError(t, err, "%#v", tc.in)
 		assert.Equal(t, tc.wrote, wrote, "%#v", tc.in)
 		if tc.wrote {
@@ -518,11 +520,11 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 		}
 	}
 
-	_, err := canonicalizeTo(&bytes.Buffer{}, make(chan int))
+	_, err := canonicalizeObjectFieldTo(&bytes.Buffer{}, make(chan int))
 	assert.Error(t, err)
-	_, err = canonicalizeTo(&bytes.Buffer{}, map[string]interface{}{"k": make(chan int)})
+	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, map[string]interface{}{"k": make(chan int)})
 	assert.Error(t, err)
-	_, err = canonicalizeTo(&bytes.Buffer{}, []interface{}{make(chan int)})
+	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, []interface{}{make(chan int)})
 	assert.Error(t, err)
 
 	// Writer failures propagate from every structural write.
@@ -536,7 +538,7 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 	for _, in := range inputs {
 		for i := 1; i <= 8; i++ {
 			w := &covJsonrpcFailWriter{failAt: i}
-			_, err := canonicalizeTo(w, in)
+			_, err := canonicalizeObjectFieldTo(w, in)
 			if w.calls >= i {
 				assert.ErrorIs(t, err, errCovJsonrpcWrite, "%#v write #%d", in, i)
 			}

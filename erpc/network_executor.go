@@ -195,8 +195,15 @@ func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp
 		if common.IsRangeQueryMethod(method) {
 			return true
 		}
+		if common.IsEmptyBlockProvableMethod(method) {
+			return common.HasVerifiedEmptyBlock(resp.Request())
+		}
 		if common.IsBlockCollectionMethod(method) {
-			return evm.HasVerifiedEmptyBlock(resp.Request())
+			// Per-block collections whose empty [] cannot be proven from
+			// transactionsRoot + gasUsed alone (e.g. trace_block on PoW blocks
+			// that still emit reward traces) are NOT accepted via the empty-block
+			// proof shortcut unless explicitly opted in via emptyResultAccept.
+			return false
 		}
 		return true
 	default: // ResultAbsent
@@ -475,6 +482,19 @@ func blockSkipsAllFinal(err error) bool {
 	return len(causes) > 0
 }
 
+// isConfirmedFinalized reports whether the request targets data proven to be
+// finalized on chain (not merely requested with Solana finalized commitment
+// ahead of the rooted tip).
+func isConfirmedFinalized(ctx context.Context, req *common.NormalizedRequest) bool {
+	if req == nil || req.Finality(ctx) != common.DataFinalityStateFinalized {
+		return false
+	}
+	if n := req.Network(); n != nil && n.Architecture() == common.ArchitectureSvm {
+		return svm.IsSlotProvenRooted(ctx, n, req)
+	}
+	return true
+}
+
 // shouldRetryWithReason returns the reason for retrying, or "" if no
 // retry should fire. The reason becomes the `reason` label of the
 // retry metric so operators can see which retry-path is busy.
@@ -491,7 +511,7 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 	if spentAnswer(req, err) {
 		return ""
 	}
-	isFinalized := req != nil && req.Finality(ctx) == common.DataFinalityStateFinalized
+	isFinalized := isConfirmedFinalized(ctx, req)
 	if err != nil {
 		// Every upstream already gave a final answer (e.g. each rejected a
 		// transaction): another round would select no upstream, only wait.
@@ -668,7 +688,7 @@ func (e *networkExecutor) computeDelay(ctx context.Context, req *common.Normaliz
 	// hasn't indexed yet (ErrUpstreamBlockUnavailable, ErrEndpointMissingData,
 	// or an unaccepted ResultAbsent/ResultEmptySet) — wait about one block before
 	// retrying. Finalized data never takes a block-time catch-up sleep.
-	isFinalized := req != nil && req.Finality(ctx) == common.DataFinalityStateFinalized
+	isFinalized := isConfirmedFinalized(ctx, req)
 	isBlockUnavailable := common.HasRetryableBlockUnavailable(err)
 	method, _ := req.Method()
 	isEmptyResult := (resp != nil && !resp.IsObjectNull(ctx) && !e.acceptsResult(ctx, method, resp)) ||

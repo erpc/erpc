@@ -662,7 +662,7 @@ func resultResponseType(ctx context.Context, result *common.NormalizedResponse) 
 		return ResponseTypeNonEmpty
 	case common.ResultEmptySet:
 		if req := result.Request(); req != nil {
-			if method, err := req.Method(); err == nil && common.IsBlockCollectionMethod(method) && common.HasVerifiedEmptyBlock(req) {
+			if method, err := req.Method(); err == nil && common.IsEmptyBlockProvableMethod(method) && common.HasVerifiedEmptyBlock(req) {
 				return ResponseTypeNonEmpty
 			}
 		}

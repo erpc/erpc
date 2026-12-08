@@ -207,3 +207,47 @@ func TestPreferNonEmpty_TiedEmptyAndNonEmptyAboveThreshold(t *testing.T) {
 			"iter %d: PreferNonEmpty must pick non-empty on tied above-threshold groups", i)
 	}
 }
+
+func TestConsensusAnalysis_CanonicalHashPreservesTypeAndArrayPositions(t *testing.T) {
+	lg := zerolog.Nop()
+	cfg := &config{
+		maxParticipants:         2,
+		agreementThreshold:      2,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+	}
+
+	cases := []struct {
+		name string
+		a    interface{}
+		b    interface{}
+	}{
+		{name: "null_vs_string_null", a: nil, b: "null"},
+		{name: "empty_array_vs_zero_array", a: []interface{}{}, b: []interface{}{float64(0)}},
+		{name: "positional_zero_vs_short_array", a: []interface{}{float64(0), float64(1)}, b: []interface{}{float64(1)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}`))
+			ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+			jrA, err := common.NewJsonRpcResponse(1, tc.a, nil)
+			require.NoError(t, err)
+			jrB, err := common.NewJsonRpcResponse(1, tc.b, nil)
+			require.NoError(t, err)
+
+			rA := &execResult{
+				Result:   common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrA),
+				Upstream: common.NewFakeUpstream("ups-a"),
+			}
+			rB := &execResult{
+				Result:   common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrB),
+				Upstream: common.NewFakeUpstream("ups-b"),
+			}
+
+			analysis := newConsensusAnalysis(&lg, ctx, cfg, []*execResult{rA, rB})
+			assert.Len(t, analysis.groups, 2, "distinct JSON types/array positions must never merge into one consensus group")
+		})
+	}
+}

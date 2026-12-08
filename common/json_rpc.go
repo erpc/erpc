@@ -949,19 +949,59 @@ func (r *JsonRpcResponse) resultBytesForHash() ([]byte, *bytes.Buffer, error) {
 	return buf.Bytes(), buf, nil
 }
 
-// canonicalizeRootTo writes the canonical representation of a top-level JSON-RPC
-// result into w. Unlike nested object fields (where optional zero/null/empty
-// fields are omitted for cross-client parity), the root value preserves its
-// semantic identity so distinct empty/zero shapes — null, [], {}, "", "0x",
-// "0x0", 0 — never collapse to the same hash.
+// canonicalHexString normalizes hex string representations while preserving
+// distinct empty/zero/prefix semantics:
+//   - "0x" / "0X"       -> "0x"
+//   - "0x0" / "0x0000"  -> "0x0"
+//   - "0x0001" / "0x1"  -> "0x1"
+//   - non-hex strings   -> returned verbatim
+func canonicalHexString(s string) string {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		hexPart := s[2:]
+		if hexPart == "" {
+			return "0x"
+		}
+		trimmed := strings.TrimLeft(hexPart, "0")
+		if trimmed == "" {
+			return "0x0"
+		}
+		return "0x" + trimmed
+	}
+	return s
+}
+
+// writeCanonicalStringTo writes a JSON-quoted, hex-normalized string directly
+// into w so JSON strings never collide with bare JSON literals (e.g., "null"
+// vs null, "0" vs 0, "true" vs true, "[]" vs []).
+func writeCanonicalStringTo(w io.Writer, s string) error {
+	b, err := SonicCfg.Marshal(canonicalHexString(s))
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+// canonicalizeRootTo writes the canonical JSON representation of a top-level
+// JSON-RPC result into w, preserving JSON type framing, positional array
+// elements, and distinct empty/zero shapes — null, [], {}, "", "0x", "0x0",
+// 0 — so distinct results never collapse to the same hash.
 func canonicalizeRootTo(w io.Writer, v interface{}) error {
+	return canonicalizeValueTo(w, v)
+}
+
+// canonicalizeValueTo writes a type-preserving canonical JSON value directly
+// into w (used for the top-level result and every positional array element).
+// Optional empty-field stripping applies only to keys inside JSON objects;
+// array elements are never dropped so positional indices stay intact.
+func canonicalizeValueTo(w io.Writer, v interface{}) error {
 	switch val := v.(type) {
 	case nil:
 		_, err := w.Write([]byte("null"))
 		return err
 
 	case map[string]interface{}:
-		wrote, err := canonicalizeTo(w, val)
+		wrote, err := canonicalizeObjectTo(w, val)
 		if err != nil {
 			return err
 		}
@@ -972,204 +1012,141 @@ func canonicalizeRootTo(w io.Writer, v interface{}) error {
 		return nil
 
 	case []interface{}:
-		if len(val) == 0 {
-			_, err := w.Write([]byte("[]"))
-			return err
-		}
-		// canonicalizeTo writes "[" + non-empty elements + "]" directly into w
-		// (emitting "[]" when all elements are emptyish), so no extra write is needed.
-		_, err := canonicalizeTo(w, val)
-		return err
+		return canonicalizeArrayTo(w, val)
 
 	case string:
-		if val == "" {
-			_, err := w.Write([]byte(`""`))
+		return writeCanonicalStringTo(w, val)
+
+	case []byte:
+		return writeCanonicalStringTo(w, string(val))
+
+	case bool:
+		if val {
+			_, err := w.Write([]byte("true"))
 			return err
 		}
-		if strings.HasPrefix(val, "0x") || strings.HasPrefix(val, "0X") {
-			hexPart := val[2:]
-			if hexPart == "" {
-				_, err := w.Write([]byte(`"0x"`))
-				return err
-			}
-			allZero := true
-			for i := 0; i < len(hexPart); i++ {
-				if hexPart[i] != '0' {
-					allZero = false
-					break
-				}
-			}
-			if allZero {
-				_, err := w.Write([]byte(`"0x0"`))
-				return err
-			}
-		}
-		_, err := w.Write(removeLeadingZeroes(util.S2Bytes(val)))
+		_, err := w.Write([]byte("false"))
 		return err
 
 	case float64:
-		if val == 0 {
-			_, err := w.Write([]byte("0"))
-			return err
-		}
-		_, err := canonicalizeTo(w, val)
-		return err
-
-	default:
-		wrote, err := canonicalizeTo(w, v)
+		b, err := SonicCfg.Marshal(val)
 		if err != nil {
 			return err
 		}
-		if !wrote {
-			b, merr := SonicCfg.Marshal(v)
-			if merr != nil {
-				return merr
-			}
-			_, err = w.Write(b)
-			return err
-		}
-		return nil
-	}
-}
-
-// canonicalizeTo writes the canonical JSON representation of v into w, applying
-// the same emptyish filtering semantics as canonicalize(). It returns true if
-// any bytes were written.
-func canonicalizeTo(w io.Writer, v interface{}) (bool, error) {
-	if isEmptyishValue(v) {
-		return false, nil
-	}
-
-	switch val := v.(type) {
-	case map[string]interface{}:
-		// Filter empties and precompute children
-		keys := make([]string, 0, len(val))
-		children := make(map[string]*bytes.Buffer, len(val))
-		for k, vv := range val {
-			if isEmptyishValue(vv) {
-				continue
-			}
-			buf := util.BorrowBuf()
-			wrote, err := canonicalizeTo(buf, vv)
-			if err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			if wrote {
-				children[k] = buf
-				keys = append(keys, k)
-			} else {
-				util.ReturnBuf(buf)
-			}
-		}
-		if len(keys) == 0 {
-			return false, nil
-		}
-		sort.Strings(keys)
-		// Ensure all borrowed child buffers are returned to the pool even if any write below errors.
-		defer func() {
-			for _, cb := range children {
-				if cb != nil {
-					util.ReturnBuf(cb)
-				}
-			}
-		}()
-		if _, err := w.Write([]byte{'{'}); err != nil {
-			return false, err
-		}
-		for i, k := range keys {
-			if i > 0 {
-				if _, err := w.Write([]byte{','}); err != nil {
-					return false, err
-				}
-			}
-			kj, _ := SonicCfg.Marshal(k)
-			if _, err := w.Write(kj); err != nil {
-				return false, err
-			}
-			if _, err := w.Write([]byte{':'}); err != nil {
-				return false, err
-			}
-			if _, err := w.Write(children[k].Bytes()); err != nil {
-				return false, err
-			}
-			// Return immediately and mark as nil so deferred cleanup skips it
-			util.ReturnBuf(children[k])
-			children[k] = nil
-		}
-		_, err := w.Write([]byte{'}'})
-		return true, err
-
-	case []interface{}:
-		// Filter empties and stream elements
-		if _, err := w.Write([]byte{'['}); err != nil {
-			return false, err
-		}
-		first := true
-		any := false
-		for _, item := range val {
-			if isEmptyishValue(item) {
-				continue
-			}
-			buf := util.BorrowBuf()
-			wrote, err := canonicalizeTo(buf, item)
-			if err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			if !wrote {
-				util.ReturnBuf(buf)
-				continue
-			}
-			if !first {
-				if _, err := w.Write([]byte{','}); err != nil {
-					util.ReturnBuf(buf)
-					return false, err
-				}
-			}
-			first = false
-			any = true
-			if _, err := w.Write(buf.Bytes()); err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			util.ReturnBuf(buf)
-		}
-		if _, err := w.Write([]byte{']'}); err != nil {
-			return false, err
-		}
-		if !any {
-			return false, nil
-		}
-		return true, nil
-
-	case string:
-		b := removeLeadingZeroes(util.S2Bytes(val))
-		if len(b) == 0 {
-			return false, nil
-		}
-		_, err := w.Write(b)
-		return true, err
-
-	case []byte:
-		b := removeLeadingZeroes(val)
-		if len(b) == 0 {
-			return false, nil
-		}
-		_, err := w.Write(b)
-		return true, err
+		_, err = w.Write(b)
+		return err
 
 	default:
 		b, err := SonicCfg.Marshal(val)
 		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	}
+}
+
+// canonicalizeArrayTo writes every element of a JSON array in exact index
+// order without dropping empty/zero/null elements.
+func canonicalizeArrayTo(w io.Writer, val []interface{}) error {
+	if _, err := w.Write([]byte{'['}); err != nil {
+		return err
+	}
+	for i, item := range val {
+		if i > 0 {
+			if _, err := w.Write([]byte{','}); err != nil {
+				return err
+			}
+		}
+		if err := canonicalizeValueTo(w, item); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write([]byte{']'})
+	return err
+}
+
+// canonicalizeObjectTo writes a JSON object with sorted keys, omitting
+// optional emptyish object fields (null, "", "0x", "0x0...", 0, [], {}, or
+// nested objects whose fields are all emptyish) so cross-client optional
+// EVM fields normalize identically. Returns wrote=false when every field was
+// omitted.
+func canonicalizeObjectTo(w io.Writer, val map[string]interface{}) (bool, error) {
+	if len(val) == 0 {
+		return false, nil
+	}
+	keys := make([]string, 0, len(val))
+	children := make(map[string]*bytes.Buffer, len(val))
+	for k, vv := range val {
+		if isEmptyishValue(vv) {
+			continue
+		}
+		var buf bytes.Buffer
+		wrote, err := canonicalizeObjectFieldTo(&buf, vv)
+		if err != nil {
 			return false, err
 		}
-		if util.IsBytesEmptyFieldValue(b) {
+		if wrote {
+			bCopy := buf
+			children[k] = &bCopy
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	sort.Strings(keys)
+	if _, err := w.Write([]byte{'{'}); err != nil {
+		return false, err
+	}
+	for i, k := range keys {
+		if i > 0 {
+			if _, err := w.Write([]byte{','}); err != nil {
+				return false, err
+			}
+		}
+		kj, err := SonicCfg.Marshal(k)
+		if err != nil {
+			return false, err
+		}
+		if _, err := w.Write(kj); err != nil {
+			return false, err
+		}
+		if _, err := w.Write([]byte{':'}); err != nil {
+			return false, err
+		}
+		if _, err := w.Write(children[k].Bytes()); err != nil {
+			return false, err
+		}
+	}
+	_, err := w.Write([]byte{'}'})
+	return true, err
+}
+
+// canonicalizeObjectFieldTo writes the canonical value of a non-emptyish
+// object field into w. Nested objects whose fields are all emptyish return
+// wrote=false so they are omitted like `{}`. Non-empty arrays retain every
+// positional element.
+func canonicalizeObjectFieldTo(w io.Writer, v interface{}) (bool, error) {
+	if isEmptyishValue(v) {
+		return false, nil
+	}
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return canonicalizeObjectTo(w, val)
+	case []interface{}:
+		if len(val) == 0 {
 			return false, nil
 		}
-		b = removeLeadingZeroes(b)
-		_, err = w.Write(b)
-		return true, err
+		if err := canonicalizeArrayTo(w, val); err != nil {
+			return false, err
+		}
+		return true, nil
+	default:
+		if err := canonicalizeValueTo(w, v); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 }
 

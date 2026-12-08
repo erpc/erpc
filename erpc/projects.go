@@ -216,7 +216,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 					go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, resp.Finality(ctx))
 				}
 			}
-		} else if err != nil && !common.IsClientError(err) {
+		} else if shouldMirrorPrimaryError(nq, err) {
 			go p.executeShadowRequests(ctx, network, shadows, nq, nil, err, reqFinality)
 		}
 	}
@@ -447,4 +447,38 @@ func (p *PreparedProject) AcquireRateLimitPermit(ctx context.Context, req *commo
 	}
 
 	return nil
+}
+
+// shouldMirrorPrimaryError reports whether a failed primary request should be
+// mirrored to shadow upstreams for error -> present/empty_set transition
+// tracking. Pre-dispatch denials (client errors, auth, network/project/auth
+// rate-limit budgets, uninitialized/unsupported networks) and requests that
+// never dispatched an upstream attempt must never trigger billable shadow calls.
+func shouldMirrorPrimaryError(nq *common.NormalizedRequest, err error) bool {
+	if err == nil || nq == nil || common.IsClientError(err) {
+		return false
+	}
+	if common.HasErrorCode(
+		err,
+		common.ErrCodeNetworkRateLimitRuleExceeded,
+		common.ErrCodeProjectRateLimitRuleExceeded,
+		common.ErrCodeAuthRateLimitRuleExceeded,
+		common.ErrCodeAuthUnauthorized,
+		common.ErrCodeNetworkInitializing,
+		common.ErrCodeNetworkNotSupported,
+		common.ErrCodeNetworkNotFound,
+		common.ErrCodeProjectNotFound,
+		common.ErrCodeNetworkNoUpstreamsAvailable,
+	) {
+		return false
+	}
+	if nq.LastUpstream() != nil {
+		return true
+	}
+	dispatched := false
+	nq.ErrorsByUpstream.Range(func(_, _ any) bool {
+		dispatched = true
+		return false
+	})
+	return dispatched
 }

@@ -184,6 +184,40 @@ func GetFinality(ctx context.Context, network common.Network, req *common.Normal
 	return common.DataFinalityStateUnfinalized
 }
 
+// IsSlotProvenRooted reports whether the network has positive evidence that
+// the request's target slot has already rooted (<= majority FinalizedSlot), or
+// the method is inherently immutable (e.g. getGenesisHash).
+//
+// Unlike GetFinality (which marks slot-pinned requests DataFinalityStateFinalized
+// based on the requested commitment parameter for cacheability), retry policy
+// must distinguish a near-tip finalized-commitment request that has not yet
+// rooted from an already-rooted historical slot.
+func IsSlotProvenRooted(ctx context.Context, network common.Network, req *common.NormalizedRequest) bool {
+	if req == nil {
+		return false
+	}
+	method, _ := req.Method()
+	if method == "" {
+		return false
+	}
+	if alwaysFinalizedMethods[method] {
+		return true
+	}
+	if !slotPinnedMethods[method] {
+		return false
+	}
+	slot := leadingSlotParam(ctx, req)
+	if slot == 0 {
+		return false
+	}
+	svmNet, ok := network.(common.SvmNetwork)
+	if !ok || svmNet == nil {
+		return false
+	}
+	rooted := svmNet.SvmHighestFinalizedSlot(ctx)
+	return rooted > 0 && slot <= uint64(rooted)
+}
+
 // IsFinalizedCommitment reports whether the commitment the NODE will apply to
 // this request is "finalized" — including the case where the request pins
 // nothing and Solana's documented default governs (see effectiveCommitment).

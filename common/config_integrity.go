@@ -166,7 +166,7 @@ type IntegrityConfig struct {
 	// TrustUnverifiedEmptyBlockHeaders opts an opaque-header chain (where no
 	// header format has reproduced any block hash, e.g. Flow EVM) into
 	// accepting empty block-collection arrays (eth_getBlockReceipts,
-	// debug_traceBlockByNumber, trace_block) on pinned
+	// debug_traceBlockByNumber, arbtrace_block) on pinned
 	// transactionsRoot == EmptyTrieRoot and gasUsed == 0 alone. Lives on
 	// IntegrityConfig (not IntegritySettings) so per-request profiles cannot
 	// mix strict and lenient callers across multiplexing and cache; ignored

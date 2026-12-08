@@ -160,3 +160,18 @@ func TestConsensusPolicyDefaults_PreferLargerResponsesFalse(t *testing.T) {
 	require.NotNil(t, cfg.PreferLargerResponses)
 	assert.False(t, *cfg.PreferLargerResponses, "PreferLargerResponses must default to false")
 }
+
+func TestIsEmptyBlockProvableMethod_ExcludesTraceBlock(t *testing.T) {
+	assert.True(t, IsBlockCollectionMethod("trace_block"), "trace_block [] still classifies as ResultEmptySet")
+	assert.False(t, IsEmptyBlockProvableMethod("trace_block"), "PoW reward traces mean empty tx root + 0 gasUsed does not prove trace_block is empty")
+
+	for _, m := range []string{
+		"eth_getBlockReceipts",
+		"debug_traceBlockByNumber",
+		"debug_traceBlockByHash",
+		"arbtrace_block",
+		"trace_replayBlockTransactions",
+	} {
+		assert.True(t, IsEmptyBlockProvableMethod(m), "%s should be provable empty by zero-tx/zero-gas header", m)
+	}
+}

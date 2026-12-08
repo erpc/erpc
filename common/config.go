@@ -1540,7 +1540,7 @@ type EvmMulticall3Config struct {
 }
 
 // EvmQueryShimConfig lets an upstream serve the sub-requests (eth_getBlockByNumber,
-// eth_getBlockReceipts, eth_getLogs, trace_block / debug_traceBlockByNumber) the
+// eth_getBlockReceipts, eth_getLogs, debug_traceBlockByNumber) the
 // eth_query* executor issues when no native QueryService upstream answers. The
 // sub-requests go through the network like any request; the budget bounds the
 // work of one MIP-16 page.

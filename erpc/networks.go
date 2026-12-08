@@ -1767,7 +1767,7 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			if parent.Err() != nil {
 				return canceled()
 			}
-			if err == nil && r.IsObjectNull() {
+			if err == nil && (r.IsObjectNull() || r.ResultPresence(ctx) == common.ResultAbsent) {
 				r, err = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), block, upstreamLatestBlock(u), 0)
 			}
 			return done("maybe_reasked", r, err)
@@ -1780,8 +1780,12 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 				next = true
 			case a.r.ResultPresence(ctx) == common.ResultPresent:
 				return done("maybe_found", a.r, nil)
-			default:
+			case a.r.ResultPresence(ctx) == common.ResultEmptySet:
 				return done("maybe_agreed", a.r, nil)
+			default:
+				// ResultAbsent (e.g. JSON null) is not agreement with an empty
+				// log set; keep probing other eligible holders.
+				next = true
 			}
 		case <-hedge.C:
 			next = true

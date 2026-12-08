@@ -4,13 +4,16 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
+	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
@@ -491,4 +494,253 @@ func TestResultPresence_ShadowTransitionMatrixAndPrimaryErrorMirroring(t *testin
 		assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transSel)-beforeTrans,
 			"error -> present transition must be recorded when primary fails with non-client error")
 	})
+}
+
+// TestResultPresence_TraceBlockNotProvenEmptyByHeader verifies that a pinned
+// zero-tx, zero-gas header accepts [] for eth_getBlockReceipts and
+// debug_traceBlockByNumber, but does NOT accept [] for trace_block (which can
+// still emit miner/ommer reward traces on proof-of-work blocks).
+func TestResultPresence_TraceBlockNotProvenEmptyByHeader(t *testing.T) {
+	ctx := context.Background()
+	common.RegisterVerifiedEmptyBlockFn(func(*common.NormalizedRequest) bool { return true })
+	t.Cleanup(func() { common.RegisterVerifiedEmptyBlockFn(evm.HasVerifiedEmptyBlock) })
+
+	exec := &networkExecutor{}
+
+	for _, tc := range []struct {
+		method string
+		accept bool
+	}{
+		{"eth_getBlockReceipts", true},
+		{"debug_traceBlockByNumber", true},
+		{"trace_block", false},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":["0x10"]}`))
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+			assert.Equal(t, tc.accept, exec.acceptsResult(ctx, tc.method, resp))
+		})
+	}
+}
+
+// TestResultPresence_LogsProbeSkipsNullToFindLogs verifies that when the logs
+// gate probes holders after an initial [] response, a holder returning JSON
+// null (ResultAbsent) is NOT treated as agreement with []; the gate keeps
+// probing and returns non-empty logs from the next eligible holder.
+func TestResultPresence_LogsProbeSkipsNullToFindLogs(t *testing.T) {
+	ctx := context.Background()
+	lg := log.Logger
+	const block = int64(500)
+
+	u1 := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(block, block-10)))
+	u2 := common.NewFakeUpstream("u2", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(block, block-10)))
+	u3 := common.NewFakeUpstream("u3", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(block, block-10)))
+
+	nw := &Network{
+		networkId:      "evm:123",
+		projectId:      "test-logs-probe",
+		logger:         &lg,
+		cfg:            &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}},
+		metricsTracker: health.NewTracker(&lg, "test-logs-probe", time.Minute),
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1f4","toBlock":"0x1f4"}]}`))
+	req.SetUpstreams([]common.Upstream{u1, u2, u3})
+
+	var probed []string
+	got, err := nw.logsProbe(ctx, req, u1, block, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+		probed = append(probed, v.Id())
+		switch v.Id() {
+		case "u2":
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)), nil
+		case "u3":
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x01"}]`), nil)), nil
+		default:
+			t.Fatalf("unexpected probe upstream %s", v.Id())
+			return nil, nil
+		}
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, []string{"u2", "u3"}, probed, "null from u2 must continue probing to u3")
+	assert.Equal(t, common.ResultPresent, got.ResultPresence(ctx))
+}
+
+// TestResultPresence_ShadowSkipsRateLimitDenial verifies that a request denied
+// by a network-level rate-limit budget dispatches ZERO shadow calls.
+func TestResultPresence_ShadowSkipsRateLimitDenial(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+
+	rlCfg := &common.RateLimiterConfig{
+		Budgets: []*common.RateLimitBudgetConfig{
+			{
+				Id: "tight-net-budget",
+				Rules: []*common.RateLimitRuleConfig{
+					{
+						Method:   "eth_gasPrice",
+						MaxCount: 1,
+						Period:   common.RateLimitPeriodMinute,
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, rlCfg.SetDefaults())
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, rlCfg, &log.Logger)
+	require.NoError(t, err)
+
+	var shadowHits atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("/").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_gasPrice") }).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+	gock.New("http://rpc2.localhost").
+		Post("/").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if strings.Contains(util.SafeReadBody(r), "eth_gasPrice") {
+				shadowHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_rl_guard",
+		Networks: []*common.NetworkConfig{{
+			Architecture:    common.ArchitectureEvm,
+			Evm:             &common.EvmNetworkConfig{ChainId: 123},
+			RateLimitBudget: "tight-net-budget",
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+			},
+			{
+				Id:       "shadow1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				Shadow:   &common.ShadowUpstreamConfig{Enabled: true},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_rl_guard")
+	require.NoError(t, err)
+
+	// 1st request acquires the network permit and triggers 1 shadow call.
+	req1 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}`))
+	resp1, err := prj.Forward(ctx, util.EvmNetworkId(123), req1)
+	require.NoError(t, err)
+	resp1.Release()
+	require.Eventually(t, func() bool { return shadowHits.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+
+	// 2nd request is denied by the network rate limiter -> MUST trigger 0 shadow calls.
+	req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_gasPrice","params":[]}`))
+	_, err = prj.Forward(ctx, util.EvmNetworkId(123), req2)
+	require.Error(t, err)
+	require.True(t, common.HasErrorCode(err, common.ErrCodeNetworkRateLimitRuleExceeded), "expected network rate limit error, got: %v", err)
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, int32(1), shadowHits.Load(), "rate-limit denied request must not dispatch shadow calls")
+}
+
+// fakeSvmRootedNetwork stubs common.SvmNetwork with a configurable majority
+// rooted slot so networkExecutor retry/delay decisions can be tested directly.
+type fakeSvmRootedNetwork struct {
+	common.Network
+	rootedSlot int64
+}
+
+var _ common.SvmNetwork = (*fakeSvmRootedNetwork)(nil)
+
+func (f *fakeSvmRootedNetwork) Architecture() common.NetworkArchitecture {
+	return common.ArchitectureSvm
+}
+func (f *fakeSvmRootedNetwork) Config() *common.NetworkConfig {
+	return &common.NetworkConfig{Architecture: common.ArchitectureSvm}
+}
+func (f *fakeSvmRootedNetwork) GetFinality(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) common.DataFinalityState {
+	return svm.GetFinality(ctx, f, req, resp)
+}
+func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return f.rootedSlot }
+func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 { return f.rootedSlot }
+func (f *fakeSvmRootedNetwork) SvmHighestLatestSlot(context.Context) int64       { return f.rootedSlot + 32 }
+func (f *fakeSvmRootedNetwork) SvmHighestLatestSlotMax(context.Context) int64    { return f.rootedSlot + 32 }
+func (f *fakeSvmRootedNetwork) SvmHighestIndexedSlot(context.Context) int64      { return f.rootedSlot + 32 }
+func (f *fakeSvmRootedNetwork) SvmEnforceBlockAvailability() bool                { return true }
+
+// TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries verifies that
+// Solana getBlock(slot, {commitment: "finalized"}) keeps retrying transient
+// -32004 with block-time catch-up delay when slot > majority FinalizedSlot,
+// and short-circuits once slot <= majority FinalizedSlot.
+func TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries(t *testing.T) {
+	ctx := context.Background()
+	net := &fakeSvmRootedNetwork{rootedSlot: 1000}
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            3,
+				EmptyResultMaxAttempts: 2,
+				EmptyResultDelay:       common.Duration(400 * time.Millisecond),
+			},
+		},
+		dynamicBlockUnavailableDelay: func() time.Duration { return 400 * time.Millisecond },
+	}
+
+	var errMap sync.Map
+	errMap.Store(
+		common.NewFakeUpstream("sol-1"),
+		common.NewErrEndpointMissingData(
+			common.NewErrJsonRpcExceptionInternal(-32004, common.JsonRpcErrorNumber(-32004), "Block not available for slot", nil, nil),
+			nil,
+		),
+	)
+
+	// Unrooted slot 1005 (> rooted 1000) with commitment=finalized -> MUST keep retrying with catch-up delay.
+	unrootedReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1005,{"commitment":"finalized"}]}`))
+	unrootedReq.SetNetwork(net)
+	transientUnrooted := common.NewErrUpstreamsExhausted(
+		unrootedReq, &errMap, "prj", "svm:mainnet", "getBlock", 10*time.Millisecond, 1, 0, 0, 0,
+	)
+	require.Equal(t, common.DataFinalityStateFinalized, unrootedReq.Finality(ctx), "svm.GetFinality marks finalized-commitment getBlock as finalized for caching")
+	assert.Equal(t, "missing_data", exec.shouldRetryWithReason(ctx, unrootedReq, nil, transientUnrooted, 0),
+		"unrooted Solana slot at finalized commitment must retry transient -32004")
+	assert.Equal(t, 400*time.Millisecond, exec.computeDelay(ctx, unrootedReq, nil, transientUnrooted, 0),
+		"unrooted Solana slot must keep block-time catch-up delay")
+
+	// Already-rooted slot 900 (<= rooted 1000) with commitment=finalized -> skips delayed re-sweep.
+	rootedReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"getBlock","params":[900,{"commitment":"finalized"}]}`))
+	rootedReq.SetNetwork(net)
+	transientRooted := common.NewErrUpstreamsExhausted(
+		rootedReq, &errMap, "prj", "svm:mainnet", "getBlock", 10*time.Millisecond, 1, 0, 0, 0,
+	)
+	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, rootedReq, nil, transientRooted, 0),
+		"proven-rooted Solana slot must not sleep-retry after sweeping all upstreams")
 }

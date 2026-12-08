@@ -121,14 +121,33 @@ func IsRangeQueryMethod(method string) bool {
 }
 
 // IsBlockCollectionMethod reports whether method fetches a per-block list of
-// receipts or traces (where "[]" is a valid empty set for a zero-tx block,
-// and suspect when the block's emptiness is not proven).
+// receipts or traces (where "[]" is a ResultEmptySet).
 func IsBlockCollectionMethod(method string) bool {
 	switch strings.ToLower(method) {
 	case "eth_getblockreceipts",
 		"debug_traceblockbynumber",
 		"debug_traceblockbyhash",
 		"trace_block",
+		"arbtrace_block",
+		"trace_replayblocktransactions":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsEmptyBlockProvableMethod reports whether a pinned zero-transaction,
+// zero-gas block header (transactionsRoot == EmptyTrieRoot && gasUsed == 0)
+// is sufficient proof that method's result is genuinely "[]".
+//
+// Notably, Parity/OpenEthereum/Reth `trace_block` is intentionally omitted:
+// on proof-of-work blocks it appends miner and ommer reward traces even when
+// a block has zero transactions and zero gasUsed.
+func IsEmptyBlockProvableMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "eth_getblockreceipts",
+		"debug_traceblockbynumber",
+		"debug_traceblockbyhash",
 		"arbtrace_block",
 		"trace_replayblocktransactions":
 		return true
