@@ -147,9 +147,12 @@ type Network struct {
 	// blockHashes caches immutable (blockHash -> blockNumber) mappings seen
 	// on responses/cache hits plus short-lived per-upstream missing-hash
 	// memory for bounded upstreams; pendingTagOff backs off upstreams that
-	// repeatedly return missing-data on "pending" requests.
-	blockHashes   blockHashIndex
-	pendingTagOff pendingTagBackoff
+	// repeatedly return missing-data on "pending" requests; getLogsMaxRange
+	// remembers per-upstream eth_getLogs block-range limits learned from
+	// deterministic range-limit rejections.
+	blockHashes     blockHashIndex
+	pendingTagOff   pendingTagBackoff
+	getLogsMaxRange getLogsRangeMemory
 
 	// chainTracker is the network-wide tracker; intake feeds it from the
 	// sources, which the reconciler sets; taps read it and are the demand.

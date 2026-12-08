@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
@@ -727,4 +729,86 @@ func TestEvmRoutingMemory_CacheHitAndMethodPinIsolation(t *testing.T) {
 		resp.Release()
 	}
 	assert.Equal(t, rBefore+1, readerCalls.Load(), "explicit UseUpstream pin must bypass learned missing-hash skip")
+}
+
+func TestEvmRoutingMemory_GetLogsLearnedMaxRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origTTL := getLogsRangeLimitTTL
+	getLogsRangeLimitTTL = 80 * time.Millisecond
+	t.Cleanup(func() { getLogsRangeLimitTTL = origTTL })
+
+	var oversizedHits atomic.Int64
+	var acceptedChunks atomic.Int64
+
+	// Upstream enforces a 400-block max range without any static threshold configured
+	// below 5000. Fake server head is 0x500 (1280).
+	srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method != "eth_getLogs" || len(params) < 1 {
+			return []any{}, nil
+		}
+		var filter map[string]any
+		if err := json.Unmarshal(params[0], &filter); err != nil {
+			return nil, &jsonRpcErr{Code: -32602, Message: "invalid params"}
+		}
+		fb, _ := strconv.ParseInt(filter["fromBlock"].(string), 0, 64)
+		tb, _ := strconv.ParseInt(filter["toBlock"].(string), 0, 64)
+		if tb-fb+1 > 400 {
+			oversizedHits.Add(1)
+			return nil, &jsonRpcErr{Code: -32602, Message: "block range exceeds 400"}
+		}
+		acceptedChunks.Add(1)
+		return []any{}, nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:       "a-strict-logs",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: srv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+				// Intentionally larger than upstream's actual 400-block cap.
+				GetLogsAutoSplittingRangeThreshold: 5000,
+			},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+	splitOnErr := true
+	network.cfg.Evm.GetLogsSplitOnError = &splitOnErr
+
+	forwardWithPostHook := func(req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		return evm.HandleNetworkPostForward(ctx, network, req, resp, err)
+	}
+
+	// First 800-block request (1..800) hits the upstream once (oversized), learns cap=400,
+	// and succeeds via split-on-error (2 chunks of 400).
+	req1 := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x320"}]}`))
+	resp1, err := forwardWithPostHook(req1)
+	require.NoError(t, err)
+	resp1.Release()
+	assert.Equal(t, int64(1), oversizedHits.Load(), "first request probes once before learning cap")
+	assert.Equal(t, int64(400), network.LearnedGetLogsMaxRange("a-strict-logs"))
+
+	// Second 1200-block request (1..1200, within 0x500 head) must pre-split directly into
+	// 3 chunks of 400 with ZERO wasted oversized probes.
+	oversizedBefore := oversizedHits.Load()
+	chunksBefore := acceptedChunks.Load()
+	req2 := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x4b0"}]}`))
+	resp2, err := forwardWithPostHook(req2)
+	require.NoError(t, err)
+	resp2.Release()
+	assert.Equal(t, oversizedBefore, oversizedHits.Load(), "learned cap must prevent repeated oversized probes")
+	assert.Equal(t, chunksBefore+3, acceptedChunks.Load(), "1200-block range must pre-split into 3x400 chunks")
+
+	// After TTL expiry, learned cap clears cleanly.
+	time.Sleep(getLogsRangeLimitTTL + 20*time.Millisecond)
+	assert.Equal(t, int64(0), network.LearnedGetLogsMaxRange("a-strict-logs"))
 }

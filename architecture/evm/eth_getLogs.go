@@ -409,7 +409,7 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 			{fromBlock: fromBlock, toBlock: head, address: address, topics: topics},
 			{fromBlock: head + 1, toBlock: toBlock, address: address, topics: topics},
 		}
-	} else if threshold := minGetLogsSplitThreshold(ups); threshold > 0 && toBlock-fromBlock+1 > threshold && common.RunsConsensus(n, ctx, nrq) {
+	} else if threshold := minGetLogsSplitThreshold(n, ups); threshold > 0 && toBlock-fromBlock+1 > threshold && common.RunsConsensus(n, ctx, nrq) {
 		subRequests = getLogsRangePieces(fromBlock, toBlock, threshold, address, topics)
 	} else {
 		return false, nil, nil
@@ -435,15 +435,13 @@ func cacheLogsHead(ctx context.Context, req *common.NormalizedRequest) (int64, b
 	return cache.LogsHead(ctx, req)
 }
 
-// minGetLogsSplitThreshold is the smallest positive
-// getLogsAutoSplittingRangeThreshold of ups, or 0 when none has one.
-func minGetLogsSplitThreshold(ups []common.Upstream) int64 {
+// minGetLogsSplitThreshold is the smallest positive effective
+// getLogsAutoSplittingRangeThreshold (static or learned) of ups, or 0 when
+// none has one.
+func minGetLogsSplitThreshold(n common.Network, ups []common.Upstream) int64 {
 	threshold := int64(0)
 	for _, u := range ups {
-		if u == nil || u.Config() == nil || u.Config().Evm == nil {
-			continue
-		}
-		if th := u.Config().Evm.GetLogsAutoSplittingRangeThreshold; th > 0 && (threshold == 0 || th < threshold) {
+		if th := effectiveGetLogsSplitThreshold(n, u); th > 0 && (threshold == 0 || th < threshold) {
 			threshold = th
 		}
 	}
@@ -485,10 +483,7 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		ncfg.Evm.Integrity != nil &&
 		ncfg.Evm.Integrity.EnforceGetLogsBlockRange != nil &&
 		*ncfg.Evm.Integrity.EnforceGetLogsBlockRange
-	threshold := int64(0)
-	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
-		threshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
-	}
+	threshold := effectiveGetLogsSplitThreshold(n, u)
 	if !enforceRange && threshold <= 0 {
 		return false, nil, nil
 	}
