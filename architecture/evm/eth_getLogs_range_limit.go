@@ -25,6 +25,8 @@ var (
 	// are extracted directly when present in a deterministic range-limit error.
 	rangeCapPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)maximum\s+([0-9][0-9,_]*)\s+blocks?\s+distance`),
+		regexp.MustCompile(`(?i)maximum\s+allowed\s+number\s+of\s+requested\s+blocks\s+is\s+([0-9][0-9,_]*)`),
+		regexp.MustCompile(`(?i)(?:narrow\s+your\s+filter|server\s+limit|allowed\s+limit)\s*[:=]\s*([0-9][0-9,_]*)`),
 		regexp.MustCompile(`(?i)>\s*([0-9][0-9,_]*)\s*\)`),
 		regexp.MustCompile(`(?i)([0-9][0-9,_]*)\s+block\s+range`),
 		regexp.MustCompile(`(?i)(?:max(?:imum)?\s+(?:block\s+)?range|max\s+is|limit(?:ed)?(?:\s+the\s+query)?\s+to(?:\s+a)?|up\s+to(?:\s+a)?|block\s+range\s+exceeds(?:\s+max(?:imum)?(?:\s+of)?)?|exceeds(?:\s+the)?\s+(?:max(?:imum)?\s+)?(?:block\s+)?range(?:\s+of)?|logs\s+over\s+more\s+than)\s*[:=]?\s*([0-9][0-9,_]*)`),
@@ -37,7 +39,7 @@ var (
 		"returned more than",
 		"exceeds max results",
 		"too many results",
-		"response size",
+		"response size should not",
 		"response too large",
 		"is too big",
 		"try paginating",
@@ -73,16 +75,24 @@ var (
 // effectiveGetLogsSplitThreshold returns the tightest positive block-range split
 // threshold for u, taking the minimum of u's static config threshold and any
 // active learned cap on n.
+//
+// When u has a non-positive static GetLogsAutoSplittingRangeThreshold (proactive
+// splitting explicitly disabled / reactive-only mode), this returns 0 so learned
+// caps never silently re-enable proactive splitting.
 func effectiveGetLogsSplitThreshold(n common.Network, u common.Upstream) int64 {
 	if u == nil {
 		return 0
 	}
-	threshold := int64(0)
-	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil && ucfg.Evm.GetLogsAutoSplittingRangeThreshold > 0 {
-		threshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
+	staticThreshold := int64(0)
+	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
+		staticThreshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
 	}
+	if staticThreshold <= 0 {
+		return 0
+	}
+	threshold := staticThreshold
 	if mem, ok := n.(GetLogsRangeMemory); ok && mem != nil {
-		if learned := mem.LearnedGetLogsMaxRange(u.Id()); learned > 0 && (threshold == 0 || learned < threshold) {
+		if learned := mem.LearnedGetLogsMaxRange(u.Id()); learned > 0 && learned < threshold {
 			threshold = learned
 		}
 	}
@@ -158,9 +168,13 @@ func parseBlockRangeLimitFromError(err error, attemptedRange int64) (int64, bool
 
 // noteUpstreamGetLogsRangeLimit inspects a failed eth_getLogs upstream attempt
 // and, if the rejection is a deterministic block-range limit, records the cap
-// in n's GetLogsRangeMemory for u.
+// in n's GetLogsRangeMemory for u. Upstreams with proactive splitting disabled
+// (GetLogsAutoSplittingRangeThreshold <= 0) never learn a cap.
 func noteUpstreamGetLogsRangeLimit(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, re error) {
 	if re == nil || rq == nil || u == nil {
+		return
+	}
+	if ucfg := u.Config(); ucfg == nil || ucfg.Evm == nil || ucfg.Evm.GetLogsAutoSplittingRangeThreshold <= 0 {
 		return
 	}
 	mem, ok := n.(GetLogsRangeMemory)

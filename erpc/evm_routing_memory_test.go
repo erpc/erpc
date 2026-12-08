@@ -731,19 +731,46 @@ func TestEvmRoutingMemory_CacheHitAndMethodPinIsolation(t *testing.T) {
 	assert.Equal(t, rBefore+1, readerCalls.Load(), "explicit UseUpstream pin must bypass learned missing-hash skip")
 }
 
+func TestGetLogsRangeMemory_TTLExpiry(t *testing.T) {
+	t.Parallel()
+	var mem getLogsRangeMemory
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	applied, updated := mem.noteLimit("up-1", 1000, base)
+	assert.True(t, updated)
+	assert.Equal(t, int64(1000), applied)
+	assert.Equal(t, int64(1000), mem.learned("up-1", base.Add(getLogsRangeLimitTTL-time.Second)))
+
+	// Wider cap while tighter cap is active preserves tighter cap and refreshes TTL.
+	applied, updated = mem.noteLimit("up-1", 2000, base.Add(time.Minute))
+	assert.False(t, updated)
+	assert.Equal(t, int64(1000), applied)
+
+	// Tighter cap replaces active cap.
+	applied, updated = mem.noteLimit("up-1", 500, base.Add(2*time.Minute))
+	assert.True(t, updated)
+	assert.Equal(t, int64(500), applied)
+	assert.Equal(t, int64(500), mem.learned("up-1", base.Add(2*time.Minute+getLogsRangeLimitTTL-time.Second)))
+
+	// At and after expiry, learned cap clears deterministically.
+	assert.Equal(t, int64(0), mem.learned("up-1", base.Add(2*time.Minute+getLogsRangeLimitTTL)))
+}
+
 func TestEvmRoutingMemory_GetLogsLearnedMaxRange(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Use a generous TTL so race-enabled CI runs cannot expire mid-forward;
+	// expiry itself is verified deterministically in TestGetLogsRangeMemory_TTLExpiry.
 	origTTL := getLogsRangeLimitTTL
-	getLogsRangeLimitTTL = 80 * time.Millisecond
+	getLogsRangeLimitTTL = 30 * time.Second
 	t.Cleanup(func() { getLogsRangeLimitTTL = origTTL })
 
 	var oversizedHits atomic.Int64
 	var acceptedChunks atomic.Int64
 
-	// Upstream enforces a 400-block max range without any static threshold configured
-	// below 5000. Fake server head is 0x500 (1280).
+	// Upstream enforces a 400-block max range below its static 5000 threshold.
+	// Fake server head is 0x500 (1280).
 	srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
 		if method != "eth_getLogs" || len(params) < 1 {
 			return []any{}, nil
@@ -756,7 +783,7 @@ func TestEvmRoutingMemory_GetLogsLearnedMaxRange(t *testing.T) {
 		tb, _ := strconv.ParseInt(filter["toBlock"].(string), 0, 64)
 		if tb-fb+1 > 400 {
 			oversizedHits.Add(1)
-			return nil, &jsonRpcErr{Code: -32602, Message: "block range exceeds 400"}
+			return nil, &jsonRpcErr{Code: -32602, Message: "query block range exceeds server limit, narrow your filter: 400"}
 		}
 		acceptedChunks.Add(1)
 		return []any{}, nil
@@ -807,8 +834,123 @@ func TestEvmRoutingMemory_GetLogsLearnedMaxRange(t *testing.T) {
 	resp2.Release()
 	assert.Equal(t, oversizedBefore, oversizedHits.Load(), "learned cap must prevent repeated oversized probes")
 	assert.Equal(t, chunksBefore+3, acceptedChunks.Load(), "1200-block range must pre-split into 3x400 chunks")
+}
 
-	// After TTL expiry, learned cap clears cleanly.
-	time.Sleep(getLogsRangeLimitTTL + 20*time.Millisecond)
-	assert.Equal(t, int64(0), network.LearnedGetLogsMaxRange("a-strict-logs"))
+// Upstreams with proactive splitting disabled (getLogsAutoSplittingRangeThreshold <= 0)
+// must stay reactive-only even after returning a deterministic block-range rejection.
+func TestEvmRoutingMemory_GetLogsLearnedMaxRange_RespectsDisabledThreshold(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var oversizedHits atomic.Int64
+	srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method != "eth_getLogs" || len(params) < 1 {
+			return []any{}, nil
+		}
+		var filter map[string]any
+		_ = json.Unmarshal(params[0], &filter)
+		fb, _ := strconv.ParseInt(filter["fromBlock"].(string), 0, 64)
+		tb, _ := strconv.ParseInt(filter["toBlock"].(string), 0, 64)
+		if tb-fb+1 > 400 {
+			oversizedHits.Add(1)
+			return nil, &jsonRpcErr{Code: -32602, Message: "block range exceeds 400"}
+		}
+		return []any{}, nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:       "a-no-proactive",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: srv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:                            8453,
+				StatePollerInterval:                common.Duration(time.Hour),
+				GetLogsAutoSplittingRangeThreshold: 0, // explicitly disabled
+			},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+	splitOnErr := false
+	network.cfg.Evm.GetLogsSplitOnError = &splitOnErr
+
+	for i := 1; i <= 2; i++ {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":%d,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x320"}]}`, i)))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.Error(t, err)
+		if resp != nil {
+			resp.Release()
+		}
+	}
+	assert.Equal(t, int64(0), network.LearnedGetLogsMaxRange("a-no-proactive"),
+		"disabled proactive threshold must not record learned caps")
+	assert.Equal(t, int64(2), oversizedHits.Load(),
+		"disabled upstream must keep forwarding whole ranges without proactive splitting")
+}
+
+// A range spanning finalized..unfinalized on a network requiring consensus for
+// unfinalized eth_getLogs must NOT be split by a learned cap (which would strip
+// consensus from pieces below the finalized boundary).
+func TestEvmRoutingMemory_GetLogsLearnedMaxRange_PreservesMixedFinalityConsensus(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Fake server latest = 0x500 (1280), finalized = 0x400 (1024).
+	var up1Votes, up2Votes atomic.Int64
+	makeHandler := func(counter *atomic.Int64) func(string, []json.RawMessage) (any, *jsonRpcErr) {
+		return func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getLogs" {
+				counter.Add(1)
+			}
+			return []any{}, nil
+		}
+	}
+	srv1, _ := startFakeEvmServer(t, makeHandler(&up1Votes))
+	srv2, _ := startFakeEvmServer(t, makeHandler(&up2Votes))
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id: "a-cons-1", Type: common.UpstreamTypeEvm, Endpoint: srv1.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+				GetLogsAutoSplittingRangeThreshold: 5000,
+			},
+		},
+		{
+			Id: "b-cons-2", Type: common.UpstreamTypeEvm, Endpoint: srv2.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+				GetLogsAutoSplittingRangeThreshold: 5000,
+			},
+		},
+	}
+	failsafe := []*common.FailsafeConfig{{
+		MatchMethod:   "eth_getLogs",
+		MatchFinality: []common.DataFinalityState{common.DataFinalityStateUnfinalized},
+		Consensus: &common.ConsensusPolicyConfig{
+			MaxParticipants:         2,
+			AgreementThreshold:      2,
+			DisputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+			LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+		},
+	}}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+	// Seed a tight learned cap (200) on a-cons-1 while static threshold is 5000.
+	network.NoteGetLogsRangeLimit("a-cons-1", 200)
+
+	// Request spans finalized (0x320 = 800 <= 1024) into unfinalized (0x4b0 = 1200 > 1024):
+	// range width is 401 (> learned 200, <= static 5000). Consensus must run whole on both peers.
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x320","toBlock":"0x4b0"}]}`))
+	req.SetNetwork(network)
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	resp.Release()
+
+	assert.Equal(t, int64(1), up1Votes.Load(), "consensus participant 1 must vote once on the full mixed-finality range")
+	assert.Equal(t, int64(1), up2Votes.Load(), "consensus participant 2 must vote once on the full mixed-finality range")
 }

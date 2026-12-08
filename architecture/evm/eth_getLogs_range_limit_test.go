@@ -31,6 +31,34 @@ func TestParseBlockRangeLimitFromError(t *testing.T) {
 		wantOK         bool
 	}{
 		{
+			name:           "chainstack fixture: narrow your filter explicit cap",
+			err:            normalize(-32602, "query block range exceeds server limit, narrow your filter: 1000", nil),
+			attemptedRange: 5000,
+			wantLimit:      1000,
+			wantOK:         true,
+		},
+		{
+			name:           "filecoin fixture: block range exceeds maximum of N",
+			err:            normalize(-32005, "block range exceeds maximum of 2880 (got 4999)", nil),
+			attemptedRange: 5000,
+			wantLimit:      2880,
+			wantOK:         true,
+		},
+		{
+			name:           "thirdweb fixture: maximum allowed number of requested blocks",
+			err:            normalize(-32005, "Log response size exceeded. Maximum allowed number of requested blocks is 1000", nil),
+			attemptedRange: 5000,
+			wantLimit:      1000,
+			wantOK:         true,
+		},
+		{
+			name:           "alchemy fixture: dynamic density hint does NOT shrink block range cap",
+			err:            normalize(-32602, "Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range and no limit on the response size, or you can request any block range with a cap of 10K logs in the response. Based on your parameters, this block range should work: [0x1, 0x2]", nil),
+			attemptedRange: 5000,
+			wantLimit:      0,
+			wantOK:         false,
+		},
+		{
 			name:           "explicit block range exceeds numeric cap",
 			err:            normalize(-32602, "block range exceeds 1000", nil),
 			attemptedRange: 5000,

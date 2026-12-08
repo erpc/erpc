@@ -132,6 +132,17 @@ fails, and the network's retry gives the whole range to the next upstream, which
 to its own threshold. A range sent as a block tag (`latest`, `finalized`) moves with the head
 and is never split proactively.
 
+**Learned per-upstream range caps.** When an upstream with a positive static
+`getLogsAutoSplittingRangeThreshold` rejects a non-consensus `eth_getLogs` request with a
+deterministic block-range limit error (such as Chainstack's `narrow your filter: 1000` or
+Filecoin's `block range exceeds maximum of 2880`), eRPC remembers that upstream's tighter
+cap in memory for 10 minutes (parsing the stated block limit when present, otherwise halving
+the rejected width). Subsequent non-consensus requests to that upstream pre-split to
+`min(staticThreshold, learnedCap)` without repeating oversized probes. Log-density,
+response-size, and address/topic cardinality errors never tighten the cap, upstreams with
+`getLogsAutoSplittingRangeThreshold <= 0` stay reactive-only, and consensus requests continue
+to use static thresholds only so mixed-finality ranges never lose quorum.
+
 **Under consensus the range splits once, at network pre-forward.** Participants must vote on
 the same bytes, so when a consensus policy matches `eth_getLogs` (and the request does not
 skip it), eRPC splits the range at the smallest positive threshold of the selected upstreams,
