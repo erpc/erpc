@@ -1685,8 +1685,11 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case !slices.ContainsFunc(filterHedgeSkipTags(ctx, req.SelectableUpstreams()), func(r common.Upstream) bool { return r.Id() != u.Id() }):
+	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
+		// Check the full routed pool rather than the hedge's tag-filtered
+		// subset so a filtered hedge distinguishes "no routed peer exists"
+		// from "every peer was excluded by skipTags on this leg".
 		n.countLogsGate("maybe_alone")
 		return 0, false
 	}
@@ -1774,6 +1777,12 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			hedge.Reset(n.logsHedgeDelay(v, w))
 		}
 		if late && out == 0 {
+			if len(common.HedgeSkipTagsOf(parent)) > 0 {
+				// This speculative hedge leg skipped tagged peers and could not
+				// corroborate the empty eth_getLogs within W; do not re-ask u
+				// and return an uncorroborated [] that would cancel the primary.
+				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
+			}
 			r, err := probe(ctx, u)
 			if parent.Err() != nil {
 				return canceled()
@@ -3600,7 +3609,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				finalEmpty := false
 				if refusal.AboveFirm() && missing {
 					var verdict common.MissVerdict
-					if cut {
+					if len(hedgeSkipTags) > 0 {
+						// Tag-filtered hedge legs only inspect a subset of upstreams, so
+						// track misses locally without mutating the shared HeadRefusal's
+						// answered/missed flags (which would otherwise cause runHedge to
+						// treat the hedge's error as a spentAnswer and cancel the primary).
+						if cut {
+							verdict = leg.MissCutLocal()
+						} else {
+							verdict = leg.MissLocal()
+						}
+					} else if cut {
 						verdict = refusal.MissCut(leg)
 					} else {
 						verdict = refusal.Miss(leg)
@@ -3757,7 +3776,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
-							if refusal.AboveFirm() {
+							if len(hedgeSkipTags) > 0 && !slices.ContainsFunc(filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()), func(v common.Upstream) bool { return v.Id() != u.Id() }) {
+								// A routed peer exists that may hold matching logs, but
+								// skipTags excluded every peer on this speculative hedge
+								// leg. Do not return an uncorroborated [] that would
+								// cancel the primary leg or remain as last-valid fallback.
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg cannot corroborate empty eth_getLogs")
+								common.SetTraceSpanError(loopSpan, err)
+								loopSpan.End()
+								return nil, err
+							}
+							if refusal.AboveFirm() && len(hedgeSkipTags) == 0 {
 								refusal.Miss(leg)
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {

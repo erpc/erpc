@@ -854,16 +854,14 @@ func (e *networkExecutor) runHedge(
 	}
 	if !consensusSlot && e.cfg.Hedge.StopOnFastFailure {
 		hooks.StopWhenIdle = func(r any, err error) bool {
+			// Gate idle exit strictly on explicit completed-sweep outcomes so an
+			// early mid-sweep error cannot skip a scheduled recovery hedge when
+			// retries are absent, maxAttempts == 1, or on the final retry attempt.
 			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
 				return true
 			}
-			if err != nil {
-				if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
-					return true
-				}
-				if e.HasRetry() {
-					return true
-				}
+			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
+				return true
 			}
 			return false
 		}

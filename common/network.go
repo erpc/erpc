@@ -240,6 +240,27 @@ func (r *HeadRefusal) MissCut(leg *RefusalLeg) MissVerdict {
 	return r.Miss(leg)
 }
 
+// MissLocal records a per-leg miss without mutating a shared HeadRefusal's
+// missed/answered flags. Tag-filtered hedge legs only inspect a subset of
+// upstreams and must never spend the shared refusal on behalf of the primary.
+func (leg *RefusalLeg) MissLocal() MissVerdict {
+	if !leg.missed {
+		leg.missed = true
+		return MissRetry
+	}
+	return MissFinal
+}
+
+// MissCutLocal is MissLocal for a held read cut at its bound on a tag-filtered
+// hedge leg.
+func (leg *RefusalLeg) MissCutLocal() MissVerdict {
+	if !leg.cut {
+		leg.cut = true
+		return MissRetry
+	}
+	return leg.MissLocal()
+}
+
 // Retried reports whether a leg of the request got its retryable miss.
 func (r *HeadRefusal) Retried() bool {
 	return r != nil && r.missed.Load()
