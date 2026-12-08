@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,13 +20,10 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
-	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -690,50 +688,54 @@ func TestNetworkQuery_Shim(t *testing.T) {
 	})
 	t.Run("shim subrequests preserve parent user and agent_name", func(t *testing.T) {
 		nw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		ups := nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId)
+		require.Len(t, ups, 1)
+
+		var (
+			mu       sync.Mutex
+			captured []struct{ user, agent string }
+		)
+		baseClient := ups[0].Client
+		ups[0].Client = &recordingQueryClient{
+			ClientInterface: baseClient,
+			onSend: func(r *common.NormalizedRequest) {
+				if m, err := r.Method(); err == nil && m == "eth_getBlockByNumber" {
+					mu.Lock()
+					captured = append(captured, struct{ user, agent string }{r.UserId(), r.AgentName()})
+					mu.Unlock()
+				}
+			},
+		}
+
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]}`))
 		req.SetAgentName("compose-bundler-hub")
 		req.SetUser(&common.User{Id: "project_shim_ctx"})
 
-		countFor := func(user, agent string) float64 {
-			ch := make(chan prometheus.Metric, 256)
-			go func() {
-				telemetry.MetricUpstreamRequestTotal.Collect(ch)
-				close(ch)
-			}()
-			var total float64
-			for m := range ch {
-				var d dto.Metric
-				if err := m.Write(&d); err != nil {
-					continue
-				}
-				var matchProj, matchCat, matchUser, matchAgent bool
-				for _, lp := range d.GetLabel() {
-					switch lp.GetName() {
-					case "project":
-						matchProj = lp.GetValue() == "prjA"
-					case "category":
-						matchCat = lp.GetValue() == "eth_getBlockByNumber"
-					case "user":
-						matchUser = lp.GetValue() == user
-					case "agent_name":
-						matchAgent = lp.GetValue() == agent
-					}
-				}
-				if matchProj && matchCat && matchUser && matchAgent {
-					total += d.GetCounter().GetValue()
-				}
-			}
-			return total
-		}
-
-		before := countFor("project_shim_ctx", "compose-bundler-hub")
 		resp, err := nw.Forward(ctx, req)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 
-		after := countFor("project_shim_ctx", "compose-bundler-hub")
-		assert.Greater(t, after, before, "shim eth_getBlockByNumber subrequest must inherit parent user and agent_name")
+		mu.Lock()
+		got := append([]struct{ user, agent string }(nil), captured...)
+		mu.Unlock()
+		require.NotEmpty(t, got, "shim must forward eth_getBlockByNumber subrequest")
+		for _, c := range got {
+			assert.Equal(t, "project_shim_ctx", c.user, "shim subrequest must inherit parent user")
+			assert.Equal(t, "compose-bundler-hub", c.agent, "shim subrequest must inherit parent agent_name")
+		}
 	})
+}
+
+type recordingQueryClient struct {
+	clients.ClientInterface
+	onSend func(*common.NormalizedRequest)
+}
+
+func (c *recordingQueryClient) SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	if c.onSend != nil {
+		c.onSend(req)
+	}
+	return c.ClientInterface.SendRequest(ctx, req)
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
