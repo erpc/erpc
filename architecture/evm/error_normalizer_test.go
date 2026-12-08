@@ -1113,10 +1113,24 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
-			name:          "-32602 odd-length hex bytes inside tx object stops sweep",
-			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x123"},"latest"],"id":1}`,
+			name:          "-32602 eth_getProof odd-length storage key rejected by Erigon stays retryable for Geth failover",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getProof","params":["0x0000000000000000000000000000000000000001",["0x0"],"latest"],"id":1}`,
 			code:          -32602,
-			message:       "invalid argument 0: hex string of odd length",
+			message:       "invalid argument 1: json: cannot unmarshal hex string of odd length into Go value of type common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 eth_getProof short even-length storage key rejected by Erigon stays retryable for Geth failover",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getProof","params":["0x0000000000000000000000000000000000000001",["0x01"],"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string has length 2, want 64 for common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 tag-shaped safe value in eth_getBalance address slot stops sweep (not a block selector)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["safe","latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Address",
 			wantRetryable: false,
 		},
 		{

@@ -682,6 +682,119 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		assert.Equal(t, int64(0), u2Calls.Load(), "must not sweep secondary upstream on contradictory log filter")
 	})
 
+	t.Run("eth_getBalance with tag-shaped safe in address slot stops without sweeping", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		u1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getBalance" {
+				u1Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Address"}
+			}
+			return "0x0", nil
+		})
+		u2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getBalance" {
+				u2Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Address"}
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-primary", Type: common.UpstreamTypeEvm, Endpoint: u1Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-secondary", Type: common.UpstreamTypeEvm, Endpoint: u2Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["safe","latest"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		if resp != nil {
+			defer resp.Release()
+		}
+		require.Error(t, err, "tag-shaped safe in address slot must fail terminally")
+		assert.Equal(t, int64(1), u1Calls.Load(), "must stop after first upstream")
+		assert.Equal(t, int64(0), u2Calls.Load(), "must not sweep secondary upstream when address slot rejects safe")
+	})
+
+	t.Run("eth_getProof with quantity-encoded storage slot recovers via configured network retry from Erigon to Geth", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			slot   string
+			errMsg string
+		}{
+			{
+				name:   "odd-length quantity slot 0x0",
+				slot:   "0x0",
+				errMsg: "invalid argument 1: json: cannot unmarshal hex string of odd length into Go value of type common.Hash",
+			},
+			{
+				name:   "short even-length slot 0x01",
+				slot:   "0x01",
+				errMsg: "invalid argument 1: hex string has length 2, want 64 for common.Hash",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var erigonCalls, gethCalls atomic.Int64
+				erigonSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getProof" {
+						erigonCalls.Add(1)
+						return nil, &jsonRpcErr{Code: -32602, Message: tc.errMsg}
+					}
+					return "0x0", nil
+				})
+				gethSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+					if method == "eth_getProof" {
+						gethCalls.Add(1)
+						return map[string]any{"address": "0x0000000000000000000000000000000000000001", "balance": "0x0"}, nil
+					}
+					return "0x0", nil
+				})
+
+				upCfgs := []*common.UpstreamConfig{
+					{
+						Id: "a-erigon", Type: common.UpstreamTypeEvm, Endpoint: erigonSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+					{
+						Id: "b-geth", Type: common.UpstreamTypeEvm, Endpoint: gethSrv.URL,
+						Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+					},
+				}
+				netFailsafe := []*common.FailsafeConfig{{
+					MatchMethod: "eth_getProof",
+					Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+				}}
+
+				network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+				req := common.NewNormalizedRequest([]byte(
+					`{"jsonrpc":"2.0","id":1,"method":"eth_getProof","params":["0x0000000000000000000000000000000000000001",["` + tc.slot + `"],"latest"]}`))
+				req.SetNetwork(network)
+				resp, err := network.Forward(ctx, req)
+				require.NoError(t, err, "eth_getProof short storage slot must recover via configured network retry from Erigon to Geth")
+				defer resp.Release()
+
+				jrr, err := resp.JsonRpcResponse()
+				require.NoError(t, err)
+				assert.Contains(t, jrr.GetResultString(), `"balance"`)
+				assert.Equal(t, int64(1), erigonCalls.Load())
+				assert.Equal(t, int64(1), gethCalls.Load())
+			})
+		}
+	})
+
 	t.Run("eth_getBalance with bare 32-byte block-hash selector fails over from legacy number-only Geth", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string

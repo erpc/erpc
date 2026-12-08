@@ -1609,10 +1609,85 @@ func isAllNullEip1898SelectorObject(v interface{}) bool {
 	return hasSelectorKey
 }
 
+// isDeclaredBlockSelectorArg reports whether argIdx is a block-selector
+// parameter for jrq.Method according to eRPC's method config (ReqRefs).
+// For known methods, only declared selector positions qualify (e.g. 1 for
+// eth_getBalance, 0 for eth_getLogs / debug_storageRangeAt, 2 for
+// eth_getProof), so a tag-shaped string placed in a non-selector slot such as
+// eth_getBalance("safe", "latest") is never misclassified as a block selector.
+// For unknown/custom methods (methodConfig == nil), any parameter index is
+// allowed unless the decoder error names a non-selector type like
+// common.Address.
+func isDeclaredBlockSelectorArg(req *common.NormalizedRequest, jrq *common.JsonRpcRequest, argIdx int) bool {
+	if jrq == nil || argIdx < 0 {
+		return false
+	}
+	var network common.Network
+	if req != nil {
+		network = req.Network()
+	}
+	mc := common.ResolveMethodConfig(jrq.Method, network)
+	if mc == nil {
+		return true
+	}
+	if mc.Finalized || mc.Realtime || len(mc.ReqRefs) == 0 {
+		return false
+	}
+	for _, ref := range mc.ReqRefs {
+		if len(ref) == 0 {
+			continue
+		}
+		if idx, ok := ref[0].(int); ok && idx == argIdx {
+			return true
+		}
+	}
+	return false
+}
+
+// isMalformedBlockSelectorObject reports whether v is a JSON object at a
+// block-selector position that violates EIP-1898 / EIP-234 encoding rules on
+// every spec-compliant EVM client:
+//   - an EIP-1898 selector object whose blockHash/blockNumber fields are all null,
+//   - a non-nil blockHash field that is not a 32-byte 0x-prefixed hex string, or
+//   - a zero-padded blockNumber / fromBlock / toBlock hex quantity (e.g. "0x00",
+//     "0x01") when the upstream reports a leading-zero quantity error.
+func isMalformedBlockSelectorObject(v interface{}, ml string) bool {
+	m, ok := v.(map[string]interface{})
+	if !ok || len(m) == 0 {
+		return false
+	}
+	if isAllNullEip1898SelectorObject(m) {
+		return true
+	}
+	if bh, exists := m["blockHash"]; exists && bh != nil {
+		s, ok := bh.(string)
+		if !ok || len(s) != 66 || !isValidHexString(s) {
+			return true
+		}
+	}
+	if strings.Contains(ml, "leading zero") {
+		for _, key := range []string{"blockNumber", "fromBlock", "toBlock"} {
+			if raw, exists := m[key]; exists && raw != nil {
+				if s, ok := raw.(string); ok && hasLeadingZeroHexQuantity(s) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasLeadingZeroHexQuantity(s string) bool {
+	if len(s) <= 3 || (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) {
+		return false
+	}
+	return s[2] == '0' && isValidHexString(s)
+}
+
 // isEstablishedMalformedInvalidArg reports whether a lowercased -32602
-// JSON-RPC error message positively establishes malformed client input that no
+// JSON-RPC error message positively establishes a protocol violation that no
 // spec-compliant Ethereum upstream can accept (rather than a cross-client
-// dialect, arity, or version difference).
+// dialect, arity, storage-key padding, or version difference).
 //
 // Callers must run classifyBlockSelectorCompatibilityRejection first so valid
 // EIP-1898 objects, compat block tags, compat filters, bare 32-byte block
@@ -1623,22 +1698,24 @@ func isEstablishedMalformedInvalidArg(req *common.NormalizedRequest, ml string) 
 	}
 
 	// 1. Unambiguously malformed across all EVM clients regardless of method or
-	//    parameter position: malformed 20-byte address, contradictory EIP-1898 /
-	//    EIP-234 fields, invalid hex byte, empty hex, or >256-bit overflow.
-	if strings.Contains(ml, "want 40 for common.address") ||
+	//    parameter position: malformed 20-byte address (e.g. want 40 for
+	//    common.Address or "safe" passed in an address slot), contradictory
+	//    EIP-1898/EIP-234/EIP-1559 fields, non-hex characters, or >256-bit
+	//    overflow. Decoder type/padding differences such as odd-length or
+	//    short-padded storage keys (e.g. Erigon vs Geth eth_getProof) are
+	//    deliberately excluded so they remain on the default -32602 retry path.
+	if strings.Contains(ml, "common.address") ||
 		strings.Contains(ml, "invalid hex address") ||
 		strings.Contains(ml, "expected 20 bytes") ||
 		strings.Contains(ml, "cannot specify both") ||
 		strings.Contains(ml, "mutually exclusive") ||
-		strings.Contains(ml, "invalid byte") ||
-		strings.Contains(ml, "empty hex string") ||
+		strings.Contains(ml, "encoding/hex: invalid byte") ||
+		strings.Contains(ml, "invalid hex character") ||
 		strings.Contains(ml, "hex number > 256 bits") {
 		return true
 	}
 
-	// Context-dependent decoder errors require inspecting the request parameters
-	// so valid block selectors, bare 32-byte hashes, or scalar quantities never
-	// lose failover. Without a parsed request, keep the default retry verdict.
+	// Request-level protocol violations require inspecting the parsed request.
 	if req == nil {
 		return false
 	}
@@ -1667,82 +1744,21 @@ func isEstablishedMalformedInvalidArg(req *common.NormalizedRequest, ml string) 
 		return true
 	}
 
-	var anyObj, anyCompatTag, anyBareHash, anyScalarQty, anyStdTag bool
-	var rejectedObj, rejectedCompatTag, rejectedBareHash, rejectedScalarQty, rejectedStdTag bool
-	var rejectedNullEip1898 bool
+	// 3. Malformed EIP-1898 / EIP-234 selector object at a declared
+	//    block-selector parameter position.
 	if inBounds {
-		rejectedObj, rejectedCompatTag, rejectedBareHash, rejectedScalarQty, rejectedStdTag = isCompatSelectorParam(rejectedParam)
-		rejectedNullEip1898 = isAllNullEip1898SelectorObject(rejectedParam)
-	} else if !hasArgIdx {
-		for _, p := range allParams {
-			o, t, h, q, st := isCompatSelectorParam(p)
-			anyObj = anyObj || o
-			anyCompatTag = anyCompatTag || t
-			anyBareHash = anyBareHash || h
-			anyScalarQty = anyScalarQty || q
-			anyStdTag = anyStdTag || st
-			if isAllNullEip1898SelectorObject(p) {
-				rejectedNullEip1898 = true
-			}
+		if isDeclaredBlockSelectorArg(req, jrq, argIdx) && isMalformedBlockSelectorObject(rejectedParam, ml) {
+			return true
 		}
-	} else {
-		// Named argument index is out of bounds (e.g. omitted trailing arg);
-		// keep default retry in case another client treats the arg as optional.
 		return false
 	}
-
-	isBareHashParam := func() bool {
-		if inBounds {
-			return rejectedBareHash
+	if !hasArgIdx {
+		for i, p := range allParams {
+			if isDeclaredBlockSelectorArg(req, jrq, i) && isMalformedBlockSelectorObject(p, ml) {
+				return true
+			}
 		}
-		return anyBareHash
 	}
-	isScalarQtyParam := func() bool {
-		if inBounds {
-			return rejectedScalarQty
-		}
-		return anyScalarQty
-	}
-	isSelectorOrTagParam := func() bool {
-		if inBounds {
-			return rejectedObj || rejectedCompatTag || rejectedStdTag
-		}
-		return anyObj || anyCompatTag || anyStdTag
-	}
-
-	// 3. All-null EIP-1898 selector object ({"blockHash": null, "blockNumber": null}).
-	if rejectedNullEip1898 {
-		return true
-	}
-
-	// 4. Leading-zero hex quantity (e.g. "0x00", "0x01") — never terminal for
-	//    a valid 32-byte bare hash (which legitimately starts with 0).
-	if strings.Contains(ml, "leading zero") && !isBareHashParam() {
-		return true
-	}
-
-	// 5. Missing 0x prefix — never terminal for a valid block selector or tag.
-	if (strings.Contains(ml, "hex string without 0x prefix") || strings.Contains(ml, "missing 0x prefix")) &&
-		!isSelectorOrTagParam() {
-		return true
-	}
-
-	// 6. Invalid hex syntax / odd-length byte string — never terminal for valid
-	//    block selectors/tags (or valid scalar hex quantities on odd length).
-	if strings.Contains(ml, "invalid hex") && !isSelectorOrTagParam() {
-		return true
-	}
-	if strings.Contains(ml, "hex string of odd length") && !isScalarQtyParam() && !isSelectorOrTagParam() {
-		return true
-	}
-
-	// 7. Fixed-width hash length error (want 64 for common.Hash) — never
-	//    terminal when the parameter is a valid scalar block-number quantity
-	//    (e.g. Geth v1.12 debug_storageRangeAt rejecting "0x10").
-	if strings.Contains(ml, "want 64 for common.hash") && !isScalarQtyParam() && !isSelectorOrTagParam() {
-		return true
-	}
-
 	return false
 }
 
@@ -1812,19 +1828,24 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 }
 
 // classifyBlockSelectorCompatibilityRejection classifies an invalid-argument
-// JSON-RPC error against the request parameters:
+// JSON-RPC error against the request's declared block-selector parameters:
 //   - blockSelectorCompatExplicitSweep: proven compatibility rejection (valid
 //     EIP-1898 object selector, bare 32-byte block hash rejected by a
 //     block-number decoder, or "finalized"/"safe"/"pending" block tag,
-//     including nested fromBlock/toBlock bounds on valid filter objects).
+//     including nested fromBlock/toBlock bounds on valid filter objects) at a
+//     declared block-selector parameter position.
 //   - blockSelectorCompatDefaultRetry: error only establishes that the chosen
 //     provider expected a 32-byte hash (e.g. Geth v1.12 debug_storageRangeAt
 //     expecting common.Hash) when the caller sent a valid scalar block-number
 //     quantity or standard block tag, preserving configured network retry/hedge.
-//   - blockSelectorCompatNone: genuinely malformed client parameter or
-//     contradictory filter fields.
+//   - blockSelectorCompatNone: non-selector error (e.g. common.Address),
+//     contradictory filter fields, or non-selector parameter position.
 func classifyBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml string) blockSelectorCompatVerdict {
-	if strings.Contains(ml, "cannot specify both") {
+	if strings.Contains(ml, "cannot specify both") ||
+		strings.Contains(ml, "mutually exclusive") ||
+		strings.Contains(ml, "common.address") ||
+		strings.Contains(ml, "invalid hex address") ||
+		strings.Contains(ml, "expected 20 bytes") {
 		return blockSelectorCompatNone
 	}
 	if req == nil {
@@ -1844,13 +1865,15 @@ func classifyBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, 
 	}
 
 	// When the upstream explicitly names the rejected parameter index
-	// ("invalid argument N: ..."), inspect jrq.Params[N] directly for ANY method
-	// (covering debug_storageRangeAt, eth_getLogs, custom L2 methods, etc. without
-	// a hardcoded method allowlist), while rejecting errors pointing at unrelated
-	// arguments (e.g. malformed address at arg 0 when arg 1 happens to be "safe",
-	// or a 32-byte hash placed in an address slot where the decoder reports
-	// "want 40 for common.Address").
+	// ("invalid argument N: ..."), require argIdx to be a declared
+	// block-selector position for jrq.Method (from ResolveMethodConfig ReqRefs)
+	// before inspecting jrq.Params[argIdx]. This prevents a tag-shaped value in
+	// a non-selector slot (e.g. eth_getBalance("safe", "latest")) from opting
+	// into a compatibility sweep.
 	if argIdx, hasArgIdx := parseInvalidArgumentIndex(ml); hasArgIdx {
+		if !isDeclaredBlockSelectorArg(req, jrq, argIdx) {
+			return blockSelectorCompatNone
+		}
 		jrq.RLock()
 		var param interface{}
 		inBounds := argIdx >= 0 && argIdx < len(jrq.Params)
@@ -1877,15 +1900,18 @@ func classifyBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, 
 		return blockSelectorCompatNone
 	}
 
-	// Without a positional index in the message, check whether any parameter carries
-	// a compatibility-sensitive selector and the message refers to object/block parsing.
+	// Without a positional index in the message, inspect only declared
+	// block-selector parameters for jrq.Method.
 	jrq.RLock()
 	anyObjectSelector := false
 	anyCompatTag := false
 	anyBareHash := false
 	anyScalarQuantity := false
 	anyStandardTag := false
-	for _, p := range jrq.Params {
+	for i, p := range jrq.Params {
+		if !isDeclaredBlockSelectorArg(req, jrq, i) {
+			continue
+		}
 		isObj, isTag, isHash, isScalarQty, isStdTag := isCompatSelectorParam(p)
 		if isObj {
 			anyObjectSelector = true
