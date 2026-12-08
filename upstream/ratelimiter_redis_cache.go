@@ -188,7 +188,7 @@ func (c *redisRateLimitCache) DoLimitContext(
 		}
 		expSec := utils.UnitToDivider(limits[i].Limit.Unit)
 		if c.expirationJitterMaxSeconds > 0 {
-			expSec += randv2.Int64N(c.expirationJitterMaxSeconds)
+			expSec += randv2.Int64N(c.expirationJitterMaxSeconds) // #nosec G404 -- non-cryptographic TTL expiry jitter
 		}
 		if cmds == nil {
 			cmds = make([]rlKeyCmd, 0, n-i)
