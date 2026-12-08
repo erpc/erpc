@@ -283,6 +283,11 @@ func TestConsensus_LazyParticipants_EvenNSplitQuorumAndStrictMajority(t *testing
 		var calls atomic.Int32
 		resp, err := newPol().Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 			idx := int(calls.Add(1)) - 1
+			if idx == 2 {
+				// Let slots 0 and 1 (A/A) arrive first so wave 1 (spawned=3 < 4)
+				// exercises the lazy strict-lead guard on A/A/B before slot 4 spawns.
+				time.Sleep(15 * time.Millisecond)
+			}
 			return respWithUpstream(answers[idx], ups[idx]), nil
 		})
 		require.Error(t, err, "A/A vs B/B must produce a split-quorum dispute, not silently return A")
@@ -507,21 +512,42 @@ func TestConsensus_LazyParticipants_RequiredParticipantsAndCompositionDispute(t 
 
 		var mu sync.Mutex
 		selected := make([]string, 0, 5)
-		resp5, err := pol5.Run(context.Background(), req5, func(_ context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		var waveReady sync.WaitGroup
+		waveReady.Add(4)
+		resp5, err := pol5.Run(context.Background(), req5, func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 			u, selErr := r.NextUpstream()
 			if selErr != nil {
 				return nil, selErr
 			}
 			mu.Lock()
 			selected = append(selected, u.Id())
+			n := len(selected)
 			mu.Unlock()
+			if n <= 4 {
+				waveReady.Done()
+				// Wait until all 4 wave-1 goroutines have recorded their selection
+				// so short-circuiting on 3 votes cannot race with the 4th append.
+				done := make(chan struct{})
+				go func() {
+					waveReady.Wait()
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 			return respWithUpstream("0xverified", u), nil
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp5)
 		defer resp5.Release()
 
-		assert.ElementsMatch(t, []string{"archive-1", "archive-2", "canary-1", "canary-2"}, selected,
+		mu.Lock()
+		gotSelected := append([]string(nil), selected...)
+		mu.Unlock()
+		assert.ElementsMatch(t, []string{"archive-1", "archive-2", "canary-1", "canary-2"}, gotSelected,
 			"all 4 quota-promoted upstreams must run in wave 1 via NextUpstream while cheap-1 remains unspawned")
 		assert.Equal(t, int32(4), req5.ExecState().ConsensusSlots.Load())
 	})
@@ -608,4 +634,169 @@ func TestConsensus_LazyParticipants_ConcurrentRaceStress(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestConsensus_LazyParticipants_ErrorThresholdDoesNotSkipOutvotingReserves(t *testing.T) {
+	t.Parallel()
+	logger := zerolog.Nop()
+
+	t.Run("2-of-5 initial E/E/A spawns reserves A/A so 3-of-5 success outvotes 2-of-5 error", func(t *testing.T) {
+		pol := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(5).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithPreferLargerResponses(false).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+			Build()
+
+		ups := []common.Upstream{
+			newNamedTestUpstream("u1"),
+			newNamedTestUpstream("u2"),
+			newNamedTestUpstream("u3"),
+			newNamedTestUpstream("u4"),
+			newNamedTestUpstream("u5"),
+		}
+		var calls atomic.Int32
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(3, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+		)
+		resp, err := pol.Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			idx := int(calls.Add(1)) - 1
+			switch idx {
+			case 0, 1:
+				// First two initial slots return the same consensus-valid error immediately.
+				return nil, execErr
+			case 2:
+				// Third initial slot votes slightly later with success A.
+				time.Sleep(25 * time.Millisecond)
+				return respWithUpstream("0xsuccess", ups[idx]), nil
+			default:
+				// Reserves 3 and 4 agree on success A -> 3 A vs 2 E.
+				return respWithUpstream("0xsuccess", ups[idx]), nil
+			}
+		})
+		require.NoError(t, err, "2-of-5 error must not short-circuit while 3 reserves/slots can still outvote it")
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `["0xsuccess"]`, jrr.GetResultString())
+		assert.Equal(t, int32(5), calls.Load(), "both reserves must be spawned to resolve E/E/A vs A/A")
+	})
+
+	t.Run("2-of-5 initial E/E/E has strict lead and short-circuits without reserves", func(t *testing.T) {
+		pol := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(5).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithPreferLargerResponses(false).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+			Build()
+
+		var calls atomic.Int32
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(3, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+		)
+		resp, err := pol.Run(context.Background(), newTestRequest(), func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			calls.Add(1)
+			return nil, execErr
+		})
+		require.Error(t, err)
+		if resp != nil {
+			resp.Release()
+		}
+		assert.Equal(t, int32(3), calls.Load(), "3-of-5 unanimous consensus-valid error has strict lead (3 > 2 remaining) and skips reserves")
+	})
+}
+
+func TestConsensus_LazyParticipants_ReserveExtendsActiveCapBudgetNotLongerCap(t *testing.T) {
+	t.Parallel()
+	logger := zerolog.Nop()
+
+	t.Run("maxWaitOnEmpty < maxWaitOnResult extends by maxWaitOnEmpty", func(t *testing.T) {
+		pol := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(3).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithMaxWaitOnEmpty(common.NewStaticDuration(40 * time.Millisecond)).
+			WithMaxWaitOnResult(common.NewStaticDuration(250 * time.Millisecond)).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorAcceptMostCommonValidResult).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult).
+			Build()
+
+		ups := []common.Upstream{
+			newNamedTestUpstream("u1"),
+			newNamedTestUpstream("u2"),
+			newNamedTestUpstream("u3"),
+		}
+		var calls atomic.Int32
+		start := time.Now()
+		resp, err := pol.Run(context.Background(), newTestRequest(), func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			idx := int(calls.Add(1)) - 1
+			if idx == 0 {
+				return respWithUpstream("0xonly", ups[0]), nil
+			}
+			// Both peer and reserve are silent so the wait cap must fire.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+				return respWithUpstream("0xonly", ups[idx]), nil
+			}
+		})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, int32(3), calls.Load(), "reserve slot must still launch before the cap expires")
+		assert.Less(t, elapsed, 180*time.Millisecond, "extension must use active 40ms maxWaitOnEmpty cap (~60ms), not 250ms maxWaitOnResult (~270ms)")
+	})
+
+	t.Run("maxWaitOnResult < maxWaitOnEmpty extends by tightened maxWaitOnResult", func(t *testing.T) {
+		pol := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(3).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithMaxWaitOnEmpty(common.NewStaticDuration(250 * time.Millisecond)).
+			WithMaxWaitOnResult(common.NewStaticDuration(40 * time.Millisecond)).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorAcceptMostCommonValidResult).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult).
+			Build()
+
+		ups := []common.Upstream{
+			newNamedTestUpstream("u1"),
+			newNamedTestUpstream("u2"),
+			newNamedTestUpstream("u3"),
+		}
+		var calls atomic.Int32
+		start := time.Now()
+		resp, err := pol.Run(context.Background(), newTestRequest(), func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			idx := int(calls.Add(1)) - 1
+			if idx == 0 {
+				// Non-empty reply arrives first and tightens the cap from 250ms to 40ms.
+				return respWithUpstream("0xonly", ups[0]), nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+				return respWithUpstream("0xonly", ups[idx]), nil
+			}
+		})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, int32(3), calls.Load())
+		assert.Less(t, elapsed, 180*time.Millisecond, "extension must use tightened 40ms maxWaitOnResult cap (~60ms), not 250ms maxWaitOnEmpty")
+	})
 }

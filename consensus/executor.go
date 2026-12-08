@@ -480,6 +480,7 @@ func (e *executor) runAnalyzer(
 	spawned := initialSpawned
 
 	var waitDeadline time.Time
+	var waitCapBudget time.Duration
 	var waitTimer *time.Timer
 	var tiebreakerDeadline time.Time
 	var tiebreakerTimer *time.Timer
@@ -525,31 +526,16 @@ func (e *executor) runAnalyzer(
 		}
 		return tiebreakerTimer.C
 	}
-	// extendWaitCapForReserve preserves the full wait-cap vote budget when a
-	// lazy reserve slot launches after an earlier participant already armed a
-	// wait cap, so an agreeing reserve with normal latency (< maxWaitOnResult)
-	// does not miss the cap and turn an eager quorum into low-participants.
+	// extendWaitCapForReserve preserves the full vote budget of whichever wait
+	// cap armed waitDeadline when a lazy reserve slot launches, so an agreeing
+	// reserve with normal latency (< active cap) does not miss the cap and turn
+	// an eager quorum into low-participants, while never switching to a longer
+	// secondary cap (e.g. extending a 40ms maxWaitOnEmpty cap to 200ms maxWaitOnResult).
 	extendWaitCapForReserve := func() {
-		if waitDeadline.IsZero() {
+		if waitDeadline.IsZero() || waitCapBudget <= 0 {
 			return
 		}
-		var budget time.Duration
-		hasNonEmpty := false
-		for _, r := range responses {
-			if r != nil && r.Err == nil && r.Result != nil && !r.Result.IsResultEmptyish(ctx) {
-				hasNonEmpty = true
-				break
-			}
-		}
-		if hasNonEmpty && maxWaitOnResult > 0 {
-			budget = maxWaitOnResult
-		} else if maxWaitOnEmpty > 0 {
-			budget = maxWaitOnEmpty
-		}
-		if budget <= 0 {
-			return
-		}
-		extended := time.Now().Add(budget)
+		extended := time.Now().Add(waitCapBudget)
 		if !extended.After(waitDeadline) {
 			return
 		}
@@ -596,7 +582,7 @@ func (e *executor) runAnalyzer(
 		}
 		stopTiebreakerTimer()
 	}()
-	armTimer := func(d time.Time) {
+	armTimer := func(d time.Time, budget time.Duration) {
 		if d.IsZero() {
 			return
 		}
@@ -604,6 +590,7 @@ func (e *executor) runAnalyzer(
 			return
 		}
 		waitDeadline = d
+		waitCapBudget = budget
 		remaining := time.Until(waitDeadline)
 		if remaining < 0 {
 			remaining = 0
@@ -668,12 +655,12 @@ func (e *executor) runAnalyzer(
 		now := time.Now()
 		// First response from an actual upstream attempt arms maxWaitOnEmpty.
 		if maxWaitOnEmpty > 0 && waitDeadline.IsZero() {
-			armTimer(now.Add(maxWaitOnEmpty))
+			armTimer(now.Add(maxWaitOnEmpty), maxWaitOnEmpty)
 		}
 		// A non-empty result arms (or tightens) maxWaitOnResult.
 		if maxWaitOnResult > 0 && resp != nil && resp.Err == nil &&
 			resp.Result != nil && !resp.Result.IsResultEmptyish(ctx) {
-			armTimer(now.Add(maxWaitOnResult))
+			armTimer(now.Add(maxWaitOnResult), maxWaitOnResult)
 		}
 	}
 
@@ -796,7 +783,7 @@ func (e *executor) runAnalyzer(
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
 		if reason, ok := e.shouldShortCircuit(winner, analysis); ok &&
-			(!lazyMode || spawned >= maxToSpawn || reason != "unassailable_lead" || hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
+			(!lazyMode || spawned >= maxToSpawn || (reason != "unassailable_lead" && reason != "consensus_error_threshold") || hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
 			shortCircuited = true
 			shortCircuitReason = reason
 			stopTiebreakerTimer()
@@ -1084,7 +1071,7 @@ func hasStrictLeadOverRemaining(a *consensusAnalysis, maxToSpawn int) bool {
 		return false
 	}
 	best := a.getBestByCount()
-	if best == nil || best.ResponseType != ResponseTypeNonEmpty {
+	if best == nil || (best.ResponseType != ResponseTypeNonEmpty && best.ResponseType != ResponseTypeConsensusError) {
 		return false
 	}
 	secondCount := 0
@@ -1187,17 +1174,31 @@ func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spa
 		e.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
 	canShortCircuitErr := !(acceptMostCommon && (e.config.preferNonEmpty || e.config.preferLargerResponses))
 	if canShortCircuitErr {
-		bestErr := 0
+		var bestErrGroup *responseGroup
 		for _, g := range analysis.getValidGroups() {
-			if g.ResponseType == ResponseTypeConsensusError && g.Count > bestErr {
-				bestErr = g.Count
+			if g.ResponseType == ResponseTypeConsensusError && (bestErrGroup == nil || g.Count > bestErrGroup.Count) {
+				bestErrGroup = g
 			}
 		}
 		// Only let an actual observed consensus-error group reduce the
 		// replacement target; a hypothetical error quorum (bestErr == 0) must
-		// not postpone recovering from an infrastructure failure.
-		if bestErr > 0 {
-			needErr := received + max(threshold-bestErr, 0)
+		// not postpone recovering from an infrastructure failure, and the
+		// error group must also achieve a strict lead over unspawned reserves
+		// so reserves that could outvote it (e.g. E/E/A + A/A) are never skipped.
+		if bestErrGroup != nil && bestErrGroup.Count > 0 {
+			bestErr := bestErrGroup.Count
+			secondOtherForErr := 0
+			for _, g := range analysis.getValidGroups() {
+				if g.Hash == bestErrGroup.Hash {
+					continue
+				}
+				if g.Count > secondOtherForErr {
+					secondOtherForErr = g.Count
+				}
+			}
+			needErrThreshold := received + max(threshold-bestErr, 0)
+			needErrLead := (maxToSpawn+received+secondOtherForErr-bestErr)/2 + 1
+			needErr := max(needErrThreshold, needErrLead)
 			if needErr < need {
 				need = needErr
 			}
