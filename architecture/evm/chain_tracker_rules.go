@@ -136,9 +136,10 @@ const (
 )
 
 // followsCacheHead reports whether the network anchors reads to a cache head
-// (via evm.servedTip.followCacheHead or evm.virtualFilters.followCacheHead),
-// which requires pinning a few blocks behind the view head even on single-vendor
-// or unserved lanes so clamped reads and empty polls resolve pins locally.
+// (via evm.servedTip.followCacheHead or evm.virtualFilters.followCacheHead when
+// a head-aware cache connector is configured), which requires pinning a few
+// blocks behind the view head even on single-vendor or unserved lanes so
+// clamped reads and empty polls resolve pins locally.
 func (t *ChainTracker) followsCacheHead() bool {
 	if t.network == nil {
 		return false
@@ -151,7 +152,9 @@ func (t *ChainTracker) followsCacheHead() bool {
 		return true
 	}
 	if vf := cfg.Evm.VirtualFilters; vf != nil && vf.Enabled && (vf.FollowCacheHead == nil || *vf.FollowCacheHead) {
-		return true
+		if ch, ok := t.network.(interface{ HasCacheHead() bool }); ok && ch.HasCacheHead() {
+			return true
+		}
 	}
 	return false
 }

@@ -59,6 +59,7 @@ type Network struct {
 	// Latest (anchorHead). servedLatest is the Latest those reads took
 	// last, its Clamp's floor.
 	cacheHead    *evm.CacheHead
+	hasCacheHead atomic.Bool
 	servedLatest atomic.Int64
 	// sharedState stores cross-replica shared records (such as virtual EVM
 	// filter cursors). Populated from upstreamsRegistry.SharedStateRegistry().

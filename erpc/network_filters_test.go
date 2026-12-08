@@ -8035,3 +8035,204 @@ func TestVirtualFilters_OuterMethodTimeoutBoundsSyntheticReads(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, int64(base), stAfter.CursorBlock, "timed-out catch-up must not advance cursor")
 }
+
+// TestVirtualFilters_OuterTimeoutShorterThanLeaseCommitsPrefixAcrossPolls
+// verifies that when a network failsafe timeout on eth_getFilterChanges is
+// shorter than the 30s lock lease, slow serial catch-up polls stop at the
+// ctx-deadline-derived softStop and commit their verified prefix across polls
+// instead of timing out repeatedly without advancing the cursor.
+func TestVirtualFilters_OuterTimeoutShorterThanLeaseCommitsPrefixAcrossPolls(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 257, History: 30, Halted: true})
+	t.Cleanup(chain.Close)
+	httpA, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+	httpB, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	var slowLogs atomic.Bool
+	var slowBlocks atomic.Bool
+	hook := func(method string, id json.RawMessage, params []json.RawMessage) ([]byte, bool) {
+		if slowLogs.Load() && method == "eth_getLogs" && len(params) >= 1 {
+			var q map[string]interface{}
+			if json.Unmarshal(params[0], &q) == nil {
+				if _, hasBH := q["blockHash"].(string); hasBH {
+					time.Sleep(130 * time.Millisecond)
+				}
+			}
+		}
+		if slowBlocks.Load() && method == "eth_getBlockByNumber" && len(params) >= 1 {
+			var tag string
+			if json.Unmarshal(params[0], &tag) == nil && strings.HasPrefix(tag, "0x") {
+				time.Sleep(70 * time.Millisecond)
+			}
+		}
+		return nil, false
+	}
+	urlA := vfHTTPProxy(t, httpA.URL(), hook)
+	urlB := vfHTTPProxy(t, httpB.URL(), hook)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Multiplexing = util.BoolPtr(false)
+		nw.Evm.ChainTracker = &common.EvmChainTrackerConfig{
+			ReorgWindow: 2,
+			MaxBackfill: common.Duration(time.Millisecond),
+		}
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+		nw.Failsafe = []*common.NetworkFailsafeConfig{
+			{
+				MatchMethod: "eth_getFilterChanges",
+				Timeout: &common.TimeoutPolicyConfig{
+					Duration: common.NewStaticDuration(300 * time.Millisecond),
+				},
+			},
+			{
+				MatchMethod: "*",
+				Timeout: &common.TimeoutPolicyConfig{
+					Duration: common.NewStaticDuration(5 * time.Second),
+				},
+			},
+		}
+	}, sourceUpstream(httpA.ID, urlA, common.SubscriptionSourceAlways), sourceUpstream(httpB.ID, urlB, common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		cand, gerr := inst.GetNetwork(ctx, "test_ws", "evm:123")
+		if gerr != nil || cand == nil || cand.chainTracker == nil {
+			return false
+		}
+		h, ok := cand.chainTracker.View().Head()
+		if !ok || h.Number != chain.Tip().Number {
+			return false
+		}
+		nw = cand
+		return true
+	}, 15*time.Second, 20*time.Millisecond)
+	t.Cleanup(nw.wait)
+	// Keep the lock lease at the production 30s value so only the 300ms outer
+	// network timeout constrains softStop.
+	nw.filterLockTtlOverride = 30 * time.Second
+
+	prj, err := inst.GetProject("test_ws")
+	require.NoError(t, err)
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := prj.Forward(ctx, "evm:123", r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	// 1. Log filter: 4 unfinalized blocks behind with 130ms per blockHash read
+	//    and 300ms outer timeout must commit a strict prefix on poll 1 and catch
+	//    up across subsequent polls without livelocking on timeout.
+	logBase := chain.Tip().Number
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var logFilterID string
+	require.NoError(t, json.Unmarshal(fRaw, &logFilterID))
+
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 4)
+	require.Eventually(t, func() bool {
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == logBase+4
+	}, 10*time.Second, 20*time.Millisecond)
+
+	slowLogs.Store(true)
+	raw1, err := call("eth_getFilterChanges", []interface{}{logFilterID})
+	require.NoError(t, err, "slow log catch-up under short outer timeout must commit prefix instead of timing out")
+	st1, _, found, err := nw.loadVirtualFilterState(ctx, logFilterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.GreaterOrEqual(t, st1.CursorBlock, int64(logBase+1), "Poll 1 must advance cursor")
+	require.Less(t, st1.CursorBlock, int64(logBase+4), "Poll 1 must stop early before outer 300ms timeout")
+
+	allLogs := vfCountLogs(t, raw1)
+	polls := 1
+	for st1.CursorBlock < int64(logBase+4) && polls < 10 {
+		rawN, perr := call("eth_getFilterChanges", []interface{}{logFilterID})
+		require.NoError(t, perr)
+		allLogs = append(allLogs, vfCountLogs(t, rawN)...)
+		st1, _, found, err = nw.loadVirtualFilterState(ctx, logFilterID, "n/a")
+		require.NoError(t, err)
+		require.True(t, found)
+		polls++
+	}
+	slowLogs.Store(false)
+	assert.Equal(t, int64(logBase+4), st1.CursorBlock, "subsequent polls must finish catching up log filter")
+	assert.GreaterOrEqual(t, polls, 2)
+
+	expectedRaw, err := call("eth_getLogs", []interface{}{map[string]interface{}{
+		"fromBlock": fmt.Sprintf("0x%x", logBase+1),
+		"toBlock":   fmt.Sprintf("0x%x", logBase+4),
+	}})
+	require.NoError(t, err)
+	expectedLogs := vfCountLogs(t, expectedRaw)
+	assert.Len(t, allLogs, len(expectedLogs), "prefix catch-up under short outer timeout must not drop or duplicate logs")
+
+	// 2. Block filter: unpinned heights behind a narrow ReorgWindow=2 with 130ms
+	//    per eth_getBlockByNumber read and 300ms outer timeout must also commit
+	//    prefixes across polls until caught up.
+	blkBase := chain.Tip().Number
+	bfRaw, err := call("eth_newBlockFilter", nil)
+	require.NoError(t, err)
+	var blkFilterID string
+	require.NoError(t, json.Unmarshal(bfRaw, &blkFilterID))
+
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 6)
+	require.Eventually(t, func() bool {
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == blkBase+6
+	}, 10*time.Second, 20*time.Millisecond)
+
+	slowBlocks.Store(true)
+	braw1, err := call("eth_getFilterChanges", []interface{}{blkFilterID})
+	require.NoError(t, err, "slow block catch-up under short outer timeout must commit prefix instead of timing out")
+	bst1, _, found, err := nw.loadVirtualFilterState(ctx, blkFilterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.GreaterOrEqual(t, bst1.CursorBlock, int64(blkBase+1), "block filter Poll 1 must advance cursor")
+	require.Less(t, bst1.CursorBlock, int64(blkBase+6), "block filter Poll 1 must stop early before outer 300ms timeout")
+
+	var deliveredHashes []string
+	require.NoError(t, json.Unmarshal(braw1, &deliveredHashes))
+	blkPolls := 1
+	for bst1.CursorBlock < int64(blkBase+6) && blkPolls < 12 {
+		brawN, perr := call("eth_getFilterChanges", []interface{}{blkFilterID})
+		require.NoError(t, perr)
+		var more []string
+		require.NoError(t, json.Unmarshal(brawN, &more))
+		deliveredHashes = append(deliveredHashes, more...)
+		bst1, _, found, err = nw.loadVirtualFilterState(ctx, blkFilterID, "n/a")
+		require.NoError(t, err)
+		require.True(t, found)
+		blkPolls++
+	}
+	slowBlocks.Store(false)
+	assert.Equal(t, int64(blkBase+6), bst1.CursorBlock, "subsequent polls must finish catching up block filter")
+	assert.GreaterOrEqual(t, blkPolls, 2)
+	assert.Len(t, deliveredHashes, 6, "block filter catch-up must deliver all 6 blocks without drops or duplicates")
+	for i := 0; i < 6; i++ {
+		want := chain.CanonAt(blkBase + uint64(i+1))
+		require.NotNil(t, want)
+		assert.True(t, strings.EqualFold(want.Hash.Hex(), deliveredHashes[i]), "block %d hash mismatch", blkBase+uint64(i+1))
+	}
+}

@@ -384,7 +384,7 @@ func (nr *NetworksRegistry) prepareNetwork(nwCfg *common.NetworkConfig) (*Networ
 	case common.ArchitectureEvm:
 		if nr.evmJsonRpcCache != nil {
 			network.cacheDal = nr.evmJsonRpcCache.WithProjectId(nr.project.Config.Id)
-			network.cacheHead = nr.evmJsonRpcCache.CacheHead(network.networkId, network.EvmBlockTime)
+			network.setCacheHead(nr.evmJsonRpcCache.CacheHead(network.networkId, network.EvmBlockTime))
 		}
 		if network.cacheHead == nil && network.followsCacheHead() {
 			network.logger.Warn().Msg("evm.servedTip.followCacheHead is set, but no realtime cache policy with a TTL on a head-aware connector serves eth_getBlockByNumber(\"latest\") for this network; reads are not anchored")

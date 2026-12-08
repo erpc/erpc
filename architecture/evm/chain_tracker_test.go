@@ -2198,6 +2198,19 @@ func mustParseHeader(t *testing.T, raw json.RawMessage) *chainHeader {
 
 type singleVendorChain struct {
 	*servedChain
+	cfg          *common.NetworkConfig
+	hasCacheHead bool
+}
+
+func (n *singleVendorChain) Config() *common.NetworkConfig {
+	if n.cfg != nil {
+		return n.cfg
+	}
+	return n.servedChain.Config()
+}
+
+func (n *singleVendorChain) HasCacheHead() bool {
+	return n.hasCacheHead
 }
 
 func (n *singleVendorChain) EvmHashVoters(string, time.Duration) HashVoters {
@@ -2308,5 +2321,90 @@ func TestChainTracker_UnservedWalkCap(t *testing.T) {
 			return ok && got == hashes[12]
 		}, 5*time.Second, 5*time.Millisecond, "served lane must still walk ancestor chain")
 		assert.GreaterOrEqual(t, net.fetches.Load()-before, int32(4), "served lane walks blocks 14..11")
+	})
+
+	t.Run("virtual filters without cache head skip single-vendor unserved walks", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{
+			servedChain: newServedChain(t, "evm:unserved-vf-nocache"),
+			cfg: &common.NetworkConfig{
+				Evm: &common.EvmNetworkConfig{
+					VirtualFilters: &common.EvmVirtualFiltersConfig{Enabled: true},
+				},
+			},
+			hasCacheHead: false,
+		}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("d", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("d", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[13], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 13
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "virtual filters without a configured cache head must not trigger single-vendor ancestor walks")
+	})
+
+	t.Run("virtual filters with cache head walk short skips on single-vendor unserved lane", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{
+			servedChain: newServedChain(t, "evm:unserved-vf-cache"),
+			cfg: &common.NetworkConfig{
+				Evm: &common.EvmNetworkConfig{
+					VirtualFilters: &common.EvmVirtualFiltersConfig{Enabled: true},
+				},
+			},
+			hasCacheHead: true,
+		}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("e", 0)
+		raws := make(map[uint64]json.RawMessage)
+		hashes := make(map[uint64]string)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("e", n)
+			raw := testHeader(n, h, parent)
+			hashes[n] = h
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[13], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			got, ok := c.HashAt(11)
+			return ok && got == hashes[11]
+		}, 5*time.Second, 5*time.Millisecond, "virtual filters with a cache head must pin intermediate blocks on short skips")
+		got12, ok12 := c.HashAt(12)
+		require.True(t, ok12)
+		assert.Equal(t, hashes[12], got12)
+		assert.GreaterOrEqual(t, net.fetches.Load()-before, int32(2), "single-vendor lane with cache head walks skipped blocks 12..11")
 	})
 }

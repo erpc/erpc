@@ -282,6 +282,33 @@ func (n *Network) virtualFilterLockTtlDuration() time.Duration {
 	return virtualFilterLockTtl
 }
 
+// computeVirtualFilterSoftStop returns the earliest time at which a multi-block
+// catch-up poll with an already-verified prefix should stop fetching more
+// blocks and commit its prefix, leaving headroom before both the per-filter
+// lock lease expiry and any outer request/failsafe deadline on ctx.
+func computeVirtualFilterSoftStop(ctx context.Context, lockDeadline time.Time, lockTtl time.Duration) time.Time {
+	lockMargin := 3 * time.Second
+	if quarter := lockTtl / 4; quarter < lockMargin {
+		lockMargin = quarter
+	}
+	softStop := lockDeadline.Add(-lockMargin)
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(ctxDeadline)
+		ctxMargin := 3 * time.Second
+		if quarter := rem / 4; quarter < ctxMargin {
+			ctxMargin = quarter
+		}
+		if ctxMargin < 0 {
+			ctxMargin = 0
+		}
+		ctxSoftStop := ctxDeadline.Add(-ctxMargin)
+		if ctxSoftStop.Before(softStop) {
+			softStop = ctxSoftStop
+		}
+	}
+	return softStop
+}
+
 func (n *Network) virtualFilterStore() data.SharedStateRegistry {
 	if n.sharedState != nil {
 		return n.sharedState
@@ -961,14 +988,10 @@ func (n *Network) advanceLogsFilter(
 		return nextBytes, nextHas, maxRespBytes <= 0 || nextBytes <= maxRespBytes
 	}
 
-	// Lease-aware soft stop matching advanceBlocksFilter so slow multi-block
-	// unfinalized catch-up polls commit a verified prefix before lease expiry.
-	lockTtl := n.virtualFilterLockTtlDuration()
-	safetyMargin := 3 * time.Second
-	if quarter := lockTtl / 4; quarter < safetyMargin {
-		safetyMargin = quarter
-	}
-	softStop := lockDeadline.Add(-safetyMargin)
+	// Lease- and deadline-aware soft stop matching advanceBlocksFilter so slow
+	// multi-block catch-up polls commit a verified prefix before either the
+	// lock lease or the outer request/failsafe timeout expires.
+	softStop := computeVirtualFilterSoftStop(ctx, lockDeadline, n.virtualFilterLockTtlDuration())
 
 	var (
 		rawLogs           []byte = []byte("[]")
@@ -1662,12 +1685,29 @@ func (n *Network) resolveConnectedUnfinalizedBlocks(
 					// Boundary between an unpinned preceding real block (even
 					// across confirmed null rounds) and a pinned block b: verify
 					// header b's actual parentHash directly from canonical upstreams.
-					hdrHash, parentHash, hdrResp, herr := n.fetchBlockHeaderByNumber(unfinHdrCtx, req, b)
+					hdrCtx := unfinHdrCtx
+					var hdrCancel context.CancelFunc
+					if !softStop.IsZero() && havePrefix {
+						hdrCtx, hdrCancel = context.WithDeadline(unfinHdrCtx, softStop)
+					}
+					hdrStart := time.Now()
+					hdrHash, parentHash, hdrResp, herr := n.fetchBlockHeaderByNumber(hdrCtx, req, b)
+					hdrDur := time.Since(hdrStart)
+					hdrDeadlineHit := hdrCtx.Err() != nil
+					if hdrCancel != nil {
+						hdrCancel()
+					}
 					if hdrResp != nil {
 						hdrResp.Release()
 					}
 					if herr != nil {
+						if havePrefix && ((hdrDeadlineHit && ctx.Err() == nil) || isVirtualFilterLocalRateLimitError(herr)) {
+							break
+						}
 						return nil, nil, finalizedBoundary, lastResolved, herr
+					}
+					if hdrDur > maxHdrDur {
+						maxHdrDur = hdrDur
 					}
 					if hdrHash == "" || !strings.EqualFold(hdrHash, h) || parentHash == "" || !strings.EqualFold(parentHash, prevBlockHash) {
 						return nil, nil, finalizedBoundary, lastResolved, errVirtualFilterBranchMismatch
@@ -1685,10 +1725,17 @@ func (n *Network) resolveConnectedUnfinalizedBlocks(
 			continue
 		}
 
+		hdrCtx := unfinHdrCtx
+		var hdrCancel context.CancelFunc
+		if !softStop.IsZero() && havePrefix {
+			hdrCtx, hdrCancel = context.WithDeadline(unfinHdrCtx, softStop)
+		}
 		hdrStart := time.Now()
-		h, parentHash, hdrResp, err := n.fetchBlockHeaderByNumber(unfinHdrCtx, req, b)
-		if hdrDur := time.Since(hdrStart); hdrDur > maxHdrDur {
-			maxHdrDur = hdrDur
+		h, parentHash, hdrResp, err := n.fetchBlockHeaderByNumber(hdrCtx, req, b)
+		hdrDur := time.Since(hdrStart)
+		hdrDeadlineHit := hdrCtx.Err() != nil
+		if hdrCancel != nil {
+			hdrCancel()
 		}
 		if hdrResp != nil {
 			hdrResp.Release()
@@ -1704,10 +1751,13 @@ func (n *Network) resolveConnectedUnfinalizedBlocks(
 				}
 				continue
 			}
-			if havePrefix && isVirtualFilterLocalRateLimitError(err) {
+			if havePrefix && ((hdrDeadlineHit && ctx.Err() == nil) || isVirtualFilterLocalRateLimitError(err)) {
 				break
 			}
 			return nil, nil, finalizedBoundary, lastResolved, err
+		}
+		if hdrDur > maxHdrDur {
+			maxHdrDur = hdrDur
 		}
 		if h == "" {
 			break
@@ -1833,23 +1883,30 @@ func (n *Network) advanceBlocksFilter(
 		}
 	}
 
-	// Stop fetching early if we already made forward progress and the lock lease
-	// is nearing expiry, so we commit cleanly under a valid fence and let the
-	// next poll continue from lastDelivered + 1.
-	lockTtl := n.virtualFilterLockTtlDuration()
-	safetyMargin := 3 * time.Second
-	if quarter := lockTtl / 4; quarter < safetyMargin {
-		safetyMargin = quarter
-	}
-	softStop := lockDeadline.Add(-safetyMargin)
+	// Stop fetching early if we already made forward progress and either the
+	// lock lease or outer request/failsafe deadline is nearing expiry, so we
+	// commit cleanly under a valid fence and let the next poll continue from
+	// lastDelivered + 1.
+	softStop := computeVirtualFilterSoftStop(ctx, lockDeadline, n.virtualFilterLockTtlDuration())
 
 	unfinHdrCtx := withVirtualFilterReadScope(ctx, vfReadScope{
 		useUpstream:   vfEffectiveSelector(ctx, req),
 		skipCacheRead: true,
 	})
+	var maxHdrDur time.Duration
 	for b := fromBlock; b <= endBlock; b++ {
-		if b > fromBlock && lastDelivered >= fromBlock && time.Now().After(softStop) {
-			break
+		havePrefix := lastDelivered >= fromBlock
+		if havePrefix {
+			rem := time.Until(softStop)
+			needed := maxHdrDur
+			if snapPin(b) == "" {
+				// Leave room for the post-read canonicalBlockHash check on an
+				// unpinned tail block as well as this iteration's header fetch.
+				needed += maxHdrDur
+			}
+			if rem <= 0 || (needed > 0 && rem < needed) {
+				break
+			}
 		}
 		if h := snapPin(b); h != "" {
 			if prevBlockValid && prevBlockNum < b && prevBlockHash != "" {
@@ -1864,13 +1921,30 @@ func (n *Network) advanceBlocksFilter(
 					// the pinned block's actual header parentHash matches
 					// prevBlockHash so an old-branch header can never stitch to
 					// a canonical pin.
-					hdrHash, parentHash, hdrResp, herr := n.fetchBlockHeaderByNumber(unfinHdrCtx, req, b)
+					hdrCtx := unfinHdrCtx
+					var hdrCancel context.CancelFunc
+					if havePrefix {
+						hdrCtx, hdrCancel = context.WithDeadline(unfinHdrCtx, softStop)
+					}
+					hdrStart := time.Now()
+					hdrHash, parentHash, hdrResp, herr := n.fetchBlockHeaderByNumber(hdrCtx, req, b)
+					hdrDur := time.Since(hdrStart)
+					hdrDeadlineHit := hdrCtx.Err() != nil
+					if hdrCancel != nil {
+						hdrCancel()
+					}
 					if hdrResp != nil {
 						hdrResp.Release()
 					}
 					if herr != nil {
+						if havePrefix && ((hdrDeadlineHit && ctx.Err() == nil) || isVirtualFilterLocalRateLimitError(herr)) {
+							break
+						}
 						n.countVirtualFilter(method, vfOutcomeError)
 						return nil, herr
+					}
+					if hdrDur > maxHdrDur {
+						maxHdrDur = hdrDur
 					}
 					if hdrHash == "" || !strings.EqualFold(hdrHash, h) || parentHash == "" || !strings.EqualFold(parentHash, prevBlockHash) {
 						n.countVirtualFilter(method, vfOutcomeError)
@@ -1896,8 +1970,22 @@ func (n *Network) advanceBlocksFilter(
 		// Always bypass cache for unpinned eth_getBlockByNumber reads so
 		// pre-finality unfinalized cache policies or lagging replicas cannot
 		// serve stale old-branch headers for finalized or unfinalized heights.
-		h, parentHash, subResp, err := n.fetchBlockHeaderByNumber(unfinHdrCtx, req, b)
+		hdrCtx := unfinHdrCtx
+		var hdrCancel context.CancelFunc
+		if havePrefix {
+			hdrCtx, hdrCancel = context.WithDeadline(unfinHdrCtx, softStop)
+		}
+		hdrStart := time.Now()
+		h, parentHash, subResp, err := n.fetchBlockHeaderByNumber(hdrCtx, req, b)
+		hdrDur := time.Since(hdrStart)
+		hdrDeadlineHit := hdrCtx.Err() != nil
+		if hdrCancel != nil {
+			hdrCancel()
+		}
 		if err != nil {
+			if subResp != nil {
+				subResp.Release()
+			}
 			if isConfirmedPermanentBlockGap(err) {
 				// Confirmed permanent chain gap (e.g. Filecoin null round): advance
 				// scanned cursor while preserving prevBlockNum/prevBlockHash so the
@@ -1908,7 +1996,7 @@ func (n *Network) advanceBlocksFilter(
 				}
 				continue
 			}
-			if lastDelivered >= fromBlock && isVirtualFilterLocalRateLimitError(err) {
+			if havePrefix && ((hdrDeadlineHit && ctx.Err() == nil) || isVirtualFilterLocalRateLimitError(err)) {
 				break
 			}
 			if lastSubResp != nil {
@@ -1918,6 +2006,9 @@ func (n *Network) advanceBlocksFilter(
 			// Never advance cursor on transient fetch failure.
 			n.countVirtualFilter(method, vfOutcomeError)
 			return nil, err
+		}
+		if hdrDur > maxHdrDur {
+			maxHdrDur = hdrDur
 		}
 		if subResp != nil {
 			if !subResp.FromCache() {
