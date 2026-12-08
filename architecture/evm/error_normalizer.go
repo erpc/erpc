@@ -1539,6 +1539,7 @@ func isValidFilterWithCompatTag(m map[string]interface{}) bool {
 
 // isCompatSelectorParam classifies a single JSON-RPC parameter value as a
 // compatibility-sensitive block selector: a valid EIP-1898 object selector,
+// a bare 32-byte block-hash string (accepted by Geth BlockNumberOrHash),
 // a "finalized"/"safe"/"pending" block tag, or a filter object carrying valid
 // compatibility-sensitive fromBlock/toBlock tags.
 func isCompatSelectorParam(v interface{}) (isObjectSelector bool, isCompatTag bool) {
@@ -1551,7 +1552,7 @@ func isCompatSelectorParam(v interface{}) (isObjectSelector bool, isCompatTag bo
 			return false, true
 		}
 	case string:
-		if isCompatBlockTag(x) {
+		if isCompatBlockTag(x) || (len(x) == 66 && isValidHexString(x)) {
 			return false, true
 		}
 	}
@@ -1628,6 +1629,7 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 		strings.Contains(ml, "unsupported block") ||
 		strings.Contains(ml, "block tag") ||
 		strings.Contains(ml, "blocknumber") ||
+		strings.Contains(ml, "hex number > 64 bits") ||
 		strings.Contains(ml, "finalized") ||
 		strings.Contains(ml, "safe") ||
 		strings.Contains(ml, "pending")) {

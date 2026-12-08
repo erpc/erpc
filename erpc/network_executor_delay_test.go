@@ -246,13 +246,16 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 
 // End-to-end dispatch verification for PR #1677:
 // 1. Malformed -32602 "invalid argument" (including when an unrelated selector
-//    is "safe") and "too many arguments" stop upstream retry, network retry,
-//    failover sweep, and hedging at a single upstream call.
-// 2. Generic unrecognized -32602 still stops the single-pass sweep when network
-//    retry and hedge are disabled (does not fan out to every upstream).
-// 3. Provider-specific EIP-1898 object-selector rejections (both Go unmarshal
-//    wording and older Geth "hex string without 0x prefix") fail over
-//    immediately to a compatible upstream even with no network retry policy.
+//    is "safe") stops upstream retry, network retry, failover sweep, and hedging
+//    at a single upstream call.
+// 2. Specific "invalid params" and generic unrecognized -32602 do not sweep
+//    remaining upstreams when network retry and hedge are disabled, while arity
+//    rejections ("too many arguments", "missing value for required argument")
+//    stay on the generic -32602 retryable path for mixed-signature fleets.
+// 3. Provider-specific block-selector compatibility rejections (EIP-1898 object
+//    selectors, bare 32-byte block hashes, nested eth_getLogs block tags, and
+//    non-allowlisted methods like debug_storageRangeAt) fail over immediately
+//    to a compatible upstream even with no network retry policy.
 func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 	t.Run("malformed invalid argument stops upstream retry, network retry, and hedge even with safe tag", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -582,5 +585,51 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		assert.Contains(t, jrr.GetResultString(), `"storage"`)
 		assert.Equal(t, int64(1), v112Calls.Load())
 		assert.Equal(t, int64(1), v113Calls.Load())
+	})
+
+	t.Run("eth_getBalance with bare 32-byte block-hash selector fails over from legacy number-only Geth", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var legacyCalls, modernCalls atomic.Int64
+		legacySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getBalance" {
+				legacyCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 1: hex number > 64 bits"}
+			}
+			return "0x0", nil
+		})
+		modernSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getBalance" {
+				modernCalls.Add(1)
+				return "0x7b", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-legacy-geth", Type: common.UpstreamTypeEvm, Endpoint: legacySrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-modern-geth", Type: common.UpstreamTypeEvm, Endpoint: modernSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1111111111111111111111111111111111111111111111111111111111111111"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "bare 32-byte block-hash selector must fail over from number-only legacy node")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x7b"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), legacyCalls.Load())
+		assert.Equal(t, int64(1), modernCalls.Load())
 	})
 }

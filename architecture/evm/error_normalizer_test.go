@@ -1156,6 +1156,13 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: true,
 		},
 		{
+			name:          "-32602 bare 32-byte block-hash selector rejected by legacy number-only Geth stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1111111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number > 64 bits",
+			wantRetryable: true,
+		},
+		{
 			name:          "-32602 debug_storageRangeAt EIP-1898 object selector rejected by Geth v1.12 stays retryable",
 			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"},0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
 			code:          -32602,
