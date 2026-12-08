@@ -69,7 +69,7 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 			if m != "eth_getTransactionByHash" {
 				return false
 			}
-			if r.AgentName() != "compose-bundler-hub" || r.UserId() != "project_sendraw" {
+			if r.AgentName() != common.AgentNameIntegrity || r.User() != nil {
 				return false
 			}
 			// Strengthen the matcher: the probe must carry the expected tx hash

@@ -183,7 +183,6 @@ func NewGrpcConnector(
 					probeCtx, cancel := context.WithTimeout(tctx, 5*time.Second)
 					defer cancel()
 					nrq := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest("eth_chainId", nil))
-					nrq.SetAgentName(common.AgentNameProbe)
 					resp, rerr := cli.SendRequest(probeCtx, nrq)
 					if rerr != nil {
 						gc.logger.Warn().Err(rerr).Str("server", serverURL).Msg("chainId probe failed")

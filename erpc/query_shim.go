@@ -925,7 +925,9 @@ func (qe *EvmQueryExecutor) forwardOnce(ctx context.Context, pg *shimPageState, 
 	req.SetNetwork(qe.network)
 	if qe.parent != nil {
 		req.SetParentRequestId(qe.parent.ID())
-		req.CopyHttpContextFrom(qe.parent)
+		if agentName := qe.parent.AgentName(); agentName != "" && agentName != "unknown" {
+			req.SetAgentName(agentName)
+		}
 	}
 	req.ApplyDirectiveDefaults(qe.network.Config().DirectiveDefaults)
 	if pin != "" || pg.skipCache {
