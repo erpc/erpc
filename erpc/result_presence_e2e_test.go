@@ -2508,11 +2508,16 @@ func TestResultPresence_CacheEmptyOnlyRejectsPreExistingScalarZero(t *testing.T)
 		)
 		require.NoError(t, evmCache.Set(ctx, req, resp))
 
-		// Confirm entry exists under Allow, then enforce Empty=Only on read.
-		hitAllow, err := evmCache.Get(ctx, req)
-		require.NoError(t, err)
-		require.NotNil(t, hitAllow)
-		hitAllow.Release()
+		// Ristretto queues writes asynchronously; wait for visibility under Allow
+		// before switching to Empty=Only so the Only guard is always exercised.
+		require.Eventually(t, func() bool {
+			hitAllow, gerr := evmCache.Get(ctx, req)
+			if gerr != nil || hitAllow == nil {
+				return false
+			}
+			hitAllow.Release()
+			return true
+		}, 2*time.Second, 5*time.Millisecond, "seeded EVM scalar zero must become visible under Allow")
 
 		evmCache.SetPolicies([]*data.CachePolicy{onlyPolicy})
 		hitOnly, err := evmCache.Get(ctx, req)
@@ -2546,14 +2551,168 @@ func TestResultPresence_CacheEmptyOnlyRejectsPreExistingScalarZero(t *testing.T)
 		)
 		require.NoError(t, svmCache.Set(ctx, req, resp))
 
-		hitAllow, err := svmCache.Get(ctx, req)
-		require.NoError(t, err)
-		require.NotNil(t, hitAllow)
-		hitAllow.Release()
+		require.Eventually(t, func() bool {
+			hitAllow, gerr := svmCache.Get(ctx, req)
+			if gerr != nil || hitAllow == nil {
+				return false
+			}
+			hitAllow.Release()
+			return true
+		}, 2*time.Second, 5*time.Millisecond, "seeded SVM scalar zero must become visible under Allow")
 
 		svmCache.SetPolicies([]*data.CachePolicy{onlyPolicy})
 		hitOnly, err := svmCache.Get(ctx, req)
 		require.NoError(t, err)
 		assert.Nil(t, hitOnly, "SVM empty: only must reject a pre-existing scalar zero 0 on read")
 	})
+}
+
+// TestResultPresence_RangeNullNormalizationDoesNotBlockOnSlowCacheWrite verifies
+// that PreparedProject.Forward normalizing a final eth_getLogs JSON null to []
+// does NOT wait synchronously on a slow background cache-set goroutine holding
+// the original response via pendingOps.
+func TestResultPresence_RangeNullNormalizationDoesNotBlockOnSlowCacheWrite(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+	cacheCfg := &common.CacheConfig{
+		Connectors: []*common.ConnectorConfig{{
+			Id:     "slow-mock",
+			Driver: "mock",
+			Mock: &common.MockConnectorConfig{
+				MemoryConnectorConfig: common.MemoryConnectorConfig{
+					MaxItems: 10_000, MaxTotalSize: "10MB",
+				},
+				SetDelay: 2 * time.Second,
+			},
+		}},
+		Policies: []*common.CachePolicyConfig{{
+			Network:   "*",
+			Method:    "*",
+			Finality:  common.DataFinalityStateFinalized,
+			Empty:     common.CacheEmptyBehaviorAllow,
+			TTL:       common.FixedDuration(5 * time.Minute),
+			Connector: "slow-mock",
+		}},
+	}
+	require.NoError(t, cacheCfg.SetDefaults())
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "range_null_async_cache",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{{
+			Id:       "rpc1",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: "http://rpc1.localhost",
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             123,
+				StatePollerInterval: common.Duration(200 * time.Millisecond),
+				StatePollerDebounce: common.Duration(50 * time.Millisecond),
+			},
+		}},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("range_null_async_cache")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+
+	slowCache, err := evm.NewEvmJsonRpcCache(ctx, &log.Logger, cacheCfg)
+	require.NoError(t, err)
+	nw.cacheDal = slowCache.WithProjectId("range_null_async_cache")
+
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+		require.Eventually(t, func() bool {
+			return u.EvmStatePoller().FinalizedBlock() > 0x10
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x10","toBlock":"0x10"}]}`))
+	start := time.Now()
+	resp, err := prj.Forward(ctx, util.EvmNetworkId(123), req)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Less(t, elapsed, 800*time.Millisecond, "null -> [] range normalization must not block on slow 2s background cache write")
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Equal(t, "[]", string(jrr.GetResultBytes()))
+}
+
+// TestResultPresence_ShadowPrimaryInfraErrorVsRevertNotMismatch verifies that
+// when the primary fails with a non-revert infrastructure error (e.g. HTTP 503)
+// and the shadow returns an execution revert, shadow telemetry records the
+// error -> error presence transition WITHOUT counting a result-vs-revert mismatch.
+func TestResultPresence_ShadowPrimaryInfraErrorVsRevertNotMismatch(t *testing.T) {
+	const shadowId = "shadow-infra-vs-revert"
+	f := newShadowCmpFixture(t, "shadow_infra_vs_revert", nil, &common.UpstreamConfig{
+		Id:       shadowId,
+		Endpoint: "http://rpc2.localhost",
+	})
+
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"eth_call"`) }).
+		Reply(503).
+		BodyString("primary unavailable")
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"eth_call"`) }).
+		Reply(200).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error":   map[string]interface{}{"code": 3, "message": "execution reverted"},
+		})
+
+	beforeOut := shadowCmpOutcomes(shadowId, "eth_call")
+	transErrErr := map[string]string{
+		"upstream":         shadowId,
+		"category":         "eth_call",
+		"primary_presence": "error",
+		"shadow_presence":  "error",
+	}
+	beforeTrans := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrErr)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x10"]}`))
+	_, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), req)
+	require.Error(t, err)
+
+	require.Eventually(t, func() bool {
+		return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrErr)-beforeTrans >= 1.0
+	}, 2*time.Second, 10*time.Millisecond, "primary 503 vs shadow revert must record error -> error transition")
+
+	afterOut := shadowCmpOutcomes(shadowId, "eth_call")
+	assert.Equal(t, beforeOut.mismatch, afterOut.mismatch, "primary 503 vs shadow revert must NOT increment result-vs-revert mismatch counter")
+	assert.Equal(t, beforeOut.identical, afterOut.identical, "primary 503 vs shadow revert must NOT increment identical counter")
 }

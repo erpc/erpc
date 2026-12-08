@@ -55,6 +55,8 @@ func normalizeEmptyArrayResponse(
 	nnr.SetHedges(rs.Hedges())
 	nnr.SetUpstream(u)
 	rq.SetLastValidResponse(ctx, nnr)
-	rs.Release()
+	// Release asynchronously so a pending background cache write holding rs
+	// via pendingOps cannot block the client response path.
+	go rs.Release()
 	return nnr, nil
 }

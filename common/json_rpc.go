@@ -796,6 +796,26 @@ func (r *JsonRpcResponse) Clone() (*JsonRpcResponse, error) {
 	return clone, nil
 }
 
+// IsArrayResult reports whether r carries a JSON array result (either raw bytes
+// whose trimmed form starts with '[' and ends with ']', including empty "[]",
+// or a resultWriter). Unlike HasNonEmptyArrayResult, this accepts "[]" while
+// still rejecting malformed non-array values such as `"0x"`, `123`, or `{}`.
+func (r *JsonRpcResponse) IsArrayResult() bool {
+	if r == nil {
+		return false
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	if len(r.result) > 0 {
+		trimmed := trimASCIIWhitespace(r.result)
+		return len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']'
+	}
+
+	return r.resultWriter != nil
+}
+
 // HasNonEmptyArrayResult reports whether r carries a non-empty JSON array
 // result (either raw bytes whose trimmed form is "[...]" with non-whitespace
 // elements, or a non-empty resultWriter). Unlike ResultPresence, this strictly

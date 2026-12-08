@@ -258,6 +258,22 @@ func (p *PreparedProject) executeShadowRequests(
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
 						Msg("shadow and primary both reached an execution verdict")
+				} else if resp == nil {
+					// Primary failed with a non-revert error (e.g. 503/timeout) while
+					// shadow reached an execution revert: neither side produced a
+					// result (error -> error already recorded above), so do not score
+					// this as a result-versus-revert mismatch.
+					p.Logger.Debug().
+						Err(errForward).
+						AnErr("primaryErr", primaryErr).
+						Str("component", "shadowTraffic").
+						Str("networkId", network.Id()).
+						Str("upstreamId", ups.Id()).
+						Str("method", method).
+						Str("primaryPresence", primaryPresence).
+						Str("shadowPresence", common.ShadowPresenceError).
+						Object("request", shadowReq).
+						Msg("shadow reverted while primary failed with non-execution error")
 				} else {
 					telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 						p.Config.Id,

@@ -1179,6 +1179,43 @@ func TestExecuteGetLogsSubRequests_DeterministicOrder(t *testing.T) {
 	mockUpstream.AssertExpectations(t)
 }
 
+// TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit verifies that
+// when one split child returns a malformed non-array value (e.g. `"0x"`) next
+// to a valid log array, executeGetLogsSubRequests fails the split instead of
+// dropping the malformed child and returning a partial range as complete.
+func TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit(t *testing.T) {
+	mockNetwork := new(mockNetwork)
+	mockNetwork.On("Config").Return(&common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}}).Maybe()
+	mockNetwork.On("ProjectId").Return("test")
+	mockNetwork.On("Label").Return("evm:1").Maybe()
+	mockNetwork.On("Forward", mock.Anything, mock.Anything).Return(
+		func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			jreq, _ := r.JsonRpcRequest()
+			filter := jreq.Params[0].(map[string]interface{})
+			if filter["fromBlock"].(string) == "0x1" {
+				return common.NewNormalizedResponse().WithJsonRpcResponse(
+					common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil),
+				), nil
+			}
+			return common.NewNormalizedResponse().WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x"`), nil),
+			), nil
+		},
+		nil,
+	).Times(2)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}],"id":1}`))
+	subs := []ethGetLogsSubRequest{
+		{fromBlock: 0x1, toBlock: 0x1},
+		{fromBlock: 0x2, toBlock: 0x2},
+	}
+	res, _, err := executeGetLogsSubRequests(context.Background(), mockNetwork, req, subs, "", "")
+	require.Error(t, err, "malformed non-array split child must fail the split rather than returning a partial range")
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "non-array")
+	mockNetwork.AssertExpectations(t)
+}
+
 func TestExecuteGetLogsSubRequests_WithNestedSplits(t *testing.T) {
 	// Setup mocks
 	mockNetwork := new(mockNetwork)

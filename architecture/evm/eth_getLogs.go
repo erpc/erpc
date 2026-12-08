@@ -620,7 +620,7 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 		return rs, re
 	}
 	if rs != nil {
-		rs.Release()
+		go rs.Release()
 	}
 	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetSource(common.SourceSplit), nil
 }
@@ -991,6 +991,24 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 					r.AgentName(),
 				).Inc()
 				errs = append(errs, jrr.Error)
+				mu.Unlock()
+				rs.Release()
+				return
+			}
+
+			// Validate array shape before counting this split child as successful:
+			// intentional range null compatibility is handled separately, while a
+			// malformed non-array result (e.g. `"0x"`, `123`, `{}`) must fail the
+			// split instead of being silently dropped to serve a partial range.
+			if !jrr.IsArrayResult() && jrr.ResultPresence("eth_getLogs") != common.ResultAbsent {
+				mu.Lock()
+				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
+					n.ProjectId(),
+					n.Label(),
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+				errs = append(errs, fmt.Errorf("unexpected non-array eth_getLogs split result: %s", jrr.GetResultString()))
 				mu.Unlock()
 				rs.Release()
 				return
