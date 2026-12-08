@@ -295,36 +295,78 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 		assert.Less(t, elapsed, w, "finalized quorum must publish within W rather than waiting for 1s slow primary (elapsed=%s)", elapsed)
 	})
 
-	t.Run("early due step with responsive voters below step does not wake deprioritized backups", func(t *testing.T) {
+	t.Run("responsive stale primaries on a due quorum-2 step probe ready backups and publish step", func(t *testing.T) {
 		const step = int64(500)
 		past := time.Now().Add(-time.Second)
 
-		var p1Polls, p2Polls, backupPolls atomic.Int32
-		p1 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
-			p1Polls.Add(1)
+		var stale1Polls, stale2Polls, ready1Polls, ready2Polls atomic.Int32
+		stale1 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			stale1Polls.Add(1)
 			return true
 		})
-		p2 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
-			p2Polls.Add(1)
+		stale2 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			stale2Polls.Add(1)
 			return true
 		})
-		backup := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
-			backupPolls.Add(1)
+		ready1 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			ready1Polls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
+		ready2 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			ready2Polls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
 			return true
 		})
 
-		u1 := common.NewFakeUpstream("voter-primary-1", common.WithEvmStatePoller(p1))
-		u2 := common.NewFakeUpstream("voter-primary-2", common.WithEvmStatePoller(p2))
-		u3 := common.NewFakeUpstream("voter-backup", common.WithEvmStatePoller(backup))
+		u1 := common.NewFakeUpstream("voter-stale-1", common.WithEvmStatePoller(stale1))
+		u2 := common.NewFakeUpstream("voter-stale-2", common.WithEvmStatePoller(stale2))
+		u3 := common.NewFakeUpstream("voter-ready-1", common.WithEvmStatePoller(ready1))
+		u4 := common.NewFakeUpstream("voter-ready-2", common.WithEvmStatePoller(ready2))
 
-		nw := newStepNetwork(t, []common.Upstream{u1, u2, u3}, []string{"voter-primary-1", "voter-primary-2", "voter-backup"}, step-1)
+		nw := newStepNetwork(t, []common.Upstream{u1, u2, u3, u4}, []string{"voter-stale-1", "voter-stale-2", "voter-ready-1", "voter-ready-2"}, step-1)
 		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
-		require.Equal(t, 3, s.count())
+		require.Equal(t, 4, s.count())
 
 		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-		assert.Equal(t, int32(1), p1Polls.Load())
-		assert.Equal(t, int32(1), p2Polls.Load())
-		assert.Equal(t, int32(0), backupPolls.Load(), "early due step where no voter reached step must not wake deprioritized backup")
+		assert.Equal(t, int32(1), stale1Polls.Load())
+		assert.Equal(t, int32(1), stale2Polls.Load())
+		assert.Equal(t, int32(1), ready1Polls.Load(), "bounded backup probe must check ready backup after stale primaries")
+		assert.Equal(t, int32(1), ready2Polls.Load(), "bounded backup probe must confirm quorum on second ready backup")
+		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish finalized step confirmed by ready backups")
+	})
+
+	t.Run("early due step with all voters below step bounds backup probing to one lacks wave", func(t *testing.T) {
+		const step = int64(500)
+		past := time.Now().Add(-time.Second)
+
+		var polls [6]atomic.Int32
+		ups := make([]common.Upstream, 6)
+		order := make([]string, 6)
+		for i := range ups {
+			idx := i
+			id := "voter-" + string(rune('a'+i))
+			order[i] = id
+			p := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+				polls[idx].Add(1)
+				return true
+			})
+			ups[i] = common.NewFakeUpstream(id, common.WithEvmStatePoller(p))
+		}
+
+		nw := newStepNetwork(t, ups, order, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 6, s.count())
+
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
+		assert.Equal(t, int32(1), polls[0].Load())
+		assert.Equal(t, int32(1), polls[1].Load())
+		assert.Equal(t, int32(1), polls[2].Load(), "bounded backup wave probes first lacks backups")
+		assert.Equal(t, int32(1), polls[3].Load(), "bounded backup wave probes second lacks backup")
+		assert.Equal(t, int32(0), polls[4].Load(), "voters beyond the bounded backup wave must stay unpolled on an early due step")
+		assert.Equal(t, int32(0), polls[5].Load(), "voters beyond the bounded backup wave must stay unpolled on an early due step")
 		assert.Equal(t, step-1, nw.servedTipAll.published().Finalized)
 	})
 }

@@ -1127,25 +1127,31 @@ func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel str
 // depth is its own, and a replica may trail the nodes. A due step (step >
 // 0, dueFinalizedStep) polls as many of the voters below it as Finalized,
 // the q-th highest vote, lacks to reach it, in selection order, at once:
-// one round trip when preferred voters are responsive. If a slow voter
-// stays in flight past a bounded hedge delay (min(W/4, 500ms)) while the
-// step still lacks confirmations, overflow slots hedge to the remaining
-// eligible voters in selection order and cancel the straggler waiter as
-// soon as quorum confirms, so a slow policy-first poller cannot stall
-// finalized publication past W. Otherwise each refresh polls slots voters,
-// those whose finalized reports are oldest (ties in selection order), at
-// their poll cadence: successive refreshes walk the voters. A voter
-// finalized above every one reported before, by any poll, starts a step:
-// for W after, as many of the voters still below it as Finalized lacks to
-// reach it poll once since the step began, in selection order (with the
-// same bounded hedge), at once on the refresh that saw it too, so
-// Finalized follows within a round trip while respecting the selection
-// policy; a voter that has not reached the step leaves the next one to the
-// next refresh unless the step is already confirmed live. Every voter with
-// no finalized number yet polls at its cadence, so a cold instance gets
-// its first ballot, or gives a tagless voter's tag up, as soon as it would
-// with every voter polled. Each poller joins a poll in flight, and has
-// none once its finalized tag is given up.
+// one round trip when preferred voters are responsive and hold the step.
+// If a slow voter stays in flight past a bounded hedge delay (min(W/4,
+// 500ms)) while the step still lacks confirmations, overflow slots hedge
+// to the remaining eligible voters in selection order and cancel the
+// straggler waiter as soon as quorum confirms. If the initial due-step
+// wave finishes short with zero confirmations (for example, responsive
+// preferred voters with deeper finality lag than ready backups), a single
+// bounded backup wave of at most lacks voters probes the next eligible
+// voters (and once any voter confirms the step, remaining slots finish
+// quorum), so neither slow nor stale policy-first pollers can stall
+// finalized publication past W without waking an entire large pool on an
+// early due step. Otherwise each refresh polls slots voters, those whose
+// finalized reports are oldest (ties in selection order), at their poll
+// cadence: successive refreshes walk the voters. A voter finalized above
+// every one reported before, by any poll, starts a step: for W after, as
+// many of the voters still below it as Finalized lacks to reach it poll
+// once since the step began, in selection order (with the same bounded
+// hedge), at once on the refresh that saw it too, so Finalized follows
+// within a round trip while respecting the selection policy; a voter that
+// has not reached the step leaves the next one to the next refresh unless
+// the step is already confirmed live. Every voter with no finalized number
+// yet polls at its cadence, so a cold instance gets its first ballot, or
+// gives a tagless voter's tag up, as soon as it would with every voter
+// polled. Each poller joins a poll in flight, and has none once its
+// finalized tag is given up.
 func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q common.ServedTipQuorum, w time.Duration, slots int, step int64) {
 	ctx, cancel := context.WithTimeout(ctx, w)
 	defer cancel()
@@ -1223,9 +1229,18 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 			timer := time.NewTimer(hedgeDelay)
 			defer timer.Stop()
 
-			for confirmed < lacks && (inFlight > 0 || (nextIdx < len(below) && (alreadyAtTop > 0 || confirmed > 0))) {
+			backupBudget := 0
+			if step > 0 {
+				backupBudget = lacks
+			}
+			for confirmed < lacks && (inFlight > 0 || (nextIdx < len(below) && (alreadyAtTop > 0 || confirmed > 0 || backupBudget > 0))) {
 				if inFlight == 0 {
-					launch(min(lacks-confirmed, len(below)-nextIdx))
+					count := min(lacks-confirmed, len(below)-nextIdx)
+					if alreadyAtTop == 0 && confirmed == 0 {
+						count = min(count, backupBudget)
+						backupBudget -= count
+					}
+					launch(count)
 					if inFlight == 0 {
 						break
 					}
