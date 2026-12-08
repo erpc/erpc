@@ -1,4 +1,6 @@
-<!-- What changes and why. Keep it short — the diff already shows the how. -->
+<!-- What changes and why in eRPC terms only. Keep it short — the diff already shows the how.
+     Public repo reminder: do not reference private repositories, private PRs/issues, tracker IDs,
+     internal chat/workspace URLs, operator-specific product/service/cluster names, or private metrics/benchmarks. -->
 
 ## Verification
 
