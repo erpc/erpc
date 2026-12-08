@@ -199,6 +199,42 @@ func TestRunHedged_HedgeAttemptIndexDistinguishesPrimaryFromHedges(t *testing.T)
 	assert.GreaterOrEqual(t, seenHedge.Load(), int32(1))
 }
 
+func TestRunHedged_NestedPrimaryResetsHedgeAttemptIndex(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, WithHedgeAttemptIndex(nil, 1))
+	assert.Equal(t, 0, HedgeAttemptIndex(nil))
+
+	parentCtx := WithHedgeAttemptIndex(context.Background(), 2)
+	assert.Equal(t, 2, HedgeAttemptIndex(parentCtx))
+
+	var seenPrimary, seenHedge1 atomic.Int32
+	r, err := RunHedged[[]byte](
+		parentCtx,
+		1,
+		func(int) time.Duration { return 0 },
+		func(ctx context.Context) ([]byte, error) {
+			switch HedgeAttemptIndex(ctx) {
+			case 0:
+				seenPrimary.Add(1)
+				return nil, errors.New("inner primary failed")
+			case 1:
+				seenHedge1.Add(1)
+				return []byte("inner-hedge"), nil
+			default:
+				t.Errorf("unexpected inherited hedge index %d", HedgeAttemptIndex(ctx))
+				return nil, errors.New("inherited")
+			}
+		},
+		func(r []byte, err error) bool { return err == nil && r != nil },
+		nil,
+		HedgeHooks{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("inner-hedge"), r)
+	assert.Equal(t, int32(1), seenPrimary.Load(), "inner primary must reset inherited hedge index to 0")
+	assert.Equal(t, int32(1), seenHedge1.Load(), "inner hedge must observe index 1")
+}
+
 func TestRunHedged_StopWhenIdleExitsImmediatelyWithoutCancellingInFlightHedge(t *testing.T) {
 	t.Parallel()
 

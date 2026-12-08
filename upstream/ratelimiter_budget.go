@@ -2,9 +2,11 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb_struct "github.com/envoyproxy/go-control-plane/envoy/extensions/common/ratelimit/v3"
@@ -489,6 +491,50 @@ func (b *RateLimiterBudget) doLimit(
 	}
 
 	start := time.Now()
+	if ctxCache, ok := cache.(contextRateLimitCache); ok {
+		var released atomic.Bool
+		release := func() {
+			if released.CompareAndSwap(false, true) {
+				if b.inflightGauge != nil {
+					b.inflightGauge.Dec()
+				}
+				if b.admission != nil {
+					<-b.admission
+				}
+			}
+		}
+
+		callCtx, cancel := context.WithTimeout(ctx, b.maxTimeout)
+		defer cancel()
+
+		statuses, err := ctxCache.DoLimitContext(callCtx, rlReq, limits, release)
+		dur := time.Since(start).Seconds()
+		if err != nil {
+			if b.durationFailopen != nil {
+				b.durationFailopen.Observe(dur)
+			}
+			switch {
+			case errors.Is(err, errRateLimiterAdmissionFull):
+				if b.admissionShedded != nil {
+					b.admissionShedded.Inc()
+				}
+				return nil, admissionFull
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				return nil, limitTimeout
+			default:
+				return nil, storeError
+			}
+		}
+		if overLimitIndex(statuses) >= 0 {
+			if b.durationOverlimit != nil {
+				b.durationOverlimit.Observe(dur)
+			}
+		} else if b.durationOK != nil {
+			b.durationOK.Observe(dur)
+		}
+		return statuses, ""
+	}
+
 	resultCh := make(chan []*pb.RateLimitResponse_DescriptorStatus, 1)
 	go func() {
 		// Always release the admission slot and decrement the in-flight gauge,

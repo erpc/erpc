@@ -63,6 +63,18 @@ func releaseHedgeTimer(t *time.Timer) {
 
 type hedgeAttemptIndexKey struct{}
 
+// WithHedgeAttemptIndex returns a copy of ctx carrying the given 0-based
+// hedge attempt index (0 for primary / non-hedged execution, 1..maxHedges for
+// speculative hedges). Callers entering a fresh execution scope (such as a
+// nested Network.Forward) should reset this to 0 so child requests do not
+// inherit an enclosing hedge leg's index.
+func WithHedgeAttemptIndex(ctx context.Context, idx int) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, hedgeAttemptIndexKey{}, idx)
+}
+
 // HedgeAttemptIndex reports the 0-based attempt index inside RunHedged's inner
 // callback: 0 for the primary attempt and 1..maxHedges for speculative hedges.
 // Assigned synchronously before spawning each goroutine so callers can reliably
@@ -145,8 +157,8 @@ func RunHedged[R any](
 			hooks.OnFire(idx, 0)
 		}
 		attemptCtx := siblingCtx
-		if idx > 0 {
-			attemptCtx = context.WithValue(siblingCtx, hedgeAttemptIndexKey{}, idx)
+		if idx > 0 || HedgeAttemptIndex(siblingCtx) != 0 {
+			attemptCtx = WithHedgeAttemptIndex(siblingCtx, idx)
 		}
 		go func() {
 			// A panic here would kill the process: no caller frame can recover a

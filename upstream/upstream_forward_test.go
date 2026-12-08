@@ -687,3 +687,195 @@ func TestUpstreamExecutor_PermanentMissingData_NoRetryAndNoBreakerFailure(t *tes
 	assert.True(t, exec.shouldRetry(req, nil, transient, 0),
 		"transient missing data with RetryEmpty=true must still retry")
 }
+
+func TestUpstreamForward_AttemptMetricExcludesCacheActivity(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+		return stubResult(req, `"0x1"`), nil
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{Id: "fwd-cache-iso"}, sc)
+
+	req := fwdReq("eth_call")
+	st := req.ExecState()
+	st.CacheAttempts.Store(2)
+	st.CacheRetries.Store(1)
+	st.CacheHedges.Store(1)
+
+	m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u.ProjectId, u.VendorName(), u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	m3 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u.ProjectId, u.VendorName(), u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		"3", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	selPrimary := telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.SelectionReasonPrimary), common.DataFinalityStateUnknown.String())
+	selRetry := telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.SelectionReasonRetry), common.DataFinalityStateUnknown.String())
+	outClean := telemetry.MetricUpstreamAttemptOutcomeTotal.WithLabelValues(
+		u.ProjectId, u.NetworkLabel(), "fwd-cache-iso", "eth_call",
+		string(common.UpstreamOutcomeSuccess), "false", "false", common.DataFinalityStateUnknown.String())
+
+	m1Before := testutil.ToFloat64(m1)
+	m3Before := testutil.ToFloat64(m3)
+	selPrimaryBefore := testutil.ToFloat64(selPrimary)
+	selRetryBefore := testutil.ToFloat64(selRetry)
+	outCleanBefore := testutil.ToFloat64(outClean)
+
+	resp, err := u.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream attempt must emit attempt=1")
+	assert.Equal(t, m3Before, testutil.ToFloat64(m3), "cache attempts must not inflate attempt label")
+	assert.Equal(t, selPrimaryBefore+1, testutil.ToFloat64(selPrimary))
+	assert.Equal(t, selRetryBefore, testutil.ToFloat64(selRetry), "cache retries must not mark upstream selection as retry")
+	assert.Equal(t, outCleanBefore+1, testutil.ToFloat64(outClean))
+
+	snap := st.Snapshot()
+	assert.Equal(t, 1, snap.UpstreamAttempts)
+	assert.Equal(t, 2, snap.CacheAttempts)
+	assert.Equal(t, 3, snap.Attempts, "ExecState total Attempts stays UpstreamAttempts + CacheAttempts")
+
+	attLog := st.UpstreamAttemptLog()
+	require.Len(t, attLog, 1)
+	assert.Equal(t, 1, attLog[0].AttemptIdx)
+	assert.False(t, attLog[0].IsRetry)
+	assert.Equal(t, common.SelectionReasonPrimary, attLog[0].Reason)
+}
+
+func TestUpstreamForward_RetryPolicyAttemptLabelsExcludeCache(t *testing.T) {
+	serverErr := func() error { return common.NewErrEndpointServerSideException(errors.New("503"), nil, 503) }
+	retry := []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3}}}
+
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, call int32) (*common.NormalizedResponse, error) {
+		if call < 3 {
+			return nil, serverErr()
+		}
+		return stubResult(req, `"0x1"`), nil
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{Id: "rt-cache-iso", Failsafe: retry}, sc)
+
+	req := fwdReq("eth_call")
+	req.ExecState().CacheAttempts.Store(2)
+
+	before := make(map[string]float64, 5)
+	for _, att := range []string{"1", "2", "3", "4", "5"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		before[att] = testutil.ToFloat64(c)
+	}
+
+	resp, err := u.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	for _, att := range []string{"1", "2", "3"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		assert.Equal(t, before[att]+1, testutil.ToFloat64(c), "upstream attempt %s must increment once", att)
+	}
+	for _, att := range []string{"4", "5"} {
+		c := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+			u.ProjectId, u.VendorName(), u.NetworkLabel(), "rt-cache-iso", "eth_call",
+			att, req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+		assert.Equal(t, before[att], testutil.ToFloat64(c), "cache attempts must not shift retries to attempt %s", att)
+	}
+
+	attLog := req.ExecState().UpstreamAttemptLog()
+	require.Len(t, attLog, 3)
+	assert.Equal(t, 1, attLog[0].AttemptIdx)
+	assert.Equal(t, 2, attLog[1].AttemptIdx)
+	assert.Equal(t, 3, attLog[2].AttemptIdx)
+}
+
+func TestUpstreamForward_PolicyBypassCountsUpstreamAttempts(t *testing.T) {
+	policies := []struct {
+		name   string
+		policy common.UpstreamPolicies
+	}{
+		{"timeout-only", common.UpstreamPoliciesTimeoutOnly},
+		{"head-ask", common.UpstreamPoliciesHeadAsk},
+		{"tracker", common.UpstreamPoliciesTracker},
+		{"tracker-fill", common.UpstreamPoliciesTrackerFill},
+	}
+	for _, tc := range policies {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newFwdEnv(t, nil)
+			sc := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+				return stubResult(req, `"0x1"`), nil
+			})
+			upsId := "bypass-" + tc.name
+			u := env.mustUpstream(t, &common.UpstreamConfig{Id: upsId}, sc)
+
+			req := fwdReq("eth_blockNumber")
+			req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: tc.policy})
+			req.ExecState().CacheAttempts.Store(1)
+
+			m0 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"0", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+			m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+			m2 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+				u.ProjectId, u.VendorName(), u.NetworkLabel(), upsId, "eth_blockNumber",
+				"2", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+
+			m0Before, m1Before, m2Before := testutil.ToFloat64(m0), testutil.ToFloat64(m1), testutil.ToFloat64(m2)
+
+			_, err := u.Forward(env.ctx, req, false, false)
+			require.NoError(t, err)
+			assert.Equal(t, m0Before, testutil.ToFloat64(m0), "must not emit attempt=0")
+			assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream send must emit attempt=1")
+			assert.Equal(t, m2Before, testutil.ToFloat64(m2), "cache attempt must not shift first send to attempt=2")
+
+			// A second upstream send on the same request (e.g. tracker sweep) emits attempt=2.
+			_, err = u.Forward(env.ctx, req, false, false)
+			require.NoError(t, err)
+			assert.Equal(t, m2Before+1, testutil.ToFloat64(m2), "second upstream send must emit attempt=2")
+			assert.Equal(t, 2, req.ExecState().Snapshot().UpstreamAttempts)
+		})
+	}
+}
+
+func TestUpstreamForward_OpenBreakerDoesNotConsumeUpstreamAttempt(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	scFail := newStubClient(func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointServerSideException(errors.New("500"), nil, 500)
+	})
+	scOk := newStubClient(func(_ context.Context, req *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+		return stubResult(req, `"0x1"`), nil
+	})
+	u1 := env.mustUpstream(t, &common.UpstreamConfig{
+		Id:       "cb-open-u1",
+		Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+	}, scFail)
+	u2 := env.mustUpstream(t, &common.UpstreamConfig{Id: "cb-open-u2"}, scOk)
+
+	// Trip u1's circuit breaker.
+	_, err := u1.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	require.Equal(t, failsafe.StateOpen, u1.CircuitBreakerState())
+
+	req := fwdReq("eth_call")
+	m1 := telemetry.CounterHandle(telemetry.MetricUpstreamRequestTotal,
+		u2.ProjectId, u2.VendorName(), u2.NetworkLabel(), "cb-open-u2", "eth_call",
+		"1", req.CompositeType(), common.DataFinalityStateUnknown.String(), req.UserId(), req.AgentName())
+	m1Before := testutil.ToFloat64(m1)
+
+	_, err = u1.Forward(env.ctx, req, false, false)
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeCircuitBreakerOpen))
+	assert.Equal(t, 0, req.ExecState().Snapshot().UpstreamAttempts, "open breaker never dialed and must not consume an upstream attempt")
+
+	resp, err := u2.Forward(env.ctx, req, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, m1Before+1, testutil.ToFloat64(m1), "first upstream actually dialed must emit attempt=1")
+	assert.Equal(t, 1, req.ExecState().Snapshot().UpstreamAttempts)
+}

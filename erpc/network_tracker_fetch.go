@@ -195,7 +195,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 	}
 	s := req.ExecState().Snapshot()
 	return nil, common.NewErrUpstreamsExhausted(req, &req.ErrorsByUpstream, n.projectId, n.networkId, method,
-		time.Since(startTime), s.Attempts, s.Retries, s.Hedges, len(ups))
+		time.Since(startTime), s.UpstreamAttempts, s.UpstreamRetries+s.NetworkRetries, s.UpstreamHedges+s.NetworkHedges, len(ups))
 }
 
 // otherVendorsFirst moves the upstreams of vendor behind every other, in
