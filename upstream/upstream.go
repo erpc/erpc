@@ -1007,7 +1007,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				)
 			} else {
 				presence := nrs.ResultPresence(ctx)
-				telemetry.MetricUpstreamResultPresenceTotal.WithLabelValues(
+				telemetry.CounterHandle(telemetry.MetricUpstreamResultPresenceTotal,
 					u.ProjectId,
 					u.VendorName(),
 					u.NetworkLabel(),

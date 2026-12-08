@@ -185,13 +185,12 @@ func GetFinality(ctx context.Context, network common.Network, req *common.Normal
 }
 
 // IsSlotProvenRooted reports whether the network has positive evidence that
-// the request's target slot has already rooted (<= majority FinalizedSlot), or
-// the method is inherently immutable (e.g. getGenesisHash).
+// the request's target slot has already rooted (<= majority FinalizedSlot).
 //
 // Unlike GetFinality (which marks slot-pinned requests DataFinalityStateFinalized
-// based on the requested commitment parameter for cacheability), retry policy
-// must distinguish a near-tip finalized-commitment request that has not yet
-// rooted from an already-rooted historical slot.
+// based on the requested commitment parameter or static immutability such as
+// getBlockTime for cacheability), retry policy must distinguish a near-tip
+// request whose target slot has not yet rooted from an already-rooted slot.
 func IsSlotProvenRooted(ctx context.Context, network common.Network, req *common.NormalizedRequest) bool {
 	if req == nil {
 		return false
@@ -200,10 +199,7 @@ func IsSlotProvenRooted(ctx context.Context, network common.Network, req *common
 	if method == "" {
 		return false
 	}
-	if alwaysFinalizedMethods[method] {
-		return true
-	}
-	if !slotPinnedMethods[method] {
+	if !slotPinnedMethods[method] && method != "getBlockTime" {
 		return false
 	}
 	slot := leadingSlotParam(ctx, req)

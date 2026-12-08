@@ -194,7 +194,7 @@ func (p *PreparedProject) executeShadowRequests(
 			// side by side: both reverted is identical, one reverting and
 			// the other returning is a genuine mismatch worth seeing.
 			if errForward != nil && common.HasErrorCode(errForward, common.ErrCodeEndpointExecutionException) {
-				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
 					p.Config.Id,
 					ups.VendorName(),
 					network.Label(),
@@ -250,7 +250,7 @@ func (p *PreparedProject) executeShadowRequests(
 				return
 			}
 			if errForward != nil {
-				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
 					p.Config.Id,
 					ups.VendorName(),
 					network.Label(),
@@ -282,7 +282,7 @@ func (p *PreparedProject) executeShadowRequests(
 			}
 
 			if shadowResp == nil {
-				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
 					p.Config.Id,
 					ups.VendorName(),
 					network.Label(),
@@ -312,7 +312,21 @@ func (p *PreparedProject) executeShadowRequests(
 					Msg("shadow request returned nil response")
 				return
 			}
-			defer shadowResp.Release()
+			// Apply the same client-boundary range-query compatibility rewrite
+			// (null -> []) that primary already passed through in network
+			// post-forward so identical upstream answers (e.g. both returning
+			// null for eth_getLogs/trace_filter) compare as identical empty_set
+			// rather than reporting a spurious empty_set -> absent mismatch.
+			if network.Architecture() == common.ArchitectureEvm {
+				if normalized, nerr := evm.NormalizeRangeAbsentResponse(shadowCtx, shadowReq, shadowResp); nerr == nil && normalized != nil {
+					shadowResp = normalized
+				}
+			}
+			defer func() {
+				if shadowResp != nil {
+					shadowResp.Release()
+				}
+			}()
 
 			shadowPresence := shadowResp.ResultPresence(shadowCtx)
 			shadowPresenceLabel := shadowPresence.String()
@@ -321,7 +335,7 @@ func (p *PreparedProject) executeShadowRequests(
 			if sf := shadowResp.Finality(shadowCtx); sf != common.DataFinalityStateUnknown {
 				finality = sf.String()
 			}
-			telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+			telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
 				p.Config.Id,
 				ups.VendorName(),
 				network.Label(),

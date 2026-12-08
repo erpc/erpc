@@ -452,8 +452,9 @@ func (p *PreparedProject) AcquireRateLimitPermit(ctx context.Context, req *commo
 // shouldMirrorPrimaryError reports whether a failed primary request should be
 // mirrored to shadow upstreams for error -> present/empty_set transition
 // tracking. Pre-dispatch denials (client errors, auth, network/project/auth
-// rate-limit budgets, uninitialized/unsupported networks) and requests that
-// never dispatched an upstream attempt must never trigger billable shadow calls.
+// rate-limit budgets, uninitialized/unsupported networks, block-availability
+// skips, local upstream rate-limit denials, and open circuit breakers) never
+// dial an upstream transport and must never trigger billable shadow calls.
 func shouldMirrorPrimaryError(nq *common.NormalizedRequest, err error) bool {
 	if err == nil || nq == nil || common.IsClientError(err) {
 		return false
@@ -472,13 +473,17 @@ func shouldMirrorPrimaryError(nq *common.NormalizedRequest, err error) bool {
 	) {
 		return false
 	}
-	if nq.LastUpstream() != nil {
-		return true
-	}
-	dispatched := false
-	nq.ErrorsByUpstream.Range(func(_, _ any) bool {
-		dispatched = true
+	st := nq.ExecState()
+	if st == nil {
 		return false
-	})
-	return dispatched
+	}
+	for _, attempt := range st.UpstreamAttemptLog() {
+		switch attempt.Outcome {
+		case common.UpstreamOutcomeSkipped, common.UpstreamOutcomeBreakerOpen:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }

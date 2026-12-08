@@ -3567,7 +3567,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				if err == nil && r != nil && !r.IsObjectNull(loopCtx) {
 					presence = r.ResultPresence(loopCtx)
 				}
-				emptyAnswer := err == nil && r != nil && !r.IsObjectNull(loopCtx) && evm.IsRefusalMiss(method, presence) && !n.rangeHeld(method, u, refusal)
+				// rangeHeld applies ONLY to an actual empty array (ResultEmptySet).
+				// A holder returning JSON null (ResultAbsent) for a range query is
+				// missing data and must sweep to another holder rather than being
+				// accepted and rewritten to [] at the client boundary.
+				rangeEmptyHeld := presence == common.ResultEmptySet && n.rangeHeld(method, u, refusal)
+				emptyAnswer := err == nil && r != nil && !r.IsObjectNull(loopCtx) && evm.IsRefusalMiss(method, presence) && !rangeEmptyHeld
 				if emptyAnswer && refusal.AboveFirm() && evm.IsRangeQuery(method) {
 					effectiveReq.ClearLastValidResponseIf(r)
 					r, err, emptyAnswer = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), refusal.Block, upstreamLatestBlock(u), 0), false

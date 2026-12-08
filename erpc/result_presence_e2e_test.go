@@ -743,4 +743,288 @@ func TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries(t *testing.T)
 	)
 	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, rootedReq, nil, transientRooted, 0),
 		"proven-rooted Solana slot must not sleep-retry after sweeping all upstreams")
+
+	// getBlockTime is statically finalized for caching once available, but an
+	// unrooted near-tip slot (> rooted 1000) must still catch up on retry.
+	unrootedTimeReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"getBlockTime","params":[1005]}`))
+	unrootedTimeReq.SetNetwork(net)
+	transientUnrootedTime := common.NewErrUpstreamsExhausted(
+		unrootedTimeReq, &errMap, "prj", "svm:mainnet", "getBlockTime", 10*time.Millisecond, 1, 0, 0, 0,
+	)
+	require.Equal(t, common.DataFinalityStateFinalized, unrootedTimeReq.Finality(ctx))
+	assert.Equal(t, "missing_data", exec.shouldRetryWithReason(ctx, unrootedTimeReq, nil, transientUnrootedTime, 0),
+		"unrooted Solana getBlockTime slot must still retry transient missing data")
+	assert.Equal(t, 400*time.Millisecond, exec.computeDelay(ctx, unrootedTimeReq, nil, transientUnrootedTime, 0),
+		"unrooted Solana getBlockTime slot must keep block-time catch-up delay")
+
+	rootedTimeReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"getBlockTime","params":[900]}`))
+	rootedTimeReq.SetNetwork(net)
+	transientRootedTime := common.NewErrUpstreamsExhausted(
+		rootedTimeReq, &errMap, "prj", "svm:mainnet", "getBlockTime", 10*time.Millisecond, 1, 0, 0, 0,
+	)
+	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, rootedTimeReq, nil, transientRootedTime, 0),
+		"proven-rooted Solana getBlockTime slot must not sleep-retry after sweeping all upstreams")
+}
+
+// TestResultPresence_HeldRangeNullSweepsToLogs verifies that on an above-Firm
+// range query where the first holder has head evidence through toBlock and
+// returns JSON null (ResultAbsent), rangeHeld does NOT accept the null: the
+// sweep continues to the next holder and returns its actual logs.
+func TestResultPresence_HeldRangeNullSweepsToLogs(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	const (
+		firmBlock   = int64(0x11118000)
+		targetBlock = int64(0x11118880) // Firm < targetBlock < Latest so refusal.AboveFirm() && rangeHeld(rpc1) == true
+		latestBlock = int64(0x11118888) // matches SetupMocksForEvmStatePoller latest
+	)
+
+	var rpc1Calls, rpc2Calls atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response {
+			rpc1Calls.Add(1)
+			return r
+		}).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response {
+			rpc2Calls.Add(1)
+			return r
+		}).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": []map[string]interface{}{
+				{"address": "0x0000000000000000000000000000000000000001", "blockNumber": "0x11118880", "data": "0x01"},
+			},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "held_range_null",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+			},
+			{
+				Id:       "rpc2",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("held_range_null")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+	// Wait until both upstreams' state pollers have observed latestBlock so both
+	// are holders of targetBlock, then set Firm below targetBlock so the range
+	// query enters the above-Firm refusal path with rangeHeld == true for rpc1.
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+		require.Eventually(t, func() bool {
+			return u.EvmStatePoller().LatestBlock() >= latestBlock
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	nw.servedTipAll.head.Store(&common.EvmHead{Latest: latestBlock, Firm: firmBlock, Finalized: firmBlock})
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118880","toBlock":"0x11118880"}]}`))
+	_ = targetBlock
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx), "held range null from first holder must sweep to second holder with logs")
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(jrr.GetResultBytes()), "0x0000000000000000000000000000000000000001")
+	assert.Equal(t, int32(1), rpc1Calls.Load(), "first holder must be tried first and return null")
+	assert.Equal(t, int32(1), rpc2Calls.Load(), "second holder must be queried after first holder returned null")
+}
+
+// TestResultPresence_ShadowSkipsAllSkippedPrimaryPool verifies that when every
+// primary upstream is skipped pre-dispatch (e.g. blockAvailability bounds or
+// local upstream rate limits — zero SendRequest transport attempts), primary
+// errors do NOT dispatch billable shadow calls.
+func TestResultPresence_ShadowSkipsAllSkippedPrimaryPool(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	var primaryHits, shadowHits atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber") && strings.Contains(util.SafeReadBody(r), `"0x10"`) {
+				primaryHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber") && strings.Contains(util.SafeReadBody(r), `"0x10"`) {
+				shadowHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0x10"}})
+
+	lowerBound := int64(1000)
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_all_skipped",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId: 123,
+					BlockAvailability: &common.EvmBlockAvailabilityConfig{
+						Lower: &common.EvmAvailabilityBoundConfig{ExactBlock: &lowerBound},
+					},
+				},
+			},
+			{
+				Id:       "shadow1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				Shadow:   &common.ShadowUpstreamConfig{Enabled: true},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_all_skipped")
+	require.NoError(t, err)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+	_, err = prj.Forward(ctx, util.EvmNetworkId(123), req)
+	require.Error(t, err)
+	assert.Equal(t, int32(0), primaryHits.Load(), "primary upstream must be skipped pre-dispatch by lower blockAvailability bound")
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, int32(0), shadowHits.Load(), "all-skipped primary pool must dispatch zero shadow calls")
+
+	// Also verify directly that pre-dispatch skipped / breaker-open attempts in
+	// ExecState never admit error mirroring, while a real transport failure does.
+	skippedReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_gasPrice","params":[]}`))
+	skippedReq.ExecState().RecordUpstreamAttempt(common.UpstreamAttempt{UpstreamId: "rpc1", Outcome: common.UpstreamOutcomeSkipped})
+	skippedReq.ExecState().RecordUpstreamAttempt(common.UpstreamAttempt{UpstreamId: "rpc2", Outcome: common.UpstreamOutcomeBreakerOpen})
+	assert.False(t, shouldMirrorPrimaryError(skippedReq, common.NewErrEndpointServerSideException(nil, nil, 500)),
+		"skipped and breaker-open attempts alone must not admit error mirroring")
+	skippedReq.ExecState().RecordUpstreamAttempt(common.UpstreamAttempt{UpstreamId: "rpc3", Outcome: common.UpstreamOutcomeServerError})
+	assert.True(t, shouldMirrorPrimaryError(skippedReq, common.NewErrEndpointServerSideException(nil, nil, 500)),
+		"a real transport attempt failure must admit error mirroring")
+}
+
+// TestResultPresence_ShadowBothNullRangeQueryIdentical verifies that when both
+// primary and shadow return JSON null for a range query (eth_getLogs), shadow
+// applies the same client-boundary null->[] compatibility rewrite so both sides
+// compare as identical empty_set -> empty_set with zero mismatch.
+func TestResultPresence_ShadowBothNullRangeQueryIdentical(t *testing.T) {
+	const shadowId = "shadow-both-null-logs"
+	f := newShadowCmpFixture(t, "shadow_both_null_logs", nil, &common.UpstreamConfig{
+		Id:       shadowId,
+		Endpoint: "http://rpc2.localhost",
+	})
+
+	const method = "eth_getLogs"
+	shadowCmpMock("rpc1.localhost", method, `{"jsonrpc":"2.0","id":1,"result":null}`)
+	shadowCmpMock("rpc2.localhost", method, `{"jsonrpc":"2.0","id":1,"result":null}`)
+
+	beforeOut := shadowCmpOutcomes(shadowId, method)
+	transSame := map[string]string{
+		"upstream":         shadowId,
+		"category":         method,
+		"primary_presence": "empty_set",
+		"shadow_presence":  "empty_set",
+	}
+	transDrift := map[string]string{
+		"upstream":         shadowId,
+		"category":         method,
+		"primary_presence": "empty_set",
+		"shadow_presence":  "absent",
+	}
+	beforeSame := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transSame)
+	beforeDrift := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transDrift)
+
+	got := shadowCmpForward(t, f, method, `[{"fromBlock":"0x10","toBlock":"0x10"}]`)
+	assert.Equal(t, "[]", got, "primary eth_getLogs null must be rewritten to [] at the client boundary")
+
+	shadowCmpAwait(t, shadowId, method, beforeOut, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transSame)-beforeSame,
+		"both-null eth_getLogs must record empty_set -> empty_set")
+	assert.Equal(t, 0.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transDrift)-beforeDrift,
+		"both-null eth_getLogs must not record a spurious empty_set -> absent transition")
 }

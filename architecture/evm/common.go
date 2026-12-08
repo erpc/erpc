@@ -2,9 +2,36 @@ package evm
 
 import (
 	"context"
+	"strings"
 
 	"github.com/erpc/erpc/common"
 )
+
+// NormalizeRangeAbsentResponse applies the client-boundary compatibility
+// rewrite (`null` -> `[]`) for EVM range queries (eth_getLogs, trace_filter,
+// arbtrace_filter) when an upstream returned JSON null. Both network
+// post-forward hooks and shadow response comparison invoke this so primary and
+// shadow answers are compared at the same client-visible stage.
+func NormalizeRangeAbsentResponse(
+	ctx context.Context,
+	rq *common.NormalizedRequest,
+	rs *common.NormalizedResponse,
+) (*common.NormalizedResponse, error) {
+	if rs == nil || rs.IsObjectNull(ctx) || rq == nil {
+		return rs, nil
+	}
+	method, err := rq.Method()
+	if err != nil {
+		return rs, nil
+	}
+	switch strings.ToLower(method) {
+	case "eth_getlogs", "trace_filter", "arbtrace_filter":
+		if rs.ResultPresence(ctx) == common.ResultAbsent {
+			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
+		}
+	}
+	return rs, nil
+}
 
 // normalizeEmptyArrayResponse returns a new NormalizedResponse with result `[]`,
 // inheriting metadata from rs. Takes ownership of rs (calls Release()).

@@ -45,7 +45,7 @@ var (
 		Help:      "Total number of non-present (empty_set or absent) responses from upstreams.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "user", "agent_name"})
 
-	MetricUpstreamResultPresenceTotal = DefineCounter(prometheus.CounterOpts{
+	MetricUpstreamResultPresenceTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "upstream_result_presence_total",
 		Help:      "Total number of successful upstream JSON-RPC responses by semantic ResultPresence (present, empty_set, absent).",
@@ -1325,10 +1325,10 @@ var (
 		Help:      "Total number of shadow upstream requests that resulted in error.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "error"})
 
-	MetricShadowPresenceTransitionTotal = DefineCounter(prometheus.CounterOpts{
+	MetricShadowPresenceTransitionTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "shadow_presence_transition_total",
-		Help:      "Total mirrored shadow requests classified by primary_presence -> shadow_presence (present, empty_set, absent, error) for old-vs-new evaluation.",
+		Help:      "Total mirrored shadow requests classified by client-visible primary_presence -> shadow_presence (present, empty_set, absent, error) for old-vs-new evaluation.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "primary_presence", "shadow_presence"})
 
 	// Authentication metrics
