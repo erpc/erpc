@@ -969,3 +969,112 @@ func TestNullRoundOf(t *testing.T) {
 		}
 	})
 }
+
+// TestExtractJsonRpcError_InvalidArgumentNonRetryable verifies that specific
+// client-mistake invalid-argument/params messages are NOT shadowed by the
+// generic code == -32602 || code == -32600 retryable fallback, while preserving
+// retryability for batch validation errors, unsupported EIP-1898 block tags,
+// and generic unrecognized -32602/-32600 errors.
+func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		reqBody       string
+		code          int
+		message       string
+		data          interface{}
+		wantRetryable bool
+	}{
+		{
+			name:          "-32602 invalid argument stops sweep on eth_call latest",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 invalid params stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "invalid params: missing required argument",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 param is required stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "param is required",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32600 Invalid Request stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32600,
+			message:       "Invalid Request",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 Bad request input parameters stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "Bad request input parameters",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32600 validation errors in batch stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32600,
+			message:       "Invalid Request",
+			data:          map[string]interface{}{"message": "validation errors in batch"},
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 generic unrecognized message stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x123"}],"id":1}`,
+			code:          -32602,
+			message:       "value is not an object",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 finalized tag rejected as hex string stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["finalized",false],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 safe tag rejected as invalid number stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: invalid number",
+			wantRetryable: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := common.NewNormalizedRequest([]byte(tc.reqBody))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jrErr := common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, "")
+			if tc.data != nil {
+				jrErr.Data = tc.data
+			}
+			jr := common.MustNewJsonRpcResponse(1, nil, jrErr)
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+			}
+			if got := common.IsRetryableTowardNetwork(err); got != tc.wantRetryable {
+				t.Fatalf("IsRetryableTowardNetwork: got %v, want %v (err=%v)", got, tc.wantRetryable, err)
+			}
+		})
+	}
+}

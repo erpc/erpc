@@ -1,7 +1,9 @@
 package erpc
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,4 +241,47 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 
 	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(req, nil, exhausted, 0))
 	assert.Equal(t, 500*time.Millisecond, e.computeDelay(req, nil, exhausted, 0))
+}
+
+// Inside a consensus broadcast round, eth_sendRawTransaction already fans out
+// across consensus slots — hedging inside each slot multiplies attempts by
+// slots × (1 + maxHedges) × retries. Standalone (non-consensus)
+// eth_sendRawTransaction remains hedgeable due to idempotency handling.
+func TestNetworkExecutor_RunHedge_SkipsSendRawTxInConsensusSlotOnly(t *testing.T) {
+	cfg := &common.NetworkFailsafeConfig{
+		Hedge: &common.HedgePolicyConfig{
+			MaxCount: 2,
+			Delay:    common.NewStaticDuration(10 * time.Millisecond),
+		},
+	}
+	e := &networkExecutor{cfg: cfg, method: "eth_sendRawTransaction"}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdeadbeef"]}`))
+
+	okResp := func() *common.NormalizedResponse {
+		jrr, err := common.NewJsonRpcResponse(1, "0x1234", nil)
+		require.NoError(t, err)
+		return common.NewNormalizedResponse().WithJsonRpcResponse(jrr)
+	}
+
+	var consensusCalls atomic.Int32
+	resp, err := e.runHedge(context.Background(), req, func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		consensusCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		return okResp(), nil
+	}, true, nil)
+	require.NoError(t, err)
+	resp.Release()
+	assert.Equal(t, int32(1), consensusCalls.Load(), "consensus slot must not hedge eth_sendRawTransaction")
+
+	var standaloneCalls atomic.Int32
+	resp, err = e.runHedge(context.Background(), req, func(ctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		n := standaloneCalls.Add(1)
+		if n == 1 {
+			time.Sleep(80 * time.Millisecond)
+		}
+		return okResp(), nil
+	}, false, nil)
+	require.NoError(t, err)
+	resp.Release()
+	assert.GreaterOrEqual(t, standaloneCalls.Load(), int32(2), "standalone non-consensus eth_sendRawTransaction stays hedgeable")
 }

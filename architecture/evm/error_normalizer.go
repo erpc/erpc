@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -934,6 +935,14 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// for certain args/params for certain methods, among different providers or clients. We will retry them.
 		//
 		// Examples:
+		isBatchValidationErr := false
+		if code == -32600 {
+			if dt, ok := err.Data.(map[string]interface{}); ok {
+				if innerMsg, ok := dt["message"].(string); ok {
+					isBatchValidationErr = strings.Contains(innerMsg, "validation errors in batch")
+				}
+			}
+		}
 		if strings.Contains(msg, "tx of type") || // Should be retried toward upstreams that support this tx type
 			strings.Contains(msg, "invalid type: map, expected BlockNumber, 'latest', or 'earliest'") { // Envio not supporting { blockNumber: XXX, blockHash: YYY } for eth_getBlockReceipts
 			return common.NewErrEndpointClientSideException(
@@ -945,29 +954,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
-		} else if code == -32600 {
-			if dt, ok := err.Data.(map[string]interface{}); ok {
-				if innerMsg, ok := dt["message"]; ok {
-					if strings.Contains(innerMsg.(string), "validation errors in batch") {
-						// Return a retryable client-side error so the caller might retry or split the batch.
-						return common.NewErrEndpointClientSideException(
-							common.NewErrJsonRpcExceptionInternal(
-								int(code),
-								common.JsonRpcErrorCallException,
-								err.Message,
-								nil,
-								details,
-							),
-						)
-					}
-				}
-			}
-		} else if code == -32602 || code == -32600 {
-			// For generic invalid args/params errors, we retry.
+		} else if isBatchValidationErr {
+			// Return a retryable client-side error so the caller might retry or split the batch.
 			return common.NewErrEndpointClientSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
-					common.JsonRpcErrorInvalidArgument,
+					common.JsonRpcErrorCallException,
 					err.Message,
 					nil,
 					details,
@@ -980,8 +972,41 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "invalid params") ||
 			strings.Contains(msg, "Bad request input parameters") {
 
-			// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
-			// has done, and retrying another upstream would not help.
+			// Specific invalid args/params errors must be checked BEFORE the generic
+			// code == -32602 fallback below — standard JSON-RPC invalid-argument
+			// responses carry -32602/-32600, so placing the code check first shadowed
+			// this branch and retried malformed client requests across every upstream
+			// and retry/hedge cycle.
+			//
+			// Some older nodes do not understand EIP-1898 block tags ("finalized",
+			// "safe", "pending") and reject them with -32602 "invalid argument N:
+			// hex string without 0x prefix" / "invalid number". Keep those retryable
+			// so another upstream that supports the tag can answer.
+			tagRejection := false
+			if nr != nil && nr.Request() != nil {
+				if tag := RequestBlockTag(context.Background(), nr.Request()); tag == "finalized" || tag == "safe" || tag == "pending" {
+					if strings.Contains(ml, "hex string") || strings.Contains(ml, "invalid number") || strings.Contains(ml, "block") {
+						tagRejection = true
+					}
+				}
+			}
+			clientErr := common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorInvalidArgument,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if !tagRejection {
+				// For specific invalid args/params errors, there is a high chance that the error is due to a mistake that the user
+				// has done, and retrying another upstream would not help.
+				return clientErr.WithRetryableTowardNetwork(false)
+			}
+			return clientErr
+		} else if code == -32602 {
+			// For generic invalid args/params errors, we retry.
 			return common.NewErrEndpointClientSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -990,7 +1015,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					nil,
 					details,
 				),
-			).WithRetryableTowardNetwork(false)
+			)
 		}
 
 		//----------------------------------------------------------------
