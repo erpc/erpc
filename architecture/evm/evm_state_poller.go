@@ -1130,13 +1130,6 @@ func (e *EvmStatePoller) endFetch(f *headFetch, header common.EvmHeader, answere
 	a.mu.Unlock()
 	if late {
 		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
-	} else if e.sharedHead != nil {
-		e.headMeshMu.RLock()
-		msh, msent, mrecv := e.sharedHeadHeader, e.sharedHeadAt, e.sharedHeadRecvAt
-		e.headMeshMu.RUnlock()
-		if msh.h != nil {
-			e.observe(src, msh, nil, HeaderShared, msent, mrecv)
-		}
 	}
 	close(f.done)
 	if next != nil {
@@ -1593,6 +1586,9 @@ type PollIntake interface {
 // observe hands one of the poller's fetch results to intake: its request
 // was sent at sent and its answer received at recv.
 func (e *EvmStatePoller) observe(src *pollSource, h SourceHeader, malformed error, kind HeaderKind, sent, recv time.Time) bool {
+	if src == nil || src.intake == nil {
+		return false
+	}
 	return src.intake.Observe(Observation{Upstream: e.upstream.Id(), Header: h, Malformed: malformed, Kind: kind, SentAt: sent, RecvAt: recv})
 }
 

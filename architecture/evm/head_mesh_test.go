@@ -101,7 +101,9 @@ func newHeadMeshTestPoller(t *testing.T, hub *data.InMemoryHeadMeshHub, podID st
 	tracker := health.NewTracker(&lg, "test-proj", time.Minute)
 	up.tracker = tracker
 	p := NewEvmStatePoller("test-proj", ctx, &lg, up, tracker, reg)
+	p.stateMu.Lock()
 	p.debounceInterval = 10 * time.Millisecond
+	p.stateMu.Unlock()
 	intake := &recordingIntake{}
 	p.BindIntake(intake)
 	t.Cleanup(p.Wait)
@@ -297,4 +299,90 @@ func TestHeadMesh_FollowerOnlyCrossRegionModeAndDisabledDefault(t *testing.T) {
 	require.NoError(t, pA.Ask(ctx, common.HeadNeedHash, 100*time.Millisecond, time.Time{}, common.AskPoll).Err)
 	require.NoError(t, pB.Ask(ctx, common.HeadNeedHash, 100*time.Millisecond, time.Time{}, common.AskPoll).Err)
 	assert.Equal(t, int32(2), disabledUp.calls.Load(), fmt.Sprintf("expected both disabled pods to poll locally"))
+}
+
+func TestHeadMesh_UnboundEndFetchNoPanicAndNoStaleReplay(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "stage",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(2 * time.Second),
+	}
+
+	sharedUp := newMeshFakeUpstream("arb-blockpi", "https://arbitrum.blockpi.network/v1/rpc/key", 1100)
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", sharedUp, hmCfg)
+	require.NoError(t, pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll).Err)
+
+	// Construct Pod B WITHOUT calling BindIntake yet (matching real eRPC startup order
+	// where NewEvmStatePoller subscribes to HeadMesh and runs startup fetches before BindIntake).
+	lg := zerolog.Nop()
+	mem, err := data.NewMemoryConnector(ctx, &lg, "mem-pod-unbound", &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"})
+	require.NoError(t, err)
+	ssCfg := &common.SharedStateConfig{
+		ClusterKey:      "test-cluster",
+		FallbackTimeout: common.Duration(2 * time.Second),
+		LockTtl:         common.Duration(5 * time.Second),
+		LockMaxWait:     common.Duration(100 * time.Millisecond),
+		UpdateMaxWait:   common.Duration(50 * time.Millisecond),
+		HeadMesh:        hmCfg,
+	}
+	reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, ssCfg, "pod-unbound", hub.NewConnector(ctx, mem))
+	tracker := health.NewTracker(&lg, "test-proj", time.Minute)
+	pUnbound := NewEvmStatePoller("test-proj", ctx, &lg, sharedUp, tracker, reg)
+	pUnbound.stateMu.Lock()
+	pUnbound.debounceInterval = 10 * time.Millisecond
+	pUnbound.stateMu.Unlock()
+	t.Cleanup(pUnbound.Wait)
+
+	// Wait until Pod B receives Pod A's shared header snapshot while pollSrc is still nil.
+	require.Eventually(t, func() bool {
+		return pUnbound.latestSharedHeader() != nil
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Force a local fetch (HeadNeedFork bypasses mesh) while unbound; previously endFetch
+	// called e.observe(nil, msh, ...) and panicked with SIGSEGV.
+	sharedUp.blockNum.Store(1101)
+	forkAns := pUnbound.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle)
+	require.NoError(t, forkAns.Err)
+	assert.Equal(t, common.AskFetched, forkAns.Outcome)
+	assert.Equal(t, uint64(1101), forkAns.Header.(SourceHeader).Cursor().Number)
+
+	// Once BindIntake runs, intake receives the unbound polled header (1101).
+	inB := &recordingIntake{}
+	pUnbound.BindIntake(inB)
+	obs, ok := inB.last()
+	require.True(t, ok)
+	assert.Equal(t, HeaderPolled, obs.Kind)
+	assert.Equal(t, uint64(1101), obs.Header.Cursor().Number)
+
+	// Subsequent local fetches when bound MUST NOT replay the older shared header (1100)
+	// in endFetch after observing the fresh polled header (1102).
+	sharedUp.blockNum.Store(1102)
+	ansNext := pUnbound.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle)
+	require.NoError(t, ansNext.Err)
+	obs2, ok2 := inB.last()
+	require.True(t, ok2)
+	assert.Equal(t, HeaderForkPolled, obs2.Kind)
+	assert.Equal(t, uint64(1102), obs2.Header.Cursor().Number)
+}
+
+func TestHeadMesh_SlowPollerLeaseAndSnapshotScaling(t *testing.T) {
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(2 * time.Second),
+	}
+	up := newMeshFakeUpstream("testnet-alchemy", "https://sepolia.g.alchemy.com/v2/key", 2000)
+	up.cfg.Evm.StatePollerInterval = common.Duration(300 * time.Second)
+	p, _ := newHeadMeshTestPoller(t, hub, "pod-slow", up, hmCfg)
+
+	assert.Equal(t, 10*time.Minute, p.headMeshLeaseTtl(300*time.Second))
+	assert.Equal(t, 6*time.Minute, p.headMeshLeaseTtl(180*time.Second))
+	assert.Equal(t, 15*time.Second, p.headMeshLeaseTtl(5*time.Second))
+	assert.Equal(t, 30*time.Minute, p.headMeshSnapshotTtl())
 }
