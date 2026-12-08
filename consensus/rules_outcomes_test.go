@@ -722,7 +722,7 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			name: "2 data + 1 null with 1 slot left keeps waiting (4th null can tie 2-2 dispute)",
 			cfg:  &config{maxParticipants: 4, agreementThreshold: 2, disputeBehavior: common.ConsensusDisputeBehaviorReturnError, preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
-				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), emptyResultFrom(t, c, "null", 2)}
+				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), emptyResultFrom(t, c, 2)}
 			},
 		},
 		{
