@@ -389,6 +389,25 @@ func (s *SharedStateConfig) Validate() error {
 			updateMaxWait, fallbackTimeout)
 	}
 
+	if s.HeadMesh != nil {
+		if err := s.HeadMesh.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (h *HeadMeshConfig) Validate() error {
+	if h == nil || !h.IsEnabled() {
+		return nil
+	}
+	if h.LeaseTtl.Duration() < 2*time.Second {
+		return fmt.Errorf("sharedState.headMesh.leaseTtl (%v) should be at least 2s", h.LeaseTtl.Duration())
+	}
+	if h.FallbackAfter.Duration() < 500*time.Millisecond {
+		return fmt.Errorf("sharedState.headMesh.fallbackAfter (%v) should be at least 500ms", h.FallbackAfter.Duration())
+	}
 	return nil
 }
 
@@ -1414,6 +1433,11 @@ func (r *RetryPolicyConfig) Validate() error {
 func (h *HedgePolicyConfig) Validate() error {
 	if h.Delay == nil || h.Delay.IsZero() {
 		return fmt.Errorf("failsafe.hedge.delay is required")
+	}
+	for i, tag := range h.SkipTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("failsafe.hedge.skipTags[%d] must not be empty", i)
+		}
 	}
 	return h.Delay.validate("failsafe.hedge.delay")
 }

@@ -170,10 +170,21 @@ non-idempotent. `simulateTransaction` is read-only and stays hedgeable. Method n
 collide across the two sets (EVM is `eth_*`-prefixed, SVM is bare). Composite batch
 requests also skip hedging entirely.
 
-**Interaction with retry.** Retry wraps hedge: each retry attempt fires a fresh hedge race.
-If the primary fails before the first hedge delay fires, retry acts immediately without
-waiting for the timer. If a hedge is already in-flight when the primary fails, retry waits
-for the hedge race to complete before deciding whether to retry.
+**Interaction with retry.** Retry wraps hedge. By default each retry attempt fires a fresh
+hedge race, and if the primary fails with a retryable error before the hedge delay fires,
+`RunHedged` waits for the scheduled hedge timer unless `stopOnFastFailure: true` is set.
+Setting `skipOnRetry: true` runs hedging only on the initial attempt (`attempt == 0`) so
+retries do not multiply load by `retries × (1 + maxCount)`. Setting `stopOnFastFailure: true`
+ends a non-consensus hedge race immediately when all in-flight legs finish (`pending == 0`)
+after a full upstream sweep, handing control straight back to the outer retry policy instead
+of sleeping for `hedge.delay` and launching a duplicate sweep (in-flight hedges are never
+cancelled; consensus slots ignore this flag because each slot tries only one upstream).
+
+**Tag-filtered hedging (`skipTags`).** Setting `skipTags` (e.g. `["tier:expensive"]`)
+excludes matching upstreams (exact match or glob pattern) from speculative hedge attempts
+(`idx > 0`) without advancing the shared `UpstreamIdx` cursor. Primary and failover attempts
+retain full access to those upstreams, so paid failover tiers stay available for genuine
+failures while speculative latency hedges remain on cheaper tiers.
 
 ### Config schema
 
@@ -187,6 +198,9 @@ All fields are under `networks[].failsafe[].hedge` (or `upstreams[].failsafe[].h
 | `hedge.delay.min` | `Duration` | `100ms` (auto-set by `SetDefaults` when `0`) | Floor applied when `quantile>0`. Cold-start fallback when no latency data exists. **Footgun:** manually setting `min: 0` on a quantile-mode spec causes hedges to fire immediately on cold start. Source: <SourceLink file="common/defaults.go" lines="2324-2326" /> |
 | `hedge.delay.max` | `Duration` | `999s` (auto-set by `SetDefaults` when `0`) | Ceiling applied when `quantile>0`. Prevents a runaway quantile from deferring the hedge indefinitely. Source: <SourceLink file="common/defaults.go" lines="2327-2329" /> |
 | `hedge.maxCount` | `int` | `1` (from `SetDefaults`); system auto-template uses `2` | Max *additional* attempts beyond the primary. `maxCount=1` means 2 total concurrent requests. `maxCount=0` disables hedging silently (`HasHedge()` returns false). Negative values are treated as `0` inside `RunHedged`. **Footgun:** the system template (applied when no `projects` block exists) defaults to `2`; manual configs get `1`. Source: <SourceLink file="common/defaults.go" lines="2331-2337" /> |
+| `hedge.skipTags` | `[]string` | `nil` (no tags skipped) | **Network-scope only** (ignored on upstream and cache-connector hedges). Upstream tag patterns (exact or glob, e.g. `"tier:expensive"`) skipped on speculative hedge attempts (`idx > 0`) only. Primary and failover legs still select matching upstreams normally. Blank entries are rejected at validation. |
+| `hedge.skipOnRetry` | `bool` | `false` | **Network-scope only** (ignored on upstream and cache-connector hedges). When `true`, hedges only on the initial attempt (`attempt == 0`); network retries (`attempt > 0`) run without speculative hedging. |
+| `hedge.stopOnFastFailure` | `bool` | `false` | **Network-scope only** (ignored on upstream and cache-connector hedges). When `true`, ends a non-consensus hedge race immediately when `pending == 0` after a completed sweep instead of sleeping for the next hedge timer. Ignored inside consensus slots; never cancels an already-in-flight hedge. |
 
 **Legacy sibling fields** (backward-compatible, folded into `delay.*` at parse time by <SourceLink file="common/config.go" lines="1555-1571" />):
 

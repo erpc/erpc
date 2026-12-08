@@ -1148,7 +1148,7 @@ func TestResultPresence_RetryRetentionKeepsRankedFallbackAlive(t *testing.T) {
 	defer cancel()
 
 	var attempt atomic.Int32
-	resp, err := exec.runRetry(ctx, req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+	resp, err := exec.runRetry(ctx, req, func(rctx context.Context, _ int) (*common.NormalizedResponse, error) {
 		n := attempt.Add(1)
 		if n == 1 {
 			r1 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
@@ -2162,7 +2162,7 @@ func TestResultPresence_TerminalRetryExhaustionKeepsHigherRankedEmptyArray(t *te
 	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 
 	var attempt atomic.Int32
-	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context, _ int) (*common.NormalizedResponse, error) {
 		n := attempt.Add(1)
 		if n == 1 {
 			r1 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
@@ -2740,7 +2740,7 @@ func TestResultPresence_CatchUpDelaySurvivesRankedRelease(t *testing.T) {
 
 	var attempt atomic.Int32
 	var t2, t3 time.Time
-	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context, _ int) (*common.NormalizedResponse, error) {
 		n := attempt.Add(1)
 		switch n {
 		case 1:
@@ -2805,7 +2805,7 @@ func TestResultPresence_HedgeDoesNotCancelBroadcastOnMalformedAck(t *testing.T) 
 		case <-hctx.Done():
 			return nil, hctx.Err()
 		}
-	}, true, &common.SlotPace{})
+	}, true, &common.SlotPace{}, 0, false)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
