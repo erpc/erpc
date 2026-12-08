@@ -252,9 +252,9 @@ func (n *clockNet) early() float64 {
 
 // The block clock's target (spec §6.8): a voter's poll interval is its
 // operator's read budget for its head. Voters whose turn is due take the
-// block's fetches as the ladder's rungs; with none due, the fastest voter
-// takes the block's one fetch. Each voter the clock has not measured
-// takes one fetch, which measures its round trip.
+// block's fetches as the ladder's rungs; with none due, the first fresh
+// voter in selection order takes the block's one fetch. Each voter the
+// clock has not measured takes one fetch, which measures its round trip.
 func TestBlockClockTarget(t *testing.T) {
 	t.Run("voters polled every block take its turns, not the faster one polled every 10 s", func(t *testing.T) {
 		n := newClockNet(t, "evm:clock-turns",
@@ -268,14 +268,14 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.GreaterOrEqual(t, got["node-b"], 7, "each voter polled every block takes its turns: %v", got)
 	})
 
-	t.Run("with no turn due the fastest voter takes the block's one fetch", func(t *testing.T) {
+	t.Run("with no turn due the first fresh voter in selection order takes the block's one fetch", func(t *testing.T) {
 		n := newClockNet(t, "evm:clock-fallback",
-			laneVoter{id: "vendor-a", interval: 10 * time.Second, rtt: 200 * time.Millisecond, polled: true},
-			laneVoter{id: "vendor-b", interval: 10 * time.Second, rtt: 600 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-slow", interval: 10 * time.Second, rtt: 600 * time.Millisecond, polled: true},
+			laneVoter{id: "vendor-fast", interval: 10 * time.Second, rtt: 200 * time.Millisecond, polled: true},
 		)
 		got := n.clockAsks(t, 10)
-		assert.LessOrEqual(t, got["vendor-b"], 1, "the slower voter only takes its measuring fetch: %v", got)
-		assert.GreaterOrEqual(t, got["vendor-a"], 9, "the fastest voter takes the fetches: %v", got)
+		assert.Equal(t, 0, got["vendor-fast"], "the lower-ranked faster voter takes no fetch while the higher-ranked voter is fresh: %v", got)
+		assert.GreaterOrEqual(t, got["vendor-slow"], 9, "the policy-first voter takes the fetches: %v", got)
 	})
 
 	// node-a has the lowest round trip but gets each block 0.3 block after
@@ -294,16 +294,17 @@ func TestBlockClockTarget(t *testing.T) {
 
 	// A held read's miss gives a voter the clock never fetched its first
 	// bound, a lack: no evidence it holds a block, so no rung's credit.
-	// Scored on its 5 ms lack and the unknown round trip, it took the
-	// probe ahead of a measured holder 30 ms away that holds blocks 250
-	// ms after their sight.
+	// Ranked on its 5 ms lack alone, it took the probe ahead of a measured
+	// holder 30 ms away that holds blocks 250 ms after their sight.
 	t.Run("a voter whose only bound is a lack gets no rung's credit", func(t *testing.T) {
 		var c headClock
 		c.reset()
 		c.sampleRTT("v-good", 30*time.Millisecond)
 		c.bound("v-good", 250*time.Millisecond, true)
 		c.bound("v-lag", 5*time.Millisecond, false)
-		assert.Equal(t, 280*time.Millisecond, c.bestScore([]clockCandidate{{id: "v-good"}, {id: "v-lag"}}), "the measured holder's score")
+		assert.Equal(t, 250*time.Millisecond, c.bestHeldWait([]clockCandidate{{id: "v-good"}, {id: "v-lag"}}), "the measured holder's held wait")
+		assert.True(t, c.ups["v-good"].measured())
+		assert.False(t, c.ups["v-lag"].measured())
 	})
 
 	// A by-hash answer above the view proves block 6 (spec §6.8 proof
@@ -639,4 +640,179 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 			assert.Equal(t, tc.head, n.c.state.Load().viewHead().number, "the view the read serves")
 		})
 	}
+}
+
+func TestHeadClockSelectionOrder(t *testing.T) {
+	const bt = 250 * time.Millisecond // bt/4 = 62.5ms
+
+	makeClock := func() (*ChainTracker, []clockCandidate) {
+		n := newClockNet(t, "evm:clock-order",
+			laneVoter{id: "cheap-a", interval: 10 * time.Second, rtt: 150 * time.Millisecond, polled: true},
+			laneVoter{id: "cheap-b", interval: 10 * time.Second, rtt: 120 * time.Millisecond, polled: true},
+			laneVoter{id: "expensive-fast", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+		)
+		cands := []clockCandidate{
+			{id: "cheap-a", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+			{id: "cheap-b", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+			{id: "expensive-fast", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+		}
+		c := &n.c.clock
+		c.voter("cheap-a").rtt, c.voter("cheap-a").samples = 150*time.Millisecond, 1
+		c.voter("cheap-b").rtt, c.voter("cheap-b").samples = 120*time.Millisecond, 1
+		c.voter("expensive-fast").rtt, c.voter("expensive-fast").samples = 15*time.Millisecond, 1
+		c.bound("cheap-a", 10*time.Millisecond, true)
+		c.bound("cheap-b", 10*time.Millisecond, true)
+		c.bound("expensive-fast", 0, true)
+		return n.c, cands
+	}
+
+	t.Run("pick, byFreshness, aheadVoter, and edgeVoters preserve selection order despite lower expensive RTT", func(t *testing.T) {
+		tr, cands := makeClock()
+		tr.voters.Need = 2
+		c := &tr.clock
+
+		picked, ok := c.pick(cands, bt)
+		require.True(t, ok)
+		assert.Equal(t, "cheap-a", picked.id)
+		assert.Equal(t, 150*time.Millisecond, c.pickRTT(cands, bt))
+		assert.Equal(t, "cheap-a", c.aheadVoter(cands, bt))
+
+		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
+		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{order[0].id, order[1].id, order[2].id})
+
+		// Idle edge second voter picks cheap-b (policy-second), not expensive-fast.
+		assert.Equal(t, []string{"cheap-b"}, tr.edgeVoters(cands, "cheap-a", bt))
+
+		// When cheap-a is busy (in-flight / hedged), failover picks cheap-b before expensive-fast.
+		c.voter("cheap-a").out = &clockFire{id: "cheap-a"}
+		picked, ok = c.pick(cands, bt)
+		require.True(t, ok)
+		assert.Equal(t, "cheap-b", picked.id)
+		assert.Equal(t, "cheap-b", c.aheadVoter(cands, bt))
+
+		// When both cheap voters are busy, failover reaches expensive-fast.
+		c.voter("cheap-b").out = &clockFire{id: "cheap-b"}
+		picked, ok = c.pick(cands, bt)
+		require.True(t, ok)
+		assert.Equal(t, "expensive-fast", picked.id)
+	})
+
+	t.Run("trailing policy-first voter (> bt/4 heldWait) demotes behind fresh voters and recovers when fresh", func(t *testing.T) {
+		tr, cands := makeClock()
+		c := &tr.clock
+
+		// cheap-a trails by 100ms (> bt/4 = 62.5ms) while cheap-b and expensive-fast are fresh.
+		c.bound("cheap-a", 100*time.Millisecond, false)
+		picked, ok := c.pick(cands, bt)
+		require.True(t, ok)
+		assert.Equal(t, "cheap-b", picked.id, "fresh cheap-b beats trailing cheap-a and still beats expensive-fast")
+
+		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
+		assert.Equal(t, []string{"cheap-b", "expensive-fast", "cheap-a"}, []string{order[0].id, order[1].id, order[2].id})
+
+		// Once cheap-a records a fresh held bound (> 0 and < lack/2), its old lack clears and it reclaims #1.
+		c.bound("cheap-a", 10*time.Millisecond, true)
+		picked, ok = c.pick(cands, bt)
+		require.True(t, ok)
+		assert.Equal(t, "cheap-a", picked.id)
+	})
+
+	t.Run("plan and cachedProbe do not disqualify a high-RTT cheap due turn as a laggard", func(t *testing.T) {
+		tr, _ := makeClock()
+		c := &tr.clock
+		now := time.Now()
+		c.target = 10
+		c.sights = []clockSight{{number: 9, slot: 9, at: now.Add(-bt)}}
+		c.fit = []clockSight{{number: 9, slot: 9, at: now.Add(-bt)}}
+
+		// cheap-a (150ms RTT, 10ms heldWait) and expensive-fast (15ms RTT, 0ms heldWait) are both due.
+		// Old score check compared 150+10=160ms vs 15+0+62.5=77.5ms and kicked cheap-a out of turns!
+		dueCands := []clockCandidate{
+			{id: "cheap-a", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
+			{id: "expensive-fast", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+		}
+		tr.plan(dueCands, bt, 0)
+		require.Len(t, c.rungs, 1)
+		assert.Equal(t, "cheap-a", c.rungs[0].id, "high-RTT cheap due turn must not be disqualified by low-RTT expensive voter")
+		assert.Empty(t, c.votes)
+
+		// cachedProbe also picks cheap-a in selection order when both are due and fresh.
+		bothDue := []clockCandidate{
+			{id: "cheap-a", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
+			{id: "expensive-fast", interval: 500 * time.Millisecond, poller: common.NewFakeEvmStatePoller(0, 0)},
+		}
+		tr.cachedProbe(bothDue, now, now.Add(25*time.Millisecond), bt)
+		require.Len(t, c.rungs, 1)
+		assert.Equal(t, "cheap-a", c.rungs[0].id)
+	})
+
+	t.Run("planArrival and addTail follow freshness-then-selection order", func(t *testing.T) {
+		tr, cands := makeClock()
+		c := &tr.clock
+		sk := time.Now().Add(2 * time.Second)
+		const slotBT = 2 * time.Second
+
+		// No turn due on slot chain -> probe goes to cheap-a (policy-first), not expensive-fast.
+		tr.planArrival(cands, slotBT, sk)
+		require.Len(t, c.rungs, 1)
+		assert.Equal(t, "cheap-a", c.rungs[0].id)
+		assert.Equal(t, sk.Add(-150*time.Millisecond), c.rungs[0].at)
+
+		// Tail retries cycle cheap-a -> cheap-b -> expensive-fast.
+		c.rungs = nil
+		c.ladder = true
+		c.lastDone = time.Now()
+		tr.addTail(cands, time.Now(), bt, false)
+		tr.addTail(cands, time.Now(), bt, false)
+		tr.addTail(cands, time.Now(), bt, false)
+		require.Len(t, c.rungs, 3)
+		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{c.rungs[0].id, c.rungs[1].id, c.rungs[2].id})
+	})
+
+	t.Run("staleVoters picks stale voters in freshness-then-selection order", func(t *testing.T) {
+		n := newClockNet(t, "evm:clock-stale",
+			laneVoter{id: "cheap-a", interval: 10 * time.Second, rtt: 150 * time.Millisecond, polled: true},
+			laneVoter{id: "cheap-b", interval: 10 * time.Second, rtt: 120 * time.Millisecond, polled: true},
+			laneVoter{id: "expensive-fast", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+			laneVoter{id: "jumper", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+		)
+		tr := n.c
+		c := &tr.clock
+		c.voter("cheap-a").rtt, c.voter("cheap-a").samples = 150*time.Millisecond, 1
+		c.voter("cheap-b").rtt, c.voter("cheap-b").samples = 120*time.Millisecond, 1
+		c.voter("expensive-fast").rtt, c.voter("expensive-fast").samples = 15*time.Millisecond, 1
+		c.bound("cheap-a", 10*time.Millisecond, true)
+		c.bound("cheap-b", 10*time.Millisecond, true)
+		c.bound("expensive-fast", 0, true)
+
+		cands := []clockCandidate{
+			{id: "cheap-a", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+			{id: "cheap-b", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+			{id: "expensive-fast", interval: 10 * time.Second, poller: justAsked{common.NewFakeEvmStatePoller(0, 0)}},
+		}
+		now := time.Now()
+
+		// Seed pins at block 5 for all 3 non-jumping voters.
+		for k := uint64(1); k <= 5; k++ {
+			h, err := parseChainHeader(testHeader(k, testHash("a", k), testHash("a", k-1)))
+			require.NoError(t, err)
+			for _, id := range []string{"cheap-a", "cheap-b", "expensive-fast"} {
+				tr.observeSource(id, h, now.Add(-2*time.Second), HeaderPolled)
+			}
+		}
+		tr.Sync(t.Context())
+		c.taken["cheap-a"] = now.Add(-2 * time.Second)
+		c.taken["cheap-b"] = now.Add(-2 * time.Second)
+		c.taken["expensive-fast"] = now.Add(-2 * time.Second)
+
+		// Jumper votes unlinked block 9 (3 on pins vs 1 on jumped tree -> needs 2 voters to outvote pins).
+		jh, err := parseChainHeader(testHeader(9, testHash("b", 9), testHash("b", 8)))
+		require.NoError(t, err)
+		tr.observeSource("jumper", jh, now, HeaderPolled)
+		tr.Sync(t.Context())
+
+		stale := tr.staleVoters(cands, cands, bt)
+		require.Len(t, stale, 2)
+		assert.Equal(t, []string{"cheap-a", "cheap-b"}, []string{stale[0].id, stale[1].id})
+	})
 }
