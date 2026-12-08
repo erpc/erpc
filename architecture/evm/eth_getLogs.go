@@ -98,6 +98,23 @@ func getLogsConcreteRangeSize(ctx context.Context, rpcReq *common.JsonRpcRequest
 	return 0, false
 }
 
+func buildGetLogsByBlockHashRequest(blockHash string, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
+	filter := map[string]interface{}{
+		"blockHash": blockHash,
+	}
+	if address != nil {
+		filter["address"] = address
+	}
+	if topics != nil {
+		filter["topics"] = topics
+	}
+	jrq := common.NewJsonRpcRequest("eth_getLogs", []interface{}{filter})
+	if err := jrq.SetID(util.RandomID()); err != nil {
+		return nil, err
+	}
+	return jrq, nil
+}
+
 func BuildGetLogsRequest(fromBlock, toBlock int64, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
 	fb, err := common.NormalizeHex(fromBlock)
 	if err != nil {
@@ -752,6 +769,7 @@ func (g *GetLogsMultiResponseWriter) Release() {
 type ethGetLogsSubRequest struct {
 	fromBlock int64
 	toBlock   int64
+	blockHash string
 	address   interface{}
 	topics    interface{}
 }
@@ -773,33 +791,43 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 		return nil, fmt.Errorf("invalid filter format")
 	}
 
-	fb, tb, err := extractBlockRange(filter)
-	if err != nil {
-		return nil, err
+	var (
+		fb, tb    int64
+		blockHash string
+	)
+	if bh, ok := filter["blockHash"].(string); ok && bh != "" {
+		blockHash = bh
+	} else {
+		fb, tb, err = extractBlockRange(filter)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	n := r.Network()
 
-	// First try splitting by block range
-	blockRange := tb - fb + 1
-	if blockRange > 1 {
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"block_range",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
+	// First try splitting by block range (only applicable to numbered ranges).
+	if blockHash == "" {
+		blockRange := tb - fb + 1
+		if blockRange > 1 {
+			if n != nil {
+				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+					n.ProjectId(),
+					n.Label(),
+					"block_range",
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+			}
+			mid := fb + (blockRange / 2)
+			return []ethGetLogsSubRequest{
+				{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
+				{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
+			}, nil
 		}
-		mid := fb + (blockRange / 2)
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
-			{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
-		}, nil
 	}
 
-	// If single block, try splitting by address
+	// If single block (numbered or EIP-234 blockHash), try splitting by address
 	addresses, ok := filter["address"].([]interface{})
 	if ok && len(addresses) > 1 {
 		mid := len(addresses) / 2
@@ -813,8 +841,8 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 			).Inc()
 		}
 		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: tb, address: addresses[:mid], topics: filter["topics"]},
-			{fromBlock: fb, toBlock: tb, address: addresses[mid:], topics: filter["topics"]},
+			{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[:mid], topics: filter["topics"]},
+			{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[mid:], topics: filter["topics"]},
 		}, nil
 	}
 
@@ -838,8 +866,8 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 			leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
 			rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
 			return []ethGetLogsSubRequest{
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: leftTopics},
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: rightTopics},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: leftTopics},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: rightTopics},
 			}, nil
 		}
 	}
@@ -916,7 +944,13 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 				<-semaphore
 			}()
 
-			srq, err := BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			var srq *common.JsonRpcRequest
+			var err error
+			if req.blockHash != "" {
+				srq, err = buildGetLogsByBlockHashRequest(req.blockHash, req.address, req.topics)
+			} else {
+				srq, err = BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			}
 			logger.Debug().
 				Object("request", srq).
 				Msg("executing eth_getLogs sub-request")

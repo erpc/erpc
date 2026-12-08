@@ -351,6 +351,39 @@ func TestSplitEthGetLogsRequest(t *testing.T) {
 				{fromBlock: 1, toBlock: 1, address: "0x123", topics: []interface{}{[]interface{}{"0xdef", "0xghi"}}},
 			},
 		},
+		{
+			name: "split blockHash by addresses",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+				"address":   []interface{}{"0x123", "0x456"},
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111", address: []interface{}{"0x123"}, topics: []interface{}{"0xabc"}},
+				{blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111", address: []interface{}{"0x456"}, topics: []interface{}{"0xabc"}},
+			},
+		},
+		{
+			name: "split blockHash by topics0 OR list",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+				"address":   "0x123",
+				"topics":    []interface{}{[]interface{}{"0xabc", "0xdef"}},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x2222222222222222222222222222222222222222222222222222222222222222", address: "0x123", topics: []interface{}{[]interface{}{"0xabc"}}},
+				{blockHash: "0x2222222222222222222222222222222222222222222222222222222222222222", address: "0x123", topics: []interface{}{[]interface{}{"0xdef"}}},
+			},
+		},
+		{
+			name: "cannot split blockHash further",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+				"address":   "0x123",
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectError: true,
+		},
 	}
 
 	for _, tt := range tests {
