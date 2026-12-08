@@ -154,8 +154,11 @@ func (e *executor) Run(
 	// upstream (req.UpstreamIdx is still 0), so the reorder takes effect.
 	// Best-effort: shortfalls fall through to lowParticipantsBehavior /
 	// agreementThreshold like organic low participation.
+	promotedCount := 0
 	if len(e.config.requiredParticipants) > 0 {
-		if reordered := reorderForParticipantQuota(originalReq.Upstreams(), e.config.requiredParticipants); len(reordered) > 0 {
+		var reordered []common.Upstream
+		reordered, promotedCount = reorderForParticipantQuotaWithCount(originalReq.Upstreams(), e.config.requiredParticipants)
+		if len(reordered) > 0 {
 			originalReq.SetUpstreams(reordered)
 		}
 	}
@@ -193,6 +196,7 @@ func (e *executor) Run(
 		in,
 		startTime,
 		consensusSpan,
+		promotedCount,
 	)
 	if out == nil {
 		return nil, nil
@@ -220,6 +224,7 @@ func (e *executor) executeConsensus(
 	in inner,
 	startTime time.Time,
 	consensusSpan trace.Span,
+	promotedCount int,
 ) *slotResult {
 	ctx, collectionSpan := common.StartDetailSpan(ctx, "Consensus.CollectResponses")
 	// NOTE: collectionSpan.End() is owned by runAnalyzer (in its deferred
@@ -253,20 +258,18 @@ func (e *executor) executeConsensus(
 		}
 	}()
 
-	// Spawn only as many participants as configured by policy
+	// Spawn only as many participants as configured by policy. In lazyParticipants
+	// mode, launch the minimum initial wave that can reach an unassailable quorum
+	// and hold reserve tiebreaker slots until a failure, empty result, dispute, or
+	// tiebreakerDelay requires them.
 	maxToSpawn := e.maxParticipants
 	if maxToSpawn <= 0 {
 		maxToSpawn = 1
 	}
-	// Record on the request's ExecState that THIS request went through
-	// the consensus executor and how many participants we spawned. Read
-	// downstream by diagnostic surfaces (admin endpoints, response
-	// headers, the simulator's lifecycle drawer) so operators can tell
-	// "this request was a consensus race" from "this was a hedge race"
-	// — the two look similar in the per-attempt log otherwise.
-	if st := originalReq.ExecState(); st != nil {
-		st.ConsensusSlots.Add(int32(maxToSpawn))
-	}
+	method, _ := originalReq.Method()
+	initialWave := e.computeInitialParticipants(maxToSpawn, method, promotedCount)
+	lazyMode := initialWave < maxToSpawn
+
 	responseChan := make(chan *execResult, maxToSpawn)
 	pace := newRoundPace(maxToSpawn)
 	// Per-slot cancellable child contexts let us cancel losers explicitly.
@@ -275,15 +278,23 @@ func (e *executor) executeConsensus(
 	// AND has the request bound for downstream helpers that read
 	// common.RequestContextKey.
 	attemptCancels := make([]context.CancelFunc, maxToSpawn)
-	for i := 0; i < maxToSpawn; i++ {
+	spawnSlot := func(idx int) {
+		// Record on the request's ExecState how many participants actually ran
+		// (read by X-ERPC-Consensus-Slots and diagnostic surfaces).
+		if st := originalReq.ExecState(); st != nil {
+			st.ConsensusSlots.Add(1)
+		}
 		slotCtx := context.WithValue(cancellableCtx, common.RequestContextKey, originalReq)
 		// Mark the slot so upstream attempts made under it are attributed to
 		// consensus fan-out (Reason = consensus_slot) in the attempt log,
 		// the X-ERPC-Upstreams trace, and erpc_upstream_selection_total.
 		slotCtx = common.WithConsensusSlot(slotCtx)
-		slotCtx = common.WithSlotPace(slotCtx, pace.slots[i])
-		slotCtx, attemptCancels[i] = context.WithCancel(slotCtx)
-		go e.executeParticipant(slotCtx, lg, labels, in, originalReq, i, responseChan, pace)
+		slotCtx = common.WithSlotPace(slotCtx, pace.slots[idx])
+		slotCtx, attemptCancels[idx] = context.WithCancel(slotCtx)
+		go e.executeParticipant(slotCtx, lg, labels, in, originalReq, idx, responseChan, pace)
+	}
+	for i := 0; i < initialWave; i++ {
+		spawnSlot(i)
 	}
 
 	// outcomeCh is buffered so the analyzer can signal the caller and
@@ -301,8 +312,9 @@ func (e *executor) executeConsensus(
 	// a closed file.
 	inflightAnalyzers.add()
 	go e.runAnalyzer(
-		ctx, lg, originalReq, labels,
-		responseChan, attemptCancels, maxToSpawn, cancelRemaining,
+		ctx, cancellableCtx, lg, originalReq, labels,
+		responseChan, attemptCancels, initialWave, maxToSpawn, lazyMode,
+		spawnSlot, cancelRemaining,
 		outcomeCh, analyzerDone, collectionSpan, pace,
 	)
 
@@ -397,12 +409,16 @@ func (e *executor) handleCallerAbandoned(
 // panic handler preserves this invariant.
 func (e *executor) runAnalyzer(
 	ctx context.Context,
+	roundCtx context.Context,
 	lg *zerolog.Logger,
 	originalReq *common.NormalizedRequest,
 	labels metricsLabels,
 	responseChan <-chan *execResult,
 	attemptCancels []context.CancelFunc,
+	initialSpawned int,
 	maxToSpawn int,
+	lazyMode bool,
+	spawnSlot func(idx int),
 	cancelRemaining func(),
 	outcomeCh chan<- consensusOutcome,
 	analyzerDone chan<- struct{},
@@ -460,6 +476,67 @@ func (e *executor) runAnalyzer(
 	// arm-timer logic treats 0 as "no cap".
 	maxWaitOnResult := e.config.maxWaitOnResult.ResolveForRequest(originalReq)
 	maxWaitOnEmpty := e.config.maxWaitOnEmpty.ResolveForRequest(originalReq)
+	tiebreakerDelay := e.config.tiebreakerDelay.ResolveForRequest(originalReq)
+	spawned := initialSpawned
+
+	var tiebreakerDeadline time.Time
+	var tiebreakerTimer *time.Timer
+	stopTiebreakerTimer := func() {
+		if tiebreakerTimer != nil {
+			if !tiebreakerTimer.Stop() {
+				select {
+				case <-tiebreakerTimer.C:
+				default:
+				}
+			}
+			tiebreakerTimer = nil
+		}
+		tiebreakerDeadline = time.Time{}
+	}
+	armTiebreaker := func(d time.Time) {
+		if !lazyMode || spawned >= maxToSpawn || d.IsZero() {
+			return
+		}
+		if !tiebreakerDeadline.IsZero() && !d.Before(tiebreakerDeadline) {
+			return
+		}
+		tiebreakerDeadline = d
+		remaining := time.Until(tiebreakerDeadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+		if tiebreakerTimer == nil {
+			tiebreakerTimer = time.NewTimer(remaining)
+		} else {
+			if !tiebreakerTimer.Stop() {
+				select {
+				case <-tiebreakerTimer.C:
+				default:
+				}
+			}
+			tiebreakerTimer.Reset(remaining)
+		}
+	}
+	tiebreakerTimerC := func() <-chan time.Time {
+		if tiebreakerTimer == nil {
+			return nil
+		}
+		return tiebreakerTimer.C
+	}
+	spawnReserve := func() bool {
+		if spawned >= maxToSpawn || roundCtx.Err() != nil {
+			return false
+		}
+		spawnSlot(spawned)
+		spawned++
+		if spawned >= maxToSpawn {
+			stopTiebreakerTimer()
+		}
+		return true
+	}
+	if lazyMode && spawned < maxToSpawn && tiebreakerDelay > 0 {
+		armTiebreaker(time.Now().Add(tiebreakerDelay))
+	}
 
 	// waitDeadline tracks the earliest of:
 	//   - first-response-ever  + maxWaitOnEmpty   (only set when > 0)
@@ -467,6 +544,12 @@ func (e *executor) runAnalyzer(
 	// A zero value means "no cap, wait for every participant".
 	var waitDeadline time.Time
 	var waitTimer *time.Timer
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
+		}
+		stopTiebreakerTimer()
+	}()
 	armTimer := func(d time.Time) {
 		if d.IsZero() {
 			return
@@ -565,8 +648,24 @@ func (e *executor) runAnalyzer(
 	// the loop analysed an earlier one.
 	capFired := false
 	endIfIdle := func(received int) bool {
-		if shortCircuited || capFired || !pace.idleThrough(waitDeadline, received) {
+		if shortCircuited || capFired || !pace.idleThrough(waitDeadline, received, spawned) {
 			return false
+		}
+		// If every currently-spawned slot still out is sleeping past waitDeadline
+		// and reserve tiebreaker slots exist, wake a reserve slot instead of
+		// ending the round prematurely.
+		if lazyMode && spawned < maxToSpawn {
+			if spawnReserve() {
+				if spawned < maxToSpawn {
+					if tiebreakerDelay > 0 {
+						armTiebreaker(time.Now().Add(tiebreakerDelay))
+					}
+					if !waitDeadline.IsZero() {
+						armTiebreaker(time.Now().Add(time.Until(waitDeadline) / 2))
+					}
+				}
+				return false
+			}
 		}
 		waitCapped = true
 		idleCapped = true
@@ -576,10 +675,21 @@ func (e *executor) runAnalyzer(
 		return true
 	}
 
-	// Collect responses. Every participant is guaranteed to write exactly
+	syncTiebreakerWithWaitDeadline := func() {
+		if !lazyMode || spawned >= maxToSpawn || waitDeadline.IsZero() {
+			return
+		}
+		rem := time.Until(waitDeadline)
+		if rem <= 0 {
+			return
+		}
+		armTiebreaker(time.Now().Add(rem / 2))
+	}
+
+	// Collect responses. Every spawned participant is guaranteed to write exactly
 	// once to responseChan (see executeParticipant: all exit paths + panic
 	// recovery write; channel is buffered to maxToSpawn so writes never block).
-	for received := 0; received < maxToSpawn; {
+	for received := 0; received < spawned; {
 		var resp *execResult
 		if capFired {
 			select {
@@ -597,6 +707,18 @@ func (e *executor) runAnalyzer(
 				received++
 			case <-timerC():
 				capFired = true
+				stopTiebreakerTimer()
+			case <-tiebreakerTimerC():
+				tiebreakerTimer = nil
+				tiebreakerDeadline = time.Time{}
+				if !shortCircuited && spawned < maxToSpawn {
+					if spawnReserve() && spawned < maxToSpawn {
+						if tiebreakerDelay > 0 {
+							armTiebreaker(time.Now().Add(tiebreakerDelay))
+						}
+						syncTiebreakerWithWaitDeadline()
+					}
+				}
 			case <-pace.wake:
 				endIfIdle(received)
 			}
@@ -630,6 +752,7 @@ func (e *executor) runAnalyzer(
 		if reason, ok := e.shouldShortCircuit(winner, analysis); ok {
 			shortCircuited = true
 			shortCircuitReason = reason
+			stopTiebreakerTimer()
 
 			markWinningParticipants(originalReq, winner, analysis)
 			// Release caller immediately. The winner won't change even if
@@ -639,10 +762,20 @@ func (e *executor) runAnalyzer(
 			if e.config.fireAndForget {
 				lg.Debug().
 					Str("reason", reason).
-					Int("remaining", maxToSpawn-received).
+					Int("remaining", spawned-received).
 					Msg("fire-and-forget mode: remaining requests complete in background")
 			} else {
 				cancelAttempts()
+			}
+		} else if lazyMode && !capFired && spawned < maxToSpawn {
+			target := e.neededParticipants(analysis, received, spawned, maxToSpawn)
+			for spawned < target {
+				if !spawnReserve() {
+					break
+				}
+			}
+			if spawned < maxToSpawn {
+				syncTiebreakerWithWaitDeadline()
 			}
 		}
 		// A slot may have gone idle before this response armed the cap.
@@ -653,6 +786,7 @@ func (e *executor) runAnalyzer(
 	if waitTimer != nil {
 		waitTimer.Stop()
 	}
+	stopTiebreakerTimer()
 
 	// All participants accounted for, or wait-cap returned early with a
 	// partial bag. If no short-circuit already released the caller,
@@ -683,6 +817,8 @@ func (e *executor) runAnalyzer(
 		attribute.Bool("short_circuited", shortCircuited),
 		attribute.Bool("wait_capped", waitCapped),
 		attribute.Bool("idle_capped", idleCapped),
+		attribute.Bool("lazy_participants", lazyMode),
+		attribute.Int("participants.spawned", spawned),
 		attribute.Int("responses.collected", len(responses)),
 	)
 
@@ -871,21 +1007,128 @@ func newRoundPace(n int) *roundPace {
 // falls before deadline, the cap never fires: the round returns what it holds
 // instead of a timeout error, since no slot could answer before either. A zero
 // deadline means no cap is armed: the round waits for every slot.
-func (p *roundPace) idleThrough(deadline time.Time, received int) bool {
+func (p *roundPace) idleThrough(deadline time.Time, received int, spawned int) bool {
 	if deadline.IsZero() {
 		return false
 	}
+	if spawned > len(p.slots) {
+		spawned = len(p.slots)
+	}
 	delivered := 0
-	for i, s := range p.slots {
+	for i := 0; i < spawned; i++ {
 		if p.delivered[i].Load() {
 			delivered++
 			continue
 		}
-		if !s.IdleThrough(deadline) {
+		if !p.slots[i].IdleThrough(deadline) {
 			return false
 		}
 	}
-	return delivered == received && delivered < len(p.slots)
+	return delivered == received && delivered < spawned
+}
+
+// computeInitialParticipants returns the number of consensus participant slots
+// to launch at t=0. When lazyParticipants is disabled or short-circuiting is
+// structurally impossible (fireAndForget, preferLargerResponses, tx broadcasts,
+// or preferHighestValueFor on this method), it returns maxToSpawn (eager).
+// Otherwise it returns the smallest wave that can satisfy agreementThreshold,
+// achieve an unassailable lead (2*W >= maxToSpawn), and include all promoted
+// requiredParticipants upfront.
+func (e *executor) computeInitialParticipants(maxToSpawn int, method string, promotedCount int) int {
+	if !e.config.lazyParticipants || maxToSpawn <= 1 {
+		return maxToSpawn
+	}
+	if e.config.fireAndForget || e.config.preferLargerResponses || isTxBroadcastMethod(method) {
+		return maxToSpawn
+	}
+	if _, ok := methodFields(e.config.preferHighestValueFor, method); ok {
+		return maxToSpawn
+	}
+	threshold := e.config.agreementThreshold
+	if threshold < 1 {
+		threshold = 1
+	}
+	initial := threshold
+	if unassailableMin := (maxToSpawn + 1) / 2; unassailableMin > initial {
+		initial = unassailableMin
+	}
+	if promotedCount > initial {
+		initial = promotedCount
+	}
+	if initial >= maxToSpawn {
+		return maxToSpawn
+	}
+	return initial
+}
+
+// neededParticipants computes the minimum total spawned participant count
+// needed for the round to still reach a short-circuitable quorum (or advance
+// after the current wave finishes without short-circuiting). Never shrinks
+// below spawned and never exceeds maxToSpawn.
+func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spawned, maxToSpawn int) int {
+	target := spawned
+	if received >= spawned && spawned < maxToSpawn {
+		target = spawned + 1
+	}
+	if analysis == nil {
+		if target > maxToSpawn {
+			return maxToSpawn
+		}
+		return target
+	}
+
+	threshold := e.config.agreementThreshold
+	if threshold < 1 {
+		threshold = 1
+	}
+
+	var bestNonEmptyGroup *responseGroup
+	for _, g := range analysis.getValidGroups() {
+		if g.ResponseType == ResponseTypeNonEmpty && (bestNonEmptyGroup == nil || g.Count > bestNonEmptyGroup.Count) {
+			bestNonEmptyGroup = g
+		}
+	}
+	bestNonEmpty := 0
+	if bestNonEmptyGroup != nil {
+		bestNonEmpty = bestNonEmptyGroup.Count
+	}
+	secondOtherForNonEmpty := 0
+	for _, g := range analysis.getValidGroups() {
+		if bestNonEmptyGroup != nil && g.Hash == bestNonEmptyGroup.Hash {
+			continue
+		}
+		if g.Count > secondOtherForNonEmpty {
+			secondOtherForNonEmpty = g.Count
+		}
+	}
+
+	needThreshold := received + max(threshold-bestNonEmpty, 0)
+	needLead := (maxToSpawn + received + secondOtherForNonEmpty - bestNonEmpty + 1) / 2
+	need := max(needThreshold, needLead)
+
+	acceptMostCommon := e.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
+		e.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
+	canShortCircuitErr := !(acceptMostCommon && (e.config.preferNonEmpty || e.config.preferLargerResponses))
+	if canShortCircuitErr {
+		bestErr := 0
+		for _, g := range analysis.getValidGroups() {
+			if g.ResponseType == ResponseTypeConsensusError && g.Count > bestErr {
+				bestErr = g.Count
+			}
+		}
+		needErr := received + max(threshold-bestErr, 0)
+		if needErr < need {
+			need = needErr
+		}
+	}
+
+	if need > target {
+		target = need
+	}
+	if target > maxToSpawn {
+		target = maxToSpawn
+	}
+	return target
 }
 
 // executeParticipant runs a single upstream request within a goroutine.

@@ -448,3 +448,56 @@ func TestConsensusPolicy_ExtendsWithNestedSelectorRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must not itself define customPolicy or policies")
 }
+
+func TestConsensusPolicy_LazyParticipantsAndTiebreakerDelay(t *testing.T) {
+	const src = `
+maxParticipants: 3
+agreementThreshold: 2
+lazyParticipants: true
+tiebreakerDelay: 40ms
+policies:
+  eager:
+    extends: default
+    lazyParticipants: false
+  inherit:
+    extends: default
+`
+	var c ConsensusPolicyConfig
+	require.NoError(t, yaml.Unmarshal([]byte(src), &c))
+	require.NoError(t, c.SetDefaults())
+	require.NoError(t, c.Validate())
+	assert.True(t, c.LazyParticipants)
+	require.NotNil(t, c.TiebreakerDelay)
+	assert.Equal(t, Duration(40*time.Millisecond), c.TiebreakerDelay.Base)
+
+	assert.False(t, c.Policies["eager"].LazyParticipants, "explicit false overlays a true base")
+	assert.True(t, c.Policies["inherit"].LazyParticipants, "omitted field inherits base")
+	require.NotNil(t, c.Policies["inherit"].TiebreakerDelay)
+	assert.Equal(t, Duration(40*time.Millisecond), c.Policies["inherit"].TiebreakerDelay.Base)
+
+	cp := c.Copy()
+	require.NotNil(t, cp.TiebreakerDelay)
+	cp.TiebreakerDelay.Base = Duration(99 * time.Millisecond)
+	assert.Equal(t, Duration(40*time.Millisecond), c.TiebreakerDelay.Base, "Copy must deep-copy TiebreakerDelay")
+
+	// JSON unmarshal preserves explicit lazyParticipants: false over a true base.
+	var jc ConsensusPolicyConfig
+	require.NoError(t, jc.UnmarshalJSON([]byte(`{"maxParticipants":3,"agreementThreshold":2,"lazyParticipants":true,"tiebreakerDelay":"25ms","policies":{"eager":{"extends":"default","lazyParticipants":false}}}`)))
+	require.NoError(t, jc.SetDefaults())
+	require.NoError(t, jc.Validate())
+	assert.True(t, jc.LazyParticipants)
+	assert.False(t, jc.Policies["eager"].LazyParticipants)
+	require.NotNil(t, jc.TiebreakerDelay)
+	assert.Equal(t, Duration(25*time.Millisecond), jc.TiebreakerDelay.Base)
+
+	// Invalid tiebreakerDelay quantile or negative duration is rejected by Validate().
+	bad := validConsensusBase()
+	bad.LazyParticipants = true
+	bad.TiebreakerDelay = &AdaptiveDuration{Quantile: 1.5, Max: Duration(time.Second)}
+	require.Error(t, bad.Validate())
+
+	badNeg := validConsensusBase()
+	badNeg.LazyParticipants = true
+	badNeg.TiebreakerDelay = NewStaticDuration(-5 * time.Millisecond)
+	require.Error(t, badNeg.Validate())
+}
