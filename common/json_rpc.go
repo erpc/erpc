@@ -722,10 +722,11 @@ func (r *JsonRpcResponse) WriteResultTo(w io.Writer, trimSides bool) (n int64, e
 
 	if len(r.result) > 0 {
 		if trimSides {
-			if len(r.result) <= 2 {
+			trimmed := trimASCIIWhitespace(r.result)
+			if len(trimmed) <= 2 {
 				return 0, nil
 			}
-			nn, err := w.Write(r.result[1 : len(r.result)-1])
+			nn, err := w.Write(trimmed[1 : len(trimmed)-1])
 			return int64(nn), err
 		}
 		nn, err := w.Write(r.result)
@@ -793,6 +794,34 @@ func (r *JsonRpcResponse) Clone() (*JsonRpcResponse, error) {
 	}
 
 	return clone, nil
+}
+
+// HasNonEmptyArrayResult reports whether r carries a non-empty JSON array
+// result (either raw bytes whose trimmed form is "[...]" with non-whitespace
+// elements, or a non-empty resultWriter). Unlike ResultPresence, this strictly
+// rejects malformed non-array values (such as `"0x"`, `123`, or `{}`) so array
+// splicers like GetLogsMultiResponseWriter never emit invalid merged JSON.
+func (r *JsonRpcResponse) HasNonEmptyArrayResult() bool {
+	if r == nil {
+		return false
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	if len(r.result) > 0 {
+		trimmed := trimASCIIWhitespace(r.result)
+		if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+			return false
+		}
+		return len(trimASCIIWhitespace(trimmed[1:len(trimmed)-1])) > 0
+	}
+
+	if r.resultWriter != nil {
+		return !r.resultWriter.IsEmptyArray()
+	}
+
+	return false
 }
 
 // ResultPresence classifies this response's result payload into ResultPresent,

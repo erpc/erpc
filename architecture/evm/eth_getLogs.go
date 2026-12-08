@@ -653,8 +653,8 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 
 	first := true
 	for _, response := range responses {
-		if response == nil || response.ResultPresence("eth_getLogs") != common.ResultPresent {
-			continue // Skip empty results
+		if response == nil || !response.HasNonEmptyArrayResult() {
+			continue // Skip empty or malformed non-array results before trimming brackets
 		}
 
 		if !first {
@@ -699,7 +699,7 @@ func (g *GetLogsMultiResponseWriter) IsEmptyArray() bool {
 		if response == nil {
 			continue
 		}
-		if response.ResultPresence("eth_getLogs") == common.ResultPresent {
+		if response.HasNonEmptyArrayResult() {
 			return false
 		}
 	}

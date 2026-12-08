@@ -398,27 +398,7 @@ func (e *networkExecutor) runRetry(
 			firstInformativeErr = err
 		}
 		if resp != nil {
-			if bestResp == nil {
-				bestResp = resp
-			} else if resp != bestResp {
-				prevRank := 0
-				if !bestResp.IsObjectNull(ctx) {
-					prevRank = bestResp.ResultPresence(ctx).Rank()
-				}
-				newRank := 0
-				if !resp.IsObjectNull(ctx) {
-					newRank = resp.ResultPresence(ctx).Rank()
-				}
-				if newRank >= prevRank {
-					// Never release a response still borrowed by req.LastValidResponse.
-					if req == nil || req.LastValidResponse() != bestResp {
-						bestResp.Release()
-					}
-					bestResp = resp
-				} else if req == nil || req.LastValidResponse() != resp {
-					resp.Release()
-				}
-			}
+			bestResp = pickHigherRankedResponse(ctx, req, bestResp, resp)
 		}
 
 		d := e.computeDelay(ctx, req, resp, err, attempt)
@@ -504,6 +484,47 @@ func blockSkipsAllFinal(err error) bool {
 	return len(causes) > 0
 }
 
+// pickHigherRankedResponse selects the richer response by ResultPresence.Rank
+// (Present > EmptySet > Absent), keeping prev on equal rank (matching
+// NormalizedRequest.SetLastValidResponse) and safely releasing whichever
+// response is discarded when it is not borrowed by req.LastValidResponse.
+func pickHigherRankedResponse(ctx context.Context, req *common.NormalizedRequest, prev, next *common.NormalizedResponse) *common.NormalizedResponse {
+	if next == nil || next.IsObjectNull(ctx) {
+		return prev
+	}
+	if prev == nil || prev.IsObjectNull(ctx) {
+		return next
+	}
+	if prev == next {
+		return prev
+	}
+	if next.ResultPresence(ctx).Rank() > prev.ResultPresence(ctx).Rank() {
+		if req == nil || req.LastValidResponse() != prev {
+			prev.Release()
+		}
+		return next
+	}
+	if req == nil || req.LastValidResponse() != next {
+		next.Release()
+	}
+	return prev
+}
+
+// isRetryableNonMissingPeerErr reports whether err is a transient peer failure
+// (e.g. 503, 429, timeout, transport error) rather than missing data or a
+// deterministic method/skip/cancellation verdict.
+func isRetryableNonMissingPeerErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !common.HasErrorCode(err, common.ErrCodeEndpointMissingData) &&
+		!common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) &&
+		!common.HasErrorCode(err, common.ErrCodeUpstreamMethodIgnored) &&
+		!common.HasErrorCode(err, common.ErrCodeUpstreamRequestSkipped) &&
+		!common.HasErrorCode(err, common.ErrCodeEndpointRequestCanceled) &&
+		common.IsRetryableTowardNetwork(err)
+}
+
 // classifyExhaustedCauses partitions an ErrUpstreamsExhausted's per-upstream
 // causes into whether any non-missing-data peer suffered a retryable failure
 // (e.g. 503, 429, timeout) versus whether any peer returned missing-data (and
@@ -520,10 +541,7 @@ func classifyExhaustedCauses(ue *common.ErrUpstreamsExhausted) (hasRetryablePeer
 			}
 			continue
 		}
-		if !common.HasErrorCode(c, common.ErrCodeEndpointUnsupported) &&
-			!common.HasErrorCode(c, common.ErrCodeUpstreamMethodIgnored) &&
-			!common.HasErrorCode(c, common.ErrCodeUpstreamRequestSkipped) &&
-			common.IsRetryableTowardNetwork(c) {
+		if isRetryableNonMissingPeerErr(c) {
 			hasRetryablePeerErr = true
 		}
 	}

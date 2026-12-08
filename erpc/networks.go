@@ -3346,6 +3346,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 		var bestResp *common.NormalizedResponse
 		var lastErr error
+		var hasRetryablePeerErr atomic.Bool
 		maxLoopIterations := effectiveReq.UpstreamsCount()
 		if oneUpstreamOnly {
 			maxLoopIterations = 1
@@ -3677,9 +3678,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						// answer stays the result, never a missing-data
 						// error made up from it.
 						if r != nil && !r.IsObjectNull() {
-							bestResp = r
+							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
 						} else {
 							lastErr = err
+							if isRetryableNonMissingPeerErr(err) {
+								hasRetryablePeerErr.Store(true)
+							}
 							common.SetTraceSpanError(loopSpan, err)
 						}
 						loopSpan.End()
@@ -3718,6 +3722,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							verr = e
 						}
 						effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
+						if verr != nil && isRetryableNonMissingPeerErr(verr) {
+							hasRetryablePeerErr.Store(true)
+						}
 						if vr != nil {
 							vr.SetUpstream(v)
 							vr.WithRequest(effectiveReq)
@@ -3743,7 +3750,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits
 							// on any that failed or a sibling in flight.
-							bestResp = r
+							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
 							loopSpan.SetStatus(codes.Ok, "")
 							loopSpan.End()
 							break
@@ -3781,12 +3788,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					return nil, err
 				}
 
-				// Track best result and continue to next upstream.
+				// Track best result (preserving presence rank: Present > EmptySet > Absent)
+				// and continue to next upstream.
 				if err != nil {
 					lastErr = err
+					if isRetryableNonMissingPeerErr(err) {
+						hasRetryablePeerErr.Store(true)
+					}
 					common.SetTraceSpanError(loopSpan, err)
 				} else if r != nil {
-					bestResp = r
+					bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
 					loopSpan.SetStatus(codes.Ok, "")
 					if !failsafeExecutor.acceptsResult(loopCtx, method, r) && n.cfg.Failover.Enabled() && emptyIsMiss(loopCtx) {
 						lastErr = common.NewErrEndpointMissingData(
@@ -3884,10 +3895,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		}
 
 		// All upstreams tried. Return the best result for the retry/hedge
-		// wrapper to evaluate. Prefer a valid response over an error so
-		// the delay function can detect empty results and apply
-		// emptyResultDelay.
-		if bestResp != nil {
+		// wrapper to evaluate — unless this non-consensus sweep collected only
+		// an unaccepted non-present response (e.g. null or unproven []) alongside
+		// a retryable peer failure (e.g. 503, timeout). In that case, return the
+		// aggregated ErrUpstreamsExhausted so retry/hedge policy retries the
+		// failed peer (even on finalized reads or when RetryEmpty is false);
+		// bestResp stays preserved in effectiveReq.LastValidResponse() as the
+		// fallback if retries still exhaust.
+		if bestResp != nil && (failsafeExecutor.HasConsensus() || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()
@@ -3895,6 +3910,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			bestResp.SetRetries(s.Retries)
 			bestResp.SetHedges(s.Hedges)
 			return bestResp, nil
+		}
+		if bestResp != nil {
+			effectiveReq.SetLastValidResponse(execSpanCtx, bestResp)
 		}
 
 		// For consensus, return the raw upstream error so the consensus
@@ -3993,6 +4011,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// This avoids failing with "retry" error, when we actually do have a response but blockNumber is null since tx is pending.
 			resp = lvr
 			req.SetLastUpstream(resp.Upstream())
+			s := req.ExecState().Snapshot()
+			resp.SetAttempts(s.Attempts)
+			resp.SetRetries(s.Retries)
+			resp.SetHedges(s.Hedges)
 		} else {
 			if mlx != nil {
 				mlx.Close(ctx, nil, translatedErr)

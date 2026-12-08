@@ -187,40 +187,6 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 		telemetry.ObserverHandle(telemetry.MetricIntegrityOverhead, p.Config.Id, network.Label(), method).Observe(oh.Seconds())
 	}
 
-	// Pick the shadow targets before any work for them: the response is
-	// parsed and cloned only when one takes this request. Non-client primary
-	// errors (missing data, consensus disputes, retry/upstream exhaustion) are
-	// also mirrored so shadow deployments observe error -> present/empty_set
-	// transitions directly.
-	if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 {
-		if resp != nil {
-			jrr, jerr := resp.JsonRpcResponse(ctx)
-			if jerr != nil || jrr == nil {
-				if jerr != nil {
-					lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
-				} else {
-					lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
-				}
-			} else {
-				jrc, cerr := jrr.Clone()
-				if cerr != nil {
-					lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
-				} else {
-					cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
-					cloneResp.WithSourceOf(resp)
-					cloneResp.SetAttempts(resp.Attempts())
-					cloneResp.SetRetries(resp.Retries())
-					cloneResp.SetHedges(resp.Hedges())
-					cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
-					cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
-					go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, resp.Finality(ctx))
-				}
-			}
-		} else if shouldMirrorPrimaryError(nq, err) {
-			go p.executeShadowRequests(ctx, network, shadows, nq, nil, err, reqFinality)
-		}
-	}
-
 	if err != nil {
 		common.SetTraceSpanError(span, err)
 	}
@@ -232,6 +198,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	if err == nil && resp != nil {
+		p.dispatchShadow(ctx, &lg, network, method, nq, resp, nil, finality)
 		// Saved: an integrity check rejected a bad response earlier in this request
 		// and the failover ultimately returned a good one — without the module the
 		// client would have gotten the wrong/invalid response.
@@ -311,6 +278,11 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 		// terminal failure while a stash exists is strictly worse for the
 		// client than the stashed answer the policy already deemed serveable.
 		if fb := nq.TakeIntegrityFallbackResponse(); fb != nil && fb.Response != nil {
+			fbFinality := reqFinality
+			if f := fb.Response.Finality(ctx); f != common.DataFinalityStateUnknown {
+				fbFinality = f
+			}
+			p.dispatchShadow(ctx, &lg, network, method, nq, fb.Response, nil, fbFinality)
 			telemetry.MetricIntegrityFallbackServed.WithLabelValues(
 				p.Config.Id, network.Label(), method, fb.CheckID, fb.Finality,
 			).Inc()
@@ -323,6 +295,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			fb.Response.SetDuration(time.Since(start))
 			return fb.Response, nil
 		}
+		p.dispatchShadow(ctx, &lg, network, method, nq, nil, err, finality)
 		// Failed due to integrity: a check rejected a response and no good one was
 		// found (every candidate failed), so the request errored rather than serving
 		// bad data. The rejecting check is the "why".
@@ -378,6 +351,53 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	return nil, err
+}
+
+// dispatchShadow mirrors the final client-visible outcome (after integrity
+// fallback selection) to any sampled shadow upstreams. Cloning runs
+// synchronously so callers may safely release resp after Forward returns.
+func (p *PreparedProject) dispatchShadow(
+	ctx context.Context,
+	lg *zerolog.Logger,
+	network *Network,
+	method string,
+	nq *common.NormalizedRequest,
+	resp *common.NormalizedResponse,
+	err error,
+	finality common.DataFinalityState,
+) {
+	shadows := p.shadowTargets(method, network.ShadowUpstreams())
+	if len(shadows) == 0 {
+		return
+	}
+	if resp != nil {
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil || jrr == nil {
+			if jerr != nil {
+				lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+			} else {
+				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+			}
+			return
+		}
+		jrc, cerr := jrr.Clone()
+		if cerr != nil {
+			lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
+			return
+		}
+		cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
+		cloneResp.WithSourceOf(resp)
+		cloneResp.SetAttempts(resp.Attempts())
+		cloneResp.SetRetries(resp.Retries())
+		cloneResp.SetHedges(resp.Hedges())
+		cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
+		cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
+		go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, finality)
+		return
+	}
+	if shouldMirrorPrimaryError(nq, err) {
+		go p.executeShadowRequests(ctx, network, shadows, nq, nil, err, finality)
+	}
 }
 
 func (p *PreparedProject) doForward(ctx context.Context, network *Network, nq *common.NormalizedRequest) (*common.NormalizedResponse, error) {

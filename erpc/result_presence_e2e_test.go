@@ -1642,3 +1642,414 @@ func TestResultPresence_FinalizedMixedMissingDataAnd503Retries(t *testing.T) {
 	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, finalizedReq, nil, mixedPruned, 0),
 		"finalized missing-data + pruned skip must not sleep-retry")
 }
+
+// TestResultPresence_FinalizedNullAnd503RetriesToBlock verifies end-to-end
+// through Network.Forward that on a finalized numbered eth_getBlockByNumber
+// below Firm, one provider answering JSON-RPC null alongside a second provider
+// returning HTTP 503 does NOT short-circuit after sweep 1: retry policy sees
+// the retryable 503 and retries until the 503 peer recovers with the block,
+// while still falling back to the preserved null if every retry still fails.
+func TestResultPresence_FinalizedNullAnd503RetriesToBlock(t *testing.T) {
+	t.Run("RecoversOnRetry", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		var rpc1Calls, rpc2Calls atomic.Int32
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x10"`)
+			}).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Times(1).
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x10"`)
+			}).
+			Reply(503).
+			Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+			BodyString("service temporarily unavailable")
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x10"`)
+			}).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]interface{}{
+					"number": "0x10",
+					"hash":   "0x1111111111111111111111111111111111111111111111111111111111111111",
+				},
+			})
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+		require.NoError(t, err)
+
+		reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+			Id: "finalized_null_503_recover",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					MatchMethod: "*",
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts:      3,
+						Delay:            common.Duration(10 * time.Millisecond),
+						EmptyResultDelay: common.Duration(5 * time.Second),
+					},
+				}},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{
+					Id:       "rpc1",
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc1.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+				{
+					Id:       "rpc2",
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc2.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+			},
+		}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+		require.NoError(t, err)
+		reg.Bootstrap(ctx)
+
+		prj, err := reg.GetProject("finalized_null_503_recover")
+		require.NoError(t, err)
+		nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+		require.NoError(t, err)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+			require.Eventually(t, func() bool {
+				return u.EvmStatePoller().FinalizedBlock() > 0x10
+			}, 3*time.Second, 10*time.Millisecond)
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+		start := time.Now()
+		resp, err := nw.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx), "retry must recover the block from rpc2 instead of stopping on rpc1 null")
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0x10"`)
+		assert.GreaterOrEqual(t, rpc2Calls.Load(), int32(2), "rpc2 must be retried after its transient 503")
+		assert.Less(t, elapsed, 2*time.Second, "retry must use short error backoff, not EmptyResultDelay")
+	})
+
+	t.Run("FallsBackToNullWhen503Persists", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		var rpc2Calls atomic.Int32
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x10"`)
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x10"`)
+			}).
+			Reply(503).
+			Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+			BodyString("still down")
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+		require.NoError(t, err)
+
+		reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+			Id: "finalized_null_503_fallback",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					MatchMethod: "*",
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts: 2,
+						Delay:       common.Duration(10 * time.Millisecond),
+					},
+				}},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{
+					Id:       "rpc1",
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc1.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+				{
+					Id:       "rpc2",
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc2.localhost",
+					Evm: &common.EvmUpstreamConfig{
+						ChainId:             123,
+						StatePollerInterval: common.Duration(200 * time.Millisecond),
+						StatePollerDebounce: common.Duration(50 * time.Millisecond),
+					},
+				},
+			},
+		}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+		require.NoError(t, err)
+		reg.Bootstrap(ctx)
+
+		prj, err := reg.GetProject("finalized_null_503_fallback")
+		require.NoError(t, err)
+		nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+		require.NoError(t, err)
+		nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+			require.Eventually(t, func() bool {
+				return u.EvmStatePoller().FinalizedBlock() > 0x10
+			}, 3*time.Second, 10*time.Millisecond)
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err, "when 503 persists across retries, client must fall back to preserved null response")
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		assert.GreaterOrEqual(t, rpc2Calls.Load(), int32(2), "rpc2 must have been retried before falling back")
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx))
+	})
+}
+
+// TestResultPresence_SweepPreservesPresenceRankBothOrders verifies that within
+// a single finalized sweep on eth_getBlockReceipts, returning [] then null OR
+// returning null then [] BOTH preserve the higher-ranked [] (ResultEmptySet)
+// rather than downgrading to null (ResultAbsent).
+func TestResultPresence_SweepPreservesPresenceRankBothOrders(t *testing.T) {
+	cases := []struct {
+		name string
+		rpc1 interface{}
+		rpc2 interface{}
+	}{
+		{"EmptyArrayThenNull", []interface{}{}, nil},
+		{"NullThenEmptyArray", nil, []interface{}{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			var rpc1Calls, rpc2Calls atomic.Int32
+			gock.New("http://rpc1.localhost").
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts") }).
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { rpc1Calls.Add(1); return r }).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": tc.rpc1})
+			gock.New("http://rpc2.localhost").
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts") }).
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { rpc2Calls.Add(1); return r }).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": tc.rpc2})
+
+			ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+				Connector: &common.ConnectorConfig{
+					Driver: "memory",
+					Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+				},
+			})
+			require.NoError(t, err)
+			rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+			require.NoError(t, err)
+
+			reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+				Id: "sweep_rank_" + tc.name,
+				Networks: []*common.NetworkConfig{{
+					Architecture: common.ArchitectureEvm,
+					Evm:          &common.EvmNetworkConfig{ChainId: 123},
+					Failsafe: []*common.FailsafeConfig{{
+						MatchMethod: "*",
+						Retry: &common.RetryPolicyConfig{
+							MaxAttempts:            3,
+							EmptyResultMaxAttempts: 3,
+						},
+					}},
+				}},
+				Upstreams: []*common.UpstreamConfig{
+					{
+						Id:       "rpc1",
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc1.localhost",
+						Evm: &common.EvmUpstreamConfig{
+							ChainId:             123,
+							StatePollerInterval: common.Duration(200 * time.Millisecond),
+							StatePollerDebounce: common.Duration(50 * time.Millisecond),
+						},
+					},
+					{
+						Id:       "rpc2",
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc2.localhost",
+						Evm: &common.EvmUpstreamConfig{
+							ChainId:             123,
+							StatePollerInterval: common.Duration(200 * time.Millisecond),
+							StatePollerDebounce: common.Duration(50 * time.Millisecond),
+						},
+					},
+				},
+			}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+			require.NoError(t, err)
+			reg.Bootstrap(ctx)
+
+			prj, err := reg.GetProject("sweep_rank_" + tc.name)
+			require.NoError(t, err)
+			nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+			require.NoError(t, err)
+			nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+			for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+				require.Eventually(t, func() bool {
+					return u.EvmStatePoller().FinalizedBlock() > 0x10
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x10"]}`))
+			resp, err := nw.Forward(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			defer resp.Release()
+
+			assert.Equal(t, int32(1), rpc1Calls.Load())
+			assert.Equal(t, int32(1), rpc2Calls.Load())
+			assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(ctx), "sweep must preserve higher-ranked [] over null regardless of order")
+			jrr, jerr := resp.JsonRpcResponse(ctx)
+			require.NoError(t, jerr)
+			assert.Equal(t, "[]", string(jrr.GetResultBytes()))
+		})
+	}
+}
+
+// TestResultPresence_ShadowClassifiesIntegrityFallbackResponse verifies that
+// when a recordOnly integrity check rejects primary under autoCorrectWhenPossible,
+// exhausts upstreams, and serves the stashed fallback response via
+// TakeIntegrityFallbackResponse, shadow comparison classifies the primary as
+// the served client-visible response ("present") rather than "error".
+func TestResultPresence_ShadowClassifiesIntegrityFallbackResponse(t *testing.T) {
+	const shadowId = "shadow-integ-fb"
+	f := newShadowCmpFixture(t, "shadow_integ_fb", func(_ *common.UpstreamConfig, network *common.NetworkConfig) {
+		network.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Level:                   "intrinsic",
+				AutoCorrectWhenPossible: util.BoolPtr(true),
+				Checks: map[string]*common.IntegrityCheckConfig{
+					"getLogsFilterSanity": {
+						Enabled:   util.BoolPtr(true),
+						OnFailure: "recordOnly",
+					},
+				},
+			},
+		}
+	}, &common.UpstreamConfig{
+		Id:       shadowId,
+		Endpoint: "http://rpc2.localhost",
+	})
+
+	const method = "eth_getLogs"
+	// Request asks for address 0x...1; both primary and shadow return a log
+	// whose address is 0x...2 (violates getLogsFilterSanity). Under recordOnly +
+	// autoCorrectWhenPossible with a single primary upstream, primary exhausts
+	// and serves the stashed log response via TakeIntegrityFallbackResponse.
+	badLogResp := `{"jsonrpc":"2.0","id":1,"result":[{"address":"0x0000000000000000000000000000000000000002","blockNumber":"0x10","topics":[],"data":"0x"}]}`
+	shadowCmpMock("rpc1.localhost", method, badLogResp)
+	shadowCmpMock("rpc2.localhost", method, badLogResp)
+
+	beforeOut := shadowCmpOutcomes(shadowId, method)
+	transPresent := map[string]string{
+		"upstream":         shadowId,
+		"category":         method,
+		"primary_presence": "present",
+		"shadow_presence":  "present",
+	}
+	transError := map[string]string{
+		"upstream":         shadowId,
+		"category":         method,
+		"primary_presence": "error",
+		"shadow_presence":  "present",
+	}
+	beforePresent := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transPresent)
+	beforeError := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transError)
+
+	got := shadowCmpForward(t, f, method, `[{"fromBlock":"0x10","toBlock":"0x10","address":"0x0000000000000000000000000000000000000001"}]`)
+	assert.Contains(t, got, "0x0000000000000000000000000000000000000002", "recordOnly fallback must serve the stashed response")
+
+	shadowCmpAwait(t, shadowId, method, beforeOut, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transPresent)-beforePresent,
+		"served integrity fallback response must report primary_presence=present -> shadow_presence=present")
+	assert.Equal(t, 0.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transError)-beforeError,
+		"served integrity fallback response must NOT report primary_presence=error")
+}

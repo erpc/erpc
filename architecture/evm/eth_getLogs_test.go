@@ -1047,6 +1047,37 @@ func TestGetLogsMultiResponseWriter_SubResponseFreedDuringWrite_NoPanic(t *testi
 	<-done
 }
 
+// TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild verifies that
+// split eth_getLogs merging validates each child is a JSON array before
+// trimming outer brackets: malformed non-array scalars/objects (such as `"0x"`,
+// `123`, or `{}`) are skipped rather than spliced into invalid JSON, while
+// valid and whitespace-padded arrays merge cleanly.
+func TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild(t *testing.T) {
+	valid1 := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil)
+	malformedStr := common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`"0x"`), nil)
+	malformedNum := common.MustNewJsonRpcResponseFromBytes([]byte(`3`), []byte(`123`), nil)
+	malformedObj := common.MustNewJsonRpcResponseFromBytes([]byte(`4`), []byte(`{"bad":true}`), nil)
+	paddedValid := common.MustNewJsonRpcResponseFromBytes([]byte(`5`), []byte("  [{\"address\":\"0x2\"}] \n"), nil)
+
+	writer := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{
+		valid1, malformedStr, malformedNum, malformedObj, paddedValid,
+	})
+	assert.False(t, writer.IsEmptyArray())
+
+	var buf bytes.Buffer
+	_, err := writer.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"address":"0x1"},{"address":"0x2"}]`, buf.String())
+
+	// All-malformed children must still produce a valid empty JSON array.
+	onlyBad := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{malformedStr, malformedNum, malformedObj})
+	assert.True(t, onlyBad.IsEmptyArray())
+	buf.Reset()
+	_, err = onlyBad.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.Equal(t, `[]`, buf.String())
+}
+
 func TestNetworkPostForward_NoSplitOnNonTooLargeError(t *testing.T) {
 	n := new(mockNetwork)
 	r := createTestRequest(map[string]interface{}{
