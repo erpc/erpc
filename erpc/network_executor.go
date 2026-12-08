@@ -372,12 +372,13 @@ func (e *networkExecutor) runRetry(
 				if common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) && firstInformativeErr != nil {
 					surfaceErr = firstInformativeErr
 				}
-				// eth_sendRawTransaction's execution-reverted is the
-				// REAL answer (broadcasted but reverted) — operators
-				// want the original error, not a retry-exhausted wrapper.
+				// eth_sendRawTransaction's execution-reverted and a corroborated
+				// client-side exception are the REAL answers — surface the
+				// original error instead of wrapping it as retry-exhausted.
 				method, _ := req.Method()
-				if strings.EqualFold(method, "eth_sendRawTransaction") &&
-					common.HasErrorCode(surfaceErr, common.ErrCodeEndpointExecutionException) {
+				if (strings.EqualFold(method, "eth_sendRawTransaction") &&
+					common.HasErrorCode(surfaceErr, common.ErrCodeEndpointExecutionException)) ||
+					isCorroboratedClientError(req, surfaceErr) {
 					return nil, surfaceErr
 				}
 				return nil, common.NewErrFailsafeRetryExceeded(common.ScopeNetwork, surfaceErr, &startTime)
@@ -495,6 +496,15 @@ func blockSkipsAllFinal(err error) bool {
 	return len(causes) > 0
 }
 
+// isCorroboratedClientError reports whether err is a non-compat client-side
+// exception that at least two distinct upstreams have already returned for req.
+func isCorroboratedClientError(req *common.NormalizedRequest, err error) bool {
+	return err != nil &&
+		common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) &&
+		!common.IsExplicitlyRetryableTowardNetwork(err) &&
+		req != nil && req.HasCorroboratedClientError()
+}
+
 // shouldRetryWithReason returns the reason for retrying, or "" if no
 // retry should fire. The reason becomes the `reason` label of the
 // retry metric so operators can see which retry-path is busy.
@@ -515,6 +525,9 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 		// Every upstream already gave a final answer (e.g. each rejected a
 		// transaction): another round would select no upstream, only wait.
 		if req != nil && req.AllUpstreamsFailedPermanently() {
+			return ""
+		}
+		if isCorroboratedClientError(req, err) {
 			return ""
 		}
 		if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
@@ -796,9 +809,10 @@ func (e *networkExecutor) runHedge(
 			}
 		}
 		if err != nil {
-			// No sibling can select an upstream any more: end the race now
-			// instead of waiting for the remaining hedge timers.
-			if req != nil && req.AllUpstreamsFailedPermanently() {
+			// No sibling can select an upstream any more, or two distinct
+			// upstreams already corroborated a client-side exception: end the
+			// race now instead of waiting for remaining hedge timers.
+			if (req != nil && req.AllUpstreamsFailedPermanently()) || isCorroboratedClientError(req, err) {
 				kept = true
 				return true
 			}
@@ -858,8 +872,21 @@ func (e *networkExecutor) runHedge(
 		},
 		OnIdle: pace.IdleUntil,
 	}
-	if !consensusSlot && e.cfg.Hedge.StopOnFastFailure {
+	if !consensusSlot {
+		stopOnFastFailure := e.cfg.Hedge.StopOnFastFailure
 		hooks.StopWhenIdle = func(r any, err error) bool {
+			// When a single upstream returns a generic client-side exception and
+			// an outer retry will probe a second upstream, hand off immediately
+			// instead of sleeping for the hedge timer.
+			if err != nil &&
+				common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) &&
+				!common.IsExplicitlyRetryableTowardNetwork(err) &&
+				hasMoreRetries && e.shouldRetryWithReason(req, nil, err, attempt) != "" {
+				return true
+			}
+			if !stopOnFastFailure {
+				return false
+			}
 			// Gate idle exit strictly on explicit completed-sweep outcomes so an
 			// early mid-sweep error cannot skip a scheduled recovery hedge.
 			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {

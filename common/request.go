@@ -1952,9 +1952,11 @@ func (r *NormalizedRequest) matchesUseUpstreamLocked(upstream Upstream) bool {
 
 // failedPermanentlyLocked reports whether upstream already gave this request
 // an answer no retry changes: an error not retryable toward it (method
-// ignored, execution exception, etc.), or a permanent missing-data verdict
-// (a skipped slot, a history page that ends at its floor). Missing data is
-// retryable toward other upstreams, but asking the same upstream again in a
+// ignored, execution exception, etc.), a client-side exception (asking the
+// same upstream again repeats the same rejection; only a different upstream
+// can resolve a cross-client dialect difference), or a permanent missing-data
+// verdict (a skipped slot, a history page that ends at its floor). Missing data
+// is retryable toward other upstreams, but asking the same upstream again in a
 // hedge leg or a retry repeats the same verdict. Other retryable errors,
 // not-yet-available data included, leave it selectable.
 func (r *NormalizedRequest) failedPermanentlyLocked(upstream Upstream) bool {
@@ -1963,7 +1965,36 @@ func (r *NormalizedRequest) failedPermanentlyLocked(upstream Upstream) bool {
 		return false
 	}
 	pe, ok := prevErr.(error)
-	return ok && (!IsRetryableTowardsUpstream(pe) || IsPermanentlyMissingData(pe))
+	return ok && (!IsRetryableTowardsUpstream(pe) ||
+		HasErrorCode(pe, ErrCodeEndpointClientSideException) ||
+		IsPermanentlyMissingData(pe))
+}
+
+// HasCorroboratedClientError reports whether at least two distinct upstreams
+// have independently rejected this request with ErrEndpointClientSideException
+// without opting into explicit compatibility failover
+// (WithRetryableTowardNetwork(true), e.g. unsupported block tags or EIP-1898
+// object selectors). Once two different upstreams agree the request is
+// invalid, further retries and hedges only amplify load.
+func (r *NormalizedRequest) HasCorroboratedClientError() bool {
+	if r == nil {
+		return false
+	}
+	count := 0
+	r.ErrorsByUpstream.Range(func(_, value any) bool {
+		err, ok := value.(error)
+		if !ok || err == nil {
+			return true
+		}
+		if HasErrorCode(err, ErrCodeEndpointClientSideException) && !IsExplicitlyRetryableTowardNetwork(err) {
+			count++
+			if count >= 2 {
+				return false
+			}
+		}
+		return true
+	})
+	return count >= 2
 }
 
 // AllUpstreamsFailedPermanently reports whether every upstream this request
