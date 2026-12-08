@@ -19,10 +19,13 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -684,6 +687,52 @@ func TestNetworkQuery_Shim(t *testing.T) {
 			}
 			assert.True(t, tr.ClockRuns(), "%s: an absent toBlock reads latest", transport)
 		}
+	})
+	t.Run("shim subrequests preserve parent user and agent_name", func(t *testing.T) {
+		nw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]}`))
+		req.SetAgentName("compose-bundler-hub")
+		req.SetUser(&common.User{Id: "project_shim_ctx"})
+
+		countFor := func(user, agent string) float64 {
+			ch := make(chan prometheus.Metric, 256)
+			go func() {
+				telemetry.MetricUpstreamRequestTotal.Collect(ch)
+				close(ch)
+			}()
+			var total float64
+			for m := range ch {
+				var d dto.Metric
+				if err := m.Write(&d); err != nil {
+					continue
+				}
+				var matchProj, matchCat, matchUser, matchAgent bool
+				for _, lp := range d.GetLabel() {
+					switch lp.GetName() {
+					case "project":
+						matchProj = lp.GetValue() == "prjA"
+					case "category":
+						matchCat = lp.GetValue() == "eth_getBlockByNumber"
+					case "user":
+						matchUser = lp.GetValue() == user
+					case "agent_name":
+						matchAgent = lp.GetValue() == agent
+					}
+				}
+				if matchProj && matchCat && matchUser && matchAgent {
+					total += d.GetCounter().GetValue()
+				}
+			}
+			return total
+		}
+
+		before := countFor("project_shim_ctx", "compose-bundler-hub")
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		after := countFor("project_shim_ctx", "compose-bundler-hub")
+		assert.Greater(t, after, before, "shim eth_getBlockByNumber subrequest must inherit parent user and agent_name")
 	})
 }
 

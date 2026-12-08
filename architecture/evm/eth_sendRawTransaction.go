@@ -37,12 +37,18 @@ func isIdempotentBroadcastDisabled(n common.Network) bool {
 
 // buildGetTransactionByHashRequest constructs a fresh internal eth_getTransactionByHash
 // request used by both the per-upstream and network-level postForward verification paths.
-func buildGetTransactionByHashRequest(txHash string) *common.NormalizedRequest {
-	return common.NewNormalizedRequest([]byte(fmt.Sprintf(
+func buildGetTransactionByHashRequest(txHash string, parent *common.NormalizedRequest) *common.NormalizedRequest {
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":%d,"method":"eth_getTransactionByHash","params":[%q]}`,
 		util.RandomID(),
 		txHash,
 	)))
+	if parent != nil {
+		req.CopyHttpContextFrom(parent)
+	} else {
+		req.SetAgentName(common.AgentNameIntegrity)
+	}
+	return req
 }
 
 // upstreamPostForward_eth_sendRawTransaction handles idempotency for eth_sendRawTransaction.
@@ -211,7 +217,7 @@ func verifyAndHandleNonceTooLow(
 
 	// Create a request for eth_getTransactionByHash
 	// Use a new random ID since this is an internal verification request
-	getTxReq := buildGetTransactionByHashRequest(txHash)
+	getTxReq := buildGetTransactionByHashRequest(txHash, rq)
 
 	lg.Debug().Str("txHash", txHash).Str("upstream", u.Id()).Msg("sending eth_getTransactionByHash to verify tx exists")
 
@@ -346,7 +352,7 @@ func networkPostForward_eth_sendRawTransaction(
 	// before the function returns.
 	verifyCtx, cancelVerify := context.WithTimeout(context.WithoutCancel(ctx), networkPostForwardVerifyTimeout)
 	defer cancelVerify()
-	getTxReq := buildGetTransactionByHashRequest(txHash)
+	getTxReq := buildGetTransactionByHashRequest(txHash, nq)
 	verifyResp, verifyErr := n.Forward(verifyCtx, getTxReq)
 	if verifyResp != nil {
 		defer verifyResp.Release()
