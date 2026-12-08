@@ -262,7 +262,7 @@ Methods column: **block** = `eth_getBlockByNumber`/`eth_getBlockByHash`; **recei
 | `txFieldUniqueness` | intrinsic | block | duplicate / non-32-byte tx hashes (hydrated blocks) |
 | `txBlockInfo` | intrinsic | block | `tx.blockHash`/`blockNumber`/`transactionIndex` ≠ header |
 | `bloomMatch` | intrinsic | receipts | `logsBloom` ≠ bloom recomputed from the logs |
-| `blockHashRecompute` | intrinsic | block | the hash the chain's header format derives from the header ≠ the claimed block hash; skipped when that format cannot encode the header (keys dropped or unknown). Explicitly setting `enabled: false` at network scope also waives the hash-recompute requirement for empty-block short-circuiting on chains where no header format has verified any block hash (still requiring pinned `transactionsRoot` = empty-trie root and `gasUsed` = 0; never waiving on verifiable chains) |
+| `blockHashRecompute` | intrinsic | block | the hash the chain's header format derives from the header ≠ the claimed block hash; skipped when that format cannot encode the header (keys dropped or unknown) |
 | `transactionsRootRecompute` | intrinsic | block | the transactions' Merkle-Patricia root ≠ header `transactionsRoot` |
 | `senderRecovery` | intrinsic | txByHash | `ecrecover(signature)` ≠ the reported `from` |
 | `blockByHashIdentity` | intrinsic | `eth_getBlockByHash` | the returned block isn't the one whose hash was requested |
@@ -440,6 +440,7 @@ fields, and the non-functional `upstreams[].integrity` block no longer exist —
 | `stateProbe.interval` | Duration | `2s` | Minimum time between probes of one upstream. |
 | `headerMode` | enum | `off` | `off`/`profiles`/`full` — whether/how `X-ERPC-Integrity` may adjust integrity per request. |
 | `profiles.<name>` | object | — | Named settings (`level`/`checks`/`invalidBehavior`/`budget`) a request may select by name. |
+| `trustUnverifiedEmptyBlockHeaders` | bool | `false` | Opts an opaque-header chain where no header format reproduces any block hash (e.g. Flow EVM) into accepting empty `eth_getBlockReceipts` / `debug_traceBlockByNumber` arrays on pinned `transactionsRoot` = empty-trie root and `gasUsed` = 0 alone, with zero extra upstream calls. Network/project-scoped only (cannot be set in per-request profiles) and ignored once any header on the network verifies. |
 
 ### Worked examples — real-world scenarios
 

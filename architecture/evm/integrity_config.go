@@ -115,19 +115,18 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.NullTxLookup).Enabled
 }
 
-// blockHashRecomputeDisabled reports whether n's network-level integrity config
-// explicitly disables blockHashRecompute (enabled: false). It intentionally
-// ignores per-request integrity profiles so concurrent requests on the same
-// network share one empty-block acceptance rule across multiplexing and cache.
-// An unset or level-off integrity config returns false, so standard chains keep
-// strict hash verification unless an operator explicitly opts out on a chain
-// whose block hash cannot be recomputed from RPC headers (e.g. Flow EVM).
-func blockHashRecomputeDisabled(n common.Network) bool {
+// trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity
+// config explicitly opts into trusting pinned transactionsRoot + gasUsed on
+// opaque-header chains where no header has verified (e.g. Flow EVM). Because
+// TrustUnverifiedEmptyBlockHeaders lives on IntegrityConfig rather than
+// IntegritySettings, per-request profiles cannot set it, so concurrent requests
+// on the same network share one empty-block rule across multiplexing and cache.
+func trustUnverifiedEmptyBlockHeaders(n common.Network) bool {
 	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
 		return false
 	}
-	oc := n.Config().Integrity.Checks["blockHashRecompute"]
-	return oc != nil && oc.Enabled != nil && !*oc.Enabled
+	v := n.Config().Integrity.TrustUnverifiedEmptyBlockHeaders
+	return v != nil && *v
 }
 
 // integrityReadsHistory reports whether a request on a network with cfg may
