@@ -147,9 +147,12 @@ type Network struct {
 	// blockHashes caches immutable (blockHash -> blockNumber) mappings seen
 	// on responses/cache hits plus short-lived per-upstream missing-hash
 	// memory for bounded upstreams; pendingTagOff backs off upstreams that
-	// repeatedly return missing-data on "pending" requests.
-	blockHashes   blockHashIndex
-	pendingTagOff pendingTagBackoff
+	// repeatedly return missing-data on "pending" requests; getLogsMaxRange
+	// remembers per-upstream eth_getLogs block-range limits learned from
+	// deterministic range-limit rejections.
+	blockHashes     blockHashIndex
+	pendingTagOff   pendingTagBackoff
+	getLogsMaxRange getLogsRangeMemory
 
 	// chainTracker is the network-wide tracker; intake feeds it from the
 	// sources, which the reconciler sets; taps read it and are the demand.
@@ -3805,12 +3808,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 
-				// Deterministic errors: client faults and execution reverts are the
-				// same on every upstream — no point trying others. An execution
-				// exception marked retryable toward the network is only as fresh
-				// as this node's state, so the sweep asks the next upstream even
-				// when no network retry policy is configured.
-				if common.IsClientError(err) ||
+				// Deterministic errors: client faults and execution reverts are the same
+				// on every upstream — no point trying others. Client errors explicitly
+				// marked retryableTowardNetwork=true (proven provider-compatibility
+				// rejections like EIP-1898 object selectors or unsupported block tags)
+				// and retryable execution exceptions ask the next upstream immediately.
+				if (common.IsClientError(err) && !common.IsExplicitlyRetryableTowardNetwork(err)) ||
 					(common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) && !common.IsRetryableExecutionException(err)) {
 					common.SetTraceSpanError(loopSpan, err)
 					loopSpan.End()

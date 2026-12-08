@@ -25,8 +25,13 @@ import "github.com/erpc/erpc/common"
 // Returns the input slice unchanged when there are no upstreams or no
 // requirements (the feature is opt-in and off by default).
 func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) []common.Upstream {
+	out, _ := reorderForParticipantQuotaWithCount(ups, reqs)
+	return out
+}
+
+func reorderForParticipantQuotaWithCount(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) ([]common.Upstream, int) {
 	if len(ups) == 0 || len(reqs) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	promoted := make([]common.Upstream, 0, len(ups))
@@ -62,7 +67,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 	}
 
 	if len(promoted) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	// promoted (quota-required, in priority/quality order) first, then the
@@ -75,7 +80,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 		}
 		out = append(out, u)
 	}
-	return out
+	return out, len(promoted)
 }
 
 // upstreamMatchesTag reports whether any of the upstream's tags matches the

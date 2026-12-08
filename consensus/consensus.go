@@ -290,6 +290,8 @@ func buildPolicy(cfg *common.ConsensusPolicyConfig, logger *zerolog.Logger, poli
 		WithLowParticipantsBehavior(cfg.LowParticipantsBehavior).
 		WithLogger(logger).
 		WithFireAndForget(cfg.FireAndForget).
+		WithLazyParticipants(cfg.LazyParticipants).
+		WithTiebreakerDelay(cfg.TiebreakerDelay).
 		WithMaxWaitOnResult(cfg.MaxWaitOnResult).
 		WithMaxWaitOnEmpty(cfg.MaxWaitOnEmpty).
 		WithRequiredParticipants(cfg.RequiredParticipants).

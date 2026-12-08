@@ -70,6 +70,9 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 			if m != "eth_getTransactionByHash" {
 				return false
 			}
+			if r.AgentName() != common.AgentNameIntegrity || r.User() != nil {
+				return false
+			}
 			// Strengthen the matcher: the probe must carry the expected tx hash
 			// in params. A regression in extractTxHashFromSendRawTransaction
 			// (e.g. wrong type-N decode) would otherwise be invisible because
@@ -88,6 +91,8 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 		).Once()
 
 		req := makeSendRawTxRequest(t)
+		req.SetAgentName("compose-bundler-hub")
+		req.SetUser(&common.User{Id: "project_sendraw"})
 		resp, err := networkPostForward_eth_sendRawTransaction(
 			context.Background(), n, req, nil, makeExhaustedError(),
 		)
