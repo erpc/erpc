@@ -783,7 +783,10 @@ func (e *executor) runAnalyzer(
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
 		if reason, ok := e.shouldShortCircuit(winner, analysis); ok &&
-			(!lazyMode || spawned >= maxToSpawn || (reason != "unassailable_lead" && reason != "consensus_error_threshold") || hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
+			(!lazyMode ||
+				(reason != "unassailable_lead" && reason != "consensus_error_threshold") ||
+				(reason == "unassailable_lead" && spawned >= maxToSpawn) ||
+				hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
 			shortCircuited = true
 			shortCircuitReason = reason
 			stopTiebreakerTimer()

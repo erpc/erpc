@@ -761,6 +761,85 @@ func TestConsensus_LazyParticipants_ErrorThresholdDoesNotSkipOutvotingReserves(t
 		}
 		assert.Equal(t, int32(3), calls.Load(), "3-of-5 unanimous consensus-valid error has strict lead (3 > 2 remaining) and skips reserves")
 	})
+
+	t.Run("2-of-5 with last reserve already started still blocks non-strict error short-circuit while A reserves are in flight", func(t *testing.T) {
+		pol := newBuilder().
+			WithLogger(&logger).
+			WithMaxParticipants(5).
+			WithAgreementThreshold(2).
+			WithLazyParticipants(true).
+			WithTiebreakerDelay(common.NewStaticDuration(25 * time.Millisecond)).
+			WithPreferLargerResponses(false).
+			WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+			WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorReturnError).
+			Build()
+
+		ups := []common.Upstream{
+			newNamedTestUpstream("u1"),
+			newNamedTestUpstream("u2"),
+			newNamedTestUpstream("u3"),
+			newNamedTestUpstream("u4"),
+			newNamedTestUpstream("u5"),
+		}
+		var calls atomic.Int32
+		allFiveStarted := make(chan struct{})
+		secondErrSent := make(chan struct{})
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(3, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		resp, err := pol.Run(ctx, newTestRequest(), func(slotCtx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			idx := int(calls.Add(1)) - 1
+			if idx == 4 {
+				close(allFiveStarted)
+			}
+			switch idx {
+			case 0:
+				// First error arrives early so the round waits and tiebreakerDelay
+				// spawns both reserve slots (3 and 4).
+				return nil, execErr
+			case 1:
+				// Wait until slot 4 (the final reserve) is already started, then
+				// deliver the second matching error so E/E/A exists with spawned==5.
+				select {
+				case <-allFiveStarted:
+				case <-slotCtx.Done():
+					return nil, slotCtx.Err()
+				}
+				time.Sleep(10 * time.Millisecond)
+				close(secondErrSent)
+				return nil, execErr
+			case 2:
+				// Wait until slot 4 is started, then deliver success A slightly before E#2.
+				select {
+				case <-allFiveStarted:
+				case <-slotCtx.Done():
+					return nil, slotCtx.Err()
+				}
+				return respWithUpstream("0xsuccess", ups[idx]), nil
+			default:
+				// Both reserves (3 and 4) are in flight when E#2 arrives; once E#2
+				// has been analysed (which must NOT short-circuit), deliver A/A -> 3 A vs 2 E.
+				select {
+				case <-secondErrSent:
+				case <-slotCtx.Done():
+					return nil, slotCtx.Err()
+				}
+				time.Sleep(25 * time.Millisecond)
+				return respWithUpstream("0xsuccess", ups[idx]), nil
+			}
+		})
+		require.NoError(t, err, "strict-lead error guard must hold even after final reserve starts while agreeing reserves are in flight")
+		require.NotNil(t, resp)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `["0xsuccess"]`, jrr.GetResultString())
+		assert.Equal(t, int32(5), calls.Load())
+	})
 }
 
 func TestConsensus_LazyParticipants_ReserveExtendsActiveCapBudgetNotLongerCap(t *testing.T) {
