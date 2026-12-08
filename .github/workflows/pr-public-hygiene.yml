@@ -4,7 +4,8 @@ on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -20,6 +21,14 @@ jobs:
         uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40 # v2.20.1
         with:
           egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Run public hygiene unit tests
+        run: node --test .github/scripts/check-public-hygiene.test.mjs
 
       - name: Check PR metadata for private links, tracker IDs, and private repo refs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -37,74 +46,27 @@ jobs:
               return;
             }
 
-            const title = pr.title ?? "";
-            const rawBody = (pr.body ?? "").replace(/\r\n?/g, "\n");
-            // Strip HTML comments so template instructions do not trigger matches.
-            const body = rawBody.replace(/<!--[\s\S]*?-->/g, "");
-            const combined = `${title}\n${body}`;
+            const { checkPublicHygiene } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/check-public-hygiene.mjs`
+            );
 
-            const errors = [];
-
-            // 1. Private workspace, chat, and issue tracker URLs.
-            const PRIVATE_URL_PATTERNS = [
-              { label: "Slack archive URL", re: /https?:\/\/[a-z0-9-]+\.slack\.com\/archives\/[^\s)>]+/gi },
-              { label: "Linear issue URL", re: /https?:\/\/linear\.app\/[a-z0-9-]+\/issue\/[^\s)>]+/gi },
-              { label: "Jira issue URL", re: /https?:\/\/[a-z0-9-]+\.atlassian\.net\/browse\/[^\s)>]+/gi },
-              { label: "Notion workspace URL", re: /https?:\/\/(?:www\.)?notion\.so\/[^\s)>]+/gi },
-            ];
-            for (const { label, re } of PRIVATE_URL_PATTERNS) {
-              const matches = combined.match(re);
-              if (matches) {
-                for (const m of new Set(matches)) {
-                  errors.push(`Remove ${label} from PR title/description: \`${m}\``);
-                }
-              }
-            }
-
-            // 2. Private issue tracker IDs referenced via linking keywords.
-            const PUBLIC_STANDARD_PREFIXES = new Set([
-              "EIP", "ERC", "MIP", "SIP", "RIP", "BIP", "RFC", "CVE", "CWE",
-            ]);
-            const TRACKER_ID_RE =
-              /(?:^|[\s([*`\-])(?:fixes|closes|implements|resolves|part of|refs|tracked in|linear)\s+\[?([A-Z]{2,6}-\d+)\b/gi;
-            for (const match of combined.matchAll(TRACKER_ID_RE)) {
-              const id = match[1];
-              const prefix = id.split("-")[0].toUpperCase();
-              if (!PUBLIC_STANDARD_PREFIXES.has(prefix)) {
-                errors.push(`Remove private issue tracker ID from PR title/description: \`${id}\``);
-              }
-            }
-
-            // 3. Cross-repository GitHub PR/issue references pointing to private or inaccessible repos.
-            const crossRepoRefs = new Map();
-            const SHORT_REF_RE = /(?:^|[\s([`])([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)\/([a-zA-Z0-9_.-]+)#(\d+)\b/g;
-            const URL_REF_RE = /https?:\/\/github\.com\/([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)\/([a-zA-Z0-9_.-]+)\/(?:pull|issues)\/(\d+)\b/gi;
-
-            for (const re of [SHORT_REF_RE, URL_REF_RE]) {
-              for (const match of combined.matchAll(re)) {
-                const owner = match[1];
-                const repo = match[2];
-                const num = match[3];
-                if (owner.toLowerCase() === "erpc") continue;
-                const key = `${owner}/${repo}`.toLowerCase();
-                if (!crossRepoRefs.has(key)) {
-                  crossRepoRefs.set(key, { owner, repo, sample: `${owner}/${repo}#${num}` });
-                }
-              }
-            }
-
-            for (const { owner, repo, sample } of crossRepoRefs.values()) {
-              try {
-                await github.rest.repos.get({ owner, repo });
-              } catch (err) {
-                if (err?.status === 404) {
-                  errors.push(
-                    `Remove reference to private or inaccessible repository \`${sample}\` — public PRs must stay self-contained.`
-                  );
-                } else {
+            const { errors, warnings } = await checkPublicHygiene({
+              title: pr.title ?? "",
+              body: pr.body ?? "",
+              checkRepoVisibility: async (owner, repo) => {
+                try {
+                  await github.rest.repos.get({ owner, repo });
+                  return "public";
+                } catch (err) {
+                  if (err?.status === 404) return "private";
                   core.warning(`Could not verify visibility of ${owner}/${repo}: ${err?.message ?? err}`);
+                  return "unknown";
                 }
-              }
+              },
+            });
+
+            for (const warning of warnings) {
+              core.warning(warning);
             }
 
             if (errors.length > 0) {
