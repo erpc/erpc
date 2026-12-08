@@ -1724,7 +1724,9 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
+	allUps := req.SelectableUpstreams()
+	ups := filterHedgeSkipTags(ctx, allUps)
+	peersExcluded := len(ups) < len(allUps)
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -1777,10 +1779,11 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			hedge.Reset(n.logsHedgeDelay(v, w))
 		}
 		if late && out == 0 {
-			if len(common.HedgeSkipTagsOf(parent)) > 0 {
-				// This speculative hedge leg skipped tagged peers and could not
-				// corroborate the empty eth_getLogs within W; do not re-ask u
-				// and return an uncorroborated [] that would cancel the primary.
+			if peersExcluded {
+				// This speculative hedge leg actually excluded tagged peer(s)
+				// from the routed pool and could not corroborate the empty
+				// eth_getLogs within W; do not re-ask u and return an
+				// uncorroborated [] that would cancel the primary.
 				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
 			}
 			r, err := probe(ctx, u)
@@ -3614,6 +3617,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						// track misses locally without mutating the shared HeadRefusal's
 						// answered/missed flags (which would otherwise cause runHedge to
 						// treat the hedge's error as a spentAnswer and cancel the primary).
+						// Also drop any raw null/empty response this filtered hedge leg
+						// recorded in LastValidResponse (including one recorded by
+						// Upstream.Forward before tryForward turned it into missing-data)
+						// so a rejected filtered null can never replace an unfiltered leg's
+						// error as the final client response.
+						if r != nil {
+							effectiveReq.ClearLastValidResponseIf(r)
+						} else if prev := effectiveReq.LastValidResponse(); prev != nil && prev.Upstream() == u && prev.IsResultEmptyish(loopCtx) {
+							effectiveReq.ClearLastValidResponseIf(prev)
+						}
 						if cut {
 							verdict = leg.MissCutLocal()
 						} else {

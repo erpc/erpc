@@ -287,11 +287,15 @@ func (e *networkExecutor) runRetryHedge(
 	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	skipOnRetry := e.cfg != nil && e.cfg.Hedge != nil && e.cfg.Hedge.SkipOnRetry
+	maxAttempts := 1
+	if e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.MaxAttempts > 0 {
+		maxAttempts = e.cfg.Retry.MaxAttempts
+	}
 	hedgeWrapped := func(ctx context.Context, attempt int) (*common.NormalizedResponse, error) {
 		if attempt > 0 && skipOnRetry {
 			return inner(ctx, req)
 		}
-		return e.runHedge(ctx, req, inner, consensusSlot, pace)
+		return e.runHedge(ctx, req, inner, consensusSlot, pace, attempt, attempt+1 < maxAttempts)
 	}
 	return e.runRetry(ctx, req, hedgeWrapped, pace)
 }
@@ -703,6 +707,8 @@ func (e *networkExecutor) runHedge(
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
 	pace *common.SlotPace,
+	attempt int,
+	hasMoreRetries bool,
 ) (*common.NormalizedResponse, error) {
 	if e.cfg == nil || e.cfg.Hedge == nil || e.cfg.Hedge.MaxCount <= 0 {
 		return inner(ctx, req)
@@ -855,9 +861,17 @@ func (e *networkExecutor) runHedge(
 	if !consensusSlot && e.cfg.Hedge.StopOnFastFailure {
 		hooks.StopWhenIdle = func(r any, err error) bool {
 			// Gate idle exit strictly on explicit completed-sweep outcomes so an
-			// early mid-sweep error cannot skip a scheduled recovery hedge when
-			// retries are absent, maxAttempts == 1, or on the final retry attempt.
+			// early mid-sweep error cannot skip a scheduled recovery hedge.
 			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
+				// A non-nil response reaching StopWhenIdle was declined by keep()
+				// (e.g. an inconclusive null-tx-lookup where another upstream
+				// transiently errored). Keep the scheduled recovery hedge unless
+				// every upstream answered empty or an outer retry is guaranteed
+				// to take over.
+				if !req.EveryUpstreamAnsweredEmpty() &&
+					(!hasMoreRetries || e.shouldRetryWithReason(req, nr, nil, attempt) == "") {
+					return false
+				}
 				return true
 			}
 			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {

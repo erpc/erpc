@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/evm/integrity"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/telemetry"
@@ -721,5 +722,215 @@ func TestNetwork_HedgeSkipTags_IntegrityAndRefusalSafety(t *testing.T) {
 		assert.Equal(t, int64(1), expCalls.Load())
 		assert.Equal(t, int64(1), cheap1Calls.Load())
 		assert.Equal(t, int64(1), cheap2Calls.Load())
+	})
+
+	t.Run("filtered hedge rejected raw null does not leak into LastValidResponse when tagged primary errors", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var expCalls, cheap1Calls, cheap2Calls atomic.Int64
+		// a-exp (tier:expensive) is slow and fails with a server-side error.
+		gockWhole("http://a-exp.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "a-exp.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getBlockByNumber"`) || !strings.Contains(util.SafeReadBody(r), `"0x65"`) {
+						return false
+					}
+					expCalls.Add(1)
+					return true
+				}).
+				Reply(500).
+				Delay(120 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"primary internal error"}}`))
+		})
+		// b-cheap-1 and c-cheap-2 return raw JSON null on their first call (from
+		// the filtered hedge leg, so Upstream.Forward records them into
+		// LastValidResponse before head refusal rejects them) and HTTP 500 on any
+		// subsequent call (when the unfiltered primary leg sweeps after a-exp fails).
+		for _, tc := range []struct {
+			id      string
+			counter *atomic.Int64
+		}{
+			{"b-cheap-1", &cheap1Calls},
+			{"c-cheap-2", &cheap2Calls},
+		} {
+			id, counter := tc.id, tc.counter
+			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+				req.Post("").
+					Times(1).
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != id+".localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getBlockByNumber"`) || !strings.Contains(util.SafeReadBody(r), `"0x65"`) {
+							return false
+						}
+						counter.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+			})
+			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+				req.Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != id+".localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getBlockByNumber"`) || !strings.Contains(util.SafeReadBody(r), `"0x65"`) {
+							return false
+						}
+						counter.Add(1)
+						return true
+					}).
+					Reply(500).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cheap upstream error"}}`))
+			})
+		}
+
+		tip, _ := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+			{id: "a-exp", chainID: 123, latestBlock: 100, tags: []string{"tier:expensive"}},
+			{id: "b-cheap-1", chainID: 123, latestBlock: 100},
+			{id: "c-cheap-2", chainID: 123, latestBlock: 100},
+		}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nc *common.NetworkConfig) {
+			nc.Evm.ShortCircuitFutureBlocks = util.BoolPtr(true)
+			nc.Failsafe = []*common.FailsafeConfig{{
+				MatchMethod: "eth_getBlockByNumber",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(15 * time.Millisecond),
+					SkipTags: []string{"tier:expensive"},
+				},
+			}}
+		})
+		sampleBlockTime(t, tip)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x65",false]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.Error(t, err, "rejected filtered hedge raw null must not overwrite primary sweep errors via LastValidResponse")
+		if resp != nil {
+			resp.Release()
+		}
+		assert.Nil(t, req.LastValidResponse(), "filtered hedge rejected null must be cleared from LastValidResponse")
+		assert.Equal(t, int64(1), expCalls.Load())
+		assert.GreaterOrEqual(t, cheap1Calls.Load(), int64(1))
+		assert.GreaterOrEqual(t, cheap2Calls.Load(), int64(1))
+	})
+
+	t.Run("logsProbe preserves same-provider re-ask when skipTags excludes no peer in routed pool", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cheap1Srv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			return "0x1", nil
+		})
+		cheap2Srv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			return "0x1", nil
+		})
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-cheap", Type: common.UpstreamTypeEvm, Endpoint: cheap1Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-cheap", Type: common.UpstreamTypeEvm, Endpoint: cheap2Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		// Seed a 1s block time so FreshnessWindow completes within ~1.5s.
+		sampleBlockTime(t, network)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
+		asIface := make([]common.Upstream, len(ups))
+		for i, u := range ups {
+			asIface[i] = u
+		}
+		req.SetUpstreams(asIface)
+
+		// Configure skipTags for a tag ("tier:expensive") absent from the routed pool.
+		hedgeCtx := common.WithHedgeSkipTags(ctx, []string{"tier:expensive"})
+		var reasked atomic.Int32
+		resp, err := network.logsProbe(hedgeCtx, req, asIface[0], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			if v.Id() == "b-cheap" {
+				// Peer fails so logsProbe must wait out W and fall through to
+				// the same-provider re-ask branch (late && out == 0).
+				return nil, errors.New("peer probe failed")
+			}
+			if v.Id() == "a-cheap" {
+				reasked.Add(1)
+			}
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"blockNumber":"0x400"}]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err, "when skipTags excludes no peer, logsProbe must preserve same-provider re-ask")
+		require.NotNil(t, resp)
+		defer resp.Release()
+		assert.Equal(t, int32(1), reasked.Load(), "a-cheap must be re-asked once W elapses")
+	})
+
+	t.Run("stopOnFastFailure keeps recovery hedge on inconclusive null-tx-lookup on last attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var prunedCalls, holderCalls atomic.Int64
+		prunedSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getTransactionReceipt" {
+				prunedCalls.Add(1)
+				return nil, nil
+			}
+			return "0x0", nil
+		})
+		holderSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getTransactionReceipt" {
+				if holderCalls.Add(1) == 1 {
+					return nil, &jsonRpcErr{Code: -32000, Message: "transient upstream error"}
+				}
+				return map[string]any{"transactionHash": "0xdeadbeef", "blockNumber": "0x10"}, nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-pruned", Type: common.UpstreamTypeEvm, Endpoint: prunedSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-holder", Type: common.UpstreamTypeEvm, Endpoint: holderSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		failsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_getTransactionReceipt",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 1},
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(60 * time.Millisecond),
+				StopOnFastFailure: true,
+			},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafe)
+		network.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.NullTxLookup: {Enabled: util.BoolPtr(true)},
+				},
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0xdeadbeef"]}`))
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, jrr.GetResultString(), "0xdeadbeef", "recovery hedge must fire and recover receipt instead of turning inconclusive null into success")
+		assert.GreaterOrEqual(t, holderCalls.Load(), int64(2), "holder upstream must be retried by the scheduled recovery hedge")
 	})
 }
