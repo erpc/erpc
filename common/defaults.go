@@ -1092,7 +1092,25 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 		// How long the foreground waits for the update function before returning stale
 		c.UpdateMaxWait = Duration(50 * time.Millisecond)
 	}
+	if c.HeadMesh != nil {
+		c.HeadMesh.SetDefaults(c.ClusterKey)
+	}
 	return nil
+}
+
+func (h *HeadMeshConfig) SetDefaults(defKeyPrefix string) {
+	if h == nil {
+		return
+	}
+	if h.KeyPrefix == "" {
+		h.KeyPrefix = defKeyPrefix
+	}
+	if h.LeaseTtl == 0 {
+		h.LeaseTtl = Duration(15 * time.Second)
+	}
+	if h.FallbackAfter == 0 {
+		h.FallbackAfter = Duration(2 * time.Second)
+	}
 }
 
 func (d *DatabaseConfig) SetDefaults(defClusterKey string) error {

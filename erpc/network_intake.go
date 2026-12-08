@@ -163,7 +163,7 @@ func (in *networkIntake) Observe(o evm.Observation) (passed bool) {
 	}
 	u := in.upstream(o.Upstream)
 	switch {
-	case u == nil, o.Kind == evm.HeaderReadFull:
+	case u == nil, o.Kind == evm.HeaderReadFull, o.Kind == evm.HeaderShared:
 	case o.Kind == evm.HeaderStreamed:
 		if poller, ok := u.EvmStatePoller().(*evm.EvmStatePoller); ok {
 			poller.Pushed(o.RecvAt)

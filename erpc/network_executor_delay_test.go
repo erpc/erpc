@@ -983,3 +983,187 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *testing.T) {
+	t.Run("generic client error stops after 2 distinct upstreams with zero hedges and no retry-exceeded wrapper", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var totalCalls atomic.Int64
+		upCfgs := make([]*common.UpstreamConfig, 0, 4)
+		for _, id := range []string{"a-up1", "b-up2", "c-up3", "d-up4"} {
+			srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					totalCalls.Add(1)
+					return nil, &jsonRpcErr{Code: -32602, Message: "custom vendor parameter error"}
+				}
+				return "0x0", nil
+			})
+			upCfgs = append(upCfgs, &common.UpstreamConfig{
+				Id: id, Type: common.UpstreamTypeEvm, Endpoint: srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			})
+		}
+
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		req.SetNetwork(network)
+
+		start := time.Now()
+		resp, err := network.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointClientSideException), "expected client-side exception, got %v", err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeFailsafeRetryExceeded), "corroborated client error must not wrap in ErrFailsafeRetryExceeded, got %v", err)
+		assert.Equal(t, int64(2), totalCalls.Load(), "must stop after 2 distinct upstreams corroborate the client error")
+		assert.Equal(t, 0, req.ExecState().Snapshot().Hedges, "must not fire speculative hedges on fast client errors")
+		assert.Less(t, elapsed, 400*time.Millisecond, "must not wait for the 500ms hedge delay")
+	})
+
+	t.Run("dialect mismatch recovers on 2nd upstream without waiting for hedge timer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var firstCalls, secondCalls atomic.Int64
+		firstSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				firstCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "custom vendor parameter error"}
+			}
+			return "0x0", nil
+		})
+		secondSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				secondCalls.Add(1)
+				return "0xdeadbeef", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-strict", Type: common.UpstreamTypeEvm, Endpoint: firstSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-lenient", Type: common.UpstreamTypeEvm, Endpoint: secondSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		req.SetNetwork(network)
+
+		start := time.Now()
+		resp, err := network.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0xdeadbeef"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), firstCalls.Load())
+		assert.Equal(t, int64(1), secondCalls.Load())
+		assert.Less(t, elapsed, 400*time.Millisecond)
+	})
+
+	t.Run("explicit block-tag compatibility opt-in still sweeps past 2 rejecting upstreams", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var reject1Calls, reject2Calls, okCalls atomic.Int64
+		reject1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				reject1Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
+			}
+			return "0x0", nil
+		})
+		reject2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				reject2Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
+			}
+			return "0x0", nil
+		})
+		okSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				okCalls.Add(1)
+				return "0x1234", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-no-pending-1", Type: common.UpstreamTypeEvm, Endpoint: reject1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-no-pending-2", Type: common.UpstreamTypeEvm, Endpoint: reject2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "c-supports-pending", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"pending"]}`))
+		req.SetNetwork(network)
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x1234"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), reject1Calls.Load())
+		assert.Equal(t, int64(1), reject2Calls.Load())
+		assert.Equal(t, int64(1), okCalls.Load())
+	})
+
+	t.Run("single upstream stops immediately without retrying itself or firing hedges", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var calls atomic.Int64
+		srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "custom vendor parameter error"}
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-only", Type: common.UpstreamTypeEvm, Endpoint: srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		req.SetNetwork(network)
+
+		start := time.Now()
+		resp, err := network.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointClientSideException))
+		assert.Equal(t, int64(1), calls.Load())
+		assert.Less(t, elapsed, 400*time.Millisecond)
+	})
+}

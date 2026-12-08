@@ -566,6 +566,42 @@ export interface SharedStateConfig {
    * (e.g., polling latest block) before returning the current local value.
    */
   updateMaxWait?: Duration;
+  /**
+   * HeadMesh enables regional Redis head sharing and single-leader polling across
+   * replicas so N pods share 1 upstream latest-block poll per interval.
+   */
+  headMesh?: HeadMeshConfig;
+}
+export interface HeadMeshConfig {
+  /**
+   * Enabled turns on shared EVM latest-header pub/sub and single-pod poller leases.
+   * Defaults to false so deployments opt in explicitly.
+   */
+  enabled?: boolean;
+  /**
+   * KeyPrefix overrides the Redis namespace prefix for head mesh keys and pub/sub
+   * channels (defaults to sharedState.clusterKey). Setting a shared regional prefix
+   * lets co-located deployments (e.g. Edge + Internal) share polled headers for
+   * identical upstream endpoints.
+   */
+  keyPrefix?: string;
+  /**
+   * LeaseTtl is the TTL of the single-pod leader lease per upstream key.
+   * Defaults to 15s (minimum 2s).
+   */
+  leaseTtl?: Duration;
+  /**
+   * FallbackAfter is the maximum staleness past an upstream's expected poll pace
+   * before a follower automatically falls back to local HTTP polling.
+   * Defaults to 2s (minimum 500ms).
+   */
+  fallbackAfter?: Duration;
+  /**
+   * FollowerOnly disables leader election and publishing on this deployment so
+   * pods only consume peer-published headers, falling back to local polling when
+   * no fresh shared header arrives within FallbackAfter.
+   */
+  followerOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response

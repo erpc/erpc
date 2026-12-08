@@ -93,6 +93,8 @@ type sharedStateRegistry struct {
 	connector       Connector
 	localKV         *localEphemeralStore
 	variables       sync.Map // map[string]*counterInt64
+	headVariables   sync.Map // map[string]*sharedHeadVariable
+	headMesh        *common.HeadMeshConfig
 	fallbackTimeout time.Duration
 	lockTtl         time.Duration
 	lockMaxWait     time.Duration
@@ -116,6 +118,33 @@ func NewSharedStateRegistry(
 		return nil, fmt.Errorf("failed to create connector: %w", err)
 	}
 
+	instanceId := resolveSharedStateInstanceID()
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector), nil
+}
+
+// NewSharedStateRegistryWithConnector constructs a SharedStateRegistry using a
+// caller-supplied Connector and instanceId (used by multi-pod tests).
+func NewSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	logger *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) SharedStateRegistry {
+	lg := logger.With().Str("component", "sharedState").Logger()
+	if instanceId == "" {
+		instanceId = resolveSharedStateInstanceID()
+	}
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector)
+}
+
+func newSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	lg *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) *sharedStateRegistry {
 	fallbackTimeout := cfg.FallbackTimeout.Duration()
 	if fallbackTimeout <= 0 {
 		fallbackTimeout = 3 * time.Second
@@ -133,10 +162,15 @@ func NewSharedStateRegistry(
 		updateMaxWait = 50 * time.Millisecond
 	}
 
-	instanceId := resolveSharedStateInstanceID()
+	var headMesh *common.HeadMeshConfig
+	if cfg.HeadMesh != nil {
+		cp := *cfg.HeadMesh
+		cp.SetDefaults(cfg.ClusterKey)
+		headMesh = &cp
+	}
 
 	var localKV *localEphemeralStore
-	if cfg.Connector.Driver == common.DriverMemory {
+	if cfg != nil && cfg.Connector != nil && cfg.Connector.Driver == common.DriverMemory {
 		maxItems := defaultLocalKVMaxItems
 		maxBytes := defaultLocalKVMaxBytes
 		if cfg.Connector.Memory != nil {
@@ -158,17 +192,18 @@ func NewSharedStateRegistry(
 
 	return &sharedStateRegistry{
 		appCtx:          appCtx,
-		logger:          &lg,
+		logger:          lg,
 		clusterKey:      cfg.ClusterKey,
 		instanceId:      instanceId,
 		connector:       connector,
 		localKV:         localKV,
+		headMesh:        headMesh,
 		fallbackTimeout: fallbackTimeout,
 		lockTtl:         lockTtl,
 		lockMaxWait:     lockMaxWait,
 		updateMaxWait:   updateMaxWait,
-		initializer:     util.NewInitializer(appCtx, &lg, nil),
-	}, nil
+		initializer:     util.NewInitializer(appCtx, lg, nil),
+	}
 }
 
 func resolveSharedStateInstanceID() string {
@@ -348,4 +383,35 @@ func (r *sharedStateRegistry) GetFallbackTimeout() time.Duration {
 // before it goes on with the value it has.
 func (r *sharedStateRegistry) GetUpdateMaxWait() time.Duration {
 	return r.updateMaxWait
+}
+
+var _ HeadMeshRegistry = (*sharedStateRegistry)(nil)
+
+func (r *sharedStateRegistry) HeadMeshConfig() *common.HeadMeshConfig {
+	return r.headMesh
+}
+
+func (r *sharedStateRegistry) HeadMeshInstanceID() string {
+	return r.instanceId
+}
+
+func (r *sharedStateRegistry) GetSharedHead(key string) SharedHeadVariable {
+	if r.headMesh == nil || !r.headMesh.IsEnabled() {
+		return nil
+	}
+	hmc, ok := r.connector.(HeadMeshConnector)
+	if !ok {
+		return nil
+	}
+	prefix := r.headMesh.KeyPrefix
+	if prefix == "" {
+		prefix = r.clusterKey
+	}
+	fkey := fmt.Sprintf("%s/%s/%s", HeadMeshSchemaVersion, prefix, key)
+	val, loaded := r.headVariables.LoadOrStore(fkey, newSharedHeadVariable(r, hmc, fkey))
+	v := val.(*sharedHeadVariable)
+	if !loaded {
+		v.startWatch()
+	}
+	return v
 }
