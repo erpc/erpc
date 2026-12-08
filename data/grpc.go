@@ -167,9 +167,14 @@ func NewGrpcConnector(
 						sd.Shutdown()
 					}
 				}()
-				// Apply headers
+				// Apply headers and opt-in user-id forwarding
 				if len(gc.headers) > 0 {
 					cli.SetHeaders(gc.headers)
+				}
+				if cfg.ForwardUserId {
+					if fwd, ok := cli.(interface{ SetForwardUserId(bool) }); ok {
+						fwd.SetForwardUserId(true)
+					}
 				}
 				// Identity is either asserted by config or probed. Probing is
 				// EVM-only: it costs a round trip, and it is the thing that
