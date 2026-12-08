@@ -296,8 +296,9 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | 18a | "tx of type", Envio type errors | `ErrEndpointClientSideException` | −32601 | yes | yes |
 | 18b | code == −32600 AND data contains "validation errors in batch" | `ErrEndpointClientSideException` | −32000 | yes | yes |
-| 18c | "param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "Bad request input parameters" (checked before generic −32602; valid EIP-1898 object-selector / tag rejections on the block-selector parameter stay explicitly retryable across upstreams; arity replies such as "too many arguments" and "missing value for required argument" remain on 18d for mixed-signature fleets) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
-| 18d | code == −32602 (generic unrecognized) | `ErrEndpointClientSideException` | −32602 | yes | yes |
+| 18c | Compatibility rejection of a valid EIP-1898 object block selector or `"finalized"`/`"safe"`/`"pending"` block tag (including nested `eth_getLogs`/`eth_newFilter`/`trace_filter` `fromBlock`/`toBlock` tags) on the block-selector parameter | `ErrEndpointClientSideException` | −32602 | yes | yes (explicit sweep) |
+| 18d | Specific invalid-argument / invalid-request phrases: "param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "Bad request input parameters" (checked before generic −32602; arity replies such as "too many arguments" and "missing value for required argument" remain on 18e for mixed-signature fleets) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
+| 18e | code == −32602 (generic unrecognized, including arity replies) | `ErrEndpointClientSideException` | −32602 | yes | yes |
 | 19 | status 401/403, "invalid api key", "key is inactive", "unauthorized" | `ErrEndpointUnauthorized` | −32016 | no | yes |
 | 20 | Fallback (everything else) | `ErrEndpointServerSideException` | passthrough vendor code | yes | yes |
 | 21 | 200-OK result begins with `0x08c379a0` at `dt[1:11]` (index 0 is JSON quote) | `ErrEndpointExecutionException` | 3 | no | no |

@@ -1148,6 +1148,20 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			message:       "invalid argument 0: invalid number",
 			wantRetryable: true,
 		},
+		{
+			name:          "-32602 eth_getLogs nested safe block bounds stay retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 eth_getLogs with safe tag but malformed address stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe","address":"0xbad"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1178,4 +1192,23 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("malformed blocknumber only opts into explicit sweep when request used a compat selector", func(t *testing.T) {
+		t.Parallel()
+		check := func(reqBody string, wantExplicit bool) {
+			req := common.NewNormalizedRequest([]byte(reqBody))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "malformed blocknumber", ""))
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if err == nil {
+				t.Fatalf("expected error for %s", reqBody)
+			}
+			if got := common.IsExplicitlyRetryableTowardNetwork(err); got != wantExplicit {
+				t.Fatalf("IsExplicitlyRetryableTowardNetwork(%s): got %v, want %v", reqBody, got, wantExplicit)
+			}
+		}
+		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["0xbad",false],"id":1}`, false)
+		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`, true)
+	})
 }

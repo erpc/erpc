@@ -291,7 +291,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// "Block tag" errors (pending/finalized/safe not supported)
 		//----------------------------------------------------------------
 
-		if strings.Contains(msg, "pending block is not available") ||
+		isExplicitBlockTagErr := strings.Contains(msg, "pending block is not available") ||
 			strings.Contains(msg, "pending block not found") ||
 			strings.Contains(msg, "Pending block not found") ||
 			strings.Contains(msg, "safe block not found") ||
@@ -301,12 +301,13 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "finalized is not a supported") ||
 			strings.Contains(msg, "pending is not a supported") ||
 			strings.Contains(msg, "safe is not a supported") ||
-			strings.Contains(msg, "not a supported commitment") ||
-			strings.Contains(msg, "malformed blocknumber") {
-
+			strings.Contains(msg, "not a supported commitment")
+		if isExplicitBlockTagErr || strings.Contains(msg, "malformed blocknumber") {
 			// by default, we retry this type of client-side exception as other upstreams might
-			// have/support this specific block tag data.
-			return common.NewErrEndpointClientSideException(
+			// have/support this specific block tag data. Only opt into immediate full-sweep
+			// failover when the message explicitly identifies a block-tag incompatibility or
+			// the request confirms a valid compatibility-sensitive selector was rejected.
+			clientErr := common.NewErrEndpointClientSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
 					common.JsonRpcErrorClientSideException,
@@ -314,7 +315,15 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					nil,
 					details,
 				),
-			).WithRetryableTowardNetwork(true)
+			)
+			var req *common.NormalizedRequest
+			if nr != nil {
+				req = nr.Request()
+			}
+			if isExplicitBlockTagErr || isBlockSelectorCompatibilityRejection(req, strings.ToLower(msg)) {
+				return clientErr.WithRetryableTowardNetwork(true)
+			}
+			return clientErr
 		}
 
 		//----------------------------------------------------------------
@@ -1481,10 +1490,81 @@ func isValidEip1898SelectorObject(m map[string]interface{}) bool {
 	return false
 }
 
+func isCompatBlockTag(s string) bool {
+	return s == "finalized" || s == "safe" || s == "pending"
+}
+
+func isValidFilterBlockBound(v interface{}) (valid bool, compatTag bool) {
+	if v == nil {
+		return true, false
+	}
+	s, ok := v.(string)
+	if !ok {
+		return false, false
+	}
+	switch s {
+	case "latest", "earliest":
+		return true, false
+	case "pending", "safe", "finalized":
+		return true, true
+	default:
+		return isValidHexQuantity(s), false
+	}
+}
+
+func isValidFilterAddress(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	switch a := v.(type) {
+	case string:
+		return len(a) == 42 && isValidHexString(a)
+	case []interface{}:
+		for _, elem := range a {
+			s, ok := elem.(string)
+			if !ok || len(s) != 42 || !isValidHexString(s) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidFilterWithCompatTag reports whether an eth_getLogs / eth_newFilter /
+// trace_filter filter object at param 0 uses a valid compatibility-sensitive
+// block tag ("finalized", "safe", "pending") in fromBlock/toBlock without
+// malformed sibling bounds or addresses.
+func isValidFilterWithCompatTag(m map[string]interface{}) bool {
+	if len(m) == 0 {
+		return false
+	}
+	fromVal, hasFrom := m["fromBlock"]
+	toVal, hasTo := m["toBlock"]
+	fromOk, fromCompat := isValidFilterBlockBound(fromVal)
+	toOk, toCompat := isValidFilterBlockBound(toVal)
+	if !fromOk || !toOk {
+		return false
+	}
+	if !((hasFrom && fromCompat) || (hasTo && toCompat)) {
+		return false
+	}
+	if bh, hasHash := m["blockHash"]; hasHash && bh != nil {
+		// blockHash cannot be combined with fromBlock/toBlock per EIP-234.
+		return false
+	}
+	if addr, hasAddr := m["address"]; hasAddr && !isValidFilterAddress(addr) {
+		return false
+	}
+	return true
+}
+
 // isBlockSelectorCompatibilityRejection reports whether an invalid-argument
 // JSON-RPC error rejected a valid compatibility-sensitive block selector
-// (an EIP-1898 object selector or a "finalized"/"safe"/"pending" block tag)
-// rather than a genuinely malformed client parameter.
+// (an EIP-1898 object selector or a "finalized"/"safe"/"pending" block tag,
+// including nested fromBlock/toBlock bounds on filter objects) rather than a
+// genuinely malformed client parameter.
 func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml string) bool {
 	if req == nil {
 		return strings.Contains(ml, "cannot unmarshal object into")
@@ -1504,7 +1584,11 @@ func isBlockSelectorCompatibilityRejection(req *common.NormalizedRequest, ml str
 		case map[string]interface{}:
 			isObjectSelector = isValidEip1898SelectorObject(v)
 		case string:
-			isCompatTag = v == "finalized" || v == "safe" || v == "pending"
+			isCompatTag = isCompatBlockTag(v)
+		}
+	} else if (method == "eth_getLogs" || method == "eth_newFilter" || method == "trace_filter") && len(jrq.Params) > 0 {
+		if m, ok := jrq.Params[0].(map[string]interface{}); ok && isValidFilterWithCompatTag(m) {
+			selIdx, hasSel, isCompatTag = 0, true, true
 		}
 	}
 	jrq.RUnlock()

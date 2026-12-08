@@ -491,4 +491,50 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 			assert.Equal(t, b2+1, up2Calls.Load())
 		}
 	})
+
+	t.Run("eth_getLogs with nested safe block bounds fails over in mixed fleet", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var legacyCalls, modernCalls atomic.Int64
+		legacySrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getLogs" {
+				legacyCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32602, Message: "invalid argument 0: hex string without 0x prefix"}
+			}
+			return "0x0", nil
+		})
+		modernSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getLogs" {
+				modernCalls.Add(1)
+				return []any{map[string]any{"blockNumber": "0x1", "logIndex": "0x0"}}, nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-legacy-geth", Type: common.UpstreamTypeEvm, Endpoint: legacySrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-modern-geth", Type: common.UpstreamTypeEvm, Endpoint: modernSrv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe"}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "eth_getLogs with nested safe block bounds must fail over from legacy node")
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, jrr.GetResultString(), `"0x1"`)
+		assert.Equal(t, int64(1), legacyCalls.Load())
+		assert.Equal(t, int64(1), modernCalls.Load())
+	})
 }
