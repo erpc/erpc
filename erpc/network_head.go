@@ -1045,19 +1045,18 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
 	fit := callGasFit(ctx, req)
 	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
-	// When the read began above the lane's ceiling (no counted report reached
-	// block yet), do not spray every untried upstream on a miss: try only
-	// untried upstreams whose own evidence already reaches block, else wait in
-	// awaitBandHolder for the first selectable upstream to reach it.
+	// When an unpinned read began above the lane's ceiling (no counted report
+	// reached block yet), do not spray every untried upstream on a miss: try
+	// only untried upstreams that may hold block (mayHold), else wait in
+	// awaitBandHolder for the first selectable upstream to qualify. Pinned
+	// (Held) blocks already exist and keep the full sweep.
 	refusal := req.HeadRefusal()
-	aboveCeiling := refusal != nil && refusal.Ceiling > 0 && block > refusal.Ceiling
+	aboveCeiling := refusal != nil && !refusal.Held && refusal.Ceiling > 0 && block > refusal.Ceiling
 	var next []common.Upstream
 	for _, r := range selectable {
 		if _, seen := attempted[r.Id()]; !seen && !(skipShort && fit.short(r)) {
-			if aboveCeiling {
-				if head := n.reachedHead(r, credit); head < block || n.forkedBelow(r, block) {
-					continue
-				}
+			if aboveCeiling && !n.mayHold(r, block, credit, nil) {
+				continue
 			}
 			next = append(next, r)
 		}
@@ -1208,7 +1207,7 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 				if _, seen := attempted[u.Id()]; seen {
 					continue
 				}
-				if head := n.reachedHead(u, credit); head >= block && !n.forkedBelow(u, block) {
+				if n.mayHold(u, block, credit, nil) {
 					outcome = "holder"
 					return u
 				}
