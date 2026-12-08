@@ -208,7 +208,19 @@ func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp
 			return !svm.IsLedgerRangeMethod(method)
 		}
 		if common.IsEmptyBlockProvableMethod(method) {
-			return common.HasVerifiedEmptyBlock(resp.Request())
+			if common.HasVerifiedEmptyBlock(resp.Request()) {
+				return true
+			}
+			// Above Firm (tip blocks not yet pinned by ChainTracker), a node
+			// lacking the block answers null or ErrEndpointMissingData (handled
+			// as a refusal miss), whereas [] is the block's empty-collection
+			// answer — accept it immediately instead of sweeping every upstream.
+			if req := resp.Request(); req != nil {
+				if refusal := req.HeadRefusal(); refusal != nil && refusal.AboveFirm() {
+					return true
+				}
+			}
+			return false
 		}
 		if common.IsBlockCollectionMethod(method) {
 			// Per-block collections whose empty [] cannot be proven from

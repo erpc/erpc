@@ -1,6 +1,9 @@
 package common
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 // ResultPresence classifies the semantic presence of a JSON-RPC result value
 // (HTTP 200 / non-error response) given the RPC method that produced it.
@@ -103,40 +106,124 @@ func IsEmptyObjectBytes(b []byte) bool {
 	return len(trimASCIIWhitespace(b[1:len(b)-1])) == 0
 }
 
+type methodKind uint16
+
+const (
+	mkRangeQuery methodKind = 1 << iota
+	mkStrictArray
+	mkBlockCollection
+	mkEmptyBlockProvable
+	mkTxLookup
+	mkQuantityResult
+	mkStrictObject
+	mkStrictNonEmptyArray
+	mkBlockLookup
+	mkPointObject
+	mkTxBroadcast
+)
+
+// methodKinds stores all method-classification flags under canonical lowercase
+// ASCII keys so lookupMethodKind can classify any camelCase/mixed-case method
+// with a single stack-buffered ASCII-fold and zero heap allocations.
+var methodKinds = map[string]methodKind{
+	// Range queries
+	"eth_getlogs":             mkRangeQuery | mkStrictArray,
+	"trace_filter":            mkRangeQuery | mkStrictArray,
+	"arbtrace_filter":         mkRangeQuery | mkStrictArray,
+	"getprogramaccounts":      mkRangeQuery,
+	"getsignaturesforaddress": mkRangeQuery | mkStrictArray,
+	"getblocks":               mkRangeQuery | mkStrictArray,
+	"getblockswithlimit":      mkRangeQuery | mkStrictArray,
+
+	// Block collections (and empty-block provable subset)
+	"eth_getblockreceipts":           mkBlockCollection | mkEmptyBlockProvable,
+	"debug_getrawreceipts":           mkBlockCollection | mkEmptyBlockProvable,
+	"debug_traceblock":               mkBlockCollection,
+	"debug_traceblockbynumber":       mkBlockCollection | mkEmptyBlockProvable,
+	"debug_traceblockbyhash":         mkBlockCollection | mkEmptyBlockProvable,
+	"trace_block":                    mkBlockCollection,
+	"arbtrace_block":                 mkBlockCollection | mkEmptyBlockProvable,
+	"trace_replayblocktransactions":  mkBlockCollection,
+	"arbtrace_replayblocktransactions": mkBlockCollection,
+
+	// Transaction lookups (strict object + point object)
+	"eth_gettransactionreceipt": mkTxLookup | mkStrictObject | mkPointObject,
+	"eth_gettransactionbyhash":  mkTxLookup | mkStrictObject | mkPointObject,
+	"gettransaction":            mkTxLookup | mkStrictObject | mkPointObject,
+	"getconfirmedtransaction":   mkTxLookup | mkStrictObject | mkPointObject,
+
+	// Other strict-object point lookups
+	"eth_gettransactionbyblockhashandindex":   mkStrictObject | mkPointObject,
+	"eth_gettransactionbyblocknumberandindex": mkStrictObject | mkPointObject,
+	"eth_getunclebyblockhashandindex":         mkStrictObject | mkPointObject,
+	"eth_getunclebyblocknumberandindex":       mkStrictObject | mkPointObject,
+	"trace_get":                               mkStrictObject | mkPointObject,
+	"trace_replaytransaction":                 mkStrictObject | mkPointObject,
+	"arbtrace_replaytransaction":              mkStrictObject | mkPointObject,
+
+	// Strict non-empty trace arrays
+	"trace_transaction":    mkStrictNonEmptyArray | mkPointObject,
+	"arbtrace_transaction": mkStrictNonEmptyArray,
+
+	// Single-block lookups
+	"eth_getblockbynumber": mkBlockLookup | mkPointObject,
+	"eth_getblockbyhash":   mkBlockLookup | mkPointObject,
+	"getblock":             mkBlockLookup | mkPointObject,
+	"getconfirmedblock":    mkBlockLookup | mkPointObject,
+
+	// Other point-object lookups
+	"debug_tracetransaction": mkPointObject,
+	"getblocktime":           mkPointObject,
+
+	// EVM QUANTITY scalar hex methods
+	"eth_blocknumber":                      mkQuantityResult,
+	"eth_chainid":                          mkQuantityResult,
+	"eth_gasprice":                         mkQuantityResult,
+	"eth_maxpriorityfeepergas":             mkQuantityResult,
+	"eth_blobbasefee":                      mkQuantityResult,
+	"eth_estimategas":                      mkQuantityResult,
+	"eth_getbalance":                       mkQuantityResult,
+	"eth_gettransactioncount":              mkQuantityResult,
+	"eth_getblocktransactioncountbyhash":   mkQuantityResult,
+	"eth_getblocktransactioncountbynumber": mkQuantityResult,
+	"eth_getunclecountbyblockhash":         mkQuantityResult,
+	"eth_getunclecountbyblocknumber":       mkQuantityResult,
+	"eth_protocolversion":                  mkQuantityResult,
+	"eth_hashrate":                         mkQuantityResult,
+	"net_peercount":                        mkQuantityResult,
+
+	// Signed transaction broadcasts
+	"eth_sendrawtransaction": mkTxBroadcast,
+	"sendtransaction":        mkTxBroadcast,
+	"sendrawtransaction":     mkTxBroadcast,
+}
+
+func lookupMethodKind(method string) methodKind {
+	n := len(method)
+	if n == 0 || n > 64 {
+		return 0
+	}
+	var buf [64]byte
+	for i := 0; i < n; i++ {
+		c := method[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return methodKinds[string(buf[:n])]
+}
+
 // IsRangeQueryMethod reports whether method is a range/filter query whose
 // result is an array of matching records (where "[]" is an empty set).
 func IsRangeQueryMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_getlogs",
-		"trace_filter",
-		"arbtrace_filter",
-		"getprogramaccounts",
-		"getsignaturesforaddress",
-		"getblocks",
-		"getblockswithlimit":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkRangeQuery != 0
 }
 
 // IsBlockCollectionMethod reports whether method fetches a per-block list of
 // receipts or traces (where "[]" is a ResultEmptySet).
 func IsBlockCollectionMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_getblockreceipts",
-		"debug_getrawreceipts",
-		"debug_traceblock",
-		"debug_traceblockbynumber",
-		"debug_traceblockbyhash",
-		"trace_block",
-		"arbtrace_block",
-		"trace_replayblocktransactions",
-		"arbtrace_replayblocktransactions":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkBlockCollection != 0
 }
 
 // IsEmptyBlockProvableMethod reports whether a pinned zero-transaction,
@@ -150,16 +237,7 @@ func IsBlockCollectionMethod(method string) bool {
 //     `stateDiff` + `includeWithdrawals` can append synthetic withdrawal entries
 //     even on zero-transaction, zero-gas blocks.
 func IsEmptyBlockProvableMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_getblockreceipts",
-		"debug_getrawreceipts",
-		"debug_traceblockbynumber",
-		"debug_traceblockbyhash",
-		"arbtrace_block":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkEmptyBlockProvable != 0
 }
 
 // IsStrictArrayMethod reports whether method is an array-only range query
@@ -171,31 +249,20 @@ func IsEmptyBlockProvableMethod(method string) bool {
 // Solana `getProgramAccounts` is intentionally excluded because
 // `withContext: true` wraps its array inside `{"context":...,"value":[...]}`.
 func IsStrictArrayMethod(method string) bool {
-	if strings.EqualFold(method, "getprogramaccounts") {
-		return false
-	}
-	return IsRangeQueryMethod(method)
+	return lookupMethodKind(method)&mkStrictArray != 0
 }
 
 // IsCollectionMethod reports whether method returns a JSON array collection
 // where "[]" should be classified as ResultEmptySet rather than ResultPresent.
 func IsCollectionMethod(method string) bool {
-	return IsRangeQueryMethod(method) || IsBlockCollectionMethod(method)
+	return lookupMethodKind(method)&(mkRangeQuery|mkBlockCollection) != 0
 }
 
 // IsTxLookupMethod reports whether method looks up a transaction or its receipt
 // by hash/signature (candidates for immediate parallel null-sweep when all
 // routed upstreams answer null).
 func IsTxLookupMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_gettransactionreceipt",
-		"eth_gettransactionbyhash",
-		"gettransaction",
-		"getconfirmedtransaction":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkTxLookup != 0
 }
 
 // IsQuantityResultMethod reports whether method's documented top-level hex
@@ -205,26 +272,7 @@ func IsTxLookupMethod(method string) bool {
 // `eth_getStorageAt`, raw transaction/block getters) and opaque/unknown
 // methods — preserve exact hex byte width during canonical hashing.
 func IsQuantityResultMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_blocknumber",
-		"eth_chainid",
-		"eth_gasprice",
-		"eth_maxpriorityfeepergas",
-		"eth_blobbasefee",
-		"eth_estimategas",
-		"eth_getbalance",
-		"eth_gettransactioncount",
-		"eth_getblocktransactioncountbyhash",
-		"eth_getblocktransactioncountbynumber",
-		"eth_getunclecountbyblockhash",
-		"eth_getunclecountbyblocknumber",
-		"eth_protocolversion",
-		"eth_hashrate",
-		"net_peercount":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkQuantityResult != 0
 }
 
 // IsStrictObjectMethod reports whether method's documented non-null JSON-RPC
@@ -232,22 +280,7 @@ func IsQuantityResultMethod(method string) bool {
 // value (including scalar placeholders like `"0x"`, `"0x0"`, `""`, `0`,
 // `false`, or `[]`) indicates absence rather than a present entity.
 func IsStrictObjectMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_gettransactionbyhash",
-		"eth_gettransactionreceipt",
-		"eth_gettransactionbyblockhashandindex",
-		"eth_gettransactionbyblocknumberandindex",
-		"eth_getunclebyblockhashandindex",
-		"eth_getunclebyblocknumberandindex",
-		"trace_get",
-		"trace_replaytransaction",
-		"arbtrace_replaytransaction",
-		"gettransaction",
-		"getconfirmedtransaction":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkStrictObject != 0
 }
 
 // isStrictNonEmptyArrayMethod reports whether method's documented non-null
@@ -255,13 +288,7 @@ func IsStrictObjectMethod(method string) bool {
 // a single transaction (so `[]`, `null`, objects, or scalar placeholders like
 // `"0x"` / `"0x0"` all indicate absence rather than a present trace).
 func isStrictNonEmptyArrayMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "trace_transaction",
-		"arbtrace_transaction":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkStrictNonEmptyArray != 0
 }
 
 // isBlockLookupMethod reports whether method fetches a single block object
@@ -270,15 +297,7 @@ func isStrictNonEmptyArrayMethod(method string) bool {
 // `debug_traceTransaction` are deliberately excluded so valid custom-tracer
 // scalar outputs (e.g. `false` or `0`) remain ResultPresent.
 func isBlockLookupMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_getblockbynumber",
-		"eth_getblockbyhash",
-		"getblock",
-		"getconfirmedblock":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkBlockLookup != 0
 }
 
 // isScalarEmptyPlaceholder reports whether trimmed JSON bytes b are a scalar
@@ -306,29 +325,7 @@ func isScalarEmptyPlaceholder(b []byte) bool {
 // IsPointObjectMethod reports whether method fetches a single entity object
 // (block, transaction, receipt, trace) where null or "{}" means absence.
 func IsPointObjectMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_getblockbynumber",
-		"eth_getblockbyhash",
-		"eth_gettransactionbyhash",
-		"eth_gettransactionreceipt",
-		"eth_gettransactionbyblockhashandindex",
-		"eth_gettransactionbyblocknumberandindex",
-		"eth_getunclebyblockhashandindex",
-		"eth_getunclebyblocknumberandindex",
-		"debug_tracetransaction",
-		"trace_transaction",
-		"trace_replaytransaction",
-		"arbtrace_replaytransaction",
-		"trace_get",
-		"getblock",
-		"getblocktime",
-		"gettransaction",
-		"getconfirmedtransaction",
-		"getconfirmedblock":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkPointObject != 0
 }
 
 // ClassifyResultBytes classifies raw JSON-RPC result bytes for method into
@@ -350,25 +347,26 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 	if len(b) == 0 {
 		return ResultAbsent
 	}
-	if IsTxBroadcastMethod(method) {
+	kind := lookupMethodKind(method)
+	if kind&mkTxBroadcast != 0 {
 		if IsValidTxBroadcastAck(method, b) {
 			return ResultPresent
 		}
 		return ResultAbsent
 	}
-	if IsStrictObjectMethod(method) {
+	if kind&mkStrictObject != 0 {
 		if b[0] != '{' || b[len(b)-1] != '}' || len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
 			return ResultAbsent
 		}
 		return ResultPresent
 	}
-	if isStrictNonEmptyArrayMethod(method) {
+	if kind&mkStrictNonEmptyArray != 0 {
 		if b[0] != '[' || b[len(b)-1] != ']' || len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
 			return ResultAbsent
 		}
 		return ResultPresent
 	}
-	if IsStrictArrayMethod(method) {
+	if kind&mkStrictArray != 0 {
 		if b[0] != '[' || b[len(b)-1] != ']' {
 			return ResultAbsent
 		}
@@ -377,29 +375,30 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 		}
 		return ResultPresent
 	}
-	if (isBlockLookupMethod(method) || IsCollectionMethod(method)) && isScalarEmptyPlaceholder(b) {
+	isCollection := kind&(mkRangeQuery|mkBlockCollection) != 0
+	if (kind&mkBlockLookup != 0 || isCollection) && isScalarEmptyPlaceholder(b) {
 		return ResultAbsent
 	}
 	if len(b) == 4 && b[0] == 'n' && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {
 		return ResultAbsent
 	}
 	if b[0] == '[' && b[len(b)-1] == ']' && len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
-		if method == "" || IsCollectionMethod(method) {
+		if method == "" || isCollection {
 			return ResultEmptySet
 		}
-		if IsPointObjectMethod(method) {
+		if kind&mkPointObject != 0 {
 			return ResultAbsent
 		}
 		return ResultPresent
 	}
 	if b[0] == '{' && b[len(b)-1] == '}' && len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
-		if method == "" || IsPointObjectMethod(method) || IsCollectionMethod(method) {
+		if method == "" || kind&mkPointObject != 0 || isCollection {
 			return ResultAbsent
 		}
 		return ResultPresent
 	}
 	if len(b) == 2 && b[0] == '"' && b[1] == '"' {
-		if method == "" || IsPointObjectMethod(method) || IsCollectionMethod(method) {
+		if method == "" || kind&mkPointObject != 0 || isCollection {
 			return ResultAbsent
 		}
 		return ResultPresent
@@ -430,22 +429,17 @@ func HasVerifiedEmptyBlock(req *NormalizedRequest) bool {
 // whose protocol-valid acknowledgment is a tx hash (EVM) or 64-byte base58
 // signature (SVM).
 func IsTxBroadcastMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_sendrawtransaction", "sendtransaction", "sendrawtransaction":
-		return true
-	default:
-		return false
-	}
+	return lookupMethodKind(method)&mkTxBroadcast != 0
 }
 
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
-// base58DecodedLen returns the decoded byte length of base58 string s and
-// whether the decoded value has at least one non-zero byte. Returns (-1, false)
+// base58DecodedLenBytes returns the decoded byte length of base58 byte slice s
+// and whether the decoded value has at least one non-zero byte. Returns (-1, false)
 // if s is empty, exceeds 90 chars, decodes past 65 bytes, or contains a
 // non-base58 character.
-func base58DecodedLen(s string) (int, bool) {
-	if s == "" || len(s) > 90 {
+func base58DecodedLenBytes(s []byte) (int, bool) {
+	if len(s) == 0 || len(s) > 90 {
 		return -1, false
 	}
 	var b [66]byte
@@ -491,18 +485,26 @@ func IsValidTxBroadcastAck(method string, raw []byte) bool {
 	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
 		return false
 	}
-	var s string
-	if err := SonicCfg.Unmarshal(trimmed, &s); err != nil {
+	inner := trimmed[1 : len(trimmed)-1]
+	// Fast zero-alloc path when the JSON string contains no escapes or embedded
+	// quotes; fall back to full JSON unmarshaling only when a backslash is present.
+	if bytes.IndexByte(inner, '\\') >= 0 {
+		var s string
+		if err := SonicCfg.Unmarshal(trimmed, &s); err != nil {
+			return false
+		}
+		inner = []byte(s)
+	} else if bytes.IndexByte(inner, '"') >= 0 {
 		return false
 	}
-	switch strings.ToLower(method) {
-	case "eth_sendrawtransaction":
-		if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
+	switch {
+	case strings.EqualFold(method, "eth_sendrawtransaction"):
+		if len(inner) != 66 || inner[0] != '0' || (inner[1] != 'x' && inner[1] != 'X') {
 			return false
 		}
 		nonZero := false
-		for i := 2; i < len(s); i++ {
-			c := s[i]
+		for i := 2; i < len(inner); i++ {
+			c := inner[i]
 			switch {
 			case (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
 				nonZero = true
@@ -512,8 +514,8 @@ func IsValidTxBroadcastAck(method string, raw []byte) bool {
 			}
 		}
 		return nonZero
-	case "sendtransaction", "sendrawtransaction":
-		n, nonZero := base58DecodedLen(s)
+	case strings.EqualFold(method, "sendtransaction"), strings.EqualFold(method, "sendrawtransaction"):
+		n, nonZero := base58DecodedLenBytes(inner)
 		return n == 64 && nonZero
 	default:
 		return false

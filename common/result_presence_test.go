@@ -281,3 +281,34 @@ func TestIsValidTxBroadcastAck(t *testing.T) {
 	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(validEvmHash)))
 	assert.False(t, IsValidTxBroadcastAck("eth_call", []byte(validEvmHash)))
 }
+
+func TestClassifyResultBytes_ZeroAllocs(t *testing.T) {
+	cases := []struct {
+		method string
+		raw    []byte
+		want   ResultPresence
+	}{
+		{"eth_getLogs", []byte(`[]`), ResultEmptySet},
+		{"eth_getBlockByNumber", []byte(`{"number":"0x1"}`), ResultPresent},
+		{"eth_getBlockByNumber", []byte(`null`), ResultAbsent},
+		{"eth_getBlockReceipts", []byte(`[]`), ResultEmptySet},
+		{"eth_getTransactionReceipt", []byte(`{"status":"0x1"}`), ResultPresent},
+		{"eth_maxPriorityFeePerGas", []byte(`"0x0"`), ResultPresent},
+		{"eth_call", []byte(`"0x"`), ResultPresent},
+		{"eth_sendRawTransaction", []byte(`"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`), ResultPresent},
+		{"sendTransaction", []byte(`"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"`), ResultPresent},
+		{"trace_transaction", []byte(`[]`), ResultAbsent},
+		{"getProgramAccounts", []byte(`[]`), ResultEmptySet},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			require.Equal(t, tc.want, ClassifyResultBytes(tc.method, tc.raw))
+			allocs := testing.AllocsPerRun(100, func() {
+				if got := ClassifyResultBytes(tc.method, tc.raw); got != tc.want {
+					t.Fatalf("unexpected presence %v", got)
+				}
+			})
+			assert.Zero(t, allocs, "ClassifyResultBytes(%q) must not allocate", tc.method)
+		})
+	}
+}
