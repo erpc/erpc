@@ -268,6 +268,10 @@ func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn
 		return nil, svmUnservable("transaction version not servable to this request")
 	}
 
+	if bounded && grpcResp.Slot > root {
+		return nil, svmUnservable("slot %d is not finalized on this network", grpcResp.Slot)
+	}
+
 	var result map[string]interface{}
 	if wantParsed {
 		parse.AttachToTransaction(ct)
@@ -278,9 +282,6 @@ func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn
 	if grpcReq.MaxSupportedTransactionVersion == nil {
 		// Agave renders `version` only for a caller that opted in.
 		delete(result, "version")
-	}
-	if bounded && grpcResp.Slot > root {
-		return nil, svmUnservable("slot %d is not finalized on this network", grpcResp.Slot)
 	}
 	result["slot"] = grpcResp.Slot
 	result["transactionIndex"] = *grpcResp.TransactionIndex
@@ -314,13 +315,13 @@ type svmSignatureInfo struct {
 // through to a live upstream.
 //
 // Every row carries Agave's confirmationStatus, which needs the network root,
-// so no root known means no answer. At finalized, Agave pages from its root
-// and resolves cursors among rooted slots only, so rows above the root are
-// dropped and a cursor above it is not served.
+// so no root known means no answer. At finalized, MaxSlot is set to root so
+// the reader starts directly at root and rejects cursors above root in a
+// single RPC without returning or dropping unrooted rows.
 //
-// The request names no slot, so a lagging reader would serve a page missing
-// the newest signatures. minContextSlot is raised to at least the root, and
-// the reader refuses a head below it.
+// When `before` is absent, the request names no slot, so minContextSlot is
+// raised to at least the root to guard against a lagging reader tip. Historical
+// pages with an explicit `before` keep the client's minContextSlot unchanged.
 func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	params, err := svmParams(jrReq)
 	if err != nil {
@@ -332,6 +333,9 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 	addrStr, ok := params[0].(string)
 	if !ok {
 		return nil, svmUnservable("getSignaturesForAddress address is not a string")
+	}
+	if svm.IsReservedAccountKey(addrStr) {
+		return nil, svmUnservable("reserved account key %s not served by BDS", addrStr)
 	}
 	address, err := svm.Base58Decode(addrStr)
 	if err != nil || len(address) != 32 {
@@ -394,25 +398,16 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 		return nil, svmUnservable("no finalized root known for confirmationStatus")
 	}
 	finalized := grpcReq.Commitment == svm.Commitment_COMMITMENT_FINALIZED
-	var cursorsRooted chan error
 	if finalized {
-		// The reader serves confirmed to its live tip; the root bounds it below.
+		// The reader serves confirmed to its live tip; MaxSlot bounds the scan
+		// and cursor checks at root inside the reader in one RPC.
 		grpcReq.Commitment = svm.Commitment_COMMITMENT_CONFIRMED
 		if grpcReq.MinContextSlot != nil && *grpcReq.MinContextSlot > root {
 			return nil, svmUnservable("minContextSlot %d is above the finalized root %d", *grpcReq.MinContextSlot, root)
 		}
-		var cursors [][]byte
-		for _, cursor := range [][]byte{grpcReq.Before, grpcReq.Until} {
-			if cursor != nil {
-				cursors = append(cursors, cursor)
-			}
-		}
-		if len(cursors) > 0 {
-			cursorsRooted = make(chan error, 1)
-			go func(ctx context.Context) { cursorsRooted <- svmCursorsRooted(ctx, conn, cursors, root) }(ctx)
-		}
+		grpcReq.MaxSlot = &root
 	}
-	if grpcReq.MinContextSlot == nil || *grpcReq.MinContextSlot < root {
+	if grpcReq.Before == nil && (grpcReq.MinContextSlot == nil || *grpcReq.MinContextSlot < root) {
 		grpcReq.MinContextSlot = &root
 	}
 
@@ -433,11 +428,6 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 	rows := grpcResp.GetSignatures()
 	grpcSpan.SetAttributes(attribute.Int("rows", len(rows)))
 	grpcSpan.End()
-	if cursorsRooted != nil {
-		if err := <-cursorsRooted; err != nil {
-			return nil, err
-		}
-	}
 
 	limit := int(grpcReq.Limit)
 	if limit == 0 {
@@ -448,7 +438,6 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 	}
 	history := svmHistoryOf(req)
 	result := make([]svmSignatureInfo, 0, len(rows))
-	dropped := false
 	for i, row := range rows {
 		if len(row.Signature) != 64 || row.TransactionIndex == nil {
 			return nil, svmUnservable("BDS row %d has no 64-byte signature or transactionIndex", i)
@@ -460,8 +449,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 			}
 		}
 		if finalized && row.Slot > root {
-			dropped = true
-			continue
+			return nil, svmUnservable("BDS returned unrooted slot %d above maxSlot %d", row.Slot, root)
 		}
 		info := svmSignatureInfo{
 			ConfirmationStatus: "confirmed",
@@ -485,34 +473,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetSignaturesForAddress(ctx context.Cont
 		}
 		result = append(result, info)
 	}
-	// Rows above the root were dropped from a full page: the rows under the
-	// page's oldest one that Agave would list next are not in it.
-	if dropped && len(rows) == limit {
-		return nil, svmUnservable("page above the finalized root does not fill limit %d", limit)
-	}
 	return svmResult(req, jrReq, result)
-}
-
-// svmCursorsRooted reports whether every cursor signature landed at or below
-// root. Agave resolves a finalized cursor among rooted slots only: an unrooted
-// `before` gives an empty page (or -32020), an unrooted `until` is ignored.
-func svmCursorsRooted(ctx context.Context, conn *bdsConn, cursors [][]byte, root uint64) error {
-	resp, err := callBoundedT(ctx, func(ctx context.Context) (*svm.GetSignatureStatusesResponse, error) {
-		return conn.svmClient.GetSignatureStatuses(ctx, &svm.GetSignatureStatusesRequest{Signatures: cursors})
-	})
-	if err != nil {
-		return svmMapError(err)
-	}
-	statuses := resp.GetStatuses()
-	if len(statuses) != len(cursors) {
-		return svmUnservable("BDS returned %d statuses for %d cursors", len(statuses), len(cursors))
-	}
-	for _, st := range statuses {
-		if !st.GetFound() || st.GetSlot() > root {
-			return svmUnservable("cursor is not at or below the finalized root %d", root)
-		}
-	}
-	return nil
 }
 
 // handleSvmGetBlockTime serves Solana `getBlockTime`. The call takes no

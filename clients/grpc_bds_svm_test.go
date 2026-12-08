@@ -1102,40 +1102,46 @@ func TestSvmGetSignaturesForAddressFreshness(t *testing.T) {
 }
 
 // TestSvmGetSignaturesForAddressFinalized: Agave pages a finalized request
-// from its root, so rows above the root are dropped. A short page stays
-// served (the reader stopped at `until`, nothing older is missing); a full
-// page that lost rows is missing the rows below it and falls through. A
-// cursor resolves among rooted slots only, so one above the root falls
-// through too.
+// from its root, so the handler passes MaxSlot = root to the reader in a
+// single RPC (zero GetSignatureStatuses calls). Any row above root returned by
+// a buggy reader falls through, and historical `before` queries do not raise
+// minContextSlot to root.
 func TestSvmGetSignaturesForAddressFinalized(t *testing.T) {
 	addr := svm.Base58Encode(svmTestKey(7))
 	before, until := svm.Base58Encode(gsfaSig(9)), svm.Base58Encode(gsfaSig(8))
-	rows := func() []*svm.SignatureInfo {
-		return []*svm.SignatureInfo{gsfaRow(3, 120, 0), gsfaRow(2, 100, 0), gsfaRow(1, 90, 0)}
+	rootedRows := func() []*svm.SignatureInfo {
+		return []*svm.SignatureInfo{gsfaRow(2, 100, 0), gsfaRow(1, 90, 0)}
+	}
+	unrootedRows := func() []*svm.SignatureInfo {
+		return []*svm.SignatureInfo{gsfaRow(3, 120, 0), gsfaRow(2, 100, 0)}
 	}
 	tests := []struct {
-		name        string
-		params      string
-		cursorSlots map[string]uint64
-		wantSlots   []uint64
-		wantStatus  int
+		name      string
+		params    string
+		rows      []*svm.SignatureInfo
+		wantSlots []uint64
+		wantMin   *uint64
 	}{
-		{"short page drops rows above root", fmt.Sprintf(`[%q]`, addr), nil, []uint64{100, 90}, 0},
-		{"explicit finalized, larger limit", fmt.Sprintf(`[%q,{"commitment":"finalized","limit":10}]`, addr), nil, []uint64{100, 90}, 0},
-		{"full page that lost rows falls through", fmt.Sprintf(`[%q,{"limit":3}]`, addr), nil, nil, 0},
-		{"rooted cursors are served", fmt.Sprintf(`[%q,{"before":%q,"until":%q}]`, addr, before, until),
-			map[string]uint64{string(gsfaSig(9)): 100, string(gsfaSig(8)): 80}, []uint64{100, 90}, 1},
-		{"before above root falls through", fmt.Sprintf(`[%q,{"before":%q}]`, addr, before),
-			map[string]uint64{string(gsfaSig(9)): 101}, nil, 1},
-		{"unknown until falls through", fmt.Sprintf(`[%q,{"until":%q}]`, addr, until), map[string]uint64{}, nil, 1},
+		{"finalized tip sets maxSlot and minContextSlot to root", fmt.Sprintf(`[%q]`, addr), rootedRows(), []uint64{100, 90}, ptrU64(100)},
+		{"explicit finalized, full limit at root", fmt.Sprintf(`[%q,{"commitment":"finalized","limit":2}]`, addr), rootedRows(), []uint64{100, 90}, ptrU64(100)},
+		{"historical before keeps minContextSlot unset", fmt.Sprintf(`[%q,{"before":%q,"until":%q}]`, addr, before, until), rootedRows(), []uint64{100, 90}, nil},
+		{"reader violating maxSlot falls through", fmt.Sprintf(`[%q]`, addr), unrootedRows(), nil, ptrU64(100)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &gsfaServer{rows: rows(), cursorSlots: tc.cursorSlots}
+			s := &gsfaServer{rows: tc.rows}
 			got, err := callSvmGsfa(t, s, 100, tc.params)
 			assert.Equal(t, 1, s.gsfaCalls)
-			assert.Equal(t, tc.wantStatus, s.statusCalls)
+			assert.Equal(t, 0, s.statusCalls, "finalized must not issue redundant GetSignatureStatuses RPCs")
 			assert.Equal(t, svm.Commitment_COMMITMENT_CONFIRMED, s.got.Commitment, "finalized asks the reader at confirmed")
+			require.NotNil(t, s.got.MaxSlot)
+			assert.Equal(t, uint64(100), *s.got.MaxSlot)
+			if tc.wantMin == nil {
+				assert.Nil(t, s.got.MinContextSlot)
+			} else {
+				require.NotNil(t, s.got.MinContextSlot)
+				assert.Equal(t, *tc.wantMin, *s.got.MinContextSlot)
+			}
 			if tc.wantSlots == nil {
 				require.Error(t, err)
 				assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointUnsupported), "must fall through, got %v", err)
@@ -1155,6 +1161,8 @@ func TestSvmGetSignaturesForAddressFinalized(t *testing.T) {
 		})
 	}
 }
+
+func ptrU64(v uint64) *uint64 { return &v }
 
 // TestSvmGetSignaturesForAddressUnservable: every request or answer the
 // handler cannot prove Agave-exact falls through as unsupported, and a
@@ -1188,8 +1196,10 @@ func TestSvmGetSignaturesForAddressUnservable(t *testing.T) {
 		{"bad before", 100, fmt.Sprintf(`[%q,{"before":%q}]`, addr, addr), nil, nil, false},
 		{"negative minContextSlot", 100, fmt.Sprintf(`[%q,{"minContextSlot":-1}]`, addr), nil, nil, false},
 		{"minContextSlot above root at finalized", 100, fmt.Sprintf(`[%q,{"minContextSlot":101}]`, addr), nil, nil, false},
+		{"reserved account key short-circuits", 100, `["Vote111111111111111111111111111111111111111"]`, nil, nil, false},
 		{"no known root", 0, fmt.Sprintf(`[%q,{"commitment":"confirmed","until":%q}]`, addr, sig), nil, nil, false},
 		{"reader out of range", 100, fmt.Sprintf(`[%q]`, addr), nil, status.Error(codes.OutOfRange, "floor reached"), true},
+		{"reader resource exhausted", 100, fmt.Sprintf(`[%q]`, addr), nil, status.Error(codes.ResourceExhausted, "pool full"), true},
 		{"reader unimplemented", 100, fmt.Sprintf(`[%q]`, addr), nil, status.Error(codes.Unimplemented, "address index off"), true},
 		{"row without transactionIndex", 100, fmt.Sprintf(`[%q]`, addr), []*svm.SignatureInfo{noIndex}, nil, true},
 		{"err not JSON", 100, fmt.Sprintf(`[%q]`, addr), []*svm.SignatureInfo{badErr}, nil, true},

@@ -1350,6 +1350,12 @@ func svmMapError(err error) error {
 		return common.NewErrEndpointUnsupported(
 			fmt.Errorf("request not servable by BDS: %s", st.Message()),
 		)
+	case codes.ResourceExhausted:
+		// Reader cold-read pool saturated: treat as cache miss and fall through
+		// to a live upstream rather than surfacing a connector error.
+		return common.NewErrEndpointUnsupported(
+			fmt.Errorf("BDS reader saturated: %s", st.Message()),
+		)
 	default:
 		return fmt.Errorf("gRPC call failed: %w", err)
 	}
