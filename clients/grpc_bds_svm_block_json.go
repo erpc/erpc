@@ -14,7 +14,7 @@ import (
 	"github.com/blockchain-data-standards/manifesto/svm/parse"
 )
 
-// svmBlockJson renders the Solana getBlock result for a Prism block straight
+// svmBlockJson renders the Solana getBlock result for a gRPC BDS block straight
 // from the proto into JSON bytes: encoding "json", or "jsonParsed" with
 // Agave's instruction parsers run in-process. It emits what
 // svm.BlockToJsonRpc / svm.BlockToJsonRpcParsed (after parse.AttachToBlock)

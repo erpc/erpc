@@ -25,7 +25,7 @@ import (
 // svmRenderFixture is a mainnet block whose parent is slot 473458461 (321
 // transactions: 96 legacy, 80 v0, 145 v1), captured from a vendor's
 // getBlock(encoding json, transactionDetails full, rewards false,
-// maxSupportedTransactionVersion 1) and converted to the proto Prism serves.
+// maxSupportedTransactionVersion 1) and converted to the gRPC BDS proto.
 // The getBlock result carries no slot; the fixture records parent+1, which no
 // rendered field reads. Regenerate with SVM_RENDER_FIXTURE_SRC=<vendor
 // block_json.json> go test -run TestSvmRenderFixtureRegen ./clients/.
