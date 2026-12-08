@@ -417,20 +417,23 @@ func TestCovJsonrpc_Clone(t *testing.T) {
 	assert.Nil(t, c2.resultWriter)
 }
 
-func TestCovJsonrpc_IsResultEmptyish(t *testing.T) {
+func TestCovJsonrpc_ResultPresence(t *testing.T) {
 	ctx := context.Background()
 	var nilR *JsonRpcResponse
-	assert.True(t, nilR.IsResultEmptyish())
-	assert.True(t, nilR.IsResultEmptyish(ctx))
-	assert.True(t, (&JsonRpcResponse{}).IsResultEmptyish(ctx))
-	assert.False(t, (&JsonRpcResponse{result: []byte(`"0x1"`)}).IsResultEmptyish(ctx))
-	assert.True(t, (&JsonRpcResponse{result: []byte(`"0x"`)}).IsResultEmptyish(ctx))
+	assert.Equal(t, ResultAbsent, nilR.ResultPresence(""))
+	assert.Equal(t, ResultAbsent, nilR.ResultPresence("", ctx))
+	assert.Equal(t, ResultAbsent, (&JsonRpcResponse{}).ResultPresence("", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x1"`)}).ResultPresence("eth_getBalance", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x"`)}).ResultPresence("eth_call", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x0"`)}).ResultPresence("eth_maxPriorityFeePerGas", ctx))
+	assert.Equal(t, ResultAbsent, (&JsonRpcResponse{result: []byte(`null`)}).ResultPresence("eth_getBlockByNumber", ctx))
+	assert.Equal(t, ResultEmptySet, (&JsonRpcResponse{result: []byte(`[]`)}).ResultPresence("eth_getLogs", ctx))
 
 	w := &JsonRpcResponse{}
 	w.SetResultWriter(&covJsonrpcByteWriter{emptyish: true})
-	assert.True(t, w.IsResultEmptyish(ctx))
+	assert.Equal(t, ResultEmptySet, w.ResultPresence("eth_getLogs", ctx))
 	w.SetResultWriter(&covJsonrpcByteWriter{emptyish: false})
-	assert.False(t, w.IsResultEmptyish())
+	assert.Equal(t, ResultPresent, w.ResultPresence("eth_getLogs"))
 }
 
 func TestCovJsonrpc_CanonicalHashEdges(t *testing.T) {

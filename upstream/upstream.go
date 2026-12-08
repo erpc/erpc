@@ -72,7 +72,7 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 		}
 		return common.UpstreamOutcomeServerError
 	}
-	if resp != nil && resp.IsResultEmptyish() {
+	if resp != nil && resp.ResultPresence() != common.ResultPresent {
 		return common.UpstreamOutcomeEmpty
 	}
 	return common.UpstreamOutcomeSuccess
@@ -1006,8 +1006,17 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					snap.Hedges,
 				)
 			} else {
-				emptyish := nrs.IsResultEmptyish()
-				if emptyish {
+				presence := nrs.ResultPresence(ctx)
+				telemetry.MetricUpstreamResultPresenceTotal.WithLabelValues(
+					u.ProjectId,
+					u.VendorName(),
+					u.NetworkLabel(),
+					cfg.Id,
+					method,
+					finality.String(),
+					presence.String(),
+				).Inc()
+				if presence != common.ResultPresent {
 					telemetry.MetricUpstreamEmptyResponseTotal.WithLabelValues(
 						u.ProjectId,
 						u.VendorName(),
@@ -1019,9 +1028,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 						nrq.AgentName(),
 					).Inc()
 				}
-				// Empty responses shouldn't contribute to latency quantiles — fast empty
-				// returns reflect data absence, not superior upstream performance.
-				timer.ObserveDuration(isSuccess && !emptyish)
+				// Absent (null) responses reflect missing data rather than genuine execution
+				// speed, so exclude them from latency quantiles; valid scalar zeros and empty
+				// sets (ResultPresent / ResultEmptySet) are real work and DO update quantiles,
+				// preventing empty-sketch scoring inversions.
+				timer.ObserveDuration(isSuccess && presence != common.ResultAbsent)
 			}
 
 			if isSuccess {

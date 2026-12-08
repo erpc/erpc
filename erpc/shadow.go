@@ -43,9 +43,20 @@ func (p *PreparedProject) shadowTargets(method string, shadowUpstreams []*upstre
 	return targets
 }
 
-// executeShadowRequests mirrors resp's request to each of shadowUpstreams,
-// the targets shadowTargets picked.
-func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Network, shadowUpstreams []*upstream.Upstream, resp *common.NormalizedResponse) {
+// executeShadowRequests mirrors origReq to each of shadowUpstreams, comparing
+// the shadow outcome against the primary resp (or primaryErr when primary
+// failed with a non-client error). Every mirrored request emits
+// MetricShadowPresenceTransitionTotal (primary_presence -> shadow_presence) so
+// shadow deployments can evaluate old-vs-new correctness directly.
+func (p *PreparedProject) executeShadowRequests(
+	ctx context.Context,
+	network *Network,
+	shadowUpstreams []*upstream.Upstream,
+	origReq *common.NormalizedRequest,
+	resp *common.NormalizedResponse,
+	primaryErr error,
+	primaryFinality common.DataFinalityState,
+) {
 	defer func() {
 		if r := recover(); r != nil {
 			p.Logger.Error().Msgf("panic while executing shadow requests: %v", r)
@@ -56,38 +67,46 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			).Inc()
 		}
 	}()
-	if resp == nil || len(shadowUpstreams) == 0 {
+	if (resp == nil && primaryErr == nil) || len(shadowUpstreams) == 0 {
 		return
 	}
 
-	resp.RLockWithTrace(ctx)
-
-	// Derive the original request from the response
-	origReq := resp.Request()
+	if origReq == nil && resp != nil {
+		origReq = resp.Request()
+	}
 	if origReq == nil {
-		resp.RUnlock()
 		return
 	}
 
 	method, _ := origReq.Method()
 
-	// Compute the expected hash of the original upstream response once
-	originalSize, err := resp.Size(ctx)
-	if err != nil {
+	var (
+		originalSize    int
+		pinHeight       int64
+		primaryPresence = common.ShadowPresenceError
+	)
+	if resp != nil {
+		resp.RLockWithTrace(ctx)
+		var err error
+		originalSize, err = resp.Size(ctx)
+		if err != nil {
+			resp.RUnlock()
+			p.Logger.Error().Err(err).Msg("failed to compute size for original response while executing shadow requests")
+			return
+		}
+		primaryPresence = resp.ResultPresence(ctx).String()
 		resp.RUnlock()
-		p.Logger.Error().Err(err).Msg("failed to compute hash for original response while executing shadow requests")
-		return
-	}
 
-	resp.RUnlock()
-
-	// The block the primary was sent, read once at mirror entry, for the
-	// PinBlockTag rewrite below: the answer's own number, else the number
-	// its "latest" was sent as (spec §7).
-	pinHeight, ok := resp.EvmBlockNumber().(int64)
-	if !ok || pinHeight <= 0 {
-		pinHeight = evm.LatestSentAs(ctx, origReq, resp.Upstream())
+		// The block the primary was sent, read once at mirror entry, for the
+		// PinBlockTag rewrite below: the answer's own number, else the number
+		// its "latest" was sent as (spec §7).
+		var ok bool
+		pinHeight, ok = resp.EvmBlockNumber().(int64)
+		if !ok || pinHeight <= 0 {
+			pinHeight = evm.LatestSentAs(ctx, origReq, resp.Upstream())
+		}
 	}
+	finalityLabel := primaryFinality.String()
 
 	// Fire shadow requests concurrently
 	for _, ups := range shadowUpstreams {
@@ -175,8 +194,22 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			// side by side: both reverted is identical, one reverting and
 			// the other returning is a genuine mismatch worth seeing.
 			if errForward != nil && common.HasErrorCode(errForward, common.ErrCodeEndpointExecutionException) {
+				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
 				primaryReverted := false
-				if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
+				if resp != nil {
+					if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
+						primaryReverted = true
+					}
+				} else if primaryErr != nil && common.HasErrorCode(primaryErr, common.ErrCodeEndpointExecutionException) {
 					primaryReverted = true
 				}
 				if primaryReverted {
@@ -200,7 +233,7 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 						network.Label(),
 						ups.Id(),
 						method,
-						"n/a",
+						finalityLabel,
 						"false",
 						"false",
 					).Inc()
@@ -209,12 +242,24 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 						Str("networkId", network.Id()).
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
+						Str("primaryPresence", primaryPresence).
+						Str("shadowPresence", common.ShadowPresenceError).
 						Object("request", shadowReq).
 						Msg("shadow reverted but primary returned a result")
 				}
 				return
 			}
 			if errForward != nil {
+				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
 				telemetry.MetricShadowResponseErrorTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -228,6 +273,8 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", common.ShadowPresenceError).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow request returned error")
@@ -235,6 +282,16 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			}
 
 			if shadowResp == nil {
+				telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
 				telemetry.MetricShadowResponseErrorTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -248,9 +305,57 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", common.ShadowPresenceError).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow request returned nil response")
+				return
+			}
+			defer shadowResp.Release()
+
+			shadowPresence := shadowResp.ResultPresence(shadowCtx)
+			shadowPresenceLabel := shadowPresence.String()
+			isShadowEmpty := shadowPresence != common.ResultPresent
+			finality := finalityLabel
+			if sf := shadowResp.Finality(shadowCtx); sf != common.DataFinalityStateUnknown {
+				finality = sf.String()
+			}
+			telemetry.MetricShadowPresenceTransitionTotal.WithLabelValues(
+				p.Config.Id,
+				ups.VendorName(),
+				network.Label(),
+				ups.Id(),
+				method,
+				finality,
+				primaryPresence,
+				shadowPresenceLabel,
+			).Inc()
+
+			// Primary failed with a non-client error while shadow produced a result.
+			if resp == nil {
+				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finality,
+					strconv.FormatBool(isShadowEmpty),
+					"true",
+				).Inc()
+				p.Logger.Warn().
+					Str("component", "shadowTraffic").
+					Str("projectId", p.Config.Id).
+					Str("networkId", network.Id()).
+					Str("upstreamId", ups.Id()).
+					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
+					Err(primaryErr).
+					Object("request", shadowReq).
+					Object("shadowResponse", shadowResp).
+					Msg("shadow returned result while primary errored")
 				return
 			}
 
@@ -308,10 +413,10 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 				return
 			}
 
-			isShadowEmpty := shadowResp.IsResultEmptyish(shadowCtx)
-			isOriginalEmpty := resp.IsResultEmptyish(ctx)
-
-			if shadowHash == expectedHash || (isShadowEmpty && isOriginalEmpty) {
+			// Compare canonical hashes directly (no empty-shape masking): root-preserving
+			// CanonicalHash ensures null vs [] vs "0x0" vs "0x" mismatches are always
+			// caught and attributed with primaryPresence and shadowPresence.
+			if shadowHash == expectedHash {
 				telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -324,14 +429,12 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow response identical to primary response")
 			} else {
-				finality := "n/a"
-				if shadowResp != nil {
-					finality = shadowResp.Finality(shadowCtx).String()
-				}
 				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -348,6 +451,8 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
 					Str("expectedHash", expectedHash).
 					Str("shadowHash", shadowHash).
 					Strs("ignoredFields", ignoreFields).
@@ -356,8 +461,6 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Object("shadowResponse", shadowResp).
 					Msg("shadow response hash mismatch")
 			}
-
-			shadowResp.Release()
 		}()
 	}
 }

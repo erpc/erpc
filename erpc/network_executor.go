@@ -1,7 +1,6 @@
 package erpc
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -68,7 +67,6 @@ func NewNetworkExecutor(
 		return &networkExecutor{
 			method:                       "*",
 			logger:                       logger,
-			emptyResultAccept:            common.DefaultEmptyResultAccept(),
 			dynamicBlockUnavailableDelay: dynamicBlockUnavailableDelay,
 		}, nil
 	}
@@ -95,10 +93,8 @@ func NewNetworkExecutor(
 	if cfg.Timeout != nil {
 		e.timeout = common.NewTimeoutFunc(logger, cfg.Timeout)
 	}
-	if cfg.Retry != nil && cfg.Retry.EmptyResultAccept != nil {
+	if cfg.Retry != nil && len(cfg.Retry.EmptyResultAccept) > 0 {
 		e.emptyResultAccept = cfg.Retry.EmptyResultAccept
-	} else {
-		e.emptyResultAccept = common.DefaultEmptyResultAccept()
 	}
 	return e, nil
 }
@@ -164,57 +160,48 @@ func (e *networkExecutor) consensusKeepsEmptyAsSlotVote(req *common.NormalizedRe
 	return req.ExecState().KeepEmptyConsensusSlot()
 }
 
-// EmptyResultAccept returns the configured empty-result accept list.
+// EmptyResultAccept returns the operator-configured additive empty-result accept list.
 func (e *networkExecutor) EmptyResultAccept() []string {
 	if e == nil {
-		return common.DefaultEmptyResultAccept()
+		return nil
 	}
 	return e.emptyResultAccept
 }
 
-// acceptsEmptyResult reports whether resp, an empty answer of method, is the
-// request's answer: method is in the accept list, or, while no explicit list
-// replaced the default, the pinned header proves the block empty.
-func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
-	if slices.Contains(e.EmptyResultAccept(), method) {
+// acceptsResult reports whether resp is a complete, acceptable answer for method
+// that should end upstream sweeping, hedging, and empty-result retries immediately:
+//
+//   - ResultPresent (including valid scalar zeros "0x0", "0x", 0, false and all
+//     unlisted/unknown methods): ALWAYS accepted.
+//   - ResultEmptySet ("[]" on collection methods): accepted for range queries
+//     (above-Firm range queries are guarded upstream by rangeHeld; eth_getLogs is
+//     guarded by logsGate), for block collections when the pinned header proves
+//     the block empty (HasVerifiedEmptyBlock, including opaque chains opted in
+//     via integrity.trustUnverifiedEmptyBlockHeaders), or when explicitly listed
+//     in retry.emptyResultAccept.
+//   - ResultAbsent ("null" / empty body / "{}" on point-object lookups): accepted
+//     only when explicitly listed in retry.emptyResultAccept.
+func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp *common.NormalizedResponse) bool {
+	if resp == nil || resp.IsObjectNull(ctx) {
+		return false
+	}
+	switch resp.ResultPresence(ctx) {
+	case common.ResultPresent:
 		return true
-	}
-	if !emptyForEmptyBlock(method) ||
-		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
-		return false
-	}
-	return isEmptyArray(resp) && evm.HasVerifiedEmptyBlock(resp.Request())
-}
-
-// emptyForEmptyBlock reports whether method, asked by block number, answers
-// an empty array for a block with no transactions.
-func emptyForEmptyBlock(method string) bool {
-	return method == "debug_traceBlockByNumber" || method == "eth_getBlockReceipts"
-}
-
-func isEmptyArray(resp *common.NormalizedResponse) bool {
-	if resp == nil {
-		return false
-	}
-	jrr, err := resp.JsonRpcResponse()
-	if err != nil || jrr == nil {
-		return false
-	}
-	result := jrr.GetResultBytes()
-	if len(result) == 0 {
-		var buf bytes.Buffer
-		if _, err := jrr.WriteResultTo(&buf, false); err != nil {
-			return false
+	case common.ResultEmptySet:
+		if slices.Contains(e.EmptyResultAccept(), method) {
+			return true
 		}
-		result = buf.Bytes()
+		if common.IsRangeQueryMethod(method) {
+			return true
+		}
+		if common.IsBlockCollectionMethod(method) {
+			return evm.HasVerifiedEmptyBlock(resp.Request())
+		}
+		return true
+	default: // ResultAbsent
+		return slices.Contains(e.EmptyResultAccept(), method)
 	}
-	result = bytes.Trim(result, " \t\r\n")
-	return len(result) >= 2 && result[0] == '[' && result[len(result)-1] == ']' &&
-		len(bytes.Trim(result[1:len(result)-1], " \t\r\n")) == 0
-}
-
-func isEmptyNetworkResult(method string, resp *common.NormalizedResponse) bool {
-	return resp.IsResultEmptyish() || (emptyForEmptyBlock(method) && isEmptyArray(resp))
 }
 
 // HasHedge returns whether hedge is configured.
@@ -350,7 +337,7 @@ func (e *networkExecutor) runRetry(
 		// If this is the last attempt OR shouldRetry says no, return.
 		retryReason := ""
 		if attempt+1 < maxAttempts {
-			retryReason = e.shouldRetryWithReason(req, resp, err, attempt)
+			retryReason = e.shouldRetryWithReason(ctx, req, resp, err, attempt)
 		}
 		if attempt+1 >= maxAttempts || retryReason == "" {
 			if err != nil && retriesAttempted > 0 {
@@ -405,7 +392,7 @@ func (e *networkExecutor) runRetry(
 			bestResp = resp
 		}
 
-		d := e.computeDelay(req, resp, err, attempt)
+		d := e.computeDelay(ctx, req, resp, err, attempt)
 		if d > 0 {
 			// Attribute deliberate catch-up waits (data-not-yet-available
 			// retries) so operators can see how much retry latency is chain
@@ -447,7 +434,7 @@ func (e *networkExecutor) runRetry(
 // trigger another retry attempt. Returning true causes the caller to
 // emit a `network_retry_attempt_total{reason}` metric.
 func (e *networkExecutor) shouldRetry(req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, attempt int) bool {
-	return e.shouldRetryWithReason(req, resp, err, attempt) != ""
+	return e.shouldRetryWithReason(context.Background(), req, resp, err, attempt) != ""
 }
 
 // spentAnswer reports whether an outcome with err is req's answer under
@@ -491,7 +478,7 @@ func blockSkipsAllFinal(err error) bool {
 // shouldRetryWithReason returns the reason for retrying, or "" if no
 // retry should fire. The reason becomes the `reason` label of the
 // retry metric so operators can see which retry-path is busy.
-func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, attempt int) string {
+func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, attempt int) string {
 	if err == nil && resp == nil {
 		return ""
 	}
@@ -504,6 +491,7 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 	if spentAnswer(req, err) {
 		return ""
 	}
+	isFinalized := req != nil && req.Finality(ctx) == common.DataFinalityStateFinalized
 	if err != nil {
 		// Every upstream already gave a final answer (e.g. each rejected a
 		// transaction): another round would select no upstream, only wait.
@@ -528,11 +516,12 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 		if common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted) {
 			// ErrUpstreamsExhausted must be checked before ErrCodeEndpointMissingData:
 			// HasErrorCode walks the cause chain and returns true for exhausted errors
-			// where all upstreams returned missing-data, so it would match the block
-			// below and hit the RetryEmpty gate — which should not apply here.
-			// When ALL causes are missing-data (every provider returns -32004 because
-			// the block isn't indexed yet), retry with delay so the block has time to
-			// be indexed.
+			// where all upstreams returned missing-data.
+			// When ALL causes are missing-data (every provider returned -32004 because
+			// the block isn't indexed yet), retry with delay so an unfinalized block
+			// has time to be indexed. For finalized data, every eligible upstream +
+			// fallback was already swept once — sleeping a block time cannot conjure
+			// finalized history.
 			if ue, ok := err.(*common.ErrUpstreamsExhausted); ok {
 				causes := ue.Errors()
 				allMissing := len(causes) > 0
@@ -543,6 +532,9 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 					}
 				}
 				if allMissing {
+					if !e.HasConsensus() && isFinalized {
+						return ""
+					}
 					if req != nil {
 						if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
 							return ""
@@ -572,19 +564,24 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 			}
 		}
 		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
-			// MissingData = "the upstream doesn't have this data".
-			// Respect the EXPLICIT RetryEmpty=false directive (caller
-			// said "don't retry"). When the directive is unset, retry
-			// — another upstream may have the data.
-			if req != nil {
-				if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
-					return ""
-				}
-			}
 			// A permanently-absent slot (skipped/authoritative) will not appear
 			// on a wait-and-retry — surface it now.
 			if common.IsPermanentlyMissingData(err) {
 				return ""
+			}
+			// On non-consensus sweeps every upstream was already tried once:
+			// skip delayed re-sweeps when finalized or RetryEmpty=false.
+			// In a consensus slot (oneUpstreamOnly), allow rotating to another
+			// upstream on transient MissingData regardless of RetryEmpty.
+			if !e.HasConsensus() {
+				if isFinalized {
+					return ""
+				}
+				if req != nil {
+					if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
+						return ""
+					}
+				}
 			}
 			if e.dataUnavailableCapReached(attempt) {
 				return ""
@@ -597,9 +594,9 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 		return ""
 	}
 
-	// resp != nil case — directive-based retry on empty results and pending
-	// transactions.
-	if resp == nil || resp.IsObjectNull() {
+	// resp != nil case — directive-based retry on unaccepted non-present
+	// results and pending transactions.
+	if resp == nil || resp.IsObjectNull(ctx) {
 		return ""
 	}
 	if req == nil {
@@ -607,15 +604,20 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 	}
 	rds := req.Directives()
 
-	// RetryEmpty directive on emptyish responses.
+	// RetryEmpty directive on unaccepted ResultAbsent / ResultEmptySet responses.
 	if rds != nil && rds.RetryEmpty {
 		method, _ := req.Method()
-		if isEmptyNetworkResult(method, resp) {
+		if !e.acceptsResult(ctx, method, resp) {
+			// Finalized non-consensus requests already swept every selectable
+			// upstream + fallback tier once; never sleep blockTime to re-ask.
+			if !e.HasConsensus() && isFinalized {
+				return ""
+			}
 			// Respect the shared "data not available yet" cap.
 			if e.dataUnavailableCapReached(attempt) {
 				return ""
 			}
-			if e.acceptsEmptyResult(method, resp) || answeredNull(req, e.HasConsensus()) {
+			if answeredNull(req, e.HasConsensus()) || evm.EmptyResultBeyondConfidence(ctx, req) {
 				return ""
 			}
 			return "empty_result"
@@ -623,8 +625,7 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 	}
 
 	// RetryPending directive on tx-lookup methods retries to fish a
-	// fresh upstream that has the tx confirmed (legacy heuristic:
-	// retry tx-lookup methods until MaxAttempts).
+	// fresh upstream that has the tx confirmed.
 	if rds != nil && rds.RetryPending {
 		method, _ := req.Method()
 		switch method {
@@ -658,24 +659,21 @@ func isDataUnavailableReason(reason string) bool {
 	}
 }
 
-func (e *networkExecutor) computeDelay(req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, attempt int) time.Duration {
+func (e *networkExecutor) computeDelay(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse, err error, attempt int) time.Duration {
 	if e.cfg == nil || e.cfg.Retry == nil {
 		return 0
 	}
 	cfg := e.cfg.Retry
-	// "Data not yet available" retries — a block/tx the upstream hasn't indexed
-	// (ErrUpstreamBlockUnavailable), a point-lookup marked empty-as-missing
-	// (ErrEndpointMissingData), or a plain emptyish result — all want the same
-	// thing: wait about one block before retrying, since that's when the data
-	// usually appears. Use the EMA-block-time-relative delay
-	// (blockTime × BlockUnavailableDelayMultiplier) once it's warmed up, else the
-	// relevant fixed fallback. One mechanism covers both cases; there is no
-	// separate per-policy empty-result multiplier.
+	// "Data not yet available" retries — an unfinalized block/tx the upstream
+	// hasn't indexed yet (ErrUpstreamBlockUnavailable, ErrEndpointMissingData,
+	// or an unaccepted ResultAbsent/ResultEmptySet) — wait about one block before
+	// retrying. Finalized data never takes a block-time catch-up sleep.
+	isFinalized := req != nil && req.Finality(ctx) == common.DataFinalityStateFinalized
 	isBlockUnavailable := common.HasRetryableBlockUnavailable(err)
 	method, _ := req.Method()
-	isEmptyResult := (resp != nil && !resp.IsObjectNull() && isEmptyNetworkResult(method, resp)) ||
+	isEmptyResult := (resp != nil && !resp.IsObjectNull(ctx) && !e.acceptsResult(ctx, method, resp)) ||
 		(err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData))
-	if isBlockUnavailable || isEmptyResult {
+	if !isFinalized && (isBlockUnavailable || isEmptyResult) {
 		if e.dynamicBlockUnavailableDelay != nil {
 			if d := e.dynamicBlockUnavailableDelay(); d > 0 {
 				return d
@@ -688,9 +686,7 @@ func (e *networkExecutor) computeDelay(req *common.NormalizedRequest, resp *comm
 		}
 	}
 	// Default: exponential backoff for genuine retryable errors, using the real
-	// 0-based attempt index (attempt 0 = first retry). Previously hardcoded to 0,
-	// which silently disabled backoffFactor / backoffMaxDelay on this path.
-	_ = req
+	// 0-based attempt index (attempt 0 = first retry).
 	return failsafe.ComputeBackoff(cfg, attempt)
 }
 
@@ -777,7 +773,7 @@ func (e *networkExecutor) runHedge(
 		// (spec §6.4 band): no sibling hedge is waited for. Kept waiting,
 		// it answered a hedge delay late (optimism: 500 ms).
 		if v := req.HeadRefusal(); spentAnswer(req, err) && v.Unannounced() && evm.AnswersAtOnce(req) {
-			if m, _ := req.Method(); err != nil || r != nil && isEmptyNetworkResult(m, r) {
+			if err != nil || (r != nil && r.ResultPresence(ctx) != common.ResultPresent) {
 				kept = true
 				return true
 			}
@@ -810,17 +806,17 @@ func (e *networkExecutor) runHedge(
 		if r == nil || r.IsObjectNull(ctx) {
 			return false
 		}
-		// Reject unavailable empty results without cancelling usable siblings.
-		// Consensus slots keep an empty vote only when the selected policy
+		// Reject unaccepted non-present results without cancelling usable siblings.
+		// Consensus slots keep a non-present vote only when the selected policy
 		// opts into waiveAgreementOnEmptyOutsideRetention and the method
 		// has block evidence the waiver can prove.
 		method, _ := req.Method()
-		if isEmptyNetworkResult(method, r) {
-			if consensusSlot && r.IsResultEmptyish(ctx) && e.consensusKeepsEmptyAsSlotVote(req) {
+		if r.ResultPresence(ctx) != common.ResultPresent {
+			if consensusSlot && e.consensusKeepsEmptyAsSlotVote(req) {
 				kept = true
 				return true
 			}
-			if !e.acceptsEmptyResult(method, r) && !answeredNull(req, consensusSlot) {
+			if !e.acceptsResult(ctx, method, r) && !answeredNull(req, consensusSlot) {
 				return false
 			}
 		}

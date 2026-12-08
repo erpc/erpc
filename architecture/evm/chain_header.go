@@ -143,6 +143,16 @@ func checkChainHeader(raw json.RawMessage, h *integrity.Header, ts uint64) (*cha
 	return ch, nil
 }
 
+// saysEmpty reports whether this copy's fields say the block has no
+// transactions: the empty-trie transactionsRoot and gasUsed 0.
+func (h *chainHeader) saysEmpty() bool {
+	if !h.emptyTxs {
+		return false
+	}
+	gas, err := common.HexToInt64(h.parsed.GasUsed)
+	return err == nil && gas == 0
+}
+
 // ParseHeader is intake check 0 for a source header; it returns the header's
 // number and hash.
 func ParseHeader(raw json.RawMessage) (indexer.Cursor, error) {

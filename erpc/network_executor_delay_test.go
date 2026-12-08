@@ -1,6 +1,7 @@
 package erpc
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -12,9 +13,10 @@ import (
 
 func emptyArrayResponseForDelay(t *testing.T) *common.NormalizedResponse {
 	t.Helper()
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x1"]}`))
 	jrr, err := common.NewJsonRpcResponse(1, []interface{}{}, nil)
 	require.NoError(t, err)
-	return common.NewNormalizedResponse().WithJsonRpcResponse(jrr)
+	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 }
 
 // Empty-result retries reuse the SAME dynamic block-time delay the block-unavailable
@@ -33,7 +35,8 @@ func TestNetworkExecutor_ComputeDelay_EmptyResultUsesDynamicBlockTimeDelay(t *te
 		method:                       "*",
 		dynamicBlockUnavailableDelay: func() time.Duration { return 1600 * time.Millisecond }, // e.g. 2s block × 0.8
 	}
-	got := e.computeDelay(nil, emptyArrayResponseForDelay(t), nil, 0)
+	resp := emptyArrayResponseForDelay(t)
+	got := e.computeDelay(context.Background(), resp.Request(), resp, nil, 0)
 	assert.Equal(t, 1600*time.Millisecond, got,
 		"empty-result delay must reuse the dynamic block-time delay (block-unavailable mechanism)")
 }
@@ -52,7 +55,8 @@ func TestNetworkExecutor_ComputeDelay_EmptyResultFallsBackToFixed(t *testing.T) 
 		method:                       "*",
 		dynamicBlockUnavailableDelay: func() time.Duration { return 0 }, // not warmed up
 	}
-	got := e.computeDelay(nil, emptyArrayResponseForDelay(t), nil, 0)
+	resp := emptyArrayResponseForDelay(t)
+	got := e.computeDelay(context.Background(), resp.Request(), resp, nil, 0)
 	assert.Equal(t, 500*time.Millisecond, got,
 		"with block time unknown, fall back to fixed EmptyResultDelay")
 }
@@ -74,13 +78,14 @@ func TestNetworkExecutor_ShouldRetry_DataUnavailableSharesOneCap(t *testing.T) {
 	md := common.NewErrEndpointMissingData(errors.New("empty"), nil)
 
 	// First attempt (0): retry fires for both.
-	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(nil, nil, bu, 0))
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, md, 0))
+	ctx := context.Background()
+	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(ctx, nil, nil, bu, 0))
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, md, 0))
 
 	// Second attempt (1): the shared cap stops both, even though MaxAttempts=6.
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, bu, 1),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, bu, 1),
 		"block_unavailable must respect EmptyResultMaxAttempts, not MaxAttempts")
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, md, 1),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, md, 1),
 		"missing_data must respect EmptyResultMaxAttempts, not MaxAttempts")
 }
 
@@ -100,12 +105,13 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedAllMissingDataRetries(t *testing.T
 	md2 := common.NewErrEndpointMissingData(errors.New("-32004 upstream 2"), nil)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(md1, md2))
 
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, exhausted, 0),
 		"all-missing ErrUpstreamsExhausted must retry as missing_data")
 
 	// Production: directiveDefaults is nil for Solana, so directives are never set.
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[]}`))
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(req, nil, exhausted, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0),
 		"nil directives must not block all-missing ErrUpstreamsExhausted retry")
 }
 
@@ -122,7 +128,7 @@ func TestNetworkExecutor_ComputeDelay_BlockUnavailableUsesEmptyResultDelay(t *te
 		dynamicBlockUnavailableDelay: func() time.Duration { return 0 }, // not warmed up
 	}
 	bu := common.NewErrUpstreamBlockUnavailable("up1", 100, 99, 50)
-	got := e.computeDelay(nil, nil, bu, 0)
+	got := e.computeDelay(context.Background(), nil, nil, bu, 0)
 	assert.Equal(t, 700*time.Millisecond, got,
 		"block-unavailable fallback now uses the unified EmptyResultDelay")
 }
@@ -149,13 +155,14 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedAllPermanentSkipsIsTerminal(t *tes
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(
 		errors.Join(permMissingData("-32007 up1"), permMissingData("-32007 up2")))
 
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, exhausted, 0),
 		"all-permanent skipped slots must short-circuit despite high EmptyResultMaxAttempts")
 
 	// Production shape: Solana leaves directives nil (directiveDefaults nil), so
 	// the nil-directive path must not resurrect the killed retry either.
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[]}`))
-	assert.Equal(t, "", e.shouldRetryWithReason(req, nil, exhausted, 0),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0),
 		"nil directives must not revive a retry the permanent short-circuit killed")
 }
 
@@ -172,7 +179,7 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedMixedStillRetries(t *testing.T) {
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(
 		errors.Join(permMissingData("-32007 skipped"), transient))
 
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(context.Background(), nil, nil, exhausted, 0),
 		"a transient sibling means a wait-retry can still surface the block")
 }
 
@@ -186,11 +193,12 @@ func TestNetworkExecutor_ShouldRetry_SinglePermanentIsTerminal(t *testing.T) {
 	}
 	e := &networkExecutor{cfg: cfg, method: "*"}
 
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, permMissingData("-32009 authoritative skip"), 0),
+	ctx := context.Background()
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, permMissingData("-32009 authoritative skip"), 0),
 		"a single permanent skip surfaces now; no wait-retry can change it")
 
 	transient := common.NewErrEndpointMissingData(errors.New("-32004 not indexed yet"), nil)
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, transient, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, transient, 0),
 		"a single transient MissingData must still retry (wait-and-retry may surface it)")
 }
 
@@ -215,8 +223,9 @@ func TestNetworkExecutor_PrunedBlockSkipsDoNotWaitForChain(t *testing.T) {
 	archive := common.NewErrEndpointServerSideException(common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorServerSideException, "archive down", nil, nil), nil, 503)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(pruned("node1"), pruned("node2"), archive))
 
-	assert.Equal(t, "retryable_error", e.shouldRetryWithReason(req, nil, exhausted, 0))
-	assert.Equal(t, time.Duration(0), e.computeDelay(req, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "retryable_error", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0))
+	assert.Equal(t, time.Duration(0), e.computeDelay(ctx, req, nil, exhausted, 0),
 		"pruned-block skips must not wait for the chain")
 }
 
@@ -237,6 +246,7 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 	behind := common.NewErrUpstreamBlockUnavailable("node2", 1001, 1000, 990)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(pruned, behind))
 
-	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(req, nil, exhausted, 0))
-	assert.Equal(t, 500*time.Millisecond, e.computeDelay(req, nil, exhausted, 0))
+	ctx := context.Background()
+	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0))
+	assert.Equal(t, 500*time.Millisecond, e.computeDelay(ctx, req, nil, exhausted, 0))
 }

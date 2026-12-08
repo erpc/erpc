@@ -203,7 +203,7 @@ func TestPreferNonEmpty_TiedEmptyAndNonEmptyAboveThreshold(t *testing.T) {
 		require.NotNil(t, winner, "iter %d", i)
 		require.NoError(t, winner.Error, "iter %d: unexpected error %v", i, winner.Error)
 		require.NotNil(t, winner.Result, "iter %d", i)
-		assert.False(t, winner.Result.IsResultEmptyish(context.Background()),
+		assert.Equal(t, common.ResultPresent, winner.Result.ResultPresence(context.Background()),
 			"iter %d: PreferNonEmpty must pick non-empty on tied above-threshold groups", i)
 	}
 }

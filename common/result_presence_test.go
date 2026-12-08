@@ -1,0 +1,162 @@
+package common
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestClassifyResultBytes_Semantics(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		raw    string
+		want   ResultPresence
+	}{
+		// Scalar zeros are ALWAYS ResultPresent (fixes Robinhood 0x0 fee storm, balance/nonce/storage/code zeros).
+		{"maxPriorityFeePerGas_0x0", "eth_maxPriorityFeePerGas", `"0x0"`, ResultPresent},
+		{"gasPrice_0x0", "eth_gasPrice", `"0x0"`, ResultPresent},
+		{"blobBaseFee_0x0", "eth_blobBaseFee", `"0x0"`, ResultPresent},
+		{"getBalance_0x0", "eth_getBalance", `"0x0"`, ResultPresent},
+		{"getTransactionCount_0x0", "eth_getTransactionCount", `"0x0"`, ResultPresent},
+		{"getStorageAt_32byte_zero", "eth_getStorageAt", `"0x0000000000000000000000000000000000000000000000000000000000000000"`, ResultPresent},
+		{"getCode_0x", "eth_getCode", `"0x"`, ResultPresent},
+		{"eth_call_0x", "eth_call", `"0x"`, ResultPresent},
+		{"eth_call_0x00", "eth_call", `"0x00"`, ResultPresent},
+		{"getBlockTxCount_0x0", "eth_getBlockTransactionCountByNumber", `"0x0"`, ResultPresent},
+		{"syncing_false", "eth_syncing", `false`, ResultPresent},
+		{"svm_getFirstAvailableBlock_0", "getFirstAvailableBlock", `0`, ResultPresent},
+		{"svm_getSlot_0", "getSlot", `0`, ResultPresent},
+		{"svm_getAccountInfo_null_value", "getAccountInfo", `{"context":{"slot":10},"value":null}`, ResultPresent},
+
+		// Unknown / unlisted custom methods are safe by default: scalar zeros, [], {}, "" are ResultPresent; null is ResultAbsent.
+		{"unknown_method_0x0", "custom_feeOracle", `"0x0"`, ResultPresent},
+		{"unknown_method_empty_array", "custom_list", `[]`, ResultPresent},
+		{"unknown_method_empty_object", "custom_obj", `{}`, ResultPresent},
+		{"unknown_method_empty_string", "custom_str", `""`, ResultPresent},
+		{"unknown_method_null", "custom_lookup", `null`, ResultAbsent},
+
+		// Collection methods classify [] (with optional whitespace) as ResultEmptySet,
+		// and malformed/missing empty shapes (null, {}, "") as ResultAbsent.
+		{"eth_getLogs_empty_array", "eth_getLogs", `[]`, ResultEmptySet},
+		{"eth_getLogs_padded_array", "eth_getLogs", `  [   ]  `, ResultEmptySet},
+		{"eth_getLogs_null", "eth_getLogs", `null`, ResultAbsent},
+		{"eth_getLogs_nonempty", "eth_getLogs", `[{"logIndex":"0x0"}]`, ResultPresent},
+		{"trace_filter_empty_array", "trace_filter", `[]`, ResultEmptySet},
+		{"trace_filter_null", "trace_filter", `null`, ResultAbsent},
+		{"arbtrace_filter_empty_array", "arbtrace_filter", `[]`, ResultEmptySet},
+		{"eth_getBlockReceipts_empty_array", "eth_getBlockReceipts", `[]`, ResultEmptySet},
+		{"eth_getBlockReceipts_null", "eth_getBlockReceipts", `null`, ResultAbsent},
+		{"debug_traceBlockByNumber_padded", "debug_traceBlockByNumber", "[\n  \t ]", ResultEmptySet},
+		{"debug_traceBlockByNumber_empty_obj", "debug_traceBlockByNumber", `{}`, ResultAbsent},
+		{"debug_traceBlockByNumber_empty_str", "debug_traceBlockByNumber", `""`, ResultAbsent},
+		{"trace_block_empty_array", "trace_block", `[]`, ResultEmptySet},
+		{"svm_getProgramAccounts_empty", "getProgramAccounts", `[]`, ResultEmptySet},
+		{"svm_getSignaturesForAddress_empty", "getSignaturesForAddress", `[]`, ResultEmptySet},
+
+		// Point-object lookups classify null, empty bytes, {}, and "" as ResultAbsent.
+		{"getBlockByNumber_null", "eth_getBlockByNumber", `null`, ResultAbsent},
+		{"getBlockByNumber_whitespace_null", "eth_getBlockByNumber", `  null `, ResultAbsent},
+		{"getBlockByNumber_empty_bytes", "eth_getBlockByNumber", ``, ResultAbsent},
+		{"getBlockByNumber_empty_obj", "eth_getBlockByNumber", `{}`, ResultAbsent},
+		{"getBlockByNumber_empty_str", "eth_getBlockByNumber", `""`, ResultAbsent},
+		{"getBlockByNumber_empty_arr", "eth_getBlockByNumber", `[]`, ResultAbsent},
+		{"getTransactionReceipt_empty_arr", "eth_getTransactionReceipt", `[]`, ResultAbsent},
+		{"getTransactionReceipt_null", "eth_getTransactionReceipt", `null`, ResultAbsent},
+		{"getTransactionByHash_null", "eth_getTransactionByHash", `null`, ResultAbsent},
+		{"svm_getTransaction_null", "getTransaction", `null`, ResultAbsent},
+		{"svm_getBlock_null", "getBlock", `null`, ResultAbsent},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyResultBytes(tc.method, []byte(tc.raw))
+			assert.Equal(t, tc.want, got, "method=%s raw=%q", tc.method, tc.raw)
+		})
+	}
+}
+
+func TestCanonicalHash_PreservesRootIdentity(t *testing.T) {
+	// Root-level distinct semantic values MUST never collide to the same hash
+	// (fixes the Sonic null-vs-[] consensus collapse and shadow mismatch masking).
+	distinctRoots := map[string]string{
+		"null":       `null`,
+		"emptyArray": `[]`,
+		"emptyObj":   `{}`,
+		"emptyStr":   `""`,
+		"emptyHex":   `"0x"`,
+		"zeroHex":    `"0x0"`,
+		"zeroNum":    `0`,
+		"boolFalse":  `false`,
+	}
+
+	seen := make(map[string]string, len(distinctRoots))
+	for name, raw := range distinctRoots {
+		jrr := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(raw), nil)
+		h, err := jrr.CanonicalHash()
+		require.NoError(t, err, name)
+		require.NotEmpty(t, h, name)
+		if prev, dup := seen[h]; dup {
+			t.Fatalf("root hash collision between %s and %s (hash=%s)", prev, name, h)
+		}
+		seen[h] = name
+	}
+
+	// All-zero hex scalars of different lengths still normalize to the same hash
+	// so "0x0" and "0x00" agree in consensus.
+	h0, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0"`), nil).CanonicalHash()
+	require.NoError(t, err)
+	h00, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x00000000"`), nil).CanonicalHash()
+	require.NoError(t, err)
+	assert.Equal(t, h0, h00, "zero hex scalars should normalize identically")
+
+	// Empty object after stripping all-emptyish fields still hashes as {} (not null or []).
+	hObjEmpty, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{"a":null,"b":"0x0"}`), nil).CanonicalHash()
+	require.NoError(t, err)
+	hObjLiteral, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{}`), nil).CanonicalHash()
+	require.NoError(t, err)
+	assert.Equal(t, hObjLiteral, hObjEmpty)
+}
+
+func TestSetLastValidResponse_PresenceRanking(t *testing.T) {
+	ctx := context.Background()
+	req := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x1"]}`))
+
+	respNull := NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+		MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
+	respEmptyArr := NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+		MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+	respData := NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+		MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"status":"0x1"}]`), nil))
+
+	assert.True(t, req.SetLastValidResponse(ctx, respNull))
+	assert.Same(t, respNull, req.LastValidResponse())
+
+	// [] (ResultEmptySet) upgrades null (ResultAbsent).
+	assert.True(t, req.SetLastValidResponse(ctx, respEmptyArr))
+	assert.Same(t, respEmptyArr, req.LastValidResponse())
+
+	// null must NOT downgrade [].
+	assert.False(t, req.SetLastValidResponse(ctx, respNull))
+	assert.Same(t, respEmptyArr, req.LastValidResponse())
+
+	// Data (ResultPresent) upgrades [].
+	assert.True(t, req.SetLastValidResponse(ctx, respData))
+	assert.Same(t, respData, req.LastValidResponse())
+
+	// Neither [] nor null may downgrade ResultPresent.
+	assert.False(t, req.SetLastValidResponse(ctx, respEmptyArr))
+	assert.False(t, req.SetLastValidResponse(ctx, respNull))
+	assert.Same(t, respData, req.LastValidResponse())
+}
+
+func TestConsensusPolicyDefaults_PreferLargerResponsesFalse(t *testing.T) {
+	cfg := &ConsensusPolicyConfig{}
+	require.NoError(t, cfg.SetDefaults())
+	require.NotNil(t, cfg.PreferNonEmpty)
+	assert.True(t, *cfg.PreferNonEmpty)
+	require.NotNil(t, cfg.PreferLargerResponses)
+	assert.False(t, *cfg.PreferLargerResponses, "PreferLargerResponses must default to false")
+}

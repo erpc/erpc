@@ -568,24 +568,16 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetUpstream(up), nil
 }
 
-func upstreamPostForward_eth_getLogs(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.eth_getLogs", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
-}
-
-// networkPostForward_eth_getLogs performs network-level error-based splitting on 413-like errors
+// networkPostForward_eth_getLogs normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive error-based splitting on
+// range-too-large errors. Normalization runs here (after failover and consensus)
+// rather than per-upstream so a lagging node's `null` stays ResultAbsent during
+// failover and never masquerades as a confirmed `[]` vote.
 func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
+		if rs != nil && !rs.IsObjectNull(ctx) && rs.ResultPresence(ctx) == common.ResultAbsent {
+			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
+		}
 		return rs, nil
 	}
 	ncfg := n.Config()
@@ -661,7 +653,7 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 
 	first := true
 	for _, response := range responses {
-		if response == nil || response.IsResultEmptyish() {
+		if response == nil || response.ResultPresence("eth_getLogs") != common.ResultPresent {
 			continue // Skip empty results
 		}
 
@@ -695,7 +687,7 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 	return n, nil
 }
 
-func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
+func (g *GetLogsMultiResponseWriter) IsEmptyArray() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -707,7 +699,7 @@ func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
 		if response == nil {
 			continue
 		}
-		if !response.IsResultEmptyish() {
+		if response.ResultPresence("eth_getLogs") == common.ResultPresent {
 			return false
 		}
 	}

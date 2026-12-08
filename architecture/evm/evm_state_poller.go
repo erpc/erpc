@@ -2620,7 +2620,7 @@ func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies co
 		return polledBlock{}, jrr.Error
 	}
 
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return polledBlock{}, nil
 	}
 
@@ -2792,7 +2792,7 @@ func (e *EvmStatePoller) checkBlockHeaderProbe(ctx context.Context, block int64)
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return false, nil
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return false, nil
 	}
 	return true, nil
@@ -2822,7 +2822,7 @@ func (e *EvmStatePoller) fetchBlockHashByNumber(ctx context.Context, block int64
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return "", false, nil
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return "", false, nil
 	}
 	hash, err := jrr.PeekStringByPath(ctx, "hash")
@@ -3027,7 +3027,7 @@ func (e *EvmStatePoller) checkTraceDataProbe(ctx context.Context, block int64) (
 			// Otherwise, treat as not available for this attempt
 			return false, false
 		}
-		if jrr.IsResultEmptyish(ctx) {
+		if jrr.ResultPresence("trace_block", ctx) != common.ResultPresent {
 			return false, false
 		}
 		return true, false

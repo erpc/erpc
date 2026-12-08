@@ -223,10 +223,14 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 	return false, nil, nil
 }
 
-// networkPostForward_trace_filter performs reactive splitting when an upstream
+// networkPostForward_trace_filter normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive splitting when an upstream
 // returns a range-too-large error for a trace_filter/arbtrace_filter request.
 func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
+		if rs != nil && !rs.IsObjectNull(ctx) && rs.ResultPresence(ctx) == common.ResultAbsent {
+			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
+		}
 		return rs, nil
 	}
 	ncfg := n.Config()
@@ -357,24 +361,6 @@ func upstreamPreForward_trace_filter(ctx context.Context, n common.Network, u co
 
 	// Continue with the original forward flow
 	return false, nil, nil
-}
-
-// upstreamPostForward_trace_filter normalizes emptyish results (e.g. `null`)
-// into `[]`. Some upstreams return `null` when no traces match, which breaks
-// consumers that decode the result as an array.
-func upstreamPostForward_trace_filter(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.trace_filter", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
 }
 
 // traceFilterSubRequest captures the parameters needed to construct a split

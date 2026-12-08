@@ -38,7 +38,7 @@ func (w *covLogsWriteFailer) Write(p []byte) (int, error) {
 type covLogsBrokenResult struct{ err error }
 
 func (b *covLogsBrokenResult) WriteTo(io.Writer, bool) (int64, error) { return 0, b.err }
-func (b *covLogsBrokenResult) IsResultEmptyish() bool                 { return false }
+func (b *covLogsBrokenResult) IsEmptyArray() bool                     { return false }
 func (b *covLogsBrokenResult) Size(...context.Context) (int, error)   { return 0, b.err }
 
 func covLogsBrokenResponse(err error) *common.JsonRpcResponse {
@@ -458,15 +458,15 @@ func TestCovLogs_MultiResponseWriter_WriteErrors(t *testing.T) {
 }
 
 func TestCovLogs_MultiResponseWriter_EmptyishAndSize(t *testing.T) {
-	assert.True(t, NewGetLogsMultiResponseWriter(nil).IsResultEmptyish())
+	assert.True(t, NewGetLogsMultiResponseWriter(nil).IsEmptyArray())
 	assert.True(t, NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{
 		nil,
 		common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil),
-	}).IsResultEmptyish())
+	}).IsEmptyArray())
 	assert.False(t, NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{
 		nil,
 		common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`["x"]`), nil),
-	}).IsResultEmptyish())
+	}).IsEmptyArray())
 
 	sizeErr := errors.New("size unavailable")
 	size, err := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{

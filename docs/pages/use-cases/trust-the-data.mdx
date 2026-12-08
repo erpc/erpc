@@ -145,7 +145,7 @@ tables and exact defaults live in each page's agent section.
 - `"1"` — finalized-forever static data (chain ID, genesis block); cached indefinitely.
 - A numeric string (e.g. `"19827314"`) — concrete block; uses `ConnectorMainIndex`.
 
-**Empty-result handling.** [`upstreamPostForward_markUnexpectedEmpty`](https://github.com/erpc/erpc/blob/main/architecture/evm/common.go#L11) converts a `null`/empty result to `ErrEndpointMissingData` when: (1) the method is in `markEmptyAsErrorMethods`, (2) `req.Directives().RetryEmpty` is `true`, and (3) the block is NOT beyond the confidence head. When the network head is unknown the check fails open — empties are treated as retryable.
+**Empty-result handling.** Every JSON-RPC result is classified by [`ResultPresence`](https://github.com/erpc/erpc/blob/main/common/result_presence.go) (`ResultPresent`, `ResultEmptySet`, `ResultAbsent`). Valid scalar zeros (`"0x0"`, `"0x"`, `0`, `false`) and unknown methods are `ResultPresent` and accepted immediately; range-query `[]` and verified empty blocks (`HasVerifiedEmptyBlock`) are accepted early; `ResultAbsent` (`null`) triggers sweeps/retries when `req.Directives().RetryEmpty` is `true` and the block is not beyond `emptyResultConfidence`. Legacy `evm.markEmptyAsErrorMethods` is deprecated and cleared to `nil`.
 
 **Syncing state.** A self-hosted node must return `eth_syncing: false` **four consecutive times** (`FullySyncedThreshold = 4` at [`architecture/evm/evm_state_poller.go:L21`](https://github.com/erpc/erpc/blob/main/architecture/evm/evm_state_poller.go#L21)) before eRPC stops syncing-check requests. One `syncing=true` resets the counter to 1.
 
@@ -208,7 +208,7 @@ All fields under `networks[*].evm.*`. Populated by `EvmNetworkConfig.SetDefaults
 | `evm.traceFilterSplitConcurrency` | int | `10` | Max concurrent sub-requests when splitting `trace_filter`. |
 | `evm.enforceBlockAvailability` | \*bool | `true` (nil resolves to true) | Gate requests to upstreams based on their known block bounds. |
 | `evm.maxRetryableBlockDistance` | \*int64 | `128` | Max block distance ahead of upstream's latest for which `block_unavailable` is retryable; larger distance is not retryable. |
-| `evm.markEmptyAsErrorMethods` | []string | 11 methods (see below) | Methods for which a `null`/empty upstream result is converted to `ErrEndpointMissingData` and retried. |
+| `evm.markEmptyAsErrorMethods` | []string | `nil` (**DEPRECATED**) | **DEPRECATED** (`json:"-"`). Replaced by unified `ResultPresence` classification (`common/result_presence.go`). Logs a deprecation warning and clears to `nil`. |
 | `evm.dynamicBlockTimeDebounceMultiplier` | \*float64 | `0.7` | Scales EMA block time to derive the state-poller debounce interval. Lower = fresher but more polling. |
 | `evm.blockUnavailableDelayMultiplier` | \*float64 | `1.0` | Multiplies EMA-estimated block time to derive dynamic retry delay on `ErrUpstreamBlockUnavailable` or `ErrEndpointMissingData`. Falls back to `failsafe[*].retry.emptyResultDelay` before the EMA warms up. |
 | `evm.idempotentTransactionBroadcast` | \*bool | `nil` (enabled) | When enabled, `eth_sendRawTransaction` converts "already known" errors to success and verifies "nonce too low" by polling `eth_getTransactionByHash`. Set to `false` to return raw upstream errors. |
@@ -311,7 +311,8 @@ Explicitly excluded: `eth_getBlockByHash` (subgraph upstreams commonly return nu
 | [`architecture/evm/json_rpc.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/json_rpc.go) | `NormalizeHttpJsonRpc`, `resolveBlockTagToHex`, `deepCopyParams` |
 | [`architecture/evm/block_ref.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/block_ref.go) | `ExtractBlockReferenceFromRequest`, `ExtractBlockReferenceFromResponse`, `ExtractBlockTimestampFromResponse` |
 | [`architecture/evm/error_normalizer.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/error_normalizer.go) | `ExtractJsonRpcError`, `ExtractGrpcError` |
-| [`architecture/evm/common.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/common.go) | `upstreamPostForward_markUnexpectedEmpty`, `emptyResultBeyondConfidence` |
+| [`common/result_presence.go`](https://github.com/erpc/erpc/blob/main/common/result_presence.go) | `ResultPresence`, `ClassifyResultBytes`, `HasVerifiedEmptyBlock` |
+| [`architecture/evm/common.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/common.go) | `emptyResultBeyondConfidence` |
 | [`architecture/evm/json_rpc_cache.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/json_rpc_cache.go) | `EvmJsonRpcCache` (GET/SET fan-out, policy matching, compression, age guard) |
 | [`architecture/evm/util.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/util.go) | `IsNonRetryableWriteMethod`, `IsMissingDataError` |
 | [`architecture/evm/evm_state_poller.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/evm_state_poller.go) | `EvmStatePoller`, `FullySyncedThreshold` (4), `DefaultToleratedBlockHeadRollback` (1024) |
@@ -319,7 +320,7 @@ Explicitly excluded: `eth_getBlockByHash` (subgraph upstreams commonly return nu
 | [`common/exec_state.go`](https://github.com/erpc/erpc/blob/main/common/exec_state.go) | `ExecState`, `UpstreamAttemptOutcome`, `UpstreamSelectionReason` |
 | [`common/architecture_evm.go`](https://github.com/erpc/erpc/blob/main/common/architecture_evm.go) | `EvmUpstream` interface, `EvmStatePoller` interface, `AvailbilityConfidence`, `EvmNodeType`, `EvmSyncingState` |
 | [`common/config.go`](https://github.com/erpc/erpc/blob/main/common/config.go) | `EvmNetworkConfig`, `EvmServedTipConfig`, `EvmIntegrityConfig` |
-| [`common/defaults.go`](https://github.com/erpc/erpc/blob/main/common/defaults.go) | `EvmNetworkConfig.SetDefaults()`, `DefaultMarkEmptyAsErrorMethods()` |
+| [`common/defaults.go`](https://github.com/erpc/erpc/blob/main/common/defaults.go) | `EvmNetworkConfig.SetDefaults()`, `RetryPolicyConfig.SetDefaults()` |
 | [`common/runtime.go`](https://github.com/erpc/erpc/blob/main/common/runtime.go) | `Runtime` (Sobek/V8-compatible JS engine wrapper) |
 
 </AISection>

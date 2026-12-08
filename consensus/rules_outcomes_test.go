@@ -290,7 +290,7 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferLargerResponses: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
+					resultOf(t, a, nil, 0),
 					errorFrom(b, revertedErr(), 1),
 					errorFrom(c, invalidParamsErr(), 2),
 				}
@@ -303,12 +303,25 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
 			wantValue: `"0xdata"`,
+		},
+		{
+			name: "accept-most-common + prefer-non-empty preserves agreed valid scalar zero 0x0 over minority non-zero",
+			cfg: &config{maxParticipants: 3, agreementThreshold: 2, disputeBehavior: acceptMost,
+				preferNonEmpty: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{
+					resultFrom(t, a, "0x0", 0),
+					resultFrom(t, b, "0x0", 1),
+					resultFrom(t, c, "0x1", 2),
+				}
+			},
+			wantValue: `"0x0"`,
 		},
 		{
 			name: "accept-most-common + prefer-non-empty overrides an agreed execution error",
@@ -329,8 +342,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
@@ -369,8 +382,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
@@ -381,12 +394,12 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, disputeBehavior: returnErr},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
-			wantValue: `"0x"`,
+			wantValue: `null`,
 		},
 		{
 			name: "tie between two data groups at threshold disputes",
@@ -433,8 +446,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			cfg:  &config{maxParticipants: 4, agreementThreshold: 2, preferLargerResponses: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					errorFrom(c, revertedErr(), 2),
 					errorFrom(d, revertedErr(), 3),
 				}
@@ -504,11 +517,12 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			wantCode: common.ErrCodeConsensusDispute,
 		},
 		{
-			name: "low participants + accept-most-common falls back to an empty result",
-			cfg:  &config{maxParticipants: 3, agreementThreshold: 3, lowParticipantsBehavior: lowAcceptMost},
+			name:   "low participants + accept-most-common falls back to an empty result",
+			cfg:    &config{maxParticipants: 3, agreementThreshold: 3, lowParticipantsBehavior: lowAcceptMost},
+			method: "eth_getLogs",
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
+					resultOf(t, a, nil, 0),
 					resultOf(t, b, []interface{}{}, 1),
 					errorFrom(c, errors.New("dial timeout"), 2),
 				}
@@ -617,7 +631,7 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				// Both empties tie at one vote; either is a valid empty answer.
 				require.NoError(t, winner.Error)
 				require.NotNil(t, winner.Result)
-				assert.True(t, winner.Result.IsResultEmptyish(), "an empty result must be returned")
+				assert.NotEqual(t, common.ResultPresent, winner.Result.ResultPresence(), "an empty result must be returned")
 			}
 		})
 	}
@@ -731,7 +745,7 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			name: "prefer-non-empty with an empty leader keeps waiting",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
-				return []*execResult{resultFrom(t, a, "0x", 0), resultFrom(t, b, "0x", 1)}
+				return []*execResult{resultOf(t, a, nil, 0), resultOf(t, b, nil, 1)}
 			},
 		},
 		{

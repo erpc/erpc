@@ -532,8 +532,8 @@ func TestNetwork_Forward(t *testing.T) {
 			if e != nil {
 				t.Fatalf("jsonrpc error: %v", e)
 			}
-			if jrr == nil || !jrr.IsResultEmptyish(context.TODO()) {
-				t.Fatalf("expected emptyish result")
+			if jrr == nil || resp.ResultPresence(context.TODO()) == common.ResultPresent {
+				t.Fatalf("expected non-present result")
 			}
 		} else {
 			t.Fatalf("unexpected error: %v", err)
@@ -1756,29 +1756,25 @@ func TestNetwork_Forward(t *testing.T) {
 		// Prepare a JSON-RPC request payload as a byte array
 		var requestBytes = []byte(`{
 			"jsonrpc": "2.0",
-			"method": "eth_getLogs",
-			"params": [{
-				"address": "0x1234567890abcdef1234567890abcdef12345678",
-				"fromBlock": "0x4",
-				"toBlock": "0x7"
-			}],
+			"method": "eth_getBlockReceipts",
+			"params": ["0x4"],
 			"id": 1
 		}`)
 
-		// Mock an empty logs response from the first upstream
+		// Mock an empty receipts response from the first upstream
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getLogs")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[]}`))
 
-		// Mock a non-empty logs response from the second upstream
+		// Mock a non-empty receipts response from the second upstream
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getLogs")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[{"logIndex":444}]}`))
@@ -1953,25 +1949,25 @@ func TestNetwork_Forward(t *testing.T) {
 		// Prepare a JSON-RPC request payload as a byte array
 		var requestBytes = []byte(`{
 			"jsonrpc": "2.0",
-			"method": "eth_getBalance",
-			"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+			"method": "eth_getBlockReceipts",
+			"params": ["0x4"],
 			"id": 1
 		}`)
 
-		// Mock an empty logs response from the first upstream
+		// Mock an empty receipts response from the first upstream
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[]}`))
 
-		// Mock a non-empty logs response from the second upstream
+		// Mock a non-empty receipts response from the second upstream
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[{"logIndex":444}]}`))
@@ -2717,25 +2713,25 @@ func TestNetwork_Forward(t *testing.T) {
 		// Prepare a JSON-RPC request payload as a byte array
 		var requestBytes = []byte(`{
 				"jsonrpc": "2.0",
-				"method": "eth_getBalance",
-				"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+				"method": "eth_getBlockReceipts",
+				"params": ["0x4"],
 				"id": 1
 			}`)
 
-		// Mock an empty logs response from the first upstream
+		// Mock an empty receipts response from the first upstream
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[]}`))
 
-		// Mock a non-empty logs response from the second upstream
+		// Mock a non-empty receipts response from the second upstream
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[{"logIndex":444,"fromHost":"rpc2"}]}`))
@@ -2929,25 +2925,25 @@ func TestNetwork_Forward(t *testing.T) {
 		// Prepare a JSON-RPC request payload as a byte array
 		var requestBytes = []byte(`{
 				"jsonrpc": "2.0",
-				"method": "eth_getBalance",
-				"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+				"method": "eth_getBlockReceipts",
+				"params": ["0x12"],
 				"id": 1
 			}`)
 
-		// Mock an empty logs response from the first upstream
+		// Mock an empty receipts response from the first upstream
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[]}`))
 
-		// Mock a non-empty logs response from the second upstream
+		// Mock a non-empty receipts response from the second upstream
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[{"logIndex":444, "fromHost":"rpc2"}]}`))
@@ -3123,25 +3119,25 @@ func TestNetwork_Forward(t *testing.T) {
 		// Prepare a JSON-RPC request payload as a byte array
 		var requestBytes = []byte(`{
 				"jsonrpc": "2.0",
-				"method": "eth_getBalance",
-				"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+				"method": "eth_getBlockReceipts",
+				"params": ["0x12"],
 				"id": 1
 			}`)
 
-		// Mock an empty logs response from the first upstream
+		// Mock an empty receipts response from the first upstream
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[]}`))
 
-		// Mock a non-empty logs response from the second upstream
+		// Mock a non-empty receipts response from the second upstream
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON([]byte(`{"result":[{"logIndex":444, "fromHost":"rpc2"}]}`))
@@ -6974,7 +6970,7 @@ func TestNetwork_Forward(t *testing.T) {
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
-		var requestBytes = []byte(`{"jsonrpc": "2.0","method": "eth_getBalance","params":["0x1234567890abcdef1234567890abcdef12345678"],"id": 1}`)
+		var requestBytes = []byte(`{"jsonrpc": "2.0","method": "eth_getBlockReceipts","params":["0x4"],"id": 1}`)
 
 		gock.New("http://rpc1.localhost").
 			Post("").
@@ -7284,14 +7280,14 @@ func TestNetwork_Forward(t *testing.T) {
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
-		var requestBytes = []byte(`{"jsonrpc": "2.0","method": "eth_getBalance","params":["0x1234567890abcdef1234567890abcdef12345678"],"id": 1}`)
+		var requestBytes = []byte(`{"jsonrpc": "2.0","method": "eth_getBlockReceipts","params":["0x4"],"id": 1}`)
 
 		emptyResponse := []byte(`{"jsonrpc": "2.0","id": 1,"result":[]}`)
 
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(emptyResponse)
@@ -7299,7 +7295,7 @@ func TestNetwork_Forward(t *testing.T) {
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(request *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(request), "eth_getBalance")
+				return strings.Contains(util.SafeReadBody(request), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(emptyResponse)

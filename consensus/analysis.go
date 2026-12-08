@@ -644,14 +644,32 @@ func errorResponseType(err error) ResponseType {
 	return ResponseTypeInfrastructureError
 }
 
-// resultResponseType classifies a result whose JSON-RPC body parsed, with the
-// NormalizedResponse-aware emptyish check that captures method-specific
-// semantics (e.g., EVM logs).
+// resultResponseType classifies a result whose JSON-RPC body parsed using
+// semantic ResultPresence:
+//   - ResultPresent (including valid scalar zeros "0x0", "0x", 0, false) ->
+//     ResponseTypeNonEmpty so PreferNonEmpty never overrides a valid zero majority.
+//   - ResultAbsent ("null") -> ResponseTypeEmpty.
+//   - ResultEmptySet ("[]" on collection methods) -> ResponseTypeNonEmpty when
+//     it is a block-collection array backed by a verified empty header;
+//     otherwise ResponseTypeEmpty (while keeping a distinct canonical hash "[]"
+//     that never collides with "null").
 func resultResponseType(ctx context.Context, result *common.NormalizedResponse) ResponseType {
-	if result != nil && result.IsResultEmptyish(ctx) {
+	if result == nil {
 		return ResponseTypeEmpty
 	}
-	return ResponseTypeNonEmpty
+	switch result.ResultPresence(ctx) {
+	case common.ResultPresent:
+		return ResponseTypeNonEmpty
+	case common.ResultEmptySet:
+		if req := result.Request(); req != nil {
+			if method, err := req.Method(); err == nil && common.IsBlockCollectionMethod(method) && common.HasVerifiedEmptyBlock(req) {
+				return ResponseTypeNonEmpty
+			}
+		}
+		return ResponseTypeEmpty
+	default:
+		return ResponseTypeEmpty
+	}
 }
 
 // SlotVoteRank ranks one answer of a consensus slot by its value as a vote,

@@ -2600,90 +2600,10 @@ const DefaultToleratedBlockHeadRollback = 1024
 const DefaultServedTipQuorum = 2
 
 // DefaultEmptyResultMaxAttempts bounds retries when the requested data isn't on the
-// upstream yet (empty/missing-data point-lookups, pending tx-lookups, and
+// upstream yet (absent/unverified-empty lookups, pending tx-lookups, and
 // ErrUpstreamBlockUnavailable): one original attempt + one retry after ~one block.
 // Separate from MaxAttempts, which governs genuine-error failover.
 const DefaultEmptyResultMaxAttempts = 2
-
-// DefaultEmptyResultAccept returns a fresh copy of the methods for which an
-// empty/null/zero result is the canonical, final answer — NOT a "data is
-// missing, retry elsewhere" signal. For these methods an emptyish response
-// (`[]`, `0x`, `0x0`, `null`) is accepted immediately instead of burning the
-// retry budget (and its emptyResultDelay sleeps) chasing a non-empty answer
-// that will never come. A fresh slice is returned every call so callers
-// cannot mutate the shared default.
-//
-// Safety: this only governs what to do once a response arrives. The
-// per-upstream block-availability gate still runs BEFORE the call — an
-// upstream that doesn't yet have the requested block is skipped, so we never
-// accept a stale empty from a lagging node.
-//
-// Two categories qualify:
-//
-//   - Filter / range queries that return an array; `[]` means "nothing
-//     matched in this range", which is a complete answer:
-//     eth_getLogs, trace_filter, arbtrace_filter.
-//
-//   - Point state reads where the zero value is a real value, not absence:
-//     eth_call (empty/0x return), eth_getBalance (0x0 = zero balance),
-//     eth_getCode (0x = EOA / no code), eth_getStorageAt (0x0 = empty slot),
-//     eth_getTransactionCount (0x0 = nonce zero / no txns).
-//
-// Methods deliberately EXCLUDED — for these, empty/null means "not found
-// yet, try another upstream": eth_getBlockByNumber, eth_getBlockByHash,
-// eth_getTransactionByHash, eth_getTransactionReceipt, eth_getBlockReceipts.
-func DefaultEmptyResultAccept() []string {
-	return []string{
-		// Filter / range queries — empty array is a valid "no matches".
-		"eth_getLogs",
-		"trace_filter",
-		"arbtrace_filter",
-		// Point state reads — zero value is a real value, not absence.
-		"eth_call",
-		"eth_getBalance",
-		"eth_getCode",
-		"eth_getStorageAt",
-		"eth_getTransactionCount",
-		// Solana: 0 is a full-history node's real first slot, and [] is a
-		// program with no matching accounts. Retrying either asks every
-		// upstream the same question and returns the same answer.
-		"getFirstAvailableBlock",
-		"getProgramAccounts",
-	}
-}
-
-// DefaultMarkEmptyAsErrorMethods returns a fresh copy of the methods for which
-// empty/null results should be treated as "missing data" errors, triggering retry
-// on other upstreams. A new slice is returned on every call so callers cannot
-// mutate the shared default.
-//
-// Note: eth_getBlockByHash is intentionally excluded because subgraph-based
-// upstreams commonly return empty for this method, which is expected behavior.
-// Note: eth_getTransactionReceipt is excluded as a quick remedy. Ideally we'd
-// only allow null for pending txs. Where integrity enables the null tx lookup
-// (spec §6.4), eth_getTransactionByHash's null is no error either.
-// Note: eth_getBlockReceipts is excluded for the same reason as
-// eth_getTransactionReceipt — an empty array is the legitimate response for
-// blocks with zero transactions and should not be retried as missing data.
-// Including it here forces the post-forward hook to convert correct empty
-// responses into ErrEndpointMissingData, which bypasses emptyResultAccept and
-// drives retry-with-emptyResultDelay loops that can outrun the network outer
-// timeout (see incident note in the PR description).
-func DefaultMarkEmptyAsErrorMethods() []string {
-	return []string{
-		"eth_blockNumber",
-		"eth_getBlockByNumber",
-		"eth_getTransactionByHash",
-		"eth_getTransactionByBlockHashAndIndex",
-		"eth_getTransactionByBlockNumberAndIndex",
-		"eth_getUncleByBlockHashAndIndex",
-		"eth_getUncleByBlockNumberAndIndex",
-		"debug_traceTransaction",
-		"trace_transaction",
-		"trace_block",
-		"trace_get",
-	}
-}
 
 // mergeSvmNetworkDefaults copies project-level SVM defaults into a network config.
 // Cluster is never copied — it is network identity (like chainId for EVM), so one
@@ -2825,9 +2745,9 @@ func (e *EvmNetworkConfig) SetDefaults() error {
 		e.TraceFilterSplitConcurrency = 10
 	}
 
-	// Default methods for marking empty results as errors
-	if e.MarkEmptyAsErrorMethods == nil {
-		e.MarkEmptyAsErrorMethods = DefaultMarkEmptyAsErrorMethods()
+	if e.MarkEmptyAsErrorMethods != nil {
+		log.Warn().Msg("config: evm.markEmptyAsErrorMethods is deprecated and ignored; result presence classification now governs absent vs present values natively")
+		e.MarkEmptyAsErrorMethods = nil
 	}
 
 	return nil
@@ -2978,8 +2898,12 @@ func (r *RetryPolicyConfig) SetDefaults(defaults *RetryPolicyConfig) error {
 		}
 	}
 	// Backward compat: migrate deprecated EmptyResultIgnore → EmptyResultAccept
-	if r.EmptyResultAccept == nil && r.EmptyResultIgnore != nil {
-		r.EmptyResultAccept = r.EmptyResultIgnore
+	if r.EmptyResultIgnore != nil {
+		if r.EmptyResultAccept == nil {
+			r.EmptyResultAccept = r.EmptyResultIgnore
+		}
+		log.Warn().Msg("config: retry.emptyResultIgnore is deprecated and has been migrated into retry.emptyResultAccept; please update your config")
+		r.EmptyResultIgnore = nil
 	}
 	// Backward compat (config-loading only): deprecated blockUnavailableDelay was merged
 	// into emptyResultDelay (same purpose). Migrate an old value over, then clear the
@@ -3168,7 +3092,7 @@ func (c *ConsensusPolicyConfig) SetDefaults() error {
 		c.PreferNonEmpty = util.BoolPtr(true)
 	}
 	if c.PreferLargerResponses == nil {
-		c.PreferLargerResponses = util.BoolPtr(true)
+		c.PreferLargerResponses = util.BoolPtr(false)
 	}
 
 	// Wait-cap defaults: adaptive p50 with bounds. Once any non-empty

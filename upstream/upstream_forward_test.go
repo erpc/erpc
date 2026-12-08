@@ -159,7 +159,8 @@ func TestUpstreamForward_ResponseShapesClassifyOutcome(t *testing.T) {
 		wantOutcome   common.UpstreamAttemptOutcome
 		wantLastValid bool
 	}{
-		{"empty hex result", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeEmpty, true},
+		{"empty hex result is success", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `"0x"`) }, common.UpstreamOutcomeSuccess, true},
+		{"empty array on collection is empty", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `[]`) }, common.UpstreamOutcomeEmpty, true},
 		{"null result", func(r *common.NormalizedRequest) *common.NormalizedResponse { return stubResult(r, `null`) }, common.UpstreamOutcomeEmpty, true},
 		// An error body has no result: it reads as empty, and is never kept as the last valid response.
 		{"json-rpc error body", stubRpcError, common.UpstreamOutcomeEmpty, false},

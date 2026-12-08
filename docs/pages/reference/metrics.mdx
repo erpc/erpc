@@ -318,7 +318,8 @@ All metric names carry the `erpc_` prefix. Full definitions: <SourceLink file="t
 | `erpc_upstream_request_errors_total` | counter | project, vendor, network, upstream, category, error, severity, composite, finality, user, agent_name | Upstream attempt returned an error. `severity` ∈ `"critical"`, `"warning"`, `"info"` via `common.ClassifySeverity`. Never counts a skip: nothing was sent. |
 | `erpc_upstream_request_skipped_total` | counter | project, vendor, network, upstream, category, finality, user, agent_name | Upstream pre-forward checks decided to skip, block-availability gating included. |
 | `erpc_upstream_request_missing_data_error_total` | counter | project, vendor, network, upstream, category, finality, user, agent_name | Upstream returned missing-data / not-synced error. |
-| `erpc_upstream_request_empty_response_total` | counter | project, vendor, network, upstream, category, finality, user, agent_name | Upstream returned an emptyish response. |
+| `erpc_upstream_request_empty_response_total` | counter | project, vendor, network, upstream, category, finality, user, agent_name | Upstream returned a non-present response (`ResultEmptySet` or `ResultAbsent`, never scalar zeros like `"0x0"` or `"0x"`). |
+| `erpc_upstream_result_presence_total` | counter | project, vendor, network, upstream, category, finality, presence | Every successful upstream JSON-RPC response classified by semantic `ResultPresence` (`presence` ∈ `"present"`, `"empty_set"`, `"absent"`). |
 | `erpc_upstream_wrong_empty_response_total` | counter | project, vendor, network, upstream, category, finality, user, agent_name | Upstream returned empty while consensus determined others had data. |
 | `erpc_upstream_selection_total` | counter | project, network, upstream, category, reason, finality | Upstream picked for an attempt. `reason` ∈ `"primary"`, `"retry"`, `"hedge"`, `"consensus_slot"`, `"sweep"`. `"sweep"` = the upstream was picked as part of `runUpstreamSweep` — the try-all-upstreams iteration used in the non-consensus path when the primary fails and retries loop through remaining upstreams in sequence. |
 | `erpc_upstream_credit_units_total` | counter | project, network, upstream, vendor, category, finality | Vendor credit units accrued by upstream attempts (Alchemy CUs, QuickNode credits, dRPC CUs). Summed across retries/hedges/consensus slots; cache hits and never-dialed attempts cost 0. Values are each vendor's own units — not money, not comparable across vendors. **No `user` label** (cardinality); per-user cost is in the `X-ERPC-Credits` response header and traces. Vendorless upstreams are excluded. |
@@ -554,9 +555,10 @@ One chain tracker per network follows the canonical chain from source headers an
 
 | Metric | Type | Labels | When it fires |
 |---|---|---|---|
-| `erpc_shadow_response_identical_total` | counter | project, vendor, network, upstream, category | Shadow upstream response identical to expected. |
-| `erpc_shadow_response_mismatch_total` | counter | project, vendor, network, upstream, category, finality, emptyish, larger | Shadow response differs. `emptyish` ∈ `"true"`/`"false"` (shadow was empty-ish). `larger` ∈ `"true"`/`"false"` (shadow body larger than primary). |
+| `erpc_shadow_response_identical_total` | counter | project, vendor, network, upstream, category | Shadow upstream response canonical hash identical to primary (root-preserving — distinct empty shapes like `null` vs `[]` or `"0x0"` vs `"0x"` are never masked as identical). |
+| `erpc_shadow_response_mismatch_total` | counter | project, vendor, network, upstream, category, finality, emptyish, larger | Shadow response differs from primary (including non-client primary error vs shadow result). `emptyish` ∈ `"true"`/`"false"` (shadow presence was `empty_set` or `absent`). `larger` ∈ `"true"`/`"false"` (shadow body larger than primary). |
 | `erpc_shadow_response_error_total` | counter | project, vendor, network, upstream, category, error | Shadow upstream request errored. |
+| `erpc_shadow_presence_transition_total` | counter | project, vendor, network, upstream, category, finality, primary_presence, shadow_presence | Emitted on every mirrored shadow request (including mirrored non-client primary errors) recording the 4×4 `primary_presence → shadow_presence` matrix (`"present"`, `"empty_set"`, `"absent"`, `"error"`) so shadow deployments can evaluate old-vs-new correctness directly. |
 
 #### Area 15: Auth
 

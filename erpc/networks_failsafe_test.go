@@ -92,7 +92,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 
 		// Verify no retries in response headers
 		assert.Equal(t, 0, resp.Retries())
@@ -169,7 +169,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.False(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		result, err := jrr.PeekStringByPath(ctx, "transactionHash")
 		require.NoError(t, err)
@@ -224,8 +224,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 				RetryEmpty: util.BoolPtr(true),
 			},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       3,
-				EmptyResultAccept: common.DefaultEmptyResultAccept(), // eth_getTransactionByHash not in list
+				MaxAttempts: 3,
 			},
 		)
 
@@ -246,7 +245,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.False(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		result, err := jrr.PeekStringByPath(ctx, "hash")
 		require.NoError(t, err)
@@ -327,7 +326,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 	})
 
 	t.Run("RetryEmptyFalse_EthLogs_NoRetries", func(t *testing.T) {
@@ -482,7 +481,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 	})
 
 	t.Run("MaxAttemptsReached_StopsRetrying", func(t *testing.T) {
@@ -550,7 +549,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 	})
 
 	t.Run("NonEmptyResponse_NoRetries", func(t *testing.T) {
@@ -625,7 +624,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.False(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		result, err := jrr.PeekStringByPath(ctx, "transactionHash")
 		require.NoError(t, err)
@@ -686,7 +685,7 @@ func TestNetworkFailsafe_RetryEmpty(t *testing.T) {
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Nil(t, jrr.Error)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 
 		// Verify no retries. Network still rotates to rpc2 within the same
 		// execution round (eth_getBlockByNumber is not in EmptyResultAccept,

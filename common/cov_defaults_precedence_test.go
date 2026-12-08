@@ -640,7 +640,7 @@ func TestCovDefaults_SelectionPolicyAndEvmNetworkDefaults(t *testing.T) {
 	e := &EvmNetworkConfig{MaxFutureBlockRetryDistance: &dist, MarkEmptyAsErrorMethods: []string{}}
 	require.NoError(t, e.SetDefaults())
 	assert.Nil(t, e.MaxFutureBlockRetryDistance, "deprecated field is cleared")
-	assert.Equal(t, []string{}, e.MarkEmptyAsErrorMethods, "explicit empty list is kept")
+	assert.Nil(t, e.MarkEmptyAsErrorMethods, "deprecated field is cleared")
 	assert.Equal(t, AvailbilityConfidenceBlockHead, e.EmptyResultConfidence)
 	assert.Zero(t, e.FallbackStatePollerDebounce, "no default: the cold block time sets the cold cadence")
 	assert.Equal(t, 10, e.TraceFilterSplitConcurrency)

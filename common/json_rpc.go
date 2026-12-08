@@ -569,7 +569,7 @@ func (r *JsonRpcResponse) MarshalZerologObject(e *zerolog.Event) {
 			e.Str("resultHead", string(r.result[:head])).Str("resultTail", string(r.result[tail:]))
 		}
 	} else if r.resultWriter != nil {
-		e.Bool("resultWriterEmpty", r.resultWriter.IsResultEmptyish())
+		e.Bool("resultWriterEmpty", r.resultWriter.IsEmptyArray())
 	}
 }
 
@@ -795,43 +795,50 @@ func (r *JsonRpcResponse) Clone() (*JsonRpcResponse, error) {
 	return clone, nil
 }
 
-func (r *JsonRpcResponse) IsResultEmptyish(ctx ...context.Context) bool {
+// ResultPresence classifies this response's result payload into ResultPresent,
+// ResultEmptySet, or ResultAbsent for the given RPC method.
+func (r *JsonRpcResponse) ResultPresence(method string, ctx ...context.Context) ResultPresence {
 	var span trace.Span
 	if len(ctx) > 0 {
-		_, span = StartDetailSpan(ctx[0], "JsonRpcResponse.IsResultEmptyish")
+		_, span = StartDetailSpan(ctx[0], "JsonRpcResponse.ResultPresence")
 		defer span.End()
 	}
 
 	if r == nil {
 		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", true))
+			span.SetAttributes(attribute.String("result.presence", ResultAbsent.String()))
 		}
-		return true
+		return ResultAbsent
 	}
 
 	r.resultMu.RLock()
 	defer r.resultMu.RUnlock()
 
 	if len(r.result) > 0 {
-		e := util.IsBytesEmptyish(r.result)
+		p := ClassifyResultBytes(method, r.result)
 		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", e))
+			span.SetAttributes(attribute.String("result.presence", p.String()))
 		}
-		return e
+		return p
 	}
 
 	if r.resultWriter != nil {
-		e := r.resultWriter.IsResultEmptyish()
-		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", e))
+		p := ResultPresent
+		if r.resultWriter.IsEmptyArray() {
+			if method == "" || IsCollectionMethod(method) {
+				p = ResultEmptySet
+			}
 		}
-		return e
+		if span != nil {
+			span.SetAttributes(attribute.String("result.presence", p.String()))
+		}
+		return p
 	}
 
 	if span != nil {
-		span.SetAttributes(attribute.Bool("resultEmptyish", true))
+		span.SetAttributes(attribute.String("result.presence", ResultAbsent.String()))
 	}
-	return true
+	return ResultAbsent
 }
 
 func (r *JsonRpcResponse) CanonicalHash(ctx ...context.Context) (string, error) {
@@ -845,9 +852,13 @@ func (r *JsonRpcResponse) CanonicalHash(ctx ...context.Context) (string, error) 
 	}
 
 	// Compute hash
-	r.resultMu.RLock()
-	resultCopy := r.result
-	r.resultMu.RUnlock()
+	resultCopy, writerBuf, err := r.resultBytesForHash()
+	if err != nil {
+		return "", err
+	}
+	if writerBuf != nil {
+		defer util.ReturnBuf(writerBuf)
+	}
 
 	var obj interface{}
 	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
@@ -855,8 +866,7 @@ func (r *JsonRpcResponse) CanonicalHash(ctx ...context.Context) (string, error) 
 	}
 
 	h := sha256.New()
-	_, err := canonicalizeTo(h, obj)
-	if err != nil {
+	if err := canonicalizeRootTo(h, obj); err != nil {
 		return "", err
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
@@ -891,9 +901,13 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	}
 
 	// Compute hash with ignored fields
-	r.resultMu.RLock()
-	resultCopy := r.result
-	r.resultMu.RUnlock()
+	resultCopy, writerBuf, err := r.resultBytesForHash()
+	if err != nil {
+		return "", err
+	}
+	if writerBuf != nil {
+		defer util.ReturnBuf(writerBuf)
+	}
 
 	var obj interface{}
 	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
@@ -904,8 +918,7 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	obj = removeFieldsByPaths(obj, ignoreFields)
 
 	h := sha256.New()
-	_, err := canonicalizeTo(h, obj)
-	if err != nil {
+	if err := canonicalizeRootTo(h, obj); err != nil {
 		return "", err
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
@@ -914,6 +927,116 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
 
 	return hash, nil
+}
+
+// resultBytesForHash returns the raw JSON result bytes for canonical hashing,
+// materializing from resultWriter into a pooled buffer when r.result is empty.
+// If writerBuf is non-nil, the caller must return it via util.ReturnBuf.
+func (r *JsonRpcResponse) resultBytesForHash() ([]byte, *bytes.Buffer, error) {
+	r.resultMu.RLock()
+	resultCopy := r.result
+	rw := r.resultWriter
+	r.resultMu.RUnlock()
+
+	if len(resultCopy) > 0 || rw == nil {
+		return resultCopy, nil, nil
+	}
+	buf := util.BorrowBuf()
+	if _, err := rw.WriteTo(buf, false); err != nil {
+		util.ReturnBuf(buf)
+		return nil, nil, err
+	}
+	return buf.Bytes(), buf, nil
+}
+
+// canonicalizeRootTo writes the canonical representation of a top-level JSON-RPC
+// result into w. Unlike nested object fields (where optional zero/null/empty
+// fields are omitted for cross-client parity), the root value preserves its
+// semantic identity so distinct empty/zero shapes — null, [], {}, "", "0x",
+// "0x0", 0 — never collapse to the same hash.
+func canonicalizeRootTo(w io.Writer, v interface{}) error {
+	switch val := v.(type) {
+	case nil:
+		_, err := w.Write([]byte("null"))
+		return err
+
+	case map[string]interface{}:
+		buf := util.BorrowBuf()
+		defer util.ReturnBuf(buf)
+		wrote, err := canonicalizeTo(buf, val)
+		if err != nil {
+			return err
+		}
+		if wrote {
+			_, err = w.Write(buf.Bytes())
+			return err
+		}
+		_, err = w.Write([]byte("{}"))
+		return err
+
+	case []interface{}:
+		buf := util.BorrowBuf()
+		defer util.ReturnBuf(buf)
+		wrote, err := canonicalizeTo(buf, val)
+		if err != nil {
+			return err
+		}
+		if wrote {
+			_, err = w.Write(buf.Bytes())
+			return err
+		}
+		_, err = w.Write([]byte("[]"))
+		return err
+
+	case string:
+		if val == "" {
+			_, err := w.Write([]byte(`""`))
+			return err
+		}
+		if strings.HasPrefix(val, "0x") || strings.HasPrefix(val, "0X") {
+			hexPart := val[2:]
+			if hexPart == "" {
+				_, err := w.Write([]byte(`"0x"`))
+				return err
+			}
+			allZero := true
+			for i := 0; i < len(hexPart); i++ {
+				if hexPart[i] != '0' {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				_, err := w.Write([]byte(`"0x0"`))
+				return err
+			}
+		}
+		_, err := w.Write(removeLeadingZeroes(util.S2Bytes(val)))
+		return err
+
+	case float64:
+		if val == 0 {
+			_, err := w.Write([]byte("0"))
+			return err
+		}
+		_, err := canonicalizeTo(w, val)
+		return err
+
+	default:
+		wrote, err := canonicalizeTo(w, v)
+		if err != nil {
+			return err
+		}
+		if !wrote {
+			b, merr := SonicCfg.Marshal(v)
+			if merr != nil {
+				return merr
+			}
+			_, err = w.Write(b)
+			return err
+		}
+		return nil
+	}
 }
 
 // canonicalizeTo writes the canonical JSON representation of v into w, applying
@@ -1048,7 +1171,7 @@ func canonicalizeTo(w io.Writer, v interface{}) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if util.IsBytesEmptyish(b) {
+		if util.IsBytesEmptyFieldValue(b) {
 			return false, nil
 		}
 		b = removeLeadingZeroes(b)
@@ -1192,7 +1315,7 @@ func isEmptyishValue(v interface{}) bool {
 		if err != nil {
 			return false
 		}
-		return util.IsBytesEmptyish(b)
+		return util.IsBytesEmptyFieldValue(b)
 	}
 }
 

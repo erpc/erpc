@@ -188,29 +188,36 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	// Pick the shadow targets before any work for them: the response is
-	// parsed and cloned only when one takes this request.
-	if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 && resp != nil {
-		jrr, jerr := resp.JsonRpcResponse(ctx)
-		if jerr != nil || jrr == nil {
-			if jerr != nil {
-				lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+	// parsed and cloned only when one takes this request. Non-client primary
+	// errors (missing data, consensus disputes, retry/upstream exhaustion) are
+	// also mirrored so shadow deployments observe error -> present/empty_set
+	// transitions directly.
+	if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 {
+		if resp != nil {
+			jrr, jerr := resp.JsonRpcResponse(ctx)
+			if jerr != nil || jrr == nil {
+				if jerr != nil {
+					lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+				} else {
+					lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+				}
 			} else {
-				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+				jrc, cerr := jrr.Clone()
+				if cerr != nil {
+					lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
+				} else {
+					cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
+					cloneResp.WithSourceOf(resp)
+					cloneResp.SetAttempts(resp.Attempts())
+					cloneResp.SetRetries(resp.Retries())
+					cloneResp.SetHedges(resp.Hedges())
+					cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
+					cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
+					go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, resp.Finality(ctx))
+				}
 			}
-		} else {
-			jrc, cerr := jrr.Clone()
-			if cerr != nil {
-				lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
-			} else {
-				cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
-				cloneResp.WithSourceOf(resp)
-				cloneResp.SetAttempts(resp.Attempts())
-				cloneResp.SetRetries(resp.Retries())
-				cloneResp.SetHedges(resp.Hedges())
-				cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
-				cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
-				go p.executeShadowRequests(ctx, network, shadows, cloneResp)
-			}
+		} else if err != nil && !common.IsClientError(err) {
+			go p.executeShadowRequests(ctx, network, shadows, nq, nil, err, reqFinality)
 		}
 	}
 
@@ -261,7 +268,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			method,
 			strconv.FormatInt(int64(resp.Attempts()), 10),
 			finality.String(),
-			strconv.FormatBool(resp.IsResultEmptyish(ctx)),
+			strconv.FormatBool(resp.ResultPresence(ctx) != common.ResultPresent),
 			nq.UserId(),
 			nq.AgentName(),
 		).Inc()

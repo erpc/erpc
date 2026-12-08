@@ -70,7 +70,7 @@ func TestForward_FutureBlock_ShortCircuitsToNull(t *testing.T) {
 	resp, err := network.Forward(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	assert.True(t, resp.IsResultEmptyish(ctx),
+	assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx),
 		"block 105 > max head 100 must short-circuit to null without dispatch")
 }
 
@@ -118,7 +118,7 @@ func TestForward_FutureBlock_ShortCircuitSurvivesSlowStaleAsk(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 
 	resp := forwardGetBlockByNumber(t, ctx, network, "0x44d") // 1101
-	assert.True(t, resp.IsResultEmptyish(ctx), "a block 1000 above the ceiling is null")
+	assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx), "a block 1000 above the ceiling is null")
 	assert.Zero(t, dispatched.Load(), "and never dispatched")
 }
 
@@ -172,7 +172,7 @@ func TestForward_FutureBlock_HaltedChainFarBlockAsksNothing(t *testing.T) {
 		before := polls.Load()
 		resp := forwardGetBlockByNumber(t, ctx, network, "0x44d") // 1101
 		assert.Zero(t, polls.Load()-before, "round %d: the request Asks no stale upstream", round)
-		assert.True(t, resp.IsResultEmptyish(ctx), "round %d: a block 1001 above a halted chain is null", round)
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx), "round %d: a block 1001 above a halted chain is null", round)
 		assert.Zero(t, dispatched.Load(), "round %d: and never dispatched", round)
 	}
 }
@@ -347,7 +347,7 @@ func TestForward_FutureBlock_OptInWithoutServedTip_ShortCircuitsToNull(t *testin
 
 	// max head = 100; block 105 (0x69) is beyond every upstream.
 	resp := forwardGetBlockByNumber(t, ctx, network, "0x69")
-	assert.True(t, resp.IsResultEmptyish(ctx),
+	assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx),
 		"block 105 > max head 100 must short-circuit to null")
 	assert.Zero(t, dispatched.Load(),
 		"a block beyond every upstream's head must not be dispatched to any upstream")
@@ -551,7 +551,7 @@ func TestForward_FutureBlock_OptIn_ShortCircuitNotMirroredToExcluded(t *testing.
 
 	for i := 0; i < 5; i++ {
 		resp := forwardGetBlockByNumber(t, ctx, network, "0x69")
-		assert.True(t, resp.IsResultEmptyish(ctx))
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx))
 	}
 	// Mirrors are asynchronous; give the prober time to dispatch any.
 	time.Sleep(500 * time.Millisecond)
@@ -1978,7 +1978,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		probe := common.NewNormalizedRequest([]byte(receiptReq))
 		probe.SetNetwork(behind)
 		got, err := cache.WithProjectId("test").Get(ctx, probe)
-		return err == nil && got != nil && !got.IsResultEmptyish(ctx)
+		return err == nil && got != nil && got.ResultPresence(ctx) == common.ResultPresent
 	}, 2*time.Second, 20*time.Millisecond, "instance 1 cached the receipt")
 
 	start := time.Now()
@@ -2006,7 +2006,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	probe := common.NewNormalizedRequest([]byte(logsReq))
 	probe.SetNetwork(behind)
 	got, err := cache.WithProjectId("test").Get(ctx, probe)
-	assert.True(t, err != nil || got == nil || got.IsResultEmptyish(ctx), "logs above Latest are not cached")
+	assert.True(t, err != nil || got == nil || got.ResultPresence(ctx) != common.ResultPresent, "logs above Latest are not cached")
 
 	// Instance 3: its voters reported 100 with a cadence of an hour; an
 	// upstream answers a preconfirmed receipt of block 101 under a hash
@@ -2060,7 +2060,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	probe = common.NewNormalizedRequest([]byte(preconfReq))
 	probe.SetNetwork(fresh)
 	got, err = cache.WithProjectId("test").Get(ctx, probe)
-	assert.True(t, err != nil || got == nil || got.IsResultEmptyish(ctx), "a receipt above Latest is not cached")
+	assert.True(t, err != nil || got == nil || got.ResultPresence(ctx) != common.ResultPresent, "a receipt above Latest is not cached")
 	resp, err = fresh.Forward(ctx, common.NewNormalizedRequest([]byte(preconfReq)))
 	require.NoError(t, err)
 	jrr, err = resp.JsonRpcResponse(ctx)
@@ -2116,7 +2116,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		probe := common.NewNormalizedRequest([]byte(proofReq))
 		probe.SetNetwork(proof)
 		got, err := cache.WithProjectId("test").Get(ctx, probe)
-		return err == nil && got != nil && !got.IsResultEmptyish(ctx)
+		return err == nil && got != nil && got.ResultPresence(ctx) == common.ResultPresent
 	}, 2*time.Second, 20*time.Millisecond, "the cache holds the receipt")
 	var proofCalls atomic.Int64
 	mockMethodAnswer("eth_getTransactionReceipt", cached, &proofCalls, "hp1", "hp2")
@@ -2207,7 +2207,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 		probe := common.NewNormalizedRequest([]byte(ownReq))
 		probe.SetNetwork(own)
 		got, err := headCache.WithProjectId("test").Get(ctx, probe)
-		return err == nil && got != nil && !got.IsResultEmptyish(ctx)
+		return err == nil && got != nil && got.ResultPresence(ctx) == common.ResultPresent
 	}, 2*time.Second, 20*time.Millisecond, "the cache holds the receipt")
 	var ownCalls atomic.Int64
 	mockMethodAnswer("eth_getTransactionReceipt", ownReceipt, &ownCalls, "hq2")

@@ -104,15 +104,46 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 }
 
 // NullTxLookupOn reports whether req's transaction lookup takes a null from
-// every routed upstream as its answer (integrity.NullTxLookup): req is one
-// (NullTxLookup), and n's integrity config, with req's header selector,
-// enables the check. Off, a null waits for the hedge and the empty retry.
+// every routed upstream as its answer after a single parallel sweep: enabled
+// by default for by-hash transaction lookups (EVM & SVM) unless RetryPending
+// is requested or the operator explicitly disables integrity.checks.nullTxLookup.
 func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 	if !NullTxLookup(req) {
 		return false
 	}
-	cs, _, _, _ := resolveIntegrity(n, req.Directives())
-	return cs.For(integrity.NullTxLookup).Enabled
+	if req != nil {
+		if dirs := req.Directives(); dirs != nil && dirs.RetryPending {
+			return false
+		}
+	}
+	if n != nil && n.Config() != nil && n.Config().Integrity != nil {
+		selector := ""
+		if req != nil {
+			if dirs := req.Directives(); dirs != nil {
+				selector = dirs.IntegritySelector
+			}
+		}
+		if s := resolveRequestSettings(n.Config().Integrity, selector); s != nil {
+			if oc := s.Checks[integrity.NullTxLookup]; oc != nil && oc.Enabled != nil && !*oc.Enabled {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity
+// config explicitly opts into trusting pinned transactionsRoot + gasUsed on
+// opaque-header chains where no header has verified (e.g. Flow EVM). Because
+// TrustUnverifiedEmptyBlockHeaders lives on IntegrityConfig rather than
+// IntegritySettings, per-request profiles cannot set it, so concurrent requests
+// on the same network share one empty-block rule across multiplexing and cache.
+func trustUnverifiedEmptyBlockHeaders(n common.Network) bool {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return false
+	}
+	v := n.Config().Integrity.TrustUnverifiedEmptyBlockHeaders
+	return v != nil && *v
 }
 
 // integrityReadsHistory reports whether a request on a network with cfg may

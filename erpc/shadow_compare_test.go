@@ -356,17 +356,36 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 			method:        "shadowcmp_emptyshadow",
 			params:        `[]`,
 			primary:       `{"jsonrpc":"2.0","id":1,"result":"0x10"}`,
-			shadow:        `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			shadow:        `{"jsonrpc":"2.0","id":1,"result":null}`,
 			wantIgn:       shadowCmpOutcome{mismatch: 1},
 			wantPlain:     shadowCmpOutcome{mismatch: 1},
 			mismatchLabel: map[string]string{"emptyish": "true", "larger": "false"},
 		},
 		{
-			name:      "BothEmptyishWithDifferentBytesAreIdentical",
+			name:          "ScalarZeroShadowAgainstNonZeroPrimaryNotEmptyish",
+			method:        "shadowcmp_zeroshadow",
+			params:        `[]`,
+			primary:       `{"jsonrpc":"2.0","id":1,"result":"0x10"}`,
+			shadow:        `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			wantIgn:       shadowCmpOutcome{mismatch: 1},
+			wantPlain:     shadowCmpOutcome{mismatch: 1},
+			mismatchLabel: map[string]string{"emptyish": "false", "larger": "false"},
+		},
+		{
+			name:      "DifferentEmptyShapesNowMismatch",
 			method:    "shadowcmp_bothempty",
 			params:    `[]`,
 			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
 			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x"}`,
+			wantIgn:   shadowCmpOutcome{mismatch: 1},
+			wantPlain: shadowCmpOutcome{mismatch: 1},
+		},
+		{
+			name:      "CanonicalZeroHexVariantsAreIdentical",
+			method:    "shadowcmp_canonicalzero",
+			params:    `[]`,
+			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x0000"}`,
 			wantIgn:   shadowCmpOutcome{identical: 1},
 			wantPlain: shadowCmpOutcome{identical: 1},
 		},
@@ -396,7 +415,7 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 			shadow:        `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x"}}`,
 			wantIgn:       shadowCmpOutcome{mismatch: 1},
 			wantPlain:     shadowCmpOutcome{mismatch: 1},
-			mismatchLabel: map[string]string{"finality": "n/a", "emptyish": "false", "larger": "false"},
+			mismatchLabel: map[string]string{"finality": "realtime", "emptyish": "false", "larger": "false"},
 		},
 	}
 
@@ -491,7 +510,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	resp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1"]}`,
 		`"0x64"`, "")
-	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(method, f.network.ShadowUpstreams()), resp)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 
 	shadowCmpAwait(t, "shadowcmp-skip-control", method, beforeControl, shadowCmpOutcome{identical: 1})
 	assert.Equal(t, 1, controlHits.count(), "control shadow is sent the request once")
@@ -508,7 +527,7 @@ type shadowCmpWriter struct {
 }
 
 func (w *shadowCmpWriter) WriteTo(io.Writer, bool) (int64, error) { return 0, nil }
-func (w *shadowCmpWriter) IsResultEmptyish() bool                   { return false }
+func (w *shadowCmpWriter) IsEmptyArray() bool                     { return false }
 func (w *shadowCmpWriter) Size(...context.Context) (int, error) {
 	if w.panicMsg != "" {
 		panic(w.panicMsg)
@@ -561,7 +580,11 @@ func TestShadowCompare_EarlyReturns(t *testing.T) {
 			beforePanic := shadowCmpCount(telemetry.MetricUnexpectedPanicTotal, panicSel)
 
 			require.NotPanics(t, func() {
-				f.prj.executeShadowRequests(f.ctx, f.network, tc.shadows, tc.resp)
+				var req *common.NormalizedRequest
+				if tc.resp != nil {
+					req = tc.resp.Request()
+				}
+				f.prj.executeShadowRequests(f.ctx, f.network, tc.shadows, req, tc.resp, nil, common.DataFinalityStateUnknown)
 			})
 
 			assert.Equal(t, 0, hits.count(), "no shadow request is sent")
@@ -596,7 +619,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		resp := shadowCmpResponse(f.network,
 			`{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"}]}`,
 			"", `{"code":3,"message":"execution reverted"}`)
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{identical: 1})
 	})
 
@@ -609,7 +632,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 			before := shadowCmpOutcomes(upsId, method)
 			resp := shadowCmpResponse(f.network,
 				fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"%s","params":[]}`, method), "", "")
-			f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+			f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 			shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{mismatch: 1})
 		})
 	}
@@ -623,7 +646,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(`"0x7"`), nil))
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, hits.last(), `"0xabc"`, "shadow receives the marshalled params")
 	})
@@ -644,7 +667,8 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 
 	t.Run("PinBlockTagUsesPrimaryBlockNumber", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, pinResp(0x1234))
+		pr := pinResp(0x1234)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, pr.Request(), pr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x1234"`, "latest is pinned to the primary's block number")
 		assert.NotContains(t, pinHits.last(), `"latest"`)
@@ -670,14 +694,16 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 
 	t.Run("PinBlockTagFallsBackToRequestLatest", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, headResp(&common.RequestDirectives{RetryEmpty: true}))
+		hr := headResp(&common.RequestDirectives{RetryEmpty: true})
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, hr.Request(), hr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x2000"`, "latest is pinned to the request's Latest, the number the primary was sent")
 	})
 
 	t.Run("PinBlockTagUsesServingUpstreamHeadWhenTagReachedIt", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, headResp(&common.RequestDirectives{RetryEmpty: true, SkipInterpolation: true}))
+		hr := headResp(&common.RequestDirectives{RetryEmpty: true, SkipInterpolation: true})
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, hr.Request(), hr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x11118888"`, "skip-interpolation sent the tag as is: latest is pinned to the serving upstream's head")
 	})
@@ -690,7 +716,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		req.SetNetwork(f.network)
 		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(`"0x1"`), nil))
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		// The clone fails inside the mirror goroutine; give it time to run.
 		require.Never(t, func() bool { return hits.count() > 0 }, 300*time.Millisecond, 20*time.Millisecond)
 		assert.Equal(t, before, shadowCmpOutcomes(upsId, ""), "no outcome is recorded")

@@ -233,7 +233,7 @@ func (n *Network) noteBlockHash(ctx context.Context, req *common.NormalizedReque
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
-	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return
 	}
 	he := common.HistoryEvidenceOfNetworkId(string(common.ArchitectureEvm) + ":")

@@ -542,9 +542,15 @@ func (r *NormalizedRequest) SetLastValidResponse(ctx context.Context, nrs *Norma
 		return false
 	}
 	prevLV := r.lastValidResponse.Load()
-	prevIsEmpty := prevLV == nil || prevLV.IsObjectNull(ctx) || prevLV.IsResultEmptyish(ctx)
-	newIsEmpty := nrs.IsObjectNull(ctx) || nrs.IsResultEmptyish(ctx)
-	if prevIsEmpty || !newIsEmpty {
+	prevRank := 0
+	if prevLV != nil && !prevLV.IsObjectNull(ctx) {
+		prevRank = prevLV.ResultPresence(ctx).Rank()
+	}
+	newRank := 0
+	if !nrs.IsObjectNull(ctx) {
+		newRank = nrs.ResultPresence(ctx).Rank()
+	}
+	if newRank >= prevRank {
 		r.lastValidResponse.Store(nrs)
 		if !nrs.IsObjectNull(ctx) {
 			ups := nrs.Upstream()
@@ -1963,19 +1969,26 @@ func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream 
 		return
 	}
 
-	// Store errors/empty-results for reporting (error messages, metrics).
-	// Used by ErrUpstreamsExhausted, the "wrong empty" metric, and error
-	// state labels. Also used as a within-round gate in NextUpstream for
+	// Store errors/non-present results for reporting (error messages, metrics).
+	// Used by ErrUpstreamsExhausted, the "wrong empty" metric, EveryUpstreamAnsweredEmpty,
+	// and error state labels. Also used as a within-round gate in NextUpstream for
 	// permanent errors (method ignored, execution exception).
+	//
+	// Valid scalar zeros ("0x0", "0x", 0, false) classify as ResultPresent and
+	// are NEVER recorded as synthetic ErrEndpointMissingData.
+	presence := ResultAbsent
+	if err == nil && resp != nil {
+		presence = resp.ResultPresence(ctx)
+	}
 	if err != nil {
 		r.ErrorsByUpstream.Store(upstream, err)
 		r.headsAtError.Store(upstream, latestBlockOf(upstream))
-	} else if resp != nil && resp.IsResultEmptyish(ctx) {
+	} else if resp != nil && presence != ResultPresent {
 		jr, jrErr := resp.JsonRpcResponse(ctx)
 		if jr == nil {
-			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded emptyish but cannot extract json-rpc response: %v", jrErr), upstream))
+			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded %s but cannot extract json-rpc response: %v", presence, jrErr), upstream))
 		} else {
-			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded emptyish: %v", jr.GetResultString()), upstream))
+			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded %s: %v", presence, jr.GetResultString()), upstream))
 		}
 		r.headsAtError.Store(upstream, latestBlockOf(upstream))
 	}
@@ -1984,12 +1997,12 @@ func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream 
 	// subsequent failsafe round:
 	// - No response (pre-flight skip like block unavailable): retryable
 	// - Error that's retryable toward the upstream: transient failure
-	// - Empty result: data may appear after emptyResultDelay
+	// - Absent / empty-set result: data may appear after emptyResultDelay
 	// Permanent errors (method ignored, execution exception with response)
 	// stay consumed. The ErrorsByUpstream gate in NextUpstream provides
 	// additional within-round protection for those.
-	isEmptyResult := hasResponse && err == nil && resp != nil && resp.IsResultEmptyish(ctx)
-	canReUse := !hasResponse || (err != nil && IsRetryableTowardsUpstream(err)) || isEmptyResult
+	isNonPresent := hasResponse && err == nil && presence != ResultPresent
+	canReUse := !hasResponse || (err != nil && IsRetryableTowardsUpstream(err)) || isNonPresent
 	if canReUse {
 		r.ConsumedUpstreams.Delete(upstream)
 	}

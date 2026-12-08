@@ -562,17 +562,24 @@ func (r *NormalizedResponse) IsIntegrityRejected() bool {
 	return r != nil && r.integrityRejected.Load()
 }
 
-func (r *NormalizedResponse) IsResultEmptyish(ctx ...context.Context) bool {
+// ResultPresence classifies this response's JSON-RPC result into ResultPresent,
+// ResultEmptySet, or ResultAbsent using the originating request's RPC method.
+func (r *NormalizedResponse) ResultPresence(ctx ...context.Context) ResultPresence {
+	if r == nil {
+		return ResultAbsent
+	}
 	jrr, err := r.JsonRpcResponse(ctx...)
 	if err != nil {
-		return false
+		return ResultPresent
 	}
-
-	if jrr != nil {
-		return jrr.IsResultEmptyish(ctx...)
+	if jrr == nil {
+		return ResultAbsent
 	}
-
-	return true
+	method := ""
+	if req := r.Request(); req != nil {
+		method, _ = req.Method()
+	}
+	return jrr.ResultPresence(method, ctx...)
 }
 
 func (r *NormalizedResponse) IsObjectNull(ctx ...context.Context) bool {

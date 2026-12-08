@@ -8,7 +8,7 @@ import (
 
 type ByteWriter interface {
 	WriteTo(w io.Writer, trimSides bool) (n int64, err error)
-	IsResultEmptyish() bool
+	IsEmptyArray() bool
 	Size(ctx ...context.Context) (int, error)
 }
 
@@ -19,7 +19,14 @@ type ReleasableByteWriter interface {
 	Release()
 }
 
-func IsBytesEmptyish(b []byte) bool {
+// IsBytesEmptyFieldValue reports whether a JSON field value inside an object
+// or array represents an omitted/zero/empty optional field (used solely by
+// canonical JSON hashing inside objects so Geth/Erigon/Nethermind responses
+// with different optional zero fields hash identically).
+//
+// Do NOT use this to judge whether a whole JSON-RPC response is absent — use
+// common.ResultPresence instead.
+func IsBytesEmptyFieldValue(b []byte) bool {
 	lnr := len(b)
 	if lnr > 2 {
 		if b[0] == '0' && (b[1] == 'x' || b[1] == 'X') {

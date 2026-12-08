@@ -1489,7 +1489,7 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 // byHashBlock is the number of the block resp names when req is of the
 // by-hash family (byHashFamily), else 0.
 func byHashBlock(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) int64 {
-	if resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return 0
 	}
 	jrq, err := req.JsonRpcRequest(ctx)

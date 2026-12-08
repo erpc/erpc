@@ -227,7 +227,7 @@ func verifyAndHandleNonceTooLow(
 	}
 
 	// Check if the transaction was found
-	if resp == nil || resp.IsResultEmptyish() {
+	if resp == nil || resp.ResultPresence(ctx) != common.ResultPresent {
 		span.SetAttributes(attribute.Bool("tx_found", false))
 		lg.Debug().Str("txHash", txHash).Msg("tx NOT found on-chain - different tx with same nonce, returning error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
@@ -356,7 +356,7 @@ func networkPostForward_eth_sendRawTransaction(
 		lg.Debug().Err(verifyErr).Str("txHash", txHash).Msg("network verification failed, returning original error")
 		return nr, re
 	}
-	if verifyResp == nil || verifyResp.IsResultEmptyish(verifyCtx) {
+	if verifyResp == nil || verifyResp.ResultPresence(verifyCtx) != common.ResultPresent {
 		span.SetAttributes(attribute.Bool("tx_found", false))
 		lg.Debug().Str("txHash", txHash).Msg("tx not found in network, returning original error")
 		return nr, re

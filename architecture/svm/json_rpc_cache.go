@@ -240,6 +240,12 @@ func (c *SvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 			continue
 		}
 		if jrr != nil {
+			// Enforce policy.EmptyState() symmetrically with EvmJsonRpcCache.Get:
+			// a non-present cached value (null / []) under CacheEmptyBehaviorIgnore
+			// is a miss for this policy rather than a cached hit.
+			if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
+				continue
+			}
 			telemetry.MetricCacheGetSuccessHitTotal.WithLabelValues(
 				c.projectId, req.NetworkLabel(), rpcReq.Method,
 				connector.Id(), policy.String(), ttlLabel,
@@ -336,7 +342,7 @@ func (c *SvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 	}
 
 	finality := req.Finality(ctx)
-	isEmpty := resp.IsResultEmptyish()
+	isEmpty := resp.ResultPresence(ctx) != common.ResultPresent
 	policies, err := c.findSetPolicies(req.NetworkId(), rpcReq.Method, rpcReq.Params, finality, isEmpty)
 	if err != nil {
 		return err

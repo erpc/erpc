@@ -384,13 +384,11 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 				}
 				return
 			}
-			// An emptyish result under EmptyState=Ignore is a miss for THIS
-			// policy — report as miss and let peer connectors keep racing.
-			// Without this, the first emptyish result would win the fan-out,
-			// cancel peers, and only THEN get reclassified as a miss by the
-			// post-fan-out emptyish handling — losing the chance for a peer
-			// with non-empty data or Allow policy to serve a real hit.
-			if jrr.IsResultEmptyish() && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
+			// A non-present result (ResultAbsent / ResultEmptySet) under EmptyState=Ignore
+			// is a miss for THIS policy — report as miss and let peer connectors keep racing.
+			// Valid scalar zeros ("0x0", "0x", 0) classify as ResultPresent and are served
+			// normally under EmptyState=Ignore.
+			if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
 				policySpan.SetAttributes(attribute.String("cache.get_outcome", "empty_ignored"))
 				select {
 				case results <- fanResult{policy: policy, connector: connector, missReason: "empty_result"}:
@@ -578,7 +576,7 @@ drain:
 		return nil, nil
 	}
 
-	if jrr.IsResultEmptyish() {
+	if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent {
 		switch policy.EmptyState() {
 		case common.CacheEmptyBehaviorIgnore:
 			// Treat as cache miss - return nil to indicate no cached data
@@ -707,11 +705,13 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 	}
 
 	finState := resp.Finality(ctx)
-	isEmptyish := resp.IsResultEmptyish()
+	presence := resp.ResultPresence(ctx)
+	isEmptyish := presence != common.ResultPresent
 	policies, err := c.findSetPolicies(ntwId, rpcReq.Method, rpcReq.Params, cacheFinalities(ctx, req, finState, false), isEmptyish)
 	span.SetAttributes(
 		attribute.String("block.finality", finState.String()),
 		attribute.Int("cache.policies_matched", len(policies)),
+		attribute.String("response.presence", presence.String()),
 		attribute.Bool("response.emptyish", isEmptyish),
 	)
 	if common.IsTracingDetailed() {
@@ -1323,8 +1323,10 @@ func shouldCacheResponse(
 		}
 	}
 	result := rpcResp.GetResultBytes()
-	// Check if we should cache empty results
-	isEmpty := resp == nil || rpcResp == nil || result == nil || resp.IsObjectNull() || resp.IsResultEmptyish()
+	// Check if we should cache empty (ResultEmptySet / ResultAbsent) results.
+	// Valid scalar zeros ("0x0", "0x", 0) classify as ResultPresent and are
+	// cached normally even under CacheEmptyBehaviorIgnore.
+	isEmpty := resp == nil || rpcResp == nil || result == nil || resp.IsObjectNull() || resp.ResultPresence(ctx) != common.ResultPresent
 	// Never cache an empty result for a block above Firm, or one the
 	// refusal rule calls final: the block will exist on every upstream
 	// later, so a cached null would be served as a wrong answer until the
