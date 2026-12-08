@@ -1459,10 +1459,12 @@ type EvmUpstreamConfig struct {
 	// FallbackStatePollerDebounce when set, else 0.7s (the 1s cold block
 	// time × dynamicBlockTimeDebounceMultiplier).
 	StatePollerDebounce Duration `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
-	// FinalizedPollerDebounce sets the minimum spacing between finalized block
-	// polls for this upstream, overriding both the periodic poller debounce and
-	// demand-driven finalized refreshes. When 0 (default), finalized polls use
-	// the regular debounce (widened by finalizedDebounceDepthMultiplier when set).
+	// FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
+	// block polls for this upstream across both periodic polls and demand-driven
+	// finalized refreshes. A longer statePollerDebounce, depth-derived finalized
+	// debounce, backoff, or caller maxAge still wins. When 0 (default), finalized
+	// polls use only the regular debounce (widened by finalizedDebounceDepthMultiplier
+	// when set).
 	FinalizedPollerDebounce            Duration                    `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
 	BlockAvailability                  *EvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
 	GetLogsAutoSplittingRangeThreshold int64                       `yaml:"getLogsAutoSplittingRangeThreshold,omitempty" json:"getLogsAutoSplittingRangeThreshold"`

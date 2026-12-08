@@ -485,7 +485,7 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
 		"finalizedPollerDebounce credits upstream within its debounce window")
 
-	// At t=6m (past 5m FinalizedPollerDebounce), fast peers advance to 1100.
+	// At t=6m (past 5m FinalizedPollerDebounce + 10s tick boundary), fast peers advance to 1100.
 	// Credit freezes at the last in-window grant (+50), so the 50 new blocks count as lag.
 	elapsed = 6 * time.Minute
 	tracker.SetFinalizedBlockNumber(upsFastA, 1100)
@@ -493,6 +493,41 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 	assert.Equal(t, int64(50),
 		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
 		"once past finalizedPollerDebounce, missing reports count as finalization lag")
+
+	// Non-multiple debounce/interval (30s interval, 45s debounce): the +30s tick skips,
+	// so the next eligible periodic poll is at +60s. Credit must hold at +50s and expire by +65s.
+	t.Run("non-multiple debounce credits through next eligible poll tick", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("tick-a")
+		b := common.NewFakeUpstream("tick-b")
+		slow := common.NewFakeUpstream("tick-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			FinalizedPollerDebounce: common.Duration(45 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		dt = 50 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 between debounce expiry (45s) and next eligible periodic tick (60s)")
+
+		dt = 65 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past the +60s tick boundary, missing reports count as finalization lag")
+	})
 }
 
 // TestWildcardLagMirroredForPeerUpstreams is the regression test for the

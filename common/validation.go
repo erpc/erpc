@@ -844,6 +844,9 @@ func (p *ProjectConfig) Validate(c *Config) error {
 				return fmt.Errorf("project.*.upstreamDefaults: failsafe.matchCommitment is only supported for network-level failsafe")
 			}
 		}
+		if p.UpstreamDefaults.Evm != nil && p.UpstreamDefaults.Evm.FinalizedPollerDebounce.Duration() < 0 {
+			return fmt.Errorf("project.*.upstreamDefaults.evm.finalizedPollerDebounce must be greater than or equal to 0")
+		}
 	}
 	if p.NetworkDefaults != nil {
 		if err := p.NetworkDefaults.Validate(); err != nil {

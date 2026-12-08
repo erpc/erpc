@@ -2146,7 +2146,7 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 		})
 	}
 	at := func(s int32) func() bool { return func() bool { return stage.Load() == s } }
-	for _, id := range []string{"fin-a", "fin-b", "fin-slow"} {
+	for _, id := range []string{"fin-0-slow", "fin-a", "fin-b"} {
 		finalizedMock(id, at(1), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`)
 		finalizedMock(id, at(0), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`)
 	}
@@ -2161,13 +2161,16 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 	}
 
 	network, ups := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
-		{id: "fin-slow", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
+		{id: "fin-0-slow", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
 		{id: "fin-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
 		{id: "fin-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
 	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
 
-	// Seed all three voters at 9998 (fin-slow's report is now fresh for 30s).
+	// Seed fin-0-slow first so its FinalizedReportAt is oldest (first in byAge)
+	// AND its id sorts first alphabetically (first in stepRound while RTTs are
+	// unmeasured). Both regular refresh and step rounds must inspect and pass over it.
 	setServedTipFinalized(t, ups[0], 9_998)
+	time.Sleep(15 * time.Millisecond)
 	setServedTipFinalized(t, ups[1], 9_998)
 	setServedTipFinalized(t, ups[2], 9_998)
 	time.Sleep(15 * time.Millisecond)
@@ -2185,8 +2188,8 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 		"un-debounced voters advance Finalized to 9999")
 	time.Sleep(50 * time.Millisecond)
 	now := finalizedPolls()
-	assert.Equal(t, before["fin-slow"], now["fin-slow"],
-		"debounced voter is not polled within finalizedPollerDebounce (polls %v → %v)", before, now)
+	assert.Equal(t, before["fin-0-slow"], now["fin-0-slow"],
+		"debounced voter is not polled within finalizedPollerDebounce even when first in byAge and stepRound (polls %v → %v)", before, now)
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
-		"un-debounced voters carry the finalized refresh (polls %v → %v)", before, now)
+		"un-debounced voters carry the finalized refresh after passing over fin-0-slow (polls %v → %v)", before, now)
 }

@@ -311,6 +311,22 @@ func TestCovValidation_EvmUpstream(t *testing.T) {
 		e.ChainId = 0
 		require.NoError(t, e.Validate(&UpstreamConfig{Endpoint: "alchemy://key"}))
 	})
+	t.Run("negative finalizedPollerDebounce rejected in project upstreamDefaults", func(t *testing.T) {
+		p := &ProjectConfig{
+			Id: "p1",
+			UpstreamDefaults: &UpstreamConfig{
+				Evm: &EvmUpstreamConfig{FinalizedPollerDebounce: Duration(-time.Second)},
+			},
+			Providers: []*ProviderConfig{{
+				Id:                 "prov",
+				Vendor:             "alchemy",
+				UpstreamIdTemplate: "<PROVIDER>-<NETWORK>",
+				Settings:           VendorSettings{"apiKey": "k"},
+			}},
+		}
+		err := p.Validate(&Config{})
+		require.ErrorContains(t, err, "project.*.upstreamDefaults.evm.finalizedPollerDebounce must be greater than or equal to 0")
+	})
 }
 
 func TestCovValidation_EvmAvailabilityBound(t *testing.T) {
