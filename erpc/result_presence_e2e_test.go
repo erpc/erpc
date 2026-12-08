@@ -1585,6 +1585,13 @@ func (f *fakeEvmFinalityNetwork) Architecture() common.NetworkArchitecture {
 	return common.ArchitectureEvm
 }
 
+func (f *fakeEvmFinalityNetwork) Config() *common.NetworkConfig {
+	return &common.NetworkConfig{Architecture: common.ArchitectureEvm}
+}
+
+func (f *fakeEvmFinalityNetwork) ProjectId() string { return "test-prj" }
+func (f *fakeEvmFinalityNetwork) Label() string     { return "evm:123" }
+
 func (f *fakeEvmFinalityNetwork) GetFinality(context.Context, *common.NormalizedRequest, *common.NormalizedResponse) common.DataFinalityState {
 	return f.finality
 }
@@ -2052,4 +2059,285 @@ func TestResultPresence_ShadowClassifiesIntegrityFallbackResponse(t *testing.T) 
 		"served integrity fallback response must report primary_presence=present -> shadow_presence=present")
 	assert.Equal(t, 0.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transError)-beforeError,
 		"served integrity fallback response must NOT report primary_presence=error")
+}
+
+// TestResultPresence_SvmGetSignaturesForAddressEmptySweepsUnknownCursor verifies
+// that getSignaturesForAddress returning [] from a provider that does not hold
+// the `before` cursor does NOT short-circuit when peers have equal or unknown
+// ledger floors: the sweep continues to the next peer and returns its page.
+func TestResultPresence_SvmGetSignaturesForAddressEmptySweepsUnknownCursor(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePollerWithFirstAvailable("sol1.localhost", 1000, 1000, 1000, 100)
+	util.SetupMocksForSvmStatePollerWithFirstAvailable("sol2.localhost", 1000, 1000, 1000, 100)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var sol1Calls, sol2Calls atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "getSignaturesForAddress") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "getSignaturesForAddress") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  []map[string]interface{}{{"signature": "sigA", "slot": 950}},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "svm_sigs_unknown_cursor",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol2", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("svm_sigs_unknown_cursor")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("sol1", "sol2")
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getSignaturesForAddress","params":["addr",{"before":"cursor1","limit":5}]}`))
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.Equal(t, int32(1), sol1Calls.Load(), "sol1 must be tried first and return []")
+	assert.Equal(t, int32(1), sol2Calls.Load(), "sol2 must be queried when sol1 returns [] with equal ledger floor")
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(jrr.GetResultBytes()), "sigA")
+}
+
+// TestResultPresence_TerminalRetryExhaustionKeepsHigherRankedEmptyArray verifies
+// that on ordinary retry exhaustion (no error or timeout), when round 1 returns
+// [] (ResultEmptySet) and the final round returns null (ResultAbsent), runRetry
+// returns the higher-ranked [] response rather than downgrading to null.
+func TestResultPresence_TerminalRetryExhaustionKeepsHigherRankedEmptyArray(t *testing.T) {
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            2,
+				EmptyResultMaxAttempts: 2,
+				EmptyResultDelay:       common.Duration(5 * time.Millisecond),
+			},
+		},
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x10"]}`))
+	req.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateUnfinalized})
+	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+
+	var attempt atomic.Int32
+	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+		n := attempt.Add(1)
+		if n == 1 {
+			r1 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+			req.SetLastValidResponse(rctx, r1)
+			return r1, nil
+		}
+		r2 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
+		req.SetLastValidResponse(rctx, r2)
+		return r2, nil
+	}, &common.SlotPace{})
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, int32(2), attempt.Load(), "both retry rounds must run")
+	assert.False(t, resp.IsObjectNull(context.Background()), "kept [] response must remain un-released")
+	assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(context.Background()),
+		"terminal retry exhaustion must preserve higher-ranked [] over final-round null")
+	resp.Release()
+}
+
+// TestResultPresence_ShadowErrorMirroringPreservesPrimaryPinBlockTag verifies
+// that when a primary latest-state read (eth_call) pinned via PinLatestTag
+// fails with a non-client error, shadow error mirroring preserves the primary
+// block height pin instead of sending an unpinned "latest" tag.
+func TestResultPresence_ShadowErrorMirroringPreservesPrimaryPinBlockTag(t *testing.T) {
+	const head = "0x11118888"
+	const shadowId = "shadow-err-pin"
+	f := newShadowCmpFixture(t, "shadow_err_pin", func(primary *common.UpstreamConfig, network *common.NetworkConfig) {
+		primary.Evm.PinLatestTag = util.BoolPtr(true)
+	}, &common.UpstreamConfig{
+		Id:       shadowId,
+		Endpoint: "http://rpc2.localhost",
+		Shadow:   &common.ShadowUpstreamConfig{PinBlockTag: true},
+	})
+	for _, u := range f.prj.upstreamsRegistry.GetNetworkUpstreams(f.ctx, util.EvmNetworkId(123)) {
+		shadowCmpWaitHead(t, u, 0x11118888)
+		voteHead(t, f.network, u, 0x11118888)
+	}
+
+	var primaryBody atomic.Value
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			if strings.Contains(body, `"method":"eth_call"`) {
+				primaryBody.Store(body)
+				return true
+			}
+			return false
+		}).
+		Reply(500).
+		BodyString("primary backend failure")
+	shadowHits := shadowCmpMock("rpc2.localhost", "eth_call", `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
+
+	before := shadowCmpOutcomes(shadowId, "eth_call")
+	transErrToPresent := map[string]string{
+		"upstream":         shadowId,
+		"category":         "eth_call",
+		"primary_presence": "error",
+		"shadow_presence":  "present",
+	}
+	beforeTrans := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x97ce1c51"},"latest"]}`))
+	_, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), req)
+	require.Error(t, err)
+
+	shadowCmpAwait(t, shadowId, "eth_call", before, shadowCmpOutcome{mismatch: 1})
+	pBody, _ := primaryBody.Load().(string)
+	require.NotEmpty(t, pBody)
+	assert.Equal(t, head, shadowCmpBlockTag(t, pBody), "primary must have been pinned to head")
+	assert.Equal(t, head, shadowCmpBlockTag(t, shadowHits.last()), "shadow error mirror must preserve primary's pinned height instead of sending latest")
+	assert.Equal(t, 1.0, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, transErrToPresent)-beforeTrans)
+}
+
+// TestResultPresence_SvmRootedNullAnd32014RecoversOnRetry verifies that on a
+// proven-rooted Solana getBlock where one peer returns JSON-RPC null and
+// another returns -32014 (BlockStatusNotAvailableYet), the sweep exposes the
+// in-progress indexing verdict to retry policy and recovers the block on the
+// next attempt.
+func TestResultPresence_SvmRootedNullAnd32014RecoversOnRetry(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 1000)
+	util.SetupMocksForSvmStatePoller("sol2.localhost", 1000, 1000)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var sol1Calls, sol2Calls atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"getBlock"`) }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol1Calls.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": nil})
+
+	gock.New("http://sol2.localhost").
+		Post("").
+		Times(1).
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"getBlock"`) }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error":   map[string]interface{}{"code": -32014, "message": "Block status not available yet"},
+		})
+
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"getBlock"`) }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { sol2Calls.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]interface{}{"blockhash": "hash900", "parentSlot": 899},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "svm_rooted_null_32014",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+			Failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "*",
+				Retry: &common.RetryPolicyConfig{
+					MaxAttempts:            3,
+					EmptyResultMaxAttempts: 3,
+					EmptyResultDelay:       common.Duration(10 * time.Millisecond),
+				},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol2", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("svm_rooted_null_32014")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("sol1", "sol2")
+
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+		require.Eventually(t, func() bool {
+			return u.SvmStatePoller().FinalizedSlot() >= 1000
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[900,{"commitment":"finalized"}]}`))
+	resp, err := nw.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+
+	assert.GreaterOrEqual(t, sol1Calls.Load(), int32(1))
+	assert.GreaterOrEqual(t, sol2Calls.Load(), int32(2), "sol2 must be retried after -32014 even though sol1 returned null")
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(jrr.GetResultBytes()), "hash900")
 }

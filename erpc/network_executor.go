@@ -178,9 +178,9 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 //     rangeHeld; eth_getLogs is guarded by logsGate), for block collections when
 //     the pinned header proves the block empty (HasVerifiedEmptyBlock, including
 //     opaque chains opted in via integrity.trustUnverifiedEmptyBlockHeaders), or
-//     when explicitly listed in retry.emptyResultAccept. Solana slot-range
-//     queries (getBlocks / getBlocksWithLimit) are NOT auto-accepted because
-//     Agave silently caps finalized ranges at the node's own root.
+//     when explicitly listed in retry.emptyResultAccept. Solana ledger-history
+//     range queries (getBlocks, getBlocksWithLimit, getSignaturesForAddress) are
+//     NOT auto-accepted because lagging or shallower nodes can answer "[]".
 //   - ResultAbsent ("null" / empty body / "{}" on point-object lookups): accepted
 //     only when explicitly listed in retry.emptyResultAccept.
 func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp *common.NormalizedResponse) bool {
@@ -195,10 +195,10 @@ func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp
 			return true
 		}
 		if common.IsRangeQueryMethod(method) {
-			// Solana getBlocks / getBlocksWithLimit silently cap at the node's
-			// own root under finalized commitment, so a lagging node returns
-			// "[]" for slots ahead of its root; sweep unless explicitly opted in.
-			return !svm.IsSlotRangeMethod(method)
+			// Solana getBlocks / getBlocksWithLimit / getSignaturesForAddress can
+			// answer "[]" from a node behind the range or missing a `before`
+			// cursor; sweep unless explicitly opted in via emptyResultAccept.
+			return !svm.IsLedgerRangeMethod(method)
 		}
 		if common.IsEmptyBlockProvableMethod(method) {
 			return common.HasVerifiedEmptyBlock(resp.Request())
@@ -374,6 +374,9 @@ func (e *networkExecutor) runRetry(
 				}
 				return nil, common.NewErrFailsafeRetryExceeded(common.ScopeNetwork, surfaceErr, &startTime)
 			}
+			if err == nil && resp != nil && bestResp != nil {
+				return pickHigherRankedResponse(ctx, req, bestResp, resp, true), nil
+			}
 			return resp, err
 		}
 		// Emit retry-reason metric (operators see WHY a retry fired).
@@ -398,7 +401,7 @@ func (e *networkExecutor) runRetry(
 			firstInformativeErr = err
 		}
 		if resp != nil {
-			bestResp = pickHigherRankedResponse(ctx, req, bestResp, resp)
+			bestResp = pickHigherRankedResponse(ctx, req, bestResp, resp, true)
 		}
 
 		d := e.computeDelay(ctx, req, resp, err, attempt)
@@ -485,10 +488,12 @@ func blockSkipsAllFinal(err error) bool {
 }
 
 // pickHigherRankedResponse selects the richer response by ResultPresence.Rank
-// (Present > EmptySet > Absent), keeping prev on equal rank (matching
-// NormalizedRequest.SetLastValidResponse) and safely releasing whichever
-// response is discarded when it is not borrowed by req.LastValidResponse.
-func pickHigherRankedResponse(ctx context.Context, req *common.NormalizedRequest, prev, next *common.NormalizedResponse) *common.NormalizedResponse {
+// (Present > EmptySet > Absent) and safely releases whichever response is
+// discarded when it is not borrowed by req.LastValidResponse. When replaceOnTie
+// is true (across retry rounds), a newer equal-rank response replaces prev so
+// refreshed responses (e.g. RetryPending) stay current; when false (within a
+// single sweep), prev is kept on tie to match NormalizedRequest.SetLastValidResponse.
+func pickHigherRankedResponse(ctx context.Context, req *common.NormalizedRequest, prev, next *common.NormalizedResponse, replaceOnTie bool) *common.NormalizedResponse {
 	if next == nil || next.IsObjectNull(ctx) {
 		return prev
 	}
@@ -498,7 +503,9 @@ func pickHigherRankedResponse(ctx context.Context, req *common.NormalizedRequest
 	if prev == next {
 		return prev
 	}
-	if next.ResultPresence(ctx).Rank() > prev.ResultPresence(ctx).Rank() {
+	nextRank := next.ResultPresence(ctx).Rank()
+	prevRank := prev.ResultPresence(ctx).Rank()
+	if nextRank > prevRank || (replaceOnTie && nextRank == prevRank) {
 		if req == nil || req.LastValidResponse() != prev {
 			prev.Release()
 		}

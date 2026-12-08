@@ -3678,10 +3678,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						// answer stays the result, never a missing-data
 						// error made up from it.
 						if r != nil && !r.IsObjectNull() {
-							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
+							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r, false)
 						} else {
 							lastErr = err
-							if isRetryableNonMissingPeerErr(err) {
+							if isRetryableNonMissingPeerErr(err) || (n.cfg.Architecture == common.ArchitectureSvm && svm.IsBlockStatusNotAvailableYet(err)) {
 								hasRetryablePeerErr.Store(true)
 							}
 							common.SetTraceSpanError(loopSpan, err)
@@ -3722,7 +3722,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							verr = e
 						}
 						effectiveReq.MarkUpstreamCompleted(c, v, vr, verr)
-						if verr != nil && isRetryableNonMissingPeerErr(verr) {
+						if verr != nil && (isRetryableNonMissingPeerErr(verr) || (n.cfg.Architecture == common.ArchitectureSvm && svm.IsBlockStatusNotAvailableYet(verr))) {
 							hasRetryablePeerErr.Store(true)
 						}
 						if vr != nil {
@@ -3750,7 +3750,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits
 							// on any that failed or a sibling in flight.
-							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
+							bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r, false)
 							loopSpan.SetStatus(codes.Ok, "")
 							loopSpan.End()
 							break
@@ -3792,12 +3792,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				// and continue to next upstream.
 				if err != nil {
 					lastErr = err
-					if isRetryableNonMissingPeerErr(err) {
+					if isRetryableNonMissingPeerErr(err) || (n.cfg.Architecture == common.ArchitectureSvm && svm.IsBlockStatusNotAvailableYet(err)) {
 						hasRetryablePeerErr.Store(true)
 					}
 					common.SetTraceSpanError(loopSpan, err)
 				} else if r != nil {
-					bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r)
+					bestResp = pickHigherRankedResponse(loopCtx, effectiveReq, bestResp, r, false)
 					loopSpan.SetStatus(codes.Ok, "")
 					if !failsafeExecutor.acceptsResult(loopCtx, method, r) && n.cfg.Failover.Enabled() && emptyIsMiss(loopCtx) {
 						lastErr = common.NewErrEndpointMissingData(
@@ -3895,14 +3895,18 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		}
 
 		// All upstreams tried. Return the best result for the retry/hedge
-		// wrapper to evaluate — unless this non-consensus sweep collected only
-		// an unaccepted non-present response (e.g. null or unproven []) alongside
-		// a retryable peer failure (e.g. 503, timeout). In that case, return the
-		// aggregated ErrUpstreamsExhausted so retry/hedge policy retries the
-		// failed peer (even on finalized reads or when RetryEmpty is false);
-		// bestResp stays preserved in effectiveReq.LastValidResponse() as the
-		// fallback if retries still exhaust.
-		if bestResp != nil && (failsafeExecutor.HasConsensus() || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
+		// wrapper to evaluate — unless RetryEmpty is enabled and this
+		// non-consensus sweep collected only an unaccepted non-present response
+		// (e.g. null or unproven []) alongside a retryable peer failure (e.g.
+		// 503, timeout). In that case, return the aggregated ErrUpstreamsExhausted
+		// so retry/hedge policy retries the failed peer (even on finalized
+		// reads); bestResp stays preserved in effectiveReq.LastValidResponse()
+		// as the fallback if retries still exhaust.
+		retryEmptyDisabled := false
+		if rd := effectiveReq.Directives(); rd != nil && !rd.RetryEmpty {
+			retryEmptyDisabled = true
+		}
+		if bestResp != nil && (failsafeExecutor.HasConsensus() || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()

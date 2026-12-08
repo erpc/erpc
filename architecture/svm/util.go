@@ -47,11 +47,15 @@ func IsSingleDispatchWriteMethod(method string) bool {
 	return strings.EqualFold(method, "requestAirdrop")
 }
 
-// IsSlotRangeMethod reports whether method is a Solana slot-range listing query
-// (getBlocks / getBlocksWithLimit) whose empty array ("[]") cannot be assumed
-// authoritative without tip/root coverage evidence: Agave silently caps
-// finalized ranges at the node's own root, so a lagging node returns "[]" for
-// slots ahead of its root even when a caught-up peer has blocks in that range.
-func IsSlotRangeMethod(method string) bool {
-	return strings.EqualFold(method, "getBlocks") || strings.EqualFold(method, "getBlocksWithLimit")
+// IsLedgerRangeMethod reports whether method is a Solana ledger-history range
+// query (getBlocks, getBlocksWithLimit, getSignaturesForAddress) whose empty
+// array ("[]") cannot be assumed authoritative without coverage evidence:
+// Agave silently caps finalized getBlocks/getBlocksWithLimit at the node's own
+// root, and older Agave nodes answer "[]" for an unknown `before` cursor on
+// getSignaturesForAddress. Sweeping across peers lets a caught-up or deeper
+// peer answer unless explicitly opted in via retry.emptyResultAccept.
+func IsLedgerRangeMethod(method string) bool {
+	return strings.EqualFold(method, "getBlocks") ||
+		strings.EqualFold(method, "getBlocksWithLimit") ||
+		strings.EqualFold(method, "getSignaturesForAddress")
 }

@@ -113,6 +113,26 @@ func (p *PreparedProject) executeShadowRequests(
 		if !ok || pinHeight <= 0 {
 			pinHeight = evm.LatestSentAs(ctx, origReq, resp.Upstream())
 		}
+	} else if network.Architecture() == common.ArchitectureEvm {
+		// Preserve the primary's block pin on error mirroring: first prefer an
+		// explicit latest-tag translation, then the request's pinned EvmHead
+		// (used by WithWireParams PinLatestTag dispatches whose parsed params
+		// kept "latest"), else the last attempted upstream's polled head.
+		if evm.RequestBlockTag(ctx, origReq) == "latest" {
+			if n := evm.TagBlockNumber(ctx, origReq); n > 0 {
+				pinHeight = n
+			} else if h := origReq.EvmHead(); h != nil && h.Latest > 0 {
+				pinHeight = h.Latest
+			}
+		}
+		if pinHeight <= 0 {
+			pinHeight = evm.LatestSentAs(ctx, origReq, origReq.LastUpstream())
+		}
+		if pinHeight <= 0 {
+			if h := origReq.EvmHead(); h != nil && h.Latest > 0 {
+				pinHeight = h.Latest
+			}
+		}
 	}
 	finalityLabel := primaryFinality.String()
 
@@ -172,8 +192,17 @@ func (p *PreparedProject) executeShadowRequests(
 			// wall-clock-later and would evaluate the tag at a different head,
 			// so any read of volatile state diverges by construction and
 			// reports a mismatch that says nothing about correctness.
-			if shadowCfg := ups.Config().Shadow; shadowCfg != nil && shadowCfg.PinBlockTag && pinHeight > 0 {
-				mirrored.Params, _ = evm.PinLatestParams(mirrored.Method, mirrored.Params, pinHeight)
+			if shadowCfg := ups.Config().Shadow; shadowCfg != nil && shadowCfg.PinBlockTag {
+				if pinHeight > 0 {
+					mirrored.Params, _ = evm.PinLatestParams(mirrored.Method, mirrored.Params, pinHeight)
+				} else if resp == nil && network.Architecture() == common.ArchitectureEvm {
+					// On a primary error, never compare an unpinned "latest" shadow
+					// call when the shadow requires block-tag pinning and the primary
+					// evaluation height is unknown.
+					if _, wouldPin := evm.PinLatestParams(mirrored.Method, mirrored.Params, 1); wouldPin {
+						return
+					}
+				}
 			}
 
 			shadowReq := common.NewNormalizedRequestFromJsonRpcRequest(mirrored)
