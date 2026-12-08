@@ -1366,6 +1366,7 @@ func (p *PostgreSQLConnectorConfig) SetDefaults(scope connectorScope) error {
 }
 
 func (d *DynamoDBConnectorConfig) SetDefaults(scope connectorScope) error {
+	d.consistentReads = scope == connectorScopeSharedState
 	if d.Table == "" {
 		switch scope {
 		case connectorScopeSharedState:
@@ -2270,6 +2271,9 @@ func (j *JsonRpcUpstreamConfig) SetDefaults() error {
 }
 
 func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *NetworkDefaults) error {
+	if n.PollDemandCooldown <= 0 {
+		n.PollDemandCooldown = Duration(DefaultPollDemandCooldown)
+	}
 	if defaults != nil {
 		if n.RateLimitBudget == "" {
 			n.RateLimitBudget = defaults.RateLimitBudget

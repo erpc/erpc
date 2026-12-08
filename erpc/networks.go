@@ -161,6 +161,67 @@ type Network struct {
 	taps         *indexer.Taps
 	mempool      *mempool.Feed
 	bg           util.Goroutines
+
+	// pollDemand is the network's poll demand on this instance (spec §6.8):
+	// its upstreams' state pollers poll while it has demand.
+	pollDemand *common.PollDemand
+}
+
+// ClientRequested marks a client request on the network (spec §6.8 poll
+// demand). Only client entries call it: Forward also serves internal
+// callers (the state prober, getLogs splits), which would keep a network
+// awake forever.
+func (n *Network) ClientRequested() {
+	if n.pollDemand != nil {
+		n.pollDemand.Request()
+	}
+	evm.ClientRequested(n)
+}
+
+// PollDemandActive reports whether the network's upstreams poll on this
+// instance (spec §6.8 poll demand).
+func (n *Network) PollDemandActive() bool {
+	return n.pollDemand == nil || n.pollDemand.Active()
+}
+
+// pollWoke runs at each wake of the network's pollers; spell: it ended a
+// quiet spell.
+func (n *Network) pollWoke(spell bool) {
+	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(1)
+	if !spell {
+		return
+	}
+	if n.metricsTracker != nil {
+		n.metricsTracker.ResumeHeads(n.networkId)
+	}
+	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
+		evm.Woke(n)
+	}
+}
+
+// pollQuiet runs when a quiet spell begins: the gauges a poll moves stop,
+// and the lags read 0 until the wake (spec §17 erpc_network_poll_demand).
+func (n *Network) pollQuiet() {
+	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(0)
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	if n.chainTracker != nil {
+		n.chainTracker.Quieted()
+	}
+	zero := func(l *servedTipLane) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.gauges != nil {
+			l.gauges.latest.lag.Set(0)
+			l.gauges.finalized.lag.Set(0)
+		}
+	}
+	zero(&n.servedTipAll)
+	n.servedTipLanes.Range(func(_, l any) bool {
+		zero(l.(*servedTipLane))
+		return true
+	})
 }
 
 // wait waits, once the app ctx ended, until no goroutine of the network's
@@ -2957,6 +3018,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	if n.cfg.Architecture == common.ArchitectureEvm {
 		n.requestHead(ctx, req)
 		namedBlock = n.routingBlockNumber(ctx, req)
+	} else if n.pollDemand != nil {
+		// A request sent before the wake's first fresh answer waits for it
+		// (spec §6.8 quiet spell).
+		n.pollDemand.WaitFresh(ctx, health.FreshnessWindow(svm.DefaultPollInterval))
 	}
 	if err := n.prepareRequest(ctx, req); err != nil {
 		common.SetTraceSpanError(forwardSpan, err)

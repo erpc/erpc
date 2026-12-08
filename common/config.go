@@ -566,6 +566,17 @@ type DynamoDBConnectorConfig struct {
 	MaxRetries        int            `yaml:"maxRetries,omitempty" json:"maxRetries"`
 	StatePollInterval Duration       `yaml:"statePollInterval,omitempty" json:"statePollInterval" tstype:"Duration"`
 	LockRetryInterval Duration       `yaml:"lockRetryInterval,omitempty" json:"lockRetryInterval" tstype:"Duration"`
+
+	// consistentReads is set by SetDefaults from the connector's scope.
+	consistentReads bool
+}
+
+// ConsistentReads reports whether a read sees every write made before it.
+// Shared state needs it: an instance that takes a lock then reads must see
+// what the lock's last holder wrote. DynamoDB reads are eventually
+// consistent by default, and a consistent read costs twice as much.
+func (d *DynamoDBConnectorConfig) ConsistentReads() bool {
+	return d.consistentReads
 }
 
 type PostgreSQLConnectorConfig struct {
@@ -2750,6 +2761,10 @@ type NetworkConfig struct {
 	// Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
 	// eRPC itself sends to an upstream.
 	MaxClientBatchSize *int `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
+	// PollDemandCooldown is how long the network's upstreams keep their state
+	// polls after its last client request on this instance (spec §6.8 poll
+	// demand).
+	PollDemandCooldown Duration `yaml:"pollDemandCooldown,omitempty" json:"pollDemandCooldown" tstype:"Duration"`
 }
 
 // StaticResponseConfig declares a canned JSON-RPC response for a specific

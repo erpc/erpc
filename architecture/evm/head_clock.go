@@ -869,6 +869,7 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if edge != nil && c.edgeDone {
+		t.woke.Store(0)
 		close(*edge)
 		t.edge.Store(nil)
 		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
@@ -1672,20 +1673,42 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // the idle edge, which fetches heads at once; every tag read of that edge
 // waits for the view to reach the fetched head, at most W or until ctx
 // ends, so none serves a Head older than it; with no pins yet nothing
-// waits, and tags pass through (§7). A head number (number) never waits:
-// it answers from the view at once, as the old image answered from its
-// pollers, and the edge's fetch moves the view for the next read (§7).
+// waits, and tags pass through (§7). A head number (number) answers from
+// the view at once, as the old image answered from its pollers, and the
+// edge's fetch moves the view for the next read (§7), except on the edge
+// a wake opened (Woke): a quiet spell left the view as old as the spell,
+// so a head number waits for the fetch like a tag (§6.8 poll demand). A
+// wake that met a running clock has nothing to wait for, nor one whose
+// view a vote taken after it reached (published). A wake opens the
+// edge whatever the last read: a quiet spell fetched nothing, so a read
+// within readDemand before it is no running clock. Of the reads, only one
+// that saw the wake ends it, so a read that began before the wake never
+// drops it. The read is marked after its edge opens: a read that finds the
+// mark finds the edge too, so it never takes an edge still opening for a
+// running clock and ends the wake before that edge's head comes.
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
-	prev := t.latestReadAt.Swap(now.UnixNano())
+	prev := t.latestReadAt.Load()
+	wokeAt := t.woke.Load()
+	woke := wokeAt != 0
 	edge := t.edge.Load()
-	if edge == nil && (prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
+	opened := false
+	if edge == nil && (woke || prev == 0 || now.Sub(time.Unix(0, prev)) >= t.readDemand()) {
 		if pace, ok := t.demand(); !ok || pace > 0 {
 			ch := make(chan struct{})
-			if t.edge.CompareAndSwap(nil, &ch) {
-				t.mb.put(trackerMsg{kind: msgTick})
-			}
+			opened = t.edge.CompareAndSwap(nil, &ch)
 			edge = t.edge.Load()
+		}
+	}
+	t.latestReadAt.Store(now.UnixNano())
+	if opened {
+		t.mb.put(trackerMsg{kind: msgTick})
+	}
+	if woke {
+		if edge == nil {
+			t.woke.CompareAndSwap(wokeAt, 0)
+		} else {
+			number = false
 		}
 	}
 	if number || edge == nil || t.state.Load().viewHead() == nil {

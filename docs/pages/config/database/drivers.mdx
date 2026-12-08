@@ -120,7 +120,7 @@ Two index constants control lookup paths: `ConnectorMainIndex` (`"idx_main"`) fo
 
 **Key encoding.** The composite storage key is `<partitionKey>:<rangeKey>`. For EVM cache entries the partition key typically starts with `evm:` (e.g., `evm:1:0x12345678`). Reverse index entries for memory and Redis use the key format `rvi#<wildcardPartitionKey>#<rangeKey>` where `wildcardPartitionKey` is `{networkId}:{suffix}:*` (`evm:1:*`, or `evm:1:systx:*` when `cacheKeySuffix` is set), supplied by the cache layer rather than inferred from the concrete partition key. PostgreSQL and DynamoDB store a dedicated reverse-index row or GSI entry instead.
 
-**Distributed counter payload.** `WatchCounterInt64` and `PublishCounterInt64` exchange a JSON-serialized `CounterInt64State` struct: `{"v": 42, "t": 1718000000000, "b": "pod-name"}` where `v` is the counter value, `t` is unix milliseconds (`t ≤ 0` means uninitialized), and `b` is the best-effort reporter identity (hostname/pod). — [data/connector.go:L34-L38](https://github.com/erpc/erpc/blob/main/data/connector.go#L34-L38)
+**Distributed counter payload.** `WatchCounterInt64` and `PublishCounterInt64` exchange a JSON-serialized `CounterInt64State` struct: `{"v": 42, "t": 1718000000000, "b": "pod-name", "a": 1718000000000}` where `v` is the counter value, `t` is unix milliseconds (`t ≤ 0` means uninitialized), `b` is the best-effort reporter identity (hostname/pod), `a` is the writer's report time in unix milliseconds, and `r: true` marks a rollback write. — [data/connector.go:L75-L88](https://github.com/erpc/erpc/blob/main/data/connector.go#L75-L88)
 
 **Memory connector (ristretto).** The memory connector uses [dgraph-io/ristretto v2](https://github.com/dgraph-io/ristretto) as an in-process LRU with cost-based eviction. Ristretto is initialized with `NumCounters = 3 × maxItems`, `MaxCost = maxTotalSizeBytes`, and `BufferItems = 64`. Each entry costs `len(value) + 256` bytes against `maxTotalSize`. TTL is enforced by ristretto internally — no background cleanup goroutine. Reverse index entries are stored without TTL; after the main entry expires the stale pointer resolves to a miss. `List` is not implemented; ristretto has no iteration API. `Lock` uses a `sync.Map` of `*sync.Mutex` with `TryLock` plus a backoff loop (starts at 2ms, increments by 1ms per attempt, caps at 20ms). `WatchCounterInt64` and `PublishCounterInt64` are no-ops.
 
@@ -651,7 +651,7 @@ The RDS `db-XXXXXXXXXXXXXXXX` resource ID is the instance's resource ID (RDS con
 
 5. **DynamoDB `lockRetryInterval` has no default.** Zero duration → retry loop spins as fast as the DynamoDB API under contention. Set `dynamodb.lockRetryInterval: 100ms` in production. Contrast: Redis defaults to `500ms`. [`data/dynamodb.go:L660-L688`](https://github.com/erpc/erpc/blob/main/data/dynamodb.go#L660-L688)
 
-6. **PostgreSQL advisory lock is non-blocking.** `pg_try_advisory_xact_lock` returns immediately with `false` if locked. No built-in retry loop — callers must implement their own. [`data/postgresql.go:L558-L573`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L558-L573)
+6. **PostgreSQL advisory lock is non-blocking.** `pg_try_advisory_xact_lock` returns immediately with `false` if locked. No built-in retry loop — callers must implement their own. A held lock keeps its transaction's pool connection until `Unlock`; shared state reads and writes the record the lock guards in that transaction, so a pool of one connection runs it, and the write shows to other instances at `Unlock`. [`data/postgresql.go:L695-L810`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L695-L810)
 
 7. **PostgreSQL timeouts cannot be set via connection URI.** Unlike Redis, `initTimeout`, `getTimeout`, and `setTimeout` are always Go context deadlines. Setting `connect_timeout=5` in the DSN does NOT populate `initTimeout`. Configure all three explicitly in YAML. [`data/postgresql.go:L130-L134`](https://github.com/erpc/erpc/blob/main/data/postgresql.go#L130-L134)
 
@@ -735,6 +735,7 @@ The RDS `db-XXXXXXXXXXXXXXXX` resource ID is the instance's resource ID (RDS con
 | `PostgreSQLConnector.Lock` | PostgreSQL | |
 | `PostgreSQLConnector.Unlock` | PostgreSQL | |
 | `PostgreSQLConnector.PublishCounterInt64` | PostgreSQL | |
+| `PostgreSQLLock.Get` / `PostgreSQLLock.Set` | PostgreSQL | Shared-state I/O in a held lock's transaction |
 | `PostgreSQLConnector.getCurrentValue` | PostgreSQL | Detail span |
 | `PostgreSQLConnector.getWithWildcard` | PostgreSQL | Detail span |
 | `ConnectorFailsafe.Get` | FailsafeConnector | `connector.id`, `connector.partition_key`, `connector.range_key`, `failsafe.match_method`, `result.bytes` |

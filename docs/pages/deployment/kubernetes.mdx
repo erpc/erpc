@@ -228,7 +228,7 @@ Scraped by Prometheus via PodMonitor at `4001/metrics` every 10s. Key metrics fo
 |---|---|---|
 | `erpc_upstream_request_errors_total` | counter | Every upstream request error (used in `HighErrorRate` alert) |
 | `erpc_upstream_request_duration_seconds_budget` | histogram | Per-upstream request duration (used in `SlowRequests` p95 alert) |
-| `erpc_upstream_request_total` | counter | Every upstream request; drives `HighRequestRate` alert (&gt; 1000 req/s for 5 min) and `LowRequestRate` alert (&lt; 1 req/s for 15 min, warning) |
+| `erpc_upstream_request_total` | counter | Every upstream request; drives `HighRequestRate` alert (&gt; 1000 req/s for 5 min) and `LowRequestRate` alert (&lt; 1 req/s for 15 min on instances whose network has poll demand, warning) |
 | `erpc_upstream_request_self_rate_limited_total` | counter | Upstream self-rate-limiting events |
 | `erpc_network_request_self_rate_limited_total` | counter | Network-level self-rate-limiting events |
 

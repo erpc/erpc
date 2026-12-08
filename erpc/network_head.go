@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
@@ -377,14 +378,26 @@ func (n *Network) startHeads() {
 	})
 }
 
-// watchHeadCounters makes every move of ups's head counters, by a poll, a
-// push or another instance, and every change of its chain-identity cordon,
-// which moves it in or out of the ceiling and the voters, mark its lanes
-// dirty (spec §6.4); a move of its latest counter also wakes its lanes'
-// trackers, whose Firm reads it (§6.5), and a cordon change makes every
-// tracker read its voters again. The registry calls it once per upstream
-// as it joins the network, which is itself a change of the voters.
-func (n *Network) watchHeadCounters(ups *upstream.Upstream) {
+// upstreamJoined binds ups's state poller to the network's poll demand
+// (spec §6.8), a shadow upstream's too: its polls cost as much. For a
+// regular upstream it then makes every move of its head counters, by a
+// poll, a push or another instance, and every change of its chain-identity
+// cordon, which moves it in or out of the ceiling and the voters, mark its
+// lanes dirty (spec §6.4); a move of its latest counter also wakes its
+// lanes' trackers, whose Firm reads it (§6.5), and a cordon change makes
+// every tracker read its voters again. A shadow upstream never votes. The
+// registry calls it once per upstream as it joins the network, which is
+// itself a change of the voters.
+func (n *Network) upstreamJoined(ups *upstream.Upstream) {
+	if p, ok := ups.SvmStatePoller().(*svm.SvmStatePoller); ok && !p.IsObjectNull() {
+		p.BindDemand(n.pollDemand)
+	}
+	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
+		p.BindDemand(n.pollDemand)
+	}
+	if ups.Config().IsShadow() {
+		return
+	}
 	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
 		p.OnLatestBlock(func(int64) {
 			n.headMoved(ups)
@@ -477,9 +490,10 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	// The latest axis's lag is main's: the ballot's Freshest less the
 	// served Head. A lane without read demand stops its clock while the
 	// polls move the ballot, and its next read fetches a fresh head, so
-	// it lags by nothing a client reads.
+	// it lags by nothing a client reads. A quiet spell moves nothing
+	// (spec §6.8 quiet spell).
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.ClockRuns() && n.PollDemandActive() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -627,7 +641,11 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 		if l.gauges == nil {
 			l.gauges = n.bindLaneGauges(l.label)
 		}
-		l.gauges.finalized.observe(tip, pick.Freshest, l.finalized.age())
+		freshest := pick.Freshest
+		if !n.PollDemandActive() {
+			freshest = 0
+		}
+		l.gauges.finalized.observe(tip, freshest, l.finalized.age())
 	}
 	return tip
 }

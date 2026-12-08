@@ -2486,6 +2486,19 @@ func (t *Tracker) SetLatestBlockNumber(upstream common.Upstream, blockNumber int
 	t.setLatestBlockNumber(upstream, blockNumber, blockTimestamp, false)
 }
 
+// ResumeHeads ends networkId's behind streaks when its heads resume after a
+// quiet spell, in which nothing polled them (spec §6.8 poll demand): a
+// streak that began before the spell is no evidence its upstream stalled,
+// and would bench it the moment a peer's first report lands.
+func (t *Tracker) ResumeHeads(networkId string) {
+	ntwMeta := t.getMetadata(metadataKey{nil, networkId})
+	ntwMeta.headMu.Lock()
+	defer ntwMeta.headMu.Unlock()
+	for _, u := range ntwMeta.reporters {
+		u.meta.headBehindSince = time.Time{}
+	}
+}
+
 // RewindLatestBlockNumber lowers upstream's head to blockNumber, a
 // hash-proven rollback write (spec §14), whatever the drop: the
 // tolerance SetLatestBlockNumber keeps for lagging reports does not apply,
