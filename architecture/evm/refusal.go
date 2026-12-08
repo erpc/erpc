@@ -107,6 +107,14 @@ func IsRangeQuery(method string) bool {
 	return method == "eth_getLogs" || isTraceFilterMethod(method)
 }
 
+func isRangeRequest(rq *common.NormalizedRequest) bool {
+	if rq == nil {
+		return true
+	}
+	method, _ := rq.Method()
+	return IsRangeQuery(method)
+}
+
 // DecideHeadRefusal applies the refusal rule to block n on head h of
 // selector sel's lane; nothing on it Asks an upstream (spec §6.4). A block
 // above Firm that the lane's view pins exists: it is thin and Held,
@@ -116,15 +124,19 @@ func IsRangeQuery(method string) bool {
 // can have made since each counted report, is future at once: no counted
 // upstream can hold it yet, however stale its report, and none is Asked.
 // A report age that is unknown bounds nothing, and until the first block
-// time sample none is known (spec §6.4). With wait, an n in the near future
-// waits for the ceiling to reach it, at most W, as the lane's read ahead,
-// whose one head fetch every such read shares, and is decided again on
-// the ceiling the wait saw: still above it, n is future; Latest stays the
-// request's own (spec §7). Without wait, a near n above a report 1 bt old
-// or older, or at most 2 above the ceiling, is in the band, the cheaper way
-// to be wrong. A band block is the lane's read ahead too, in the background.
-// rq, the request whose block n is, reads the pin once for all its readers
-// (NormalizedRequest.EvmPinned); nil for a range's bound.
+// time sample none is known (spec §6.4). A near n at most 2 above the
+// ceiling on a non-range single-block read enters the band at once — a node
+// can hold such a block before a poll-only instance's report shows it, and a
+// non-AnswersAtOnce miss still sweeps and waits via bandNext instead of
+// short-circuiting to null. With wait, any other near n (range queries, or
+// single-block reads more than 2 above the ceiling) waits for the ceiling to
+// reach it, at most W, as the lane's read ahead, whose one head fetch every
+// such read shares, and is decided again on the ceiling the wait saw: still
+// above it, n is future; Latest stays the request's own (spec §7). Without
+// wait, a near n above a report 1 bt old or older is also in the band, the
+// cheaper way to be wrong. A band block is the lane's read ahead too, in the
+// background. rq, the request whose block n is, reads the pin once for all its
+// readers (NormalizedRequest.EvmPinned); nil for a range's bound.
 func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool, rq *common.NormalizedRequest) *common.HeadRefusal {
 	net, _ := nw.(headRefuser)
 	bt, cold := health.ColdBlockTime, true
@@ -146,9 +158,11 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 		switch {
 		case !nearFuture(h, bt, n, now):
 			v.Rule = common.HeadFuture
-		case !wait && n-h.Ceiling <= 2:
+		case n-h.Ceiling <= 2 && (!wait || !isRangeRequest(rq)):
 			// A node can hold such a block before its report shows it, and
-			// an instance with no push feed reads reports late.
+			// an instance with no push feed reads reports late. Range queries
+			// still wait for the ceiling so a lagging node is never asked for
+			// a partial range.
 			v.Rule = common.HeadBand
 		case wait && net != nil:
 			h.Ceiling, h.OldestReportAt = net.EvmAwaitCeiling(ctx, sel, n)
