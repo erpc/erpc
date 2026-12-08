@@ -970,7 +970,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "validation errors") ||
 			strings.Contains(msg, "invalid argument") ||
 			strings.Contains(msg, "invalid params") ||
-			strings.Contains(msg, "too many arguments") ||
 			strings.Contains(msg, "missing value for required argument") ||
 			strings.Contains(msg, "Bad request input parameters") {
 
@@ -979,6 +978,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			// responses carry -32602/-32600, so placing the code check first shadowed
 			// this branch and retried malformed client requests across every upstream
 			// and retry/hedge cycle.
+			//
+			// Note: "too many arguments" is deliberately left on the generic -32602
+			// retryable path below because method arity evolves across client versions
+			// (e.g. Geth v1.10.26 accepts 3 args for eth_call while Geth v1.15+ accepts
+			// 4 with blockOverrides); treating arity rejections as terminal would break
+			// mixed-signature fleets.
 			//
 			// Some older nodes reject valid EIP-1898 object block selectors
 			// ({"blockHash": ...} / {"blockNumber": ...}) or block tags ("finalized",
@@ -1418,15 +1423,18 @@ func isValidEip1898SelectorObject(m map[string]interface{}) bool {
 	if len(m) == 0 {
 		return false
 	}
-	if rc, exists := m["requireCanonical"]; exists {
+	if rc, exists := m["requireCanonical"]; exists && rc != nil {
 		if _, ok := rc.(bool); !ok {
 			return false
 		}
 	}
 	bh, hasHash := m["blockHash"]
 	bn, hasNum := m["blockNumber"]
-	// Per EIP-1898 / Geth BlockNumberOrHash.UnmarshalJSON, blockHash and
-	// blockNumber are mutually exclusive; sending both is a malformed selector.
+	// Per EIP-1898 / Geth BlockNumberOrHash.UnmarshalJSON, the fields decode as
+	// pointers so explicit JSON null behaves as absent, while two non-nil values
+	// are mutually exclusive and malformed.
+	hasHash = hasHash && bh != nil
+	hasNum = hasNum && bn != nil
 	if hasHash && hasNum {
 		return false
 	}

@@ -1001,11 +1001,11 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			wantRetryable: false,
 		},
 		{
-			name:          "-32602 too many arguments stops sweep",
-			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest","extra"],"id":1}`,
+			name:          "-32602 too many arguments stays retryable for mixed-signature fleets (e.g. 4-arg eth_call blockOverrides)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{}],"id":1}`,
 			code:          -32602,
-			message:       "too many arguments, want at most 2",
-			wantRetryable: false,
+			message:       "too many arguments, want at most 3",
+			wantRetryable: true,
 		},
 		{
 			name:          "-32602 missing value for required argument stops sweep",
@@ -1026,6 +1026,27 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockNumber":"0x1"}],"id":1}`,
 			code:          -32602,
 			message:       "invalid argument 1: cannot specify both BlockHash and BlockNumber, choose one or the other",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 EIP-1898 blockHash with explicit null blockNumber stays retryable (Geth nullable pointer compatibility)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockNumber":null}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 blockNumber with explicit null blockHash stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":null,"blockNumber":"latest"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 both blockHash and blockNumber null stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":null,"blockNumber":null}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: invalid block selector",
 			wantRetryable: false,
 		},
 		{
