@@ -485,17 +485,11 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		ncfg.Evm.Integrity != nil &&
 		ncfg.Evm.Integrity.EnforceGetLogsBlockRange != nil &&
 		*ncfg.Evm.Integrity.EnforceGetLogsBlockRange
-	threshold := int64(0)
-	if common.RunsConsensus(n, ctx, nrq) {
-		// Under consensus, keep strictly to static thresholds so a learned cap
-		// cannot split mixed-finality ranges or cause per-slot shape divergence.
-		if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
-			threshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
-		}
-	} else {
-		threshold = effectiveGetLogsSplitThreshold(n, u)
+	staticThreshold := int64(0)
+	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
+		staticThreshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
 	}
-	if !enforceRange && threshold <= 0 {
+	if !enforceRange && staticThreshold <= 0 {
 		return false, nil, nil
 	}
 	ctx, span := common.StartDetailSpan(ctx, "Upstream.PreForwardHook.eth_getLogs", trace.WithAttributes(
@@ -554,6 +548,25 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		}
 		if err := CheckBlockRangeAvailability(ctx, n, nrq, up, "eth_getLogs", fromBlock, toBlock); err != nil {
 			return true, nil, err
+		}
+	}
+
+	// Determine effective split threshold after resolving bounds so we can ensure
+	// learned caps never change consensus policy matching across a finality boundary.
+	threshold := staticThreshold
+	if !common.RunsConsensus(n, ctx, nrq) {
+		canUseLearned := true
+		if networkHasGetLogsConsensusPolicy(n) {
+			fin := common.EvmHeadOf(n, ctx, nrq).Finalized
+			if fin <= 0 || (fromBlock <= fin && fin < toBlock) {
+				// Range crosses (or cannot verify) the finalized boundary on a network
+				// with a finality-scoped consensus policy for eth_getLogs: keep static
+				// threshold so split pieces cannot enter or leave a consensus quorum.
+				canUseLearned = false
+			}
+		}
+		if canUseLearned {
+			threshold = effectiveGetLogsSplitThreshold(n, u)
 		}
 	}
 

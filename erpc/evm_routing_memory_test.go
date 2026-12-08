@@ -741,19 +741,23 @@ func TestGetLogsRangeMemory_TTLExpiry(t *testing.T) {
 	assert.Equal(t, int64(1000), applied)
 	assert.Equal(t, int64(1000), mem.learned("up-1", base.Add(getLogsRangeLimitTTL-time.Second)))
 
-	// Wider cap while tighter cap is active preserves tighter cap and refreshes TTL.
-	applied, updated = mem.noteLimit("up-1", 2000, base.Add(time.Minute))
+	// Wider cap while tighter cap is active must NOT extend the tighter cap's TTL.
+	applied, updated = mem.noteLimit("up-1", 2000, base.Add(getLogsRangeLimitTTL-time.Minute))
 	assert.False(t, updated)
 	assert.Equal(t, int64(1000), applied)
+	assert.Equal(t, int64(0), mem.learned("up-1", base.Add(getLogsRangeLimitTTL)),
+		"looser observations must not keep an obsolete tighter cap alive past its original TTL")
 
-	// Tighter cap replaces active cap.
-	applied, updated = mem.noteLimit("up-1", 500, base.Add(2*time.Minute))
+	// Re-seed and tighten cap, then verify expiry.
+	applied, updated = mem.noteLimit("up-1", 1000, base.Add(2*getLogsRangeLimitTTL))
+	assert.True(t, updated)
+	applied, updated = mem.noteLimit("up-1", 500, base.Add(2*getLogsRangeLimitTTL+time.Minute))
 	assert.True(t, updated)
 	assert.Equal(t, int64(500), applied)
-	assert.Equal(t, int64(500), mem.learned("up-1", base.Add(2*time.Minute+getLogsRangeLimitTTL-time.Second)))
+	assert.Equal(t, int64(500), mem.learned("up-1", base.Add(2*getLogsRangeLimitTTL+time.Minute+getLogsRangeLimitTTL-time.Second)))
 
 	// At and after expiry, learned cap clears deterministically.
-	assert.Equal(t, int64(0), mem.learned("up-1", base.Add(2*time.Minute+getLogsRangeLimitTTL)))
+	assert.Equal(t, int64(0), mem.learned("up-1", base.Add(2*getLogsRangeLimitTTL+time.Minute+getLogsRangeLimitTTL)))
 }
 
 func TestEvmRoutingMemory_GetLogsLearnedMaxRange(t *testing.T) {
@@ -953,4 +957,55 @@ func TestEvmRoutingMemory_GetLogsLearnedMaxRange_PreservesMixedFinalityConsensus
 
 	assert.Equal(t, int64(1), up1Votes.Load(), "consensus participant 1 must vote once on the full mixed-finality range")
 	assert.Equal(t, int64(1), up2Votes.Load(), "consensus participant 2 must vote once on the full mixed-finality range")
+
+	// Inverse case: consensus required ONLY on finalized eth_getLogs (not unfinalized).
+	// An unfinalized mixed-finality parent (0x320..0x4b0) must NOT use a learned split
+	// that would route a single-upstream-pinned finalized child into the 2-of-2 finalized quorum.
+	t.Run("finalized-only consensus does not fail mixed-finality parent via pinned split", func(t *testing.T) {
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+
+		var f1Calls, f2Calls atomic.Int64
+		fSrv1, _ := startFakeEvmServer(t, makeHandler(&f1Calls))
+		fSrv2, _ := startFakeEvmServer(t, makeHandler(&f2Calls))
+
+		fUpCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-fin-1", Type: common.UpstreamTypeEvm, Endpoint: fSrv1.URL,
+				Evm: &common.EvmUpstreamConfig{
+					ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+					GetLogsAutoSplittingRangeThreshold: 5000,
+				},
+			},
+			{
+				Id: "b-fin-2", Type: common.UpstreamTypeEvm, Endpoint: fSrv2.URL,
+				Evm: &common.EvmUpstreamConfig{
+					ChainId: 8453, StatePollerInterval: common.Duration(time.Hour),
+					GetLogsAutoSplittingRangeThreshold: 5000,
+				},
+			},
+		}
+		finFailsafe := []*common.FailsafeConfig{{
+			MatchMethod:   "eth_getLogs",
+			MatchFinality: []common.DataFinalityState{common.DataFinalityStateFinalized},
+			Consensus: &common.ConsensusPolicyConfig{
+				MaxParticipants:         2,
+				AgreementThreshold:      2,
+				DisputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+				LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			},
+		}}
+
+		finNet := newEvmRoutingTestNetwork(t, ctx2, fUpCfgs, finFailsafe)
+		finNet.NoteGetLogsRangeLimit("a-fin-1", 200)
+
+		req2 := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x320","toBlock":"0x4b0"}]}`))
+		req2.SetNetwork(finNet)
+		resp2, err := finNet.Forward(ctx2, req2)
+		require.NoError(t, err, "mixed-finality unfinalized parent must not split into a single-upstream finalized quorum failure")
+		resp2.Release()
+		assert.Equal(t, int64(1), f1Calls.Load(), "unsplit parent goes whole to upstream 1")
+		assert.Equal(t, int64(0), f2Calls.Load())
+	})
 }

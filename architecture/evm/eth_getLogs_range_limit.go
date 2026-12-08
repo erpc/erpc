@@ -151,7 +151,12 @@ func parseBlockRangeLimitFromError(err error, attemptedRange int64) (int64, bool
 		}
 		clean := strings.ReplaceAll(strings.ReplaceAll(m[1], ",", ""), "_", "")
 		val, convErr := strconv.ParseInt(clean, 10, 64)
-		if convErr == nil && val >= 1 && val < attemptedRange {
+		if convErr == nil && val >= 1 {
+			// An explicit cap at or above attemptedRange does not explain why
+			// attemptedRange was rejected, so do not guess a tighter cap.
+			if val >= attemptedRange {
+				return 0, false
+			}
 			return val, true
 		}
 	}
@@ -164,6 +169,26 @@ func parseBlockRangeLimitFromError(err error, attemptedRange int64) (int64, bool
 		half = 1
 	}
 	return half, true
+}
+
+// networkHasGetLogsConsensusPolicy reports whether n configures any consensus
+// policy whose method matcher can match eth_getLogs (regardless of finality).
+func networkHasGetLogsConsensusPolicy(n common.Network) bool {
+	if n == nil || n.Config() == nil {
+		return false
+	}
+	for _, fs := range n.Config().Failsafe {
+		if fs == nil || fs.Consensus == nil {
+			continue
+		}
+		if fs.MatchMethod == "" || fs.MatchMethod == "*" {
+			return true
+		}
+		if matched, _ := common.WildcardMatch(fs.MatchMethod, "eth_getLogs"); matched {
+			return true
+		}
+	}
+	return false
 }
 
 // noteUpstreamGetLogsRangeLimit inspects a failed eth_getLogs upstream attempt

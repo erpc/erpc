@@ -389,8 +389,13 @@ func (m *getLogsRangeMemory) noteLimit(upstreamId string, maxBlocks int64, now t
 	}
 	until := now.Add(getLogsRangeLimitTTL)
 	if cur, ok := m.limits[upstreamId]; ok && now.Before(cur.until) {
-		if cur.maxBlocks <= maxBlocks {
-			// Keep the tighter active cap and refresh its expiry.
+		if cur.maxBlocks < maxBlocks {
+			// A looser observation must not refresh or extend an active tighter cap;
+			// letting the tighter cap expire on its original TTL ensures automatic
+			// recovery when a provider raises its limit.
+			return cur.maxBlocks, false
+		}
+		if cur.maxBlocks == maxBlocks {
 			m.limits[upstreamId] = learnedRangeLimit{maxBlocks: cur.maxBlocks, until: until}
 			return cur.maxBlocks, false
 		}

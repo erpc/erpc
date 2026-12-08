@@ -122,11 +122,11 @@ func TestParseBlockRangeLimitFromError(t *testing.T) {
 			wantOK:         false,
 		},
 		{
-			name:           "parsed cap larger than attempted range falls back to half",
+			name:           "parsed cap larger than attempted range skips learning",
 			err:            normalize(-32602, "block range exceeds 10000", nil),
 			attemptedRange: 5000,
-			wantLimit:      2500,
-			wantOK:         true,
+			wantLimit:      0,
+			wantOK:         false,
 		},
 	}
 
