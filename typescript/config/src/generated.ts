@@ -1205,6 +1205,21 @@ export interface EvmUpstreamConfig {
    * time × dynamicBlockTimeDebounceMultiplier).
    */
   statePollerDebounce?: Duration;
+  /**
+   * FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
+   * block polls for this upstream. Precedence depends on the path:
+   *   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
+   *     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+   *     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
+   *     head backoff still wins.
+   *   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
+   *     max(pollCadence, finalizedPollerDebounce).
+   *   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
+   *     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
+   *     head backoff are not applied on demand refreshes.
+   * When 0 (default), finalized polls keep their existing behavior on every path.
+   */
+  finalizedPollerDebounce?: Duration;
   blockAvailability?: EvmBlockAvailabilityConfig;
   getLogsAutoSplittingRangeThreshold?: number /* int64 */;
   /**
@@ -1505,6 +1520,28 @@ export interface ConsensusPolicyConfig {
    * An explicit false overlays a true base under extends; an omitted field does not.
    */
   fireAndForget?: boolean;
+  /**
+   * LazyParticipants, when true on a K-of-N policy (maxParticipants > agreementThreshold),
+   * launches only the minimum initial wave required for a strictly unassailable quorum
+   * (max(agreementThreshold, floor(maxParticipants/2) + 1, promotedRequiredParticipants))
+   * and holds remaining tiebreaker slots in reserve. Reserve slots are launched
+   * immediately when the initial wave cannot short-circuit (upstream failure,
+   * empty response, disagreement, composition dispute) or when TiebreakerDelay
+   * (or half of an armed wait cap) elapses while waiting on a slow participant.
+   * Automatically falls back to eager dispatch when fireAndForget,
+   * preferLargerResponses, preferHighestValueFor, tx broadcast, or
+   * requiredParticipants with minAgreement > 0 applies.
+   * Default is false (eager dispatch of all maxParticipants).
+   */
+  lazyParticipants?: boolean;
+  /**
+   * TiebreakerDelay caps how long a lazyParticipants round waits before launching
+   * a reserve tiebreaker slot when the initial wave has not yet short-circuited
+   * (protecting tail latency against a stalled initial-wave upstream). Accepts a
+   * duration scalar ("50ms") or an AdaptiveDuration object ({base, quantile, min, max}).
+   * Ignored when LazyParticipants is false.
+   */
+  tiebreakerDelay?: Duration | AdaptiveDuration;
   /**
    * MaxWaitOnResult caps how long consensus waits for additional participants
    * AFTER at least one non-empty response has arrived. Use this to bound

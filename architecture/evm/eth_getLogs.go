@@ -502,11 +502,11 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		ncfg.Evm.Integrity != nil &&
 		ncfg.Evm.Integrity.EnforceGetLogsBlockRange != nil &&
 		*ncfg.Evm.Integrity.EnforceGetLogsBlockRange
-	threshold := int64(0)
+	staticThreshold := int64(0)
 	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
-		threshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
+		staticThreshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
 	}
-	if !enforceRange && threshold <= 0 {
+	if !enforceRange && staticThreshold <= 0 {
 		return false, nil, nil
 	}
 	ctx, span := common.StartDetailSpan(ctx, "Upstream.PreForwardHook.eth_getLogs", trace.WithAttributes(
@@ -566,6 +566,15 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		if err := CheckBlockRangeAvailability(ctx, n, nrq, up, "eth_getLogs", fromBlock, toBlock); err != nil {
 			return true, nil, err
 		}
+	}
+
+	// Keep learned caps strictly off networks that configure any eth_getLogs
+	// consensus policy: a learned split pins each child via UseUpstream, which
+	// can shift finality classification (especially when providers report
+	// different finalized heights) and push a child into or out of a quorum.
+	threshold := staticThreshold
+	if !common.RunsConsensus(n, ctx, nrq) && !networkHasGetLogsConsensusPolicy(n) {
+		threshold = effectiveGetLogsSplitThreshold(n, u)
 	}
 
 	// A range sent as a tag moves with the head: it goes whole.

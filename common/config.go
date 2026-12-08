@@ -1458,7 +1458,20 @@ type EvmUpstreamConfig struct {
 	// observed block time; until that is known, the network-level
 	// FallbackStatePollerDebounce when set, else 0.7s (the 1s cold block
 	// time × dynamicBlockTimeDebounceMultiplier).
-	StatePollerDebounce                Duration                    `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
+	StatePollerDebounce Duration `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
+	// FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
+	// block polls for this upstream. Precedence depends on the path:
+	//   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
+	//     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+	//     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
+	//     head backoff still wins.
+	//   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
+	//     max(pollCadence, finalizedPollerDebounce).
+	//   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
+	//     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
+	//     head backoff are not applied on demand refreshes.
+	// When 0 (default), finalized polls keep their existing behavior on every path.
+	FinalizedPollerDebounce            Duration                    `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
 	BlockAvailability                  *EvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
 	GetLogsAutoSplittingRangeThreshold int64                       `yaml:"getLogsAutoSplittingRangeThreshold,omitempty" json:"getLogsAutoSplittingRangeThreshold"`
 	// TraceFilterAutoSplittingRangeThreshold proactively splits trace_filter and
@@ -2102,6 +2115,27 @@ type ConsensusPolicyConfig struct {
 	// an explicit false. A Go composite literal does not set it.
 	fireAndForgetSet bool `yaml:"-" json:"-"`
 
+	// LazyParticipants, when true on a K-of-N policy (maxParticipants > agreementThreshold),
+	// launches only the minimum initial wave required for a strictly unassailable quorum
+	// (max(agreementThreshold, floor(maxParticipants/2) + 1, promotedRequiredParticipants))
+	// and holds remaining tiebreaker slots in reserve. Reserve slots are launched
+	// immediately when the initial wave cannot short-circuit (upstream failure,
+	// empty response, disagreement, composition dispute) or when TiebreakerDelay
+	// (or half of an armed wait cap) elapses while waiting on a slow participant.
+	// Automatically falls back to eager dispatch when fireAndForget,
+	// preferLargerResponses, preferHighestValueFor, tx broadcast, or
+	// requiredParticipants with minAgreement > 0 applies.
+	// Default is false (eager dispatch of all maxParticipants).
+	LazyParticipants    bool `yaml:"lazyParticipants,omitempty" json:"lazyParticipants,omitempty"`
+	lazyParticipantsSet bool `yaml:"-" json:"-"`
+
+	// TiebreakerDelay caps how long a lazyParticipants round waits before launching
+	// a reserve tiebreaker slot when the initial wave has not yet short-circuited
+	// (protecting tail latency against a stalled initial-wave upstream). Accepts a
+	// duration scalar ("50ms") or an AdaptiveDuration object ({base, quantile, min, max}).
+	// Ignored when LazyParticipants is false.
+	TiebreakerDelay *AdaptiveDuration `yaml:"tiebreakerDelay,omitempty" json:"tiebreakerDelay,omitempty" tstype:"Duration | AdaptiveDuration"`
+
 	// MaxWaitOnResult caps how long consensus waits for additional participants
 	// AFTER at least one non-empty response has arrived. Use this to bound
 	// p99 latency when most upstreams are fast but one is a slow straggler:
@@ -2268,6 +2302,7 @@ func (c *ConsensusPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*c = ConsensusPolicyConfig(raw)
 	c.fireAndForgetSet = yamlMapHasKey(value, "fireAndForget")
+	c.lazyParticipantsSet = yamlMapHasKey(value, "lazyParticipants")
 	return nil
 }
 
@@ -2283,7 +2318,8 @@ func consensusPolicyRejectUnknownFields(value *yaml.Node) error {
 		"lowParticipantsBehavior": true, "preferNonEmpty": true, "preferLargerResponses": true,
 		"preferHighestValueFor": true, "ignoreFields": true, "punishMisbehavior": true,
 		"misbehaviorsDestination": true, "requiredParticipants": true, "blockEvidenceFields": true,
-		"fireAndForget": true, "maxWaitOnResult": true, "maxWaitOnEmpty": true,
+		"fireAndForget": true, "lazyParticipants": true, "tiebreakerDelay": true,
+		"maxWaitOnResult": true, "maxWaitOnEmpty": true,
 		"disputeLogLevel": true, "customPolicy": true, "policies": true, "extends": true,
 		"cacheableResponses": true,
 	}
@@ -2322,6 +2358,7 @@ func (c *ConsensusPolicyConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	_, c.fireAndForgetSet = keys["fireAndForget"]
+	_, c.lazyParticipantsSet = keys["lazyParticipants"]
 	return nil
 }
 
@@ -2366,6 +2403,7 @@ func (c *ConsensusPolicyConfig) Copy() *ConsensusPolicyConfig {
 
 	copied.MaxWaitOnResult = c.MaxWaitOnResult.Copy()
 	copied.MaxWaitOnEmpty = c.MaxWaitOnEmpty.Copy()
+	copied.TiebreakerDelay = c.TiebreakerDelay.Copy()
 
 	if c.PreferNonEmpty != nil {
 		v := *c.PreferNonEmpty
