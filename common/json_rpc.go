@@ -963,13 +963,11 @@ func (r *JsonRpcResponse) CanonicalHashForMethod(method string, ctx ...context.C
 		return "", err
 	}
 
-	buf := util.BorrowBuf()
-	defer util.ReturnBuf(buf)
-	if err := canonicalizeRootTo(buf, obj, normalizeQty); err != nil {
+	h := sha256.New()
+	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	hash := hex.EncodeToString(sum[:])
+	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store the computed hash atomically
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1037,13 +1035,11 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string,
 	// Remove ignored fields before canonicalization
 	obj = removeFieldsByPaths(obj, ignoreFields)
 
-	buf := util.BorrowBuf()
-	defer util.ReturnBuf(buf)
-	if err := canonicalizeRootTo(buf, obj, IsQuantityResultMethod(method)); err != nil {
+	h := sha256.New()
+	if err := canonicalizeRootTo(h, obj, IsQuantityResultMethod(method)); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	hash := hex.EncodeToString(sum[:])
+	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store in cache
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1092,6 +1088,82 @@ func canonicalHexString(s string) string {
 	return s
 }
 
+// canonicalHasher buffers canonical JSON bytes in a small fixed array and
+// flushes directly into w (typically sha256.New()), avoiding per-field child
+// buffers and per-string heap allocations while keeping memory O(1) even on
+// multi-megabyte blocks.
+type canonicalHasher struct {
+	w   io.Writer
+	buf [512]byte
+	n   int
+	err error
+}
+
+func (c *canonicalHasher) flush() error {
+	if c.err != nil {
+		return c.err
+	}
+	if c.n > 0 {
+		if _, err := c.w.Write(c.buf[:c.n]); err != nil {
+			c.err = err
+			return err
+		}
+		c.n = 0
+	}
+	return nil
+}
+
+func (c *canonicalHasher) writeByte(b byte) {
+	if c.err != nil {
+		return
+	}
+	if c.n == len(c.buf) {
+		if c.flush() != nil {
+			return
+		}
+	}
+	c.buf[c.n] = b
+	c.n++
+}
+
+func (c *canonicalHasher) writeBytes(p []byte) {
+	if c.err != nil || len(p) == 0 {
+		return
+	}
+	if c.n+len(p) <= len(c.buf) {
+		copy(c.buf[c.n:], p)
+		c.n += len(p)
+		return
+	}
+	if c.flush() != nil {
+		return
+	}
+	if len(p) < len(c.buf) {
+		copy(c.buf[:], p)
+		c.n = len(p)
+		return
+	}
+	if _, err := c.w.Write(p); err != nil {
+		c.err = err
+	}
+}
+
+func (c *canonicalHasher) writeString(s string) {
+	if c.err != nil || len(s) == 0 {
+		return
+	}
+	for len(s) > 0 {
+		if c.n == len(c.buf) {
+			if c.flush() != nil {
+				return
+			}
+		}
+		copied := copy(c.buf[c.n:], s)
+		c.n += copied
+		s = s[copied:]
+	}
+}
+
 // isASCIIPlainJSON reports whether s contains only printable ASCII characters
 // that need no JSON escaping (since SonicCfg disables HTML escaping).
 func isASCIIPlainJSON(s string) bool {
@@ -1104,52 +1176,52 @@ func isASCIIPlainJSON(s string) bool {
 	return true
 }
 
-// writeJSONStringTo writes s as a JSON string into buf without heap allocation
+// writeJSONStringTo writes s as a JSON string into cw without heap allocation
 // for plain ASCII strings (keys, hex values, identifiers).
-func writeJSONStringTo(buf *bytes.Buffer, s string) error {
+func writeJSONStringTo(cw *canonicalHasher, s string) error {
 	if isASCIIPlainJSON(s) {
-		buf.WriteByte('"')
-		buf.WriteString(s)
-		buf.WriteByte('"')
-		return nil
+		cw.writeByte('"')
+		cw.writeString(s)
+		cw.writeByte('"')
+		return cw.err
 	}
 	b, err := SonicCfg.Marshal(s)
 	if err != nil {
 		return err
 	}
-	buf.Write(b)
-	return nil
+	cw.writeBytes(b)
+	return cw.err
 }
 
 // writeCanonicalStringTo writes a JSON-quoted, quantity-hex-normalized string
-// directly into buf so JSON strings never collide with bare JSON literals
+// directly into cw so JSON strings never collide with bare JSON literals
 // (e.g., "null" vs null, "0" vs 0, "true" vs true, "[]" vs []).
-func writeCanonicalStringTo(buf *bytes.Buffer, s string) error {
+func writeCanonicalStringTo(cw *canonicalHasher, s string) error {
 	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
 		hexPart := s[2:]
 		if isASCIIPlainJSON(hexPart) {
-			buf.WriteByte('"')
-			buf.WriteString("0x")
+			cw.writeByte('"')
+			cw.writeString("0x")
 			if hexPart != "" {
 				trimmed := strings.TrimLeft(hexPart, "0")
 				if trimmed == "" {
-					buf.WriteByte('0')
+					cw.writeByte('0')
 				} else {
-					buf.WriteString(trimmed)
+					cw.writeString(trimmed)
 				}
 			}
-			buf.WriteByte('"')
-			return nil
+			cw.writeByte('"')
+			return cw.err
 		}
 	}
-	return writeJSONStringTo(buf, canonicalHexString(s))
+	return writeJSONStringTo(cw, canonicalHexString(s))
 }
 
 // writePreservedHexWidthStringTo writes s as a JSON string while preserving
 // exact byte width for EVM DATA and opaque hex strings (e.g. "0x00" !=
 // "0x0000" and "0x01" != "0x0001"). Pure hex strings normalize only prefix and
 // hex letter case ("0X00Ab" -> "0x00ab"); non-hex strings are written verbatim.
-func writePreservedHexWidthStringTo(buf *bytes.Buffer, s string) error {
+func writePreservedHexWidthStringTo(cw *canonicalHasher, s string) error {
 	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
 		hexPart := s[2:]
 		allHex := true
@@ -1161,109 +1233,119 @@ func writePreservedHexWidthStringTo(buf *bytes.Buffer, s string) error {
 			}
 		}
 		if allHex {
-			buf.WriteByte('"')
-			buf.WriteString("0x")
+			cw.writeByte('"')
+			cw.writeString("0x")
 			for i := 0; i < len(hexPart); i++ {
 				c := hexPart[i]
 				if c >= 'A' && c <= 'F' {
 					c += 'a' - 'A'
 				}
-				buf.WriteByte(c)
+				cw.writeByte(c)
 			}
-			buf.WriteByte('"')
-			return nil
+			cw.writeByte('"')
+			return cw.err
 		}
 	}
-	return writeJSONStringTo(buf, s)
+	return writeJSONStringTo(cw, s)
 }
 
 // canonicalizeRootTo writes the canonical JSON representation of a top-level
-// JSON-RPC result into buf, preserving JSON type framing, positional array
+// JSON-RPC result into w, preserving JSON type framing, positional array
 // elements, and distinct empty/zero shapes — null, [], {}, "", "0x", "0x0",
 // 0 — so distinct results never collapse to the same hash. When
 // normalizeRootQuantity is false (EVM DATA and opaque methods), root hex
 // strings also preserve exact byte width.
-func canonicalizeRootTo(buf *bytes.Buffer, v interface{}, normalizeRootQuantity bool) error {
+func canonicalizeRootTo(w io.Writer, v interface{}, normalizeRootQuantity bool) error {
+	cw := canonicalHasher{w: w}
 	if !normalizeRootQuantity {
 		switch val := v.(type) {
 		case string:
-			return writePreservedHexWidthStringTo(buf, val)
+			if err := writePreservedHexWidthStringTo(&cw, val); err != nil {
+				return err
+			}
+			return cw.flush()
 		case []byte:
-			return writePreservedHexWidthStringTo(buf, string(val))
+			if err := writePreservedHexWidthStringTo(&cw, string(val)); err != nil {
+				return err
+			}
+			return cw.flush()
 		}
 	}
-	return canonicalizeValueTo(buf, v)
+	if err := canonicalizeValueTo(&cw, v); err != nil {
+		return err
+	}
+	return cw.flush()
 }
 
 // canonicalizeValueTo writes a type-preserving canonical JSON value directly
-// into buf (used for the top-level result and every positional array element).
+// into cw (used for the top-level result and every positional array element).
 // Optional empty-field stripping applies only to keys inside JSON objects;
 // array elements are never dropped so positional indices stay intact.
-func canonicalizeValueTo(buf *bytes.Buffer, v interface{}) error {
+func canonicalizeValueTo(cw *canonicalHasher, v interface{}) error {
 	switch val := v.(type) {
 	case nil:
-		buf.WriteString("null")
-		return nil
+		cw.writeString("null")
+		return cw.err
 
 	case map[string]interface{}:
-		wrote, err := canonicalizeObjectTo(buf, val)
+		wrote, err := canonicalizeObjectTo(cw, val)
 		if err != nil {
 			return err
 		}
 		if !wrote {
-			buf.WriteString("{}")
+			cw.writeString("{}")
 		}
-		return nil
+		return cw.err
 
 	case []interface{}:
-		return canonicalizeArrayTo(buf, val)
+		return canonicalizeArrayTo(cw, val)
 
 	case string:
-		return writeCanonicalStringTo(buf, val)
+		return writeCanonicalStringTo(cw, val)
 
 	case []byte:
-		return writeCanonicalStringTo(buf, string(val))
+		return writeCanonicalStringTo(cw, string(val))
 
 	case bool:
 		if val {
-			buf.WriteString("true")
+			cw.writeString("true")
 		} else {
-			buf.WriteString("false")
+			cw.writeString("false")
 		}
-		return nil
+		return cw.err
 
 	case float64:
 		b, err := SonicCfg.Marshal(val)
 		if err != nil {
 			return err
 		}
-		buf.Write(b)
-		return nil
+		cw.writeBytes(b)
+		return cw.err
 
 	default:
 		b, err := SonicCfg.Marshal(val)
 		if err != nil {
 			return err
 		}
-		buf.Write(b)
-		return nil
+		cw.writeBytes(b)
+		return cw.err
 	}
 }
 
 // canonicalizeArrayTo writes every element of a JSON array in exact index
 // order without dropping empty/zero/null elements.
-func canonicalizeArrayTo(buf *bytes.Buffer, val []interface{}) error {
-	buf.WriteByte('[')
+func canonicalizeArrayTo(cw *canonicalHasher, val []interface{}) error {
+	cw.writeByte('[')
 	for i, item := range val {
 		if i > 0 {
-			buf.WriteByte(',')
+			cw.writeByte(',')
 		}
-		if err := canonicalizeValueTo(buf, item); err != nil {
+		if err := canonicalizeValueTo(cw, item); err != nil {
 			return err
 		}
 	}
-	buf.WriteByte(']')
-	return nil
+	cw.writeByte(']')
+	return cw.err
 }
 
 // hasNonEmptyObjectField reports whether an object field value survives
@@ -1287,12 +1369,12 @@ func hasNonEmptyObjectField(v interface{}) bool {
 	}
 }
 
-// canonicalizeObjectTo streams a JSON object directly into buf with sorted
+// canonicalizeObjectTo streams a JSON object directly into cw with sorted
 // keys, omitting optional emptyish object fields (null, "", "0x", "0x0...",
 // 0, [], {}, or nested objects whose fields are all emptyish) so cross-client
 // optional EVM fields normalize identically without allocating per-field child
 // buffers. Returns wrote=false when every field was omitted.
-func canonicalizeObjectTo(buf *bytes.Buffer, val map[string]interface{}) (bool, error) {
+func canonicalizeObjectTo(cw *canonicalHasher, val map[string]interface{}) (bool, error) {
 	if len(val) == 0 {
 		return false, nil
 	}
@@ -1306,35 +1388,34 @@ func canonicalizeObjectTo(buf *bytes.Buffer, val map[string]interface{}) (bool, 
 		return false, nil
 	}
 	sort.Strings(keys)
-	buf.WriteByte('{')
+	cw.writeByte('{')
 	for i, k := range keys {
 		if i > 0 {
-			buf.WriteByte(',')
+			cw.writeByte(',')
 		}
-		if err := writeJSONStringTo(buf, k); err != nil {
+		if err := writeJSONStringTo(cw, k); err != nil {
 			return false, err
 		}
-		buf.WriteByte(':')
-		if err := canonicalizeValueTo(buf, val[k]); err != nil {
+		cw.writeByte(':')
+		if err := canonicalizeValueTo(cw, val[k]); err != nil {
 			return false, err
 		}
 	}
-	buf.WriteByte('}')
-	return true, nil
+	cw.writeByte('}')
+	return true, cw.err
 }
 
 // canonicalizeObjectFieldTo writes the canonical value of a non-emptyish
-// object field into w using a single pooled buffer.
+// object field into w using a stack-local buffered writer.
 func canonicalizeObjectFieldTo(w io.Writer, v interface{}) (bool, error) {
 	if !hasNonEmptyObjectField(v) {
 		return false, nil
 	}
-	buf := util.BorrowBuf()
-	defer util.ReturnBuf(buf)
-	if err := canonicalizeValueTo(buf, v); err != nil {
+	cw := canonicalHasher{w: w}
+	if err := canonicalizeValueTo(&cw, v); err != nil {
 		return false, err
 	}
-	if _, err := w.Write(buf.Bytes()); err != nil {
+	if err := cw.flush(); err != nil {
 		return false, err
 	}
 	return true, nil
