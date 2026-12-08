@@ -844,6 +844,9 @@ func (p *ProjectConfig) Validate(c *Config) error {
 				return fmt.Errorf("project.*.upstreamDefaults: failsafe.matchCommitment is only supported for network-level failsafe")
 			}
 		}
+		if p.UpstreamDefaults.Evm != nil && p.UpstreamDefaults.Evm.FinalizedPollerDebounce.Duration() < 0 {
+			return fmt.Errorf("project.*.upstreamDefaults.evm.finalizedPollerDebounce must be greater than or equal to 0")
+		}
 	}
 	if p.NetworkDefaults != nil {
 		if err := p.NetworkDefaults.Validate(); err != nil {
@@ -1196,6 +1199,9 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 
 	if e.StatePollerInterval == 0 {
 		return fmt.Errorf("upstream.*.evm.statePollerInterval is required")
+	}
+	if e.FinalizedPollerDebounce.Duration() < 0 {
+		return fmt.Errorf("upstream.*.evm.finalizedPollerDebounce must be greater than or equal to 0")
 	}
 	// Shadow upstreams never join the network's upstreams, so intake would
 	// drop every header they feed.
