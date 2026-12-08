@@ -2141,7 +2141,7 @@ func (e *executor) buildMisbehaviorRecord(labels metricsLabels, req *common.Norm
 		if wr, ok := any(winner.Result).(*common.NormalizedResponse); ok && wr != nil {
 			if jrr, err := wr.JsonRpcResponse(); err == nil && jrr != nil {
 				size, _ := jrr.Size()
-				hash, _ := jrr.CanonicalHash()
+				hash, _ := jrr.CanonicalHashForMethod(analysis.method)
 				rtype := resultResponseType(context.Background(), wr)
 				win = winnerSnapshot{
 					ResponseType: rtype.String(),

@@ -3965,3 +3965,372 @@ func TestResultPresence_ShadowStaticInternalErrorVsRevertNotIdentical(t *testing
 		"upstream": shadowId, "category": method,
 	}), "error-vs-revert must NOT count as a result-vs-revert mismatch")
 }
+
+// TestResultPresence_TraceLookupScalarPlaceholderSweepsToArchive verifies that
+// scalar placeholders ("0x", "0x0") on standard transaction-trace methods
+// (trace_transaction, trace_get) classify as ResultAbsent and sweep to an
+// archive peer returning the valid trace array/object.
+func TestResultPresence_TraceLookupScalarPlaceholderSweepsToArchive(t *testing.T) {
+	cases := []struct {
+		name        string
+		method      string
+		params      string
+		placeholder string
+		validResult interface{}
+	}{
+		{
+			name:        "trace_transaction",
+			method:      "trace_transaction",
+			params:      `["0x1111111111111111111111111111111111111111111111111111111111111111"]`,
+			placeholder: "0x",
+			validResult: []interface{}{map[string]interface{}{"type": "call", "action": map[string]interface{}{"callType": "call"}}},
+		},
+		{
+			name:        "trace_get",
+			method:      "trace_get",
+			params:      `["0x1111111111111111111111111111111111111111111111111111111111111111",["0x0"]]`,
+			placeholder: "0x0",
+			validResult: map[string]interface{}{"type": "call", "action": map[string]interface{}{"callType": "call"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var u1Calls, u2Calls atomic.Int32
+			gock.New("http://rpc1.localhost").
+				Post("").
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), tc.method) }).
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { u1Calls.Add(1); return r }).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": tc.placeholder})
+
+			gock.New("http://rpc2.localhost").
+				Post("").
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), tc.method) }).
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { u2Calls.Add(1); return r }).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": tc.validResult})
+
+			nw := setupTestNetworkWithRetryConfig(t, ctx, &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}, nil)
+			nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":` + tc.params + `}`))
+			resp, err := nw.Forward(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			defer resp.Release()
+
+			assert.Equal(t, int32(1), u1Calls.Load(), "first peer must be queried")
+			assert.Equal(t, int32(1), u2Calls.Load(), "sweep must continue past scalar placeholder to archive peer")
+			assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+			assert.Equal(t, "rpc2", resp.UpstreamId())
+		})
+	}
+}
+
+// TestResultPresence_ShadowDistinctExecutionVerdictsNotIdentical verifies that
+// distinct execution exceptions (insufficient funds -32003 vs execution revert
+// 3, or reverts carrying different revert data) emit error -> error in
+// presence telemetry WITHOUT incrementing shadow_response_identical_total.
+func TestResultPresence_ShadowDistinctExecutionVerdictsNotIdentical(t *testing.T) {
+	cases := []struct {
+		name      string
+		shadowId  string
+		primary   map[string]interface{}
+		shadow    map[string]interface{}
+		wantIdent float64
+	}{
+		{
+			name:     "InsufficientFundsVsRevertNotIdentical",
+			shadowId: "shadow-exec-insuff-vs-revert",
+			primary:  map[string]interface{}{"code": -32000, "message": "insufficient funds for gas * price + value"},
+			shadow:   map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0x"},
+		},
+		{
+			name:     "DifferentRevertDataNotIdentical",
+			shadowId: "shadow-exec-diff-revert-data",
+			primary:  map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0x08c379a0"},
+			shadow:   map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0x4e487b71"},
+		},
+		{
+			name:      "MatchingRevertDataIsIdentical",
+			shadowId:  "shadow-exec-same-revert-data",
+			primary:   map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0x08c379a0"},
+			shadow:    map[string]interface{}{"code": 3, "message": "execution reverted", "data": "0X08C379A0"},
+			wantIdent: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const method = "eth_call"
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			gock.New("http://rpc1.localhost").
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+				Reply(200).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "error": tc.primary})
+
+			gock.New("http://rpc2.localhost").
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+				Reply(200).
+				JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "error": tc.shadow})
+
+			ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+				Connector: &common.ConnectorConfig{
+					Driver: "memory",
+					Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+				},
+			})
+			require.NoError(t, err)
+			rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+			require.NoError(t, err)
+
+			rate := 1.0
+			reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+				Id: "prj_" + tc.shadowId,
+				Networks: []*common.NetworkConfig{{
+					Architecture: common.ArchitectureEvm,
+					Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				}},
+				Upstreams: []*common.UpstreamConfig{
+					{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+					{
+						Id:       tc.shadowId,
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc2.localhost",
+						Evm: &common.EvmUpstreamConfig{
+							ChainId:             123,
+							StatePollerInterval: common.Duration(200 * time.Millisecond),
+							StatePollerDebounce: common.Duration(50 * time.Millisecond),
+						},
+						Shadow: &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate},
+					},
+				},
+			}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+			require.NoError(t, err)
+			reg.Bootstrap(ctx)
+
+			prj, err := reg.GetProject("prj_" + tc.shadowId)
+			require.NoError(t, err)
+			nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+			require.NoError(t, err)
+			for _, su := range nw.ShadowUpstreams() {
+				require.Eventually(t, func() bool {
+					return su.EvmStatePoller().LatestBlock() >= 1
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+
+			beforeErrErr := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+				"upstream": tc.shadowId, "category": method, "primary_presence": "error", "shadow_presence": "error",
+			})
+			beforeIdent := shadowCmpCount(telemetry.MetricShadowResponseIdenticalTotal, map[string]string{
+				"upstream": tc.shadowId, "category": method,
+			})
+			beforeMismatch := shadowCmpCount(telemetry.MetricShadowResponseMismatchTotal, map[string]string{
+				"upstream": tc.shadowId, "category": method,
+			})
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x1"]}`))
+			_, fwdErr := prj.Forward(ctx, nw.Id(), req)
+			require.Error(t, fwdErr)
+
+			require.Eventually(t, func() bool {
+				return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+					"upstream": tc.shadowId, "category": method, "primary_presence": "error", "shadow_presence": "error",
+				}) >= beforeErrErr+1
+			}, 2*time.Second, 10*time.Millisecond)
+			assert.Equal(t, beforeIdent+tc.wantIdent, shadowCmpCount(telemetry.MetricShadowResponseIdenticalTotal, map[string]string{
+				"upstream": tc.shadowId, "category": method,
+			}))
+			assert.Equal(t, beforeMismatch, shadowCmpCount(telemetry.MetricShadowResponseMismatchTotal, map[string]string{
+				"upstream": tc.shadowId, "category": method,
+			}))
+		})
+	}
+}
+
+// TestResultPresence_ShadowTransitionUsesPrimaryFinalityWhenShadowLags verifies
+// that shadow presence transitions always use the primary/request finality
+// basis for both shadow successes and shadow errors even when the shadow node's
+// finalized height lags behind primary.
+func TestResultPresence_ShadowTransitionUsesPrimaryFinalityWhenShadowLags(t *testing.T) {
+	const shadowId = "shadow-finality-lag"
+	const method = "eth_getBalance"
+
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+
+	// Primary rpc1: latest=0x100, finalized=0x80 (so block 0x50 is finalized on primary).
+	gock.New("http://rpc1.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x7b"})
+	gock.New("http://rpc1.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_syncing") }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": false})
+	gock.New("http://rpc1.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_getBlockByNumber") && strings.Contains(b, "latest")
+		}).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0x100", "timestamp": "0x6702a8f0"}})
+	gock.New("http://rpc1.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_getBlockByNumber") && strings.Contains(b, "finalized")
+		}).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0x80", "timestamp": "0x6702a8e0"}})
+
+	// Shadow rpc2: latest=0x100, finalized=0x10 (lags behind block 0x50 -> unfinalized on shadow).
+	gock.New("http://rpc2.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x7b"})
+	gock.New("http://rpc2.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_syncing") }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": false})
+	gock.New("http://rpc2.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_getBlockByNumber") && strings.Contains(b, "latest")
+		}).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0x100", "timestamp": "0x6702a8f0"}})
+	gock.New("http://rpc2.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			b := util.SafeReadBody(r)
+			return strings.Contains(b, "eth_getBlockByNumber") && strings.Contains(b, "finalized")
+		}).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": map[string]interface{}{"number": "0x10", "timestamp": "0x6702a800"}})
+
+	gock.New("http://rpc1.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x10"})
+
+	// Shadow call 1 succeeds; shadow call 2 fails with 503.
+	gock.New("http://rpc2.localhost").Post("").
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+		Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x10"})
+	gock.New("http://rpc2.localhost").Post("").
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
+		Reply(503).BodyString("service unavailable")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	rate := 1.0
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "prj_shadow_finality_basis",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(100 * time.Millisecond),
+					StatePollerDebounce: common.Duration(25 * time.Millisecond),
+				},
+			},
+			{
+				Id:       shadowId,
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(100 * time.Millisecond),
+					StatePollerDebounce: common.Duration(25 * time.Millisecond),
+				},
+				Shadow: &common.ShadowUpstreamConfig{Enabled: true, SampleRate: &rate},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("prj_shadow_finality_basis")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+
+	// Wait until primary has finalized >= 0x80 and shadow has finalized == 0x10.
+	require.Eventually(t, func() bool {
+		var pFin, sFin int64
+		for _, u := range nw.AllUpstreams() {
+			if u.Id() == "rpc1" && u.EvmStatePoller() != nil {
+				pFin = u.EvmStatePoller().FinalizedBlock()
+			}
+		}
+		for _, su := range nw.ShadowUpstreams() {
+			if su.Id() == shadowId && su.EvmStatePoller() != nil {
+				sFin = su.EvmStatePoller().FinalizedBlock()
+			}
+		}
+		return pFin >= 0x80 && sFin == 0x10
+	}, 3*time.Second, 10*time.Millisecond)
+
+	finPresBefore := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+		"upstream": shadowId, "category": method, "finality": "finalized", "primary_presence": "present", "shadow_presence": "present",
+	})
+	finErrBefore := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+		"upstream": shadowId, "category": method, "finality": "finalized", "primary_presence": "present", "shadow_presence": "error",
+	})
+	unfinPresBefore := shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+		"upstream": shadowId, "category": method, "finality": "unfinalized", "primary_presence": "present", "shadow_presence": "present",
+	})
+
+	// Request 1: shadow succeeds -> must record under finalized (primary basis), NOT unfinalized.
+	req1 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x50"]}`))
+	resp1, err := prj.Forward(ctx, nw.Id(), req1)
+	require.NoError(t, err)
+	resp1.Release()
+
+	require.Eventually(t, func() bool {
+		return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+			"upstream": shadowId, "category": method, "finality": "finalized", "primary_presence": "present", "shadow_presence": "present",
+		}) >= finPresBefore+1
+	}, 2*time.Second, 10*time.Millisecond, "shadow success behind primary finalized head must still use primary finalized label")
+	assert.Equal(t, unfinPresBefore, shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+		"upstream": shadowId, "category": method, "finality": "unfinalized", "primary_presence": "present", "shadow_presence": "present",
+	}), "shadow success must NOT switch presence transition finality to shadow's lagging unfinalized label")
+
+	// Request 2: shadow errors -> also records under finalized (consistent basis).
+	req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x50"]}`))
+	resp2, err := prj.Forward(ctx, nw.Id(), req2)
+	require.NoError(t, err)
+	resp2.Release()
+
+	require.Eventually(t, func() bool {
+		return shadowCmpCount(telemetry.MetricShadowPresenceTransitionTotal, map[string]string{
+			"upstream": shadowId, "category": method, "finality": "finalized", "primary_presence": "present", "shadow_presence": "error",
+		}) >= finErrBefore+1
+	}, 2*time.Second, 10*time.Millisecond, "shadow error must record under the same primary finalized label")
+}

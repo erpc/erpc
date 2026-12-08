@@ -3,6 +3,7 @@ package erpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -125,6 +126,11 @@ func (p *PreparedProject) executeShadowRequests(
 			primaryPresence = resp.ResultPresence(ctx).String()
 		}
 		resp.RUnlock()
+		if primaryFinality == common.DataFinalityStateUnknown {
+			if pf := resp.Finality(ctx); pf != common.DataFinalityStateUnknown {
+				primaryFinality = pf
+			}
+		}
 
 		// The block the primary was sent, read once at mirror entry, for the
 		// PinBlockTag rewrite below: the answer's own number, else the number
@@ -257,19 +263,22 @@ func (p *PreparedProject) executeShadowRequests(
 					primaryPresence,
 					common.ShadowPresenceError,
 				).Inc()
-				primaryReverted := false
+				var primaryExecErr error
 				if resp != nil && primaryEnvelopeErr {
 					if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
 						if network.Architecture() == common.ArchitectureEvm {
 							if evmErr := evm.ExtractJsonRpcError(&http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, resp, jrr, nil); evmErr != nil && common.HasErrorCode(evmErr, common.ErrCodeEndpointExecutionException) {
-								primaryReverted = true
+								primaryExecErr = evmErr
 							}
 						}
 					}
 				} else if primaryErr != nil && common.HasErrorCode(primaryErr, common.ErrCodeEndpointExecutionException) {
-					primaryReverted = true
+					primaryExecErr = primaryErr
 				}
-				if primaryReverted {
+				pCode, pData, pExecOk := executionExceptionVerdict(primaryExecErr)
+				sCode, sData, sExecOk := executionExceptionVerdict(errForward)
+				sameExecutionVerdict := pExecOk && sExecOk && pCode == sCode && pData == sData
+				if sameExecutionVerdict {
 					telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 						p.Config.Id,
 						ups.VendorName(),
@@ -282,13 +291,14 @@ func (p *PreparedProject) executeShadowRequests(
 						Str("networkId", network.Id()).
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
-						Msg("shadow and primary both reached an execution verdict")
+						Msg("shadow and primary both reached the same execution verdict")
 				} else if resp == nil || primaryEnvelopeErr {
 					// Primary failed with a non-execution error (e.g. 503/timeout or a
-					// staticResponses JSON-RPC -32603 error envelope) while shadow
-					// reached an execution revert: error -> error is already recorded
-					// in MetricShadowPresenceTransitionTotal, so neither count it as
-					// an identical verdict nor as a result-versus-revert mismatch.
+					// staticResponses JSON-RPC -32603 error envelope) or with a distinct
+					// execution verdict (e.g. insufficient funds -32003 vs revert 3, or
+					// different revert data): error -> error is already recorded in
+					// MetricShadowPresenceTransitionTotal, so neither count it as an
+					// identical verdict nor as a result-versus-revert mismatch.
 					p.Logger.Debug().
 						Err(errForward).
 						AnErr("primaryErr", primaryErr).
@@ -299,7 +309,7 @@ func (p *PreparedProject) executeShadowRequests(
 						Str("primaryPresence", primaryPresence).
 						Str("shadowPresence", common.ShadowPresenceError).
 						Object("request", shadowReq).
-						Msg("shadow reverted while primary failed with non-execution error")
+						Msg("shadow execution verdict differed from primary error")
 				} else {
 					telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 						p.Config.Id,
@@ -417,13 +427,16 @@ func (p *PreparedProject) executeShadowRequests(
 			if sf := shadowResp.Finality(shadowCtx); sf != common.DataFinalityStateUnknown {
 				finality = sf.String()
 			}
+			// Always label presence transitions with primary/request finality so
+			// shadow success and shadow error paths share one finality basis even
+			// when the shadow node's finalized head lags behind primary.
 			telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
 				p.Config.Id,
 				ups.VendorName(),
 				network.Label(),
 				ups.Id(),
 				method,
-				finality,
+				finalityLabel,
 				primaryPresence,
 				shadowPresenceLabel,
 			).Inc()
@@ -432,15 +445,16 @@ func (p *PreparedProject) executeShadowRequests(
 			// envelope such as staticResponses) while shadow produced a response.
 			if resp == nil || primaryEnvelopeErr {
 				if shadowEnvelopeErr {
-					sameErrCode := false
+					sameErrEnvelope := false
 					if resp != nil {
 						pjrr, pjerr := resp.JsonRpcResponse(ctx)
 						sjrr, sjerr := shadowResp.JsonRpcResponse(shadowCtx)
 						if pjerr == nil && pjrr != nil && pjrr.Error != nil && sjerr == nil && sjrr != nil && sjrr.Error != nil {
-							sameErrCode = pjrr.Error.Code == sjrr.Error.Code
+							sameErrEnvelope = pjrr.Error.Code == sjrr.Error.Code &&
+								normalizeExecErrorData(pjrr.Error.Data) == normalizeExecErrorData(sjrr.Error.Data)
 						}
 					}
-					if sameErrCode {
+					if sameErrEnvelope {
 						telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 							p.Config.Id,
 							ups.VendorName(),
@@ -595,4 +609,44 @@ func (p *PreparedProject) executeShadowRequests(
 			}
 		}()
 	}
+}
+
+// executionExceptionVerdict extracts the normalized JSON-RPC error code and
+// normalized execution data from an ErrEndpointExecutionException so shadow
+// comparison only treats two execution exceptions as identical when they agree
+// on both client-visible verdict code (e.g. revert 3 vs insufficient funds
+// -32003) and revert/execution payload data.
+func executionExceptionVerdict(err error) (common.JsonRpcErrorNumber, string, bool) {
+	if err == nil || !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+		return 0, "", false
+	}
+	var jre *common.ErrJsonRpcExceptionInternal
+	if !errors.As(err, &jre) || jre == nil {
+		return 0, "", false
+	}
+	var rawData interface{}
+	if jre.Details != nil {
+		rawData = jre.Details["data"]
+	}
+	return jre.NormalizedCode(), normalizeExecErrorData(rawData), true
+}
+
+// normalizeExecErrorData normalizes optional JSON-RPC error data for shadow
+// verdict comparison: absent data and empty "0x" both normalize to "", while
+// non-empty hex payloads compare case-insensitively with exact byte width.
+func normalizeExecErrorData(raw interface{}) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		s = strings.TrimSpace(s)
+		if s == "" || strings.EqualFold(s, "0x") {
+			return ""
+		}
+		return strings.ToLower(s)
+	}
+	if b, err := common.SonicCfg.Marshal(raw); err == nil {
+		return string(b)
+	}
+	return fmt.Sprint(raw)
 }

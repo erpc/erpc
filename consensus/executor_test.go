@@ -203,12 +203,19 @@ func TestConsensus_FourParticipantsTwoNullTwoErrorDisputesUnderDefaults(t *testi
 		t.Run(name, func(t *testing.T) {
 			logger := zerolog.New(zerolog.NewTestWriter(t))
 
+			cfg := &common.ConsensusPolicyConfig{
+				MaxParticipants:    4,
+				AgreementThreshold: 2,
+			}
+			require.NoError(t, cfg.SetDefaults())
+
 			pol := NewConsensusPolicyBuilder().
-				WithMaxParticipants(4).
-				WithAgreementThreshold(2).
-				WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
-				WithPreferNonEmpty(true).
-				WithPreferLargerResponses(false).
+				WithMaxParticipants(cfg.MaxParticipants).
+				WithAgreementThreshold(cfg.AgreementThreshold).
+				WithDisputeBehavior(cfg.DisputeBehavior).
+				WithLowParticipantsBehavior(cfg.LowParticipantsBehavior).
+				WithPreferNonEmpty(*cfg.PreferNonEmpty).
+				WithPreferLargerResponses(*cfg.PreferLargerResponses).
 				WithLogger(&logger).
 				Build()
 
@@ -272,12 +279,19 @@ func TestConsensus_FourParticipantsTwoSuccessTwoRevertDisputesRegardlessOfOrder(
 		t.Run(name, func(t *testing.T) {
 			logger := zerolog.New(zerolog.NewTestWriter(t))
 
+			cfg := &common.ConsensusPolicyConfig{
+				MaxParticipants:    4,
+				AgreementThreshold: 2,
+			}
+			require.NoError(t, cfg.SetDefaults())
+
 			pol := NewConsensusPolicyBuilder().
-				WithMaxParticipants(4).
-				WithAgreementThreshold(2).
-				WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
-				WithPreferNonEmpty(true).
-				WithPreferLargerResponses(false).
+				WithMaxParticipants(cfg.MaxParticipants).
+				WithAgreementThreshold(cfg.AgreementThreshold).
+				WithDisputeBehavior(cfg.DisputeBehavior).
+				WithLowParticipantsBehavior(cfg.LowParticipantsBehavior).
+				WithPreferNonEmpty(*cfg.PreferNonEmpty).
+				WithPreferLargerResponses(*cfg.PreferLargerResponses).
 				WithLogger(&logger).
 				Build()
 

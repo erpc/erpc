@@ -382,12 +382,21 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 		},
 		{
 			name:      "CanonicalZeroHexVariantsAreIdentical",
-			method:    "shadowcmp_canonicalzero",
-			params:    `[]`,
+			method:    "eth_getBalance",
+			params:    `["0x0000000000000000000000000000000000000001","0x1"]`,
 			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
 			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x0000"}`,
 			wantIgn:   shadowCmpOutcome{identical: 1},
 			wantPlain: shadowCmpOutcome{identical: 1},
+		},
+		{
+			name:      "DistinctZeroWidthDataMismatches",
+			method:    "eth_getCode",
+			params:    `["0x0000000000000000000000000000000000000001","0x1"]`,
+			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x00"}`,
+			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x0000"}`,
+			wantIgn:   shadowCmpOutcome{mismatch: 1},
+			wantPlain: shadowCmpOutcome{mismatch: 1},
 		},
 		{
 			name:      "IgnoredFieldDifferenceOnlyMatchesWhenConfigured",

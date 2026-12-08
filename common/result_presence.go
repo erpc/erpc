@@ -198,6 +198,35 @@ func IsTxLookupMethod(method string) bool {
 	}
 }
 
+// IsQuantityResultMethod reports whether method's documented top-level hex
+// string result is an EVM QUANTITY (numeric value where leading zeros are
+// non-significant, e.g. "0x0" == "0x0000" and "0x1" == "0x01"). All other
+// methods — including EVM DATA methods (`eth_call`, `eth_getCode`,
+// `eth_getStorageAt`, raw transaction/block getters) and opaque/unknown
+// methods — preserve exact hex byte width during canonical hashing.
+func IsQuantityResultMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "eth_blocknumber",
+		"eth_chainid",
+		"eth_gasprice",
+		"eth_maxpriorityfeepergas",
+		"eth_blobbasefee",
+		"eth_estimategas",
+		"eth_getbalance",
+		"eth_gettransactioncount",
+		"eth_getblocktransactioncountbyhash",
+		"eth_getblocktransactioncountbynumber",
+		"eth_getunclecountbyblockhash",
+		"eth_getunclecountbyblocknumber",
+		"eth_protocolversion",
+		"eth_hashrate",
+		"net_peercount":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsStrictObjectMethod reports whether method's documented non-null JSON-RPC
 // result is strictly a non-empty JSON object (`{...}`), so any non-object
 // value (including scalar placeholders like `"0x"`, `"0x0"`, `""`, `0`,
@@ -210,8 +239,25 @@ func IsStrictObjectMethod(method string) bool {
 		"eth_gettransactionbyblocknumberandindex",
 		"eth_getunclebyblockhashandindex",
 		"eth_getunclebyblocknumberandindex",
+		"trace_get",
+		"trace_replaytransaction",
+		"arbtrace_replaytransaction",
 		"gettransaction",
 		"getconfirmedtransaction":
+		return true
+	default:
+		return false
+	}
+}
+
+// isStrictNonEmptyArrayMethod reports whether method's documented non-null
+// JSON-RPC result is strictly a non-empty JSON array (`[...]`) of traces for
+// a single transaction (so `[]`, `null`, objects, or scalar placeholders like
+// `"0x"` / `"0x0"` all indicate absence rather than a present trace).
+func isStrictNonEmptyArrayMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "trace_transaction",
+		"arbtrace_transaction":
 		return true
 	default:
 		return false
@@ -312,6 +358,12 @@ func ClassifyResultBytes(method string, raw []byte) ResultPresence {
 	}
 	if IsStrictObjectMethod(method) {
 		if b[0] != '{' || b[len(b)-1] != '}' || len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
+			return ResultAbsent
+		}
+		return ResultPresent
+	}
+	if isStrictNonEmptyArrayMethod(method) {
+		if b[0] != '[' || b[len(b)-1] != ']' || len(trimASCIIWhitespace(b[1:len(b)-1])) == 0 {
 			return ResultAbsent
 		}
 		return ResultPresent

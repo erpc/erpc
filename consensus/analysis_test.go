@@ -251,3 +251,68 @@ func TestConsensusAnalysis_CanonicalHashPreservesTypeAndArrayPositions(t *testin
 		})
 	}
 }
+
+func TestConsensusAnalysis_PreservesByteWidthForEvmDataVsQuantity(t *testing.T) {
+	lg := zerolog.Nop()
+	cfg := &config{
+		maxParticipants:         3,
+		agreementThreshold:      2,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+		preferNonEmpty:          true,
+		preferLargerResponses:   false,
+	}
+
+	// EVM DATA methods (eth_call, eth_getCode) preserve hex byte width so
+	// distinct zero-filled byte strings ("0x00" vs "0x0000") never form a quorum.
+	for _, method := range []string{"eth_call", "eth_getCode"} {
+		t.Run(method+"_DistinctZeroWidthBytesDoNotAgree", func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[]}`))
+			ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+			jr1, err := common.NewJsonRpcResponse(1, "0x00", nil)
+			require.NoError(t, err)
+			jr2, err := common.NewJsonRpcResponse(1, "0x0000", nil)
+			require.NoError(t, err)
+			jr3, err := common.NewJsonRpcResponse(1, "0x01", nil)
+			require.NoError(t, err)
+
+			results := []*execResult{
+				{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr1), Upstream: common.NewFakeUpstream("u1")},
+				{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr2), Upstream: common.NewFakeUpstream("u2")},
+				{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr3), Upstream: common.NewFakeUpstream("u3")},
+			}
+			analysis := newConsensusAnalysis(&lg, ctx, cfg, results)
+			assert.Len(t, analysis.groups, 3, "%s: distinct zero-filled byte widths must form separate groups", method)
+			e := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+			outcome := e.determineWinner(ctx, &lg, analysis)
+			require.Error(t, outcome.Error, "%s: 1x 0x00 + 1x 0x0000 + 1x 0x01 must dispute rather than reach threshold 2", method)
+			assert.True(t, common.HasErrorCode(outcome.Error, common.ErrCodeConsensusDispute))
+		})
+	}
+
+	// EVM QUANTITY methods still normalize leading hex zeros ("0x0" == "0x0000").
+	t.Run("eth_getBalance_ZeroQuantitiesAgree", func(t *testing.T) {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`))
+		ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+		jr1, err := common.NewJsonRpcResponse(1, "0x0", nil)
+		require.NoError(t, err)
+		jr2, err := common.NewJsonRpcResponse(1, "0x0000", nil)
+		require.NoError(t, err)
+		jr3, err := common.NewJsonRpcResponse(1, "0x1", nil)
+		require.NoError(t, err)
+
+		results := []*execResult{
+			{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr1), Upstream: common.NewFakeUpstream("u1")},
+			{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr2), Upstream: common.NewFakeUpstream("u2")},
+			{Result: common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr3), Upstream: common.NewFakeUpstream("u3")},
+		}
+		analysis := newConsensusAnalysis(&lg, ctx, cfg, results)
+		assert.Len(t, analysis.groups, 2, "eth_getBalance: 0x0 and 0x0000 must merge into one quantity group")
+		e := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+		outcome := e.determineWinner(ctx, &lg, analysis)
+		require.NoError(t, outcome.Error)
+		require.NotNil(t, outcome.Result)
+	})
+}

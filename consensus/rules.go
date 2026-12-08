@@ -567,9 +567,9 @@ var consensusRules = []consensusRule{
 			if !a.config.preferNonEmpty {
 				return false
 			}
-			acceptMostCommon := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
-				a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
-			if !acceptMostCommon {
+			isDisputeAcceptMost := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult
+			isLowParticipantsAcceptMost := a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult && a.isLowParticipants(a.config.agreementThreshold)
+			if !(isDisputeAcceptMost || isLowParticipantsAcceptMost) {
 				return false
 			}
 			best := a.getBestByCount()
@@ -1027,7 +1027,7 @@ var shortCircuitRules = []shortCircuitRule{
 			// over Empty / MissingData-abstention results, never over an already-
 			// agreed ConsensusError, so waiting cannot change the winner here.
 			acceptMostCommon := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
-				a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
+				(a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult && a.isLowParticipants(a.config.agreementThreshold))
 			if acceptMostCommon && (a.config.preferNonEmpty || a.config.preferLargerResponses) {
 				return false
 			}

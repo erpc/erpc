@@ -90,6 +90,16 @@ func TestClassifyResultBytes_Semantics(t *testing.T) {
 		{"debug_traceTransaction_custom_0x", "debug_traceTransaction", `"0x"`, ResultPresent},
 		{"debug_traceTransaction_null", "debug_traceTransaction", `null`, ResultAbsent},
 
+		// Standard Parity/Erigon/Reth trace_transaction (array) and trace_get (object) reject scalar placeholders.
+		{"trace_transaction_scalar_0x", "trace_transaction", `"0x"`, ResultAbsent},
+		{"trace_transaction_scalar_0x0", "trace_transaction", `"0x0"`, ResultAbsent},
+		{"trace_transaction_empty_array", "trace_transaction", `[]`, ResultAbsent},
+		{"trace_transaction_valid_array", "trace_transaction", `[{"action":{"callType":"call"}}]`, ResultPresent},
+		{"trace_get_scalar_0x", "trace_get", `"0x"`, ResultAbsent},
+		{"trace_get_scalar_0x0", "trace_get", `"0x0"`, ResultAbsent},
+		{"trace_get_empty_array", "trace_get", `[]`, ResultAbsent},
+		{"trace_get_valid_object", "trace_get", `{"action":{"callType":"call"}}`, ResultPresent},
+
 		// Transaction broadcast methods require a protocol-valid tx hash or 64-byte base58 signature.
 		{"eth_sendRawTransaction_valid_hash", "eth_sendRawTransaction", `"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`, ResultPresent},
 		{"eth_sendRawTransaction_0x0", "eth_sendRawTransaction", `"0x0"`, ResultAbsent},
@@ -133,13 +143,41 @@ func TestCanonicalHash_PreservesRootIdentity(t *testing.T) {
 		seen[h] = name
 	}
 
-	// All-zero hex scalars of different lengths still normalize to the same hash
-	// so "0x0" and "0x00" agree in consensus.
-	h0, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0"`), nil).CanonicalHash()
-	require.NoError(t, err)
-	h00, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x00000000"`), nil).CanonicalHash()
-	require.NoError(t, err)
-	assert.Equal(t, h0, h00, "zero hex scalars should normalize identically")
+	// EVM QUANTITY methods normalize leading hex zeros ("0x0" == "0x00000000",
+	// "0x1" == "0x01"), while EVM DATA methods (eth_call, eth_getCode,
+	// eth_getStorageAt) and opaque/methodless hashes preserve exact byte width.
+	for _, qtyMethod := range []string{"eth_getBalance", "eth_maxPriorityFeePerGas", "eth_blockNumber"} {
+		h0, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0"`), nil).CanonicalHashForMethod(qtyMethod)
+		require.NoError(t, err)
+		h00, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x00000000"`), nil).CanonicalHashForMethod(qtyMethod)
+		require.NoError(t, err)
+		assert.Equal(t, h0, h00, "%s: zero hex quantities must normalize identically", qtyMethod)
+
+		h1, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x1"`), nil).CanonicalHashForMethod(qtyMethod)
+		require.NoError(t, err)
+		h01, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x01"`), nil).CanonicalHashForMethod(qtyMethod)
+		require.NoError(t, err)
+		assert.Equal(t, h1, h01, "%s: leading-zero hex quantities must normalize identically", qtyMethod)
+	}
+	for _, dataMethod := range []string{"eth_call", "eth_getCode", "eth_getStorageAt", ""} {
+		h00, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x00"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		h0000, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0000"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		assert.NotEqual(t, h00, h0000, "method=%q: distinct zero-filled DATA widths must produce different hashes", dataMethod)
+
+		h01, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x01"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		h0001, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0001"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		assert.NotEqual(t, h01, h0001, "method=%q: leading-zero DATA widths must produce different hashes", dataMethod)
+
+		hUpper, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0X00Ab"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		hLower, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x00ab"`), nil).CanonicalHashForMethod(dataMethod)
+		require.NoError(t, err)
+		assert.Equal(t, hUpper, hLower, "method=%q: hex case differences at equal byte width must agree", dataMethod)
+	}
 
 	// Empty object after stripping all-emptyish fields still hashes as {} (not null or []).
 	hObjEmpty, err := MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{"a":null,"b":"0x0"}`), nil).CanonicalHash()

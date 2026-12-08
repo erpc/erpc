@@ -725,7 +725,11 @@ func (r *NormalizedResponse) Hash(ctx ...context.Context) (string, error) {
 		return "", err
 	}
 
-	return jrr.CanonicalHash(ctx...)
+	method := ""
+	if req := r.Request(); req != nil {
+		method, _ = req.Method()
+	}
+	return jrr.CanonicalHashForMethod(method, ctx...)
 }
 
 func (r *NormalizedResponse) HashWithIgnoredFields(ignoreFields []string, ctx ...context.Context) (string, error) {
@@ -738,7 +742,11 @@ func (r *NormalizedResponse) HashWithIgnoredFields(ignoreFields []string, ctx ..
 		return "", err
 	}
 
-	return jrr.CanonicalHashWithIgnoredFields(ignoreFields, ctx...)
+	method := ""
+	if req := r.Request(); req != nil {
+		method, _ = req.Method()
+	}
+	return jrr.CanonicalHashWithIgnoredFieldsForMethod(method, ignoreFields, ctx...)
 }
 
 func (r *NormalizedResponse) Size(ctx ...context.Context) (int, error) {

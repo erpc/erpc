@@ -734,14 +734,22 @@ func resultOrErrorToHash(r *execResult, ctx context.Context, config *config) (st
 		return "", errNoJsonRpcResponse
 	}
 
-	if config.ignoreFields != nil {
-		if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok {
-			if method, err := originalReq.Method(); err == nil {
-				if fields, ok := methodFields(config.ignoreFields, method); ok {
-					return jr.CanonicalHashWithIgnoredFields(fields, ctx)
-				}
-			}
+	method := ""
+	if r.Result != nil {
+		if req := r.Result.Request(); req != nil {
+			method, _ = req.Method()
 		}
 	}
-	return jr.CanonicalHash()
+	if method == "" && ctx != nil {
+		if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
+			method, _ = originalReq.Method()
+		}
+	}
+
+	if config.ignoreFields != nil && method != "" {
+		if fields, ok := methodFields(config.ignoreFields, method); ok {
+			return jr.CanonicalHashWithIgnoredFieldsForMethod(method, fields, ctx)
+		}
+	}
+	return jr.CanonicalHashForMethod(method, ctx)
 }
