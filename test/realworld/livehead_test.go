@@ -1130,6 +1130,13 @@ func p20AsymSlow() spec {
 					probed = true
 					break
 				}
+				// Verify the lane head did not advance during the probe; if it
+				// moved, retry so the routing check only judges requests that
+				// targeted the pod's current head at routing time.
+				var bnPost hexutil.Uint64
+				if err := s.call(p.idx, &bnPost, "eth_blockNumber"); err != nil || uint64(bnPost) != head {
+					continue
+				}
 				if canon := s.chain.CanonAt(head); canon != nil && answerHash(raw, nil) != canon.Hash.Hex() {
 					s.violate(s.name, "pod-%d: uncached numbered head read eth_getBlockByNumber(%d, true) returned %s, want %s", p.idx+1, head, answerHash(raw, nil), canon.Hash.Hex())
 				}
