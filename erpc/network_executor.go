@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -287,7 +286,11 @@ func (e *networkExecutor) runRetryHedge(
 	consensusSlot bool,
 	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
-	hedgeWrapped := func(ctx context.Context) (*common.NormalizedResponse, error) {
+	skipOnRetry := e.cfg != nil && e.cfg.Hedge != nil && e.cfg.Hedge.SkipOnRetry
+	hedgeWrapped := func(ctx context.Context, attempt int) (*common.NormalizedResponse, error) {
+		if attempt > 0 && skipOnRetry {
+			return inner(ctx, req)
+		}
 		return e.runHedge(ctx, req, inner, consensusSlot, pace)
 	}
 	return e.runRetry(ctx, req, hedgeWrapped, pace)
@@ -296,7 +299,7 @@ func (e *networkExecutor) runRetryHedge(
 func (e *networkExecutor) runRetry(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	hedged func(ctx context.Context) (*common.NormalizedResponse, error),
+	hedged func(ctx context.Context, attempt int) (*common.NormalizedResponse, error),
 	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	maxAttempts := 1
@@ -335,7 +338,7 @@ func (e *networkExecutor) runRetry(
 			st.NetworkAttempts.Add(1)
 		}
 
-		resp, err := hedged(ctx)
+		resp, err := hedged(ctx, attempt)
 
 		// If the lifecycle context fired during the attempt, surface the
 		// ctx cause directly instead of wrapping as retry-exhausted.
@@ -727,10 +730,11 @@ func (e *networkExecutor) runHedge(
 	delayFn := func(int) time.Duration {
 		return delay
 	}
-	var fireCount atomic.Int32
+	skipTags := e.cfg.Hedge.SkipTags
 	wrapInner := func(hctx context.Context) (*common.NormalizedResponse, error) {
-		idx := fireCount.Add(1)
-		_ = idx // hedge tag could be carried via a typed context value
+		if failsafe.HedgeAttemptIndex(hctx) > 0 && len(skipTags) > 0 {
+			hctx = common.WithHedgeSkipTags(hctx, skipTags)
+		}
 		return inner(hctx, req)
 	}
 	// A consensus slot casts one vote. The race returned its kept or last
@@ -741,16 +745,19 @@ func (e *networkExecutor) runHedge(
 	// votes (consensus.SlotVoteRank): the earliest on a tie, the race's
 	// answer over an equal one.
 	var (
-		vote     *common.NormalizedResponse
-		voteErr  error
-		voteRank int
-		voted    bool
+		vote        *common.NormalizedResponse
+		voteErr     error
+		voteRank    int
+		voted       bool
+		lastRealErr error
 	)
 	keep := func(r *common.NormalizedResponse, err error) bool {
 		if consensusSlot {
 			if rank := consensus.SlotVoteRank(ctx, r, err); !voted || rank > voteRank {
 				vote, voteErr, voteRank, voted = r, err, rank, true
 			}
+		} else if err != nil && !common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) {
+			lastRealErr = err
 		}
 		kept := false
 		defer func() {
@@ -845,6 +852,22 @@ func (e *networkExecutor) runHedge(
 		},
 		OnIdle: pace.IdleUntil,
 	}
+	if !consensusSlot && e.cfg.Hedge.StopOnFastFailure {
+		hooks.StopWhenIdle = func(r any, err error) bool {
+			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
+				return true
+			}
+			if err != nil {
+				if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
+					return true
+				}
+				if e.HasRetry() {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	resp, err := failsafe.RunHedged[*common.NormalizedResponse](
 		ctx, e.cfg.Hedge.MaxCount, delayFn, wrapInner, keep, release, hooks,
 	)
@@ -853,6 +876,9 @@ func (e *networkExecutor) runHedge(
 			resp.Release()
 		}
 		return vote, voteErr
+	}
+	if !consensusSlot && resp == nil && common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) && lastRealErr != nil {
+		return nil, lastRealErr
 	}
 	return resp, err
 }

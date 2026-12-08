@@ -1966,15 +1966,41 @@ func (c *TimeoutPolicyConfig) applyLegacySiblings(quantile float64, minD, maxD D
 type HedgePolicyConfig struct {
 	Delay    *AdaptiveDuration `yaml:"delay,omitempty" json:"delay,omitempty" tstype:"Duration | AdaptiveDuration"`
 	MaxCount int               `yaml:"maxCount" json:"maxCount"`
+	// SkipTags excludes upstreams carrying any matching tag (exact or glob, e.g.
+	// "tier:expensive") from speculative hedge attempts (idx > 0). Primary and
+	// failover attempts are unaffected, so expensive upstreams remain available
+	// for genuine failover while speculative latency hedges stay on cheaper tiers.
+	SkipTags []string `yaml:"skipTags,omitempty" json:"skipTags,omitempty"`
+	// SkipOnRetry, when true, skips hedging on network retry attempts
+	// (attempt > 0). Attempt 0 still hedges for tail-latency protection while
+	// retries run directly without multiplying load by retries × (1 + maxCount).
+	SkipOnRetry    bool `yaml:"skipOnRetry,omitempty" json:"skipOnRetry,omitempty"`
+	skipOnRetrySet bool `yaml:"-" json:"-"`
+	// StopOnFastFailure, when true, ends the hedge race immediately on a
+	// non-consensus sweep when all in-flight attempts finish (pending == 0)
+	// before the next hedge timer fires, returning straight to the outer retry
+	// policy instead of sleeping for hedgeDelay to run a duplicate full sweep.
+	StopOnFastFailure    bool `yaml:"stopOnFastFailure,omitempty" json:"stopOnFastFailure,omitempty"`
+	stopOnFastFailureSet bool `yaml:"-" json:"-"`
 }
 
 func (c *HedgePolicyConfig) Copy() *HedgePolicyConfig {
 	if c == nil {
 		return nil
 	}
+	var skipTags []string
+	if c.SkipTags != nil {
+		skipTags = make([]string, len(c.SkipTags))
+		copy(skipTags, c.SkipTags)
+	}
 	return &HedgePolicyConfig{
-		Delay:    c.Delay.Copy(),
-		MaxCount: c.MaxCount,
+		Delay:                c.Delay.Copy(),
+		MaxCount:             c.MaxCount,
+		SkipTags:             skipTags,
+		SkipOnRetry:          c.SkipOnRetry,
+		skipOnRetrySet:       c.skipOnRetrySet,
+		StopOnFastFailure:    c.StopOnFastFailure,
+		stopOnFastFailureSet: c.stopOnFastFailureSet,
 	}
 }
 
@@ -1983,11 +2009,14 @@ func (c *HedgePolicyConfig) Copy() *HedgePolicyConfig {
 // quantile/minDelay/maxDelay fields — siblings fold into Delay.
 func (c *HedgePolicyConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	type legacy struct {
-		Delay    *AdaptiveDuration `yaml:"delay,omitempty"`
-		MaxCount int               `yaml:"maxCount,omitempty"`
-		Quantile float64           `yaml:"quantile,omitempty"`
-		MinDelay Duration          `yaml:"minDelay,omitempty"`
-		MaxDelay Duration          `yaml:"maxDelay,omitempty"`
+		Delay             *AdaptiveDuration `yaml:"delay,omitempty"`
+		MaxCount          int               `yaml:"maxCount,omitempty"`
+		SkipTags          []string          `yaml:"skipTags,omitempty"`
+		SkipOnRetry       *bool             `yaml:"skipOnRetry,omitempty"`
+		StopOnFastFailure *bool             `yaml:"stopOnFastFailure,omitempty"`
+		Quantile          float64           `yaml:"quantile,omitempty"`
+		MinDelay          Duration          `yaml:"minDelay,omitempty"`
+		MaxDelay          Duration          `yaml:"maxDelay,omitempty"`
 	}
 	var raw legacy
 	if err := unmarshal(&raw); err != nil {
@@ -1995,6 +2024,15 @@ func (c *HedgePolicyConfig) UnmarshalYAML(unmarshal func(interface{}) error) err
 	}
 	c.Delay = raw.Delay
 	c.MaxCount = raw.MaxCount
+	c.SkipTags = raw.SkipTags
+	if raw.SkipOnRetry != nil {
+		c.SkipOnRetry = *raw.SkipOnRetry
+		c.skipOnRetrySet = true
+	}
+	if raw.StopOnFastFailure != nil {
+		c.StopOnFastFailure = *raw.StopOnFastFailure
+		c.stopOnFastFailureSet = true
+	}
 	c.applyLegacySiblings(raw.Quantile, raw.MinDelay, raw.MaxDelay)
 	return nil
 }
@@ -2005,11 +2043,14 @@ func (c *HedgePolicyConfig) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	type legacy struct {
-		Delay    *AdaptiveDuration `json:"delay,omitempty"`
-		MaxCount int               `json:"maxCount,omitempty"`
-		Quantile float64           `json:"quantile,omitempty"`
-		MinDelay json.RawMessage   `json:"minDelay,omitempty"`
-		MaxDelay json.RawMessage   `json:"maxDelay,omitempty"`
+		Delay             *AdaptiveDuration `json:"delay,omitempty"`
+		MaxCount          int               `json:"maxCount,omitempty"`
+		SkipTags          []string          `json:"skipTags,omitempty"`
+		SkipOnRetry       *bool             `json:"skipOnRetry,omitempty"`
+		StopOnFastFailure *bool             `json:"stopOnFastFailure,omitempty"`
+		Quantile          float64           `json:"quantile,omitempty"`
+		MinDelay          json.RawMessage   `json:"minDelay,omitempty"`
+		MaxDelay          json.RawMessage   `json:"maxDelay,omitempty"`
 	}
 	var raw legacy
 	if err := SonicCfg.Unmarshal(data, &raw); err != nil {
@@ -2025,6 +2066,15 @@ func (c *HedgePolicyConfig) UnmarshalJSON(data []byte) error {
 	}
 	c.Delay = raw.Delay
 	c.MaxCount = raw.MaxCount
+	c.SkipTags = raw.SkipTags
+	if raw.SkipOnRetry != nil {
+		c.SkipOnRetry = *raw.SkipOnRetry
+		c.skipOnRetrySet = true
+	}
+	if raw.StopOnFastFailure != nil {
+		c.StopOnFastFailure = *raw.StopOnFastFailure
+		c.stopOnFastFailureSet = true
+	}
 	c.applyLegacySiblings(raw.Quantile, minD, maxD)
 	return nil
 }
