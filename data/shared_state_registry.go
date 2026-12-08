@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
@@ -39,6 +41,16 @@ const CounterValueSchemaVersion = "v2"
 // ErrLockFenceLost is returned by CompareAndSetValue when the caller's
 // distributed lock lease expired or was acquired by another holder before commit.
 var ErrLockFenceLost = errors.New("distributed lock lease lost before commit")
+
+// ErrUnsupportedAtomicKV is returned when TouchValue or CompareAndSetValue is
+// invoked against a shared-state connector that does not implement atomic
+// expiry renewal or lock-fenced compare-and-set.
+var ErrUnsupportedAtomicKV = errors.New("shared state backend does not support atomic expiry renewal or lock-fenced compare-and-set")
+
+// ErrSharedStateCapacityExceeded is returned by the in-memory shared-state KV
+// store when inserting or growing a record would exceed configured MaxItems or
+// MaxTotalSize bounds.
+var ErrSharedStateCapacityExceeded = errors.New("shared state memory capacity exceeded")
 
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
@@ -120,7 +132,23 @@ func NewSharedStateRegistry(
 
 	var localKV *localEphemeralStore
 	if cfg.Connector.Driver == common.DriverMemory {
-		localKV = newLocalEphemeralStore()
+		maxItems := defaultLocalKVMaxItems
+		maxBytes := defaultLocalKVMaxBytes
+		if cfg.Connector.Memory != nil {
+			if cfg.Connector.Memory.MaxItems > 0 {
+				maxItems = cfg.Connector.Memory.MaxItems
+			}
+			if cfg.Connector.Memory.MaxTotalSize != "" {
+				if parsed, perr := humanize.ParseBytes(cfg.Connector.Memory.MaxTotalSize); perr == nil && parsed > 0 {
+					if parsed > uint64(math.MaxInt64) {
+						maxBytes = math.MaxInt64
+					} else {
+						maxBytes = int64(parsed)
+					}
+				}
+			}
+		}
+		localKV = newLocalEphemeralStoreWithLimits(maxItems, maxBytes)
 	}
 
 	return &sharedStateRegistry{

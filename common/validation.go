@@ -55,6 +55,9 @@ func (c *Config) Validate() error {
 	} else {
 		return fmt.Errorf("projects config is required")
 	}
+	if err := c.validateVirtualFiltersBackend(); err != nil {
+		return err
+	}
 	if c.RateLimiters != nil {
 		if err := c.RateLimiters.Validate(); err != nil {
 			return err
@@ -68,6 +71,42 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *Config) validateVirtualFiltersBackend() error {
+	enabled := false
+	for _, p := range c.Projects {
+		if p == nil {
+			continue
+		}
+		if p.NetworkDefaults != nil && p.NetworkDefaults.Evm != nil && p.NetworkDefaults.Evm.VirtualFilters != nil && p.NetworkDefaults.Evm.VirtualFilters.Enabled {
+			enabled = true
+			break
+		}
+		for _, n := range p.Networks {
+			if n != nil && n.Evm != nil && n.Evm.VirtualFilters != nil && n.Evm.VirtualFilters.Enabled {
+				enabled = true
+				break
+			}
+		}
+		if enabled {
+			break
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	if c.Database == nil || c.Database.SharedState == nil || c.Database.SharedState.Connector == nil {
+		return nil
+	}
+	driver := c.Database.SharedState.Connector.Driver
+	if driver == "" || driver == DriverMemory || driver == DriverRedis {
+		return nil
+	}
+	return fmt.Errorf(
+		"evm.virtualFilters requires database.sharedState.connector.driver to be 'memory' or 'redis' (got %q): atomic TTL renewal and lock-fenced CAS are not supported on other backends",
+		driver,
+	)
 }
 
 func (s *ServerConfig) Validate() error {

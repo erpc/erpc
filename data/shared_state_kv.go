@@ -11,7 +11,11 @@ import (
 	"github.com/erpc/erpc/common"
 )
 
-const sharedKVRangeKey = "v"
+const (
+	sharedKVRangeKey       = "v"
+	defaultLocalKVMaxItems = 100_000
+	defaultLocalKVMaxBytes = int64(64 * 1024 * 1024)
+)
 
 type valueExpirer interface {
 	Expire(ctx context.Context, partitionKey, rangeKey string, ttl time.Duration) (bool, error)
@@ -71,8 +75,7 @@ func (r *sharedStateRegistry) GetValue(ctx context.Context, key string) ([]byte,
 func (r *sharedStateRegistry) SetValue(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	fkey := r.namespacedKey(key)
 	if r.useLocalKV() {
-		r.ensureLocalKV().set(fkey, value, ttl)
-		return nil
+		return r.ensureLocalKV().set(fkey, value, ttl)
 	}
 	var ttlPtr *time.Duration
 	if ttl > 0 {
@@ -90,10 +93,7 @@ func (r *sharedStateRegistry) TouchValue(ctx context.Context, key string, ttl ti
 	if exp, ok := r.connector.(valueExpirer); ok {
 		return exp.Expire(ctx, fkey, sharedKVRangeKey, ttl)
 	}
-	// Connectors without atomic expiry-only renewal must never rewrite the full
-	// record value (which would risk rewinding concurrent cursor advances or
-	// resurrecting deleted records).
-	return false, nil
+	return false, ErrUnsupportedAtomicKV
 }
 
 func (r *sharedStateRegistry) CompareAndSetValue(
@@ -110,27 +110,7 @@ func (r *sharedStateRegistry) CompareAndSetValue(
 	if cas, ok := r.connector.(valueCompareAndSetter); ok {
 		return cas.CompareAndSet(ctx, fkey, sharedKVRangeKey, expectedOld, newValue, ttl, lock)
 	}
-	// Fallback for non-CAS test/custom connectors: verify current bytes match
-	// before writing so deleted or modified records are not blindly overwritten.
-	cur, err := r.connector.Get(ctx, ConnectorMainIndex, fkey, sharedKVRangeKey, nil)
-	if err != nil {
-		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !bytes.Equal(cur, expectedOld) {
-		return false, nil
-	}
-	var ttlPtr *time.Duration
-	if ttl > 0 {
-		t := ttl
-		ttlPtr = &t
-	}
-	if err := r.connector.Set(ctx, fkey, sharedKVRangeKey, newValue, ttlPtr); err != nil {
-		return false, err
-	}
-	return true, nil
+	return false, ErrUnsupportedAtomicKV
 }
 
 func (r *sharedStateRegistry) DeleteValue(ctx context.Context, key string) error {
@@ -166,18 +146,22 @@ func (r *sharedStateRegistry) LockKey(ctx context.Context, key string, ttl, wait
 	return r.connector.Lock(ctx, fkey+":lock", ttl, wait)
 }
 
-// localEphemeralStore provides strongly-consistent, TTL-expiring KV storage
-// and ref-counted lease-fenced per-key locking for single-process (memory driver)
-// shared state. Unlike Ristretto (MemoryConnector), writes are immediately visible
-// and never probabilistically dropped, and per-key locks are reclaimed once
-// unlocked so ephemeral keys (e.g. random filter IDs) never leak memory.
+// localEphemeralStore provides strongly-consistent, TTL-expiring, capacity-bounded
+// KV storage and ref-counted lease-fenced per-key locking for single-process
+// (memory driver) shared state. Unlike Ristretto (MemoryConnector), writes are
+// immediately visible and never probabilistically dropped, capacity limits are
+// enforced explicitly via ErrSharedStateCapacityExceeded, and per-key locks are
+// reclaimed once unlocked so ephemeral keys never leak memory.
 type localEphemeralStore struct {
-	mu        sync.Mutex
-	entries   map[string]localKVEntry
-	locks     map[string]*localRefLock
-	nextToken uint64
-	lastSweep time.Time
-	now       func() time.Time
+	mu            sync.Mutex
+	entries       map[string]localKVEntry
+	locks         map[string]*localRefLock
+	totalBytes    int64
+	maxItems      int
+	maxTotalBytes int64
+	nextToken     uint64
+	lastSweep     time.Time
+	now           func() time.Time
 }
 
 type localKVEntry struct {
@@ -195,10 +179,89 @@ type localRefLock struct {
 const localKVSweepInterval = 30 * time.Second
 
 func newLocalEphemeralStore() *localEphemeralStore {
+	return newLocalEphemeralStoreWithLimits(defaultLocalKVMaxItems, defaultLocalKVMaxBytes)
+}
+
+func newLocalEphemeralStoreWithLimits(maxItems int, maxTotalBytes int64) *localEphemeralStore {
+	if maxItems <= 0 {
+		maxItems = defaultLocalKVMaxItems
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = defaultLocalKVMaxBytes
+	}
 	return &localEphemeralStore{
-		entries: make(map[string]localKVEntry),
-		locks:   make(map[string]*localRefLock),
-		now:     time.Now,
+		entries:       make(map[string]localKVEntry),
+		locks:         make(map[string]*localRefLock),
+		maxItems:      maxItems,
+		maxTotalBytes: maxTotalBytes,
+		now:           time.Now,
+	}
+}
+
+func localKVEntryBytes(key string, val []byte) int64 {
+	return int64(len(key) + len(val))
+}
+
+func (s *localEphemeralStore) sweepExpiredLocked(now time.Time) {
+	for k, e := range s.entries {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			s.totalBytes -= localKVEntryBytes(k, e.value)
+			delete(s.entries, k)
+		}
+	}
+	if s.totalBytes < 0 {
+		s.totalBytes = 0
+	}
+	s.lastSweep = now
+}
+
+func (s *localEphemeralStore) deleteEntryLocked(key string, entry localKVEntry) {
+	s.totalBytes -= localKVEntryBytes(key, entry.value)
+	if s.totalBytes < 0 {
+		s.totalBytes = 0
+	}
+	delete(s.entries, key)
+}
+
+func (s *localEphemeralStore) checkAdmissionLocked(now time.Time, key string, newVal []byte) error {
+	var oldBytes int64
+	itemDelta := 1
+	if existing, ok := s.entries[key]; ok {
+		if !existing.expiresAt.IsZero() && !now.Before(existing.expiresAt) {
+			s.deleteEntryLocked(key, existing)
+		} else {
+			oldBytes = localKVEntryBytes(key, existing.value)
+			itemDelta = 0
+		}
+	}
+	byteDelta := localKVEntryBytes(key, newVal) - oldBytes
+	if (s.maxItems > 0 && len(s.entries)+itemDelta > s.maxItems) ||
+		(s.maxTotalBytes > 0 && s.totalBytes+byteDelta > s.maxTotalBytes) {
+		s.sweepExpiredLocked(now)
+		// Recompute after sweep in case key itself was untouched while expired siblings freed room.
+		oldBytes = 0
+		itemDelta = 1
+		if existing, ok := s.entries[key]; ok {
+			oldBytes = localKVEntryBytes(key, existing.value)
+			itemDelta = 0
+		}
+		byteDelta = localKVEntryBytes(key, newVal) - oldBytes
+		if (s.maxItems > 0 && len(s.entries)+itemDelta > s.maxItems) ||
+			(s.maxTotalBytes > 0 && s.totalBytes+byteDelta > s.maxTotalBytes) {
+			return ErrSharedStateCapacityExceeded
+		}
+	}
+	return nil
+}
+
+func (s *localEphemeralStore) putEntryLocked(key string, cp []byte, exp time.Time) {
+	if existing, ok := s.entries[key]; ok {
+		s.totalBytes -= localKVEntryBytes(key, existing.value)
+	}
+	s.entries[key] = localKVEntry{value: cp, expiresAt: exp}
+	s.totalBytes += localKVEntryBytes(key, cp)
+	if s.totalBytes < 0 {
+		s.totalBytes = 0
 	}
 }
 
@@ -211,7 +274,7 @@ func (s *localEphemeralStore) get(key string) ([]byte, error) {
 		return nil, common.NewErrRecordNotFound(key, sharedKVRangeKey, MemoryDriverName)
 	}
 	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
-		delete(s.entries, key)
+		s.deleteEntryLocked(key, entry)
 		s.mu.Unlock()
 		return nil, common.NewErrRecordNotFound(key, sharedKVRangeKey, MemoryDriverName)
 	}
@@ -221,7 +284,7 @@ func (s *localEphemeralStore) get(key string) ([]byte, error) {
 	return out, nil
 }
 
-func (s *localEphemeralStore) set(key string, value []byte, ttl time.Duration) {
+func (s *localEphemeralStore) set(key string, value []byte, ttl time.Duration) error {
 	now := s.now()
 	cp := make([]byte, len(value))
 	copy(cp, value)
@@ -230,16 +293,16 @@ func (s *localEphemeralStore) set(key string, value []byte, ttl time.Duration) {
 		exp = now.Add(ttl)
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if now.Sub(s.lastSweep) >= localKVSweepInterval && len(s.entries) > 0 {
-		for k, e := range s.entries {
-			if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
-				delete(s.entries, k)
-			}
-		}
-		s.lastSweep = now
+		s.sweepExpiredLocked(now)
 	}
-	s.entries[key] = localKVEntry{value: cp, expiresAt: exp}
-	s.mu.Unlock()
+	if err := s.checkAdmissionLocked(now, key, cp); err != nil {
+		return err
+	}
+	s.putEntryLocked(key, cp, exp)
+	return nil
 }
 
 func (s *localEphemeralStore) touch(key string, ttl time.Duration) bool {
@@ -254,7 +317,7 @@ func (s *localEphemeralStore) touch(key string, ttl time.Duration) bool {
 		return false
 	}
 	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
-		delete(s.entries, key)
+		s.deleteEntryLocked(key, entry)
 		s.mu.Unlock()
 		return false
 	}
@@ -296,19 +359,24 @@ func (s *localEphemeralStore) compareAndSet(
 		return false, nil
 	}
 	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
-		delete(s.entries, key)
+		s.deleteEntryLocked(key, entry)
 		return false, nil
 	}
 	if !bytes.Equal(entry.value, expectedOld) {
 		return false, nil
 	}
-	s.entries[key] = localKVEntry{value: cp, expiresAt: exp}
+	if err := s.checkAdmissionLocked(now, key, cp); err != nil {
+		return false, err
+	}
+	s.putEntryLocked(key, cp, exp)
 	return true, nil
 }
 
 func (s *localEphemeralStore) delete(key string) {
 	s.mu.Lock()
-	delete(s.entries, key)
+	if entry, ok := s.entries[key]; ok {
+		s.deleteEntryLocked(key, entry)
+	}
 	s.mu.Unlock()
 }
 

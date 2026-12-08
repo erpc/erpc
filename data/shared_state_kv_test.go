@@ -316,3 +316,74 @@ func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
 	_, err = ssr.GetValue(ctx, key)
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
 }
+
+func TestSharedStateRegistry_LocalKV_MemoryAdmissionBounds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. MaxItems cap rejects new records once full and reclaims on expiry or delete.
+	ssrItems, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey: "cap-items",
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{MaxItems: 2, MaxTotalSize: "1MB"},
+		},
+	})
+	require.NoError(t, err)
+	regItems := ssrItems.(*sharedStateRegistry)
+	now := time.Unix(1_700_000_000, 0)
+	regItems.localKV.now = func() time.Time { return now }
+
+	require.NoError(t, ssrItems.SetValue(ctx, "k1", []byte("a"), time.Minute))
+	require.NoError(t, ssrItems.SetValue(ctx, "k2", []byte("b"), time.Minute))
+	err = ssrItems.SetValue(ctx, "k3", []byte("c"), time.Minute)
+	require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+
+	// Overwriting an existing key stays within MaxItems.
+	require.NoError(t, ssrItems.SetValue(ctx, "k1", []byte("a2"), time.Minute))
+
+	// Deleting k2 frees a slot for k3.
+	require.NoError(t, ssrItems.DeleteValue(ctx, "k2"))
+	require.NoError(t, ssrItems.SetValue(ctx, "k3", []byte("c"), time.Minute))
+
+	// Advancing clock past TTL lets k4 sweep expired entries and succeed.
+	now = now.Add(2 * time.Minute)
+	require.NoError(t, ssrItems.SetValue(ctx, "k4", []byte("d"), time.Minute))
+
+	// 2. MaxTotalSize cap rejects oversized records rather than silently dropping writes.
+	ssrBytes, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey: "cap-bytes",
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "120B"},
+		},
+	})
+	require.NoError(t, err)
+
+	payload := make([]byte, 70)
+	require.NoError(t, ssrBytes.SetValue(ctx, "f1", payload, time.Minute))
+	// Second 70-byte payload + key overhead exceeds 120B budget.
+	err = ssrBytes.SetValue(ctx, "f2", payload, time.Minute)
+	require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+
+	// CompareAndSetValue growing an entry beyond MaxTotalSize also fails explicitly.
+	swapped, err := ssrBytes.CompareAndSetValue(ctx, "f1", payload, make([]byte, 200), time.Minute, nil)
+	require.ErrorIs(t, err, ErrSharedStateCapacityExceeded)
+	assert.False(t, swapped)
+	// Existing value remains intact.
+	got, err := ssrBytes.GetValue(ctx, "f1")
+	require.NoError(t, err)
+	assert.Len(t, got, 70)
+}
+
+func TestSharedStateRegistry_UnsupportedBackendRejectsAtomicKV(t *testing.T) {
+	reg, _, ctx := setupTest("non-atomic")
+
+	ok, err := reg.TouchValue(ctx, "filters/1", time.Minute)
+	require.ErrorIs(t, err, ErrUnsupportedAtomicKV)
+	assert.False(t, ok)
+
+	swapped, err := reg.CompareAndSetValue(ctx, "filters/1", []byte("old"), []byte("new"), time.Minute, nil)
+	require.ErrorIs(t, err, ErrUnsupportedAtomicKV)
+	assert.False(t, swapped)
+}

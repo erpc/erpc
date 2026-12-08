@@ -122,3 +122,79 @@ func TestErrFilterNotFound_WireMapping(t *testing.T) {
 	assert.Equal(t, JsonRpcErrorCallException, jre.NormalizedCode())
 	assert.Equal(t, "filter not found", jre.Message)
 }
+
+func TestEvmVirtualFiltersConfig_SharedStateBackendValidation(t *testing.T) {
+	makeCfg := func(connector *ConnectorConfig) *Config {
+		return &Config{
+			Database: &DatabaseConfig{
+				SharedState: &SharedStateConfig{
+					ClusterKey: "vf-test",
+					Connector:  connector,
+				},
+			},
+			Projects: []*ProjectConfig{{
+				Id: "main",
+				Networks: []*NetworkConfig{{
+					Architecture: ArchitectureEvm,
+					Evm: &EvmNetworkConfig{
+						ChainId:        1,
+						VirtualFilters: &EvmVirtualFiltersConfig{Enabled: true},
+					},
+				}},
+				Upstreams: []*UpstreamConfig{{
+					Id:       "up1",
+					Endpoint: "http://rpc1.localhost",
+					Evm:      &EvmUpstreamConfig{ChainId: 1},
+				}},
+			}},
+		}
+	}
+
+	// Supported backends: memory and redis pass validation.
+	memCfg := makeCfg(&ConnectorConfig{
+		Id:     "mem",
+		Driver: DriverMemory,
+		Memory: &MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+	})
+	require.NoError(t, memCfg.SetDefaults(&DefaultOptions{}))
+	require.NoError(t, memCfg.Validate())
+
+	redisCfg := makeCfg(&ConnectorConfig{
+		Id:     "redis",
+		Driver: DriverRedis,
+		Redis:  &RedisConnectorConfig{URI: "redis://127.0.0.1:6379"},
+	})
+	require.NoError(t, redisCfg.SetDefaults(&DefaultOptions{}))
+	require.NoError(t, redisCfg.Validate())
+
+	// Unsupported backends: postgresql and dynamodb must be rejected at startup.
+	pgCfg := makeCfg(&ConnectorConfig{
+		Id:     "pg",
+		Driver: DriverPostgreSQL,
+		PostgreSQL: &PostgreSQLConnectorConfig{
+			ConnectionUri: "postgres://user:pass@localhost:5432/db",
+			Table:         "shared_state",
+		},
+	})
+	require.NoError(t, pgCfg.SetDefaults(&DefaultOptions{}))
+	err := pgCfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "memory")
+	assert.Contains(t, err.Error(), "redis")
+
+	dynamoCfg := makeCfg(&ConnectorConfig{
+		Id:     "ddb",
+		Driver: DriverDynamoDB,
+		DynamoDB: &DynamoDBConnectorConfig{
+			Table:            "shared_state",
+			Region:           "us-east-1",
+			PartitionKeyName: "pk",
+			RangeKeyName:     "rk",
+		},
+	})
+	require.NoError(t, dynamoCfg.SetDefaults(&DefaultOptions{}))
+	err = dynamoCfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "memory")
+	assert.Contains(t, err.Error(), "redis")
+}

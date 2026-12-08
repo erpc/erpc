@@ -26,11 +26,23 @@ const (
 	virtualFilterKindBlocks = "blocks"
 
 	virtualFilterSchemaVersion       = 1
-	maxVirtualFilterHistory          = 32
+	maxVirtualFilterHistory          = 64
 	maxVirtualFilterRetainedLogBytes = 256 * 1024
 	maxFilterTouchDebounceEntries    = 16_384
 	virtualFilterLockTtl             = 30 * time.Second
 	virtualFilterLockWait            = 2 * time.Second
+)
+
+var (
+	// errVirtualFilterHistoryLost is returned when a chain reorg crosses the
+	// retained checkpoint history / reorgWindow so complete retractions cannot
+	// be guaranteed; callers invalidate the filter with ErrFilterNotFound.
+	errVirtualFilterHistoryLost = errors.New("virtual filter reorg exceeded retained checkpoint history")
+
+	// errVirtualFilterBranchMismatch is returned when an unfinalized eth_getLogs
+	// read cannot be proved consistent with the canonical branch hash committed
+	// for the cursor (e.g. a reorg happened mid-poll or a node served an orphan branch).
+	errVirtualFilterBranchMismatch = errors.New("virtual filter unfinalized log read mismatched canonical branch; retry poll")
 )
 
 // Outcome labels for MetricNetworkEvmVirtualFilterRequestsTotal.
@@ -669,6 +681,12 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 	// tip replacements and reorgs at a reached numeric toBlock always replay.
 	fromBlock, reorged, err := n.resolveFilterStartBlock(ctx, req, state, finalizedBlock)
 	if err != nil {
+		if errors.Is(err, errVirtualFilterHistoryLost) {
+			_ = n.deleteVirtualFilterState(ctx, filterID)
+			n.clearFilterTouchDebounce(filterID)
+			n.countVirtualFilter(method, vfOutcomeNotFound)
+			return nil, common.NewErrFilterNotFound(filterID)
+		}
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
@@ -733,17 +751,66 @@ func (n *Network) advanceLogsFilter(
 	}
 
 	var (
-		rawLogs []byte = []byte("[]")
-		subResp *common.NormalizedResponse
+		rawLogs       []byte = []byte("[]")
+		subResp       *common.NormalizedResponse
+		endHash       string
+		preEndHash    string
+		prePins       map[int64]string
+		usedBlockHash bool
 	)
+
+	// For unfinalized ranges, snapshot expected canonical hashes BEFORE reading
+	// logs so we never commit a checkpoint hash from a different branch than the
+	// logs returned to the client.
+	if endBlock > finalizedBlock {
+		var herr error
+		if endBlock == targetHead && targetHash != "" {
+			preEndHash = targetHash
+		} else {
+			preEndHash, herr = n.canonicalBlockHash(ctx, req, endBlock)
+			if herr != nil {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, herr
+			}
+		}
+		if preEndHash == "" {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, errVirtualFilterBranchMismatch
+		}
+		if endBlock >= fromBlock {
+			unfinStart := fromBlock
+			if finalizedBlock+1 > unfinStart {
+				unfinStart = finalizedBlock + 1
+			}
+			if span := endBlock - unfinStart + 1; span > 0 && span <= 1024 {
+				prePins = make(map[int64]string, span)
+				for b := unfinStart; b <= endBlock; b++ {
+					if ph := n.pinnedBlockHash(b); ph != "" {
+						prePins[b] = ph
+					}
+				}
+			}
+		}
+	}
+
 	if endBlock >= fromBlock {
 		filterObj, err := buildStoredLogsFilterObject(state)
 		if err != nil {
 			n.countVirtualFilter(method, vfOutcomeError)
 			return nil, err
 		}
-		filterObj["fromBlock"] = formatHexUint64(uint64(fromBlock))
-		filterObj["toBlock"] = formatHexUint64(uint64(endBlock))
+		// On a single unfinalized block without a head-aware cache, issue an
+		// EIP-234 blockHash-bound eth_getLogs directly so both non-empty and
+		// empty responses are cryptographically bound to preEndHash in one call.
+		if fromBlock == endBlock && endBlock > finalizedBlock && preEndHash != "" && (n.cacheHead == nil || !n.virtualFiltersFollowCacheHead()) {
+			delete(filterObj, "fromBlock")
+			delete(filterObj, "toBlock")
+			filterObj["blockHash"] = preEndHash
+			usedBlockHash = true
+		} else {
+			filterObj["fromBlock"] = formatHexUint64(uint64(fromBlock))
+			filterObj["toBlock"] = formatHexUint64(uint64(endBlock))
+		}
 
 		subResp, err = n.forwardVirtualFilterSubRequest(ctx, req, "eth_getLogs", []interface{}{filterObj})
 		if err != nil {
@@ -760,18 +827,75 @@ func (n *Network) advanceLogsFilter(
 		}
 	}
 
-	// Capture canonical hash at endBlock only while unfinalized (finalized blocks cannot reorg).
-	var endHash string
-	if endBlock > finalizedBlock {
-		endHash = n.resolveBlockHashForCursor(ctx, req, endBlock, targetHead, targetHash, rawLogs)
-	}
-
-	// Update retained unfinalized delivered logs for future reorg retractions.
+	// Parse unfinalized delivered logs for branch verification and reorg retractions.
 	incomingBlocks, err := groupUnfinalizedLogsByBlock(rawLogs, finalizedBlock)
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
 		return nil, err
 	}
+
+	if endBlock > finalizedBlock {
+		// Re-check canonical hash at endBlock AFTER the read to detect mid-poll reorgs.
+		postEndHash, herr := n.canonicalBlockHash(ctx, req, endBlock)
+		if herr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, herr
+		}
+		if postEndHash == "" || !strings.EqualFold(preEndHash, postEndHash) {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, errVirtualFilterBranchMismatch
+		}
+		// Verify every returned unfinalized log matches both pre-read and post-read canonical hashes.
+		for _, blk := range incomingBlocks {
+			if blk.Hash == "" {
+				continue
+			}
+			if pre, ok := prePins[blk.Number]; ok && !strings.EqualFold(pre, blk.Hash) {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+			if post := n.pinnedBlockHash(blk.Number); post != "" && !strings.EqualFold(post, blk.Hash) {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+			if blk.Number == endBlock && !strings.EqualFold(postEndHash, blk.Hash) {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+		}
+		// If a numbered upstream read (non-cache) returned no logs at endBlock,
+		// prove via EIP-234 blockHash read that the canonical block at postEndHash
+		// did not carry logs missed by an upstream on a stale branch.
+		if endBlock >= fromBlock && !usedBlockHash && subResp != nil && !subResp.FromCache() && extractLastLogBlockHash(rawLogs, endBlock) == "" {
+			verifyObj, verr := buildStoredLogsFilterObject(state)
+			if verr != nil {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, verr
+			}
+			delete(verifyObj, "fromBlock")
+			delete(verifyObj, "toBlock")
+			verifyObj["blockHash"] = postEndHash
+			verifyResp, verr := n.forwardVirtualFilterSubRequest(ctx, req, "eth_getLogs", []interface{}{verifyObj})
+			if verr != nil {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+			verifyRaw, verr := extractJSONArrayResult(ctx, verifyResp)
+			verifyResp.Release()
+			if verr != nil {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+			// If the canonical blockHash actually has logs that the numbered range missed,
+			// the numbered upstream was on a different branch: abort without committing.
+			if len(bytes.TrimSpace(verifyRaw)) > 2 {
+				n.countVirtualFilter(method, vfOutcomeError)
+				return nil, errVirtualFilterBranchMismatch
+			}
+		}
+		endHash = postEndHash
+	}
+
 	retained := filterDeliveredBlocks(state.Delivered, finalizedBlock, reorged, fromBlock)
 	if state.TruncatedUpTo <= finalizedBlock {
 		state.TruncatedUpTo = 0
@@ -786,6 +910,22 @@ func (n *Network) advanceLogsFilter(
 	state.CursorHash = endHash
 	if reorged {
 		state.History = trimFilterHistoryBefore(state.History, fromBlock)
+	}
+	// Record pinned unfinalized checkpoints across the advanced span so shallow
+	// reorgs find an exact surviving ancestor even on blocks with zero logs.
+	if endBlock > finalizedBlock && endBlock >= fromBlock {
+		unfinStart := fromBlock
+		if finalizedBlock+1 > unfinStart {
+			unfinStart = finalizedBlock + 1
+		}
+		if endBlock-unfinStart+1 > maxVirtualFilterHistory {
+			unfinStart = endBlock - maxVirtualFilterHistory + 1
+		}
+		for b := unfinStart; b < endBlock; b++ {
+			if ph := n.pinnedBlockHash(b); ph != "" {
+				state.History = appendFilterCheckpoint(state.History, b, ph)
+			}
+		}
 	}
 	for _, blk := range incomingBlocks {
 		if blk.Hash != "" {
@@ -833,6 +973,7 @@ func (n *Network) advanceBlocksFilter(
 	const method = "eth_getFilterChanges"
 
 	var hashes []string
+	var deliveredCheckpoints []virtualFilterCheckpoint
 	if endBlock >= fromBlock {
 		hashes = make([]string, 0, endBlock-fromBlock+1)
 	} else {
@@ -865,6 +1006,9 @@ func (n *Network) advanceBlocksFilter(
 		}
 		if h := n.pinnedBlockHash(b); h != "" {
 			hashes = append(hashes, h)
+			if b > finalizedBlock {
+				deliveredCheckpoints = append(deliveredCheckpoints, virtualFilterCheckpoint{Number: b, Hash: h})
+			}
 			lastDelivered = b
 			lastHash = h
 			continue
@@ -900,6 +1044,9 @@ func (n *Network) advanceBlocksFilter(
 			break
 		}
 		hashes = append(hashes, h)
+		if b > finalizedBlock {
+			deliveredCheckpoints = append(deliveredCheckpoints, virtualFilterCheckpoint{Number: b, Hash: h})
+		}
 		lastDelivered = b
 		lastHash = h
 	}
@@ -917,6 +1064,14 @@ func (n *Network) advanceBlocksFilter(
 		// Rare chain-shrink reorg where endBlock < fromBlock.
 		lastDelivered = endBlock
 		lastHash = n.pinnedBlockHash(endBlock)
+	}
+	// Record intermediate delivered unfinalized block checkpoints for reorg walkback.
+	if len(deliveredCheckpoints) > 0 {
+		for _, cp := range deliveredCheckpoints {
+			if cp.Number > finalizedBlock && cp.Hash != "" {
+				state.History = appendFilterCheckpoint(state.History, cp.Number, cp.Hash)
+			}
+		}
 	}
 	state.CursorBlock = lastDelivered
 	if lastDelivered > finalizedBlock && lastHash != "" {
@@ -1145,8 +1300,15 @@ func (n *Network) resolveFilterStartBlock(
 		}
 	}
 
-	// No earlier checkpoint matched: replay from the bounded reorg floor.
-	return minFloor, true, nil
+	// No surviving checkpoint matched in retained History. Only allow replay
+	// from minFloor when we can prove no block below minFloor could have been
+	// orphaned (minFloor reached finalizedBlock, genesis, or the filter's own
+	// concrete fromBlock floor). Otherwise a reorg crossed the replay floor and
+	// we cannot guarantee complete removed:true retractions, so invalidate the filter.
+	if minFloor <= finalizedBlock || minFloor == 0 || (state.FromBlockFloor != nil && minFloor <= *state.FromBlockFloor) {
+		return minFloor, true, nil
+	}
+	return 0, false, errVirtualFilterHistoryLost
 }
 
 func (n *Network) canonicalBlockHash(ctx context.Context, req *common.NormalizedRequest, blockNum int64) (string, error) {
@@ -1158,34 +1320,6 @@ func (n *Network) canonicalBlockHash(ctx context.Context, req *common.Normalized
 		subResp.Release()
 	}
 	return h, err
-}
-
-func (n *Network) resolveBlockHashForCursor(
-	ctx context.Context,
-	req *common.NormalizedRequest,
-	endBlock, targetHead int64,
-	targetHash string,
-	rawLogs []byte,
-) string {
-	if endBlock == targetHead && targetHash != "" {
-		return targetHash
-	}
-	if h := n.pinnedBlockHash(endBlock); h != "" {
-		return h
-	}
-	if h := extractLastLogBlockHash(rawLogs, endBlock); h != "" {
-		return h
-	}
-	h, subResp, err := n.fetchBlockHashByNumber(ctx, req, endBlock)
-	if subResp != nil {
-		subResp.Release()
-	}
-	if err != nil {
-		// Best-effort: losing cursorHash degrades only reorg replay on the next poll,
-		// not delivery of this already-fetched response.
-		return ""
-	}
-	return h
 }
 
 func (n *Network) fetchBlockHashByNumber(ctx context.Context, parentReq *common.NormalizedRequest, blockNum int64) (string, *common.NormalizedResponse, error) {
@@ -1294,7 +1428,9 @@ func (n *Network) forwardVirtualFilterSubRequest(
 		if dr := parentReq.Directives(); dr != nil {
 			subReq.SetDirectives(dr.Clone())
 		}
-		subReq.SetParentRequestId(parentReq.ID())
+		// Deliberately leave ParentRequestId unset on first-level virtual filter
+		// reads so eth_getLogs sub-requests enter the normal network split and
+		// getLogsSplitOnError paths (only actual split child pieces set ParentRequestId).
 		if agentName := parentReq.AgentName(); agentName != "" && agentName != "unknown" {
 			subReq.SetAgentName(agentName)
 		}

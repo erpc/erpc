@@ -1963,3 +1963,398 @@ func TestVirtualFilters_PermanentNullRoundGapAndNetworkLogLimits(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, vfCountStrings(t, gapRes2))
 }
+
+// TestVirtualFilters_BranchMismatchDuringPollRejectedWithoutCommit verifies that
+// when an unfinalized eth_getLogs response disagrees with the canonical branch
+// hash or a reorg happens mid-poll (even behind an empty [] response), the poll
+// fails without committing a mismatched checkpoint hash and the next poll
+// delivers the canonical branch cleanly.
+func TestVirtualFilters_BranchMismatchDuringPollRejectedWithoutCommit(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 83, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	httpA, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+	httpB, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	var spoofOrphanLogs atomic.Bool
+	var spoofHashVal atomic.Value
+	spoofHashVal.Store("")
+	var spoofBlockNum atomic.Uint64
+
+	var midPollReorgArmed atomic.Bool
+	midPollEntered := make(chan struct{})
+	midPollRelease := make(chan struct{})
+
+	hook := func(method string, id json.RawMessage, params []json.RawMessage) ([]byte, bool) {
+		if method == "eth_getLogs" {
+			if midPollReorgArmed.CompareAndSwap(true, false) {
+				close(midPollEntered)
+				<-midPollRelease
+				// Return empty [] from the pre-reorg branch view.
+				out, _ := json.Marshal(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  []interface{}{},
+				})
+				return out, true
+			}
+			if spoofOrphanLogs.Load() {
+				// Only spoof numbered range queries (fromBlock/toBlock) to simulate an
+				// upstream serving an orphaned branch while chainTracker pins the new hash.
+				var obj map[string]interface{}
+				if len(params) >= 1 && json.Unmarshal(params[0], &obj) == nil {
+					if _, hasBlockHash := obj["blockHash"]; !hasBlockHash {
+						fakeHash, _ := spoofHashVal.Load().(string)
+						bn := spoofBlockNum.Load()
+						out, _ := json.Marshal(map[string]interface{}{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": []map[string]interface{}{{
+								"address":          "0x0000000000000000000000000000000000000001",
+								"topics":           []string{"0x0000000000000000000000000000000000000000000000000000000000000001"},
+								"data":             "0x",
+								"blockNumber":      fmt.Sprintf("0x%x", bn),
+								"blockHash":        fakeHash,
+								"transactionHash":  "0x00000000000000000000000000000000000000000000000000000000000000aa",
+								"transactionIndex": "0x0",
+								"logIndex":         "0x0",
+								"removed":          false,
+							}},
+						})
+						return out, true
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	urlA := vfHTTPProxy(t, httpA.URL(), hook)
+	urlB := vfHTTPProxy(t, httpB.URL(), hook)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Multiplexing = util.BoolPtr(false)
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(httpA.ID, urlA, common.SubscriptionSourceAlways), sourceUpstream(httpB.ID, urlB, common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := nw.Forward(ctx, r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Case A: multi-block numbered eth_getLogs returns an orphaned blockHash while
+	// chainTracker already pins the canonical hash at base+2 -> must reject without committing!
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 2)
+	canonH2 := chain.CanonAt(base + 2).Hash.Hex()
+	awaitView(base+2, canonH2)
+
+	spoofHashVal.Store("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	spoofBlockNum.Store(base + 2)
+	spoofOrphanLogs.Store(true)
+
+	_, err = call("eth_getFilterChanges", []interface{}{filterID})
+	require.Error(t, err, "poll with logs from mismatched branch must fail without committing")
+	assert.ErrorIs(t, err, errVirtualFilterBranchMismatch)
+
+	// Cursor must remain unchanged at base (never committed canonH2 with orphan logs).
+	st, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(base), st.CursorBlock)
+
+	// Turning off spoof lets the retry succeed and deliver canonical logs cleanly.
+	spoofOrphanLogs.Store(false)
+	okRaw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	okLogs := vfCountLogs(t, okRaw)
+	require.NotEmpty(t, okLogs)
+	for _, entry := range okLogs {
+		assert.NotEqual(t, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", entry["blockHash"])
+	}
+
+	// Case B: mid-poll reorg while eth_getLogs is in flight (even returning empty []) ->
+	// preEndHash != postEndHash must reject commit so replacement branch is never skipped!
+	preMidTip := chain.Tip().Number
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 2)
+	oldMidHash := chain.CanonAt(preMidTip + 2).Hash.Hex()
+	awaitView(preMidTip+2, oldMidHash)
+
+	midPollReorgArmed.Store(true)
+	pollErrCh := make(chan error, 1)
+	go func() {
+		_, perr := call("eth_getFilterChanges", []interface{}{filterID})
+		pollErrCh <- perr
+	}()
+
+	<-midPollEntered
+	// Trigger same-height reorg at preMidTip+2 while eth_getLogs is in flight.
+	chain.Rewind(1)
+	vfMint(chain, 1)
+	newMidHash := chain.CanonAt(preMidTip + 2).Hash.Hex()
+	require.NotEqual(t, oldMidHash, newMidHash)
+	awaitView(preMidTip+2, newMidHash)
+
+	close(midPollRelease)
+	midErr := <-pollErrCh
+	require.Error(t, midErr, "mid-poll reorg behind empty [] response must fail without committing")
+	assert.ErrorIs(t, midErr, errVirtualFilterBranchMismatch)
+
+	// Cursor remained at preMidTip; retry now delivers canonical logs including newMidHash.
+	stAfterMid, _, found, err := nw.loadVirtualFilterState(ctx, filterID, "n/a")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(preMidTip), stAfterMid.CursorBlock)
+
+	retryRaw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	seenNewMid := false
+	for _, entry := range vfCountLogs(t, retryRaw) {
+		if entry["blockHash"] == newMidHash {
+			seenNewMid = true
+		}
+	}
+	assert.True(t, seenNewMid, "retry after mid-poll reorg must deliver canonical replacement logs")
+}
+
+// TestVirtualFilters_DeepReorgCrossingFloorInvalidatesFilter verifies that a
+// reorg deeper than reorgWindow (where no checkpoint at or above the replay
+// floor survives) invalidates the filter with ErrFilterNotFound instead of
+// returning a partial correction that leaves orphaned logs in the client.
+func TestVirtualFilters_DeepReorgCrossingFloorInvalidatesFilter(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 89, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{
+			Enabled:     true,
+			ReorgWindow: 2,
+		}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	awaitView := func(num uint64, hash string) {
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+			if gerr != nil || nw == nil || nw.chainTracker == nil {
+				return false
+			}
+			h, ok := nw.chainTracker.View().Head()
+			if !ok || h.Number != num {
+				return false
+			}
+			return hash == "" || ("0x"+hex.EncodeToString(h.Hash[:])) == hash
+		}, 15*time.Second, 20*time.Millisecond)
+	}
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := nw.Forward(ctx, r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	awaitView(base, "")
+
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	// Advance 4 blocks and poll so cursor is at base+4 with unfinalized logs at base+1..base+4.
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 4)
+	awaitView(base+4, chain.CanonAt(base+4).Hash.Hex())
+	_, err = call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+
+	// Trigger a 4-block reorg (> ReorgWindow=2) so NO checkpoint at or above minFloor survives.
+	_, newTip := chain.Reorg(4)
+	awaitView(newTip.Number, newTip.Hash.Hex())
+
+	_, err = call("eth_getFilterChanges", []interface{}{filterID})
+	require.Error(t, err, "reorg crossing replay floor without surviving checkpoint must invalidate filter")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFilterNotFound))
+}
+
+// TestVirtualFilters_GetLogsSplitOnErrorRecovery verifies that first-level
+// virtual filter eth_getLogs reads enter eRPC's getLogsSplitOnError path and
+// bisect cleanly when an upstream rejects a range as too large.
+func TestVirtualFilters_GetLogsSplitOnErrorRecovery(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 97, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	httpA, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+	httpB, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	var tooLargeRejections atomic.Int64
+	hook := func(method string, id json.RawMessage, params []json.RawMessage) ([]byte, bool) {
+		if method == "eth_getLogs" && len(params) >= 1 {
+			var obj map[string]interface{}
+			if json.Unmarshal(params[0], &obj) == nil {
+				fb, okF := obj["fromBlock"].(string)
+				tb, okT := obj["toBlock"].(string)
+				if okF && okT {
+					fromNum, errF := common.HexToInt64(fb)
+					toNum, errT := common.HexToInt64(tb)
+					if errF == nil && errT == nil && toNum-fromNum+1 > 2 {
+						tooLargeRejections.Add(1)
+						out, _ := json.Marshal(map[string]interface{}{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"error": map[string]interface{}{
+								"code":    -32005,
+								"message": "query returned more than 10000 results. Try with this block range",
+							},
+						})
+						return out, true
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	urlA := vfHTTPProxy(t, httpA.URL(), hook)
+	urlB := vfHTTPProxy(t, httpB.URL(), hook)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.GetLogsSplitOnError = util.BoolPtr(true)
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(httpA.ID, urlA, common.SubscriptionSourceAlways), sourceUpstream(httpB.ID, urlB, common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		var gerr error
+		nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+		if gerr != nil || nw == nil || nw.chainTracker == nil {
+			return false
+		}
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == chain.Tip().Number
+	}, 15*time.Second, 20*time.Millisecond)
+	t.Cleanup(nw.wait)
+
+	call := func(method string, params []interface{}) ([]byte, error) {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		resp, cerr := nw.Forward(ctx, r)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer resp.Release()
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil {
+			return nil, jerr
+		}
+		var buf bytes.Buffer
+		_, werr := jrr.WriteResultTo(&buf, false)
+		return buf.Bytes(), werr
+	}
+
+	base := chain.Tip().Number
+	fRaw, err := call("eth_newFilter", []interface{}{map[string]interface{}{}})
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(fRaw, &filterID))
+
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 4)
+	require.Eventually(t, func() bool {
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == base+4
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Upstream rejects the initial 4-block query (> 2); getLogsSplitOnError must bisect
+	// cleanly into 2+2 and return all logs across base+1..base+4.
+	raw, err := call("eth_getFilterChanges", []interface{}{filterID})
+	require.NoError(t, err)
+	assert.Greater(t, tooLargeRejections.Load(), int64(0), "upstream must have rejected the wide range to trigger getLogsSplitOnError")
+
+	logs := vfCountLogs(t, raw)
+	require.NotEmpty(t, logs)
+	seenBlocks := make(map[uint64]int)
+	for _, entry := range logs {
+		bn, berr := common.HexToInt64(entry["blockNumber"].(string))
+		require.NoError(t, berr)
+		seenBlocks[uint64(bn)]++
+	}
+	for b := base + 1; b <= base+4; b++ {
+		assert.Greater(t, seenBlocks[b], 0, "split-on-error recovery missing logs from block %d", b)
+	}
+}
