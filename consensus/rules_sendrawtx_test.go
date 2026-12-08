@@ -649,3 +649,54 @@ func TestSendRawTransaction_RejectsMalformedAckBeforeValidHash(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, validHash, string(jrr.GetResultBytes()))
 }
+
+// TestSvmSendTransaction_RejectsShortBase58AckBefore64ByteSignature verifies
+// that a base58 string decoding to fewer than 64 bytes does NOT short-circuit
+// Solana sendTransaction consensus, and a real 64-byte base58 signature wins.
+func TestSvmSendTransaction_RejectsShortBase58AckBefore64ByteSignature(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config{
+		maxParticipants:    3,
+		agreementThreshold: 2,
+		preferNonEmpty:     true,
+		disputeBehavior:    common.ConsensusDisputeBehaviorReturnError,
+	}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+	u1 := common.NewFakeUpstream("sol-1")
+	u2 := common.NewFakeUpstream("sol-2")
+
+	mkResp := func(u common.Upstream, raw string, idx int) *execResult {
+		jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(raw), nil)
+		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
+		resp.SetUpstream(u)
+		return &execResult{Result: resp, Index: idx}
+	}
+
+	// Short valid-alphabet base58 (40 chars ~= 29 bytes, NOT a 64-byte signature).
+	shortBase58 := `"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJj"`
+	lg := zerolog.Nop()
+	exec := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+	partial := analyze(cfg, []*execResult{mkResp(u1, shortBase58, 0)})
+	partial.method = "sendTransaction"
+	if reason, ok := exec.shouldShortCircuit(nil, partial); ok {
+		t.Fatalf("short base58 (<64 bytes) must not short-circuit sendTransaction, got reason=%q", reason)
+	}
+
+	validSig := `"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"`
+	complete := analyze(cfg, []*execResult{
+		mkResp(u1, shortBase58, 0),
+		mkResp(u2, validSig, 1),
+	})
+	complete.method = "sendTransaction"
+	reason, ok := exec.shouldShortCircuit(nil, complete)
+	assert.True(t, ok)
+	assert.Equal(t, "sendrawtx_first_success", reason)
+
+	winner := winnerOf(cfg, complete)
+	require.NotNil(t, winner)
+	require.NoError(t, winner.Error)
+	require.NotNil(t, winner.Result)
+	jrr, err := winner.Result.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, validSig, string(jrr.GetResultBytes()))
+}

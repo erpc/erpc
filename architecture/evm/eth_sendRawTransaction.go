@@ -248,6 +248,22 @@ func verifyAndHandleNonceTooLow(
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
+	// Cross-check the returned tx object's "hash" field against the submitted
+	// transaction hash so a scalar no-data answer (e.g. "0x", "0x0") or a
+	// different transaction at the same nonce can never trigger a false
+	// synthetic broadcast acknowledgment.
+	returnedHash, peekErr := jrr.PeekStringByPath(ctx, "hash")
+	if peekErr != nil {
+		span.SetAttributes(attribute.String("verify_peek_error", peekErr.Error()))
+		lg.Debug().Err(peekErr).Str("txHash", txHash).Msg("could not extract hash field from verification response, returning original error")
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+	if !strings.EqualFold(returnedHash, txHash) {
+		span.SetAttributes(attribute.String("verify_hash_mismatch", returnedHash))
+		lg.Warn().Str("expectedTxHash", txHash).Str("returnedHash", returnedHash).Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+
 	// The transaction exists on-chain with the same hash, so this is idempotent
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("idempotent_success", true))

@@ -816,6 +816,21 @@ func (r *JsonRpcResponse) IsArrayResult() bool {
 	return r.resultWriter != nil
 }
 
+// IsNullResult reports whether r carries literal JSON `null` (ignoring
+// surrounding ASCII whitespace). Returns false for missing/empty result bytes,
+// `{}`, `""`, and arrays.
+func (r *JsonRpcResponse) IsNullResult() bool {
+	if r == nil {
+		return false
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	trimmed := trimASCIIWhitespace(r.result)
+	return len(trimmed) == 4 && trimmed[0] == 'n' && trimmed[1] == 'u' && trimmed[2] == 'l' && trimmed[3] == 'l'
+}
+
 // HasNonEmptyArrayResult reports whether r carries a non-empty JSON array
 // result (either raw bytes whose trimmed form is "[...]" with non-whitespace
 // elements, or a non-empty resultWriter). Unlike ResultPresence, this strictly

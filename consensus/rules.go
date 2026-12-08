@@ -3,7 +3,6 @@ package consensus
 import (
 	"context"
 	"math/big"
-	"strings"
 
 	"github.com/erpc/erpc/common"
 )
@@ -31,22 +30,12 @@ type shortCircuitRule struct {
 // Matched case-insensitively to agree with dispatch (architecture/*/hooks.go),
 // so the exemption never turns on the casing the client happened to send.
 func isTxBroadcastMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_sendrawtransaction", "sendtransaction", "sendrawtransaction":
-		return true
-	}
-	return false
+	return common.IsTxBroadcastMethod(method)
 }
 
 // isValidTxBroadcastAck reports whether res carries a protocol-valid broadcast
-// acknowledgment for method:
-//   - eth_sendRawTransaction: JSON string "0x" + 64 hex digits (non-zero 32-byte hash).
-//   - SVM sendTransaction / sendRawTransaction: JSON string containing a non-empty
-//     base58 signature (32..128 chars in [1-9A-HJ-NP-Za-km-z]).
-//
-// Malformed scalar/zero values such as "0x", "0x0", "0x00...00", "", 0, or false
-// are rejected so they never trigger sendrawtx_first_success before a real tx
-// hash or signature arrives.
+// acknowledgment (32-byte non-zero EVM tx hash or 64-byte decoded base58 SVM
+// signature).
 func isValidTxBroadcastAck(method string, res *common.NormalizedResponse) bool {
 	if res == nil {
 		return false
@@ -55,45 +44,7 @@ func isValidTxBroadcastAck(method string, res *common.NormalizedResponse) bool {
 	if jr == nil {
 		return false
 	}
-	raw := strings.TrimSpace(string(jr.GetResultBytes()))
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return false
-	}
-	s := raw[1 : len(raw)-1]
-	switch strings.ToLower(method) {
-	case "eth_sendrawtransaction":
-		if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
-			return false
-		}
-		nonZero := false
-		for i := 2; i < len(s); i++ {
-			c := s[i]
-			switch {
-			case (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
-				nonZero = true
-			case c == '0':
-			default:
-				return false
-			}
-		}
-		return nonZero
-	case "sendtransaction", "sendrawtransaction":
-		if len(s) < 32 || len(s) > 128 {
-			return false
-		}
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			valid := (c >= '1' && c <= '9') ||
-				(c >= 'A' && c <= 'H') || (c >= 'J' && c <= 'N') || (c >= 'P' && c <= 'Z') ||
-				(c >= 'a' && c <= 'k') || (c >= 'm' && c <= 'z')
-			if !valid {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
+	return common.IsValidTxBroadcastAck(method, jr.GetResultBytes())
 }
 
 // consensusRules defines all consensus rules in priority order
@@ -420,21 +371,31 @@ var consensusRules = []consensusRule{
 			if a.config.preferLargerResponses {
 				return false
 			}
-			best := a.getBestByCount()
-			if best == nil || best.Count < a.config.agreementThreshold {
+			validGroups := a.getValidGroups()
+			bestCount := 0
+			hasBestConsensusErr := false
+			for _, g := range validGroups {
+				if g.Count > bestCount {
+					bestCount = g.Count
+					hasBestConsensusErr = g.ResponseType == ResponseTypeConsensusError
+				} else if g.Count == bestCount && g.ResponseType == ResponseTypeConsensusError {
+					hasBestConsensusErr = true
+				}
+			}
+			if bestCount < a.config.agreementThreshold {
 				return false
 			}
 			// If the best is an agreed error, allow generic threshold rule to return it
-			if best.ResponseType == ResponseTypeConsensusError {
+			if hasBestConsensusErr {
 				return false
 			}
-			// Count how many valid groups share the best count
+			// Count how many valid groups share the best valid count
 			countWithBest := 0
-			for _, g := range a.getValidGroups() {
+			for _, g := range validGroups {
 				if g.ResponseType == ResponseTypeConsensusError {
 					continue
 				}
-				if g.Count == best.Count {
+				if g.Count == bestCount {
 					countWithBest++
 					if countWithBest > 1 {
 						return true
@@ -659,14 +620,23 @@ var consensusRules = []consensusRule{
 			if a.config.preferLargerResponses {
 				return false
 			}
-			best := a.getBestByCount()
-			if best == nil || best.Count < a.config.agreementThreshold {
+			// Compute the leading count strictly over valid groups (excluding
+			// infrastructure error groups) so e.g. 3 transport failures + 2
+			// present-A + 2 present-B still detects the 2-2 tie and disputes.
+			validGroups := a.getValidGroups()
+			bestCount := 0
+			for _, g := range validGroups {
+				if g.Count > bestCount {
+					bestCount = g.Count
+				}
+			}
+			if bestCount < a.config.agreementThreshold {
 				return false
 			}
 			if !a.config.preferNonEmpty {
 				countWithBest := 0
-				for _, g := range a.getValidGroups() {
-					if g.Count == best.Count {
+				for _, g := range validGroups {
+					if g.Count == bestCount {
 						countWithBest++
 						if countWithBest > 1 {
 							return true
@@ -678,8 +648,8 @@ var consensusRules = []consensusRule{
 			nonEmptyAtBest := 0
 			emptyAtBest := 0
 			errAtBest := 0
-			for _, g := range a.getValidGroups() {
-				if g.Count != best.Count {
+			for _, g := range validGroups {
+				if g.Count != bestCount {
 					continue
 				}
 				switch g.ResponseType {

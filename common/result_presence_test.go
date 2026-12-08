@@ -175,3 +175,39 @@ func TestIsEmptyBlockProvableMethod_ExcludesTraceBlock(t *testing.T) {
 		assert.True(t, IsEmptyBlockProvableMethod(m), "%s should be provable empty by zero-tx/zero-gas header", m)
 	}
 }
+
+func TestJsonRpcResponse_IsNullResult(t *testing.T) {
+	var nilResp *JsonRpcResponse
+	assert.False(t, nilResp.IsNullResult())
+	assert.True(t, MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil).IsNullResult())
+	assert.True(t, MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(" \t\nnull\r "), nil).IsNullResult())
+	for _, raw := range []string{``, `{}`, `""`, `"0x"`, `[]`, `123`, `false`} {
+		assert.False(t, MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(raw), nil).IsNullResult(), "raw=%q", raw)
+	}
+}
+
+func TestIsValidTxBroadcastAck(t *testing.T) {
+	validSvmSig := `"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"`
+	validEvmHash := `"0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"`
+	zeroEvmHash := `"0x0000000000000000000000000000000000000000000000000000000000000000"`
+	zeroSvmSig := `"` + "1111111111111111111111111111111111111111111111111111111111111111" + `"`
+	shortBase58 := `"11111111111111111111111111111111"` // 32 bytes (pubkey, not 64-byte signature)
+	nonZeroShortBase58 := `"2222222222222222222222222222222222222222222222222222222222222222"`
+	tooLongBase58 := `"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"` // 90 chars -> 66 bytes
+
+	assert.True(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(validEvmHash)))
+	assert.False(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(zeroEvmHash)))
+	assert.False(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(`"0x0"`)))
+	assert.False(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(`"0x"`)))
+	assert.False(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(`null`)))
+	assert.False(t, IsValidTxBroadcastAck("eth_sendRawTransaction", []byte(validSvmSig)))
+
+	assert.True(t, IsValidTxBroadcastAck("sendTransaction", []byte(validSvmSig)))
+	assert.True(t, IsValidTxBroadcastAck("sendRawTransaction", []byte(validSvmSig)))
+	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(zeroSvmSig)))
+	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(shortBase58)))
+	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(nonZeroShortBase58)))
+	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(tooLongBase58)))
+	assert.False(t, IsValidTxBroadcastAck("sendTransaction", []byte(validEvmHash)))
+	assert.False(t, IsValidTxBroadcastAck("eth_call", []byte(validEvmHash)))
+}

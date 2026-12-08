@@ -56,7 +56,7 @@ func TestTxBroadcastExemptionCaseInsensitive(t *testing.T) {
 	assert.False(t, isTxBroadcastMethod("getBlock"))
 
 	evmHash := "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-	svmSig := "5VERYFAKE58sigxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	svmSig := "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
 
 	mkAnalysis := func(method, ack string) *consensusAnalysis {
 		jrpc, err := common.NewJsonRpcResponse(1, ack, nil)

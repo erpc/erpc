@@ -1180,40 +1180,64 @@ func TestExecuteGetLogsSubRequests_DeterministicOrder(t *testing.T) {
 }
 
 // TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit verifies that
-// when one split child returns a malformed non-array value (e.g. `"0x"`) next
-// to a valid log array, executeGetLogsSubRequests fails the split instead of
-// dropping the malformed child and returning a partial range as complete.
+// when one split child returns a malformed non-array or missing result (`"0x"`,
+// `{}`, `""`, or omitted bytes) next to a valid log array, executeGetLogsSubRequests
+// fails the split instead of dropping the child and returning a partial range,
+// while still preserving intentional JSON `null` compatibility.
 func TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit(t *testing.T) {
-	mockNetwork := new(mockNetwork)
-	mockNetwork.On("Config").Return(&common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}}).Maybe()
-	mockNetwork.On("ProjectId").Return("test")
-	mockNetwork.On("Label").Return("evm:1").Maybe()
-	mockNetwork.On("Forward", mock.Anything, mock.Anything).Return(
-		func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			jreq, _ := r.JsonRpcRequest()
-			filter := jreq.Params[0].(map[string]interface{})
-			if filter["fromBlock"].(string) == "0x1" {
-				return common.NewNormalizedResponse().WithJsonRpcResponse(
-					common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil),
-				), nil
-			}
-			return common.NewNormalizedResponse().WithJsonRpcResponse(
-				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x"`), nil),
-			), nil
-		},
-		nil,
-	).Times(2)
+	for _, tc := range []struct {
+		name      string
+		childBody []byte
+		wantErr   bool
+	}{
+		{"ScalarHex", []byte(`"0x"`), true},
+		{"EmptyObject", []byte(`{}`), true},
+		{"EmptyString", []byte(`""`), true},
+		{"MissingResultBytes", nil, true},
+		{"IntentionalJsonNull", []byte(`null`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockNetwork := new(mockNetwork)
+			mockNetwork.On("Config").Return(&common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}}).Maybe()
+			mockNetwork.On("ProjectId").Return("test")
+			mockNetwork.On("Label").Return("evm:1").Maybe()
+			mockNetwork.On("Forward", mock.Anything, mock.Anything).Return(
+				func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+					jreq, _ := r.JsonRpcRequest()
+					filter := jreq.Params[0].(map[string]interface{})
+					if filter["fromBlock"].(string) == "0x1" {
+						return common.NewNormalizedResponse().WithJsonRpcResponse(
+							common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil),
+						), nil
+					}
+					return common.NewNormalizedResponse().WithJsonRpcResponse(
+						common.MustNewJsonRpcResponseFromBytes([]byte(`1`), tc.childBody, nil),
+					), nil
+				},
+				nil,
+			).Times(2)
 
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}],"id":1}`))
-	subs := []ethGetLogsSubRequest{
-		{fromBlock: 0x1, toBlock: 0x1},
-		{fromBlock: 0x2, toBlock: 0x2},
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}],"id":1}`))
+			subs := []ethGetLogsSubRequest{
+				{fromBlock: 0x1, toBlock: 0x1},
+				{fromBlock: 0x2, toBlock: 0x2},
+			}
+			res, _, err := executeGetLogsSubRequests(context.Background(), mockNetwork, req, subs, "", "")
+			if tc.wantErr {
+				require.Error(t, err, "%s child must fail the split rather than returning a partial range", tc.name)
+				assert.Nil(t, res)
+				assert.Contains(t, err.Error(), "non-array")
+			} else {
+				require.NoError(t, err, "intentional JSON null child must remain compatible")
+				require.NotNil(t, res)
+				var buf bytes.Buffer
+				_, werr := res.WriteResultTo(&buf, false)
+				require.NoError(t, werr)
+				assert.JSONEq(t, `[{"address":"0x1"}]`, buf.String())
+			}
+			mockNetwork.AssertExpectations(t)
+		})
 	}
-	res, _, err := executeGetLogsSubRequests(context.Background(), mockNetwork, req, subs, "", "")
-	require.Error(t, err, "malformed non-array split child must fail the split rather than returning a partial range")
-	assert.Nil(t, res)
-	assert.Contains(t, err.Error(), "non-array")
-	mockNetwork.AssertExpectations(t)
 }
 
 func TestExecuteGetLogsSubRequests_WithNestedSplits(t *testing.T) {

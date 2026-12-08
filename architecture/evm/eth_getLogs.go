@@ -997,10 +997,10 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			}
 
 			// Validate array shape before counting this split child as successful:
-			// intentional range null compatibility is handled separately, while a
-			// malformed non-array result (e.g. `"0x"`, `123`, `{}`) must fail the
-			// split instead of being silently dropped to serve a partial range.
-			if !jrr.IsArrayResult() && jrr.ResultPresence("eth_getLogs") != common.ResultAbsent {
+			// preserve intentional JSON null compatibility, while rejecting any
+			// malformed non-array or missing result (e.g. `"0x"`, `{}`, `""`,
+			// `123`, or omitted result) instead of serving a partial range.
+			if !jrr.IsArrayResult() && !jrr.IsNullResult() {
 				mu.Lock()
 				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
 					n.ProjectId(),

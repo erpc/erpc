@@ -2716,3 +2716,102 @@ func TestResultPresence_ShadowPrimaryInfraErrorVsRevertNotMismatch(t *testing.T)
 	assert.Equal(t, beforeOut.mismatch, afterOut.mismatch, "primary 503 vs shadow revert must NOT increment result-vs-revert mismatch counter")
 	assert.Equal(t, beforeOut.identical, afterOut.identical, "primary 503 vs shadow revert must NOT increment identical counter")
 }
+
+// TestResultPresence_CatchUpDelaySurvivesRankedRelease verifies that when round 1
+// retains [] (ResultEmptySet) and round 2 returns null (ResultAbsent, which is
+// outranked and released by pickHigherRankedResponse), runRetry computes
+// EmptyResultDelay BEFORE releasing round 2's null instead of falling back to
+// 0ms ordinary retry backoff.
+func TestResultPresence_CatchUpDelaySurvivesRankedRelease(t *testing.T) {
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            3,
+				EmptyResultMaxAttempts: 3,
+				Delay:                  0,
+				EmptyResultDelay:       common.Duration(70 * time.Millisecond),
+			},
+		},
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x10"]}`))
+	req.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateUnfinalized})
+	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+
+	var attempt atomic.Int32
+	var t2, t3 time.Time
+	resp, err := exec.runRetry(context.Background(), req, func(rctx context.Context) (*common.NormalizedResponse, error) {
+		n := attempt.Add(1)
+		switch n {
+		case 1:
+			r1 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil))
+			req.SetLastValidResponse(rctx, r1)
+			return r1, nil
+		case 2:
+			t2 = time.Now()
+			r2 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
+			req.SetLastValidResponse(rctx, r2)
+			return r2, nil
+		default:
+			t3 = time.Now()
+			r3 := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"transactionHash":"0xok"}]`), nil))
+			req.SetLastValidResponse(rctx, r3)
+			return r3, nil
+		}
+	}, &common.SlotPace{})
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+	assert.Equal(t, int32(3), attempt.Load())
+	assert.Equal(t, common.ResultPresent, resp.ResultPresence(context.Background()))
+	assert.GreaterOrEqual(t, t3.Sub(t2), 50*time.Millisecond,
+		"round 2 (null outranked by round 1 []) must still wait EmptyResultDelay before round 3")
+}
+
+// TestResultPresence_HedgeDoesNotCancelBroadcastOnMalformedAck verifies that
+// runHedge does not accept a malformed eth_sendRawTransaction reply ("0x0") as
+// a hedge winner and cancel a sibling leg that delivers the real 32-byte tx hash.
+func TestResultPresence_HedgeDoesNotCancelBroadcastOnMalformedAck(t *testing.T) {
+	exec := &networkExecutor{
+		cfg: &common.FailsafeConfig{
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount: 1,
+				Delay:    common.NewStaticDuration(15 * time.Millisecond),
+			},
+		},
+	}
+
+	validHash := `"0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"`
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0xdead"]}`))
+
+	var call atomic.Int32
+	resp, err := exec.runHedge(context.Background(), req, func(hctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		n := call.Add(1)
+		if n == 1 {
+			// Leg 1 returns malformed "0x0" quickly (before leg 2 finishes).
+			return common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0"`), nil),
+			), nil
+		}
+		select {
+		case <-time.After(35 * time.Millisecond):
+			return common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(
+				common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(validHash), nil),
+			), nil
+		case <-hctx.Done():
+			return nil, hctx.Err()
+		}
+	}, true, &common.SlotPace{})
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	defer resp.Release()
+	jrr, jerr := resp.JsonRpcResponse(context.Background())
+	require.NoError(t, jerr)
+	assert.Equal(t, validHash, string(jrr.GetResultBytes()),
+		"malformed \"0x0\" broadcast ack must NOT cancel sibling hedge leg delivering valid tx hash")
+}

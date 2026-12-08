@@ -274,3 +274,97 @@ func HasVerifiedEmptyBlock(req *NormalizedRequest) bool {
 	}
 	return verifiedEmptyBlockFn(req)
 }
+
+// IsTxBroadcastMethod reports whether method broadcasts a signed transaction
+// whose protocol-valid acknowledgment is a tx hash (EVM) or 64-byte base58
+// signature (SVM).
+func IsTxBroadcastMethod(method string) bool {
+	switch strings.ToLower(method) {
+	case "eth_sendrawtransaction", "sendtransaction", "sendrawtransaction":
+		return true
+	default:
+		return false
+	}
+}
+
+const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+// base58DecodedLen returns the decoded byte length of base58 string s and
+// whether the decoded value has at least one non-zero byte. Returns (-1, false)
+// if s is empty, exceeds 90 chars, decodes past 65 bytes, or contains a
+// non-base58 character.
+func base58DecodedLen(s string) (int, bool) {
+	if s == "" || len(s) > 90 {
+		return -1, false
+	}
+	var b [66]byte
+	size, zeros := 0, 0
+	leading := true
+	for i := 0; i < len(s); i++ {
+		d := strings.IndexByte(base58Alphabet, s[i])
+		if d < 0 {
+			return -1, false
+		}
+		if leading && d == 0 {
+			zeros++
+			continue
+		}
+		leading = false
+		carry := d
+		for k := 0; k < size; k++ {
+			carry += int(b[k]) * 58
+			b[k] = byte(carry)
+			carry >>= 8
+		}
+		for ; carry > 0; carry >>= 8 {
+			if size >= len(b) {
+				return -1, false
+			}
+			b[size] = byte(carry)
+			size++
+		}
+	}
+	return zeros + size, size > 0
+}
+
+// IsValidTxBroadcastAck reports whether raw JSON-RPC result bytes carry a
+// protocol-valid broadcast acknowledgment for method:
+//   - eth_sendRawTransaction: JSON string "0x" + 64 hex digits (non-zero 32-byte hash).
+//   - SVM sendTransaction / sendRawTransaction: JSON string decoding to a non-zero
+//     64-byte base58 signature.
+//
+// Malformed scalar/zero values such as `"0x"`, `"0x0"`, `"0x00...00"`, `""`,
+// short or all-zero base58 strings, `0`, or `false` are rejected.
+func IsValidTxBroadcastAck(method string, raw []byte) bool {
+	trimmed := trimASCIIWhitespace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return false
+	}
+	var s string
+	if err := SonicCfg.Unmarshal(trimmed, &s); err != nil {
+		return false
+	}
+	switch strings.ToLower(method) {
+	case "eth_sendrawtransaction":
+		if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
+			return false
+		}
+		nonZero := false
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+				nonZero = true
+			case c == '0':
+			default:
+				return false
+			}
+		}
+		return nonZero
+	case "sendtransaction", "sendrawtransaction":
+		n, nonZero := base58DecodedLen(s)
+		return n == 64 && nonZero
+	default:
+		return false
+	}
+}

@@ -400,11 +400,14 @@ func (e *networkExecutor) runRetry(
 			!common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) {
 			firstInformativeErr = err
 		}
+		// Compute retry delay BEFORE pickHigherRankedResponse may release resp
+		// (e.g. when a higher-ranked [] retained from round 1 outranks a null
+		// from round 2) so computeDelay inspects the live round outcome.
+		d := e.computeDelay(ctx, req, resp, err, attempt)
 		if resp != nil {
 			bestResp = pickHigherRankedResponse(ctx, req, bestResp, resp, true)
 		}
 
-		d := e.computeDelay(ctx, req, resp, err, attempt)
 		if d > 0 {
 			// Attribute deliberate catch-up waits (data-not-yet-available
 			// retries) so operators can see how much retry latency is chain
@@ -913,6 +916,12 @@ func (e *networkExecutor) runHedge(
 		// opts into waiveAgreementOnEmptyOutsideRetention and the method
 		// has block evidence the waiver can prove.
 		method, _ := req.Method()
+		if common.IsTxBroadcastMethod(method) {
+			jrr, jerr := r.JsonRpcResponse(ctx)
+			if jerr != nil || jrr == nil || !common.IsValidTxBroadcastAck(method, jrr.GetResultBytes()) {
+				return false
+			}
+		}
 		if r.ResultPresence(ctx) != common.ResultPresent {
 			if consensusSlot && e.consensusKeepsEmptyAsSlotVote(req) {
 				kept = true

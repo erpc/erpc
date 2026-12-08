@@ -930,4 +930,29 @@ func TestConsensus_TiedPresentQuorumsDisputeUnderDefaults(t *testing.T) {
 		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
 		assert.Nil(t, winner.Result)
 	}
+
+	// 7-participant threshold-2 round with 3 infrastructure errors + 2 present-A
+	// + 2 present-B: infrastructure errors must NOT mask the 2-2 tie among valid groups.
+	cfg7 := *cfg
+	cfg7.maxParticipants = 7
+	u5 := common.NewFakeUpstream("rpc-5")
+	u6 := common.NewFakeUpstream("rpc-6")
+	u7 := common.NewFakeUpstream("rpc-7")
+	infraErr := errors.New("dial timeout")
+	for i := 0; i < 50; i++ {
+		analysis := analyze(&cfg7, []*execResult{
+			errorFrom(u1, infraErr, 0),
+			errorFrom(u2, infraErr, 1),
+			errorFrom(u3, infraErr, 2),
+			resultFrom(t, u4, "0x1", 3),
+			resultFrom(t, u5, "0x1", 4),
+			resultFrom(t, u6, "0x1234567890abcdef", 5),
+			resultFrom(t, u7, "0x1234567890abcdef", 6),
+		})
+		winner := winnerOf(&cfg7, analysis)
+		require.NotNil(t, winner)
+		require.Error(t, winner.Error, "iter %d: 3 infra errors + 2-2 present split must still dispute", i)
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
+		assert.Nil(t, winner.Result)
+	}
 }
