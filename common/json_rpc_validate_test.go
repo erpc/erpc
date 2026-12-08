@@ -57,7 +57,7 @@ func TestIsValidMethodName_AdmitsRealMethods(t *testing.T) {
 	}
 }
 
-// Payloads observed on edge.goldsky.com: scanner traffic glues an injection
+// Payloads observed on public RPC endpoints: scanner traffic glues an injection
 // probe onto a real method name. Each one was forwarded upstream and became a
 // `category` label value.
 func TestIsValidMethodName_RejectsScannerPayloads(t *testing.T) {
