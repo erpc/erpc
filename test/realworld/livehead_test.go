@@ -1037,21 +1037,90 @@ func p20AsymSlow() spec {
 		s.judgeAgeLatency(&b, reads, imgs, from, to)
 		s.judgeFetches(&b, "over the run", all, p20AsymFetchBound)
 		s.judgeRequests(&b, all)
+		// Verify directly that an uncached numbered-head client read routes to
+		// policy-first http-g when both http-g and faster http-a hold the head.
+		// Using full=true isolates the client read from tracker head fetches
+		// (which always send full=false) and from the aggregate checks above.
 		for _, p := range s.h.pods {
 			if p.old {
 				continue
 			}
-			var fastReads, firstReads float64
-			for name, count := range all.numbered[p.idx] {
-				switch {
-				case strings.HasSuffix(name, "-http-a"):
-					fastReads += count
-				case strings.HasSuffix(name, "-http-g"):
-					firstReads += count
+			dialUncached := func(sel string) *rpc.Client {
+				opts := []rpc.ClientOption{
+					rpc.WithHTTPClient(p.httpc),
+					rpc.WithHeader("X-ERPC-Skip-Cache-Read", "true"),
 				}
+				if sel != "" {
+					opts = append(opts,
+						rpc.WithHeader("X-ERPC-Use-Upstream", sel),
+						rpc.WithHeader("X-ERPC-Skip-Interpolation", "true"),
+					)
+				}
+				c, err := rpc.DialOptions(s.ctx, p.httpURL(s.project, s.chain.ID()), opts...)
+				if err != nil {
+					s.t.Fatal(err)
+				}
+				return c
 			}
-			if fastReads > firstReads {
-				s.violate(s.name, "pod-%d: numbered head reads jumped ahead of policy-first http-g (%.0f) to faster http-a (%.0f)", p.idx+1, firstReads, fastReads)
+			c := dialUncached("")
+			defer c.Close()
+			warmG := dialUncached(s.upstream("http-g"))
+			defer warmG.Close()
+			warmA := dialUncached(s.upstream("http-a"))
+			defer warmA.Close()
+
+			probed := false
+			for range 5 {
+				var bn hexutil.Uint64
+				if err := s.call(p.idx, &bn, "eth_blockNumber"); err != nil {
+					s.violate(s.name, "pod-%d: eth_blockNumber before numbered head routing check: %v", p.idx+1, err)
+					probed = true
+					break
+				}
+				head := uint64(bn)
+				if head == 0 || s.vendors["http-g"].Head().Number < head || s.vendors["http-a"].Head().Number < head {
+					s.blocks(1)
+					continue
+				}
+				// Ensure pod p holds fresh head evidence at head for both http-g
+				// and http-a (full=false so NumberCalls(..., true, ...) counts
+				// only the unpinned full=true client read below).
+				var warmRaw json.RawMessage
+				for _, wc := range []*rpc.Client{warmG, warmA} {
+					wctx, wcancel := context.WithTimeout(s.ctx, httpCheckWait)
+					_ = wc.CallContext(wctx, &warmRaw, "eth_getBlockByNumber", "latest", false)
+					wcancel()
+				}
+				var bnAfter hexutil.Uint64
+				if err := s.call(p.idx, &bnAfter, "eth_blockNumber"); err != nil || uint64(bnAfter) != head {
+					continue
+				}
+				from := time.Now()
+				var raw json.RawMessage
+				ctx, cancel := context.WithTimeout(s.ctx, httpCheckWait)
+				callErr := c.CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.EncodeUint64(head), true)
+				cancel()
+				to := time.Now()
+				if callErr != nil {
+					s.violate(s.name, "pod-%d: uncached numbered head read eth_getBlockByNumber(%d, true): %v", p.idx+1, head, callErr)
+					probed = true
+					break
+				}
+				if canon := s.chain.CanonAt(head); canon != nil && answerHash(raw, nil) != canon.Hash.Hex() {
+					s.violate(s.name, "pod-%d: uncached numbered head read eth_getBlockByNumber(%d, true) returned %s, want %s", p.idx+1, head, answerHash(raw, nil), canon.Hash.Hex())
+				}
+				gotG := s.vendors["http-g"].NumberCalls(head, true, from, to)
+				gotA := s.vendors["http-a"].NumberCalls(head, true, from, to)
+				gotAll := s.dispatches(head, true, from, to)
+				fmt.Fprintf(&b, "pod-%d uncached numbered head read at %d (full=true): http-g=%d http-a=%d total=%d\n", p.idx+1, head, gotG, gotA, gotAll)
+				if gotG == 0 || gotAll != gotG {
+					s.violate(s.name, "pod-%d: uncached numbered head read at %d routed to http-g=%d http-a=%d total=%d (expected only policy-first http-g)", p.idx+1, head, gotG, gotA, gotAll)
+				}
+				probed = true
+				break
+			}
+			if !probed {
+				s.violate("harness", "pod-%d: could not complete uncached numbered head routing check while head stayed steady", p.idx+1)
 			}
 		}
 		s.logf("%s", b.String())

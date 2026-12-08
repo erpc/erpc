@@ -1127,26 +1127,32 @@ func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel str
 // depth is its own, and a replica may trail the nodes. A due step (step >
 // 0, dueFinalizedStep) polls as many of the voters below it as Finalized,
 // the q-th highest vote, lacks to reach it, in selection order, at once:
-// one round trip. Otherwise each refresh polls slots voters, those whose
-// finalized reports are oldest (ties in selection order), at their poll
-// cadence: successive refreshes walk the voters. A voter finalized above
-// every one reported before, by any poll, starts a step: for W after, as
-// many of the voters still below it as Finalized lacks to reach it poll
-// once since the step began, in selection order, at once on the refresh
-// that saw it too, so Finalized follows within a round trip while
-// respecting the selection policy; a voter that has not reached the step
-// leaves the next one to the next refresh. Every voter with no finalized
-// number yet polls at its cadence, so a cold instance gets its first
-// ballot, or gives a tagless voter's tag up, as soon as it would with
-// every voter polled. Each poller joins a poll in flight, and has none
-// once its finalized tag is given up.
+// one round trip when preferred voters are responsive. If a slow voter
+// stays in flight past a bounded hedge delay (min(W/4, 500ms)) while the
+// step still lacks confirmations, overflow slots hedge to the remaining
+// eligible voters in selection order and cancel the straggler waiter as
+// soon as quorum confirms, so a slow policy-first poller cannot stall
+// finalized publication past W. Otherwise each refresh polls slots voters,
+// those whose finalized reports are oldest (ties in selection order), at
+// their poll cadence: successive refreshes walk the voters. A voter
+// finalized above every one reported before, by any poll, starts a step:
+// for W after, as many of the voters still below it as Finalized lacks to
+// reach it poll once since the step began, in selection order (with the
+// same bounded hedge), at once on the refresh that saw it too, so
+// Finalized follows within a round trip while respecting the selection
+// policy; a voter that has not reached the step leaves the next one to the
+// next refresh unless the step is already confirmed live. Every voter with
+// no finalized number yet polls at its cadence, so a cold instance gets
+// its first ballot, or gives a tagless voter's tag up, as soon as it would
+// with every voter polled. Each poller joins a poll in flight, and has
+// none once its finalized tag is given up.
 func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q common.ServedTipQuorum, w time.Duration, slots int, step int64) {
 	ctx, cancel := context.WithTimeout(ctx, w)
 	defer cancel()
 	var moved atomic.Bool
-	refresh := func(sp common.EvmStatePoller, maxAge time.Duration) (fetched bool) {
+	refresh := func(rctx context.Context, sp common.EvmStatePoller, maxAge time.Duration) (fetched bool) {
 		before := sp.FinalizedBlock()
-		fetched = sp.RefreshFinalized(ctx, maxAge)
+		fetched = sp.RefreshFinalized(rctx, maxAge)
 		if sp.FinalizedBlock() != before {
 			moved.Store(true)
 		}
@@ -1158,29 +1164,101 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 	}
 	stepRound := func(wg *sync.WaitGroup, top int64, at time.Time) {
 		lacks := q.Of(s.attesting())
+		alreadyAtTop := 0
 		var below []voter
 		s.each(func(u common.Upstream, _ int64) bool {
 			switch sp := u.(common.EvmUpstream).EvmStatePoller(); {
 			case finalizedTagless(sp):
 			case sp.FinalizedBlock() >= top:
+				alreadyAtTop++
 				lacks--
 			case sp.FinalizedReportAt().Before(at):
 				below = append(below, voter{u, sp})
 			}
 			return true
 		})
-		// Each slot polls the next voter in selection order until one polls:
-		// a voter with no finalized poll (its tag given up) takes no slot.
-		var next atomic.Int32
-		for range max(0, min(lacks, len(below))) {
-			wg.Go(func() {
-				for i := int(next.Add(1)) - 1; i < len(below); i = int(next.Add(1)) - 1 {
-					if refresh(below[i].sp, time.Since(at)) {
+		if lacks <= 0 || len(below) == 0 {
+			return
+		}
+		// Initial slots poll voters in selection order so healthy preferred
+		// voters satisfy the step without spilling to deprioritized backups.
+		// A bounded hedge launches overflow slots when an in-flight voter is
+		// slow, and cancels straggler waiters immediately once quorum confirms
+		// (the underlying shared-state refresh continues on the app context).
+		wg.Go(func() {
+			roundCtx, roundCancel := context.WithCancel(ctx)
+			defer roundCancel()
+			type pollResult struct {
+				fetched bool
+				reached bool
+			}
+			results := make(chan pollResult, len(below))
+			var workers sync.WaitGroup
+			nextIdx := 0
+			inFlight := 0
+			confirmed := 0
+			launch := func(count int) {
+				for range count {
+					if nextIdx >= len(below) {
 						return
 					}
+					v := below[nextIdx]
+					nextIdx++
+					inFlight++
+					workers.Go(func() {
+						fetched := refresh(roundCtx, v.sp, time.Since(at))
+						results <- pollResult{
+							fetched: fetched,
+							reached: v.sp.FinalizedBlock() >= top,
+						}
+					})
 				}
-			})
-		}
+			}
+			launch(min(lacks, len(below)))
+
+			hedgeDelay := min(w/4, 500*time.Millisecond)
+			if hedgeDelay <= 0 {
+				hedgeDelay = time.Millisecond
+			}
+			timer := time.NewTimer(hedgeDelay)
+			defer timer.Stop()
+
+			for confirmed < lacks && (inFlight > 0 || (nextIdx < len(below) && (alreadyAtTop > 0 || confirmed > 0))) {
+				if inFlight == 0 {
+					launch(min(lacks-confirmed, len(below)-nextIdx))
+					if inFlight == 0 {
+						break
+					}
+				}
+				select {
+				case r := <-results:
+					inFlight--
+					if r.reached {
+						confirmed++
+						if confirmed >= lacks {
+							break
+						}
+					} else if !r.fetched || alreadyAtTop > 0 || confirmed > 0 {
+						// A voter with no finalized poll to run (fresh or tag
+						// given up) takes no slot; once the step is confirmed
+						// live, a failing or lagging voter yields its slot too.
+						launch(1)
+					}
+				case <-timer.C:
+					if nextIdx < len(below) && inFlight > 0 {
+						launch(min(lacks-confirmed, len(below)-nextIdx))
+						if nextIdx < len(below) {
+							timer.Reset(hedgeDelay)
+						}
+					}
+				case <-roundCtx.Done():
+					workers.Wait()
+					return
+				}
+			}
+			roundCancel()
+			workers.Wait()
+		})
 	}
 	var wg sync.WaitGroup
 	if step > 0 {
@@ -1201,7 +1279,7 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 		if sp := u.(common.EvmUpstream).EvmStatePoller(); sp.FinalizedBlock() > 0 {
 			byAge = append(byAge, voter{u, sp})
 		} else {
-			wg.Go(func() { refresh(sp, 0) })
+			wg.Go(func() { refresh(ctx, sp, 0) })
 		}
 		return true
 	})
@@ -1211,7 +1289,7 @@ func (n *Network) pollFinalized(ctx context.Context, sel string, s voterSet, q c
 	for range min(slots, len(byAge)) {
 		polls.Go(func() {
 			for i := int(next.Add(1)) - 1; i < len(byAge); i = int(next.Add(1)) - 1 {
-				if refresh(byAge[i].sp, 0) {
+				if refresh(ctx, byAge[i].sp, 0) {
 					return
 				}
 			}
@@ -2684,10 +2762,11 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // bn goes last (tagHolds): its answer is its own head, served once the
 // view takes it. Preserving selection order among holders honors cost,
 // tier, and stickiness policies while still moving lagging upstreams
-// behind holders; a default fastest-first policy already ranks the fastest
-// holder first. Then failover tiers, then voters with a stale hash vote,
-// and voters on a minority fork last. An eth_call that names more gas than
-// some upstreams give puts those after all others (gasShortLast).
+// behind holders; the default latency-weighted policy already accounts for
+// latency alongside error, throttle, lag, and stickiness signals. Then
+// failover tiers, then voters with a stale hash vote, and voters on a
+// minority fork last. An eth_call that names more gas than some upstreams
+// give puts those after all others (gasShortLast).
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
 	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && bn > 0 {
 		head := n.requestHead(ctx, req)

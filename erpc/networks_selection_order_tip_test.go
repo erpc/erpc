@@ -22,17 +22,32 @@ func init() {
 
 type recordingFinalizedPoller struct {
 	common.EvmStatePoller
-	reportAt time.Time
-	onPoll   func(ctx context.Context, maxAge time.Duration) bool
+	finalized atomic.Int64
+	reportAt  atomic.Int64
+	onPoll    func(ctx context.Context, p *recordingFinalizedPoller, maxAge time.Duration) bool
+}
+
+func newRecordingFinalizedPoller(latest, finalized int64, reportAt time.Time, onPoll func(ctx context.Context, p *recordingFinalizedPoller, maxAge time.Duration) bool) *recordingFinalizedPoller {
+	p := &recordingFinalizedPoller{
+		EvmStatePoller: common.NewFakeEvmStatePoller(latest, finalized),
+		onPoll:         onPoll,
+	}
+	p.finalized.Store(finalized)
+	p.reportAt.Store(reportAt.UnixNano())
+	return p
+}
+
+func (p *recordingFinalizedPoller) FinalizedBlock() int64 {
+	return p.finalized.Load()
 }
 
 func (p *recordingFinalizedPoller) FinalizedReportAt() time.Time {
-	return p.reportAt
+	return time.Unix(0, p.reportAt.Load())
 }
 
 func (p *recordingFinalizedPoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) bool {
 	if p.onPoll != nil {
-		return p.onPoll(ctx, maxAge)
+		return p.onPoll(ctx, p, maxAge)
 	}
 	return true
 }
@@ -130,77 +145,186 @@ func TestNetwork_PollFinalized_StepRoundFollowsSelectionOrder(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logger := zerolog.Nop()
-	mt := health.NewTracker(&logger, "test-prj", time.Minute)
 
-	const step = int64(500)
-	past := time.Now().Add(-time.Second)
+	newStepNetwork := func(t *testing.T, ups []common.Upstream, order []string, prevFinalized int64) *Network {
+		t.Helper()
+		mt := health.NewTracker(&logger, "test-prj", time.Minute)
+		eng := policy.NewEngine(ctx, &logger, "test-prj", mt, stdlib.Install, nil)
+		t.Cleanup(eng.Stop)
+		pcfg := &common.SelectionPolicyConfig{}
+		require.NoError(t, pcfg.SetDefaults())
+		require.NoError(t, eng.RegisterNetwork("evm:123", "", func() []common.Upstream { return ups }, pcfg))
+		policy.OverrideOrderForTest(eng, "evm:123", order...)
+		nw := &Network{
+			networkId:      "evm:123",
+			projectId:      "test-prj",
+			logger:         &logger,
+			cfg:            &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}},
+			metricsTracker: mt,
+			policyEngine:   eng,
+		}
+		nw.servedTipAll.head.Store(&common.EvmHead{Latest: 520, Finalized: prevFinalized})
+		return nw
+	}
 
-	var slowPolls, fastPolls atomic.Int32
-	var slowFails atomic.Bool
-	leadPoller := &recordingFinalizedPoller{
-		EvmStatePoller: common.NewFakeEvmStatePoller(520, step),
-		reportAt:       time.Now(),
-	}
-	slowPoller := &recordingFinalizedPoller{
-		EvmStatePoller: common.NewFakeEvmStatePoller(520, step-1),
-		reportAt:       past,
-		onPoll: func(_ context.Context, _ time.Duration) bool {
-			slowPolls.Add(1)
-			time.Sleep(15 * time.Millisecond)
-			return !slowFails.Load()
-		},
-	}
-	fastPoller := &recordingFinalizedPoller{
-		EvmStatePoller: common.NewFakeEvmStatePoller(520, step-1),
-		reportAt:       past,
-		onPoll: func(_ context.Context, _ time.Duration) bool {
-			fastPolls.Add(1)
+	t.Run("responsive policy-first voter satisfies step without spilling to faster backup", func(t *testing.T) {
+		const step = int64(500)
+		past := time.Now().Add(-time.Second)
+
+		var primaryPolls, fastPolls atomic.Int32
+		leadPoller := newRecordingFinalizedPoller(520, step, time.Now(), nil)
+		primaryPoller := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			primaryPolls.Add(1)
+			select {
+			case <-time.After(15 * time.Millisecond):
+				p.finalized.Store(step)
+				p.reportAt.Store(time.Now().UnixNano())
+			case <-rctx.Done():
+			}
 			return true
-		},
-	}
+		})
+		fastPoller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			fastPolls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
 
-	lead := common.NewFakeUpstream("voter-lead", common.WithEvmStatePoller(leadPoller))
-	slowFirst := common.NewFakeUpstream("voter-policy-first", common.WithEvmStatePoller(slowPoller))
-	fastSecond := common.NewFakeUpstream("voter-policy-second", common.WithEvmStatePoller(fastPoller))
+		lead := common.NewFakeUpstream("voter-lead", common.WithEvmStatePoller(leadPoller))
+		primary := common.NewFakeUpstream("voter-policy-first", common.WithEvmStatePoller(primaryPoller))
+		fast := common.NewFakeUpstream("voter-policy-second", common.WithEvmStatePoller(fastPoller))
 
-	ups := []common.Upstream{lead, slowFirst, fastSecond}
-	eng := policy.NewEngine(ctx, &logger, "test-prj", mt, stdlib.Install, nil)
-	defer eng.Stop()
-	pcfg := &common.SelectionPolicyConfig{}
-	require.NoError(t, pcfg.SetDefaults())
-	require.NoError(t, eng.RegisterNetwork("evm:123", "", func() []common.Upstream { return ups }, pcfg))
-	policy.OverrideOrderForTest(eng, "evm:123", "voter-lead", "voter-policy-first", "voter-policy-second")
+		nw := newStepNetwork(t, []common.Upstream{lead, primary, fast}, []string{"voter-lead", "voter-policy-first", "voter-policy-second"}, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 3, s.count())
 
-	nw := &Network{
-		networkId:      "evm:123",
-		projectId:      "test-prj",
-		logger:         &logger,
-		cfg:            &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}},
-		metricsTracker: mt,
-		policyEngine:   eng,
-	}
-	nw.servedTipAll.head.Store(&common.EvmHead{Latest: 520, Finalized: step - 1})
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
+		assert.Equal(t, int32(1), primaryPolls.Load(), "stepRound must poll policy-first voter")
+		assert.Equal(t, int32(0), fastPolls.Load(), "stepRound must not spill to faster backup while policy-first responds within hedge delay")
+		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish the confirmed finalized step")
+	})
 
-	s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
-	require.Equal(t, 3, s.count())
+	t.Run("failing or stale policy-first voter returning true falls through when step is live", func(t *testing.T) {
+		const step = int64(500)
+		past := time.Now().Add(-time.Second)
 
-	// Warmup at quorum 3 polls both voter-policy-first (15ms) and
-	// voter-policy-second (<1ms). Even after voter-policy-second measures
-	// much lower finalized RTT, a quorum-2 stepRound must still poll
-	// voter-policy-first ahead of voter-policy-second.
-	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(3), time.Second, 0, step)
-	assert.Equal(t, int32(1), slowPolls.Load())
-	assert.Equal(t, int32(1), fastPolls.Load())
+		var primaryPolls, fastPolls atomic.Int32
+		leadPoller := newRecordingFinalizedPoller(520, step, time.Now(), nil)
+		// Models production RefreshFinalized returning true after UpdateIfStale
+		// even when the upstream failed or remained below step.
+		primaryPoller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			primaryPolls.Add(1)
+			return true
+		})
+		fastPoller := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			fastPolls.Add(1)
+			p.finalized.Store(step)
+			p.reportAt.Store(time.Now().UnixNano())
+			return true
+		})
 
-	// Quorum 2: voter-lead is already at step=500, so stepRound lacks 1 voter.
-	// Selection order puts voter-policy-first ahead of faster voter-policy-second.
-	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-	assert.Equal(t, int32(2), slowPolls.Load(), "stepRound must poll policy-first voter")
-	assert.Equal(t, int32(1), fastPolls.Load(), "stepRound must not jump ahead to faster policy-second voter")
+		lead := common.NewFakeUpstream("voter-lead", common.WithEvmStatePoller(leadPoller))
+		primary := common.NewFakeUpstream("voter-policy-first", common.WithEvmStatePoller(primaryPoller))
+		fast := common.NewFakeUpstream("voter-policy-second", common.WithEvmStatePoller(fastPoller))
 
-	// When the policy-first voter fails to refresh, stepRound falls through to the next voter.
-	slowFails.Store(true)
-	nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
-	assert.Equal(t, int32(3), slowPolls.Load())
-	assert.Equal(t, int32(2), fastPolls.Load(), "stepRound falls through to next voter when policy-first does not poll")
+		nw := newStepNetwork(t, []common.Upstream{lead, primary, fast}, []string{"voter-lead", "voter-policy-first", "voter-policy-second"}, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 3, s.count())
+
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
+		assert.Equal(t, int32(1), primaryPolls.Load())
+		assert.Equal(t, int32(1), fastPolls.Load(), "stepRound must fall through when policy-first returns true without reaching step")
+		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish finalized step via fallback voter")
+	})
+
+	t.Run("slow policy-first voter on a due quorum-2 step hedges and publishes within freshness budget", func(t *testing.T) {
+		const step = int64(500)
+		const w = 400 * time.Millisecond
+		past := time.Now().Add(-time.Second)
+
+		var slowPolls, fast1Polls, fast2Polls atomic.Int32
+		slowPrimaryPoller := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			slowPolls.Add(1)
+			// Takes 1s (> W), unblocking immediately when waiter ctx is cancelled
+			// (matching counterInt64.UpdateIfStale).
+			select {
+			case <-time.After(time.Second):
+				p.finalized.Store(step)
+				p.reportAt.Store(time.Now().UnixNano())
+			case <-rctx.Done():
+			}
+			return true
+		})
+		fast1Poller := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			fast1Polls.Add(1)
+			select {
+			case <-time.After(15 * time.Millisecond):
+				p.finalized.Store(step)
+				p.reportAt.Store(time.Now().UnixNano())
+			case <-rctx.Done():
+			}
+			return true
+		})
+		fast2Poller := newRecordingFinalizedPoller(520, step-1, past, func(rctx context.Context, p *recordingFinalizedPoller, _ time.Duration) bool {
+			fast2Polls.Add(1)
+			select {
+			case <-time.After(15 * time.Millisecond):
+				p.finalized.Store(step)
+				p.reportAt.Store(time.Now().UnixNano())
+			case <-rctx.Done():
+			}
+			return true
+		})
+
+		slowPrimary := common.NewFakeUpstream("voter-slow-primary", common.WithEvmStatePoller(slowPrimaryPoller))
+		fast1 := common.NewFakeUpstream("voter-fast-1", common.WithEvmStatePoller(fast1Poller))
+		fast2 := common.NewFakeUpstream("voter-fast-2", common.WithEvmStatePoller(fast2Poller))
+
+		nw := newStepNetwork(t, []common.Upstream{slowPrimary, fast1, fast2}, []string{"voter-slow-primary", "voter-fast-1", "voter-fast-2"}, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 3, s.count())
+
+		start := time.Now()
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), w, 0, step)
+		elapsed := time.Since(start)
+
+		assert.Equal(t, int32(1), slowPolls.Load(), "initial slots still try policy-first voter")
+		assert.Equal(t, int32(1), fast1Polls.Load())
+		assert.Equal(t, int32(1), fast2Polls.Load(), "bounded hedge must poll next eligible voter when policy-first stalls")
+		assert.Equal(t, step, nw.servedTipAll.published().Finalized, "lane must publish finalized quorum from fast voters")
+		assert.Less(t, elapsed, w, "finalized quorum must publish within W rather than waiting for 1s slow primary (elapsed=%s)", elapsed)
+	})
+
+	t.Run("early due step with responsive voters below step does not wake deprioritized backups", func(t *testing.T) {
+		const step = int64(500)
+		past := time.Now().Add(-time.Second)
+
+		var p1Polls, p2Polls, backupPolls atomic.Int32
+		p1 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			p1Polls.Add(1)
+			return true
+		})
+		p2 := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			p2Polls.Add(1)
+			return true
+		})
+		backup := newRecordingFinalizedPoller(520, step-1, past, func(_ context.Context, _ *recordingFinalizedPoller, _ time.Duration) bool {
+			backupPolls.Add(1)
+			return true
+		})
+
+		u1 := common.NewFakeUpstream("voter-primary-1", common.WithEvmStatePoller(p1))
+		u2 := common.NewFakeUpstream("voter-primary-2", common.WithEvmStatePoller(p2))
+		u3 := common.NewFakeUpstream("voter-backup", common.WithEvmStatePoller(backup))
+
+		nw := newStepNetwork(t, []common.Upstream{u1, u2, u3}, []string{"voter-primary-1", "voter-primary-2", "voter-backup"}, step-1)
+		s := nw.voters(tipScope{}, voterQuery{kind: numberVote})
+		require.Equal(t, 3, s.count())
+
+		nw.pollFinalized(ctx, "", s, common.ServedTipQuorum(2), time.Second, 0, step)
+		assert.Equal(t, int32(1), p1Polls.Load())
+		assert.Equal(t, int32(1), p2Polls.Load())
+		assert.Equal(t, int32(0), backupPolls.Load(), "early due step where no voter reached step must not wake deprioritized backup")
+		assert.Equal(t, step-1, nw.servedTipAll.published().Finalized)
+	})
 }
