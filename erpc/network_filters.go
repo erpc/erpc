@@ -671,7 +671,13 @@ func (n *Network) handleVirtualGetFilterLogs(ctx context.Context, req *common.No
 	}
 
 	ctx = n.applyVirtualFilterSafeScope(ctx, state)
-	n.maybeTouchVirtualFilter(ctx, filterID, state)
+	if touched, terr := n.renewVirtualFilterTTL(ctx, filterID); terr != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, terr
+	} else if !touched {
+		n.countVirtualFilter(method, vfOutcomeNotFound)
+		return nil, common.NewErrFilterNotFound(filterID)
+	}
 
 	filterObj, err := buildStoredLogsFilterObject(state)
 	if err != nil {
@@ -748,6 +754,16 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 	}
 
 	ctx = n.applyVirtualFilterSafeScope(ctx, state)
+	// Renew the sliding idle TTL immediately after ownership validation, before
+	// head I/O (such as a slow toBlock: "safe" lookup) can cross the prior expiry.
+	renewedAt := time.Now()
+	if touched, terr := n.renewVirtualFilterTTL(ctx, filterID); terr != nil {
+		n.countVirtualFilter(method, vfOutcomeError)
+		return nil, terr
+	} else if !touched {
+		n.countVirtualFilter(method, vfOutcomeNotFound)
+		return nil, common.NewErrFilterNotFound(filterID)
+	}
 	targetHead, targetHash, finalizedBlock, err := n.resolveFilterTargetHead(ctx, req, state)
 	if err != nil {
 		n.countVirtualFilter(method, vfOutcomeError)
@@ -761,7 +777,15 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 			return nil, herr
 		}
 		if unchanged {
-			n.maybeTouchVirtualFilter(ctx, filterID, state)
+			if ttl := n.virtualFiltersTtl(); ttl > 0 && time.Since(renewedAt) >= ttl/2 {
+				if touched, terr := n.renewVirtualFilterTTL(ctx, filterID); terr != nil {
+					n.countVirtualFilter(method, vfOutcomeError)
+					return nil, terr
+				} else if !touched {
+					n.countVirtualFilter(method, vfOutcomeNotFound)
+					return nil, common.NewErrFilterNotFound(filterID)
+				}
+			}
 			n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 			return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
 		}
@@ -815,7 +839,13 @@ func (n *Network) handleVirtualGetFilterChanges(ctx context.Context, req *common
 		return nil, err
 	}
 	if !reorged && targetHead <= state.CursorBlock {
-		n.maybeTouchVirtualFilter(ctx, filterID, state)
+		if touched, terr := n.renewVirtualFilterTTL(ctx, filterID); terr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, terr
+		} else if !touched {
+			n.countVirtualFilter(method, vfOutcomeNotFound)
+			return nil, common.NewErrFilterNotFound(filterID)
+		}
 		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
 	}
@@ -962,8 +992,18 @@ func (n *Network) advanceLogsFilter(
 
 	hashBoundReplay := reorged || (state.ReorgReplayUntil > 0 && fromBlock <= state.ReorgReplayUntil)
 	targetReplayUntil := state.ReorgReplayUntil
-	if reorged && fromBlock <= finalizedBlock && finalizedBlock > targetReplayUntil {
-		targetReplayUntil = finalizedBlock
+	if reorged {
+		// Persist the outstanding affected range through the original cursor
+		// (and any finalized replacement heights) regardless of finality at
+		// detection, so if finality advances between bounded replay polls the
+		// remaining heights stay hash-bound and never hit stale numbered caches.
+		affectedUntil := state.CursorBlock
+		if fromBlock <= finalizedBlock && finalizedBlock > affectedUntil {
+			affectedUntil = finalizedBlock
+		}
+		if affectedUntil > targetReplayUntil {
+			targetReplayUntil = affectedUntil
+		}
 	}
 
 	// commitReorgRetractionsOnly delivers only the already-verified removedLogs
@@ -1154,7 +1194,7 @@ func (n *Network) advanceLogsFilter(
 						callCancel()
 					}
 					if err != nil {
-						if havePrefix && callDeadlineHit && ctx.Err() == nil {
+						if havePrefix && ((callDeadlineHit && ctx.Err() == nil) || isVirtualFilterLocalRateLimitError(err)) {
 							stoppedEarly = true
 							break
 						}
@@ -1251,24 +1291,34 @@ func (n *Network) advanceLogsFilter(
 						endHash = postEndHash
 						endHashBlock = lastCP.Number
 					}
-				} else if !reorged && state.CursorHash != "" && endBlock > finalizedBlock && state.cursorHashBlock() > finalizedBlock {
+				} else if endBlock > finalizedBlock {
 					// Every scanned unfinalized height in this chunk was a
 					// confirmed permanent gap (e.g. Filecoin null round with
-					// MaxBlockSpan=1): retain and re-verify the last real
-					// unfinalized checkpoint so future polls re-check both that
-					// block and any scanned null-round heights above it.
-					prevBlock := state.cursorHashBlock()
-					postPrevHash, herr := n.canonicalBlockHash(ctx, req, prevBlock)
-					if herr != nil {
-						n.countVirtualFilter(method, vfOutcomeError)
-						return nil, herr
+					// MaxBlockSpan=1, including a reorg replay that retracted
+					// an orphaned block now replaced by a null round): retain
+					// and re-verify the surviving unfinalized real ancestor so
+					// future polls still detect reorgs replacing that ancestor.
+					var prevBlock int64 = -1
+					var prevHash string
+					if !reorged && state.CursorHash != "" && state.cursorHashBlock() > finalizedBlock {
+						prevBlock = state.cursorHashBlock()
+						prevHash = state.CursorHash
+					} else if reorged {
+						prevBlock, prevHash = highestUnfinalizedAncestor(state.History, fromBlock, finalizedBlock)
 					}
-					if postPrevHash == "" || !strings.EqualFold(postPrevHash, state.CursorHash) {
-						n.countVirtualFilter(method, vfOutcomeError)
-						return nil, errVirtualFilterBranchMismatch
+					if prevBlock > finalizedBlock && prevHash != "" {
+						postPrevHash, herr := n.canonicalBlockHash(ctx, req, prevBlock)
+						if herr != nil {
+							n.countVirtualFilter(method, vfOutcomeError)
+							return nil, herr
+						}
+						if postPrevHash == "" || !strings.EqualFold(postPrevHash, prevHash) {
+							n.countVirtualFilter(method, vfOutcomeError)
+							return nil, errVirtualFilterBranchMismatch
+						}
+						endHash = postPrevHash
+						endHashBlock = prevBlock
 					}
-					endHash = postPrevHash
-					endHashBlock = prevBlock
 				}
 				resolvedUnfin = completedBlocks
 			}
@@ -1487,9 +1537,46 @@ func (n *Network) resolveConnectedUnfinalizedBlocks(
 		prevBlockHash  string
 		prevBlockValid bool
 	)
-	if !reorged && state.CursorHash != "" && state.cursorHashBlock() < unfinStart {
-		// Seed parent continuity with the last real checkpoint even when prior
-		// polls scanned trailing null rounds between cursorHashBlock and unfinStart.
+	if unfinStart > fromBlock {
+		// A finalized prefix [fromBlock .. unfinStart-1] was already read before
+		// this unfinalized walk: anchor parent continuity to the last real block
+		// of that finalized prefix (NOT the pre-prefix CursorHash).
+		for anchor := unfinStart - 1; anchor >= fromBlock; anchor-- {
+			if ph := snapPin(anchor); ph != "" {
+				prevBlockNum = anchor
+				prevBlockHash = ph
+				prevBlockValid = true
+				break
+			}
+			ah, _, ahResp, aerr := n.fetchBlockHeaderByNumber(ctx, req, anchor)
+			if ahResp != nil {
+				ahResp.Release()
+			}
+			if aerr != nil {
+				if isConfirmedPermanentBlockGap(aerr) {
+					continue
+				}
+				if isVirtualFilterLocalRateLimitError(aerr) {
+					return nil, nil, unfinStart - 1, nil
+				}
+				return nil, nil, unfinStart - 1, aerr
+			}
+			if ah != "" {
+				prevBlockNum = anchor
+				prevBlockHash = ah
+				prevBlockValid = true
+				break
+			}
+			break
+		}
+		if !prevBlockValid && !reorged && state.CursorHash != "" && state.cursorHashBlock() < fromBlock {
+			prevBlockNum = state.cursorHashBlock()
+			prevBlockHash = state.CursorHash
+			prevBlockValid = true
+		}
+	} else if !reorged && state.CursorHash != "" && state.cursorHashBlock() < unfinStart {
+		// No finalized prefix: seed parent continuity with the last real
+		// checkpoint (including across trailing null rounds scanned earlier).
 		prevBlockNum = state.cursorHashBlock()
 		prevBlockHash = state.CursorHash
 		prevBlockValid = true
@@ -1569,6 +1656,9 @@ func (n *Network) resolveConnectedUnfinalizedBlocks(
 				}
 				continue
 			}
+			if havePrefix && isVirtualFilterLocalRateLimitError(err) {
+				break
+			}
 			return nil, nil, lastResolved, err
 		}
 		if h == "" {
@@ -1605,8 +1695,14 @@ func (n *Network) advanceBlocksFilter(
 
 	hashBoundReplay := reorged || (state.ReorgReplayUntil > 0 && fromBlock <= state.ReorgReplayUntil)
 	targetReplayUntil := state.ReorgReplayUntil
-	if reorged && fromBlock <= finalizedBlock && finalizedBlock > targetReplayUntil {
-		targetReplayUntil = finalizedBlock
+	if reorged {
+		affectedUntil := state.CursorBlock
+		if fromBlock <= finalizedBlock && finalizedBlock > affectedUntil {
+			affectedUntil = finalizedBlock
+		}
+		if affectedUntil > targetReplayUntil {
+			targetReplayUntil = affectedUntil
+		}
 	}
 
 	var hashes []string
@@ -1622,6 +1718,11 @@ func (n *Network) advanceBlocksFilter(
 	if !reorged && state.CursorHash != "" && state.cursorHashBlock() > finalizedBlock {
 		lastRealBlock = state.cursorHashBlock()
 		lastRealHash = state.CursorHash
+	} else if reorged {
+		if ancNum, ancHash := highestUnfinalizedAncestor(state.History, fromBlock, finalizedBlock); ancNum > finalizedBlock && ancHash != "" {
+			lastRealBlock = ancNum
+			lastRealHash = ancHash
+		}
 	}
 	var lastSubResp *common.NormalizedResponse
 	var lastUpstreamSubResp *common.NormalizedResponse
@@ -1749,6 +1850,9 @@ func (n *Network) advanceBlocksFilter(
 				}
 				continue
 			}
+			if lastDelivered >= fromBlock && isVirtualFilterLocalRateLimitError(err) {
+				break
+			}
 			if lastSubResp != nil {
 				lastSubResp.Release()
 				lastSubResp = nil
@@ -1794,7 +1898,13 @@ func (n *Network) advanceBlocksFilter(
 	}
 
 	if lastDelivered < fromBlock && (!reorged || endBlock >= fromBlock) {
-		n.maybeTouchVirtualFilter(ctx, filterID, state)
+		if touched, terr := n.renewVirtualFilterTTL(ctx, filterID); terr != nil {
+			n.countVirtualFilter(method, vfOutcomeError)
+			return nil, terr
+		} else if !touched {
+			n.countVirtualFilter(method, vfOutcomeNotFound)
+			return nil, common.NewErrFilterNotFound(filterID)
+		}
 		n.countVirtualFilter(method, vfOutcomeEmptyPoll)
 		return buildVirtualFilterRawResponse(req, []byte("[]"), common.SourceFilter, nil)
 	}
@@ -2591,22 +2701,19 @@ func (n *Network) deleteVirtualFilterState(ctx context.Context, filterID string)
 	return store.DeleteValue(ctx, n.virtualFilterKey(filterID))
 }
 
-// maybeTouchVirtualFilter renews the filter's sliding idle TTL via an atomic
-// expiry-only TouchValue operation (never rewriting the record bytes) on every
-// qualifying access so any poll within the configured idle TTL keeps the filter
-// alive for a full TTL window thereafter.
-func (n *Network) maybeTouchVirtualFilter(ctx context.Context, filterID string, _ *virtualFilterState) {
+// renewVirtualFilterTTL renews the filter's sliding idle TTL via an atomic
+// expiry-only TouchValue operation (never rewriting the record bytes). Returns
+// (false, nil) if the record already expired or was uninstalled.
+func (n *Network) renewVirtualFilterTTL(ctx context.Context, filterID string) (bool, error) {
 	ttl := n.virtualFiltersTtl()
 	if ttl <= 0 {
-		return
+		return true, nil
 	}
 	store := n.virtualFilterStore()
 	if store == nil {
-		return
+		return false, errors.New("virtual filter store is unavailable")
 	}
-	if _, err := store.TouchValue(ctx, n.virtualFilterKey(filterID), ttl); err != nil {
-		n.logger.Debug().Err(err).Str("filterId", filterID).Msg("failed to renew virtual filter TTL")
-	}
+	return store.TouchValue(ctx, n.virtualFilterKey(filterID), ttl)
 }
 
 // canonicalizeVirtualFilterCriteria validates obj with logfilter.ParseSubscribe
@@ -3108,6 +3215,25 @@ func trimFilterHistoryBefore(history []virtualFilterCheckpoint, fromBlock int64)
 		}
 	}
 	return out
+}
+
+func highestUnfinalizedAncestor(history []virtualFilterCheckpoint, beforeBlock, finalizedBlock int64) (int64, string) {
+	for i := len(history) - 1; i >= 0; i-- {
+		cp := history[i]
+		if cp.Number < beforeBlock && cp.Number > finalizedBlock && cp.Hash != "" {
+			return cp.Number, cp.Hash
+		}
+	}
+	return -1, ""
+}
+
+func isVirtualFilterLocalRateLimitError(err error) bool {
+	return common.HasErrorCode(
+		err,
+		common.ErrCodeNetworkRateLimitRuleExceeded,
+		common.ErrCodeProjectRateLimitRuleExceeded,
+		common.ErrCodeAuthRateLimitRuleExceeded,
+	)
 }
 
 func trimNullRoundsBefore(nulls []int64, fromBlock int64) []int64 {

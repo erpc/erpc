@@ -1497,6 +1497,12 @@ func (r *NormalizedRequest) CopyHttpContextFrom(source *NormalizedRequest) {
 		r.SetUser(user)
 	}
 
+	// Preserve resolved client IP so derived/split sub-requests stay isolated
+	// under per-IP rate-limit rules.
+	if clientIP := source.clientIP.Load(); clientIP != nil {
+		r.clientIP.Store(clientIP)
+	}
+
 	// Carry the auth strategy stamp so a derived request (e.g. an
 	// eth_getLogs split sub-request) selects the same consensus policy as its
 	// parent instead of falling back to default (Copilot finding: derived
