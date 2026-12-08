@@ -188,28 +188,32 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	// Pick the shadow targets before any work for them: the response is
-	// parsed and cloned only when one takes this request.
-	if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 && resp != nil {
-		jrr, jerr := resp.JsonRpcResponse(ctx)
-		if jerr != nil || jrr == nil {
-			if jerr != nil {
-				lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+	// parsed and cloned only when one takes this request. Skip eRPC-managed
+	// virtual filter methods because shadows would create unrelated filter IDs
+	// and cannot be meaningfully compared on polls or uninstalls.
+	if !network.isVirtualFilterMethod(method) {
+		if shadows := p.shadowTargets(method, network.ShadowUpstreams()); len(shadows) > 0 && resp != nil {
+			jrr, jerr := resp.JsonRpcResponse(ctx)
+			if jerr != nil || jrr == nil {
+				if jerr != nil {
+					lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+				} else {
+					lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+				}
 			} else {
-				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
-			}
-		} else {
-			jrc, cerr := jrr.Clone()
-			if cerr != nil {
-				lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
-			} else {
-				cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
-				cloneResp.WithSourceOf(resp)
-				cloneResp.SetAttempts(resp.Attempts())
-				cloneResp.SetRetries(resp.Retries())
-				cloneResp.SetHedges(resp.Hedges())
-				cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
-				cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
-				go p.executeShadowRequests(ctx, network, shadows, cloneResp)
+				jrc, cerr := jrr.Clone()
+				if cerr != nil {
+					lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
+				} else {
+					cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
+					cloneResp.WithSourceOf(resp)
+					cloneResp.SetAttempts(resp.Attempts())
+					cloneResp.SetRetries(resp.Retries())
+					cloneResp.SetHedges(resp.Hedges())
+					cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
+					cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
+					go p.executeShadowRequests(ctx, network, shadows, cloneResp)
+				}
 			}
 		}
 	}

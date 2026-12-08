@@ -43,7 +43,7 @@ func (r *sharedStateRegistry) useLocalKV() bool {
 	if r.connector == nil {
 		return true
 	}
-	_, isMem := r.connector.(*MemoryConnector)
+	_, isMem := unwrapConnector(r.connector).(*MemoryConnector)
 	return isMem
 }
 
@@ -97,6 +97,9 @@ func (r *sharedStateRegistry) TouchValue(ctx context.Context, key string, ttl ti
 	if exp, ok := r.connector.(valueExpirer); ok {
 		return exp.Expire(ctx, fkey, sharedKVRangeKey, ttl)
 	}
+	if exp, ok := unwrapConnector(r.connector).(valueExpirer); ok {
+		return exp.Expire(ctx, fkey, sharedKVRangeKey, ttl)
+	}
 	return false, ErrUnsupportedAtomicKV
 }
 
@@ -114,6 +117,9 @@ func (r *sharedStateRegistry) CompareAndSetValue(
 	if cas, ok := r.connector.(valueCompareAndSetter); ok {
 		return cas.CompareAndSet(ctx, fkey, sharedKVRangeKey, expectedOld, newValue, ttl, lock)
 	}
+	if cas, ok := unwrapConnector(r.connector).(valueCompareAndSetter); ok {
+		return cas.CompareAndSet(ctx, fkey, sharedKVRangeKey, expectedOld, newValue, ttl, lock)
+	}
 	return false, ErrUnsupportedAtomicKV
 }
 
@@ -128,6 +134,9 @@ func (r *sharedStateRegistry) CompareAndDeleteValue(
 		return r.ensureLocalKV().compareAndDelete(fkey, expectedOld, lock)
 	}
 	if cad, ok := r.connector.(valueCompareAndDeleter); ok {
+		return cad.CompareAndDelete(ctx, fkey, sharedKVRangeKey, expectedOld, lock)
+	}
+	if cad, ok := unwrapConnector(r.connector).(valueCompareAndDeleter); ok {
 		return cad.CompareAndDelete(ctx, fkey, sharedKVRangeKey, expectedOld, lock)
 	}
 	return false, ErrUnsupportedAtomicKV
@@ -364,6 +373,11 @@ func (s *localEphemeralStore) compareAndSet(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	entry, ok := s.entries[key]
+	if ok && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) && bytes.Equal(entry.value, newValue) {
+		return true, nil
+	}
+
 	if lock != nil && !lock.IsNil() {
 		ll, ok := lock.(*localKeyLock)
 		if !ok || ll.rl == nil || ll.key != key || ll.unlocked.Load() {
@@ -374,16 +388,12 @@ func (s *localEphemeralStore) compareAndSet(
 		}
 	}
 
-	entry, ok := s.entries[key]
 	if !ok {
 		return false, nil
 	}
 	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
 		s.deleteEntryLocked(key, entry)
 		return false, nil
-	}
-	if bytes.Equal(entry.value, newValue) {
-		return true, nil
 	}
 	if !bytes.Equal(entry.value, expectedOld) {
 		return false, nil

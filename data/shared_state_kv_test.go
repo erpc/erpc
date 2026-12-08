@@ -207,14 +207,15 @@ func TestSharedStateRegistry_LocalKV_TouchAndFencedCAS(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, swapped)
 
-	// Advancing clock past lk2 lease expires lk2: another holder acquires lock and lk2's commit fails with ErrLockFenceLost
-	// even when newValue matches the currently stored bytes.
+	// Advancing clock past lk2 lease expires lk2: another holder acquires lock.
+	// Replaying the exact uniquely-tagged bytes already stored succeeds idempotently
+	// without writing, whereas any unapplied write under expired lk2 fails with ErrLockFenceLost.
 	now = now.Add(15 * time.Second)
 	lk3, err := ssr.LockKey(ctx, key, 10*time.Second, time.Second)
 	require.NoError(t, err)
 	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-1"}`), 2*time.Minute, lk2)
-	require.ErrorIs(t, err, ErrLockFenceLost)
-	assert.False(t, swapped)
+	require.NoError(t, err)
+	assert.True(t, swapped, "already-persisted unique commit must be acknowledged even after lease expiry")
 	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2,"cid":"op-1"}`), []byte(`{"rev":3}`), 2*time.Minute, lk2)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
@@ -323,16 +324,17 @@ func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, swapped)
 
-	// Wait for lk1 lease to expire in Redis -> another caller acquires lock -> lk1 CAS fails with ErrLockFenceLost
-	// (even when replaying the already-applied bytes).
+	// Wait for lk1 lease to expire in Redis -> another caller acquires lock.
+	// Replaying the already-applied unique commit succeeds idempotently without writing,
+	// whereas any unapplied write under expired lk1 fails with ErrLockFenceLost.
 	time.Sleep(220 * time.Millisecond)
 	lk2, err := ssr.LockKey(ctx, key, 2*time.Second, time.Second)
 	require.NoError(t, err)
 	defer func() { _ = lk2.Unlock(ctx) }()
 
 	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"op-redis-1"}`), 10*time.Second, lk1)
-	require.ErrorIs(t, err, ErrLockFenceLost)
-	assert.False(t, swapped)
+	require.NoError(t, err)
+	assert.True(t, swapped, "already-persisted unique commit must be acknowledged after lease expiry")
 	swapped, err = ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":2,"cid":"op-redis-1"}`), []byte(`{"rev":99}`), 10*time.Second, lk1)
 	require.ErrorIs(t, err, ErrLockFenceLost)
 	assert.False(t, swapped)
@@ -364,6 +366,99 @@ func TestSharedStateRegistry_RealRedis_TouchAndFencedCAS(t *testing.T) {
 	assert.False(t, swapped)
 	_, err = ssr.GetValue(ctx, key)
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
+}
+
+func TestSharedStateRegistry_RealRedis_FailsafeWrappedAtomicKV(t *testing.T) {
+	redisBin, err := exec.LookPath("redis-server")
+	if err != nil {
+		t.Skip("redis-server not installed")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	redisCmd := exec.Command(redisBin, "--port", fmt.Sprintf("%d", port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--loglevel", "warning")
+	require.NoError(t, redisCmd.Start())
+	t.Cleanup(func() {
+		if redisCmd.Process != nil {
+			_ = redisCmd.Process.Kill()
+			_, _ = redisCmd.Process.Wait()
+		}
+	})
+
+	redisAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		c, derr := net.DialTimeout("tcp", redisAddr, 100*time.Millisecond)
+		if derr != nil {
+			return false
+		}
+		_ = c.Close()
+		return true
+	}, 5*time.Second, 25*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Configure both failsafeForGets and failsafeForSets so NewConnector wraps
+	// RedisConnector in FailsafeConnector.
+	ssr, err := NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		ClusterKey:      "redis-fs-test",
+		FallbackTimeout: common.Duration(3 * time.Second),
+		LockTtl:         common.Duration(5 * time.Second),
+		LockMaxWait:     common.Duration(500 * time.Millisecond),
+		Connector: &common.ConnectorConfig{
+			Id:     "redis-failsafe",
+			Driver: common.DriverRedis,
+			Redis: &common.RedisConnectorConfig{
+				URI:               "redis://" + redisAddr,
+				GetTimeout:        common.Duration(time.Second),
+				SetTimeout:        common.Duration(time.Second),
+				InitTimeout:       common.Duration(3 * time.Second),
+				LockRetryInterval: common.Duration(20 * time.Millisecond),
+			},
+			FailsafeForGets: []*common.FailsafeConfig{
+				{MatchMethod: "*", Timeout: &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(time.Second)}},
+			},
+			FailsafeForSets: []*common.FailsafeConfig{
+				{MatchMethod: "*", Timeout: &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(time.Second)}},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	reg, ok := ssr.(*sharedStateRegistry)
+	require.True(t, ok)
+	_, wrapped := reg.connector.(*FailsafeConnector)
+	require.True(t, wrapped, "expected RedisConnector to be wrapped in FailsafeConnector")
+
+	key := "vfilter/v1/p/evm:1/{0xfeedface}"
+	require.Eventually(t, func() bool {
+		return ssr.SetValue(ctx, key, []byte(`{"rev":1}`), 2*time.Second) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+
+	// TouchValue, CompareAndSetValue, and CompareAndDeleteValue must all work
+	// cleanly through FailsafeConnector (never returning ErrUnsupportedAtomicKV).
+	touched, err := ssr.TouchValue(ctx, key, 10*time.Second)
+	require.NoError(t, err)
+	assert.True(t, touched)
+
+	lk, err := ssr.LockKey(ctx, key, 2*time.Second, time.Second)
+	require.NoError(t, err)
+	defer func() { _ = lk.Unlock(ctx) }()
+
+	swapped, err := ssr.CompareAndSetValue(ctx, key, []byte(`{"rev":1}`), []byte(`{"rev":2,"cid":"fs-op-1"}`), 10*time.Second, lk)
+	require.NoError(t, err)
+	assert.True(t, swapped)
+
+	got, err := ssr.GetValue(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, `{"rev":2,"cid":"fs-op-1"}`, string(got))
+
+	deleted, err := ssr.CompareAndDeleteValue(ctx, key, []byte(`{"rev":2,"cid":"fs-op-1"}`), lk)
+	require.NoError(t, err)
+	assert.True(t, deleted)
 }
 
 func TestSharedStateRegistry_LocalKV_MemoryAdmissionBounds(t *testing.T) {

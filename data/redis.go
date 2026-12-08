@@ -753,12 +753,12 @@ return 1
 `)
 
 var redisCompareAndSetFencedScript = redis.NewScript(`
-if redis.call("GET", KEYS[2]) ~= ARGV[4] then
-	return -1
-end
 local cur = redis.call("GET", KEYS[1])
 if cur == ARGV[2] then
 	return 1
+end
+if redis.call("GET", KEYS[2]) ~= ARGV[4] then
+	return -1
 end
 if cur ~= ARGV[1] then
 	return 0
@@ -775,9 +775,9 @@ return 1
 // CompareAndSet atomically replaces partitionKey:rangeKey with newValue (and ttl)
 // only if the current stored value equals expectedOld and, when lock is non-nil,
 // the Redis lock key still holds this holder's token. If the stored value already
-// equals newValue while the lock fence (when provided) still holds, the call
-// succeeds idempotently so a retried script after a lost reply does not fail a
-// uniquely tagged commit.
+// equals newValue (which callers tag with a unique commit ID), the call succeeds
+// idempotently without writing—even if the lease expired after the write landed
+// and before the retry—while every actual write strictly requires a valid fence.
 func (r *RedisConnector) CompareAndSet(
 	ctx context.Context,
 	partitionKey, rangeKey string,
