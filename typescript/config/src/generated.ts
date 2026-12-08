@@ -1205,6 +1205,13 @@ export interface EvmUpstreamConfig {
    * time × dynamicBlockTimeDebounceMultiplier).
    */
   statePollerDebounce?: Duration;
+  /**
+   * FinalizedPollerDebounce sets the minimum spacing between finalized block
+   * polls for this upstream, overriding both the periodic poller debounce and
+   * demand-driven finalized refreshes. When 0 (default), finalized polls use
+   * the regular debounce (widened by finalizedDebounceDepthMultiplier when set).
+   */
+  finalizedPollerDebounce?: Duration;
   blockAvailability?: EvmBlockAvailabilityConfig;
   getLogsAutoSplittingRangeThreshold?: number /* int64 */;
   /**

@@ -456,6 +456,45 @@ func TestFinalizationLagPersistsAcrossResets(t *testing.T) {
 	assert.Equal(t, int64(0), metrics2Updated.FinalizationLag.Load(), "upstream2 should now be caught up in finalization")
 }
 
+func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
+	upsFastA := common.NewFakeUpstream("fast-a")
+	upsFastB := common.NewFakeUpstream("fast-b")
+	upsSlow := common.NewFakeUpstream("slow-fin")
+	upsSlow.Config().Evm = &common.EvmUpstreamConfig{
+		ChainId:                 123,
+		StatePollerInterval:     common.Duration(10 * time.Second),
+		FinalizedPollerDebounce: common.Duration(5 * time.Minute),
+	}
+
+	// All three report finalized 1000 at t=0.
+	tracker.SetFinalizedBlockNumber(upsFastA, 1000)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1000)
+	tracker.SetFinalizedBlockNumber(upsSlow, 1000)
+
+	// At t=2m (well past 10s StatePollerInterval, inside 5m FinalizedPollerDebounce),
+	// fast peers advance network finalized to 1050. upsSlow keeps full credit: lag stays 0.
+	elapsed = 2 * time.Minute
+	tracker.SetFinalizedBlockNumber(upsFastA, 1050)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1050)
+	assert.Equal(t, int64(0),
+		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"finalizedPollerDebounce credits upstream within its debounce window")
+
+	// At t=6m (past 5m FinalizedPollerDebounce), fast peers advance to 1100.
+	// Credit freezes at the last in-window grant (+50), so the 50 new blocks count as lag.
+	elapsed = 6 * time.Minute
+	tracker.SetFinalizedBlockNumber(upsFastA, 1100)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1100)
+	assert.Equal(t, int64(50),
+		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"once past finalizedPollerDebounce, missing reports count as finalization lag")
+}
+
 // TestWildcardLagMirroredForPeerUpstreams is the regression test for the
 // incident where blockNumberLagAbove silently never fired for CB-open upstreams.
 //

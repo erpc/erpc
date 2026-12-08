@@ -51,6 +51,8 @@ type servedTipFixture struct {
 	tags             []string
 	// debounce, when set, is the upstream's statePollerDebounce.
 	debounce time.Duration
+	// finalizedDebounce, when set, is the upstream's finalizedPollerDebounce.
+	finalizedDebounce time.Duration
 	// statePollerInterval sets evm.statePollerInterval; the tracker credits a
 	// head for one poll period after each report.
 	statePollerInterval time.Duration
@@ -104,7 +106,12 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 		if f.endpoint != "" {
 			endpoint = f.endpoint
 		}
-		evmCfg := &common.EvmUpstreamConfig{ChainId: cid, StatePollerDebounce: common.Duration(f.debounce), StatePollerInterval: common.Duration(f.statePollerInterval)}
+		evmCfg := &common.EvmUpstreamConfig{
+			ChainId:                 cid,
+			StatePollerDebounce:     common.Duration(f.debounce),
+			FinalizedPollerDebounce: common.Duration(f.finalizedDebounce),
+			StatePollerInterval:     common.Duration(f.statePollerInterval),
+		}
 		if f.upperExactBlock > 0 {
 			upper := f.upperExactBlock
 			evmCfg.BlockAvailability = &common.EvmBlockAvailabilityConfig{
@@ -2105,4 +2112,81 @@ func TestServedTip_FinalizedRefreshPassesOverTaglessVoters(t *testing.T) {
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
 		"the step reaches both voters (polls %v → %v)", before, now)
 	assert.Equal(t, before["tagless"], now["tagless"], "a given-up finalized tag is not polled")
+}
+
+// A voter with finalizedPollerDebounce set is skipped by both regular finalized
+// refreshes and step rounds while its last finalized report is within that window,
+// letting un-debounced voters carry quorum without polling the debounced upstream.
+func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var stage atomic.Int32
+	polls := map[string]int{}
+	finalizedMock := func(id string, when func() bool, reply string) {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
+						return false
+					}
+					mu.Lock()
+					polls[id]++
+					mu.Unlock()
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(reply))
+		})
+	}
+	at := func(s int32) func() bool { return func() bool { return stage.Load() == s } }
+	for _, id := range []string{"fin-a", "fin-b", "fin-slow"} {
+		finalizedMock(id, at(1), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`)
+		finalizedMock(id, at(0), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`)
+	}
+	finalizedPolls := func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]int{}
+		for k, v := range polls {
+			out[k] = v
+		}
+		return out
+	}
+
+	network, ups := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
+		{id: "fin-slow", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
+		{id: "fin-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
+		{id: "fin-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
+
+	// Seed all three voters at 9998 (fin-slow's report is now fresh for 30s).
+	setServedTipFinalized(t, ups[0], 9_998)
+	setServedTipFinalized(t, ups[1], 9_998)
+	setServedTipFinalized(t, ups[2], 9_998)
+	time.Sleep(15 * time.Millisecond)
+
+	// Advance chain finalized to 9999 and issue finalized tag reads.
+	stage.Store(1)
+	before := finalizedPolls()
+	tagRead := func() common.EvmHead {
+		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+		r.SetNetwork(network)
+		return network.EvmHead(ctx, r)
+	}
+	assert.Eventually(t, func() bool { return tagRead().Finalized == 9_999 },
+		health.FreshnessWindow(network.EvmBlockTime()), 10*time.Millisecond,
+		"un-debounced voters advance Finalized to 9999")
+	time.Sleep(50 * time.Millisecond)
+	now := finalizedPolls()
+	assert.Equal(t, before["fin-slow"], now["fin-slow"],
+		"debounced voter is not polled within finalizedPollerDebounce (polls %v → %v)", before, now)
+	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
+		"un-debounced voters carry the finalized refresh (polls %v → %v)", before, now)
 }

@@ -1910,6 +1910,19 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 	return max(period, debounce)
 }
 
+// finalizedPollPeriod is how often an upstream's finalized block is fetched:
+// at least pollPeriod, and at least finalizedPollerDebounce when set, so an
+// upstream whose finalized polls are debounced keeps credit across that window.
+func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
+		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > period {
+			period = d
+		}
+	}
+	return period
+}
+
 // headReport is an upstream's last head report on one axis: when it came and
 // the network head right after it. A stored head ages between polls by
 // design; counting that age as lag made a healthy upstream polled every 10s
@@ -2991,7 +3004,7 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 			if meta.headBenched.Load() {
 				return f
 			}
-			return meta.finalizedReport.presumed(f, ntwVal, now, pollPeriod(ups, blockTime))
+			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, blockTime))
 		},
 		func(tm *TrackedMetrics, lag int64) { tm.FinalizationLag.Store(lag) },
 		t.getFinalizationLagGauge,

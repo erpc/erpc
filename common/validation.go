@@ -1197,6 +1197,9 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 	if e.StatePollerInterval == 0 {
 		return fmt.Errorf("upstream.*.evm.statePollerInterval is required")
 	}
+	if e.FinalizedPollerDebounce.Duration() < 0 {
+		return fmt.Errorf("upstream.*.evm.finalizedPollerDebounce must be greater than or equal to 0")
+	}
 	// Shadow upstreams never join the network's upstreams, so intake would
 	// drop every header they feed.
 	if pushes && u.IsShadow() {

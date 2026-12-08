@@ -746,6 +746,48 @@ func TestCovPoller_ResolveFinalizedDebounce(t *testing.T) {
 	})
 }
 
+func TestCovPoller_FinalizedPollerDebounce(t *testing.T) {
+	var finCalls atomic.Int32
+	var finVal atomic.Int64
+	finVal.Store(100)
+	h := func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+		if method == "eth_getBlockByNumber" && len(params) > 0 && params[0] == "finalized" {
+			finCalls.Add(1)
+			return covPollerResult(fmt.Sprintf(`{"number":"0x%x","timestamp":"0x67000000"}`, finVal.Load())), nil
+		}
+		return covPollerBlocks(1000, finVal.Load())(method, params)
+	}
+	p, up, ctx := covPollerNew(t, "cov-fin-explicit-debounce", h)
+	covPollerFastDebounce(p)
+	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(80 * time.Millisecond)
+
+	// Cold start: first poll fetches immediately.
+	v, err := p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v)
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Even when the network finalized head advances ahead of this upstream,
+	// periodic and demand-driven refreshes skip fetching within finalizedPollerDebounce.
+	finVal.Store(120)
+	p.tracker.SetFinalizedBlockNumber(up, 120)
+
+	v, err = p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v)
+	assert.Equal(t, int32(1), finCalls.Load(), "periodic finalized poll debounced")
+
+	assert.False(t, p.RefreshFinalized(ctx, 0), "RefreshFinalized(0) skips within finalizedPollerDebounce")
+	assert.False(t, p.RefreshFinalized(ctx, time.Millisecond), "RefreshFinalized(1ms) skips within finalizedPollerDebounce")
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Once finalizedPollerDebounce elapses, RefreshFinalized fetches again.
+	time.Sleep(100 * time.Millisecond)
+	assert.True(t, p.RefreshFinalized(ctx, time.Millisecond))
+	assert.Equal(t, int32(2), finCalls.Load())
+	assert.Equal(t, int64(120), p.FinalizedBlock())
+}
+
 // ---------------------------------------------------------------------------
 // Suggest / refresh / callbacks
 // ---------------------------------------------------------------------------

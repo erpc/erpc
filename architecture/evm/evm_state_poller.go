@@ -1354,6 +1354,9 @@ func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Durat
 	if maxAge <= 0 {
 		maxAge = e.pollCadence()
 	}
+	if d := e.finalizedPollerDebounce(); d > maxAge {
+		maxAge = d
+	}
 	if !e.finalizedBlockShared.IsStale(maxAge) {
 		return false
 	}
@@ -1959,6 +1962,18 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, e.finalizedDebounce(), e.fetchFinalized)
 }
 
+// finalizedPollerDebounce returns the upstream's configured minimum spacing
+// between finalized block polls, or 0 when unset.
+func (e *EvmStatePoller) finalizedPollerDebounce() time.Duration {
+	if e.upstream == nil {
+		return 0
+	}
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
+		return cfg.Evm.FinalizedPollerDebounce.Duration()
+	}
+	return 0
+}
+
 // finalizedDebounce is the finalized poll's debounce (spec §6.8, #1265):
 // while a benched upstream's polls bring no new head, at least the head's
 // backoff, since its finalized block does not move either.
@@ -1966,7 +1981,7 @@ func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	e.stateMu.RLock()
 	cfg := e.cfg
 	e.stateMu.RUnlock()
-	d := e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg))
+	d := max(e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg)), e.finalizedPollerDebounce())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0
