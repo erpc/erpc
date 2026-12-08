@@ -44,6 +44,25 @@ function isPrivateTrackerId(id) {
   return !PUBLIC_STANDARD_PREFIXES.has(prefix);
 }
 
+function stripHtmlComments(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("<!--", i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, start);
+    const end = text.indexOf("-->", start + 4);
+    if (end === -1) {
+      break;
+    }
+    i = end + 3;
+  }
+  return out;
+}
+
 /**
  * Checks a pull request title and body for non-public references.
  *
@@ -55,7 +74,7 @@ function isPrivateTrackerId(id) {
  */
 export async function checkPublicHygiene({ title = "", body = "", checkRepoVisibility }) {
   const cleanTitle = title.trim();
-  const cleanBody = body.replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  const cleanBody = stripHtmlComments(body.replace(/\r\n?/g, "\n"));
   const combined = `${cleanTitle}\n${cleanBody}`;
 
   const errors = [];
