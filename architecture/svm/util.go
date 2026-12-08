@@ -46,3 +46,12 @@ func IsNonRetryableWriteMethod(method string) bool {
 func IsSingleDispatchWriteMethod(method string) bool {
 	return strings.EqualFold(method, "requestAirdrop")
 }
+
+// IsSlotRangeMethod reports whether method is a Solana slot-range listing query
+// (getBlocks / getBlocksWithLimit) whose empty array ("[]") cannot be assumed
+// authoritative without tip/root coverage evidence: Agave silently caps
+// finalized ranges at the node's own root, so a lagging node returns "[]" for
+// slots ahead of its root even when a caught-up peer has blocks in that range.
+func IsSlotRangeMethod(method string) bool {
+	return strings.EqualFold(method, "getBlocks") || strings.EqualFold(method, "getBlocksWithLimit")
+}

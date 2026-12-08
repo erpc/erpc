@@ -555,10 +555,10 @@ One chain tracker per network follows the canonical chain from source headers an
 
 | Metric | Type | Labels | When it fires |
 |---|---|---|---|
-| `erpc_shadow_response_identical_total` | counter | project, vendor, network, upstream, category | Shadow upstream response canonical hash identical to primary (root-preserving — distinct empty shapes like `null` vs `[]` or `"0x0"` vs `"0x"` are never masked as identical). |
-| `erpc_shadow_response_mismatch_total` | counter | project, vendor, network, upstream, category, finality, emptyish, larger | Shadow response differs from primary (including non-client primary error vs shadow result). `emptyish` ∈ `"true"`/`"false"` (shadow presence was `empty_set` or `absent`). `larger` ∈ `"true"`/`"false"` (shadow body larger than primary). |
+| `erpc_shadow_response_identical_total` | counter | project, vendor, network, upstream, category | Client-visible shadow response canonical hash identical to primary (root-preserving — distinct empty shapes such as `null` vs `[]` on non-range methods or `"0x0"` vs `"0x"` are never masked as identical; EVM range queries `eth_getLogs` / `trace_filter` / `arbtrace_filter` undergo the same client-boundary `null` → `[]` compatibility rewrite on both primary and shadow before comparison). |
+| `erpc_shadow_response_mismatch_total` | counter | project, vendor, network, upstream, category, finality, emptyish, larger | Client-visible shadow response differs from primary (including non-client primary error vs shadow result). `emptyish` ∈ `"true"`/`"false"` (shadow presence was `empty_set` or `absent`). `larger` ∈ `"true"`/`"false"` (shadow body larger than primary). |
 | `erpc_shadow_response_error_total` | counter | project, vendor, network, upstream, category, error | Shadow upstream request errored. |
-| `erpc_shadow_presence_transition_total` | counter | project, vendor, network, upstream, category, finality, primary_presence, shadow_presence | Emitted on every mirrored shadow request (including mirrored non-client primary errors) recording the 4×4 `primary_presence → shadow_presence` matrix (`"present"`, `"empty_set"`, `"absent"`, `"error"`) so shadow deployments can evaluate old-vs-new correctness directly. |
+| `erpc_shadow_presence_transition_total` | counter | project, vendor, network, upstream, category, finality, primary_presence, shadow_presence | Emitted on every mirrored shadow request (including mirrored non-client primary errors) recording the 4×4 client-visible `primary_presence → shadow_presence` matrix (`"present"`, `"empty_set"`, `"absent"`, `"error"`), after the EVM range-query `null` → `[]` compatibility rewrite on both sides so shadow deployments evaluate client-visible old-vs-new correctness directly. |
 
 #### Area 15: Auth
 

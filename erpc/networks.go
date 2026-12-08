@@ -3709,8 +3709,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				if err == nil && r != nil && !r.IsObjectNull(loopCtx) {
 					isNonPresent := presence != common.ResultPresent
 					acceptEmpty := !isNonPresent || finalEmpty ||
-						(!failsafeExecutor.HasConsensus() && ((refusal.AboveFirm() && !emptyAnswer) ||
-							(!refusal.AboveFirm() && failsafeExecutor.acceptsResult(loopCtx, method, r))))
+						(!failsafeExecutor.HasConsensus() && (!refusal.AboveFirm() || !emptyAnswer) &&
+							failsafeExecutor.acceptsResult(loopCtx, method, r))
 					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
 						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
 						vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)

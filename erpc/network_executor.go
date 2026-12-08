@@ -173,12 +173,14 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 //
 //   - ResultPresent (including valid scalar zeros "0x0", "0x", 0, false and all
 //     unlisted/unknown methods): ALWAYS accepted.
-//   - ResultEmptySet ("[]" on collection methods): accepted for range queries
-//     (above-Firm range queries are guarded upstream by rangeHeld; eth_getLogs is
-//     guarded by logsGate), for block collections when the pinned header proves
-//     the block empty (HasVerifiedEmptyBlock, including opaque chains opted in
-//     via integrity.trustUnverifiedEmptyBlockHeaders), or when explicitly listed
-//     in retry.emptyResultAccept.
+//   - ResultEmptySet ("[]" on collection methods): accepted for EVM/account
+//     range queries (above-Firm EVM range queries are guarded upstream by
+//     rangeHeld; eth_getLogs is guarded by logsGate), for block collections when
+//     the pinned header proves the block empty (HasVerifiedEmptyBlock, including
+//     opaque chains opted in via integrity.trustUnverifiedEmptyBlockHeaders), or
+//     when explicitly listed in retry.emptyResultAccept. Solana slot-range
+//     queries (getBlocks / getBlocksWithLimit) are NOT auto-accepted because
+//     Agave silently caps finalized ranges at the node's own root.
 //   - ResultAbsent ("null" / empty body / "{}" on point-object lookups): accepted
 //     only when explicitly listed in retry.emptyResultAccept.
 func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp *common.NormalizedResponse) bool {
@@ -193,7 +195,10 @@ func (e *networkExecutor) acceptsResult(ctx context.Context, method string, resp
 			return true
 		}
 		if common.IsRangeQueryMethod(method) {
-			return true
+			// Solana getBlocks / getBlocksWithLimit silently cap at the node's
+			// own root under finalized commitment, so a lagging node returns
+			// "[]" for slots ahead of its root; sweep unless explicitly opted in.
+			return !svm.IsSlotRangeMethod(method)
 		}
 		if common.IsEmptyBlockProvableMethod(method) {
 			return common.HasVerifiedEmptyBlock(resp.Request())
@@ -499,6 +504,32 @@ func blockSkipsAllFinal(err error) bool {
 	return len(causes) > 0
 }
 
+// classifyExhaustedCauses partitions an ErrUpstreamsExhausted's per-upstream
+// causes into whether any non-missing-data peer suffered a retryable failure
+// (e.g. 503, 429, timeout) versus whether any peer returned missing-data (and
+// whether every missing-data verdict was permanent). Method-unsupported,
+// method-ignored, and pre-dispatch skipped peers are treated as non-retryable
+// verdicts rather than transient peer failures.
+func classifyExhaustedCauses(ue *common.ErrUpstreamsExhausted) (hasRetryablePeerErr, hasMissing, allMissingPermanent bool) {
+	allMissingPermanent = true
+	for _, c := range ue.Errors() {
+		if common.HasErrorCode(c, common.ErrCodeEndpointMissingData) {
+			hasMissing = true
+			if !common.IsPermanentlyMissingData(c) {
+				allMissingPermanent = false
+			}
+			continue
+		}
+		if !common.HasErrorCode(c, common.ErrCodeEndpointUnsupported) &&
+			!common.HasErrorCode(c, common.ErrCodeUpstreamMethodIgnored) &&
+			!common.HasErrorCode(c, common.ErrCodeUpstreamRequestSkipped) &&
+			common.IsRetryableTowardNetwork(c) {
+			hasRetryablePeerErr = true
+		}
+	}
+	return hasRetryablePeerErr, hasMissing, allMissingPermanent
+}
+
 // isConfirmedFinalized reports whether the request targets data proven to be
 // finalized on chain (not merely requested with Solana finalized commitment
 // ahead of the rooted tip).
@@ -553,22 +584,25 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 		if common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted) {
 			// ErrUpstreamsExhausted must be checked before ErrCodeEndpointMissingData:
 			// HasErrorCode walks the cause chain and returns true for exhausted errors
-			// where all upstreams returned missing-data.
-			// When ALL causes are missing-data (every provider returned -32004 because
-			// the block isn't indexed yet), retry with delay so an unfinalized block
-			// has time to be indexed. For finalized data, every eligible upstream +
-			// fallback was already swept once — sleeping a block time cannot conjure
-			// finalized history.
-			if ue, ok := err.(*common.ErrUpstreamsExhausted); ok {
-				causes := ue.Errors()
-				allMissing := len(causes) > 0
-				for _, c := range causes {
-					if !common.HasErrorCode(c, common.ErrCodeEndpointMissingData) {
-						allMissing = false
-						break
+			// where ANY upstream returned missing-data.
+			//
+			// Partition the per-upstream causes cleanly:
+			//  1. If any non-missing-data peer had a retryable failure (e.g. 503,
+			//     timeout), retry immediately as "retryable_error" — never let
+			//     another peer's missing-data verdict suppress retrying a failed peer.
+			//  2. If no peer had a retryable failure and at least one returned
+			//     missing-data, apply the missing-data catch-up rule (skip finalized
+			//     unless SVM -32014 indexing-in-progress; skip permanent missing-data;
+			//     enforce RetryEmpty and dataUnavailableCapReached).
+			//  3. If no peer returned missing-data, fall through to
+			//     IsRetryableTowardNetwork below.
+			var ue *common.ErrUpstreamsExhausted
+			if errors.As(err, &ue) {
+				hasRetryablePeerErr, hasMissing, allMissingPermanent := classifyExhaustedCauses(ue)
+				if hasMissing {
+					if hasRetryablePeerErr {
+						return "retryable_error"
 					}
-				}
-				if allMissing {
 					indexingInProgress := req != nil && req.Network() != nil &&
 						req.Network().Architecture() == common.ArchitectureSvm &&
 						svm.IsBlockStatusNotAvailableYet(err)
@@ -580,20 +614,7 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 							return ""
 						}
 					}
-					// A time-delayed re-sweep only helps data that will *appear*
-					// later (a not-yet-indexed block as the tip advances). When
-					// every provider reports the slot permanently skipped/absent
-					// (SVM -32007/-32009), the cross-provider sweep already ran and
-					// waiting cannot change the verdict — surface it now instead of
-					// burning another retry round.
-					permanent := true
-					for _, c := range causes {
-						if !common.IsPermanentlyMissingData(c) {
-							permanent = false
-							break
-						}
-					}
-					if permanent {
+					if allMissingPermanent {
 						return ""
 					}
 					if e.dataUnavailableCapReached(attempt) {
@@ -603,18 +624,22 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 				}
 			}
 		}
-		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+		if !common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted) && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
 			// A permanently-absent slot (skipped/authoritative) will not appear
 			// on a wait-and-retry — surface it now.
 			if common.IsPermanentlyMissingData(err) {
 				return ""
 			}
 			// On non-consensus sweeps every upstream was already tried once:
-			// skip delayed re-sweeps when finalized or RetryEmpty=false.
+			// skip delayed re-sweeps when finalized (except SVM -32014 indexing-
+			// in-progress) or RetryEmpty=false.
 			// In a consensus slot (oneUpstreamOnly), allow rotating to another
 			// upstream on transient MissingData regardless of RetryEmpty.
 			if !e.HasConsensus() {
-				if isFinalized {
+				indexingInProgress := req != nil && req.Network() != nil &&
+					req.Network().Architecture() == common.ArchitectureSvm &&
+					svm.IsBlockStatusNotAvailableYet(err)
+				if isFinalized && !indexingInProgress {
 					return ""
 				}
 				if req != nil {
@@ -714,8 +739,17 @@ func (e *networkExecutor) computeDelay(ctx context.Context, req *common.Normaliz
 		svm.IsBlockStatusNotAvailableYet(err)
 	isBlockUnavailable := common.HasRetryableBlockUnavailable(err)
 	method, _ := req.Method()
-	isEmptyResult := (resp != nil && !resp.IsObjectNull(ctx) && !e.acceptsResult(ctx, method, resp)) ||
-		(err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData))
+	isMissingDataErr := false
+	if err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+		var ue *common.ErrUpstreamsExhausted
+		if errors.As(err, &ue) {
+			hasRetryablePeerErr, hasMissing, _ := classifyExhaustedCauses(ue)
+			isMissingDataErr = hasMissing && !hasRetryablePeerErr
+		} else {
+			isMissingDataErr = true
+		}
+	}
+	isEmptyResult := (resp != nil && !resp.IsObjectNull(ctx) && !e.acceptsResult(ctx, method, resp)) || isMissingDataErr
 	if (!isFinalized || indexingInProgress) && (isBlockUnavailable || isEmptyResult) {
 		if e.dynamicBlockUnavailableDelay != nil {
 			if d := e.dynamicBlockUnavailableDelay(); d > 0 {

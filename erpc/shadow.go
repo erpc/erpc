@@ -20,10 +20,11 @@ import (
 // client's request path before the response is parsed and cloned, so a
 // request no shadow takes costs neither; nil when none does.
 func (p *PreparedProject) shadowTargets(method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
-	// Single-dispatch write methods (e.g. Solana requestAirdrop) must never be
+	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
+	// EVM eth_sendTransaction and stateful filter creation) must never be
 	// replayed to shadow upstreams — even on a primary timeout after dispatch —
 	// because replaying them can execute a duplicate side effect on-chain.
-	if svm.IsSingleDispatchWriteMethod(method) {
+	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
 		return nil
 	}
 	var targets []*upstream.Upstream
@@ -434,9 +435,11 @@ func (p *PreparedProject) executeShadowRequests(
 				return
 			}
 
-			// Compare canonical hashes directly (no empty-shape masking): root-preserving
-			// CanonicalHash ensures null vs [] vs "0x0" vs "0x" mismatches are always
-			// caught and attributed with primaryPresence and shadowPresence.
+			// Compare client-visible canonical hashes directly (no empty-shape masking
+			// beyond the EVM range-query null -> [] compatibility rewrite applied to
+			// both sides above): root-preserving CanonicalHash ensures null vs [] on
+			// non-range methods and scalar zeros ("0x0" vs "0x") are always caught and
+			// attributed with primaryPresence and shadowPresence.
 			if shadowHash == expectedHash {
 				telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 					p.Config.Id,

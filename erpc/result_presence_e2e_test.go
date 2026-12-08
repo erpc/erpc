@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -692,9 +693,11 @@ func (f *fakeSvmRootedNetwork) GetFinality(ctx context.Context, req *common.Norm
 func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return f.rootedSlot }
 func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 { return f.rootedSlot }
 func (f *fakeSvmRootedNetwork) SvmHighestLatestSlot(context.Context) int64       { return f.rootedSlot + 32 }
-func (f *fakeSvmRootedNetwork) SvmHighestLatestSlotMax(context.Context) int64    { return f.rootedSlot + 32 }
-func (f *fakeSvmRootedNetwork) SvmHighestIndexedSlot(context.Context) int64      { return f.rootedSlot + 32 }
-func (f *fakeSvmRootedNetwork) SvmEnforceBlockAvailability() bool                { return true }
+func (f *fakeSvmRootedNetwork) SvmHighestLatestSlotMax(context.Context) int64 {
+	return f.rootedSlot + 32
+}
+func (f *fakeSvmRootedNetwork) SvmHighestIndexedSlot(context.Context) int64 { return f.rootedSlot + 32 }
+func (f *fakeSvmRootedNetwork) SvmEnforceBlockAvailability() bool           { return true }
 
 // TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries verifies that
 // Solana getBlock(slot, {commitment: "finalized"}) keeps retrying transient
@@ -1242,4 +1245,400 @@ func TestResultPresence_ShadowSkipsSingleDispatchWriteTimeout(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 	assert.Equal(t, int32(0), shadowHits.Load(), "single-dispatch write requestAirdrop must NEVER be mirrored to shadow")
+}
+
+// TestResultPresence_AboveFirmBlockCollectionEmptySweepsToData verifies that
+// on a block above Firm, an unproven block-collection empty array ("[]") for
+// trace_block (never empty-block provable) or eth_getBlockReceipts (without a
+// verified empty header) is NOT short-circuited by the refusal rule: the
+// network sweeps to the next holder and returns its actual traces/receipts.
+func TestResultPresence_AboveFirmBlockCollectionEmptySweepsToData(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	const (
+		firmBlock   = int64(0x11118000)
+		latestBlock = int64(0x11118888)
+	)
+
+	var traceRpc1, traceRpc2, recRpc1, recRpc2 atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "trace_block") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { traceRpc1.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "trace_block") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { traceRpc2.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  []map[string]interface{}{{"type": "reward", "blockNumber": 0x11118880}},
+		})
+
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { recRpc1.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "result": []interface{}{}})
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts") }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { recRpc2.Add(1); return r }).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"result":  []map[string]interface{}{{"transactionHash": "0xaaa"}},
+		})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "above_firm_block_collection",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{
+				Id:       "rpc1",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc1.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+			},
+			{
+				Id:       "rpc2",
+				Type:     common.UpstreamTypeEvm,
+				Endpoint: "http://rpc2.localhost",
+				Evm: &common.EvmUpstreamConfig{
+					ChainId:             123,
+					StatePollerInterval: common.Duration(200 * time.Millisecond),
+					StatePollerDebounce: common.Duration(50 * time.Millisecond),
+				},
+			},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("above_firm_block_collection")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, util.EvmNetworkId(123))
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+		require.Eventually(t, func() bool {
+			return u.EvmStatePoller().LatestBlock() >= latestBlock
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	nw.servedTipAll.head.Store(&common.EvmHead{Latest: latestBlock, Firm: firmBlock, Finalized: firmBlock})
+
+	// 1. trace_block above Firm: [] from rpc1 must sweep to rpc2's traces.
+	traceReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"trace_block","params":["0x11118880"]}`))
+	traceResp, err := nw.Forward(ctx, traceReq)
+	require.NoError(t, err)
+	require.NotNil(t, traceResp)
+	defer traceResp.Release()
+
+	assert.Equal(t, int32(1), traceRpc1.Load(), "rpc1 must be tried first for above-Firm trace_block")
+	assert.Equal(t, int32(1), traceRpc2.Load(), "rpc2 must be queried after rpc1 returned unproven [] for above-Firm trace_block")
+	assert.Equal(t, common.ResultPresent, traceResp.ResultPresence(ctx))
+	traceJrr, jerr := traceResp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(traceJrr.GetResultBytes()), `"reward"`)
+
+	// 2. Unproven eth_getBlockReceipts above Firm: [] from rpc1 must sweep to rpc2's receipts.
+	recReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockReceipts","params":["0x11118880"]}`))
+	recResp, err := nw.Forward(ctx, recReq)
+	require.NoError(t, err)
+	require.NotNil(t, recResp)
+	defer recResp.Release()
+
+	assert.Equal(t, int32(1), recRpc1.Load(), "rpc1 must be tried first for above-Firm eth_getBlockReceipts")
+	assert.Equal(t, int32(1), recRpc2.Load(), "rpc2 must be queried after rpc1 returned unproven [] for above-Firm eth_getBlockReceipts")
+	assert.Equal(t, common.ResultPresent, recResp.ResultPresence(ctx))
+	recJrr, jerr := recResp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Contains(t, string(recJrr.GetResultBytes()), `"0xaaa"`)
+}
+
+// TestResultPresence_ShadowSkipsEvmNonRetryableWriteTimeout verifies that EVM
+// non-retryable write methods (such as eth_sendTransaction) are never replayed
+// to shadow upstreams even when the primary request times out after dispatch.
+func TestResultPresence_ShadowSkipsEvmNonRetryableWriteTimeout(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var primaryHits, shadowHits atomic.Int32
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_sendTransaction") {
+				primaryHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		Delay(300 * time.Millisecond).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0xtx1"})
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host == "rpc2.localhost" && strings.Contains(util.SafeReadBody(r), "eth_sendTransaction") {
+				shadowHits.Add(1)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0xtx2"})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "shadow_evm_write_guard",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+			Failsafe: []*common.FailsafeConfig{{
+				MatchMethod: "*",
+				Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(80 * time.Millisecond)},
+			}},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "rpc1", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
+			{Id: "rpc-shadow", Type: common.UpstreamTypeEvm, Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}, Shadow: &common.ShadowUpstreamConfig{Enabled: true}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("shadow_evm_write_guard")
+	require.NoError(t, err)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendTransaction","params":[{"from":"0x0000000000000000000000000000000000000001","to":"0x0000000000000000000000000000000000000002","value":"0x1"}]}`))
+	_, err = prj.Forward(ctx, util.EvmNetworkId(123), req)
+	require.Error(t, err)
+	assert.GreaterOrEqual(t, primaryHits.Load(), int32(1), "primary must have dispatched eth_sendTransaction before timing out")
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, int32(0), shadowHits.Load(), "non-retryable EVM write eth_sendTransaction must NEVER be mirrored to shadow")
+}
+
+// TestResultPresence_SvmGetBlocksEmptySweepsToCaughtUpPeer verifies that
+// Solana getBlocks and getBlocksWithLimit returning [] from a lagging node
+// (rooted behind the requested range) do NOT auto-accept: the network sweeps
+// to a caught-up peer and returns its actual slot list.
+func TestResultPresence_SvmGetBlocksEmptySweepsToCaughtUpPeer(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 1000)
+	util.SetupMocksForSvmStatePoller("sol2.localhost", 1010, 1010)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	var gbSol1, gbSol2, gblSol1, gblSol2 atomic.Int32
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"getBlocks"`) }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { gbSol1.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"method":"getBlocks"`) }).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { gbSol2.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []int{1005, 1006}})
+
+	gock.New("http://sol1.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return strings.Contains(body, `"method":"getBlocksWithLimit"`) && strings.Contains(body, "1005")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { gblSol1.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "result": []interface{}{}})
+	gock.New("http://sol2.localhost").
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return strings.Contains(body, `"method":"getBlocksWithLimit"`) && strings.Contains(body, "1005")
+		}).
+		Reply(200).
+		Map(func(r *http.Response) *http.Response { gblSol2.Add(1); return r }).
+		JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "result": []int{1005, 1006}})
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+	})
+	require.NoError(t, err)
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+		Id: "svm_getblocks_sweep",
+		Networks: []*common.NetworkConfig{{
+			Architecture: common.ArchitectureSvm,
+			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+		}},
+		Upstreams: []*common.UpstreamConfig{
+			{Id: "sol1", Type: common.UpstreamTypeSvm, Endpoint: "http://sol1.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+			{Id: "sol2", Type: common.UpstreamTypeSvm, Endpoint: "http://sol2.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta"}},
+		},
+	}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+	require.NoError(t, err)
+	reg.Bootstrap(ctx)
+
+	prj, err := reg.GetProject("svm_getblocks_sweep")
+	require.NoError(t, err)
+	nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
+	require.NoError(t, err)
+	nw.PinUpstreamOrderForTest("sol1", "sol2")
+
+	// 1. getBlocks
+	gbReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlocks","params":[1005,1008,{"commitment":"finalized"}]}`))
+	gbResp, err := nw.Forward(ctx, gbReq)
+	require.NoError(t, err)
+	require.NotNil(t, gbResp)
+	defer gbResp.Release()
+
+	assert.Equal(t, int32(1), gbSol1.Load(), "lagging sol1 must be tried first")
+	assert.Equal(t, int32(1), gbSol2.Load(), "caught-up sol2 must be queried after sol1 returned []")
+	assert.Equal(t, common.ResultPresent, gbResp.ResultPresence(ctx))
+	gbJrr, jerr := gbResp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Equal(t, `[1005,1006]`, string(gbJrr.GetResultBytes()))
+
+	// 2. getBlocksWithLimit
+	gblReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"getBlocksWithLimit","params":[1005,4,{"commitment":"finalized"}]}`))
+	gblResp, err := nw.Forward(ctx, gblReq)
+	require.NoError(t, err)
+	require.NotNil(t, gblResp)
+	defer gblResp.Release()
+
+	assert.Equal(t, int32(1), gblSol1.Load(), "lagging sol1 must be tried first for getBlocksWithLimit")
+	assert.Equal(t, int32(1), gblSol2.Load(), "caught-up sol2 must be queried after sol1 returned [] for getBlocksWithLimit")
+	assert.Equal(t, common.ResultPresent, gblResp.ResultPresence(ctx))
+	gblJrr, jerr := gblResp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	assert.Equal(t, `[1005,1006]`, string(gblJrr.GetResultBytes()))
+}
+
+type fakeEvmFinalityNetwork struct {
+	common.Network
+	finality common.DataFinalityState
+}
+
+func (f *fakeEvmFinalityNetwork) Architecture() common.NetworkArchitecture {
+	return common.ArchitectureEvm
+}
+
+func (f *fakeEvmFinalityNetwork) GetFinality(context.Context, *common.NormalizedRequest, *common.NormalizedResponse) common.DataFinalityState {
+	return f.finality
+}
+
+// TestResultPresence_FinalizedMixedMissingDataAnd503Retries verifies that when
+// ErrUpstreamsExhausted contains one missing-data verdict alongside a retryable
+// peer error (503), the missing-data verdict NEVER suppresses retrying the 503
+// peer (even on a finalized request), and computeDelay uses normal retry backoff
+// rather than a block-time catch-up sleep. Conversely, missing-data mixed only
+// with unsupported/skipped peers on a finalized request does not retry.
+func TestResultPresence_FinalizedMixedMissingDataAnd503Retries(t *testing.T) {
+	exec := &networkExecutor{
+		cfg: &common.NetworkFailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            3,
+				EmptyResultMaxAttempts: 3,
+				EmptyResultDelay:       common.Duration(500 * time.Millisecond),
+			},
+		},
+		dynamicBlockUnavailableDelay: func() time.Duration { return 500 * time.Millisecond },
+	}
+	ctx := context.Background()
+
+	finalizedReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+	finalizedReq.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateFinalized})
+	require.Equal(t, common.DataFinalityStateFinalized, finalizedReq.Finality(ctx))
+
+	unfinalizedReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x10000000",false]}`))
+	unfinalizedReq.SetNetwork(&fakeEvmFinalityNetwork{finality: common.DataFinalityStateUnfinalized})
+	require.Equal(t, common.DataFinalityStateUnfinalized, unfinalizedReq.Finality(ctx))
+
+	missingErr := common.NewErrEndpointMissingData(errors.New("block not found"), nil)
+	server503Err := common.NewErrEndpointServerSideException(
+		common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorServerSideException, "upstream 503", nil, nil),
+		nil, 503,
+	)
+	unsupportedErr := common.NewErrEndpointUnsupported(errors.New("method unsupported"))
+	prunedSkipErr := common.NewErrUpstreamRequestSkipped(common.NewErrUpstreamBlockUnavailable("pruned", 16, 1000, 990), "pruned")
+
+	mixed503 := common.NewErrUpstreamsExhaustedWithCause(errors.Join(missingErr, server503Err))
+	assert.Equal(t, "retryable_error", exec.shouldRetryWithReason(ctx, finalizedReq, nil, mixed503, 0),
+		"finalized ErrUpstreamsExhausted with missing-data + 503 must retry the 503 peer")
+	assert.Equal(t, time.Duration(0), exec.computeDelay(ctx, finalizedReq, nil, mixed503, 0),
+		"finalized mixed missing-data + 503 must use retry backoff, not catch-up sleep")
+	assert.Equal(t, "retryable_error", exec.shouldRetryWithReason(ctx, unfinalizedReq, nil, mixed503, 0),
+		"unfinalized ErrUpstreamsExhausted with missing-data + 503 must retry as retryable_error")
+	assert.Equal(t, time.Duration(0), exec.computeDelay(ctx, unfinalizedReq, nil, mixed503, 0),
+		"unfinalized mixed missing-data + 503 must use retry backoff, not block-time catch-up sleep")
+
+	mixedUnsupported := common.NewErrUpstreamsExhaustedWithCause(errors.Join(missingErr, unsupportedErr))
+	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, finalizedReq, nil, mixedUnsupported, 0),
+		"finalized missing-data + unsupported must not sleep-retry")
+
+	mixedPruned := common.NewErrUpstreamsExhaustedWithCause(errors.Join(missingErr, prunedSkipErr))
+	assert.Equal(t, "", exec.shouldRetryWithReason(ctx, finalizedReq, nil, mixedPruned, 0),
+		"finalized missing-data + pruned skip must not sleep-retry")
 }
