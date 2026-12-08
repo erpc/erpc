@@ -310,9 +310,10 @@ const (
 )
 
 // NewProbeRequest is a request an upstream's own state poller or chainId
-// probe sends: UpstreamPoliciesTimeoutOnly.
+// probe sends: UpstreamPoliciesTimeoutOnly and AgentNameProbe.
 func NewProbeRequest(body []byte) *NormalizedRequest {
 	r := NewNormalizedRequest(body)
+	r.SetAgentName(AgentNameProbe)
 	r.SetDirectives(&RequestDirectives{UpstreamPolicies: UpstreamPoliciesTimeoutOnly})
 	return r
 }

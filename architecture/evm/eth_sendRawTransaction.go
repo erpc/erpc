@@ -38,11 +38,13 @@ func isIdempotentBroadcastDisabled(n common.Network) bool {
 // buildGetTransactionByHashRequest constructs a fresh internal eth_getTransactionByHash
 // request used by both the per-upstream and network-level postForward verification paths.
 func buildGetTransactionByHashRequest(txHash string) *common.NormalizedRequest {
-	return common.NewNormalizedRequest([]byte(fmt.Sprintf(
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":%d,"method":"eth_getTransactionByHash","params":[%q]}`,
 		util.RandomID(),
 		txHash,
 	)))
+	req.SetAgentName(common.AgentNameIntegrity)
+	return req
 }
 
 // upstreamPostForward_eth_sendRawTransaction handles idempotency for eth_sendRawTransaction.

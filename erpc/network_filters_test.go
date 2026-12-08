@@ -956,3 +956,104 @@ func TestVirtualFilters_RealRedisMultiPodHandoff(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeFilterNotFound))
 }
+
+func TestVirtualFilters_SubrequestCallerContext(t *testing.T) {
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 59, History: 20, Halted: true})
+	t.Cleanup(chain.Close)
+	ws, err := chain.AddVendor("ws-a", "vendor-a", true)
+	require.NoError(t, err)
+	http1, err := chain.AddVendor("http-b", "vendor-b", false)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.Evm.VirtualFilters = &common.EvmVirtualFiltersConfig{Enabled: true}
+	}, sourceUpstream(ws.ID, ws.URL(), ""), sourceUpstream(http1.ID, http1.URL(), common.SubscriptionSourceAlways))
+	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
+
+	inst, err := NewERPC(ctx, &log.Logger, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	inst.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		var gerr error
+		nw, gerr = inst.GetNetwork(ctx, "test_ws", "evm:123")
+		if gerr != nil || nw == nil || nw.chainTracker == nil {
+			return false
+		}
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == chain.Tip().Number
+	}, 15*time.Second, 20*time.Millisecond)
+	t.Cleanup(nw.wait)
+
+	type seenSubreq struct {
+		user   string
+		agent  string
+		authOk bool
+	}
+	var (
+		mu       sync.Mutex
+		captured []seenSubreq
+	)
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+		baseClient := u.Client
+		u.Client = &recordingQueryClient{
+			ClientInterface: baseClient,
+			onSend: func(r *common.NormalizedRequest) {
+				if m, merr := r.Method(); merr == nil && m == "eth_getLogs" {
+					_, authOk := r.ExecState().AuthStrategy()
+					mu.Lock()
+					captured = append(captured, seenSubreq{
+						user:   r.UserId(),
+						agent:  r.AgentName(),
+						authOk: authOk,
+					})
+					mu.Unlock()
+				}
+			},
+		}
+	}
+
+	makeReq := func(method string, params []interface{}) *common.NormalizedRequest {
+		r := common.NewNormalizedRequestFromJsonRpcRequest(common.NewJsonRpcRequest(method, params))
+		r.SetNetwork(nw)
+		r.SetAgentName("viem-filter-client")
+		r.SetUser(&common.User{Id: "tenant_ctx"})
+		authStrat := "secret"
+		r.ExecState().SetAuthStrategy(&authStrat)
+		return r
+	}
+
+	createResp, err := nw.Forward(ctx, makeReq("eth_newFilter", []interface{}{map[string]interface{}{}}))
+	require.NoError(t, err)
+	defer createResp.Release()
+	jrr, err := createResp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	var filterID string
+	require.NoError(t, json.Unmarshal(jrr.GetResultBytes(), &filterID))
+
+	base := chain.Tip().Number
+	nw.chainTracker.MarkRead()
+	vfMint(chain, 1)
+	require.Eventually(t, func() bool {
+		h, ok := nw.chainTracker.View().Head()
+		return ok && h.Number == base+1
+	}, 10*time.Second, 20*time.Millisecond)
+
+	pollResp, err := nw.Forward(ctx, makeReq("eth_getFilterChanges", []interface{}{filterID}))
+	require.NoError(t, err)
+	pollResp.Release()
+
+	mu.Lock()
+	got := append([]seenSubreq(nil), captured...)
+	mu.Unlock()
+	require.NotEmpty(t, got, "virtual filter poll must forward eth_getLogs subrequest")
+	for _, c := range got {
+		assert.Equal(t, "viem-filter-client", c.agent, "subrequest must inherit parent agent_name")
+		assert.Equal(t, "n/a", c.user, "subrequest must not leak parent user into per-user rate limiters")
+		assert.False(t, c.authOk, "subrequest must not leak parent auth strategy into consensus selector")
+	}
+}

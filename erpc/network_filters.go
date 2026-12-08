@@ -942,7 +942,9 @@ func (n *Network) forwardVirtualFilterSubRequest(
 			subReq.SetDirectives(dr.Clone())
 		}
 		subReq.SetParentRequestId(parentReq.ID())
-		subReq.CopyHttpContextFrom(parentReq)
+		if agentName := parentReq.AgentName(); agentName != "" && agentName != "unknown" {
+			subReq.SetAgentName(agentName)
+		}
 	}
 	subReq.SetNetwork(n)
 

@@ -43,9 +43,10 @@ type GrpcBdsClient interface {
 	SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error)
 	SetHeaders(h map[string]string)
 	QueryClient() evm.QueryServiceClient
-	// WithHeaders returns ctx carrying the upstream's grpc.headers and req's
-	// user id (x-erpc-user-id; req may be nil) as outgoing metadata, for calls
-	// made on QueryClient() outside SendRequest.
+	// WithHeaders returns ctx carrying the upstream's grpc.headers and, when
+	// grpc.forwardUserId is enabled, req's user id (x-erpc-user-id; req may be
+	// nil) as outgoing metadata, for calls made on QueryClient() outside
+	// SendRequest.
 	WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context
 }
 
@@ -84,6 +85,11 @@ type GenericGrpcBdsClient struct {
 	// connector arms it via SetExpectedChainId after probing.
 	expectedChainId atomic.Uint64
 
+	// forwardUserId gates forwarding req.User().Id as x-erpc-user-id metadata.
+	// Off by default so third-party BDS upstreams never receive caller
+	// identities without explicit opt-in (grpc.forwardUserId: true).
+	forwardUserId atomic.Bool
+
 	// closed is shut by Shutdown and releases the appCtx watcher goroutine
 	// below. Without it that watcher blocks on appCtx.Done() for the life of
 	// the process, so an explicitly-closed client would still leak one
@@ -104,6 +110,16 @@ func (c *GenericGrpcBdsClient) SetExpectedChainId(chainId uint64) {
 	if c.pool != nil {
 		c.pool.expectedChainId.Store(chainId)
 	}
+}
+
+// SetForwardUserId controls whether WithHeaders attaches req.User().Id as
+// x-erpc-user-id metadata. Deliberately not on GrpcBdsClient (same reason as
+// SetExpectedChainId); safe to call concurrently with in-flight requests.
+func (c *GenericGrpcBdsClient) SetForwardUserId(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.forwardUserId.Store(enabled)
 }
 
 // NewGrpcBdsClient builds a BDS gRPC client backed by a round-robin connection
@@ -150,6 +166,7 @@ func NewGrpcBdsClient(
 	if upstream != nil {
 		if cfg := upstream.Config(); cfg != nil && cfg.Grpc != nil {
 			client.SetHeaders(cfg.Grpc.Headers)
+			client.SetForwardUserId(cfg.Grpc.ForwardUserId)
 		}
 	}
 
@@ -1057,15 +1074,18 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers and req's user
-// id as outgoing metadata; ctx unchanged when there is neither.
+// WithHeaders returns ctx carrying the configured grpc.headers and, when
+// grpc.forwardUserId is enabled, req's user id as outgoing metadata; ctx
+// unchanged when there is neither.
 func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
 	if c == nil {
 		return ctx
 	}
 	var userId string
-	if u := req.User(); u != nil {
-		userId = u.Id
+	if c.forwardUserId.Load() {
+		if u := req.User(); u != nil {
+			userId = u.Id
+		}
 	}
 	if len(c.headers) == 0 && userId == "" {
 		return ctx
@@ -1074,8 +1094,9 @@ func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.Norm
 	for k, v := range c.headers {
 		md.Set(k, v)
 	}
-	// Prism shares its cold-read pool per caller by this key. A value the
-	// operator pinned in grpc.headers wins, so one upstream sees one meaning.
+	// Trusted BDS backends (such as Prism's per-caller cold-read pool) read
+	// this key when opted in via grpc.forwardUserId. A value the operator
+	// pinned in grpc.headers wins, so one upstream sees one meaning.
 	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
 		md.Set(common.HeaderUserId, userId)
 	}

@@ -655,6 +655,7 @@ func (a *Adapter) send(ctx context.Context, method string, params []interface{})
 		return err
 	}
 	nq := common.NewNormalizedRequest(body)
+	nq.SetAgentName(common.AgentNameChainTracker)
 	nq.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTimeoutOnly})
 	_, err = a.forward(ctx, nq, false)
 	return err

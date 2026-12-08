@@ -104,45 +104,55 @@ func TestGrpcHealthCheckRejectsMountedEndpoint(t *testing.T) {
 // path (used when materializing per-upstream configs) against dropping the knob.
 func TestGrpcUpstreamConfig_Copy_PreservesPoolSize(t *testing.T) {
 	orig := &GrpcUpstreamConfig{
-		Headers:  map[string]string{"authorization": "Bearer x"},
-		PoolSize: 9,
+		Headers:       map[string]string{"authorization": "Bearer x"},
+		PoolSize:      9,
+		ForwardUserId: true,
 	}
 	cp := orig.Copy()
 	require.Equal(t, 9, cp.PoolSize)
+	require.True(t, cp.ForwardUserId)
 
 	// Mutating the copy must not affect the original (deep copy of headers,
-	// independent PoolSize value).
+	// independent PoolSize and ForwardUserId values).
 	cp.PoolSize = 1
+	cp.ForwardUserId = false
 	cp.Headers["authorization"] = "Bearer y"
 	require.Equal(t, 9, orig.PoolSize)
+	require.True(t, orig.ForwardUserId)
 	require.Equal(t, "Bearer x", orig.Headers["authorization"])
 }
 
 func TestGrpcConnectorConfig_PoolSize_YAMLRoundTrip(t *testing.T) {
-	t.Run("parses poolSize from yaml", func(t *testing.T) {
+	t.Run("parses poolSize and forwardUserId from yaml", func(t *testing.T) {
 		var cfg GrpcConnectorConfig
-		require.NoError(t, yaml.Unmarshal([]byte("poolSize: 12\n"), &cfg))
+		require.NoError(t, yaml.Unmarshal([]byte("poolSize: 12\nforwardUserId: true\n"), &cfg))
 		require.Equal(t, 12, cfg.PoolSize)
+		require.True(t, cfg.ForwardUserId)
 	})
-	t.Run("omitempty drops zero poolSize", func(t *testing.T) {
+	t.Run("omitempty drops zero poolSize and false forwardUserId", func(t *testing.T) {
 		out, err := yaml.Marshal(GrpcConnectorConfig{})
 		require.NoError(t, err)
 		require.NotContains(t, string(out), "poolSize")
+		require.NotContains(t, string(out), "forwardUserId")
 	})
-	t.Run("marshals non-zero poolSize", func(t *testing.T) {
-		out, err := yaml.Marshal(GrpcConnectorConfig{PoolSize: 12})
+	t.Run("marshals non-zero poolSize and true forwardUserId", func(t *testing.T) {
+		out, err := yaml.Marshal(GrpcConnectorConfig{PoolSize: 12, ForwardUserId: true})
 		require.NoError(t, err)
 		require.Contains(t, string(out), "poolSize: 12")
+		require.Contains(t, string(out), "forwardUserId: true")
 	})
 }
 
 func TestGrpcUpstreamConfig_PoolSize_YAMLRoundTrip(t *testing.T) {
 	var cfg GrpcUpstreamConfig
-	require.NoError(t, yaml.Unmarshal([]byte("poolSize: 9\n"), &cfg))
+	require.NoError(t, yaml.Unmarshal([]byte("poolSize: 9\nforwardUserId: true\n"), &cfg))
 	require.Equal(t, 9, cfg.PoolSize)
+	require.True(t, cfg.ForwardUserId)
 
 	out, err := yaml.Marshal(GrpcUpstreamConfig{})
 	require.NoError(t, err)
 	require.False(t, strings.Contains(string(out), "poolSize"),
 		"zero poolSize must be omitted, got: %q", string(out))
+	require.False(t, strings.Contains(string(out), "forwardUserId"),
+		"false forwardUserId must be omitted, got: %q", string(out))
 }

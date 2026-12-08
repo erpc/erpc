@@ -470,6 +470,15 @@ type GrpcConnectorConfig struct {
 	// connection watches it on every resolved address and sends requests only
 	// to addresses reporting SERVING. Empty (default) disables health checking.
 	HealthCheckService string `yaml:"healthCheckService,omitempty" json:"healthCheckService"`
+
+	// ForwardUserId attaches the request's resolved user id as outgoing
+	// x-erpc-user-id gRPC metadata on every call (unary, streaming, and cache
+	// reads), unless grpc.headers pins that key. The id comes from whichever
+	// auth strategy resolved the caller (client IP or CIDR under network auth,
+	// wallet address under siwe, JWT sub, database user id, secret id) or from
+	// trustUserIdHeader. Enable only for trusted internal BDS backends; default
+	// false prevents leaking caller identities to third-party providers.
+	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
 }
 
 type MemoryConnectorConfig struct {
@@ -1420,6 +1429,9 @@ type GrpcUpstreamConfig struct {
 
 	// HealthCheckService: see GrpcConnectorConfig.HealthCheckService.
 	HealthCheckService string `yaml:"healthCheckService,omitempty" json:"healthCheckService"`
+
+	// ForwardUserId: see GrpcConnectorConfig.ForwardUserId.
+	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
 }
 
 func (c *GrpcUpstreamConfig) Copy() *GrpcUpstreamConfig {
