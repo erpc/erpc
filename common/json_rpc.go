@@ -961,31 +961,24 @@ func canonicalizeRootTo(w io.Writer, v interface{}) error {
 		return err
 
 	case map[string]interface{}:
-		buf := util.BorrowBuf()
-		defer util.ReturnBuf(buf)
-		wrote, err := canonicalizeTo(buf, val)
+		wrote, err := canonicalizeTo(w, val)
 		if err != nil {
 			return err
 		}
-		if wrote {
-			_, err = w.Write(buf.Bytes())
+		if !wrote {
+			_, err = w.Write([]byte("{}"))
 			return err
 		}
-		_, err = w.Write([]byte("{}"))
-		return err
+		return nil
 
 	case []interface{}:
-		buf := util.BorrowBuf()
-		defer util.ReturnBuf(buf)
-		wrote, err := canonicalizeTo(buf, val)
-		if err != nil {
+		if len(val) == 0 {
+			_, err := w.Write([]byte("[]"))
 			return err
 		}
-		if wrote {
-			_, err = w.Write(buf.Bytes())
-			return err
-		}
-		_, err = w.Write([]byte("[]"))
+		// canonicalizeTo writes "[" + non-empty elements + "]" directly into w
+		// (emitting "[]" when all elements are emptyish), so no extra write is needed.
+		_, err := canonicalizeTo(w, val)
 		return err
 
 	case string:
