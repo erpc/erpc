@@ -2981,7 +2981,7 @@ type EvmServedTipConfig struct {
 // EvmServedTipPreferredRefreshConfig picks the upstreams an on-demand head
 // refresh goes to first. See EvmServedTipConfig.PreferredRefresh.
 type EvmServedTipPreferredRefreshConfig struct {
-	// Upstreams is an upstream selector (id or tag glob, e.g. "prism-*").
+	// Upstreams is an upstream selector (id or tag glob, e.g. "self-hosted-*").
 	Upstreams string `yaml:"upstreams" json:"upstreams"`
 
 	// MaxLagBlocks is how far below the highest known head a matching

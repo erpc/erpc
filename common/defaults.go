@@ -2481,8 +2481,8 @@ const DefaultServedTipQuorum = 2
 
 // DefaultServedTipPreferredMaxLagBlocks bounds how far a
 // servedTip.preferredRefresh upstream may trail the highest head and still be
-// refreshed first. Prism's 24h p99 lag on mercury-prod stays within 10 blocks
-// on every top chain but robinhood (969).
+// refreshed first. Ten blocks accommodates normal indexing lag without keeping
+// a stalled voter preferred.
 const DefaultServedTipPreferredMaxLagBlocks = 10
 
 // DefaultEmptyResultMaxAttempts bounds retries when the requested data isn't on the

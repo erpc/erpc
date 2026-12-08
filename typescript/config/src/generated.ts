@@ -1931,7 +1931,7 @@ export interface EvmServedTipConfig {
  */
 export interface EvmServedTipPreferredRefreshConfig {
   /**
-   * Upstreams is an upstream selector (id or tag glob, e.g. "prism-*").
+   * Upstreams is an upstream selector (id or tag glob, e.g. "self-hosted-*").
    */
   upstreams: string;
   /**

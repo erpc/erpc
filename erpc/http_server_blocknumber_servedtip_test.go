@@ -188,7 +188,7 @@ func TestHttpServer_EthBlockNumberServedTipPin(t *testing.T) {
 		defer util.ResetGock()
 
 		// rpc1 is the vendor, first in routing order; rpc2 and rpc3 are the
-		// preferred ("prism") voters. Counts rpc1's on-demand head polls.
+		// preferred ("local-primary") voters. Counts rpc1's on-demand head polls.
 		var vendorPolls atomic.Int32
 		gock.New("http://rpc1.localhost").Post("").Persist().
 			Filter(func(r *http.Request) bool {
@@ -208,13 +208,13 @@ func TestHttpServer_EthBlockNumberServedTipPin(t *testing.T) {
 		const maxLag = 10
 		cfg := bniConfig(false, nil)
 		cfg.Projects[0].Networks[0].Evm.ServedTip = &common.EvmServedTipConfig{
-			PreferredRefresh: &common.EvmServedTipPreferredRefreshConfig{Upstreams: "prism", MaxLagBlocks: maxLag},
+			PreferredRefresh: &common.EvmServedTipPreferredRefreshConfig{Upstreams: "local-primary", MaxLagBlocks: maxLag},
 		}
 		for i, u := range cfg.Projects[0].Upstreams {
 			u.Evm.StatePollerInterval = common.Duration(30 * time.Second)
 			u.Evm.StatePollerDebounce = common.Duration(50 * time.Millisecond)
 			if i > 0 {
-				u.Tags = []string{"prism"}
+				u.Tags = []string{"local-primary"}
 			}
 		}
 		sendRequest, _, _, shutdown, erpcInstance := createServerTestFixtures(cfg, t)
