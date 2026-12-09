@@ -98,6 +98,23 @@ func getLogsConcreteRangeSize(ctx context.Context, rpcReq *common.JsonRpcRequest
 	return 0, false
 }
 
+func buildGetLogsByBlockHashRequest(blockHash string, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
+	filter := map[string]interface{}{
+		"blockHash": blockHash,
+	}
+	if address != nil {
+		filter["address"] = address
+	}
+	if topics != nil {
+		filter["topics"] = topics
+	}
+	jrq := common.NewJsonRpcRequest("eth_getLogs", []interface{}{filter})
+	if err := jrq.SetID(util.RandomID()); err != nil {
+		return nil, err
+	}
+	return jrq, nil
+}
+
 func BuildGetLogsRequest(fromBlock, toBlock int64, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
 	fb, err := common.NormalizeHex(fromBlock)
 	if err != nil {
@@ -634,6 +651,12 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 	}
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, rq, subs, skipCacheRead, "")
 	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedResponseSize) {
+			if rs != nil {
+				rs.Release()
+			}
+			return nil, err
+		}
 		return rs, re
 	}
 	if rs != nil {
@@ -761,6 +784,7 @@ func (g *GetLogsMultiResponseWriter) Release() {
 type ethGetLogsSubRequest struct {
 	fromBlock int64
 	toBlock   int64
+	blockHash string
 	address   interface{}
 	topics    interface{}
 }
@@ -782,78 +806,115 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 		return nil, fmt.Errorf("invalid filter format")
 	}
 
-	fb, tb, err := extractBlockRange(filter)
-	if err != nil {
-		return nil, err
+	var (
+		fb, tb    int64
+		blockHash string
+	)
+	if bh, ok := filter["blockHash"].(string); ok && bh != "" {
+		blockHash = bh
+	} else {
+		fb, tb, err = extractBlockRange(filter)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	n := r.Network()
 
-	// First try splitting by block range
-	blockRange := tb - fb + 1
-	if blockRange > 1 {
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"block_range",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
-		}
-		mid := fb + (blockRange / 2)
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
-			{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
-		}, nil
-	}
-
-	// If single block, try splitting by address
-	addresses, ok := filter["address"].([]interface{})
-	if ok && len(addresses) > 1 {
-		mid := len(addresses) / 2
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"addresses",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
-		}
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: tb, address: addresses[:mid], topics: filter["topics"]},
-			{fromBlock: fb, toBlock: tb, address: addresses[mid:], topics: filter["topics"]},
-		}, nil
-	}
-
-	// If single address or no address, try splitting only topics[0] when it is an OR list
-	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
-		if t0arr, ok := topics[0].([]interface{}); ok && len(t0arr) > 1 {
-			mid := len(t0arr) / 2
+	// First try splitting by block range (only applicable to numbered ranges).
+	if blockHash == "" {
+		blockRange := tb - fb + 1
+		if blockRange > 1 {
 			if n != nil {
 				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
 					n.ProjectId(),
 					n.Label(),
-					"topics0",
+					"block_range",
 					r.UserId(),
 					r.AgentName(),
 				).Inc()
 			}
-			leftTopics := make([]interface{}, len(topics))
-			copy(leftTopics, topics)
-			rightTopics := make([]interface{}, len(topics))
-			copy(rightTopics, topics)
-			leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
-			rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
+			mid := fb + (blockRange / 2)
 			return []ethGetLogsSubRequest{
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: leftTopics},
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: rightTopics},
+				{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
+				{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
 			}, nil
 		}
 	}
 
+	// If single block (numbered or EIP-234 blockHash), try splitting by unique normalized addresses
+	if rawAddresses, ok := filter["address"].([]interface{}); ok && len(rawAddresses) > 1 {
+		addresses := uniqueNormalizedHexValues(rawAddresses)
+		if len(addresses) > 1 {
+			mid := len(addresses) / 2
+			if n != nil {
+				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+					n.ProjectId(),
+					n.Label(),
+					"addresses",
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+			}
+			return []ethGetLogsSubRequest{
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[:mid], topics: filter["topics"]},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[mid:], topics: filter["topics"]},
+			}, nil
+		}
+	}
+
+	// If single address or no address, try splitting only topics[0] when it is an OR list of unique normalized values
+	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
+		if rawT0, ok := topics[0].([]interface{}); ok && len(rawT0) > 1 {
+			t0arr := uniqueNormalizedHexValues(rawT0)
+			if len(t0arr) > 1 {
+				mid := len(t0arr) / 2
+				if n != nil {
+					telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+						n.ProjectId(),
+						n.Label(),
+						"topics0",
+						r.UserId(),
+						r.AgentName(),
+					).Inc()
+				}
+				leftTopics := make([]interface{}, len(topics))
+				copy(leftTopics, topics)
+				rightTopics := make([]interface{}, len(topics))
+				copy(rightTopics, topics)
+				leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
+				rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
+				return []ethGetLogsSubRequest{
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: leftTopics},
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: rightTopics},
+				}, nil
+			}
+		}
+	}
+
 	return nil, fmt.Errorf("request cannot be split further")
+}
+
+// uniqueNormalizedHexValues returns the case-insensitive unique string elements
+// of raw in first-seen order (normalized to lowercase) so address and topic0
+// split children form disjoint partitions without emitting duplicate logs.
+func uniqueNormalizedHexValues(raw []interface{}) []interface{} {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]interface{}, 0, len(raw))
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 func extractBlockRange(filter map[string]interface{}) (fromBlock, toBlock int64, err error) {
@@ -925,7 +986,13 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 				<-semaphore
 			}()
 
-			srq, err := BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			var srq *common.JsonRpcRequest
+			var err error
+			if req.blockHash != "" {
+				srq, err = buildGetLogsByBlockHashRequest(req.blockHash, req.address, req.topics)
+			} else {
+				srq, err = BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			}
 			logger.Debug().
 				Object("request", srq).
 				Msg("executing eth_getLogs sub-request")
@@ -955,6 +1022,10 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 
 			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
 			sbnrq.CopyHttpContextFrom(r)
+			// Roll every split child's upstream attempts (and any recursive
+			// splits) into the parent request's ExecState without changing
+			// X-ERPC-Billable so cost headers/frames attribute split credits.
+			defer r.ExecState().RecordSubrequest("eth_getLogs", false, sbnrq.ExecState())
 
 			rs, re := n.Forward(subCtx, sbnrq)
 			if re != nil {

@@ -2987,6 +2987,7 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeFilterNotFound,
 	))
 }
 
@@ -3357,6 +3358,28 @@ var NewErrSubscriptionNotFound = func(subId string) error {
 
 func (e *ErrSubscriptionNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
+}
+
+type ErrFilterNotFound struct{ BaseError }
+
+const ErrCodeFilterNotFound ErrorCode = "ErrFilterNotFound"
+
+var NewErrFilterNotFound = func(filterId string) error {
+	return &ErrFilterNotFound{
+		BaseError{
+			Code:    ErrCodeFilterNotFound,
+			Message: "filter not found",
+			Details: map[string]interface{}{
+				"filterId": filterId,
+			},
+		},
+	}
+}
+
+// ErrorStatusCode returns 200 OK so standard JSON-RPC HTTP clients parse the
+// -32000 "filter not found" error and recreate expired filters.
+func (e *ErrFilterNotFound) ErrorStatusCode() int {
+	return http.StatusOK
 }
 
 type ErrNoSubscriptionSource struct{ BaseError }

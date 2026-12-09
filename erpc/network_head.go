@@ -132,6 +132,19 @@ func (n *Network) anchorHead(h *common.EvmHead) *common.EvmHead {
 	return &a
 }
 
+// setCacheHead wires the network's head-aware cache connector and publishes
+// its presence atomically for concurrent ChainTracker reads.
+func (n *Network) setCacheHead(ch *evm.CacheHead) {
+	n.cacheHead = ch
+	n.hasCacheHead.Store(ch != nil)
+}
+
+// HasCacheHead reports whether the network has a head-aware cache connector
+// configured (evm.CacheHead).
+func (n *Network) HasCacheHead() bool {
+	return n.hasCacheHead.Load()
+}
+
 // followsCacheHead reports whether evm.servedTip.followCacheHead is set.
 func (n *Network) followsCacheHead() bool {
 	return n.cfg != nil && n.cfg.Evm != nil && n.cfg.Evm.ServedTip != nil && n.cfg.Evm.ServedTip.FollowCacheHead

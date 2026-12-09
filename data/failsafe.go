@@ -356,3 +356,38 @@ func (f *FailsafeConnector) DeleteByPattern(ctx context.Context, opts PatternDel
 	}
 	return 0, 0, fmt.Errorf("connector %q: %w", f.wrapped.Id(), ErrPatternDeleteUnsupported)
 }
+
+// Expire forwards atomic expiry-only TTL renewal to the wrapped connector when supported.
+func (f *FailsafeConnector) Expire(ctx context.Context, partitionKey, rangeKey string, ttl time.Duration) (bool, error) {
+	if e, ok := f.wrapped.(valueExpirer); ok {
+		return e.Expire(ctx, partitionKey, rangeKey, ttl)
+	}
+	return false, ErrUnsupportedAtomicKV
+}
+
+// CompareAndSet forwards atomic lock-fenced CAS to the wrapped connector when supported.
+func (f *FailsafeConnector) CompareAndSet(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld, newValue []byte,
+	ttl time.Duration,
+	lock DistributedLock,
+) (bool, error) {
+	if c, ok := f.wrapped.(valueCompareAndSetter); ok {
+		return c.CompareAndSet(ctx, partitionKey, rangeKey, expectedOld, newValue, ttl, lock)
+	}
+	return false, ErrUnsupportedAtomicKV
+}
+
+// CompareAndDelete forwards atomic lock-fenced CAD to the wrapped connector when supported.
+func (f *FailsafeConnector) CompareAndDelete(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld []byte,
+	lock DistributedLock,
+) (bool, error) {
+	if d, ok := f.wrapped.(valueCompareAndDeleter); ok {
+		return d.CompareAndDelete(ctx, partitionKey, rangeKey, expectedOld, lock)
+	}
+	return false, ErrUnsupportedAtomicKV
+}

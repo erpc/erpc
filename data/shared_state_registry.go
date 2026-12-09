@@ -2,13 +2,16 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
@@ -35,8 +38,44 @@ import (
 // unaffected.
 const CounterValueSchemaVersion = "v2"
 
+// ErrLockFenceLost is returned by CompareAndSetValue when the caller's
+// distributed lock lease expired or was acquired by another holder before commit.
+var ErrLockFenceLost = errors.New("distributed lock lease lost before commit")
+
+// ErrUnsupportedAtomicKV is returned when TouchValue or CompareAndSetValue is
+// invoked against a shared-state connector that does not implement atomic
+// expiry renewal or lock-fenced compare-and-set.
+var ErrUnsupportedAtomicKV = errors.New("shared state backend does not support atomic expiry renewal or lock-fenced compare-and-set")
+
+// ErrSharedStateCapacityExceeded is returned by the in-memory shared-state KV
+// store when inserting or growing a record would exceed configured MaxItems or
+// MaxTotalSize bounds.
+var ErrSharedStateCapacityExceeded = errors.New("shared state memory capacity exceeded")
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
+	// GetValue reads a shared record stored under key (scoped to clusterKey).
+	// Returns common.ErrCodeRecordNotFound when missing or expired.
+	GetValue(ctx context.Context, key string) ([]byte, error)
+	// SetValue stores value under key (scoped to clusterKey) with an optional TTL.
+	SetValue(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// TouchValue atomically renews key's TTL if and only if key currently exists.
+	// It never modifies the stored value and never recreates a deleted key.
+	TouchValue(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	// CompareAndSetValue atomically replaces key's value with newValue (and ttl)
+	// only when the current stored bytes equal expectedOld and, if lock is non-nil,
+	// lock is still held by this caller. Returns (false, ErrLockFenceLost) when the
+	// lock lease was lost, or (false, nil) when the record was deleted or modified.
+	CompareAndSetValue(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock DistributedLock) (bool, error)
+	// CompareAndDeleteValue atomically deletes key only when the current stored
+	// bytes equal expectedOld and, if lock is non-nil, lock is still held by this
+	// caller. Returns (false, ErrLockFenceLost) when the lock lease was lost, or
+	// (false, nil) when the record was already deleted or modified.
+	CompareAndDeleteValue(ctx context.Context, key string, expectedOld []byte, lock DistributedLock) (bool, error)
+	// DeleteValue removes key (scoped to clusterKey). Deleting an absent key returns nil.
+	DeleteValue(ctx context.Context, key string) error
+	// LockKey acquires a distributed lock for key (scoped to clusterKey).
+	LockKey(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error)
 	GetLockTtl() time.Duration
 	GetFallbackTimeout() time.Duration
 	GetUpdateMaxWait() time.Duration
@@ -52,6 +91,7 @@ type sharedStateRegistry struct {
 	clusterKey      string
 	instanceId      string
 	connector       Connector
+	localKV         *localEphemeralStore
 	variables       sync.Map // map[string]*counterInt64
 	headVariables   sync.Map // map[string]*sharedHeadVariable
 	headMesh        *common.HeadMeshConfig
@@ -129,12 +169,34 @@ func newSharedStateRegistryWithConnector(
 		headMesh = &cp
 	}
 
+	var localKV *localEphemeralStore
+	if cfg != nil && cfg.Connector != nil && cfg.Connector.Driver == common.DriverMemory {
+		maxItems := defaultLocalKVMaxItems
+		maxBytes := defaultLocalKVMaxBytes
+		if cfg.Connector.Memory != nil {
+			if cfg.Connector.Memory.MaxItems > 0 {
+				maxItems = cfg.Connector.Memory.MaxItems
+			}
+			if cfg.Connector.Memory.MaxTotalSize != "" {
+				if parsed, perr := humanize.ParseBytes(cfg.Connector.Memory.MaxTotalSize); perr == nil && parsed > 0 {
+					if parsed > uint64(math.MaxInt64) {
+						maxBytes = math.MaxInt64
+					} else {
+						maxBytes = int64(parsed)
+					}
+				}
+			}
+		}
+		localKV = newLocalEphemeralStoreWithLimits(maxItems, maxBytes)
+	}
+
 	return &sharedStateRegistry{
 		appCtx:          appCtx,
 		logger:          lg,
 		clusterKey:      cfg.ClusterKey,
 		instanceId:      instanceId,
 		connector:       connector,
+		localKV:         localKV,
 		headMesh:        headMesh,
 		fallbackTimeout: fallbackTimeout,
 		lockTtl:         lockTtl,

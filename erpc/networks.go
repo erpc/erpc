@@ -60,7 +60,14 @@ type Network struct {
 	// Latest (anchorHead). servedLatest is the Latest those reads took
 	// last, its Clamp's floor.
 	cacheHead    *evm.CacheHead
+	hasCacheHead atomic.Bool
 	servedLatest atomic.Int64
+	// sharedState stores cross-replica shared records (such as virtual EVM
+	// filter cursors). Populated from upstreamsRegistry.SharedStateRegistry().
+	sharedState           data.SharedStateRegistry
+	filterFallbackOnce    sync.Once
+	filterFallback        data.SharedStateRegistry
+	filterLockTtlOverride time.Duration
 	// callGasCapShown is the network eth_call gas cap the gauge shows
 	// (MetricNetworkCallGasCap), so callGasCap sets it only on a change.
 	callGasCapShown   atomic.Uint64
@@ -2967,6 +2974,43 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				common.SetTraceSpanError(forwardSpan, err)
 			}
 			return resp, err
+		}
+
+		// eRPC-managed virtual EVM filters: backed by SharedStateRegistry,
+		// CacheHead, and stateless eth_getLogs / eth_getBlockByNumber reads
+		// for both HTTP and WebSocket transports. Honor any configured network
+		// failsafe timeout matched to the outer filter method without applying
+		// retry or hedge to the stateful filter mutation.
+		if n.virtualFiltersEnabled() {
+			if filterMethod := canonicalVirtualFilterMethod(method); filterMethod != "" {
+				vfCtx := ctx
+				var vfCancel context.CancelFunc
+				var vfStart time.Time
+				if fe := n.getFailsafeExecutor(ctx, req); fe != nil && fe.HasTimeout() {
+					if td := fe.Timeout()(ctx, req); td != nil {
+						vfStart = time.Now()
+						vfCtx, vfCancel = context.WithTimeoutCause(ctx, *td, common.ErrDynamicTimeoutExceeded)
+						defer vfCancel()
+					}
+				}
+				resp, err := n.forwardVirtualFilter(vfCtx, req, filterMethod)
+				if err != nil {
+					if vfCancel != nil && ctx.Err() == nil && errors.Is(context.Cause(vfCtx), common.ErrDynamicTimeoutExceeded) {
+						if !common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded) {
+							telemetry.MetricNetworkTimeoutFiredTotal.WithLabelValues(
+								n.projectId,
+								req.NetworkLabel(),
+								filterMethod,
+								req.Finality(ctx).String(),
+								string(common.ScopeNetwork),
+							).Inc()
+							err = common.NewErrFailsafeTimeoutExceeded(common.ScopeNetwork, common.ErrDynamicTimeoutExceeded, &vfStart)
+						}
+					}
+					common.SetTraceSpanError(forwardSpan, err)
+				}
+				return resp, err
+			}
 		}
 	}
 	// Taken before any dispatch: a block a tap writes while the read runs

@@ -835,6 +835,12 @@ var (
 		Help:      "Total number of trace_filter/arbtrace_filter request splits by dimension (block_range, from_address, to_address), network-scoped.",
 	}, []string{"project", "network", "method", "dimension", "user", "agent_name"})
 
+	MetricNetworkEvmVirtualFilterRequestsTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "network_evm_virtual_filter_requests_total",
+		Help:      "Total number of eRPC-managed EVM virtual filter requests by method and outcome.",
+	}, []string{"project", "network", "method", "outcome"})
+
 	MetricUpstreamLatestBlockPolled = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "upstream_latest_block_polled_total",

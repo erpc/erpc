@@ -3277,12 +3277,17 @@ type EvmNetworkConfig struct {
 	ServedTip *EvmServedTipConfig `yaml:"servedTip,omitempty" json:"servedTip,omitempty"`
 	// ChainTracker configures the network's chain trackers: how far back they
 	// hold the chain and follow reorgs.
-	ChainTracker               *EvmChainTrackerConfig `yaml:"chainTracker,omitempty" json:"chainTracker,omitempty"`
-	GetLogsMaxAllowedRange     int64                  `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange"`
-	GetLogsMaxAllowedAddresses int64                  `yaml:"getLogsMaxAllowedAddresses,omitempty" json:"getLogsMaxAllowedAddresses"`
-	GetLogsMaxAllowedTopics    int64                  `yaml:"getLogsMaxAllowedTopics,omitempty" json:"getLogsMaxAllowedTopics"`
-	GetLogsSplitOnError        *bool                  `yaml:"getLogsSplitOnError,omitempty" json:"getLogsSplitOnError"`
-	GetLogsSplitConcurrency    int                    `yaml:"getLogsSplitConcurrency,omitempty" json:"getLogsSplitConcurrency"`
+	ChainTracker *EvmChainTrackerConfig `yaml:"chainTracker,omitempty" json:"chainTracker,omitempty"`
+	// VirtualFilters configures eRPC-managed stateful EVM filters
+	// (eth_newFilter, eth_newBlockFilter, eth_getFilterChanges,
+	// eth_getFilterLogs, eth_uninstallFilter) backed by shared state, cache,
+	// and stateless upstream reads.
+	VirtualFilters             *EvmVirtualFiltersConfig `yaml:"virtualFilters,omitempty" json:"virtualFilters,omitempty"`
+	GetLogsMaxAllowedRange     int64                    `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange"`
+	GetLogsMaxAllowedAddresses int64                    `yaml:"getLogsMaxAllowedAddresses,omitempty" json:"getLogsMaxAllowedAddresses"`
+	GetLogsMaxAllowedTopics    int64                    `yaml:"getLogsMaxAllowedTopics,omitempty" json:"getLogsMaxAllowedTopics"`
+	GetLogsSplitOnError        *bool                    `yaml:"getLogsSplitOnError,omitempty" json:"getLogsSplitOnError"`
+	GetLogsSplitConcurrency    int                      `yaml:"getLogsSplitConcurrency,omitempty" json:"getLogsSplitConcurrency"`
 	// GetLogsMaxResponseBytes caps the total size of a MERGED eth_getLogs response —
 	// the sum of every sub-response a split assembles, not the size of any one piece.
 	// Splitting exists to get past an upstream's per-request limits, so once a request
@@ -3415,6 +3420,35 @@ type EvmChainTrackerConfig struct {
 	// MaxBackfill is how much chain time, compared on header timestamps, the
 	// network-wide tracker holds for resumable taps (default 5m).
 	MaxBackfill Duration `yaml:"maxBackfill,omitempty" json:"maxBackfill,omitempty" tstype:"Duration"`
+}
+
+// EvmVirtualFiltersConfig configures eRPC-managed virtual EVM filters.
+//
+// When enabled, eRPC manages filter definitions and cursors in SharedStateRegistry
+// (Redis across replicas, in-process map locally) instead of forwarding stateful
+// filter RPCs to a single node. Empty polls short-circuit in memory with zero
+// downstream calls; new blocks are served through the network's normal cache and
+// multi-upstream eth_getLogs / eth_getBlockByNumber pipeline.
+type EvmVirtualFiltersConfig struct {
+	// Enabled turns on eRPC-managed virtual filters on this network (default false).
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Ttl is the sliding idle expiration of a filter cursor in shared state
+	// (default 5m, matching go-ethereum).
+	Ttl Duration `yaml:"ttl,omitempty" json:"ttl,omitempty" tstype:"Duration"`
+	// MaxBlockSpan caps how many blocks a single eth_getFilterChanges poll
+	// advances in one call (default 1000). A filter that fell further behind
+	// catches up smoothly across subsequent polls.
+	MaxBlockSpan int64 `yaml:"maxBlockSpan,omitempty" json:"maxBlockSpan,omitempty"`
+	// ReorgWindow caps how many blocks back eth_getFilterChanges walks when a
+	// cursor's recorded block hash diverges from the canonical chain (default
+	// matches evm.chainTracker.reorgWindow, 32).
+	ReorgWindow int `yaml:"reorgWindow,omitempty" json:"reorgWindow,omitempty"`
+	// FollowCacheHead clamps virtual filter target heads to the network's
+	// head-aware cache connector (CacheHead) while fresh, so steady-state
+	// polls stay inside the cache's live window instead of overshooting into
+	// upstreams. Nil/true: enabled when a CacheHead exists; false: track the
+	// network's served tip directly.
+	FollowCacheHead *bool `yaml:"followCacheHead,omitempty" json:"followCacheHead,omitempty"`
 }
 
 // EvmServedTipConfig controls how the network derives the "latest"/"finalized"

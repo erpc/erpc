@@ -2108,6 +2108,13 @@ export interface EvmNetworkConfig {
      * hold the chain and follow reorgs.
      */
     chainTracker?: EvmChainTrackerConfig;
+    /**
+     * VirtualFilters configures eRPC-managed stateful EVM filters
+     * (eth_newFilter, eth_newBlockFilter, eth_getFilterChanges,
+     * eth_getFilterLogs, eth_uninstallFilter) backed by shared state, cache,
+     * and stateless upstream reads.
+     */
+    virtualFilters?: EvmVirtualFiltersConfig;
     getLogsMaxAllowedRange?: number;
     getLogsMaxAllowedAddresses?: number;
     getLogsMaxAllowedTopics?: number;
@@ -2267,6 +2274,45 @@ export interface EvmChainTrackerConfig {
      * network-wide tracker holds for resumable taps (default 5m).
      */
     maxBackfill?: Duration;
+}
+/**
+ * EvmVirtualFiltersConfig configures eRPC-managed virtual EVM filters.
+ * When enabled, eRPC manages filter definitions and cursors in SharedStateRegistry
+ * (Redis across replicas, in-process map locally) instead of forwarding stateful
+ * filter RPCs to a single node. Empty polls short-circuit in memory with zero
+ * downstream calls; new blocks are served through the network's normal cache and
+ * multi-upstream eth_getLogs / eth_getBlockByNumber pipeline.
+ */
+export interface EvmVirtualFiltersConfig {
+    /**
+     * Enabled turns on eRPC-managed virtual filters on this network (default false).
+     */
+    enabled?: boolean;
+    /**
+     * Ttl is the sliding idle expiration of a filter cursor in shared state
+     * (default 5m, matching go-ethereum).
+     */
+    ttl?: Duration;
+    /**
+     * MaxBlockSpan caps how many blocks a single eth_getFilterChanges poll
+     * advances in one call (default 1000). A filter that fell further behind
+     * catches up smoothly across subsequent polls.
+     */
+    maxBlockSpan?: number;
+    /**
+     * ReorgWindow caps how many blocks back eth_getFilterChanges walks when a
+     * cursor's recorded block hash diverges from the canonical chain (default
+     * matches evm.chainTracker.reorgWindow, 32).
+     */
+    reorgWindow?: number;
+    /**
+     * FollowCacheHead clamps virtual filter target heads to the network's
+     * head-aware cache connector (CacheHead) while fresh, so steady-state
+     * polls stay inside the cache's live window instead of overshooting into
+     * upstreams. Nil/true: enabled when a CacheHead exists; false: track the
+     * network's served tip directly.
+     */
+    followCacheHead?: boolean;
 }
 /**
  * EvmServedTipConfig controls how the network derives the "latest"/"finalized"

@@ -3,6 +3,7 @@ package erpc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,12 +42,15 @@ import (
 // logRanges records every range asked.
 type cacheHeadBds struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chain     *chainsim.Chain
-	numbers   bool
-	mu        sync.Mutex
-	head      uint64
-	age       time.Duration
-	logRanges [][2]uint64
+	chain            *chainsim.Chain
+	logsChain        *chainsim.Chain // optional divergent chain for GetLogs (simulates lagging BDS replica)
+	numbers          bool
+	mu               sync.Mutex
+	head             uint64
+	age              time.Duration
+	logRanges        [][2]uint64
+	missBlockHashes  map[string]bool
+	missBlockNumbers map[uint64]bool
 }
 
 // startCacheHeadBds serves a cacheHeadBds of chain until the test ends.
@@ -86,7 +90,10 @@ func (s *cacheHeadBds) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNu
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, tag)
 		}
-		if !s.numbers || n > head {
+		s.mu.Lock()
+		missNum := s.missBlockNumbers[n]
+		s.mu.Unlock()
+		if !s.numbers || n > head || missNum {
 			return nil, status.Error(codes.NotFound, "block not ingested")
 		}
 		num = n
@@ -101,8 +108,56 @@ func (s *cacheHeadBds) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNu
 	return &evm.GetBlockResponse{Block: h}, nil
 }
 
-// GetLogs answers an address filter from the chain's canonical logs.
+// GetLogs answers an address filter from the chain's canonical logs, supporting
+// both numbered block ranges and EIP-234 blockHash queries (returning OutOfRange
+// when a requested blockHash is unknown or above the simulated BDS head).
 func (s *cacheHeadBds) GetLogs(_ context.Context, req *evm.GetLogsRequest) (*evm.GetLogsResponse, error) {
+	lc := s.chain
+	if s.logsChain != nil {
+		lc = s.logsChain
+	}
+	if bh := req.GetBlockHash(); len(bh) > 0 {
+		bhHex := "0x" + strings.ToLower(hex.EncodeToString(bh))
+		s.mu.Lock()
+		head := s.head
+		missHash := s.missBlockHashes[bhHex]
+		s.mu.Unlock()
+		if missHash {
+			return nil, status.Errorf(codes.OutOfRange, "blockHash %s forced cache miss", bhHex)
+		}
+		var target *chainsim.Block
+		for n := head; n > 0; n-- {
+			b := lc.CanonAt(n)
+			if b == nil {
+				break
+			}
+			if bytes.Equal(b.Hash.Bytes(), bh) {
+				target = b
+				break
+			}
+		}
+		if target == nil {
+			return nil, status.Errorf(codes.OutOfRange, "blockHash %x not available up to chain tip (%d)", bh, head)
+		}
+		s.mu.Lock()
+		s.logRanges = append(s.logRanges, [2]uint64{target.Number, target.Number})
+		s.mu.Unlock()
+		resp := &evm.GetLogsResponse{}
+		for _, l := range target.Logs() {
+			if len(req.GetAddresses()) > 0 && !slices.ContainsFunc(req.GetAddresses(), func(a []byte) bool { return bytes.Equal(a, l.Address.Bytes()) }) {
+				continue
+			}
+			topics := make([][]byte, len(l.Topics))
+			for i, t := range l.Topics {
+				topics[i] = t.Bytes()
+			}
+			resp.Logs = append(resp.Logs, &evm.Log{
+				Address: l.Address.Bytes(), Topics: topics, BlockNumber: l.BlockNumber, BlockHash: l.BlockHash.Bytes(),
+				TransactionHash: l.TxHash.Bytes(), TransactionIndex: uint32(l.TxIndex), LogIndex: uint32(l.LogIndex),
+			})
+		}
+		return resp, nil
+	}
 	from, to := req.GetFromBlock(), req.GetToBlock()
 	s.mu.Lock()
 	head := s.head
@@ -113,7 +168,7 @@ func (s *cacheHeadBds) GetLogs(_ context.Context, req *evm.GetLogsRequest) (*evm
 	}
 	resp := &evm.GetLogsResponse{}
 	for n := from; n <= to; n++ {
-		for _, l := range s.chain.CanonAt(n).Logs() {
+		for _, l := range lc.CanonAt(n).Logs() {
 			if !slices.ContainsFunc(req.GetAddresses(), func(a []byte) bool { return bytes.Equal(a, l.Address.Bytes()) }) {
 				continue
 			}
