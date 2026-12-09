@@ -401,4 +401,26 @@ func TestMajorHeadMoveThreshold(t *testing.T) {
 		// firing on every single advance.
 		assert.Equal(t, int64(chainIdVerifyMinBlocks), p.majorHeadMoveThreshold())
 	})
+
+	t.Run("SlowConfiguredPollerScalesVerifyWindow", func(t *testing.T) {
+		up := newSuggestGateUpstream(123, "0x7b", nil)
+		up.Config().Evm.StatePollerInterval = common.Duration(180 * time.Second)
+		up.Config().Evm.FinalizedPollerDebounce = common.Duration(5 * time.Minute)
+		p := newGateTestPoller(t, up)
+		feedBlockTime(t, p, up, 2, 1) // 500ms blocks
+
+		// latest: 2 * 180s = 360s -> 720 blocks (instead of 120 blocks from 60s).
+		assert.Equal(t, int64(720), p.majorHeadMoveThresholdFor("latest"))
+		// finalized: 2 * (300s + 180s) = 960s -> 1920 blocks (allowed above 1024 cap).
+		assert.Equal(t, int64(1920), p.majorHeadMoveThresholdFor("finalized"))
+	})
+
+	t.Run("SlowConfiguredPollerStaysBoundedOnUltraFastChain", func(t *testing.T) {
+		up := newSuggestGateUpstream(123, "0x7b", nil)
+		up.Config().Evm.StatePollerInterval = common.Duration(5 * time.Minute)
+		p := newGateTestPoller(t, up)
+		feedBlockTime(t, p, up, 100, 1) // 10ms blocks -> 600s = 60,000 blocks > cap
+
+		assert.Equal(t, int64(chainIdVerifySlowPollerMaxBlocks), p.majorHeadMoveThresholdFor("latest"))
+	})
 }

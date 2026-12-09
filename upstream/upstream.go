@@ -719,9 +719,12 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 		tryForward := func(
 			ctx context.Context,
 			isHedge bool,
+			attempt int,
 		) (resp *common.NormalizedResponse, retErr error) {
 			st := nrq.ExecState()
 			snap := st.Snapshot()
+			upstreamRetries := snap.UpstreamRetries + snap.NetworkRetries
+			upstreamHedges := snap.UpstreamHedges + snap.NetworkHedges
 			attemptStart := time.Now()
 			// Defer the participant record. We capture the named-return
 			// (resp, retErr) at exit so the outcome reflects the actual
@@ -731,7 +734,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					return
 				}
 				outcome := classifyUpstreamOutcome(resp, retErr)
-				reason := deriveSelectionReason(ctx, isHedge, snap.Retries)
+				reason := deriveSelectionReason(ctx, isHedge, upstreamRetries)
 				errCode := ""
 				errDetail := ""
 				if retErr != nil {
@@ -760,8 +763,8 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					Outcome:     outcome,
 					Reason:      reason,
 					IsHedge:     isHedge || isHedgeAttempt,
-					IsRetry:     snap.Retries > 0,
-					AttemptIdx:  snap.Attempts,
+					IsRetry:     upstreamRetries > 0,
+					AttemptIdx:  attempt,
 					ErrorCode:   errCode,
 					ErrorDetail: errDetail,
 					CreditUnits: creditUnits,
@@ -778,7 +781,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					method,
 					string(outcome),
 					boolStr(isHedge || isHedgeAttempt),
-					boolStr(snap.Retries > 0),
+					boolStr(upstreamRetries > 0),
 					finality.String(),
 				).Inc()
 				telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
@@ -844,7 +847,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				u.NetworkLabel(),
 				cfg.Id,
 				method,
-				strconv.Itoa(snap.Attempts),
+				strconv.Itoa(attempt),
 				nrq.CompositeType(),
 				finality.String(),
 				nrq.UserId(),
@@ -1001,9 +1004,9 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					u.NetworkId(),
 					method,
 					time.Since(startTime),
-					snap.Attempts,
-					snap.Retries,
-					snap.Hedges,
+					attempt,
+					upstreamRetries,
+					upstreamHedges,
 				)
 			} else {
 				emptyish := nrs.IsResultEmptyish()

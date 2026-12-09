@@ -611,6 +611,88 @@ func (r *RedisConnector) PublishCounterInt64(ctx context.Context, key string, va
 	return err
 }
 
+var _ HeadMeshConnector = (*RedisConnector)(nil)
+
+// redisAcquireHeadLeaseScript atomically claims or renews a single-pod poller
+// lease: returns 1 when KEYS[1] was absent or already owned by ARGV[1] (and sets
+// PX = ARGV[2] ms), or 0 when another replica holds the lease.
+var redisAcquireHeadLeaseScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if cur == false or cur == ARGV[1] then
+	redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+	return 1
+end
+return 0
+`)
+
+func (r *RedisConnector) WatchSharedHead(ctx context.Context, key string) (<-chan SharedHeadState, func(), error) {
+	if err := r.checkReady(); err != nil {
+		return nil, nil, err
+	}
+	if r.pubsubManager == nil {
+		return nil, nil, fmt.Errorf("pubsub manager not initialized")
+	}
+	return r.pubsubManager.SubscribeHead(key)
+}
+
+func (r *RedisConnector) PublishSharedHead(ctx context.Context, key string, state SharedHeadState, ttl time.Duration) error {
+	ctx, span := common.StartSpan(ctx, "RedisConnector.PublishSharedHead",
+		trace.WithAttributes(attribute.String("key", key)),
+	)
+	defer span.End()
+
+	if err := r.checkReady(); err != nil {
+		common.SetTraceSpanError(span, err)
+		return err
+	}
+	payload, err := common.SonicCfg.Marshal(state)
+	if err != nil {
+		common.SetTraceSpanError(span, err)
+		return err
+	}
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
+	pctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+
+	client := r.client.Load()
+	pipe := client.Pipeline()
+	pipe.Set(pctx, "head:"+key, payload, ttl)
+	pipe.Publish(pctx, "head:"+key, payload)
+	if _, err := pipe.Exec(pctx); err != nil {
+		common.SetTraceSpanError(span, err)
+		r.markConnectionAsLostIfNecessary(err)
+		return err
+	}
+	return nil
+}
+
+func (r *RedisConnector) TryAcquireHeadLease(ctx context.Context, key string, owner string, ttl time.Duration) (bool, error) {
+	ctx, span := common.StartSpan(ctx, "RedisConnector.TryAcquireHeadLease",
+		trace.WithAttributes(attribute.String("key", key)),
+	)
+	defer span.End()
+
+	if err := r.checkReady(); err != nil {
+		common.SetTraceSpanError(span, err)
+		return false, err
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	lctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+
+	res, err := redisAcquireHeadLeaseScript.Run(lctx, r.client.Load(), []string{"headlease:" + key}, owner, ttl.Milliseconds()).Int64()
+	if err != nil {
+		common.SetTraceSpanError(span, err)
+		r.markConnectionAsLostIfNecessary(err)
+		return false, err
+	}
+	return res == 1, nil
+}
+
 var _ DistributedLock = &redisLock{}
 
 // redisUnlockScript deletes the lock only while it still holds this holder's

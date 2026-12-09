@@ -270,6 +270,7 @@ func TestCovDefaults_UpstreamApplyDefaults_ExplicitWins(t *testing.T) {
 			NodeType:                               EvmNodeTypeArchive,
 			StatePollerInterval:                    covDefaultsDur(5 * time.Second),
 			StatePollerDebounce:                    covDefaultsDur(time.Second),
+			FinalizedPollerDebounce:                covDefaultsDur(5 * time.Minute),
 			MaxAvailableRecentBlocks:               ba,
 			GetLogsAutoSplittingRangeThreshold:     1000,
 			TraceFilterAutoSplittingRangeThreshold: 200,
@@ -299,6 +300,7 @@ func TestCovDefaults_UpstreamApplyDefaults_ExplicitWins(t *testing.T) {
 		assert.NotSame(t, defaults.Svm, u.Svm)
 		assert.Equal(t, int64(1), u.Evm.ChainId)
 		assert.Equal(t, EvmNodeTypeArchive, u.Evm.NodeType)
+		assert.Equal(t, covDefaultsDur(5*time.Minute), u.Evm.FinalizedPollerDebounce)
 		assert.Equal(t, int64(500), u.Evm.MaxAvailableRecentBlocks)
 		require.NotNil(t, u.Evm.BlockAvailability, "legacy window maps onto blockAvailability")
 		assert.Equal(t, int64(500), *u.Evm.BlockAvailability.Lower.LatestBlockMinus)
@@ -327,6 +329,7 @@ func TestCovDefaults_UpstreamApplyDefaults_ExplicitWins(t *testing.T) {
 		assert.Equal(t, int64(10), u.Evm.ChainId)
 		assert.Equal(t, covDefaultsDur(5*time.Second), u.Evm.StatePollerInterval)
 		assert.Equal(t, covDefaultsDur(time.Second), u.Evm.StatePollerDebounce)
+		assert.Equal(t, covDefaultsDur(5*time.Minute), u.Evm.FinalizedPollerDebounce)
 		assert.Equal(t, int64(500), u.Evm.MaxAvailableRecentBlocks)
 		assert.Equal(t, int64(1000), u.Evm.GetLogsAutoSplittingRangeThreshold)
 		assert.Equal(t, int64(200), u.Evm.TraceFilterAutoSplittingRangeThreshold)
@@ -363,17 +366,19 @@ func TestCovDefaults_EvmUpstreamSetDefaults(t *testing.T) {
 
 	lbm := int64(3)
 	defaults := &EvmUpstreamConfig{
-		StatePollerDebounce: covDefaultsDur(2 * time.Second),
-		NodeType:            EvmNodeTypeFull,
-		BlockAvailability:   &EvmBlockAvailabilityConfig{Lower: &EvmAvailabilityBoundConfig{LatestBlockMinus: &lbm}},
-		SkipWhenSyncing:     util.BoolPtr(true),
-		SkipSyncingCheck:    util.BoolPtr(true),
-		PinLatestTag:        util.BoolPtr(true),
-		Multicall3:          &EvmMulticall3Config{MaxCalls: 5},
+		StatePollerDebounce:     covDefaultsDur(2 * time.Second),
+		FinalizedPollerDebounce: covDefaultsDur(3 * time.Minute),
+		NodeType:                EvmNodeTypeFull,
+		BlockAvailability:       &EvmBlockAvailabilityConfig{Lower: &EvmAvailabilityBoundConfig{LatestBlockMinus: &lbm}},
+		SkipWhenSyncing:         util.BoolPtr(true),
+		SkipSyncingCheck:        util.BoolPtr(true),
+		PinLatestTag:            util.BoolPtr(true),
+		Multicall3:              &EvmMulticall3Config{MaxCalls: 5},
 	}
 	e := &EvmUpstreamConfig{}
 	require.NoError(t, e.SetDefaults(defaults))
 	assert.Equal(t, covDefaultsDur(2*time.Second), e.StatePollerDebounce)
+	assert.Equal(t, covDefaultsDur(3*time.Minute), e.FinalizedPollerDebounce)
 	assert.Equal(t, EvmNodeTypeFull, e.NodeType)
 	assert.Equal(t, int64(3), *e.BlockAvailability.Lower.LatestBlockMinus, "inherited window beats the full-node 128")
 	assert.Zero(t, e.MaxAvailableRecentBlocks)
