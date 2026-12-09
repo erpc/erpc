@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -287,8 +286,16 @@ func (e *networkExecutor) runRetryHedge(
 	consensusSlot bool,
 	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
-	hedgeWrapped := func(ctx context.Context) (*common.NormalizedResponse, error) {
-		return e.runHedge(ctx, req, inner, consensusSlot, pace)
+	skipOnRetry := e.cfg != nil && e.cfg.Hedge != nil && e.cfg.Hedge.SkipOnRetry
+	maxAttempts := 1
+	if e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.MaxAttempts > 0 {
+		maxAttempts = e.cfg.Retry.MaxAttempts
+	}
+	hedgeWrapped := func(ctx context.Context, attempt int) (*common.NormalizedResponse, error) {
+		if attempt > 0 && skipOnRetry {
+			return inner(ctx, req)
+		}
+		return e.runHedge(ctx, req, inner, consensusSlot, pace, attempt, attempt+1 < maxAttempts)
 	}
 	return e.runRetry(ctx, req, hedgeWrapped, pace)
 }
@@ -296,7 +303,7 @@ func (e *networkExecutor) runRetryHedge(
 func (e *networkExecutor) runRetry(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	hedged func(ctx context.Context) (*common.NormalizedResponse, error),
+	hedged func(ctx context.Context, attempt int) (*common.NormalizedResponse, error),
 	pace *common.SlotPace,
 ) (*common.NormalizedResponse, error) {
 	maxAttempts := 1
@@ -335,7 +342,7 @@ func (e *networkExecutor) runRetry(
 			st.NetworkAttempts.Add(1)
 		}
 
-		resp, err := hedged(ctx)
+		resp, err := hedged(ctx, attempt)
 
 		// If the lifecycle context fired during the attempt, surface the
 		// ctx cause directly instead of wrapping as retry-exhausted.
@@ -365,12 +372,13 @@ func (e *networkExecutor) runRetry(
 				if common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) && firstInformativeErr != nil {
 					surfaceErr = firstInformativeErr
 				}
-				// eth_sendRawTransaction's execution-reverted is the
-				// REAL answer (broadcasted but reverted) — operators
-				// want the original error, not a retry-exhausted wrapper.
+				// eth_sendRawTransaction's execution-reverted and a corroborated
+				// client-side exception are the REAL answers — surface the
+				// original error instead of wrapping it as retry-exhausted.
 				method, _ := req.Method()
-				if strings.EqualFold(method, "eth_sendRawTransaction") &&
-					common.HasErrorCode(surfaceErr, common.ErrCodeEndpointExecutionException) {
+				if (strings.EqualFold(method, "eth_sendRawTransaction") &&
+					common.HasErrorCode(surfaceErr, common.ErrCodeEndpointExecutionException)) ||
+					isCorroboratedClientError(req, surfaceErr) {
 					return nil, surfaceErr
 				}
 				return nil, common.NewErrFailsafeRetryExceeded(common.ScopeNetwork, surfaceErr, &startTime)
@@ -488,6 +496,15 @@ func blockSkipsAllFinal(err error) bool {
 	return len(causes) > 0
 }
 
+// isCorroboratedClientError reports whether err is a non-compat client-side
+// exception that at least two distinct upstreams have already returned for req.
+func isCorroboratedClientError(req *common.NormalizedRequest, err error) bool {
+	return err != nil &&
+		common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) &&
+		!common.IsExplicitlyRetryableTowardNetwork(err) &&
+		req != nil && req.HasCorroboratedClientError()
+}
+
 // shouldRetryWithReason returns the reason for retrying, or "" if no
 // retry should fire. The reason becomes the `reason` label of the
 // retry metric so operators can see which retry-path is busy.
@@ -508,6 +525,9 @@ func (e *networkExecutor) shouldRetryWithReason(req *common.NormalizedRequest, r
 		// Every upstream already gave a final answer (e.g. each rejected a
 		// transaction): another round would select no upstream, only wait.
 		if req != nil && req.AllUpstreamsFailedPermanently() {
+			return ""
+		}
+		if isCorroboratedClientError(req, err) {
 			return ""
 		}
 		if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
@@ -700,6 +720,8 @@ func (e *networkExecutor) runHedge(
 	inner func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error),
 	consensusSlot bool,
 	pace *common.SlotPace,
+	attempt int,
+	hasMoreRetries bool,
 ) (*common.NormalizedResponse, error) {
 	if e.cfg == nil || e.cfg.Hedge == nil || e.cfg.Hedge.MaxCount <= 0 {
 		return inner(ctx, req)
@@ -727,10 +749,11 @@ func (e *networkExecutor) runHedge(
 	delayFn := func(int) time.Duration {
 		return delay
 	}
-	var fireCount atomic.Int32
+	skipTags := e.cfg.Hedge.SkipTags
 	wrapInner := func(hctx context.Context) (*common.NormalizedResponse, error) {
-		idx := fireCount.Add(1)
-		_ = idx // hedge tag could be carried via a typed context value
+		if failsafe.HedgeAttemptIndex(hctx) > 0 && len(skipTags) > 0 {
+			hctx = common.WithHedgeSkipTags(hctx, skipTags)
+		}
 		return inner(hctx, req)
 	}
 	// A consensus slot casts one vote. The race returned its kept or last
@@ -741,16 +764,19 @@ func (e *networkExecutor) runHedge(
 	// votes (consensus.SlotVoteRank): the earliest on a tie, the race's
 	// answer over an equal one.
 	var (
-		vote     *common.NormalizedResponse
-		voteErr  error
-		voteRank int
-		voted    bool
+		vote        *common.NormalizedResponse
+		voteErr     error
+		voteRank    int
+		voted       bool
+		lastRealErr error
 	)
 	keep := func(r *common.NormalizedResponse, err error) bool {
 		if consensusSlot {
 			if rank := consensus.SlotVoteRank(ctx, r, err); !voted || rank > voteRank {
 				vote, voteErr, voteRank, voted = r, err, rank, true
 			}
+		} else if err != nil && !common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) {
+			lastRealErr = err
 		}
 		kept := false
 		defer func() {
@@ -783,9 +809,10 @@ func (e *networkExecutor) runHedge(
 			}
 		}
 		if err != nil {
-			// No sibling can select an upstream any more: end the race now
-			// instead of waiting for the remaining hedge timers.
-			if req != nil && req.AllUpstreamsFailedPermanently() {
+			// No sibling can select an upstream any more, or two distinct
+			// upstreams already corroborated a client-side exception: end the
+			// race now instead of waiting for remaining hedge timers.
+			if (req != nil && req.AllUpstreamsFailedPermanently()) || isCorroboratedClientError(req, err) {
 				kept = true
 				return true
 			}
@@ -845,6 +872,49 @@ func (e *networkExecutor) runHedge(
 		},
 		OnIdle: pace.IdleUntil,
 	}
+	if !consensusSlot {
+		stopOnFastFailure := e.cfg.Hedge.StopOnFastFailure
+		hooks.StopWhenIdle = func(r any, err error) bool {
+			// When a single upstream returns a generic client-side exception and
+			// an outer retry will probe a second upstream, hand off immediately
+			// instead of sleeping for the hedge timer.
+			if err != nil &&
+				common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) &&
+				!common.IsExplicitlyRetryableTowardNetwork(err) &&
+				hasMoreRetries && e.shouldRetryWithReason(req, nil, err, attempt) != "" {
+				return true
+			}
+			if !stopOnFastFailure {
+				return false
+			}
+			// Gate idle exit strictly on explicit completed-sweep outcomes so an
+			// early mid-sweep error cannot skip a scheduled recovery hedge.
+			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
+				// A non-nil response reaching StopWhenIdle was declined by keep()
+				// (e.g. an inconclusive null-tx-lookup where another upstream
+				// transiently errored). Keep the scheduled recovery hedge unless
+				// every upstream answered empty or an outer retry is guaranteed
+				// to take over.
+				if !req.EveryUpstreamAnsweredEmpty() &&
+					(!hasMoreRetries || e.shouldRetryWithReason(req, nr, nil, attempt) == "") {
+					return false
+				}
+				return true
+			}
+			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
+				// For retryable exhausted sweeps (e.g. a fast transient 503), only
+				// skip the scheduled recovery hedge when an outer retry attempt is
+				// guaranteed to take over; non-retryable exhausted sweeps can exit
+				// immediately.
+				if common.IsRetryableTowardNetwork(err) &&
+					(!hasMoreRetries || e.shouldRetryWithReason(req, nil, err, attempt) == "") {
+					return false
+				}
+				return true
+			}
+			return false
+		}
+	}
 	resp, err := failsafe.RunHedged[*common.NormalizedResponse](
 		ctx, e.cfg.Hedge.MaxCount, delayFn, wrapInner, keep, release, hooks,
 	)
@@ -853,6 +923,9 @@ func (e *networkExecutor) runHedge(
 			resp.Release()
 		}
 		return vote, voteErr
+	}
+	if !consensusSlot && resp == nil && common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect) && lastRealErr != nil {
+		return nil, lastRealErr
 	}
 	return resp, err
 }

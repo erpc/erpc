@@ -47,6 +47,25 @@ func TestExtract_TransactionSimFailed_IsNotRetryableAcrossUpstreams(t *testing.T
 	if common.IsRetryableTowardNetwork(err) {
 		t.Fatal("Transaction simulation failure must be non-retryable to guard against double-spend")
 	}
+	if common.IsRetryableTowardsUpstream(err) {
+		t.Fatal("Transaction simulation failure must also be non-retryable on the same upstream")
+	}
+}
+
+func TestExtract_InvalidParamsRead_IsNotRetryableAtNetworkOrUpstream(t *testing.T) {
+	t.Parallel()
+	// Verify a real SVM-normalized read error (-32602 InvalidParams) stops both
+	// network failover and same-upstream retries.
+	err := extract(t, -32602, "Invalid param: WrongSize", 200)
+	if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+		t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+	}
+	if common.IsRetryableTowardNetwork(err) {
+		t.Fatal("SVM -32602 invalid params must be non-retryable toward network")
+	}
+	if common.IsRetryableTowardsUpstream(err) {
+		t.Fatal("SVM -32602 invalid params must also be non-retryable toward the same upstream")
+	}
 }
 
 func TestExtract_RateLimitInMessage_BecomesCapacityExceeded(t *testing.T) {

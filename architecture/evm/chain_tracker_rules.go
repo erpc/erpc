@@ -123,12 +123,34 @@ func (t *ChainTracker) extends() bool {
 	return t.served && t.canFetch()
 }
 
+// unservedWalkCap is the maximum number of missing ancestor blocks an unserved
+// HTTP-only tracker (no open subscription tap and no history-reading integrity
+// check) walks backwards to link a vote onto the pins. A single-block skip on
+// an active multi-vendor block clock links in one fetch so one voter can
+// advance the view without waiting for a quorum re-anchor; wider gaps from
+// periodic polls (5s-300s) re-anchor directly via replaceOlder on quorum with
+// zero ancestor fetches.
+const (
+	unservedWalkCap          = 1
+	unservedCacheHeadWalkCap = 8
+)
+
+// followsCacheHead reports whether the network's served tip anchors reads to a
+// cache head (evm.servedTip.followCacheHead), which requires pinning a few
+// blocks behind the view head even on single-vendor or unserved lanes.
+func (t *ChainTracker) followsCacheHead() bool {
+	if t.network == nil {
+		return false
+	}
+	cfg := t.network.Config()
+	return cfg != nil && cfg.Evm != nil && cfg.Evm.ServedTip != nil && cfg.Evm.ServedTip.FollowCacheHead
+}
+
 // walks reports whether the tracker walks a vote's tree down to the pins:
 // it extends, or its lane has demand (clockDemand). A tracker no history
-// serves walks too while its view is read: a vote that skipped a block
-// the tracker never fetched links by one fetch, where a root at once held
-// the view below it until a voter majority re-anchored the pins. It never
-// fills.
+// serves walks at most unservedWalkCap blocks while its view is read: a vote
+// that skipped one block links by one fetch, whereas wider poll gaps become a
+// root at once (replaceOlder) and re-anchor on quorum. It never fills.
 func (t *ChainTracker) walks() bool {
 	if t.extends() {
 		return true
@@ -222,7 +244,27 @@ func (t *ChainTracker) walkFrom(nd *node, sender string) {
 	if e == nil || e.atBase || e.capped || e.walked || r == t.pinRoot() {
 		return
 	}
-	e.walk, e.walked, e.sender = t.window, true, sender
+	budget := t.window
+	if !t.extends() {
+		capBlocks := uint64(unservedWalkCap)
+		if t.followsCacheHead() {
+			capBlocks = min(uint64(t.window), unservedCacheHeadWalkCap)
+		} else if t.vendorTable().Distinct == 1 {
+			// On a single-vendor unserved lane without followCacheHead, one
+			// voter already forms quorum, so replaceOlder re-anchors the pin at
+			// once without ancestor fetches.
+			return
+		}
+		// On an unserved lane, only bridge short skips above the pinned head;
+		// wider poll gaps and behind-head votes re-anchor on quorum without
+		// firing multi-block eth_getBlockByNumber walks.
+		pinHead := t.head()
+		if pinHead == nil || nd.h.number <= pinHead.number || nd.h.number-pinHead.number > capBlocks+1 {
+			return
+		}
+		budget = int(capBlocks)
+	}
+	e.walk, e.walked, e.sender = budget, true, sender
 }
 
 // endWalks ends each walk whose tree came to hold the pins, so the votes

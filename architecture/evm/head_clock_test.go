@@ -11,6 +11,7 @@ import (
 
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
+	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -649,6 +650,9 @@ func newEdgeNet(t *testing.T) *edgeNet {
 	u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(30 * time.Second)}
 	n.ups = []common.Upstream{u}
 	n.c = newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
+	// Open a tap so the tracker extends history and walks the 4-block gap
+	// 5 -> 10 (unserved HTTP-only lanes re-anchor multi-block gaps directly).
+	t.Cleanup(n.c.Want(indexer.ReadOpts{}))
 	t.Cleanup(func() {
 		select {
 		case <-n.answer:

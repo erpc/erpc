@@ -49,6 +49,13 @@ const (
 	// whose measured block time is longer than the window itself.
 	chainIdVerifyMinBlocks = 2
 
+	// chainIdVerifySlowPollerMaxBlocks caps the scaled threshold when an
+	// upstream explicitly configures a slow poll cadence (2*period > 60s, such
+	// as 60s-300s fallback/testnet pollers or 5m finalizedPollerDebounce) so
+	// fast chains advance cleanly without triggering eth_chainId on every poll
+	// while cross-wired endpoints stay caught.
+	chainIdVerifySlowPollerMaxBlocks = 50_000
+
 	// chainIdCordonMatches is how many matching eth_chainId checks in a row,
 	// ChainIdCordonRecheck apart, lift a chain-identity cordon: one match
 	// can be a load balancer's right backend among wrong ones.
@@ -172,6 +179,15 @@ type EvmStatePoller struct {
 
 	sharedStateRegistry data.SharedStateRegistry
 
+	// Regional Redis Head Mesh (opt-in via sharedState.headMesh.enabled).
+	sharedHead        data.SharedHeadVariable
+	headMeshCfg       *common.HeadMeshConfig
+	headMeshMu        sync.RWMutex
+	sharedHeadHeader  SourceHeader
+	sharedHeadAt      time.Time
+	sharedHeadRecvAt  time.Time
+	headMeshStartedAt time.Time
+
 	stateMu sync.RWMutex
 
 	// Track if updates are in progress to avoid goroutine pile-up
@@ -253,6 +269,7 @@ func NewEvmStatePoller(
 	if tracker != nil {
 		tracker.SetFetchCadence(up, e.BackedOffCadence)
 	}
+	e.initHeadMesh(sharedState)
 
 	return e
 }
@@ -308,6 +325,9 @@ func (e *EvmStatePoller) startLoop(interval time.Duration) bool {
 // none starts after.
 func (e *EvmStatePoller) Wait() {
 	if e != nil {
+		if e.sharedHead != nil {
+			e.sharedHead.Close()
+		}
 		e.bg.Wait()
 	}
 }
@@ -759,6 +779,9 @@ wait:
 			return a
 		}
 		if f == nil {
+			if a.Outcome == common.AskSharedFresh && need == common.HeadNeedHash {
+				a.Header = e.latestSharedHeader()
+			}
 			break
 		}
 		if w == nil {
@@ -904,8 +927,12 @@ func (e *EvmStatePoller) ReadLatest(sent time.Time) func(block []byte, full bool
 		if err == nil {
 			sh = SourceHeader{ch}
 		}
-		if !e.observe(bound, sh, err, kind, sent, time.Now()) {
+		recv := time.Now()
+		if !e.observe(bound, sh, err, kind, sent, recv) {
 			return nil
+		}
+		if !full {
+			e.publishSharedHead(sh, sent, recv)
 		}
 		if e.tracker != nil && e.latestBlockShared.GetValue() >= int64(ch.number) {
 			e.tracker.SetLatestBlockNumber(e.upstream, int64(ch.number), int64(ts))
@@ -983,7 +1010,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	case reason == common.AskPoll && e.pushMeets(need, pace, after):
 		outcome, at, inHand = common.AskPushed, time.Unix(0, e.pushedAt.Load()), true
 	case e.askable():
-		f, outcome, at, inHand = e.askFetch(trace.SpanContextFromContext(ctx), need, pace, after)
+		f, outcome, at, inHand = e.askFetch(ctx, trace.SpanContextFromContext(ctx), need, pace, after, reason)
 	}
 	// An idle wait is a backoff to every caller; only the metric tells
 	// it apart.
@@ -1048,7 +1075,7 @@ func withinPace(at, after, now time.Time, d time.Duration) bool {
 	return at.After(after) && now.Sub(at) < d
 }
 
-func (e *EvmStatePoller) askFetch(parent trace.SpanContext, need common.HeadNeed, pace time.Duration, after time.Time) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand bool) {
+func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand bool) {
 	if e.givenUp(&e.latestGiveUp) {
 		// The give-up after latest was refused as unsupported backs off
 		// until its re-check.
@@ -1060,6 +1087,9 @@ func (e *EvmStatePoller) askFetch(parent trace.SpanContext, need common.HeadNeed
 		if at := e.latestBlockShared.ReportAt(); withinPace(at, after, now, pace) {
 			return nil, common.AskSharedFresh, at, true
 		}
+	}
+	if at, ok := e.tryHeadMeshAnswer(ctx, need, pace, after, reason); ok {
+		return nil, common.AskSharedFresh, at, true
 	}
 	f, outcome, at, inHand, start := e.headAsk.meet(need, pace, after, now, cadence, e.headBenched(), parent)
 	if start {
@@ -1251,6 +1281,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		if !e.observe(bound, b.header, b.malformed, kind, f.sent, f.recv) {
 			return nil, 0, nil
 		}
+		e.publishSharedHead(b.header, f.sent, f.recv)
 		header = b.header
 		counter := e.latestBlockShared.GetValue()
 		if counter >= b.number {
@@ -1271,6 +1302,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	}
 	if b.malformed == nil {
 		header = b.header
+		e.publishSharedHead(b.header, f.sent, f.recv)
 	}
 
 	// Directly update tracker with the correct timestamp for this locally-fetched block
@@ -1389,19 +1421,26 @@ func nodeFailedPoll(err error) bool {
 }
 
 // RefreshFinalized polls the finalized block when the stored one was
-// reported more than maxAge ago (0: the poll cadence), or joins the poll
-// in flight, and waits for it until ctx ends (spec §6.4 Finality),
-// however long past the shared state's foreground budget it takes. The
-// poll itself runs on the app's context, so a waiter that leaves ends no
-// other waiter's poll. fetched is false when the stored one is fresh, a
-// refresh ended within maxAge, or the upstream has no finalized poll to
-// refresh: its finalized tag is given up (spec §6.8).
+// reported more than the effective maxAge ago, or joins the poll in flight,
+// and waits for it until ctx ends (spec §6.4 Finality), however long past the
+// shared state's foreground budget it takes. For nonpositive maxAge, the base
+// maxAge is the upstream's pollCadence(); for positive maxAge (e.g. a finality
+// step round), the caller's maxAge is used directly. In both cases the floor
+// is max(maxAge, finalizedPollerDebounce) (depth-derived debounce and head
+// backoff apply only to periodic polls). The poll itself runs on the app's
+// context, so a waiter that leaves ends no other waiter's poll. fetched is
+// false when the stored one is fresh, a refresh ended within maxAge, or the
+// upstream has no finalized poll to refresh: its finalized tag is given up
+// (spec §6.8).
 func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
 	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.givenUp(&e.finalizedGiveUp) {
 		return false
 	}
 	if maxAge <= 0 {
 		maxAge = e.pollCadence()
+	}
+	if d := e.finalizedPollerDebounce(); d > maxAge {
+		maxAge = d
 	}
 	if !e.finalizedBlockShared.IsStale(maxAge) {
 		return false
@@ -1534,6 +1573,10 @@ const (
 	// it says nothing of the node's head above it, so it bounds no hold of
 	// a later block (§6.8 hold bounds).
 	HeaderHeld
+	// HeaderShared: a latest header fetched by a peer replica and broadcast
+	// over the Regional Redis Head Mesh. Votes as a poll does without marking
+	// the lane as a push stream.
+	HeaderShared
 )
 
 // pushed: no fetch of the voter brought the header, so to the block clock
@@ -1555,6 +1598,8 @@ func (k HeaderKind) label() string {
 		return "read"
 	case HeaderHeld:
 		return "held"
+	case HeaderShared:
+		return "mesh"
 	}
 	return "unknown"
 }
@@ -1590,6 +1635,9 @@ type PollIntake interface {
 // observe hands one of the poller's fetch results to intake: its request
 // was sent at sent and its answer received at recv.
 func (e *EvmStatePoller) observe(src *pollSource, h SourceHeader, malformed error, kind HeaderKind, sent, recv time.Time) bool {
+	if src == nil || src.intake == nil {
+		return false
+	}
 	return src.intake.Observe(Observation{Upstream: e.upstream.Id(), Header: h, Malformed: malformed, Kind: kind, SentAt: sent, RecvAt: recv})
 }
 
@@ -1607,6 +1655,13 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	a.mu.Unlock()
 	if late {
 		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
+	} else if e.sharedHead != nil {
+		e.headMeshMu.RLock()
+		msh, msent, mrecv := e.sharedHeadHeader, e.sharedHeadAt, e.sharedHeadRecvAt
+		e.headMeshMu.RUnlock()
+		if msh.h != nil {
+			e.observe(src, msh, nil, HeaderShared, msent, mrecv)
+		}
 	}
 }
 
@@ -1816,16 +1871,53 @@ func (e *EvmStatePoller) chainIdCordonChanged() {
 // start) it falls back to that constant, so nothing changes until there is a
 // measurement to act on.
 func (e *EvmStatePoller) majorHeadMoveThreshold() int64 {
+	return e.majorHeadMoveThresholdFor("latest")
+}
+
+// configuredVerifyWindow returns the expected head-advance window for tag:
+// at least chainIdVerifyChainProgress (60s, i.e. 2x the default 30s poller),
+// scaled to 2x the upstream's configured poll period when explicitly slower
+// (and including finalizedPollerDebounce for finalized polls) so slow pollers
+// do not trigger eth_chainId on every healthy tick.
+func (e *EvmStatePoller) configuredVerifyWindow(tag string) time.Duration {
+	window := chainIdVerifyChainProgress
+	cfg := e.upstream.Config()
+	if cfg == nil || cfg.Evm == nil {
+		return window
+	}
+	period := max(cfg.Evm.StatePollerInterval.Duration(), cfg.Evm.StatePollerDebounce.Duration())
+	if tag == "finalized" {
+		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
+			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
+				period = max(period, effective+interval)
+			} else {
+				period = max(period, effective)
+			}
+		}
+	}
+	if scaled := 2 * period; scaled > window {
+		window = scaled
+	}
+	return window
+}
+
+func (e *EvmStatePoller) majorHeadMoveThresholdFor(tag string) int64 {
 	blockTime := e.tracker.GetNetworkBlockTime(e.upstream.NetworkId())
 	if blockTime <= 0 {
 		return common.DefaultToleratedBlockHeadRollback
 	}
-	blocks := int64(chainIdVerifyChainProgress / blockTime)
+	window := e.configuredVerifyWindow(tag)
+	blocks := int64(window / blockTime)
 	if blocks < chainIdVerifyMinBlocks {
 		return chainIdVerifyMinBlocks
 	}
-	if blocks > common.DefaultToleratedBlockHeadRollback {
-		return common.DefaultToleratedBlockHeadRollback
+	capBlocks := int64(common.DefaultToleratedBlockHeadRollback)
+	if window > chainIdVerifyChainProgress {
+		capBlocks = chainIdVerifySlowPollerMaxBlocks
+	}
+	if blocks > capBlocks {
+		return capBlocks
 	}
 	return blocks
 }
@@ -1837,7 +1929,7 @@ func (e *EvmStatePoller) verifyChainIdOnMajorHeadMove(ctx context.Context, tag s
 	if e.ChainIdCordoned() {
 		return false
 	}
-	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThreshold() {
+	if current <= 0 || absInt64(polled-current) <= e.majorHeadMoveThresholdFor(tag) {
 		return true
 	}
 	mismatch, err := e.checkChainId(ctx)
@@ -2008,6 +2100,18 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, e.finalizedDebounce(), e.fetchFinalized)
 }
 
+// finalizedPollerDebounce returns the upstream's configured minimum spacing
+// between finalized block polls, or 0 when unset.
+func (e *EvmStatePoller) finalizedPollerDebounce() time.Duration {
+	if e.upstream == nil {
+		return 0
+	}
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
+		return cfg.Evm.FinalizedPollerDebounce.Duration()
+	}
+	return 0
+}
+
 // finalizedDebounce is the finalized poll's debounce (spec §6.8, #1265):
 // while a benched upstream's polls bring no new head, at least the head's
 // backoff, since its finalized block does not move either.
@@ -2015,7 +2119,7 @@ func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	e.stateMu.RLock()
 	cfg := e.cfg
 	e.stateMu.RUnlock()
-	d := e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg))
+	d := max(e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg)), e.finalizedPollerDebounce())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0
@@ -2128,7 +2232,7 @@ func (e *EvmStatePoller) SuggestFinalizedBlock(blockNumber int64, at time.Time) 
 		// cross-wired endpoint reporting another chain's height must not enter the
 		// shared finalized counter. Already off the hot path here (own goroutine),
 		// so the live eth_chainId call is safe to make.
-		if blockNumber-currentValue > e.majorHeadMoveThreshold() &&
+		if blockNumber-currentValue > e.majorHeadMoveThresholdFor("finalized") &&
 			!e.verifyChainIdOnMajorHeadMove(ctx, "finalized", currentValue, blockNumber) {
 			e.logger.Warn().
 				Int64("blockNumber", blockNumber).

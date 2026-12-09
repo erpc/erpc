@@ -1113,6 +1113,14 @@ var (
 		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, pushed).",
 	}, []string{"project", "network", "reason", "outcome"})
 
+	// MetricHeadMeshEventsTotal tracks Regional Redis Head Mesh broadcasts,
+	// follower ingestions, follower poll skips, and automatic fallbacks.
+	MetricHeadMeshEventsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "head_mesh_events_total",
+		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
+	}, []string{"project", "network", "event"})
+
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
 	// served Finalized that fewer voters attested than the quorum asks of
 	// the lane's voters (spec §6.4): the others' finalized tags are given

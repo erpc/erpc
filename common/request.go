@@ -55,6 +55,51 @@ func IsConsensusSlot(ctx context.Context) bool {
 	return v
 }
 
+type hedgeSkipTagsContextKey struct{}
+
+// WithHedgeSkipTags attaches upstream tag patterns that a speculative hedge
+// attempt (idx > 0) must skip when selecting an upstream. Primary and failover
+// attempts do not carry this context value.
+func WithHedgeSkipTags(ctx context.Context, tags []string) context.Context {
+	if len(tags) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, hedgeSkipTagsContextKey{}, tags)
+}
+
+// HedgeSkipTagsOf returns the tag patterns to exclude on a speculative hedge
+// attempt, or nil for primary / failover attempts.
+func HedgeSkipTagsOf(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	tags, _ := ctx.Value(hedgeSkipTagsContextKey{}).([]string)
+	return tags
+}
+
+// UpstreamMatchesAnyTag reports whether u carries any tag matching any pattern
+// in patterns (exact match first, then glob via WildcardMatch).
+func UpstreamMatchesAnyTag(u Upstream, patterns []string) bool {
+	if u == nil || len(patterns) == 0 {
+		return false
+	}
+	cfg := u.Config()
+	if cfg == nil || len(cfg.Tags) == 0 {
+		return false
+	}
+	for _, pat := range patterns {
+		for _, t := range cfg.Tags {
+			if t == pat {
+				return true
+			}
+			if m, err := WildcardMatch(pat, t); err == nil && m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // slotPaceContextKey carries the *SlotPace of one consensus participant slot.
 type slotPaceContextKey struct{}
 
@@ -310,9 +355,10 @@ const (
 )
 
 // NewProbeRequest is a request an upstream's own state poller or chainId
-// probe sends: UpstreamPoliciesTimeoutOnly.
+// probe sends: UpstreamPoliciesTimeoutOnly and AgentNameProbe.
 func NewProbeRequest(body []byte) *NormalizedRequest {
 	r := NewNormalizedRequest(body)
+	r.SetAgentName(AgentNameProbe)
 	r.SetDirectives(&RequestDirectives{UpstreamPolicies: UpstreamPoliciesTimeoutOnly})
 	return r
 }
@@ -1765,6 +1811,16 @@ func (r *NormalizedRequest) simplifyAgentName(userAgent string) string {
 }
 
 func (r *NormalizedRequest) NextUpstream() (Upstream, error) {
+	return r.NextUpstreamWhere(nil)
+}
+
+// NextUpstreamWhere selects and reserves the next available upstream for which
+// allow returns true (or any upstream when allow is nil). When allow is nil,
+// UpstreamIdx advances in normal round-robin order. When allow is non-nil (for
+// example, a speculative hedge leg filtering out skipTags), selection scans
+// from UpstreamIdx without advancing the shared cursor so primary/failover
+// sweeps do not skip over filtered upstreams.
+func (r *NormalizedRequest) NextUpstreamWhere(allow func(Upstream) bool) (Upstream, error) {
 	if r == nil {
 		return nil, fmt.Errorf("unexpected uninitialized request")
 	}
@@ -1782,15 +1838,29 @@ func (r *NormalizedRequest) NextUpstream() (Upstream, error) {
 
 	upstreamCount := len(r.upstreamList)
 
-	// Simple round-robin selection. The outer loop in networks.go is capped to prevent
-	// infinite loops. Retryable errors are removed from ConsumedUpstreams by
-	// MarkUpstreamCompleted, allowing re-selection on subsequent iterations.
-	for range upstreamCount {
-		idx := r.UpstreamIdx % uint32(upstreamCount)
-		r.UpstreamIdx++ // Guaranteed increment for next caller
+	if allow == nil {
+		// Simple round-robin selection. The outer loop in networks.go is capped to prevent
+		// infinite loops. Retryable errors are removed from ConsumedUpstreams by
+		// MarkUpstreamCompleted, allowing re-selection on subsequent iterations.
+		for range upstreamCount {
+			idx := r.UpstreamIdx % uint32(upstreamCount)
+			r.UpstreamIdx++ // Guaranteed increment for next caller
 
-		if upstream := r.upstreamList[idx]; r.reserveLocked(upstream) {
-			return upstream, nil
+			if upstream := r.upstreamList[idx]; r.reserveLocked(upstream) {
+				return upstream, nil
+			}
+		}
+	} else {
+		start := r.UpstreamIdx
+		for off := 0; off < upstreamCount; off++ {
+			idx := (start + uint32(off)) % uint32(upstreamCount)
+			upstream := r.upstreamList[idx]
+			if !allow(upstream) {
+				continue
+			}
+			if r.reserveLocked(upstream) {
+				return upstream, nil
+			}
 		}
 	}
 
@@ -1882,9 +1952,11 @@ func (r *NormalizedRequest) matchesUseUpstreamLocked(upstream Upstream) bool {
 
 // failedPermanentlyLocked reports whether upstream already gave this request
 // an answer no retry changes: an error not retryable toward it (method
-// ignored, execution exception, etc.), or a permanent missing-data verdict
-// (a skipped slot, a history page that ends at its floor). Missing data is
-// retryable toward other upstreams, but asking the same upstream again in a
+// ignored, execution exception, etc.), a client-side exception (asking the
+// same upstream again repeats the same rejection; only a different upstream
+// can resolve a cross-client dialect difference), or a permanent missing-data
+// verdict (a skipped slot, a history page that ends at its floor). Missing data
+// is retryable toward other upstreams, but asking the same upstream again in a
 // hedge leg or a retry repeats the same verdict. Other retryable errors,
 // not-yet-available data included, leave it selectable.
 func (r *NormalizedRequest) failedPermanentlyLocked(upstream Upstream) bool {
@@ -1893,7 +1965,36 @@ func (r *NormalizedRequest) failedPermanentlyLocked(upstream Upstream) bool {
 		return false
 	}
 	pe, ok := prevErr.(error)
-	return ok && (!IsRetryableTowardsUpstream(pe) || IsPermanentlyMissingData(pe))
+	return ok && (!IsRetryableTowardsUpstream(pe) ||
+		HasErrorCode(pe, ErrCodeEndpointClientSideException) ||
+		IsPermanentlyMissingData(pe))
+}
+
+// HasCorroboratedClientError reports whether at least two distinct upstreams
+// have independently rejected this request with ErrEndpointClientSideException
+// without opting into explicit compatibility failover
+// (WithRetryableTowardNetwork(true), e.g. unsupported block tags or EIP-1898
+// object selectors). Once two different upstreams agree the request is
+// invalid, further retries and hedges only amplify load.
+func (r *NormalizedRequest) HasCorroboratedClientError() bool {
+	if r == nil {
+		return false
+	}
+	count := 0
+	r.ErrorsByUpstream.Range(func(_, value any) bool {
+		err, ok := value.(error)
+		if !ok || err == nil {
+			return true
+		}
+		if HasErrorCode(err, ErrCodeEndpointClientSideException) && !IsExplicitlyRetryableTowardNetwork(err) {
+			count++
+			if count >= 2 {
+				return false
+			}
+		}
+		return true
+	})
+	return count >= 2
 }
 
 // AllUpstreamsFailedPermanently reports whether every upstream this request
