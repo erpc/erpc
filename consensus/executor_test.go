@@ -65,6 +65,281 @@ func validResponseWithCloser(value string, closeCount *atomic.Int32) *common.Nor
 	return validResponseWithValue(value).WithBody(&trackingReadCloser{closeCount: closeCount})
 }
 
+// TestConsensus_FourParticipantsTwoDataTwoNullDisputesRegardlessOfOrder verifies
+// that a 4-participant threshold-2 round with default returnError/preferNonEmpty
+// (and preferLargerResponses=false) does NOT short-circuit on 2 data + 1 null
+// while the 4th participant is still in flight; once the 4th null lands, the
+// 2-2 tie produces ErrConsensusDispute regardless of arrival order.
+func TestConsensus_FourParticipantsTwoDataTwoNullDisputesRegardlessOfOrder(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := NewConsensusPolicyBuilder().
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+		WithPreferNonEmpty(true).
+		WithPreferLargerResponses(false).
+		WithLogger(&logger).
+		Build()
+
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["0x0000000000000000000000000000000000000000000000000000000000000001"]}`,
+	))
+	ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+	var idx atomic.Int32
+	threeDone := make(chan struct{})
+	var fastDone atomic.Int32
+
+	_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		slot := idx.Add(1)
+		ups := common.NewFakeUpstream("u-" + string(rune('a'+slot-1)))
+		switch slot {
+		case 1, 2:
+			jrpc, _ := common.NewJsonRpcResponse(1, map[string]interface{}{"hash": "0xabc"}, nil)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups)
+			if fastDone.Add(1) == 3 {
+				close(threeDone)
+			}
+			return resp, nil
+		case 3:
+			jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups)
+			if fastDone.Add(1) == 3 {
+				close(threeDone)
+			}
+			return resp, nil
+		default:
+			// Wait until the first 3 votes (2 data + 1 null) have been delivered,
+			// plus a brief window to prove unassailable_lead does NOT cancel slot 4.
+			select {
+			case <-threeDone:
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups), nil
+		}
+	})
+	require.Error(t, err, "2 data vs 2 null must dispute even when 2 data + 1 null arrive before the 4th null")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+}
+
+// TestConsensus_FourParticipantsTwoDistinctErrorQuorumsDispute verifies through
+// the live consensus executor that a 4-participant threshold-2 round does NOT
+// short-circuit on the first 2 matching consensus-valid errors while 2 other
+// slots remain in flight that can produce a competing 2-vote consensus error
+// quorum (resulting in a 2-2 ErrConsensusDispute).
+func TestConsensus_FourParticipantsTwoDistinctErrorQuorumsDispute(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+
+	pol := NewConsensusPolicyBuilder().
+		WithMaxParticipants(4).
+		WithAgreementThreshold(2).
+		WithDisputeBehavior(common.ConsensusDisputeBehaviorReturnError).
+		WithPreferNonEmpty(true).
+		WithPreferLargerResponses(false).
+		WithLogger(&logger).
+		Build()
+
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`,
+	))
+	ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+	errA := common.NewErrEndpointExecutionException(
+		common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+	)
+	errB := common.NewErrEndpointClientSideException(
+		common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorInvalidArgument, "invalid argument", nil, nil),
+	)
+
+	var idx atomic.Int32
+	twoErrADone := make(chan struct{})
+	var fastDone atomic.Int32
+
+	_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		slot := idx.Add(1)
+		switch slot {
+		case 1, 2:
+			if fastDone.Add(1) == 2 {
+				close(twoErrADone)
+			}
+			return nil, errA
+		default:
+			select {
+			case <-twoErrADone:
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			select {
+			case <-time.After(40 * time.Millisecond):
+			case <-pctx.Done():
+				return nil, pctx.Err()
+			}
+			return nil, errB
+		}
+	})
+	require.Error(t, err, "2x errA vs 2x errB must dispute instead of short-circuiting to errA")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+}
+
+// TestConsensus_FourParticipantsTwoNullTwoErrorDisputesUnderDefaults verifies
+// through the live consensus executor that a 4-participant threshold-2 round
+// with default policy (ReturnError, PreferNonEmpty=true, PreferLargerResponses=false)
+// deterministically returns ErrConsensusDispute on a 2x null vs 2x execution
+// error tie, regardless of which pair arrives first.
+func TestConsensus_FourParticipantsTwoNullTwoErrorDisputesUnderDefaults(t *testing.T) {
+	for _, errsFirst := range []bool{true, false} {
+		name := "NullsFirst"
+		if errsFirst {
+			name = "ErrorsFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger := zerolog.New(zerolog.NewTestWriter(t))
+
+			cfg := &common.ConsensusPolicyConfig{
+				MaxParticipants:    4,
+				AgreementThreshold: 2,
+			}
+			require.NoError(t, cfg.SetDefaults())
+
+			pol := NewConsensusPolicyBuilder().
+				WithMaxParticipants(cfg.MaxParticipants).
+				WithAgreementThreshold(cfg.AgreementThreshold).
+				WithDisputeBehavior(cfg.DisputeBehavior).
+				WithLowParticipantsBehavior(cfg.LowParticipantsBehavior).
+				WithPreferNonEmpty(*cfg.PreferNonEmpty).
+				WithPreferLargerResponses(*cfg.PreferLargerResponses).
+				WithLogger(&logger).
+				Build()
+
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["0x0000000000000000000000000000000000000000000000000000000000000001"]}`,
+			))
+			ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+			)
+
+			var idx atomic.Int32
+			firstPairDone := make(chan struct{})
+			var fastDone atomic.Int32
+
+			_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				slot := idx.Add(1)
+				ups := common.NewFakeUpstream("u-" + string(rune('a'+slot-1)))
+				isFirst := slot <= 2
+				if !isFirst {
+					select {
+					case <-firstPairDone:
+					case <-pctx.Done():
+						return nil, pctx.Err()
+					}
+					select {
+					case <-time.After(35 * time.Millisecond):
+					case <-pctx.Done():
+						return nil, pctx.Err()
+					}
+				}
+				returnErr := (isFirst && errsFirst) || (!isFirst && !errsFirst)
+				if isFirst && fastDone.Add(1) == 2 {
+					close(firstPairDone)
+				}
+				if returnErr {
+					return nil, execErr
+				}
+				jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)
+				return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups), nil
+			})
+			require.Error(t, err, "2x null vs 2x execution error must dispute deterministically")
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+		})
+	}
+}
+
+// TestConsensus_FourParticipantsTwoSuccessTwoRevertDisputesRegardlessOfOrder
+// verifies through the live consensus executor that a 4-participant threshold-2
+// eth_call round with default policy (ReturnError, PreferNonEmpty=true,
+// PreferLargerResponses=false) deterministically returns ErrConsensusDispute on
+// a 2x identical success vs 2x identical execution revert tie in both arrival
+// orders (never picking by map iteration order).
+func TestConsensus_FourParticipantsTwoSuccessTwoRevertDisputesRegardlessOfOrder(t *testing.T) {
+	for _, successFirst := range []bool{true, false} {
+		name := "RevertsFirst"
+		if successFirst {
+			name = "SuccessFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger := zerolog.New(zerolog.NewTestWriter(t))
+
+			cfg := &common.ConsensusPolicyConfig{
+				MaxParticipants:    4,
+				AgreementThreshold: 2,
+			}
+			require.NoError(t, cfg.SetDefaults())
+
+			pol := NewConsensusPolicyBuilder().
+				WithMaxParticipants(cfg.MaxParticipants).
+				WithAgreementThreshold(cfg.AgreementThreshold).
+				WithDisputeBehavior(cfg.DisputeBehavior).
+				WithLowParticipantsBehavior(cfg.LowParticipantsBehavior).
+				WithPreferNonEmpty(*cfg.PreferNonEmpty).
+				WithPreferLargerResponses(*cfg.PreferLargerResponses).
+				WithLogger(&logger).
+				Build()
+
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`,
+			))
+			ctx := context.WithValue(context.Background(), common.RequestContextKey, req)
+
+			revertErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(3, common.JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+			)
+
+			var idx atomic.Int32
+			firstPairDone := make(chan struct{})
+			var fastDone atomic.Int32
+
+			_, err := pol.Run(ctx, req, func(pctx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				slot := idx.Add(1)
+				ups := common.NewFakeUpstream("u-" + string(rune('a'+slot-1)))
+				isFirst := slot <= 2
+				if !isFirst {
+					select {
+					case <-firstPairDone:
+					case <-pctx.Done():
+						return nil, pctx.Err()
+					}
+					select {
+					case <-time.After(35 * time.Millisecond):
+					case <-pctx.Done():
+						return nil, pctx.Err()
+					}
+				}
+				returnSuccess := (isFirst && successFirst) || (!isFirst && !successFirst)
+				if isFirst && fastDone.Add(1) == 2 {
+					close(firstPairDone)
+				}
+				if !returnSuccess {
+					return nil, revertErr
+				}
+				jrpc := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x0000000000000000000000000000000000000000000000000000000000000001"`), nil)
+				return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrpc).SetUpstream(ups), nil
+			})
+			require.Error(t, err, "2x success vs 2x execution revert must dispute deterministically in both arrival orders")
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusDispute), "expected ErrConsensusDispute, got: %v", err)
+		})
+	}
+}
+
 // TestConsensus_ContextCancelAfterExecution_DoesNotReturnLowParticipants verifies
 // the original bug fix: when the parent context is cancelled after every
 // participant has completed innerFn with a valid result, the consensus machinery

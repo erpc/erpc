@@ -412,7 +412,7 @@ func TestMixedResponseTypes(t *testing.T) {
 					JSON(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"id":      1,
-						"result":  []interface{}{"0x1234"}, // Non-empty result
+						"result":  map[string]interface{}{"transactionHash": "0x1234", "status": "0x1"}, // Non-empty receipt object
 					})
 				// Don't set up mock for rpc3 since retry succeeds on rpc2
 			},
@@ -474,7 +474,7 @@ func TestMixedResponseTypes(t *testing.T) {
 					JSON(map[string]interface{}{
 						"jsonrpc": "2.0",
 						"id":      1,
-						"result":  "0x1234",
+						"result":  map[string]interface{}{"transactionHash": "0x1234", "status": "0x1"},
 					})
 				// Don't set up mock for rpc3 since retry succeeds on rpc2
 			},

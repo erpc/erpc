@@ -150,44 +150,10 @@ func HandleUpstreamPostForward(ctx context.Context, n common.Network, u common.U
 		return rs, re
 	}
 
-	var validationErr error
-
 	if dirs := rq.Directives(); dirs == nil || !dirs.DeferIntegrity {
 		if err := validateIntegrity(ctx, n, u, rq, rs, methodLower); err != nil {
 			return rs, err
 		}
-	}
-
-	// Check if this method should have empty results marked as errors. A
-	// null tx lookup's null is each upstream's answer (NullTxLookupOn).
-	shouldMarkEmpty := isMethodInMarkEmptyList(n, methodLower) && !NullTxLookupOn(n, rq)
-
-	// Method-specific post-forward hooks with directive-based validation
-	switch methodLower {
-	case "eth_getlogs":
-		rs, validationErr = upstreamPostForward_eth_getLogs(ctx, n, u, rq, rs, re)
-
-	case "trace_filter", "arbtrace_filter":
-		rs, validationErr = upstreamPostForward_trace_filter(ctx, n, u, rq, rs, re)
-
-	default:
-		// For other methods, only apply the mark empty check if configured
-		if shouldMarkEmpty {
-			rs, validationErr = upstreamPostForward_markUnexpectedEmpty(ctx, u, rq, rs, re)
-		}
-	}
-
-	// If validation failed due to content validation error (e.g. bloom inconsistency),
-	// mark the offending response and drop it from lastValidResponse so
-	// retry/consensus doesn't mistakenly use (or a hedge re-store) an invalid
-	// response — identity-checked so a concurrent valid response isn't lost.
-	if validationErr != nil && common.HasErrorCode(validationErr, common.ErrCodeEndpointContentValidation) {
-		rs.MarkIntegrityRejected()
-		rq.ClearLastValidResponseIf(rs)
-	}
-
-	if validationErr != nil {
-		return rs, validationErr
 	}
 
 	return rs, re
@@ -273,26 +239,6 @@ func validateIntegrity(ctx context.Context, n common.Network, u common.Upstream,
 		observeNarrowView(ctx, view, u, rs)
 	}
 	return nil
-}
-
-// isMethodInMarkEmptyList checks if the given method is in the network's configured
-// list of methods that should have empty results marked as errors.
-func isMethodInMarkEmptyList(n common.Network, methodLower string) bool {
-	if n == nil || n.Config() == nil || n.Config().Evm == nil {
-		return false
-	}
-
-	methods := n.Config().Evm.MarkEmptyAsErrorMethods
-	if methods == nil {
-		return false
-	}
-
-	for _, m := range methods {
-		if strings.ToLower(m) == methodLower {
-			return true
-		}
-	}
-	return false
 }
 
 // annotateIntegritySpan records the integrity validation outcome on the span.

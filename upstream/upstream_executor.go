@@ -3,7 +3,6 @@ package upstream
 import (
 	"context"
 	"errors"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,9 +28,6 @@ type upstreamExecutor struct {
 	// Cached fields from cfg for hot-path access.
 	method     string
 	finalities []common.DataFinalityState
-
-	// emptyResultAccept is the method list for hedge cancellation.
-	emptyResultAccept []string
 }
 
 // NewUpstreamExecutor builds a per-(method, finality) executor for an
@@ -75,11 +71,6 @@ func NewUpstreamExecutor(cfg *common.UpstreamFailsafeConfig, logger *zerolog.Log
 	}
 	if cfg.CircuitBreaker != nil {
 		e.breaker = failsafe.NewBreaker(cfg.CircuitBreaker, logger)
-	}
-	if cfg.Retry != nil && cfg.Retry.EmptyResultAccept != nil {
-		e.emptyResultAccept = cfg.Retry.EmptyResultAccept
-	} else {
-		e.emptyResultAccept = common.DefaultEmptyResultAccept()
 	}
 	return e, nil
 }
@@ -431,22 +422,17 @@ func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe
 		}
 		return failsafe.OutcomeIgnore
 	}
-	// Success path: syncing + emptyish opens, otherwise close.
+	// Success path: syncing + ResultAbsent opens breaker; valid scalar zeros
+	// (ResultPresent) and empty sets (ResultEmptySet) do not trip the breaker.
 	if resp != nil && resp.Request() != nil {
 		up := resp.Request().LastUpstream()
 		if ups, ok := up.(common.EvmUpstream); ok {
-			if ups.EvmSyncingState() == common.EvmSyncingStateSyncing && resp.IsResultEmptyish() {
+			if ups.EvmSyncingState() == common.EvmSyncingStateSyncing && resp.ResultPresence() == common.ResultAbsent {
 				return failsafe.OutcomeFailure
 			}
 		}
 	}
 	return failsafe.OutcomeSuccess
-}
-
-// shouldSkipForEmptyResultAccept checks whether the given method is in the
-// caller-provided accept list. Helper used by callers.
-func (e *upstreamExecutor) shouldSkipForEmptyResultAccept(method string) bool {
-	return slices.Contains(e.emptyResultAccept, method)
 }
 
 // String describes the executor for logs. Not on the hot path.

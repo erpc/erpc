@@ -229,7 +229,7 @@ func verifyAndHandleNonceTooLow(
 	}
 
 	// Check if the transaction was found
-	if resp == nil || resp.IsResultEmptyish() {
+	if resp == nil || resp.ResultPresence(ctx) != common.ResultPresent {
 		span.SetAttributes(attribute.Bool("tx_found", false))
 		lg.Debug().Str("txHash", txHash).Msg("tx NOT found on-chain - different tx with same nonce, returning error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
@@ -247,6 +247,22 @@ func verifyAndHandleNonceTooLow(
 	if jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("response_has_error", true))
 		lg.Debug().Str("txHash", txHash).Msg("verification response has error, returning original error")
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+
+	// Cross-check the returned tx object's "hash" field against the submitted
+	// transaction hash so a scalar no-data answer (e.g. "0x", "0x0") or a
+	// different transaction at the same nonce can never trigger a false
+	// synthetic broadcast acknowledgment.
+	returnedHash, peekErr := jrr.PeekStringByPath(ctx, "hash")
+	if peekErr != nil {
+		span.SetAttributes(attribute.String("verify_peek_error", peekErr.Error()))
+		lg.Debug().Err(peekErr).Str("txHash", txHash).Msg("could not extract hash field from verification response, returning original error")
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+	if !strings.EqualFold(returnedHash, txHash) {
+		span.SetAttributes(attribute.String("verify_hash_mismatch", returnedHash))
+		lg.Warn().Str("expectedTxHash", txHash).Str("returnedHash", returnedHash).Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
@@ -358,7 +374,7 @@ func networkPostForward_eth_sendRawTransaction(
 		lg.Debug().Err(verifyErr).Str("txHash", txHash).Msg("network verification failed, returning original error")
 		return nr, re
 	}
-	if verifyResp == nil || verifyResp.IsResultEmptyish(verifyCtx) {
+	if verifyResp == nil || verifyResp.ResultPresence(verifyCtx) != common.ResultPresent {
 		span.SetAttributes(attribute.Bool("tx_found", false))
 		lg.Debug().Str("txHash", txHash).Msg("tx not found in network, returning original error")
 		return nr, re

@@ -12,7 +12,7 @@ import (
 // as eth_sendRawTransaction: one accepted signature is final, waiting
 // for agreement only multiplies broadcasts.
 func TestSvmSendTransaction_ConsensusRule(t *testing.T) {
-	sig := "5VERYFAKE58sigxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	sig := "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
 	jrpc, err := common.NewJsonRpcResponse(1, sig, nil)
 	require.NoError(t, err)
 	resp := common.NewNormalizedResponse()
