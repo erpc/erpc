@@ -1,9 +1,13 @@
 name: build-trial-image
 
 # Manually builds and publishes a multi-arch (linux/amd64 + linux/arm64) trial
-# image to ghcr.io/erpc/erpc:trial-<tag> for canarying an erpc branch or commit
-# in goldsky-io/erpc-deployments without touching release tags (main/latest/semver)
-# or granting private registry credentials to PR validation workflows.
+# image to ghcr.io/<repo>:trial-<tag> from the dispatched branch or commit for
+# canarying in a downstream deployment without touching release tags
+# (main/latest/semver).
+#
+# Dispatch against the target branch so signed SLSA provenance matches the built
+# commit by construction:
+#   gh workflow run build-trial-image.yml --ref <branch> -f tag=<suffix>
 
 concurrency:
   group: build-trial-image-${{ inputs.tag }}
@@ -12,10 +16,6 @@ concurrency:
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: 'Branch, tag, or commit SHA in this repository to build (e.g. feat/poll-rule)'
-        required: true
-        type: string
       tag:
         description: 'Trial tag suffix published as ghcr.io/<repo>:trial-<tag> (lowercase alnum/._-)'
         required: true
@@ -29,50 +29,32 @@ jobs:
       contents: read
     runs-on: "${{ github.repository_owner == 'erpc' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}"
     outputs:
-      repo: ${{ steps.meta.outputs.repo }}
+      repo: ${{ steps.validate.outputs.repo }}
       tag: ${{ steps.validate.outputs.tag }}
-      commit_sha: ${{ steps.meta.outputs.commit_sha }}
-      short_sha: ${{ steps.meta.outputs.short_sha }}
+      commit_sha: ${{ steps.validate.outputs.commit_sha }}
+      short_sha: ${{ steps.validate.outputs.short_sha }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40 # v2.20.1
         with:
           egress-policy: audit
 
-      - name: Validate inputs
+      - name: Validate inputs and emit build metadata
         id: validate
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_REF: ${{ inputs.ref }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [[ ! "$INPUT_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,40}$ ]]; then
             echo "::error::tag must match ^[a-z0-9][a-z0-9._-]{0,40}$ (got '$INPUT_TAG')"
             exit 1
           fi
-          if [[ ! "$INPUT_REF" =~ ^[A-Za-z0-9._/@^~-]+$ ]] || [[ "$INPUT_REF" == -* ]]; then
-            echo "::error::ref contains disallowed characters (got '$INPUT_REF')"
-            exit 1
-          fi
-          echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "ref=${INPUT_REF}" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ steps.validate.outputs.ref }}
-          fetch-depth: 1
-
-      - name: Resolve immutable commit SHA
-        id: meta
-        env:
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          COMMIT_SHA=$(git rev-parse HEAD)
-          SHORT_SHA=$(git rev-parse --short HEAD)
           echo "repo=${REPO@L}" >> "$GITHUB_OUTPUT"
+          echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
           echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${COMMIT_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
   docker-build-amd64:
     permissions:
@@ -234,7 +216,7 @@ jobs:
             echo "- Commit: \`${COMMIT_SHA}\`"
             echo "- Tag: \`${IMAGE}\`"
             echo "- Multi-arch digest: \`${DIGEST}\`"
-            echo "- Pin for \`region-pins.yaml\`: \`${IMAGE}@${DIGEST}\`"
+            echo "- Digest pin: \`${IMAGE}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance (multi-arch manifest)
