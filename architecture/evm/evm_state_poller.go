@@ -1777,7 +1777,7 @@ func (e *EvmStatePoller) OnLatestBlock(cb func(int64)) {
 
 // LatestReportAt is when the upstream's latest block report's evidence was
 // taken by this instance's clock (spec §6.4, §14): a poll's send time, else
-// the writer's report time or the receive time, whichever is older.
+// the receive time.
 func (e *EvmStatePoller) LatestReportAt() time.Time {
 	if e.latestBlockShared == nil {
 		return time.Time{}

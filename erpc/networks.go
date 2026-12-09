@@ -3042,10 +3042,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	if n.cfg.Architecture == common.ArchitectureEvm {
 		n.requestHead(ctx, req)
 		namedBlock = n.routingBlockNumber(ctx, req)
-	} else if n.pollDemand != nil {
-		// A request sent before the wake's first fresh answer waits for it
-		// (spec §6.8 quiet spell).
-		n.pollDemand.WaitFresh(ctx, health.FreshnessWindow(svm.DefaultPollInterval))
 	}
 	if err := n.prepareRequest(ctx, req); err != nil {
 		common.SetTraceSpanError(forwardSpan, err)

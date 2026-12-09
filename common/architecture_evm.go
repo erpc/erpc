@@ -255,8 +255,7 @@ type EvmStatePoller interface {
 	SetSyncingState(state EvmSyncingState)
 	LatestBlock() int64
 	// LatestReportAt is when the latest block report's evidence was taken:
-	// a poll's send time, else the writer's report time or this instance's
-	// receive time, whichever is older.
+	// a poll's send time, else this instance's receive time.
 	LatestReportAt() time.Time
 	// FinalizedBlock is the upstream's finalized tag; only an upstream known
 	// to have no finalized tag reports latest − the derived finality depth (#1079).

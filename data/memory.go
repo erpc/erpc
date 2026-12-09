@@ -219,11 +219,11 @@ func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl, wait time.D
 			return &memoryLock{mutex: mutex}, nil
 		}
 		if time.Now().Add(tryInterval).After(giveUp) {
-			return nil, fmt.Errorf("lock for key '%s' still held after %v: %w", key, wait, ErrLockHeld)
+			return nil, fmt.Errorf("lock for key '%s' still held after %v", key, wait)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("lock %q: %w: %w", key, ErrLockHeld, ctx.Err())
+			return nil, ctx.Err()
 		case <-time.After(tryInterval):
 			if tryInterval < 20*time.Millisecond {
 				tryInterval += 1 * time.Millisecond

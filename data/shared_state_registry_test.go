@@ -208,7 +208,7 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 	remoteUpdatedAt := time.Now().UnixMilli() + 10_000
 	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
-		Return([]byte(fmt.Sprintf(`{"v":15,"t":%d,"b":"test","a":%d}`, remoteUpdatedAt, remoteUpdatedAt)), nil)
+		Return([]byte(fmt.Sprintf(`{"v":15,"t":%d,"b":"test"}`, remoteUpdatedAt)), nil)
 	// Background publish is best-effort and may run multiple times.
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test", mock.Anything).Return(nil).Maybe()
 
@@ -227,8 +227,8 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return counter.GetValue() == int64(15)
 	}, 500*time.Millisecond, 10*time.Millisecond)
-	// The remote writer's clock runs 10s ahead: its report time never dates
-	// the value later than this instance's receive time (spec §14).
+	// The remote writer's clock runs 10s ahead; freshness reads this
+	// instance's receive time (spec §14).
 	assert.WithinDuration(t, time.Now(), counter.ReportAt(), time.Second)
 	assert.Less(t, counter.ReportAt().UnixMilli(), remoteUpdatedAt-5_000)
 

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
-	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
@@ -389,9 +388,6 @@ func (n *Network) startHeads() {
 // registry calls it once per upstream as it joins the network, which is
 // itself a change of the voters.
 func (n *Network) upstreamJoined(ups *upstream.Upstream) {
-	if p, ok := ups.SvmStatePoller().(*svm.SvmStatePoller); ok && !p.IsObjectNull() {
-		p.BindDemand(n.pollDemand)
-	}
 	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
 		p.BindDemand(n.pollDemand)
 	}

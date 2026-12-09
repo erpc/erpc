@@ -1384,7 +1384,6 @@ func (p *PostgreSQLConnectorConfig) SetDefaults(scope connectorScope) error {
 }
 
 func (d *DynamoDBConnectorConfig) SetDefaults(scope connectorScope) error {
-	d.consistentReads = scope == connectorScopeSharedState
 	if d.Table == "" {
 		switch scope {
 		case connectorScopeSharedState:

@@ -519,7 +519,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// The error could be either context deadline exceeded OR lock already taken
 		// depending on timing. Both are valid outcomes when lock is held and we timeout.
 		isDeadlineExceeded := errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), context.DeadlineExceeded.Error())
-		isLockTaken := errors.Is(err, ErrLockHeld)
+		isLockTaken := strings.Contains(err.Error(), "lock already taken")
 		require.True(t, isDeadlineExceeded || isLockTaken, "error should be context.DeadlineExceeded or lock already taken, got: %v", err)
 
 		// If lock acquisition fails immediately (lock taken), time spent will be very short

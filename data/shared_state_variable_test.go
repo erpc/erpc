@@ -500,7 +500,7 @@ func TestCounterInt64_TryUpdateIfStale(t *testing.T) {
 				ignoreRollbackOf: 1024,
 			}
 			counter.storeValue(tt.initialValue)
-			counter.storeReportAt(tt.lastProcessed)
+			counter.reportAtUnixMs.Store(tt.lastProcessed.UnixMilli())
 
 			getNewValue := func(ctx context.Context) (int64, error) {
 				if tt.expectedError != nil {
@@ -607,59 +607,33 @@ func TestCounterInt64_IsStale(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			counter := &counterInt64{}
-			counter.storeReportAt(tt.lastProcessed)
+			counter.reportAtUnixMs.Store(tt.lastProcessed.UnixMilli())
 			assert.Equal(t, tt.expected, counter.IsStale(tt.staleness))
 		})
 	}
 
-	// Freshness is this instance's clock (spec §14): a remote value whose
-	// writer reports 5 min ahead is as fresh as its receipt, no longer.
+	// Freshness is this instance's clock (spec §14): a remote value
+	// stamped 5 min ahead is as fresh as its receipt, no longer.
 	t.Run("skewed writer's clock does not keep a counter fresh", func(t *testing.T) {
 		counter := &counterInt64{
 			ignoreRollbackOf: 1024,
 			registry:         &sharedStateRegistry{logger: &log.Logger, instanceId: "test"},
 		}
 		counter.storeValue(100)
-		ahead := time.Now().Add(5 * time.Minute).UnixMilli()
 		assert.True(t, counter.processNewState(UpdateSourceRemoteSync, CounterInt64State{
-			Value: 110, UpdatedAt: ahead, UpdatedBy: "skewed", ReportAt: ahead,
+			Value: 110, UpdatedAt: time.Now().Add(5 * time.Minute).UnixMilli(), UpdatedBy: "skewed",
 		}))
 		assert.False(t, counter.IsStale(50*time.Millisecond))
 		time.Sleep(60 * time.Millisecond)
 		assert.True(t, counter.IsStale(50*time.Millisecond), "a writer's clock 5 min ahead must not keep the counter fresh")
 
 		// A rejected small drop stamped ahead moves only the order key.
-		counter.storeReportAt(time.Now().Add(-time.Second))
-		ahead = time.Now().Add(6 * time.Minute).UnixMilli()
+		counter.reportAtUnixMs.Store(time.Now().Add(-time.Second).UnixMilli())
 		assert.False(t, counter.processNewState(UpdateSourceRemoteSync, CounterInt64State{
-			Value: 105, UpdatedAt: ahead, UpdatedBy: "skewed", ReportAt: ahead,
+			Value: 105, UpdatedAt: time.Now().Add(6 * time.Minute).UnixMilli(), UpdatedBy: "skewed",
 		}))
 		assert.True(t, counter.IsStale(50*time.Millisecond))
 	})
-
-	// A value and its report time change together: a higher value reported
-	// an hour ago reads stale whether it lands before or after a fresh
-	// lower probe, and is published with its own age.
-	for _, loadFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("older higher report keeps its age, initial load first=%v", loadFirst), func(t *testing.T) {
-			counter := &counterInt64{
-				ignoreRollbackOf: 1024,
-				registry:         &sharedStateRegistry{logger: &log.Logger, instanceId: "test"},
-			}
-			hourAgo := time.Now().Add(-time.Hour).UnixMilli()
-			stored := CounterInt64State{Value: 5000, UpdatedAt: hourAgo, UpdatedBy: "peer", ReportAt: hourAgo}
-			if loadFirst {
-				counter.processNewState(UpdateSourceInitialFetch, stored)
-			}
-			counter.processNewValue(UpdateSourceTryUpdate, 1000, time.Now())
-			if !loadFirst {
-				counter.processNewState(UpdateSourceInitialFetch, stored)
-			}
-			assert.Equal(t, int64(5000), counter.GetValue())
-			assert.True(t, counter.IsStale(time.Minute), "slot 5000 reported an hour ago read fresh")
-			assert.Equal(t, hourAgo, counter.localState().ReportAt)
-		})
-	}
 }
 
 // Test that calling setValue directly (as done by remote update watchers or initial value fetch) refreshes the
@@ -859,7 +833,7 @@ func TestCounterInt64_TryUpdateIfStale_NoThunderingHerdEqualValue(t *testing.T) 
 	}
 	counter.storeValue(5) // Initialize with value 5
 	// Force it to look stale.
-	counter.storeReportAt(time.Now().Add(-2 * time.Second))
+	counter.reportAtUnixMs.Store(time.Now().Add(-2 * time.Second).UnixMilli())
 
 	var calls int32
 	refreshFn := func(ctx context.Context) (int64, error) {
@@ -892,8 +866,8 @@ func TestCounterInt64_TryUpdateIfStale_NoThunderingHerdOnError(t *testing.T) {
 		key:              "test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.storeValue(5)                                   // Initialize with value 5
-	counter.storeReportAt(time.Now().Add(-2 * time.Second)) // force stale
+	counter.storeValue(5)                                                      // Initialize with value 5
+	counter.reportAtUnixMs.Store(time.Now().Add(-2 * time.Second).UnixMilli()) // force stale
 
 	var calls int32
 	refreshErr := errors.New("upstream failure")
@@ -935,7 +909,7 @@ func TestCounterInt64_TryUpdateIfStale_FnTimeoutFromCtxDeadline(t *testing.T) {
 			ignoreRollbackOf: 1024,
 		}
 		c.storeValue(5)
-		c.storeReportAt(time.Now().Add(-2 * time.Second))
+		c.reportAtUnixMs.Store(time.Now().Add(-2 * time.Second).UnixMilli())
 		return c
 	}
 
@@ -1015,8 +989,8 @@ func TestCounterInt64_ReaderStarvation(t *testing.T) {
 		counter := &counterInt64{
 			ignoreRollbackOf: 1024,
 		}
+		counter.reportAtUnixMs.Store(time.Now().Add(-2 * time.Second).UnixMilli()) // Make it stale
 		counter.storeValue(42)
-		counter.storeReportAt(time.Now().Add(-2 * time.Second)) // Make it stale
 
 		// Track timing of GetValue calls
 		getValueDurations := make([]time.Duration, 0)
@@ -2172,7 +2146,7 @@ func TestCounterInt64_BackgroundPush_AdoptsFarAheadRemote(t *testing.T) {
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).
 		Run(func(mock.Arguments) { close(lockLost) }).
-		Return(nil, fmt.Errorf("lock test/far-ahead: %w", ErrLockHeld)).Once()
+		Return(nil, errors.New("lock already taken")).Once()
 	connector.On("Lock", mock.Anything, "test/far-ahead", mock.Anything, mock.Anything).Return(lock, nil)
 	lock.On("Unlock", mock.Anything).Return(nil)
 	// Remote is 5000 ahead of local 100; gap > ignoreRollbackOf (1024).
@@ -2374,13 +2348,3 @@ func TestCounterInt64_RewindMark(t *testing.T) {
 
 // storeValue sets the counter's value with no drop, as a test's start.
 func (c *counterInt64) storeValue(v int64) { c.state.Store(&counterState{v: v}) }
-
-// storeReportAt dates the counter's value at at, as a test's start.
-func (c *counterInt64) storeReportAt(at time.Time) {
-	s := counterState{}
-	if cur := c.state.Load(); cur != nil {
-		s = *cur
-	}
-	s.at = at.UnixMilli()
-	c.state.Store(&s)
-}

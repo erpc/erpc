@@ -2,7 +2,6 @@ package data
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -51,32 +50,9 @@ func reverseIndexWildcardKey(ctx context.Context, _ string) (string, bool) {
 	return w, true
 }
 
-// ErrLockHeld is wrapped by a Lock error when another holder kept the lock
-// until the caller gave up (its wait or its context): contention, not a store
-// failure.
-var ErrLockHeld = errors.New("lock held by another holder")
-
 type DistributedLock interface {
 	Unlock(ctx context.Context) error
 	IsNil() bool
-}
-
-// lockedStore is where the holder of a lock reads and writes the records
-// the lock guards (storeUnder).
-type lockedStore interface {
-	Get(ctx context.Context, index, partitionKey, rangeKey string, metadata interface{}) ([]byte, error)
-	Set(ctx context.Context, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error
-}
-
-// storeUnder returns where the holder of lock reads and writes: the lock
-// itself when it is a lockedStore, else c. A PostgreSQL lock keeps a pool
-// connection in its transaction: c's own calls would wait for a second
-// connection, and none comes while locks hold every one.
-func storeUnder(lock DistributedLock, c Connector) lockedStore {
-	if s, ok := lock.(lockedStore); ok {
-		return s
-	}
-	return c
 }
 
 type KeyValuePair struct {
@@ -99,11 +75,6 @@ type CounterInt64State struct {
 	// a lower value newer than the receiver's is taken whatever the drop,
 	// and counted against no upstream. Older readers ignore it.
 	Rewind bool `json:"r,omitempty"`
-	// ReportAt is the writer's ReportAt in unix ms, by its clock. A reader
-	// dates the value by it or by its own receive time, whichever is older
-	// (spec §14), so a stored record read at boot keeps its age; 0 (an
-	// older writer's record) dates nothing.
-	ReportAt int64 `json:"a,omitempty"`
 }
 
 // Reasons of erpc_shared_counter_remote_rejected_total.

@@ -1,7 +1,6 @@
 package data
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -495,9 +494,6 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 	// client, so no quorum to reach.
 	token := rand.Text()
 	giveUp := time.Now().Add(wait)
-	// held: a try found another holder's token, so a call the caller's
-	// context cuts after it gives up on contention.
-	held := false
 	for {
 		tryCtx, tryCancel := context.WithTimeout(ctx, r.setTimeout)
 		got, err := redisLockScript.Run(tryCtx, r.client.Load(), []string{redisLockKey(lockKey)}, token, ttl.Milliseconds()).Int64()
@@ -507,7 +503,6 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 		}
 		taken := err == nil
 		if taken {
-			held = true
 			err = errors.New("lock already taken")
 			if !time.Now().Add(retryInterval).After(giveUp) {
 				select {
@@ -518,16 +513,16 @@ func (r *RedisConnector) Lock(ctx context.Context, lockKey string, ttl, wait tim
 			}
 		}
 		common.SetTraceSpanError(span, err)
-		if taken || held && ctx.Err() != nil {
-			r.logger.Debug().Str("key", lockKey).Dur("wait", wait).Msg("lock still held by another instance")
-			return nil, fmt.Errorf("failed to acquire lock for key '%s': %w: %w", lockKey, ErrLockHeld, cmp.Or(ctx.Err(), err))
-		}
 		if ctx.Err() != nil {
 			r.logger.Warn().Err(err).Str("key", lockKey).Msgf("failed to acquire lock; parent context cancelled or deadline exceeded: %v", ctx.Err())
 			return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, ctx.Err())
 		}
-		r.logger.Warn().Err(err).Str("key", lockKey).Msg("failed to acquire lock")
-		r.markConnectionAsLostIfNecessary(err)
+		if taken {
+			r.logger.Debug().Str("key", lockKey).Dur("wait", wait).Msg("lock still held by another instance")
+		} else {
+			r.logger.Warn().Err(err).Str("key", lockKey).Msg("failed to acquire lock")
+			r.markConnectionAsLostIfNecessary(err)
+		}
 		return nil, fmt.Errorf("failed to acquire lock for key '%s': %w", lockKey, err)
 	}
 

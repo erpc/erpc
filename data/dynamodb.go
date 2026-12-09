@@ -46,8 +46,6 @@ type DynamoDBConnector struct {
 	setTimeout        time.Duration
 	statePollInterval time.Duration
 	lockRetryInterval time.Duration
-	// consistentReads: see DynamoDBConnectorConfig.ConsistentReads.
-	consistentReads bool
 }
 
 var _ DistributedLock = &dynamoLock{}
@@ -107,7 +105,6 @@ func NewDynamoDBConnector(
 		setTimeout:        cfg.SetTimeout.Duration(),
 		statePollInterval: cfg.StatePollInterval.Duration(),
 		lockRetryInterval: cfg.LockRetryInterval.Duration(),
-		consistentReads:   cfg.ConsistentReads(),
 	}
 
 	// create an Initializer to handle (re)connecting
@@ -545,9 +542,8 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 		}
 		d.logger.Debug().Str("index", "n/a").Str("partitionKey", partitionKey).Str("rangeKey", rangeKey).Msg("getting item from dynamodb")
 		result, err := d.readClient.GetItemWithContext(ctx, &dynamodb.GetItemInput{
-			TableName:      aws.String(d.table),
-			Key:            ky,
-			ConsistentRead: aws.Bool(d.consistentReads),
+			TableName: aws.String(d.table),
+			Key:       ky,
 		})
 
 		if err != nil {
@@ -613,23 +609,14 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 	// Retries stop once 'wait' has passed; 'ctx' bounds each attempt and the call.
 	giveUp := time.Now().Add(wait)
 
-	// held: the last attempt found the lock held, so a call that gives up
-	// after it gives up on contention.
-	held := false
-	ctxDone := func(msg string) error {
-		err := fmt.Errorf("%s for key '%s': %w", msg, key, ctx.Err())
-		if held {
-			err = fmt.Errorf("%w: %w", ErrLockHeld, err)
-		}
-		common.SetTraceSpanError(span, err)
-		return err
-	}
 	for {
 		// Check if the parent context is already done (e.g., request cancelled or timed out)
 		// This check is done at the beginning of each attempt and before waiting for retry.
 		select {
 		case <-ctx.Done():
-			return nil, ctxDone("lock acquisition cancelled or timed out")
+			err := fmt.Errorf("lock acquisition cancelled or timed out for key '%s': %w", key, ctx.Err())
+			common.SetTraceSpanError(span, err)
+			return nil, err
 		default:
 			// Continue with lock acquisition attempt
 		}
@@ -671,11 +658,6 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 				lockKey:   lockKey,
 			}, nil
 		}
-		// An attempt the caller's context cut ends the call as a cut wait
-		// does: on contention when an earlier attempt found the lock held.
-		if ctx.Err() != nil {
-			return nil, ctxDone("lock acquisition cancelled or timed out during an attempt")
-		}
 
 		// A held lock, or a store asking to slow down (throttling, a transient
 		// server error), is retried until wait: the SDK retries nothing at the
@@ -687,7 +669,6 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 				d.logger.Debug().Str("lockKey", lockKey).Dur("retryInterval", d.lockRetryInterval).
 					Msg("lock currently held or contention, will retry")
 				retryableError = true
-				held = true
 			case dynamodb.ErrCodeProvisionedThroughputExceededException,
 				dynamodb.ErrCodeInternalServerError,
 				dynamodb.ErrCodeLimitExceededException:
@@ -695,15 +676,11 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 					Dur("retryInterval", d.lockRetryInterval).
 					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
 				retryableError = true
-				held = false
 			}
 		}
 
 		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
 			wrappedErr := fmt.Errorf("failed to acquire lock for key '%s' within %v: %w", key, wait, err)
-			if held {
-				wrappedErr = fmt.Errorf("%w: %w", ErrLockHeld, wrappedErr)
-			}
 			common.SetTraceSpanError(span, wrappedErr)
 			return nil, wrappedErr
 		}
@@ -713,7 +690,9 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time
 			case <-time.After(d.lockRetryInterval):
 				// Continue to the next iteration of the loop to retry
 			case <-ctx.Done(): // Parent context was cancelled/timed out while waiting
-				return nil, ctxDone("lock acquisition timed out while waiting to retry")
+				wrappedErr := fmt.Errorf("lock acquisition timed out while waiting to retry for key '%s': %w", key, ctx.Err())
+				common.SetTraceSpanError(span, wrappedErr)
+				return nil, wrappedErr
 			}
 		} else {
 			// An unexpected or non-retryable error occurred during the PutItem attempt

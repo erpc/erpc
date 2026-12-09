@@ -468,7 +468,6 @@ func TestCovDefaults_DynamoDBConnector(t *testing.T) {
 			GetTimeout:        covDefaultsDur(time.Second),
 			SetTimeout:        covDefaultsDur(2 * time.Second),
 			StatePollInterval: covDefaultsDur(5 * time.Second),
-			consistentReads:   scope == connectorScopeSharedState,
 		}, d)
 	}
 	explicit := &DynamoDBConnectorConfig{Table: "x", PartitionKeyName: "pk", RangeKeyName: "rk", ReverseIndexName: "ri", TTLAttributeName: "exp", InitTimeout: 1, GetTimeout: 2, SetTimeout: 3, StatePollInterval: 4}

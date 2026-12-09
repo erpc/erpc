@@ -599,17 +599,6 @@ type DynamoDBConnectorConfig struct {
 	MaxRetries        int            `yaml:"maxRetries,omitempty" json:"maxRetries"`
 	StatePollInterval Duration       `yaml:"statePollInterval,omitempty" json:"statePollInterval" tstype:"Duration"`
 	LockRetryInterval Duration       `yaml:"lockRetryInterval,omitempty" json:"lockRetryInterval" tstype:"Duration"`
-
-	// consistentReads is set by SetDefaults from the connector's scope.
-	consistentReads bool
-}
-
-// ConsistentReads reports whether a read sees every write made before it.
-// Shared state needs it: an instance that takes a lock then reads must see
-// what the lock's last holder wrote. DynamoDB reads are eventually
-// consistent by default, and a consistent read costs twice as much.
-func (d *DynamoDBConnectorConfig) ConsistentReads() bool {
-	return d.consistentReads
 }
 
 type PostgreSQLConnectorConfig struct {

@@ -641,33 +641,6 @@ func TestSvmStatePoller_Poll_PartialProbeFailureStaysHealthy(t *testing.T) {
 	require.EqualValues(t, 2000, p.LatestSlot())
 }
 
-// After a quiet spell the processed slot is as old as the spell. A wake's
-// poll whose processed probe fails while the shred watermark answers has
-// no fresh pair to compare: the hour of slots between them is no ingestion
-// lag, and the upstream stays in rotation. Once the processed probe
-// answers again, an unchanged slot included, the lag is judged.
-func TestSvmStatePoller_Poll_QuietSpellPartialFanOutKeepsLagVerdict(t *testing.T) {
-	t.Parallel()
-	up := newScriptedUpstream()
-	up.script("getSlot:finalized", []byte(`19990`))
-	up.script("getMaxShredInsertSlot", []byte(`20000`))
-	// getSlot(processed) unscripted: it times out on the wake's poll.
-
-	p := newPollerWithUpstream(t, up)
-	p.latestSlotShared.Report(10000, time.Now().Add(-time.Hour))
-	require.NoError(t, p.Poll(context.Background()))
-
-	require.Zero(t, p.MaxShredInsertSlotLag(), "the quiet spell's gap read as ingestion lag")
-	require.True(t, p.IsHealthy())
-	require.Empty(t, up.cordons(), "a good upstream was cordoned for the quiet spell")
-
-	// Replay stalled at the old slot: the probe answers it unchanged.
-	up.script("getSlot:processed", []byte(`10000`))
-	require.NoError(t, p.Poll(context.Background()))
-	require.EqualValues(t, 10000, p.MaxShredInsertSlotLag())
-	require.Len(t, up.cordons(), 1, "a stalled replay must still cordon")
-}
-
 // The liveness threshold: one all-failed poll (a vendor 429 against the poller
 // is the common case) must NOT flip the verdict; two consecutive ones must
 // cordon the upstream out of rotation.

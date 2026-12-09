@@ -88,8 +88,8 @@ test-fast:
 	@# of TestNetwork_* was skipped while SHARD_NETWORK only ran an enumerated
 	@# subset — so any test under a skipped prefix but outside a shard ran
 	@# NOWHERE in CI (which is how a deterministically-failing test merged).
-	@# SHARD_CONTAINER_CACHE isolates the testcontainers-backed tests: their
-	@# duration is dominated by docker (image pull + dynamodb-local JVM
+	@# SHARD_CONTAINER_CACHE isolates the testcontainers-backed cache tests:
+	@# their duration is dominated by docker (image pull + dynamodb-local JVM
 	@# startup) and swings from ~15s to 9m+ on degraded runners. In the serial
 	@# catch-all that variance ate the entire 10m process budget and starved
 	@# every test scheduled after them; in a dedicated shard with extra
@@ -104,7 +104,7 @@ test-fast:
 	  SHARD_NETWORK="^(TestNetwork_Forward$$|TestNetwork_(SelectionScenarios|InFlightRequests|SkippingUpstreams|EvmGetLogs|ThunderingHerd|HighestFinalizedBlockNumber|HighestLatestBlockNumber|CacheEmptyBehavior|BatchRequests|SingleRequestErrors|CapacityExceededErrors|TraceExecutionTimeout|Multiplexer|SendRawTransaction))"; \
 	  SHARD_HTTPSERVER="^TestHttpServer_"; \
 	  SHARD_INTEGRITY="^(TestNetworkRetry_|TestNetworkForward_|TestNetworkIntegrity_|TestHedgeConsensus_|TestEmptyResultAcceptShortCircuit$$|TestNetworkFailsafe_|TestNetworksBootstrap_|TestNetworkAvailability_|TestNetwork_Forward_InfiniteLoopWithAllUpstreamsSkipping$$|TestNetwork_HedgePolicy)"; \
-	  SHARD_CONTAINER_CACHE="^(TestEvmJsonRpcCache_(DynamoDB|Redis)|TestSvm_PollDemand_QuietWakeTwoPods)$$"; \
+	  SHARD_CONTAINER_CACHE="^TestEvmJsonRpcCache_(DynamoDB|Redis)$$"; \
 	  SHARD_CHAOS="^TestChainFeed_ConvergesUnderFaults$$"; \
 	  SHARD_CHAIN_TRACKER="^(TestServedTip|TestNetworkIntake_|TestNetworkCacheHead_|TestForward_|TestWebSocket_)"; \
 	  SKIP_ALL="$$SHARD_CONSENSUS|$$SHARD_NETWORK|$$SHARD_HTTPSERVER|$$SHARD_INTEGRITY|$$SHARD_CONTAINER_CACHE|$$SHARD_CHAOS|$$SHARD_CHAIN_TRACKER|^TestConsensusPolicy_DSL|^TestHttp_"; \
