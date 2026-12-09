@@ -167,36 +167,39 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 	})
 }
 
-// tryHeadMeshAnswer reports whether the Regional Redis Head Mesh satisfies an
-// Ask without sending an upstream HTTP request. Fork checks (HeadNeedFork) and
-// dispute settlements (AskSettle) always bypass the mesh and poll locally.
-func (e *EvmStatePoller) tryHeadMeshAnswer(ctx context.Context, need common.HeadNeed, pace time.Duration, after time.Time, reason common.AskReason) (time.Time, bool) {
-	if e.sharedHead == nil || need == common.HeadNeedFork {
+// tryHeadMeshFresh reports whether an already-received regional Head Mesh
+// header satisfies a HeadNeedHash Ask within (pace, after) with zero Redis I/O.
+func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Duration, after, now time.Time) (time.Time, bool) {
+	if e.sharedHead == nil || need != common.HeadNeedHash {
 		return time.Time{}, false
 	}
-
 	e.headMeshMu.RLock()
 	sharedAt := e.sharedHeadAt
-	sharedRecv := e.sharedHeadRecvAt
 	e.headMeshMu.RUnlock()
-
-	now := time.Now()
-	if need == common.HeadNeedHash && !sharedAt.IsZero() && withinPace(sharedAt, after, now, pace) {
+	if !sharedAt.IsZero() && withinPace(sharedAt, after, now, pace) {
 		e.emitHeadMeshEvent("follower_skip")
 		return sharedAt, true
 	}
+	return time.Time{}, false
+}
 
-	// Only periodic polls and block-clock turns defer to the regional leader
-	// lease; refusal/settle/fork asks always verify directly when stale.
-	if reason != common.AskPoll && reason != common.AskClock {
+// tryHeadMeshLease coordinates the regional single-leader poller lease for an
+// AskPoll/AskClock that would otherwise start a new upstream HTTP fetch.
+// Returning (_, true) means a healthy regional leader holds the lease and this
+// follower skips the local HTTP fetch.
+func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duration) (time.Time, bool) {
+	if e.sharedHead == nil {
 		return time.Time{}, false
 	}
 
 	budget := e.headMeshFallbackBudget(pace)
-	peerFresh := !sharedRecv.IsZero() && now.Sub(sharedRecv) < budget
 
 	if e.headMeshCfg.IsFollowerOnly() {
-		if peerFresh {
+		e.headMeshMu.RLock()
+		sharedAt := e.sharedHeadAt
+		sharedRecv := e.sharedHeadRecvAt
+		e.headMeshMu.RUnlock()
+		if !sharedRecv.IsZero() && time.Since(sharedRecv) < budget {
 			e.emitHeadMeshEvent("follower_skip")
 			return sharedAt, true
 		}
@@ -216,14 +219,23 @@ func (e *EvmStatePoller) tryHeadMeshAnswer(ctx context.Context, need common.Head
 		return time.Time{}, false
 	}
 
-	if peerFresh {
+	// Read the latest shared snapshot after the lease round-trip so a header
+	// published while TryAcquireLease was in flight still counts as fresh.
+	e.headMeshMu.RLock()
+	sharedAt := e.sharedHeadAt
+	sharedRecv := e.sharedHeadRecvAt
+	e.headMeshMu.RUnlock()
+
+	now := time.Now()
+	if !sharedRecv.IsZero() && now.Sub(sharedRecv) < budget {
 		e.emitHeadMeshEvent("follower_skip")
 		return sharedAt, true
 	}
 	// Brief startup grace window while a healthy leader finishes its first poll.
+	// Return a zero evidence timestamp because no real header has arrived yet.
 	if sharedRecv.IsZero() && now.Sub(e.headMeshStartedAt) < e.headMeshCfg.FallbackAfter.Duration() {
 		e.emitHeadMeshEvent("follower_skip")
-		return now, true
+		return time.Time{}, true
 	}
 	e.emitHeadMeshEvent("stale_fallback")
 	return time.Time{}, false

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,8 +20,11 @@ import (
 
 type meshFakeUpstream struct {
 	*suggestGateUpstream
-	blockNum atomic.Int64
-	calls    atomic.Int32
+	blockNum    atomic.Int64
+	calls       atomic.Int32
+	latestCalls atomic.Int32
+	failErr     atomic.Pointer[error]
+	onLatest    atomic.Pointer[func(context.Context)]
 }
 
 func newMeshFakeUpstream(id, endpoint string, initialBlock int64) *meshFakeUpstream {
@@ -50,7 +54,22 @@ func (u *meshFakeUpstream) Forward(ctx context.Context, req *common.NormalizedRe
 			common.MustNewJsonRpcResponseFromBytes([]byte(`"1"`), []byte(`"0x1"`), nil),
 		), nil
 	}
+	if jrq.Method == "eth_syncing" {
+		return common.NewNormalizedResponse().WithJsonRpcResponse(
+			common.MustNewJsonRpcResponseFromBytes([]byte(`"1"`), []byte(`false`), nil),
+		), nil
+	}
+	isLatest := jrq.Method == "eth_getBlockByNumber" && len(jrq.Params) > 0 && jrq.Params[0] == "latest"
+	if isLatest {
+		if fn := u.onLatest.Load(); fn != nil && *fn != nil {
+			(*fn)(ctx)
+		}
+		u.latestCalls.Add(1)
+	}
 	u.calls.Add(1)
+	if ep := u.failErr.Load(); ep != nil && *ep != nil {
+		return nil, *ep
+	}
 	n := uint64(u.blockNum.Load())
 	raw := testHeader(n, testHash("a", n), testHash("a", n-1))
 	return common.NewNormalizedResponse().WithJsonRpcResponse(
@@ -70,9 +89,9 @@ func (r *recordingIntake) Observe(o Observation) bool {
 	return true
 }
 
-func (r *recordingIntake) PollFailed(string, time.Time)       {}
+func (r *recordingIntake) PollFailed(string, time.Time)         {}
 func (r *recordingIntake) PolledFinalized(string, SourceHeader) {}
-func (r *recordingIntake) PushSource(string) bool              { return false }
+func (r *recordingIntake) PushSource(string) bool               { return false }
 
 func (r *recordingIntake) last() (Observation, bool) {
 	r.mu.Lock()
@@ -385,4 +404,231 @@ func TestHeadMesh_SlowPollerLeaseAndSnapshotScaling(t *testing.T) {
 	assert.Equal(t, 6*time.Minute, p.headMeshLeaseTtl(180*time.Second))
 	assert.Equal(t, 15*time.Second, p.headMeshLeaseTtl(5*time.Second))
 	assert.Equal(t, headMeshMaxClockDriftAge, p.headMeshSnapshotTtl())
+}
+
+type countingSharedHead struct {
+	data.SharedHeadVariable
+	leaseAttempts atomic.Int32
+}
+
+func (c *countingSharedHead) TryAcquireLease(ctx context.Context, ttl time.Duration) (bool, error) {
+	c.leaseAttempts.Add(1)
+	return c.SharedHeadVariable.TryAcquireLease(ctx, ttl)
+}
+
+func TestHeadMesh_PeriodicPollPassDoesNotSkipOnJitterOrStarveFollowers(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	const (
+		interval      = 250 * time.Millisecond
+		fallbackAfter = 50 * time.Millisecond // < interval, matching typical slow-poller configs (budget = 300ms)
+	)
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "jitter-test",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	// Separate upstream counters sharing the exact same endpoint URL (same UniqueUpstreamKey)
+	// so we can assert the follower never triggers a direct stale_fallback latest fetch.
+	leaderUp := newMeshFakeUpstream("jitter-up", "https://jitter.example/rpc", 3000)
+	leaderUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+	followerUp := newMeshFakeUpstream("jitter-up", "https://jitter.example/rpc", 3000)
+	followerUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
+	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
+
+	// t=0: Bootstrap Poll fetches block 3000 and seeds lastPollAt on leader;
+	// follower receives block 3000 and records lastPollAt via its own initial pass.
+	require.NoError(t, pLeader.Poll(ctx))
+	assert.Equal(t, int32(1), leaderUp.latestCalls.Load())
+	require.Eventually(t, func() bool {
+		o, ok := inFollower.last()
+		return ok && o.Header.Cursor().Number == 3000
+	}, 2*time.Second, 5*time.Millisecond)
+	pFollower.pollPass(interval)
+	assert.Equal(t, int32(0), followerUp.latestCalls.Load())
+
+	// t=150ms (< interval): simulate an early leader ticker wake.
+	// Without after=lastPollAt, withinPace(at, zero, now, 250ms) skipped this poll,
+	// leaving the follower's sharedRecv stuck at t=0.
+	leaderUp.blockNum.Store(3001)
+	followerUp.blockNum.Store(3001)
+	time.Sleep(150 * time.Millisecond)
+	pLeader.pollPass(interval)
+	assert.Equal(t, int32(2), leaderUp.latestCalls.Load(), "early periodic tick must still poll instead of skipping to 2*interval")
+
+	require.Eventually(t, func() bool {
+		o, ok := inFollower.last()
+		return ok && o.Header.Cursor().Number == 3001 && o.Kind == HeaderShared
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// t=320ms (> interval+fallbackAfter=300ms since t=0, but 170ms < interval since t=150ms):
+	// if the leader had skipped at t=150ms, the follower would now exceed budget(300ms)
+	// and fire a direct stale_fallback fetch on followerUp. With the fix, the follower
+	// consumes the t=150ms publish and skips without any upstream latest call.
+	time.Sleep(170 * time.Millisecond)
+	pFollower.pollPass(interval)
+	assert.Equal(t, int32(0), followerUp.latestCalls.Load(), "follower must not hit stale_fallback across interval+fallbackAfter when leader polls on schedule")
+
+	// Spec §6.8 preservation: an explicit mid-interval fetch (e.g. refusal Ask)
+	// taken strictly after lastPollAt must still satisfy the leader's next pollPass.
+	leaderUp.blockNum.Store(3002)
+	time.Sleep(20 * time.Millisecond) // > debounceInterval(10ms), < interval(250ms)
+	refusalAns := pLeader.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskRefusal)
+	require.NoError(t, refusalAns.Err)
+	assert.Equal(t, common.AskFetched, refusalAns.Outcome)
+	assert.Equal(t, int32(3), leaderUp.latestCalls.Load())
+
+	pLeader.pollPass(interval)
+	assert.Equal(t, int32(3), leaderUp.latestCalls.Load(), "pollPass must still reuse a newer mid-interval fetch")
+}
+
+func TestHeadMesh_LocalDebounceInflightAndBackoffDoNotTouchLease(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "lease-guard-test",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(2 * time.Second),
+	}
+
+	sharedUp := newMeshFakeUpstream("lease-guard-up", "https://lease-guard.example/rpc", 4000)
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", sharedUp, hmCfg)
+	pHealthy, _ := newHeadMeshTestPoller(t, hub, "pod-healthy", sharedUp, hmCfg)
+
+	wrapped := &countingSharedHead{SharedHeadVariable: pLeader.sharedHead}
+	pLeader.sharedHead = wrapped
+
+	// 1. Initial poll acquires lease once and fetches.
+	ans1 := pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ans1.Err)
+	assert.Equal(t, common.AskFetched, ans1.Outcome)
+	assert.Equal(t, int32(1), wrapped.leaseAttempts.Load())
+	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
+
+	// Clear received shared head so tryHeadMeshFresh does not short-circuit; local
+	// a.last withinPace debounce must resolve without calling TryAcquireLease.
+	pLeader.headMeshMu.Lock()
+	pLeader.sharedHeadAt = time.Time{}
+	pLeader.sharedHeadRecvAt = time.Time{}
+	pLeader.headMeshMu.Unlock()
+
+	ansDebounced := pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ansDebounced.Err)
+	assert.Equal(t, common.AskInflight, ansDebounced.Outcome)
+	assert.Equal(t, int32(1), wrapped.leaseAttempts.Load(), "fresh local debounce must not touch Redis lease")
+	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
+
+	// 2. Concurrent AskPoll joining an in-flight local fetch must not touch Redis lease.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce sync.Once
+	gateFn := func(callCtx context.Context) {
+		blockOnce.Do(func() {
+			close(entered)
+			select {
+			case <-release:
+			case <-callCtx.Done():
+			}
+		})
+	}
+	sharedUp.onLatest.Store(&gateFn)
+	sharedUp.blockNum.Store(4001)
+
+	done1 := make(chan common.HeadAnswer, 1)
+	go func() {
+		done1 <- pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, ans1.At, common.AskPoll)
+	}()
+	<-entered
+	assert.Equal(t, int32(2), wrapped.leaseAttempts.Load())
+
+	joined := make(chan struct{})
+	var joinOnce sync.Once
+	hook := func(e *EvmStatePoller, m AskMet) {
+		if e == pLeader && m.Outcome == common.AskInflight && !m.InHand {
+			joinOnce.Do(func() { close(joined) })
+		}
+	}
+	AskHook.Store(&hook)
+	defer AskHook.Store(nil)
+
+	done2 := make(chan common.HeadAnswer, 1)
+	go func() {
+		done2 <- pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, ans1.At, common.AskPoll)
+	}()
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for concurrent AskPoll to join inflight fetch")
+	}
+	close(release)
+	res1 := <-done1
+	res2 := <-done2
+	AskHook.Store(nil)
+	require.NoError(t, res1.Err)
+	require.NoError(t, res2.Err)
+	assert.Equal(t, common.AskFetched, res1.Outcome)
+	assert.Equal(t, common.AskInflight, res2.Outcome)
+	assert.Equal(t, int32(2), wrapped.leaseAttempts.Load(), "AskPoll joining local inflight fetch must not touch Redis lease")
+	sharedUp.onLatest.Store(nil)
+
+	// 3. Failure backoff must not renew or acquire the Redis lease, allowing a
+	// healthy peer to take over leadership once the lease expires.
+	pLeader.stateMu.Lock()
+	pLeader.debounceInterval = 150 * time.Millisecond // backoffDelay(150ms, 1) = 300ms
+	pLeader.stateMu.Unlock()
+
+	var upstreamErr error = common.NewErrEndpointTransportFailure(&url.URL{Scheme: "https", Host: "lease-guard.example"}, errors.New("upstream 503 unavailable"))
+	sharedUp.failErr.Store(&upstreamErr)
+	failAns := pLeader.Ask(ctx, common.HeadNeedHash, 150*time.Millisecond, res1.At, common.AskPoll)
+	require.Error(t, failAns.Err)
+	assert.Equal(t, int32(3), wrapped.leaseAttempts.Load())
+
+	// Expire leader lease; while pLeader is in failure backoff, its poll attempts
+	// must NOT re-acquire the lease, so pHealthy takes leadership immediately.
+	hub.ExpireAllLeases()
+	backoffAns := pLeader.Ask(ctx, common.HeadNeedHash, 150*time.Millisecond, failAns.At, common.AskPoll)
+	assert.Equal(t, common.AskBackoff, backoffAns.Outcome)
+	assert.Equal(t, int32(3), wrapped.leaseAttempts.Load(), "backed-off poller must not acquire or renew Redis lease")
+
+	sharedUp.failErr.Store(nil)
+	sharedUp.blockNum.Store(4002)
+	healthyAns := pHealthy.Ask(ctx, common.HeadNeedHash, 5*time.Second, res1.At, common.AskPoll)
+	require.NoError(t, healthyAns.Err)
+	assert.Equal(t, common.AskFetched, healthyAns.Outcome)
+}
+
+func TestHeadMesh_StartupGraceReturnsZeroEvidenceTimestamp(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "startup-grace-test",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(2 * time.Second),
+	}
+
+	// Leader acquires the lease while pub/sub delivery is paused so follower has
+	// no shared header yet and hits the startup grace branch.
+	hub.SetDropPubSub(true)
+	sharedUp := newMeshFakeUpstream("grace-up", "https://grace.example/rpc", 5000)
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", sharedUp, hmCfg)
+	pFollower, _ := newHeadMeshTestPoller(t, hub, "pod-follower", sharedUp, hmCfg)
+
+	require.NoError(t, pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll).Err)
+	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
+
+	graceAns := pFollower.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, graceAns.Err)
+	assert.Equal(t, common.AskSharedFresh, graceAns.Outcome)
+	assert.True(t, graceAns.At.IsZero(), "startup grace with no received header must return zero At so callers do not record a synthetic future timestamp")
+	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
 }
