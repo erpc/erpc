@@ -182,50 +182,18 @@ func (n *Network) ClientRequested() {
 	evm.ClientRequested(n)
 }
 
-// PollDemandActive reports whether the network's upstreams poll on this
-// instance (spec §6.8 poll demand).
-func (n *Network) PollDemandActive() bool {
-	return n.pollDemand == nil || n.pollDemand.Active()
-}
-
-// pollWoke runs at each wake of the network's pollers; spell: it ended a
-// quiet spell.
-func (n *Network) pollWoke(spell bool) {
-	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(1)
-	if !spell {
-		return
+// pollDemandChanged runs at each change of the network's poll demand
+// (spec §6.8): the gauge follows it, and a wake ends the behind streaks,
+// since no poll ran in the spell before it to prove an upstream stalled.
+func (n *Network) pollDemandChanged(active bool) {
+	v := 0.0
+	if active {
+		v = 1
 	}
-	if n.metricsTracker != nil {
+	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(v)
+	if active && n.metricsTracker != nil {
 		n.metricsTracker.ResumeHeads(n.networkId)
 	}
-	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
-		evm.Woke(n)
-	}
-}
-
-// pollQuiet runs when a quiet spell begins: the gauges a poll moves stop,
-// and the lags read 0 until the wake (spec §17 erpc_network_poll_demand).
-func (n *Network) pollQuiet() {
-	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(0)
-	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
-		return
-	}
-	if n.chainTracker != nil {
-		n.chainTracker.Quieted()
-	}
-	zero := func(l *servedTipLane) {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.gauges != nil {
-			l.gauges.latest.lag.Set(0)
-			l.gauges.finalized.lag.Set(0)
-		}
-	}
-	zero(&n.servedTipAll)
-	n.servedTipLanes.Range(func(_, l any) bool {
-		zero(l.(*servedTipLane))
-		return true
-	})
 }
 
 // wait waits, once the app ctx ended, until no goroutine of the network's

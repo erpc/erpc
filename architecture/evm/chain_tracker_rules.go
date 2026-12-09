@@ -916,7 +916,6 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 	s.answers[id] = nd
 	if t.votes[id] == nd {
 		t.voteAt[id] = maxTime(t.voteAt[id], a.At)
-		t.headAt[id] = maxTime(t.headAt[id], a.At)
 	}
 	t.walkFrom(nd, id)
 }
@@ -1182,14 +1181,6 @@ func (t *ChainTracker) demand() (pace time.Duration, ok bool) {
 		return 0, false
 	}
 	return n.EvmHeadsDemand()
-}
-
-// pollDemand reports whether the tracker's network has poll demand on this
-// instance (spec §6.8): in a quiet spell no poll moves the pins, and the
-// confirm lag exports 0 (§17 erpc_network_poll_demand).
-func (t *ChainTracker) pollDemand() bool {
-	n, ok := t.network.(interface{ PollDemandActive() bool })
-	return !ok || n.PollDemandActive()
 }
 
 // followInterval is the integrity follow tap's pace (spec §3 demand).

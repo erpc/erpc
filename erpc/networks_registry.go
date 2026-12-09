@@ -208,7 +208,7 @@ func NewNetwork(
 	if policyEngine != nil {
 		policyEngine.OnEligibleChanged(network.networkId, network.headsChanged)
 	}
-	network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollWoke, network.pollQuiet)
+	network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollDemandChanged)
 	telemetry.MetricNetworkPollDemand.WithLabelValues(projectId, network.Label()).Set(0)
 	if upstreamsRegistry != nil {
 		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.upstreamJoined)
