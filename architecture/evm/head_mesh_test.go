@@ -421,8 +421,8 @@ func TestHeadMesh_PeriodicPollPassDoesNotSkipOnJitterOrStarveFollowers(t *testin
 	hub := data.NewInMemoryHeadMeshHub()
 	en := true
 	const (
-		interval      = 400 * time.Millisecond
-		fallbackAfter = 60 * time.Millisecond // < interval, matching typical slow-poller configs
+		interval      = 250 * time.Millisecond
+		fallbackAfter = 50 * time.Millisecond // < interval, matching typical slow-poller configs (budget = 300ms)
 	)
 	hmCfg := &common.HeadMeshConfig{
 		Enabled:       &en,
@@ -431,48 +431,60 @@ func TestHeadMesh_PeriodicPollPassDoesNotSkipOnJitterOrStarveFollowers(t *testin
 		FallbackAfter: common.Duration(fallbackAfter),
 	}
 
-	sharedUp := newMeshFakeUpstream("jitter-up", "https://jitter.example/rpc", 3000)
-	sharedUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
-	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", sharedUp, hmCfg)
-	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", sharedUp, hmCfg)
+	// Separate upstream counters sharing the exact same endpoint URL (same UniqueUpstreamKey)
+	// so we can assert the follower never triggers a direct stale_fallback latest fetch.
+	leaderUp := newMeshFakeUpstream("jitter-up", "https://jitter.example/rpc", 3000)
+	leaderUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+	followerUp := newMeshFakeUpstream("jitter-up", "https://jitter.example/rpc", 3000)
+	followerUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
 
-	// Bootstrap Poll fetches block 3000 and seeds lastPollAt.
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
+	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
+
+	// t=0: Bootstrap Poll fetches block 3000 and seeds lastPollAt on leader;
+	// follower receives block 3000 and records lastPollAt via its own initial pass.
 	require.NoError(t, pLeader.Poll(ctx))
-	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
+	assert.Equal(t, int32(1), leaderUp.latestCalls.Load())
 	require.Eventually(t, func() bool {
 		o, ok := inFollower.last()
 		return ok && o.Header.Cursor().Number == 3000
 	}, 2*time.Second, 5*time.Millisecond)
+	pFollower.pollPass(interval)
+	assert.Equal(t, int32(0), followerUp.latestCalls.Load())
 
-	// Simulate an early ticker wake (strictly < interval after Bootstrap's fetch):
-	// previously withinPace(at, zero, now, interval) returned true, causing the
-	// leader to skip the entire tick and pushing followers past interval + fallbackAfter.
-	sharedUp.blockNum.Store(3001)
-	time.Sleep(30 * time.Millisecond)
+	// t=150ms (< interval): simulate an early leader ticker wake.
+	// Without after=lastPollAt, withinPace(at, zero, now, 250ms) skipped this poll,
+	// leaving the follower's sharedRecv stuck at t=0.
+	leaderUp.blockNum.Store(3001)
+	followerUp.blockNum.Store(3001)
+	time.Sleep(150 * time.Millisecond)
 	pLeader.pollPass(interval)
-	assert.Equal(t, int32(2), sharedUp.latestCalls.Load(), "early periodic tick must still poll instead of skipping to 2*interval")
+	assert.Equal(t, int32(2), leaderUp.latestCalls.Load(), "early periodic tick must still poll instead of skipping to 2*interval")
 
 	require.Eventually(t, func() bool {
 		o, ok := inFollower.last()
 		return ok && o.Header.Cursor().Number == 3001 && o.Kind == HeaderShared
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Follower receives the leader's publish and skips its own periodic pass without
-	// triggering stale_fallback (still 2 latest calls total).
+	// t=320ms (> interval+fallbackAfter=300ms since t=0, but 170ms < interval since t=150ms):
+	// if the leader had skipped at t=150ms, the follower would now exceed budget(300ms)
+	// and fire a direct stale_fallback fetch on followerUp. With the fix, the follower
+	// consumes the t=150ms publish and skips without any upstream latest call.
+	time.Sleep(170 * time.Millisecond)
 	pFollower.pollPass(interval)
-	assert.Equal(t, int32(2), sharedUp.latestCalls.Load(), "follower must not fall back when leader polls on schedule")
+	assert.Equal(t, int32(0), followerUp.latestCalls.Load(), "follower must not hit stale_fallback across interval+fallbackAfter when leader polls on schedule")
 
 	// Spec §6.8 preservation: an explicit mid-interval fetch (e.g. refusal Ask)
 	// taken strictly after lastPollAt must still satisfy the leader's next pollPass.
-	sharedUp.blockNum.Store(3002)
-	time.Sleep(20 * time.Millisecond) // > debounceInterval(10ms), < interval(120ms)
+	leaderUp.blockNum.Store(3002)
+	time.Sleep(20 * time.Millisecond) // > debounceInterval(10ms), < interval(250ms)
 	refusalAns := pLeader.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskRefusal)
 	require.NoError(t, refusalAns.Err)
 	assert.Equal(t, common.AskFetched, refusalAns.Outcome)
-	assert.Equal(t, int32(3), sharedUp.latestCalls.Load())
+	assert.Equal(t, int32(3), leaderUp.latestCalls.Load())
 
 	pLeader.pollPass(interval)
-	assert.Equal(t, int32(3), sharedUp.latestCalls.Load(), "pollPass must still reuse a newer mid-interval fetch")
+	assert.Equal(t, int32(3), leaderUp.latestCalls.Load(), "pollPass must still reuse a newer mid-interval fetch")
 }
 
 func TestHeadMesh_LocalDebounceInflightAndBackoffDoNotTouchLease(t *testing.T) {
