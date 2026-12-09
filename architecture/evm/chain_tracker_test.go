@@ -2195,3 +2195,118 @@ func mustParseHeader(t *testing.T, raw json.RawMessage) *chainHeader {
 	require.NoError(t, err)
 	return h
 }
+
+type singleVendorChain struct {
+	*servedChain
+}
+
+func (n *singleVendorChain) EvmHashVoters(string, time.Duration) HashVoters {
+	return HashVoters{
+		Voters:  []string{"a"},
+		Hash:    []string{"a"},
+		Need:    1,
+		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a"}, Distinct: 1},
+	}
+}
+
+func TestChainTracker_UnservedWalkCap(t *testing.T) {
+	t.Run("multi-block poll jump on unserved HTTP lane triggers zero ancestor fetches", func(t *testing.T) {
+		ctx := t.Context()
+		net := newServedChain(t, "evm:unserved-gap")
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("a", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 30; n++ {
+			h := testHash("a", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Observe("b", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		// 10 -> 20 (9 skipped blocks): unserved HTTP lane must not walk backwards.
+		c.Observe("a", raws[20], true)
+		c.Observe("b", raws[20], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 20
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "wide poll jump must not trigger ancestor walks on unserved lane")
+	})
+
+	t.Run("single-vendor unserved HTTP lane skips even 1-block walks", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{servedChain: newServedChain(t, "evm:unserved-single")}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("b", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("b", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		// 10 -> 12 (1 skipped block) on 1-vendor chain: single voter is already quorum.
+		c.Observe("a", raws[12], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 12
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "single-vendor unserved lane needs zero ancestor walks")
+	})
+
+	t.Run("served streaming lane still walks multi-block gaps in full", func(t *testing.T) {
+		ctx := t.Context()
+		net := newServedChain(t, "evm:served-gap")
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+
+		parent := testHash("c", 0)
+		raws := make(map[uint64]json.RawMessage)
+		hashes := make(map[uint64]string)
+		for n := uint64(1); n <= 20; n++ {
+			h := testHash("c", n)
+			raw := testHeader(n, h, parent)
+			hashes[n] = h
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Observe("b", raws[10], true)
+		c.Sync(ctx)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[15], true)
+		c.Observe("b", raws[15], true)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			got, ok := c.HashAt(12)
+			return ok && got == hashes[12]
+		}, 5*time.Second, 5*time.Millisecond, "served lane must still walk ancestor chain")
+		assert.GreaterOrEqual(t, net.fetches.Load()-before, int32(4), "served lane walks blocks 14..11")
+	})
+}

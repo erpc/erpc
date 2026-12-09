@@ -204,7 +204,7 @@ Legend:
 | 48 | `ErrUpstreamExcludedByPolicy` | yes | yes | — | — | **Dead code** — zero production call sites; exclusion is structural |
 | 49 | `ErrEndpointUnauthorized` | no | yes | 401 | −32016 | provider 401/403 |
 | 50 | `ErrEndpointUnsupported` | no | yes | 200 | −32601 | — |
-| 51 | `ErrEndpointClientSideException` | yes | yes (default) | 200 | from cause | N:no set by some normalizer branches (rules 17, 18d) |
+| 51 | `ErrEndpointClientSideException` | yes (no when N:no) | yes (default) | 200 | from cause | N:no (and U:no) set by terminal client-error branches (EVM rules 17, 19d, 19f; gRPC/BDS `InvalidArgument`; SVM client errors) |
 | 52 | `ErrEndpointExecutionException` | no | no | 200 | 3 or −32003 | N:yes overridden for `eth_sendRawTransaction` reverts |
 | 53 | `ErrEndpointTransportFailure` | yes | yes | — | −32603 | URL stripped from cause msg (credential hygiene) |
 | 54 | `ErrEndpointServerSideException` | yes | yes | 200 | from cause | `originalStatusCode` stored in details |
@@ -293,12 +293,14 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 15b | same outer AND ("header"\|"block"\|"transaction"\|"state") | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 15c | same outer, neither 15a nor 15b | `ErrEndpointClientSideException` | −32600 | yes | yes |
 | 16 | status 415/405, code −32601/−32004/−32001, "Unsupported method", "not supported", "method is not whitelisted" — **must follow "not found" rules** | `ErrEndpointUnsupported` | −32601 | no | yes |
-| 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | yes | **no** |
-| 18a | "tx of type", Envio type errors | `ErrEndpointClientSideException` | −32601 | yes | yes |
-| 18b | code == −32600 AND data contains "validation errors in batch" | `ErrEndpointClientSideException` | −32000 | yes | yes |
-| 18c | code == −32602 or −32600 (generic) | `ErrEndpointClientSideException` | −32602 | yes | yes |
-| 18d | "param is required", "Invalid Request", "invalid argument", "invalid params" | `ErrEndpointClientSideException` | −32602 | yes | **no** |
-| 19 | status 401/403, "invalid api key", "key is inactive", "unauthorized" | `ErrEndpointUnauthorized` | −32016 | no | yes |
+| 17 | Malformed tx: "rlp: expected input list", "typed transaction too short", "invalid transaction" | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
+| 18 | status 401/403, "not allowed to access", "invalid api key", "key is inactive", "unauthorized" — **checked before invalid-argument rules** so rejected upstream credentials always fail over | `ErrEndpointUnauthorized` | −32016 | no | yes |
+| 19a | "tx of type", Envio type errors | `ErrEndpointClientSideException` | −32601 | yes | yes (explicit sweep) |
+| 19b | code == −32600 AND data contains "validation errors in batch" (other −32600 falls through to rule 20) | `ErrEndpointClientSideException` | −32000 | yes | yes |
+| 19c | code == −32602 (non-5xx): compatibility rejection at a declared block-selector position (`ReqRefs`) for a valid EIP-1898 object block selector, bare 32-byte block-hash selector (including leading-zero hashes), or `"finalized"`/`"safe"`/`"pending"` block tag (including nested filter `fromBlock`/`toBlock` tags) | `ErrEndpointClientSideException` | −32602 | yes | yes (explicit sweep) |
+| 19d | code == −32602 (non-5xx) establishing a verified protocol violation (malformed `common.Address`, contradictory `cannot specify both` / `mutually exclusive` fields, invalid hex byte/character, `> 256 bits` overflow, empty `params: []` missing required param, or malformed EIP-1898/EIP-234 selector object at a declared selector position) | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
+| 19e | code == −32602 (all other replies: arity mismatches, unknown fields, short/odd-length storage keys such as Erigon vs Geth `eth_getProof`, scalar hash-vs-number selectors, unrecognized vendor phrasings, or HTTP 5xx) | `ErrEndpointClientSideException` | −32602 | yes | yes |
+| 19f | Non-−32602/−32600 codes (non-5xx) with explicit invalid-argument/request phrases ("param is required", "Invalid Request", "validation errors", "invalid argument", "invalid params", "Bad request input parameters") | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | 20 | Fallback (everything else) | `ErrEndpointServerSideException` | passthrough vendor code | yes | yes |
 | 21 | 200-OK result begins with `0x08c379a0` at `dt[1:11]` (index 0 is JSON quote) | `ErrEndpointExecutionException` | 3 | no | no |
 | 22 | `trace_*`/`debug_*`/`eth_trace*` AND raw body contains "execution timeout" (string scan, not JSON) | `ErrEndpointServerSideException` | −32015 | yes | yes |
@@ -311,14 +313,14 @@ Entry point: <SourceLink file="common/grpc_errors.go" lines="12" />. BDS error c
 |---|---|---|---|---|
 | BDS `UNSUPPORTED_BLOCK_TAG`, `UNSUPPORTED_METHOD` | `ErrEndpointUnsupported` | −32601 | no | yes |
 | BDS `RANGE_OUTSIDE_AVAILABLE` | `ErrEndpointMissingData` | −32014 | yes | yes |
-| BDS `INVALID_PARAMETER`, `INVALID_REQUEST` | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| BDS `INVALID_PARAMETER`, `INVALID_REQUEST` | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | BDS `RATE_LIMITED` | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | BDS `TIMEOUT_ERROR` | `ErrEndpointRequestTimeout` | −32015 | yes | yes |
 | BDS `RANGE_TOO_LARGE` | `ErrEndpointRequestTooLarge` (`evm_block_range`) | −32012 | no | yes |
 | BDS `INTERNAL_ERROR` | `ErrEndpointServerSideException` | −32603 | yes | yes |
 | gRPC `Canceled` | `ErrEndpointRequestCanceled` | — | yes | yes |
 | gRPC `Unimplemented` | `ErrEndpointUnsupported` | −32601 | no | yes |
-| gRPC `InvalidArgument` | `ErrEndpointClientSideException` | −32602 | yes | **no** |
+| gRPC `InvalidArgument` | `ErrEndpointClientSideException` | −32602 | **no** | **no** |
 | gRPC `ResourceExhausted` | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | gRPC `DeadlineExceeded` | `ErrEndpointRequestTimeout` | −32015 | yes | yes |
 | gRPC `Unauthenticated`, `PermissionDenied` | `ErrEndpointUnauthorized` | −32016 | no | yes |
@@ -379,7 +381,7 @@ In particular:
 | `-32000` | generic server-error bucket | see below | see below | Disambiguated by message text. |
 | anything else | newer agave codes | `ErrEndpointServerSideException` | yes | agave appends codes over time; the default is deliberately safe rather than surprising. The raw code is kept. |
 
-**`WithRetryableTowardNetwork(false)` on the client-side rows scopes the opt-out to SVM only** — EVM's `ClientSideException` still retries, which is its default.
+**`WithRetryableTowardNetwork(false)` on the SVM client-side rows stops both network and same-upstream retries** (`IsRetryableTowardsUpstream` honors the opt-out on `ErrEndpointClientSideException`), matching EVM rules 19d/19f and gRPC/BDS `InvalidArgument` while leaving generic EVM `-32602` retryable by default.
 
 #### The `-32000` bucket
 
@@ -401,7 +403,7 @@ Some vendors put everything in `-32000`. eRPC disambiguates by message text, and
 | 401 / 403 | `ErrEndpointUnauthorized` | upstream's code, else `-32600` | **Outranks the JSON-RPC body.** Helius and QuickNode return 401/403 *with* an error object; reading that body first sent an expired API key down whichever generic path its code happened to map to. The upstream's message and `data` still ride along. |
 | 429 | `ErrEndpointCapacityExceeded` | `-32000` | |
 | 5xx | `ErrEndpointServerSideException` | `-32603` | Retryable. |
-| other 4xx | `ErrEndpointClientSideException` | `-32602` | Non-retryable toward network — typically an auth/config issue. |
+| other 4xx | `ErrEndpointClientSideException` | `-32602` | Non-retryable toward network and upstream — typically an auth/config issue. |
 
 #### Deterministic codes when upstreams disagree
 

@@ -30,9 +30,10 @@ const (
 
 // Variables so tests run fast.
 var (
-	missingBlockHashTTL = 60 * time.Second
-	pendingTagOffFor    = 10 * time.Minute
-	pendingStreakWindow = 1 * time.Minute
+	missingBlockHashTTL  = 60 * time.Second
+	pendingTagOffFor     = 10 * time.Minute
+	pendingStreakWindow  = 1 * time.Minute
+	getLogsRangeLimitTTL = 10 * time.Minute
 )
 
 // blockHashIndex remembers immutable (blockHash -> blockNumber) mappings seen
@@ -350,5 +351,78 @@ func (n *Network) recordEvmRoutingFeedback(ctx context.Context, req *common.Norm
 				}
 			}
 		}
+	}
+}
+
+// getLogsRangeMemory remembers per-upstream eth_getLogs block-range limits
+// learned from deterministic range-limit rejections. Entries expire after
+// getLogsRangeLimitTTL so upgraded vendor plans recover automatically.
+// Zero value is ready for use.
+type getLogsRangeMemory struct {
+	mu     sync.RWMutex
+	limits map[string]learnedRangeLimit
+}
+
+type learnedRangeLimit struct {
+	maxBlocks int64
+	until     time.Time
+}
+
+func (m *getLogsRangeMemory) learned(upstreamId string, now time.Time) int64 {
+	m.mu.RLock()
+	entry, ok := m.limits[upstreamId]
+	m.mu.RUnlock()
+	if !ok || !now.Before(entry.until) {
+		return 0
+	}
+	return entry.maxBlocks
+}
+
+func (m *getLogsRangeMemory) noteLimit(upstreamId string, maxBlocks int64, now time.Time) (int64, bool) {
+	if upstreamId == "" || maxBlocks <= 0 {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limits == nil {
+		m.limits = make(map[string]learnedRangeLimit, 8)
+	}
+	until := now.Add(getLogsRangeLimitTTL)
+	if cur, ok := m.limits[upstreamId]; ok && now.Before(cur.until) {
+		if cur.maxBlocks < maxBlocks {
+			// A looser observation must not refresh or extend an active tighter cap;
+			// letting the tighter cap expire on its original TTL ensures automatic
+			// recovery when a provider raises its limit.
+			return cur.maxBlocks, false
+		}
+		if cur.maxBlocks == maxBlocks {
+			m.limits[upstreamId] = learnedRangeLimit{maxBlocks: cur.maxBlocks, until: until}
+			return cur.maxBlocks, false
+		}
+	}
+	m.limits[upstreamId] = learnedRangeLimit{maxBlocks: maxBlocks, until: until}
+	return maxBlocks, true
+}
+
+// LearnedGetLogsMaxRange implements evm.GetLogsRangeMemory.
+func (n *Network) LearnedGetLogsMaxRange(upstreamId string) int64 {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return 0
+	}
+	return n.getLogsMaxRange.learned(upstreamId, time.Now())
+}
+
+// NoteGetLogsRangeLimit implements evm.GetLogsRangeMemory.
+func (n *Network) NoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated && n.logger != nil {
+		n.logger.Debug().
+			Str("network", n.Label()).
+			Str("upstream", upstreamId).
+			Int64("maxBlocks", applied).
+			Dur("ttl", getLogsRangeLimitTTL).
+			Msg("eth_getLogs range memory: learned per-upstream max block range")
 	}
 }
