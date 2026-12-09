@@ -1,0 +1,84 @@
+name: PR Public Hygiene
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-public-hygiene:
+    name: Keep PR Self-Contained and Public
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40 # v2.20.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Run public hygiene unit tests
+        run: node --test .github/scripts/check-public-hygiene.test.mjs
+
+      - name: Check PR metadata for private links, tracker IDs, and private repo refs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user?.login ?? "";
+
+            const ALLOWED_BOTS = new Set([
+              "dependabot[bot]",
+              "renovate[bot]",
+            ]);
+            if (ALLOWED_BOTS.has(author)) {
+              core.info(`Skipping public hygiene check for allowed bot: ${author}`);
+              return;
+            }
+
+            const { checkPublicHygiene } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/check-public-hygiene.mjs`
+            );
+
+            const { errors, warnings } = await checkPublicHygiene({
+              title: pr.title ?? "",
+              body: pr.body ?? "",
+              checkRepoVisibility: async (owner, repo) => {
+                try {
+                  await github.rest.repos.get({ owner, repo });
+                  return "public";
+                } catch (err) {
+                  if (err?.status === 404) return "private";
+                  core.warning(`Could not verify visibility of ${owner}/${repo}: ${err?.message ?? err}`);
+                  return "unknown";
+                }
+              },
+            });
+
+            for (const warning of warnings) {
+              core.warning(warning);
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(
+                [
+                  "PR metadata contains non-public references:",
+                  ...errors.map((e) => `- ${e}`),
+                  "",
+                  "Keep PR titles, descriptions, comments, and diffs strictly in eRPC terms without private repo links, tracker IDs, or internal URLs.",
+                ].join("\n")
+              );
+              return;
+            }
+
+            core.info("Public hygiene check passed.");
