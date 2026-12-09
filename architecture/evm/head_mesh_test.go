@@ -520,8 +520,8 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 			}
 		}()
 	}
-	dA := common.NewPollDemand(cooldown, nil, nil)
-	dB := common.NewPollDemand(cooldown, nil, nil)
+	dA := common.NewPollDemand(cooldown, nil)
+	dB := common.NewPollDemand(cooldown, nil)
 	stopA := make(chan struct{})
 	clients(dA, stopA)
 	clients(dB, stopAll)

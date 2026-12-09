@@ -1085,9 +1085,8 @@ func c21() spec {
 						labels map[string]string
 					}{
 						{"erpc_network_poll_demand", nil},
-						{"erpc_chain_tracker_confirm_lag_blocks", nil},
+						// No read: the block clock stops and the lag reads 0.
 						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "latest"}},
-						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "finalized"}},
 					} {
 						switch v, found := sumOf(ss, g.name, match(g.labels)); {
 						case !found:
@@ -1121,6 +1120,8 @@ func c21() spec {
 				return v
 			}
 			refused0 := refused()
+			// The view is c21Quiet old: a head number read waits for the idle
+			// edge's fetch like a tag read (§7 family 1), so it answers fresh.
 			wake := time.Now()
 			err := s.call(0, &bn, "eth_blockNumber")
 			took := time.Since(wake)

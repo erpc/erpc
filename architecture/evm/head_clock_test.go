@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -590,7 +591,9 @@ func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, 
 // The idle edge's fetch ends the edge only by its answer (spec §6.8): its
 // hedge, with the one voter busy, left the edge open, so the read waits
 // for the head the fetch brings, at most W. Ended at the hedge, the read
-// served the view from before the idle spell.
+// served the view from before the idle spell. A head number read waits
+// too when the view's Head is more than W old, as after a quiet spell
+// (§6.8 poll demand), and answers a fresh view at once.
 func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 	w := health.FreshnessWindow(500 * time.Millisecond)
 	// The walk's fetch of 9 answers this long after the edge's answer:
@@ -602,9 +605,13 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 		head   uint64
 		from   time.Duration
 		to     time.Duration
+		number bool
+		fresh  bool // the view's headers are minted now, not in 2023
 	}{
-		{"ends once the view reaches the fetch's answer", time.Second, 10, time.Second + walk, w},
-		{"ends at W without one", 0, 5, w, w + time.Second},
+		{"ends once the view reaches the fetch's answer", time.Second, 10, time.Second + walk, w, false, false},
+		{"ends at W without one", 0, 5, w, w + time.Second, false, false},
+		{"a head number of a view older than W waits too", time.Second, 10, time.Second + walk, w, true, false},
+		{"a head number of a fresh view does not wait", 0, 5, 0, 100 * time.Millisecond, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &edgeNet{servedChain: newServedChain(t, "evm:edge-hedge"), answer: make(chan struct{})}
@@ -623,7 +630,11 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 				}
 			})
 			for k := uint64(1); k <= 5; k++ {
-				h, err := parseChainHeader(testHeader(k, testHash("c", k), testHash("c", k-1)))
+				raw := testHeader(k, testHash("c", k), testHash("c", k-1))
+				if tc.fresh {
+					raw = json.RawMessage(fmt.Sprintf(`{"number":"0x%x","hash":"%s","parentHash":"%s","timestamp":"0x%x"}`, k, testHash("c", k), testHash("c", k-1), time.Now().Unix()))
+				}
+				h, err := parseChainHeader(raw)
 				require.NoError(t, err)
 				n.c.observeSource("node-a", h, time.Now(), HeaderPolled)
 			}
@@ -636,7 +647,7 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 				time.AfterFunc(tc.answer+walk, func() { n.release("0x9") })
 			}
 			start := time.Now()
-			n.c.LatestRead(t.Context(), false)
+			n.c.LatestRead(t.Context(), tc.number)
 			took := time.Since(start)
 			assert.GreaterOrEqual(t, took, tc.from, "the read waits for the edge")
 			assert.Less(t, took, tc.to)

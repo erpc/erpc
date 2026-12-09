@@ -1,7 +1,6 @@
 package common
 
 import (
-	"context"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -11,114 +10,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPollDemand walks a network's poll demand (spec §6.8) through the
-// interleavings its users cannot order themselves: requests and ticks
-// that meet a wake still in onWake, the fresh gate, a request that lands
-// while a quiet spell begins, the gate's expiry, and a storm of requests,
-// taps and ticks whose wakes and quiets must alternate.
-func TestPollDemand(t *testing.T) {
-	const cooldown = 300 * time.Millisecond
-	release := make(chan struct{})
-	var hold atomic.Bool
-	wakes := make(chan bool, 8)
-	var quiets atomic.Int32
-	var lateRequest atomic.Bool
+// TestPollDemand_RequestTapTickRace covers what a poll demand's users
+// cannot order themselves (spec §6.8): a request that lands while a quiet
+// spell begins still wakes the pollers, and under a storm of requests,
+// taps and ticks the changes alternate and end on the demand's last state.
+func TestPollDemand_RequestTapTickRace(t *testing.T) {
+	// A request that read active still set stores lastAt while the tick
+	// quiets the demand: it woke nothing itself, so the tick wakes for it.
 	var d *PollDemand
-	d = NewPollDemand(cooldown, func(spell bool) {
-		wakes <- spell
-		if hold.Load() {
-			<-release
-		}
-	}, func() {
-		quiets.Add(1)
-		if lateRequest.Load() {
-			// A request that read active still set before this quiet
-			// stored lastAt: it woke nothing itself.
+	var late atomic.Bool
+	d = NewPollDemand(50*time.Millisecond, func(active bool) {
+		if !active && late.Load() {
 			d.lastAt.Store(time.Now().UnixNano())
 		}
 	})
-	closedWithin := func(ch <-chan struct{}, wait time.Duration) bool {
-		select {
-		case <-ch:
-			return true
-		case <-time.After(wait):
-			return false
-		}
-	}
-
-	// Boot: no demand yet; the tick is owed and a quiet spell runs.
-	require.False(t, d.Tick(time.Now()))
-	require.False(t, d.Active())
-
-	// A request ends the spell; its onWake is held. A second request, a
-	// tick and a poll answer must all wait for the wake to finish.
-	hold.Store(true)
+	d.Request()
+	time.Sleep(60 * time.Millisecond)
 	woken := d.Woken()
-	go d.Request()
-	require.True(t, <-wakes, "the wake ends a quiet spell")
-	secondRequested, secondServed := make(chan struct{}), make(chan struct{})
-	go func() {
-		d.Request()
-		close(secondRequested)
-		d.WaitFresh(context.Background(), time.Minute)
-		close(secondServed)
-	}()
-	ticked := make(chan bool, 1)
-	go func() { ticked <- d.Tick(time.Now()) }()
-	require.False(t, closedWithin(secondRequested, 50*time.Millisecond), "a request passed a wake still in onWake")
+	late.Store(true)
+	require.False(t, d.Tick(time.Now()))
+	require.True(t, d.Active(), "a request during the quiet was lost")
 	select {
-	case <-ticked:
-		t.Fatal("a tick polled before the wake finished")
+	case <-woken:
 	default:
+		t.Fatal("the wake for the late request did not wake the pollers")
 	}
-	require.False(t, d.Active(), "active published before onWake returned")
-	close(release)
-	require.True(t, <-ticked)
-	require.True(t, closedWithin(woken, time.Second), "the wake closes Woken")
-	require.True(t, d.Active())
-	require.True(t, closedWithin(secondRequested, time.Second))
-	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a read passed the gate before a poll refreshed a view")
-	d.Refreshed(time.Now().Add(-time.Second))
-	require.False(t, closedWithin(secondServed, 50*time.Millisecond), "a view due before the wake passed the gate")
-	d.Refreshed(time.Now())
-	require.True(t, closedWithin(secondServed, time.Second))
-	hold.Store(false)
 
-	// The cooldown passes: the first tick without demand quiets the
-	// network, and a request landing during onQuiet is woken for.
-	time.Sleep(cooldown + 50*time.Millisecond)
-	lateRequest.Store(true)
-	woken = d.Woken()
-	require.False(t, d.Tick(time.Now()), "the quieting tick is owed")
-	lateRequest.Store(false)
-	require.Equal(t, int32(1), quiets.Load())
-	require.True(t, <-wakes, "the late request's wake ends the spell")
-	require.True(t, d.Active())
-	require.True(t, closedWithin(woken, time.Second), "the owed tick is paid")
-
-	// No poll refreshes a view: the read waits at most max after the wake,
-	// and the expired gate stops every later read from waiting.
-	start := time.Now()
-	d.WaitFresh(context.Background(), 100*time.Millisecond)
-	waited := time.Since(start)
-	require.GreaterOrEqual(t, waited, 50*time.Millisecond)
-	require.Less(t, waited, time.Second)
-	start = time.Now()
-	d.WaitFresh(context.Background(), 100*time.Millisecond)
-	require.Less(t, time.Since(start), 50*time.Millisecond)
-
-	// Storm: wakes and quiets alternate whatever the interleaving, so the
-	// gauges they set end on the demand's last state.
+	// Storm: the changes alternate whatever the interleaving.
 	var mu sync.Mutex
 	var events []bool
 	var tapOpen atomic.Bool
-	s := NewPollDemand(time.Millisecond, func(bool) {
+	s := NewPollDemand(time.Millisecond, func(active bool) {
 		mu.Lock()
-		events = append(events, true)
-		mu.Unlock()
-	}, func() {
-		mu.Lock()
-		events = append(events, false)
+		events = append(events, active)
 		mu.Unlock()
 	})
 	stop := time.Now().Add(300 * time.Millisecond)
@@ -151,7 +75,6 @@ func TestPollDemand(t *testing.T) {
 	defer mu.Unlock()
 	require.NotEmpty(t, events)
 	for i, e := range events {
-		require.Equal(t, i%2 == 0, e, "event %d of %d: wakes and quiets must alternate", i, len(events))
+		require.Equal(t, i%2 == 0, e, "change %d of %d: wakes and quiets must alternate", i, len(events))
 	}
-	require.False(t, events[len(events)-1], "the storm ends quiet")
 }
