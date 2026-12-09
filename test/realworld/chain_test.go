@@ -1085,8 +1085,9 @@ func c21() spec {
 						labels map[string]string
 					}{
 						{"erpc_network_poll_demand", nil},
-						// No read: the block clock stops and the lag reads 0.
+						{"erpc_chain_tracker_confirm_lag_blocks", nil},
 						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "latest"}},
+						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "finalized"}},
 					} {
 						switch v, found := sumOf(ss, g.name, match(g.labels)); {
 						case !found:

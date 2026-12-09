@@ -489,9 +489,9 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	// The latest axis's lag is main's: the ballot's Freshest less the
 	// served Head. A lane without read demand stops its clock while the
 	// polls move the ballot, and its next read fetches a fresh head, so
-	// it lags by nothing a client reads.
+	// it lags by nothing a client reads, nor without poll demand (§6.8).
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.ClockRuns() && n.PollDemandActive() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -639,7 +639,11 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 		if l.gauges == nil {
 			l.gauges = n.bindLaneGauges(l.label)
 		}
-		l.gauges.finalized.observe(tip, pick.Freshest, l.finalized.age())
+		freshest := pick.Freshest
+		if !n.PollDemandActive() {
+			freshest = 0 // no lag without poll demand (§6.8)
+		}
+		l.gauges.finalized.observe(tip, freshest, l.finalized.age())
 	}
 	return tip
 }

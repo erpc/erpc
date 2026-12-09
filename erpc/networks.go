@@ -182,17 +182,30 @@ func (n *Network) ClientRequested() {
 	evm.ClientRequested(n)
 }
 
+// PollDemandActive reports whether the network's upstreams poll on this
+// instance (spec §6.8 poll demand). A network without it reports no lag.
+func (n *Network) PollDemandActive() bool {
+	return n.pollDemand == nil || n.pollDemand.Active()
+}
+
 // pollDemandChanged runs at each change of the network's poll demand
-// (spec §6.8): the gauge follows it, and a wake ends the behind streaks,
-// since no poll ran in the spell before it to prove an upstream stalled.
+// (spec §6.8): the gauge follows it; a wake ends the behind streaks, since
+// no poll ran in the spell before it to prove an upstream stalled; a quiet
+// sets the lags again, which read 0 without demand.
 func (n *Network) pollDemandChanged(active bool) {
 	v := 0.0
 	if active {
 		v = 1
 	}
 	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(v)
-	if active && n.metricsTracker != nil {
+	switch {
+	case active && n.metricsTracker != nil:
 		n.metricsTracker.ResumeHeads(n.networkId)
+	case !active:
+		if n.chainTracker != nil {
+			n.chainTracker.Quieted()
+		}
+		n.headsChanged()
 	}
 }
 

@@ -2716,11 +2716,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		}
 		return
 	}
-	lag := 0
-	if len(s.pins) > 0 {
-		lag = len(s.pins) - 1 - s.view
-	}
-	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+	t.setConfirmLag(s)
 	if h != nil && h != prev {
 		telemetry.GaugeHandle(telemetry.MetricNetworkSubscriptionLastHeadTimestamp, t.projectId(), t.networkLabel()).SetToCurrentTime()
 		// The state probes run on each change of the network-wide Head
@@ -2729,6 +2725,24 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			p.latestChanged()
 		}
 	}
+}
+
+// setConfirmLag exports the network-wide tracker's confirm lag: 0 while
+// its network has no poll demand (spec §6.8 no alert from quiet), when no
+// poll moves the pins. It runs on the tracker only.
+func (t *ChainTracker) setConfirmLag(s *feedState) {
+	lag := 0
+	n, ok := t.network.(interface{ PollDemandActive() bool })
+	if len(s.pins) > 0 && (!ok || n.PollDemandActive()) {
+		lag = len(s.pins) - 1 - s.view
+	}
+	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+}
+
+// Quieted sets the confirm lag again once the network lost its poll
+// demand: on the tracker, so it lands after any write that read demand.
+func (t *ChainTracker) Quieted() {
+	t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.setConfirmLag(t.state.Load()) }})
 }
 
 // laneLabel is the tracker's lane as metrics label it: "all" for the
