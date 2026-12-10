@@ -3,7 +3,6 @@ package evm
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -561,7 +560,10 @@ type edgeNet struct {
 	ups    []common.Upstream
 	c      *ChainTracker
 	answer chan struct{}
+	wokeAt atomic.Int64
 }
+
+func (n *edgeNet) PollDemandWokeAt() int64 { return n.wokeAt.Load() }
 
 func (n *edgeNet) EvmAllUpstreams(context.Context) []common.Upstream { return n.ups }
 
@@ -592,29 +594,35 @@ func (n *edgeNet) EvmAskHead(ctx context.Context, id string, _ common.HeadNeed, 
 // hedge, with the one voter busy, left the edge open, so the read waits
 // for the head the fetch brings, at most W. Ended at the hedge, the read
 // served the view from before the idle spell. A head number read waits
-// too when the view's Head is more than W old, as after a quiet spell
-// (§6.8 poll demand), and answers a fresh view at once.
+// only after a quiet-spell wake, until a non-held head report or an idle
+// edge completes since the wake (§6.8 poll demand); on a busy network it
+// answers at once even when the view's block timestamp is old.
 func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 	w := health.FreshnessWindow(500 * time.Millisecond)
 	// The walk's fetch of 9 answers this long after the edge's answer:
 	// the edge's head reaches the view only then.
 	const walk = 200 * time.Millisecond
 	for _, tc := range []struct {
-		name   string
-		answer time.Duration // 0: never within the read
-		head   uint64
-		from   time.Duration
-		to     time.Duration
-		number bool
-		fresh  bool // the view's headers are minted now, not in 2023
+		name          string
+		answer        time.Duration // 0: never within the read
+		head          uint64
+		from          time.Duration
+		to            time.Duration
+		number        bool
+		wokeAfterSeed bool
+		heldAfterWake bool
 	}{
-		{"ends once the view reaches the fetch's answer", time.Second, 10, time.Second + walk, w, false, false},
-		{"ends at W without one", 0, 5, w, w + time.Second, false, false},
-		{"a head number of a view older than W waits too", time.Second, 10, time.Second + walk, w, true, false},
-		{"a head number of a fresh view does not wait", 0, 5, 0, 100 * time.Millisecond, true, true},
+		{"ends once the view reaches the fetch's answer", time.Second, 10, time.Second + walk, w, false, false, false},
+		{"ends at W without one", 0, 5, w, w + time.Second, false, false, false},
+		{"a head number after a quiet-spell wake waits too", time.Second, 10, time.Second + walk, w, true, true, false},
+		{"a held block after a wake does not end the head number wait", time.Second, 10, time.Second + walk, w, true, true, true},
+		{"a head number on a busy network does not wait", 0, 5, 0, 100 * time.Millisecond, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &edgeNet{servedChain: newServedChain(t, "evm:edge-hedge"), answer: make(chan struct{})}
+			if !tc.wokeAfterSeed {
+				n.wokeAt.Store(time.Now().UnixNano())
+			}
 			u := common.NewFakeUpstream("node-a", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(0, 0)))
 			u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(30 * time.Second)}
 			n.ups = []common.Upstream{u}
@@ -630,16 +638,22 @@ func TestIdleEdgeWaitsForItsHedgedFetch(t *testing.T) {
 				}
 			})
 			for k := uint64(1); k <= 5; k++ {
-				raw := testHeader(k, testHash("c", k), testHash("c", k-1))
-				if tc.fresh {
-					raw = json.RawMessage(fmt.Sprintf(`{"number":"0x%x","hash":"%s","parentHash":"%s","timestamp":"0x%x"}`, k, testHash("c", k), testHash("c", k-1), time.Now().Unix()))
-				}
-				h, err := parseChainHeader(raw)
+				h, err := parseChainHeader(testHeader(k, testHash("c", k), testHash("c", k-1)))
 				require.NoError(t, err)
 				n.c.observeSource("node-a", h, time.Now(), HeaderPolled)
 			}
 			n.c.Sync(t.Context())
 			require.Equal(t, uint64(5), n.c.state.Load().viewHead().number)
+			if tc.wokeAfterSeed {
+				time.Sleep(time.Millisecond)
+				n.wokeAt.Store(time.Now().UnixNano())
+			}
+			if tc.heldAfterWake {
+				h6, err := parseChainHeader(testHeader(6, testHash("c", 6), testHash("c", 5)))
+				require.NoError(t, err)
+				n.c.observeSource("node-a", h6, time.Now(), HeaderHeld)
+				n.c.Sync(t.Context())
+			}
 
 			if tc.answer > 0 {
 				n.hold("0x9")

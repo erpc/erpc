@@ -51,7 +51,8 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // tag too, is the block clock's demand (§6.8); the first after W
 // without demand waits for the view to reach the idle edge's fetch,
 // before the cache: a cache hit is pinned to that Head too. A head number
-// never waits. A network-wide client request's
+// waits only on the first read after a quiet spell (§6.8 poll demand). A
+// network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
 // seeds, probes) takes the tracker's own Head, so it neither starts the

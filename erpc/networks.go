@@ -189,6 +189,12 @@ func (n *Network) PollDemandActive() bool {
 	return n.pollDemand == nil || n.pollDemand.Active()
 }
 
+// PollDemandWokeAt returns the unix nanoseconds when the network last woke
+// from a quiet spell (or boot), or 0 when poll demand is absent or not yet woken.
+func (n *Network) PollDemandWokeAt() int64 {
+	return n.pollDemandWokeAt.Load()
+}
+
 // pollDemandChanged runs at each change of the network's poll demand
 // (spec §6.8): the gauge follows it; a wake ends the behind streaks, since
 // no poll ran in the spell before it to prove an upstream stalled; a quiet
