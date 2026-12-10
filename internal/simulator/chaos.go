@@ -293,7 +293,8 @@ func applyRules(o *Orchestrator, t *Target, rules []KnobRule, rep *ChaosReport) 
 }
 
 // decodePatch reads a rule's `set` map as an UpstreamKnobPatch, refusing
-// unknown fields so a typo fails the run instead of being ignored.
+// unknown fields and error replies without an HTTP status, so a typo fails
+// the run instead of injecting a different fault.
 func decodePatch(set map[string]any) (UpstreamKnobPatch, error) {
 	var patch UpstreamKnobPatch
 	b, err := json.Marshal(set)
@@ -302,8 +303,24 @@ func decodePatch(set map[string]any) (UpstreamKnobPatch, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
-	err = dec.Decode(&patch)
-	return patch, err
+	if err := dec.Decode(&patch); err != nil {
+		return patch, err
+	}
+	var replies []SyntheticResponse
+	if patch.Errors != nil {
+		replies = append(replies, *patch.Errors...)
+	}
+	if patch.Methods != nil {
+		for _, m := range *patch.Methods {
+			replies = append(replies, m.Errors...)
+		}
+	}
+	for _, r := range replies {
+		if r.Status < 100 || r.Status > 599 {
+			return patch, fmt.Errorf("error reply status %d: want an HTTP status, 100-599", r.Status)
+		}
+	}
+	return patch, nil
 }
 
 // matchUpstreams returns the ids, sorted, of the upstreams a rule's match
@@ -479,8 +496,8 @@ type MethodStats struct {
 	P90Ms       float64        `json:"p90Ms"`
 	P99Ms       float64        `json:"p99Ms"`
 	MaxMs       float64        `json:"maxMs"`
-	Attempts    float64        `json:"attempts"` // mean upstream calls per request
-	Repeats     float64        `json:"repeats"`  // mean calls per request to an upstream already asked
+	Attempts    float64        `json:"attempts"`  // mean upstream calls per request
+	Repeats     float64        `json:"repeats"`   // mean calls per request to an upstream already asked
 	EmptyRate   float64        `json:"emptyRate"` // share of successes with an empty result
 	Winners     map[string]int `json:"winners"`
 	Errors      map[string]int `json:"errors,omitempty"`

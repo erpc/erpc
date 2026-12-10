@@ -265,6 +265,9 @@ Flags:
 - `-seed-file <path>` — boot from an operator YAML instead of the built-in seed.
 - `-dump-file <path>` — write every request's lifecycle as JSONL.
 - `-chaos <suite.yaml>` — run a chaos suite headless and exit (below).
+- `-chaos-only <wildcard>` — run only the scenarios whose name matches.
+- `-chaos-out <dir>` — directory for the report files (default `.`).
+- `-chaos-seed <seed>` — seed for random fault schedules; 0 uses the suite's or draws one.
 
 ## Chaos suites
 

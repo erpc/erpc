@@ -523,9 +523,9 @@ func jsonReply(status int, resp *jsonRPCResponse) reply {
 // behaviour is an upstream's latency and outcome dials for one method:
 // its own knobs with the first matching MethodFault applied.
 type behaviour struct {
-	base, jitter                       float64
+	base, jitter                         float64
 	errorRate, timeoutRate, throttleRate float64
-	errors                             []SyntheticResponse
+	errors                               []SyntheticResponse
 }
 
 func (k *UpstreamKnobs) behaviourFor(method string) behaviour {

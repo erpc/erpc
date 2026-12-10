@@ -50,10 +50,19 @@ func (s *Slice) Apply(cfg *common.Config) error {
 	}
 
 	upstreams := make([]*common.UpstreamConfig, 0, len(project.Upstreams)+len(s.Providers))
+	var unresolved []string
 	for _, u := range project.Upstreams {
-		if upstreamNetworkID(u) == s.Network {
+		switch upstreamNetworkID(u) {
+		case s.Network:
 			upstreams = append(upstreams, u)
+		case "":
+			unresolved = append(unresolved, u.Id)
 		}
+	}
+	if len(unresolved) > 0 {
+		// Their chain is detected at runtime (chainId 0, vendor shorthand
+		// endpoints): dropping them would test a smaller set than the config runs.
+		return fmt.Errorf("simulator: upstreams %v have no static network; set evm.chainId or svm.cluster, or list their provider under providers", unresolved)
 	}
 	logger := zerolog.Nop()
 	for _, id := range s.Providers {
