@@ -115,6 +115,7 @@ func main() {
 	chaosFile := flag.String("chaos", "", "path to a chaos suite YAML; runs headless and exits")
 	chaosOnly := flag.String("chaos-only", "", "run only the scenarios whose name matches this wildcard")
 	chaosOut := flag.String("chaos-out", ".", "directory for the chaos report files")
+	chaosSeed := flag.Uint64("chaos-seed", 0, "seed for the suite's random fault schedules; a report's seed replays its schedule")
 	flag.Parse()
 
 	level, err := zerolog.ParseLevel(*logLevel)
@@ -132,7 +133,7 @@ func main() {
 	defer stop()
 
 	if *chaosFile != "" {
-		code := runChaos(rootCtx, logger, *chaosFile, *chaosOnly, *chaosOut)
+		code := runChaos(rootCtx, logger, *chaosFile, *chaosOnly, *chaosOut, *chaosSeed)
 		stop()
 		os.Exit(code)
 	}
@@ -243,11 +244,14 @@ func noCacheHTML(h http.Handler) http.Handler {
 // runChaos plays every scenario of a chaos suite (or those whose name
 // matches only) against each target, and writes
 // <out>/<scenario>-<target>.{md,json,jsonl}; returns the exit code.
-func runChaos(ctx context.Context, logger zerolog.Logger, path, only, outDir string) int {
+func runChaos(ctx context.Context, logger zerolog.Logger, path, only, outDir string, seed uint64) int {
 	suite, err := simulator.LoadSuite(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "erpc-simulator:", err)
 		return 2
+	}
+	if seed != 0 {
+		suite.Seed = seed
 	}
 	code, ran := 0, 0
 	for si := range suite.Scenarios {

@@ -3,6 +3,7 @@ package simulator
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,9 @@ type Suite struct {
 	// override earlier ones for the upstreams they match.
 	Upstreams []KnobRule `yaml:"upstreams"`
 	Scenarios []Scenario `yaml:"scenarios"`
+	// Seed draws every random fault schedule. 0 draws a fresh seed, which
+	// the reports print; `-chaos-seed` replays one.
+	Seed uint64 `yaml:"seed"`
 
 	totalWeight int
 }
@@ -80,11 +84,13 @@ type KnobRule struct {
 	Set   map[string]any `yaml:"set"`
 }
 
-// Phase applies its rules, then drives traffic for Seconds.
+// Phase applies its rules, then drives traffic for Seconds. With Random it
+// also plays a seeded fault schedule on top of its rules.
 type Phase struct {
 	Name    string        `yaml:"name"`
 	Seconds int           `yaml:"seconds"`
 	Set     []KnobRule    `yaml:"set"`
+	Random  *RandomFaults `yaml:"random"`
 	Expect  []Expectation `yaml:"expect"`
 }
 
@@ -126,6 +132,11 @@ func LoadSuite(path string) (*Suite, error) {
 			return nil, fmt.Errorf("chaos suite %s: scenario %s has no phases", path, sc.Name)
 		}
 	}
+	if s.Seed == 0 {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		s.Seed = binary.BigEndian.Uint64(b[:]) >> 1 // fits YAML and JSON integers
+	}
 	for i := range s.Targets {
 		t := &s.Targets[i]
 		cfgPath := t.Config
@@ -166,7 +177,7 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 		return nil, err
 	}
 	o.syncUpstreamKnobs(idents)
-	rep := &ChaosReport{Scenario: sc.Name, Target: t.Name, Network: t.Network, StartedAt: time.Now()}
+	rep := &ChaosReport{Scenario: sc.Name, Target: t.Name, Network: t.Network, Seed: s.Seed, StartedAt: time.Now()}
 	for _, k := range o.Hub().Snapshot() {
 		rep.Upstreams = append(rep.Upstreams, k.ID)
 	}
@@ -186,6 +197,7 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 
 	var wg sync.WaitGroup
 	samples := make([][]chaosSample, len(sc.Phases))
+	schedules := make([][]FaultDraw, len(sc.Phases))
 	var mu sync.Mutex
 	for pi, ph := range sc.Phases {
 		if err := applyRules(o, t, ph.Set, rep); err != nil {
@@ -193,6 +205,12 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 		}
 		start := time.Now()
 		end := start.Add(time.Duration(ph.Seconds) * time.Second)
+		var waitFaults func() []FaultDraw
+		if ph.Random != nil {
+			if waitFaults, err = playRandomFaults(ctx, o, t, ph.Random, s.Seed, pi, ph.Seconds, start); err != nil {
+				return nil, fmt.Errorf("scenario %s phase %s: %w", sc.Name, ph.Name, err)
+			}
+		}
 		next := start
 		for {
 			// Poisson arrivals: exponential gaps with mean 1/RPS.
@@ -227,6 +245,9 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 			}(pi, item.Method, params, offset)
 		}
 		time.Sleep(time.Until(end))
+		if waitFaults != nil {
+			schedules[pi] = waitFaults()
+		}
 	}
 	wg.Wait()
 
@@ -237,7 +258,7 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 		}
 	}
 	for pi, ph := range sc.Phases {
-		pr := PhaseReport{Name: ph.Name, Seconds: ph.Seconds}
+		pr := PhaseReport{Name: ph.Name, Seconds: ph.Seconds, Schedule: schedules[pi]}
 		pr.Stats = append(pr.Stats, statsOf("*", samples[pi], 0))
 		for _, m := range methods {
 			pr.Stats = append(pr.Stats, statsOf(m, samples[pi], 0))
@@ -252,37 +273,58 @@ func (s *Suite) RunScenario(ctx context.Context, logger zerolog.Logger, sc *Scen
 
 func applyRules(o *Orchestrator, t *Target, rules []KnobRule, rep *ChaosReport) error {
 	for _, r := range rules {
-		b, err := json.Marshal(r.Set)
+		patch, err := decodePatch(r.Set)
+		if err != nil {
+			return fmt.Errorf("upstream rule %q: %w", r.Match, err)
+		}
+		ids, err := matchUpstreams(o, t, r.Match)
 		if err != nil {
 			return err
 		}
-		var patch UpstreamKnobPatch
-		dec := json.NewDecoder(strings.NewReader(string(b)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&patch); err != nil {
-			return fmt.Errorf("upstream rule %q: %w", r.Match, err)
+		for _, id := range ids {
+			o.UpdateUpstream(id, patch)
 		}
-		pattern := r.Match
-		if role, ok := strings.CutPrefix(pattern, "@"); ok {
-			if pattern, ok = t.Roles[role]; !ok {
-				return fmt.Errorf("upstream rule %q: target %s has no role %q", r.Match, t.Name, role)
-			}
-		}
-		matched := 0
-		for _, k := range o.Hub().Snapshot() {
-			if ok, err := common.WildcardMatch(pattern, k.ID); err != nil {
-				return fmt.Errorf("upstream rule %q: %w", r.Match, err)
-			} else if ok {
-				o.UpdateUpstream(k.ID, patch)
-				matched++
-			}
-		}
-		if matched == 0 && !slices.Contains(rep.Unmatched, r.Match) {
+		if len(ids) == 0 && !slices.Contains(rep.Unmatched, r.Match) {
 			// A target without that vendor is expected; a typo shows here.
 			rep.Unmatched = append(rep.Unmatched, r.Match)
 		}
 	}
 	return nil
+}
+
+// decodePatch reads a rule's `set` map as an UpstreamKnobPatch, refusing
+// unknown fields so a typo fails the run instead of being ignored.
+func decodePatch(set map[string]any) (UpstreamKnobPatch, error) {
+	var patch UpstreamKnobPatch
+	b, err := json.Marshal(set)
+	if err != nil {
+		return patch, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	err = dec.Decode(&patch)
+	return patch, err
+}
+
+// matchUpstreams returns the ids, sorted, of the upstreams a rule's match
+// names: an eRPC wildcard, or "@role" for the target's role.
+func matchUpstreams(o *Orchestrator, t *Target, match string) ([]string, error) {
+	pattern := match
+	if role, ok := strings.CutPrefix(pattern, "@"); ok {
+		if pattern, ok = t.Roles[role]; !ok {
+			return nil, fmt.Errorf("upstream rule %q: target %s has no role %q", match, t.Name, role)
+		}
+	}
+	var ids []string
+	for _, k := range o.Hub().Snapshot() {
+		if ok, err := common.WildcardMatch(pattern, k.ID); err != nil {
+			return nil, fmt.Errorf("upstream rule %q: %w", match, err)
+		} else if ok {
+			ids = append(ids, k.ID)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 func pickTraffic(items []TrafficItem, total int) TrafficItem {
@@ -401,6 +443,7 @@ type ChaosReport struct {
 	Target    string    `json:"target"`
 	Network   string    `json:"network"`
 	StartedAt time.Time `json:"startedAt"`
+	Seed      uint64    `json:"seed"`
 	Upstreams []string  `json:"upstreams"`
 	// Unmatched lists knob rules that matched no upstream of this target.
 	Unmatched []string      `json:"unmatched,omitempty"`
@@ -421,10 +464,11 @@ func (r *ChaosReport) Failed() int {
 }
 
 type PhaseReport struct {
-	Name    string        `json:"name"`
-	Seconds int           `json:"seconds"`
-	Stats   []MethodStats `json:"stats"`
-	Checks  []CheckResult `json:"checks"`
+	Name     string        `json:"name"`
+	Seconds  int           `json:"seconds"`
+	Schedule []FaultDraw   `json:"schedule,omitempty"`
+	Stats    []MethodStats `json:"stats"`
+	Checks   []CheckResult `json:"checks"`
 }
 
 type MethodStats struct {
@@ -554,6 +598,13 @@ func (r *ChaosReport) Markdown() string {
 	}
 	for _, p := range r.Phases {
 		fmt.Fprintf(&b, "## %s (%ds)\n\n", p.Name, p.Seconds)
+		if len(p.Schedule) > 0 {
+			draws := make([]string, len(p.Schedule))
+			for i, d := range p.Schedule {
+				draws[i] = fmt.Sprintf("%ds %s fault %d", d.AtSec, d.Upstream, d.Fault)
+			}
+			fmt.Fprintf(&b, "Random faults, seed %d: %s\n\n", r.Seed, strings.Join(draws, "; "))
+		}
 		b.WriteString("| method | requests | success | empty | p50 ms | p99 ms | max ms | upstream calls/req | repeats/req | served by | top client error |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, s := range p.Stats {
 			if s.Requests == 0 {

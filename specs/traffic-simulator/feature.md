@@ -262,3 +262,63 @@ make run-simulator       # go run ./cmd/erpc-simulator
 Flags:
 
 - `-addr <host:port>` — bind address (default `127.0.0.1:8080`).
+- `-seed-file <path>` — boot from an operator YAML instead of the built-in seed.
+- `-dump-file <path>` — write every request's lifecycle as JSONL.
+- `-chaos <suite.yaml>` — run a chaos suite headless and exit (below).
+
+## Chaos suites
+
+`-chaos` boots a real eRPC config, narrowed to one network, against the
+synthetic upstreams and plays scripted faults. No UI and no real upstream
+is involved: every endpoint is rewritten to the local hub, and connectors,
+rate-limit stores and vendor credit allowances are dropped.
+
+```yaml
+seed: 0                     # random fault schedules; 0 draws one per run
+targets:                    # each scenario runs once per target
+  - name: prod
+    config: ./erpc.yaml
+    network: "evm:1"
+    providers: [my-provider] # providers to turn into plain upstreams
+    roles: {primary: rpc-a}  # "@primary" in a rule means rpc-a here
+rps: 40
+traffic:                    # $head, $head-N, $rand32 are filled per request
+  - {method: eth_call, weight: 5, params: [{to: "0x…", data: "0x…"}, latest]}
+  - {method: debug_traceBlockByNumber, weight: 1, params: ["$head-300", {tracer: callTracer}]}
+upstreams:                  # starting behaviour, later rules win
+  - {match: "*", set: {base: 60, jitter: 25, error: 0}}
+scenarios:
+  - name: slow-traces
+    phases:
+      - {name: baseline, seconds: 60, expect: [{afterSeconds: 20, minSuccess: 0.999}]}
+      - name: primary slow on traces only
+        seconds: 300
+        set:
+          - {match: "@primary", set: {methods: [{match: "debug_trace*", base: 2500, jitter: 5000}]}}
+        expect:
+          - {method: "debug_trace*", afterSeconds: 120, minSuccess: 0.999, maxP99Ms: 1500}
+      - name: random faults
+        seconds: 300
+        random:                 # every 10 s heal, then fault 1 upstream of match
+          every: 10
+          match: "*"
+          faults:
+            - {timeoutRate: 0.3}
+            - {throttleRate: 0.6}
+            - {error: 1, errors: [{status: 200, body: '{"jsonrpc":"2.0","id":$id,"error":{"code":-32000,"message":"entity not found"}}'}]}
+        expect:
+          - {afterSeconds: 0, minSuccess: 0.999}
+```
+
+A rule's `set` takes the upstream knobs (`base`, `jitter`, `error`,
+`timeoutRate`, `throttleRate`, `blockLag`, `available`, …), `methods` to
+override them per method, and `errors` to answer with exact HTTP statuses
+and bodies. Expectations: `minSuccess`, `maxP50Ms`, `maxP99Ms`,
+`maxAttempts` (upstream calls per request), `maxRepeats` (calls to an
+upstream the request already asked), `maxEmpty`, `forbidError`.
+
+Each run writes `<scenario>-<target>.md`, `.json` and `.jsonl` (every
+request's attempts) to `-chaos-out`; exit code 1 means an expectation
+broke. A random phase's schedule depends only on the seed and the phase's
+place, and the report prints both: `-chaos-seed <seed>` replays the same
+schedule. Per-request latencies and outcomes stay random.
