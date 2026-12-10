@@ -1149,6 +1149,51 @@ func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *te
 		})
 	}
 
+	t.Run("generic not-found answer from every upstream asks each once and does not wait for the hedge timer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		calls := make([]*atomic.Int64, 4)
+		upCfgs := make([]*common.UpstreamConfig, 0, len(calls))
+		for i, id := range []string{"a-up1", "b-up2", "c-up3", "d-up4"} {
+			n := &atomic.Int64{}
+			calls[i] = n
+			srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					n.Add(1)
+					return nil, &jsonRpcErr{Code: -32000, Message: "entity not found"}
+				}
+				return "0x0", nil
+			})
+			upCfgs = append(upCfgs, &common.UpstreamConfig{
+				Id: id, Type: common.UpstreamTypeEvm, Endpoint: srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			})
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		req.SetNetwork(network)
+
+		start := time.Now()
+		resp, err := network.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointClientSideException), "expected client-side exception, got %v", err)
+		for i, n := range calls {
+			assert.Equal(t, int64(1), n.Load(), "upstream %d asked once", i+1)
+		}
+		assert.Equal(t, 0, req.ExecState().Snapshot().Hedges)
+		assert.Less(t, elapsed, 400*time.Millisecond, "must not wait for the 500ms hedge delay")
+	})
+
 	t.Run("single upstream stops immediately without retrying itself or firing hedges", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
