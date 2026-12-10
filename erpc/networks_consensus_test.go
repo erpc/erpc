@@ -694,9 +694,9 @@ func TestConsensusPolicy(t *testing.T) {
 				Delay:       common.Duration(50 * time.Millisecond),
 			},
 			mockResponses: []mockResponse{
-				{status: 200, body: jsonRpcError(-32603, "internal server error")},
-				{status: 200, body: jsonRpcError(-32603, "internal server error")},
-				{status: 200, body: jsonRpcError(-32603, "internal server error")},
+				{status: 500, body: jsonRpcError(-32603, "internal server error")},
+				{status: 500, body: jsonRpcError(-32603, "internal server error")},
+				{status: 500, body: jsonRpcError(-32603, "internal server error")},
 			},
 			expectedCalls:        []int{-1, -1, -1},
 			expectedPendingMocks: -1,
@@ -2191,9 +2191,9 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			// All upstreams return errors -> exhausts all retries
 			mockResponses: []mockResponse{
-				{status: 200, body: jsonRpcError(-32603, "unknown server error")}, // up1: error
-				{status: 200, body: jsonRpcError(-32603, "unknown server error")}, // up2: error
-				{status: 200, body: jsonRpcError(-32603, "unknown server error")}, // up3: error
+				{status: 500, body: jsonRpcError(-32603, "unknown server error")}, // up1: error
+				{status: 500, body: jsonRpcError(-32603, "unknown server error")}, // up2: error
+				{status: 500, body: jsonRpcError(-32603, "unknown server error")}, // up3: error
 			},
 			expectedCalls:        []int{-1, -1, -1},
 			expectedPendingMocks: -1,
