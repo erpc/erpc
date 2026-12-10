@@ -381,8 +381,10 @@ func (n *Network) startHeads() {
 // (spec §6.8), a shadow upstream's too: its polls cost as much. A regular
 // upstream's head counters are then watched (watchHeadCounters).
 func (n *Network) upstreamJoined(ups *upstream.Upstream) {
-	if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
-		p.BindDemand(n.pollDemand)
+	if n.pollDemand != nil {
+		if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
+			p.BindDemand(n.pollDemand)
+		}
 	}
 	if !ups.Config().IsShadow() {
 		n.watchHeadCounters(ups)

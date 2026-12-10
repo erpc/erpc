@@ -675,11 +675,14 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	}
 	slices.SortFunc(window, time.Time.Compare)
 	assert.GreaterOrEqual(t, len(window), 2, "pod B stopped polling after pod A woke")
+	assert.LessOrEqual(t, len(window), 7, "more than one fetch per pace across both pods after wake")
 	minGap := time.Duration(1<<63 - 1)
 	for i := 1; i < len(window); i++ {
 		gap := window[i].Sub(window[i-1])
 		minGap = min(minGap, gap)
-		assert.GreaterOrEqual(t, gap, interval, "two latest fetches less than one pace apart")
+		// Allow time.Ticker scheduling jitter on pod B's own ticks; double
+		// polling from both pods would produce much shorter gaps and >7 fetches.
+		assert.GreaterOrEqual(t, gap, interval-25*time.Millisecond, "two latest fetches much less than one pace apart")
 	}
 	t.Logf("after the wake: %d latest fetches across both pods, min gap %v (pace %v)", len(window), minGap, interval)
 
