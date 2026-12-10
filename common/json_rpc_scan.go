@@ -8,18 +8,12 @@ import (
 
 const maxJsonNestingDepth = 10000
 
-// jsonStrStop marks ASCII bytes that end the fast inner string scan:
-// control characters (< 0x20), '"', and '\\'.
-var jsonStrStop = [256]byte{
-	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-	'"':  1,
-	'\\': 1,
-}
-
-// scanJsonRpcObject validates data as a single RFC 8259 JSON object in one pass
-// and returns raw slices of data for its top-level "id", "result", and "error"
-// members. Duplicate keys resolve last-wins, matching encoding/json.
+// scanJsonRpcObject validates data as a single JSON object in one pass and
+// returns 3-index slices (cap == len) of data for its top-level "id", "result",
+// and "error" members. Duplicate keys resolve last-wins, matching encoding/json.
+// Like SonicCfg (ValidateString: false), unescaped control bytes (< 0x20) inside
+// JSON strings are tolerated so upstream revert messages with raw newlines/tabs
+// continue to parse instead of becoming -32700 errors.
 // When data is not one valid JSON object, badPos is the index of the first
 // offending byte (>= 0); otherwise badPos is -1.
 func scanJsonRpcObject(data []byte) (idRaw, resultRaw, errorRaw []byte, badPos int) {
@@ -64,15 +58,15 @@ func scanJsonRpcObject(data []byte) (idRaw, resultRaw, errorRaw []byte, badPos i
 			switch len(key) {
 			case 2:
 				if key[0] == 'i' && key[1] == 'd' {
-					idRaw = data[valStart:valEnd]
+					idRaw = data[valStart:valEnd:valEnd]
 				}
 			case 5:
 				if string(key) == "error" {
-					errorRaw = data[valStart:valEnd]
+					errorRaw = data[valStart:valEnd:valEnd]
 				}
 			case 6:
 				if string(key) == "result" {
-					resultRaw = data[valStart:valEnd]
+					resultRaw = data[valStart:valEnd:valEnd]
 				}
 			}
 		} else {
@@ -80,11 +74,11 @@ func scanJsonRpcObject(data []byte) (idRaw, resultRaw, errorRaw []byte, badPos i
 			if json.Unmarshal(data[keyStart:next], &key) == nil {
 				switch key {
 				case "id":
-					idRaw = data[valStart:valEnd]
+					idRaw = data[valStart:valEnd:valEnd]
 				case "result":
-					resultRaw = data[valStart:valEnd]
+					resultRaw = data[valStart:valEnd:valEnd]
 				case "error":
-					errorRaw = data[valStart:valEnd]
+					errorRaw = data[valStart:valEnd:valEnd]
 				}
 			}
 		}
@@ -122,32 +116,30 @@ func skipJSONSpace(data []byte, i int) int {
 
 // scanJSONString validates a JSON string starting at data[i] == '"', returning
 // the index after the closing '"', whether any escape sequence appeared, and
-// badPos (-1 when valid).
+// badPos (-1 when valid). Unescaped control bytes (< 0x20) are tolerated to
+// match SonicCfg (ValidateString: false) on both arm64 and amd64.
 func scanJSONString(data []byte, i int) (next int, hasEsc bool, badPos int) {
 	const (
 		lo = 0x0101010101010101
 		hi = 0x8080808080808080
+		qm = 0x2222222222222222 // '"'
+		bm = 0x5c5c5c5c5c5c5c5c // '\\'
 	)
 	i++
 	n := len(data)
 	for i < n {
-		// SWAR fast path: advance 8 plain ASCII bytes at a time when every lane
-		// is in [0x20, 0x7f] and none is '"' (0x22) or '\\' (0x5c).
+		// SWAR fast path: advance 8 bytes at a time until any lane holds '"' or '\\'.
 		for i+8 <= n {
 			w := binary.LittleEndian.Uint64(data[i:])
-			q := w ^ (uint64('"') * lo)
-			bs := w ^ (uint64('\\') * lo)
-			if (w|(w-0x20*lo)|(q-lo)|(bs-lo))&hi != 0 {
+			q := w ^ qm
+			bs := w ^ bm
+			if (((q - lo) & ^q) | ((bs - lo) & ^bs)) & hi != 0 {
 				break
 			}
 			i += 8
 		}
 		for i < n {
 			c := data[i]
-			if jsonStrStop[c] == 0 {
-				i++
-				continue
-			}
 			if c == '"' {
 				return i + 1, hasEsc, -1
 			}
@@ -176,8 +168,7 @@ func scanJSONString(data []byte, i int) (next int, hasEsc bool, badPos int) {
 				}
 				break // resume SWAR fast path after escape
 			}
-			// Unescaped control character (< 0x20).
-			return i, hasEsc, i
+			i++
 		}
 	}
 	return n, hasEsc, n

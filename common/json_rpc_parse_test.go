@@ -208,7 +208,9 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(envelope))
 	t.Logf("parse of a %d-byte body allocated %.3fx the body", len(envelope), ratio)
 	assert.Less(t, ratio, maxRatio)
-	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
+	got := r.GetResultBytes()
+	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], got)
+	assert.Equal(t, len(got), cap(got), "zero-copy result slice must be 3-index capped so append cannot alias buffer slack")
 }
 
 // TestScanJsonRpcObject_StdlibParity cross-checks the single-pass scanner
@@ -287,9 +289,6 @@ func TestScanJsonRpcObject_StdlibParity(t *testing.T) {
 		`{"id":fals}`,
 		`{"id":nul}`,
 		`{"id":"unterminated}`,
-		"{\"id\":\"raw\nnewline\"}",
-		"{\"id\":\"raw\x00nul\"}",
-		"{\"id\":\"raw\x1fctrl\"}",
 		`{"id":"\q"}`,
 		`{"id":"\x00"}`,
 		`{"id":"\u12"}`,
@@ -305,6 +304,27 @@ func TestScanJsonRpcObject_StdlibParity(t *testing.T) {
 		assert.LessOrEqual(t, badPos, len(b), "badPos out of bounds for %q", body)
 	}
 
+	// Raw control bytes (< 0x20) inside JSON strings are tolerated to match
+	// SonicCfg (ValidateString: false) on both arm64 and amd64, e.g. upstream
+	// nodes that embed unescaped newlines in revert messages.
+	t.Run("raw control bytes inside strings", func(t *testing.T) {
+		rawRevert := "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":3,\"message\":\"execution reverted: line1\nline2\"}}"
+		idB, _, errB, badPos := scanJsonRpcObject([]byte(rawRevert))
+		require.Equal(t, -1, badPos)
+		assert.Equal(t, "1", string(idB))
+		assert.Equal(t, "{\"code\":3,\"message\":\"execution reverted: line1\nline2\"}", string(errB))
+
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.ParseFromStream(nil, strings.NewReader(rawRevert), len(rawRevert)))
+		require.NotNil(t, r.Error)
+		assert.Contains(t, r.Error.Message, "execution reverted: line1\nline2")
+
+		rawTab := "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"a\tb\"}"
+		r2 := &JsonRpcResponse{}
+		require.NoError(t, r2.ParseFromStream(nil, strings.NewReader(rawTab), len(rawTab)))
+		assert.Equal(t, "\"a\tb\"", r2.GetResultString())
+	})
+
 	// Exhaustively test every byte value 0x00..0xff in every SWAR lane 0..7
 	// (plus a second word) to verify zero lane-borrow false negatives/positives.
 	for lane := range 8 {
@@ -315,22 +335,16 @@ func TestScanJsonRpcObject_StdlibParity(t *testing.T) {
 				buf[k] = 'a'
 			}
 			buf[lane] = c
-			if c == '"' || c == '\\' {
-				// Unescaped quote closes early (trailing junk); unescaped '\' breaks escape.
-				body := append([]byte(`{"id":1,"result":"`), buf...)
-				body = append(body, '"', '}')
-				_, _, _, badPos := scanJsonRpcObject(body)
-				assert.GreaterOrEqual(t, badPos, 0, "lane=%d byte=0x%02x should fail", lane, c)
-				continue
-			}
 			body := append([]byte(`{"id":1,"result":"`), buf...)
 			body = append(body, '"', '}')
 			_, resB, _, badPos := scanJsonRpcObject(body)
-			if c < 0x20 {
-				assert.GreaterOrEqual(t, badPos, 0, "lane=%d ctrl=0x%02x should fail", lane, c)
+			if c == '"' || c == '\\' {
+				// Unescaped quote closes early (trailing junk); unescaped '\' breaks escape.
+				assert.GreaterOrEqual(t, badPos, 0, "lane=%d byte=0x%02x should fail", lane, c)
 			} else {
 				assert.Equal(t, -1, badPos, "lane=%d byte=0x%02x should pass", lane, c)
 				assert.Equal(t, `"`+string(buf)+`"`, string(resB))
+				assert.Equal(t, len(resB), cap(resB), "lane=%d byte=0x%02x must return 3-index slice", lane, c)
 			}
 		}
 	}
