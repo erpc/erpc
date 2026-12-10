@@ -1059,18 +1059,22 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 
 		//----------------------------------------------------------------
 		// Fallback -> we consider it a server-side problem (failover / retry).
+		// A JSON-RPC error object the upstream answered with below HTTP 500 is
+		// its answer to this request: asking it again repeats it (one tx fee
+		// cap took 24 calls), so only other upstreams are asked. A 5xx, or a
+		// body eRPC could not parse, may differ on the next try.
 		//----------------------------------------------------------------
-		return common.NewErrEndpointServerSideException(
-			common.NewErrJsonRpcExceptionInternal(
-				int(code),
-				code,
-				err.Message,
-				nil,
-				details,
-			),
+		cause := common.NewErrJsonRpcExceptionInternal(
+			int(code),
+			code,
+			err.Message,
 			nil,
-			r.StatusCode,
+			details,
 		)
+		if jr != nil && jr.Error != nil && r.StatusCode < 500 && code != common.JsonRpcErrorParseException {
+			cause.WithRetryableTowardUpstream(false)
+		}
+		return common.NewErrEndpointServerSideException(cause, nil, r.StatusCode)
 	}
 
 	// -----------------------------------------------------------------------

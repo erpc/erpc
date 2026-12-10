@@ -245,6 +245,20 @@ func (e *BaseError) WithHistorySweepContinuation(p bool) *BaseError {
 	return e
 }
 
+// WithRetryableTowardUpstream(false) marks an answer the same upstream gives
+// again when asked again within one request, so retries and hedges skip that
+// upstream. Other upstreams stay worth asking: retryableTowardNetwork is
+// separate.
+func (e *BaseError) WithRetryableTowardUpstream(r bool) *BaseError {
+	if e != nil {
+		if e.Details == nil {
+			e.Details = map[string]interface{}{}
+		}
+		e.Details["retryableTowardUpstream"] = r
+	}
+	return e
+}
+
 func (e *BaseError) GetCode() ErrorCode {
 	return e.Code
 }
@@ -2922,6 +2936,25 @@ func IsRetryableTowardsUpstream(err error) bool {
 			// If we get here, none of the underlying errors were retryable
 			return false
 		}
+	}
+
+	// An answer its upstream marked final for this request (an unclassified
+	// JSON-RPC error it answered with) -> No Retry on that upstream.
+	for cur := err; cur != nil; {
+		cse, ok := cur.(StandardError)
+		if !ok {
+			break
+		}
+		if base := cse.Base(); base != nil && base.Details != nil {
+			if rt, ok := base.Details["retryableTowardUpstream"].(bool); ok && !rt {
+				return false
+			}
+		}
+		next := cse.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			break
+		}
+		cur = next
 	}
 
 	if HasErrorCode(
