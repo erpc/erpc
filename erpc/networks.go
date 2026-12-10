@@ -2762,7 +2762,7 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// per-upstream "method ignored" error.
 	if eligible, dropped := common.FilterMethodEligible(upsList, method); dropped > 0 {
 		if len(eligible) == 0 {
-			eligible = n.capableLeftOut(ctx, req, method)
+			eligible = n.capableLeftOut(ctx, method)
 			if len(eligible) > 0 {
 				upstreamSpan.SetAttributes(attribute.Int("upstreams.capable_left_out", len(eligible)))
 				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method).Inc()
@@ -5275,14 +5275,15 @@ func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method strin
 }
 
 // capableLeftOut returns the network's upstreams, in registry order, that
-// serve method and that neither a cordon nor an open circuit breaker for
-// method at the request's finality removes. selectionOrder takes them when
-// the selection policy's order holds no upstream that serves method.
-func (n *Network) capableLeftOut(ctx context.Context, req *common.NormalizedRequest, method string) []common.Upstream {
-	finality := req.Finality(ctx)
+// serve method and that no cordon for method removes. selectionOrder takes
+// them when the selection policy's order holds no upstream that serves
+// method. An open circuit breaker is left to Forward: Breaker.State still
+// reads Open after HalfOpenAfter has elapsed, when the next call would be
+// admitted as the half-open trial.
+func (n *Network) capableLeftOut(ctx context.Context, method string) []common.Upstream {
 	var out []common.Upstream
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-		if !common.ServesMethod(u, method) || u.IsDown(method, finality) {
+		if !common.ServesMethod(u, method) {
 			continue
 		}
 		if _, cordoned := u.CordonedReason(method); cordoned {
