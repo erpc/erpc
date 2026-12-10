@@ -969,3 +969,433 @@ func TestNullRoundOf(t *testing.T) {
 		}
 	})
 }
+
+// TestExtractJsonRpcError_InvalidArgumentNonRetryable verifies that specific
+// client-mistake invalid-argument/params messages are NOT shadowed by the
+// generic code == -32602 || code == -32600 retryable fallback, while preserving
+// retryability for batch validation errors, unsupported EIP-1898 block tags,
+// and generic unrecognized -32602/-32600 errors.
+func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		reqBody       string
+		code          int
+		message       string
+		data          interface{}
+		wantRetryable bool
+	}{
+		{
+			name:          "-32602 invalid argument stops sweep on eth_call latest",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 invalid argument 0 stops sweep even when unrelated selector is safe tag",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"safe"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 too many arguments stays retryable for mixed-signature fleets (e.g. 4-arg eth_call blockOverrides)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{}],"id":1}`,
+			code:          -32602,
+			message:       "too many arguments, want at most 3",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 missing value for required argument stays retryable for mixed-signature fleets (e.g. 1-arg eth_call with omitted block selector)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"}],"id":1}`,
+			code:          -32602,
+			message:       "missing value for required argument 1",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 malformed EIP-1898 blockHash object stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0xbad"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string has length 3, want 64 for common.Hash",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 mutually exclusive EIP-1898 blockHash + blockNumber stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockNumber":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: cannot specify both BlockHash and BlockNumber, choose one or the other",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 EIP-1898 blockHash with explicit null blockNumber stays retryable (Geth nullable pointer compatibility)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockNumber":null}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 blockNumber with explicit null blockHash stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":null,"blockNumber":"latest"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 both blockHash and blockNumber null stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":null,"blockNumber":null}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: invalid block selector",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 EIP-1898 zero-padded blockNumber quantity 0x00 stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0x00"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number with leading zero digits",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 EIP-1898 zero-padded blockNumber quantity 0x01 stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0x01"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number with leading zero digits",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 EIP-1898 canonical zero quantity 0x0 stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0x0"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 canonical hex quantity 0x1a stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0x1a"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 invalid params stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "invalid params: missing required argument",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 param is required stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "param is required",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 Bad request input parameters stays retryable by default (does not positively establish malformed input)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32602,
+			message:       "Bad request input parameters",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 unknown field on newer EIP param stays retryable by default",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","authorizationList":[]},"latest"],"id":1}`,
+			code:          -32602,
+			message:       `invalid argument 0: json: unknown field "authorizationList"`,
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 invalid hex byte stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0xzz"},"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: encoding/hex: invalid byte: U+007A 'z'",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 eth_getProof odd-length storage key rejected by Erigon stays retryable for Geth failover",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getProof","params":["0x0000000000000000000000000000000000000001",["0x0"],"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: json: cannot unmarshal hex string of odd length into Go value of type common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 eth_getProof short even-length storage key rejected by Erigon stays retryable for Geth failover",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getProof","params":["0x0000000000000000000000000000000000000001",["0x01"],"latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string has length 2, want 64 for common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 tag-shaped safe value in eth_getBalance address slot stops sweep (not a block selector)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["safe","latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32600 validation errors in batch stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`,
+			code:          -32600,
+			message:       "Invalid Request",
+			data:          map[string]interface{}{"message": "validation errors in batch"},
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 generic unrecognized message stays retryable without explicit sweep opt-in",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x123"}],"id":1}`,
+			code:          -32602,
+			message:       "value is not an object",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 object selector rejected as string unmarshal stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: json: cannot unmarshal object into Go value of type string",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 object selector rejected by older Geth hex decoder stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 finalized tag rejected as hex string stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["finalized",false],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 safe tag rejected as invalid number stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: invalid number",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 EIP-1898 uppercase 0X1 hex quantity stays retryable (Geth has0xPrefix compatibility)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001",{"blockNumber":"0X1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 bare 32-byte block-hash selector rejected by legacy number-only Geth stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1111111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number > 64 bits",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 zero-prefixed bare 32-byte block-hash selector rejected as leading zero by legacy Geth stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x0000111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 1: hex number with leading zero digits",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 32-byte value in address argument 0 stops sweep (not a block selector)",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111111111111111111111111111","latest"],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 64, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 Nethermind captured Invalid params with arity mismatch in data stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "Invalid params",
+			data:          "Incorrect parameters count, expected: 3, actual: 4",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 lowercase invalid params with arity mismatch in data stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest",{},{"baseFee":"0x1"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid params",
+			data:          "Incorrect parameters count, expected: 3, actual: 4",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 debug_storageRangeAt EIP-1898 object selector rejected by Geth v1.12 stays retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"},0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 debug_storageRangeAt scalar block number rejected by Geth v1.12 common.Hash keeps default retry verdict",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 2, want 64 for common.Hash",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 debug_storageRangeAt latest block tag rejected by Geth v1.12 common.Hash keeps default retry verdict",
+			reqBody:       `{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["latest",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 eth_getLogs nested safe block bounds stay retryable",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string without 0x prefix",
+			wantRetryable: true,
+		},
+		{
+			name:          "-32602 eth_getLogs with safe tag but malformed address stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"safe","toBlock":"safe","address":"0xbad"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: hex string has length 3, want 40 for common.Address",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 eth_getLogs contradictory blockHash and fromBlock safe stops sweep",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other",
+			wantRetryable: false,
+		},
+		{
+			name:          "-32602 eth_getLogs contradictory blockHash and fromBlock safe stops sweep even with generic decoder wording",
+			reqBody:       `{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"safe"}],"id":1}`,
+			code:          -32602,
+			message:       "invalid argument 0: blockHash and fromBlock are mutually exclusive",
+			wantRetryable: false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := common.NewNormalizedRequest([]byte(tc.reqBody))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jrErr := common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, "")
+			if tc.data != nil {
+				jrErr.Data = tc.data
+			}
+			jr := common.MustNewJsonRpcResponse(1, nil, jrErr)
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+			}
+			if got := common.IsRetryableTowardNetwork(err); got != tc.wantRetryable {
+				t.Fatalf("IsRetryableTowardNetwork: got %v, want %v (err=%v)", got, tc.wantRetryable, err)
+			}
+			if !tc.wantRetryable && common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("IsRetryableTowardsUpstream: expected false for non-retryable client error (err=%v)", err)
+			}
+		})
+	}
+
+	t.Run("malformed blocknumber only opts into explicit sweep when request used a compat selector", func(t *testing.T) {
+		t.Parallel()
+		check := func(reqBody string, wantExplicit bool) {
+			req := common.NewNormalizedRequest([]byte(reqBody))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "malformed blocknumber", ""))
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if err == nil {
+				t.Fatalf("expected error for %s", reqBody)
+			}
+			if got := common.IsExplicitlyRetryableTowardNetwork(err); got != wantExplicit {
+				t.Fatalf("IsExplicitlyRetryableTowardNetwork(%s): got %v, want %v", reqBody, got, wantExplicit)
+			}
+		}
+		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["0xbad",false],"id":1}`, false)
+		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`, true)
+	})
+
+	t.Run("scalar hash-expected rejection keeps default retry verdict without forcing unconfigured sweep", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "invalid argument 0: hex string has length 2, want 64 for common.Hash", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("IsRetryableTowardNetwork = false, want true (default retry verdict)")
+		}
+		if common.IsExplicitlyRetryableTowardNetwork(err) {
+			t.Fatalf("IsExplicitlyRetryableTowardNetwork = true, want false (should not force unconfigured sweep)")
+		}
+	})
+
+	t.Run("HTTP 401 and 403 outrank JSON-RPC -32600 Invalid Request and -32602 invalid argument", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			status  int
+			code    int
+			message string
+		}{
+			{name: "401 with -32600 Invalid Request", status: 401, code: -32600, message: "Invalid Request"},
+			{name: "403 with -32600 Invalid Request", status: 403, code: -32600, message: "Invalid Request"},
+			{name: "401 with -32602 invalid argument", status: 401, code: -32602, message: "invalid argument 0: hex string has length 3, want 40 for common.Address"},
+			{name: "200 with -32600 Invalid Request and invalid api key", status: 200, code: -32600, message: "Invalid Request: invalid api key"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`))
+				nr := common.NewNormalizedResponse().WithRequest(req)
+				r := &http.Response{StatusCode: tc.status, Header: http.Header{}}
+				jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, ""))
+
+				err := ExtractJsonRpcError(r, nr, jr, nil)
+				if !common.HasErrorCode(err, common.ErrCodeEndpointUnauthorized) {
+					t.Fatalf("expected ErrEndpointUnauthorized, got %T: %v", err, err)
+				}
+				if !common.IsRetryableTowardNetwork(err) {
+					t.Fatalf("ErrEndpointUnauthorized must remain retryable toward network (err=%v)", err)
+				}
+			})
+		}
+	})
+
+	t.Run("non-batch -32600 Invalid Request on HTTP 200 preserves server-side fallback", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32600, "Invalid Request", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointServerSideException) {
+			t.Fatalf("expected ErrEndpointServerSideException for non-batch -32600, got %T: %v", err, err)
+		}
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("non-batch -32600 must remain retryable toward network (err=%v)", err)
+		}
+	})
+
+	t.Run("HTTP 5xx with -32602 invalid argument does not become terminal", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xbad"},"latest"],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 502, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, "invalid argument 0: hex string has length 3, want 40 for common.Address", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("HTTP 502 with -32602 must stay retryable toward network (err=%v)", err)
+		}
+	})
+}

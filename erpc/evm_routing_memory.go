@@ -1,0 +1,428 @@
+package erpc
+
+import (
+	"context"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/common"
+)
+
+const (
+	// blockHashIndexGenCap is the per-generation cap for the two-generation
+	// (blockHash -> blockNumber) cache. Two generations hold up to 65,536
+	// hashes (~3 MiB with zero heap pointers) before rotating the older half.
+	blockHashIndexGenCap = 32768
+
+	// missingBlockHashGenCap bounds the short-lived per-(upstream, blockHash)
+	// negative cache used when a bounded upstream misses a hash whose number
+	// this instance has not seen yet.
+	missingBlockHashGenCap = 4096
+
+	// pendingMissingThreshold is how many consecutive ErrEndpointMissingData
+	// answers on "pending" requests within pendingStreakWindow (while a sibling
+	// upstream succeeded) stop routing "pending" requests of that method to the
+	// upstream.
+	pendingMissingThreshold = 3
+)
+
+// Variables so tests run fast.
+var (
+	missingBlockHashTTL  = 60 * time.Second
+	pendingTagOffFor     = 10 * time.Minute
+	pendingStreakWindow  = 1 * time.Minute
+	getLogsRangeLimitTTL = 10 * time.Minute
+)
+
+// blockHashIndex remembers immutable (blockHash -> blockNumber) mappings seen
+// on responses and cache hits, plus a short-lived per-(upstream, blockHash)
+// miss cache for bounded upstreams. Safe for concurrent use; zero value ready.
+type blockHashIndex struct {
+	mu   sync.RWMutex
+	curr map[[32]byte]int64
+	prev map[[32]byte]int64
+
+	missMu   sync.RWMutex
+	missCurr map[missingHashKey]time.Time
+	missPrev map[missingHashKey]time.Time
+}
+
+type missingHashKey struct {
+	upstreamId string
+	method     string
+	hash       [32]byte
+}
+
+func (idx *blockHashIndex) lookup(ref string) int64 {
+	h, ok := parseBlockHash32(ref)
+	if !ok {
+		return 0
+	}
+	idx.mu.RLock()
+	bn := idx.curr[h]
+	if bn == 0 {
+		bn = idx.prev[h]
+	}
+	idx.mu.RUnlock()
+	return bn
+}
+
+func (idx *blockHashIndex) record(ref string, bn int64) {
+	if bn <= 0 {
+		return
+	}
+	h, ok := parseBlockHash32(ref)
+	if !ok {
+		return
+	}
+	idx.mu.RLock()
+	_, seen := idx.curr[h]
+	idx.mu.RUnlock()
+	if seen {
+		return
+	}
+	idx.mu.Lock()
+	if idx.curr == nil {
+		idx.curr = make(map[[32]byte]int64, 1024)
+	} else if len(idx.curr) >= blockHashIndexGenCap {
+		idx.prev = idx.curr
+		idx.curr = make(map[[32]byte]int64, 1024)
+	}
+	idx.curr[h] = bn
+	idx.mu.Unlock()
+}
+
+func (idx *blockHashIndex) isMissing(upstreamId, method, ref string, now time.Time) bool {
+	h, ok := parseBlockHash32(ref)
+	if !ok {
+		return false
+	}
+	k := missingHashKey{upstreamId: upstreamId, method: method, hash: h}
+	idx.missMu.RLock()
+	until, found := idx.missCurr[k]
+	if !found {
+		until, found = idx.missPrev[k]
+	}
+	idx.missMu.RUnlock()
+	return found && now.Before(until)
+}
+
+func (idx *blockHashIndex) noteMissing(upstreamId, method, ref string, now time.Time) {
+	h, ok := parseBlockHash32(ref)
+	if !ok {
+		return
+	}
+	k := missingHashKey{upstreamId: upstreamId, method: method, hash: h}
+	until := now.Add(missingBlockHashTTL)
+	idx.missMu.Lock()
+	if idx.missCurr == nil {
+		idx.missCurr = make(map[missingHashKey]time.Time, 128)
+	} else if len(idx.missCurr) >= missingBlockHashGenCap {
+		idx.missPrev = idx.missCurr
+		idx.missCurr = make(map[missingHashKey]time.Time, 128)
+	}
+	idx.missCurr[k] = until
+	idx.missMu.Unlock()
+}
+
+// pendingTagBackoff tracks upstreams that repeatedly return
+// ErrEndpointMissingData on "pending" requests (e.g. stateless readers without
+// a transaction pool) while sibling upstreams succeed, backing them off for
+// pendingTagOffFor before re-probing. Zero value is ready for use.
+type pendingTagBackoff struct {
+	mu     sync.RWMutex
+	streak map[pendingKey]pendingStreak
+	off    map[pendingKey]time.Time
+}
+
+type pendingKey struct {
+	upstreamId string
+	method     string
+}
+
+type pendingStreak struct {
+	count int
+	last  time.Time
+}
+
+func (p *pendingTagBackoff) isOff(upstreamId, method string, now time.Time) bool {
+	p.mu.RLock()
+	until, ok := p.off[pendingKey{upstreamId: upstreamId, method: method}]
+	p.mu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func (p *pendingTagBackoff) noteSuccess(upstreamId, method string) {
+	k := pendingKey{upstreamId: upstreamId, method: method}
+	p.mu.RLock()
+	_, hasStreak := p.streak[k]
+	_, hasOff := p.off[k]
+	p.mu.RUnlock()
+	if !hasStreak && !hasOff {
+		return
+	}
+	p.mu.Lock()
+	delete(p.streak, k)
+	delete(p.off, k)
+	p.mu.Unlock()
+}
+
+func (p *pendingTagBackoff) noteMissing(upstreamId, method string, now time.Time) (latched bool) {
+	k := pendingKey{upstreamId: upstreamId, method: method}
+	p.mu.Lock()
+	if p.streak == nil {
+		p.streak = make(map[pendingKey]pendingStreak)
+	}
+	st := p.streak[k]
+	if st.count > 0 && now.Sub(st.last) > pendingStreakWindow {
+		st.count = 0
+	}
+	st.count++
+	st.last = now
+	if st.count >= pendingMissingThreshold {
+		delete(p.streak, k)
+		if p.off == nil {
+			p.off = make(map[pendingKey]time.Time)
+		}
+		p.off[k] = now.Add(pendingTagOffFor)
+		latched = true
+	} else {
+		p.streak[k] = st
+	}
+	p.mu.Unlock()
+	return latched
+}
+
+// parseBlockHash32 parses a 66-char "0x..." hex block hash into a 32-byte
+// array without heap allocations.
+func parseBlockHash32(s string) ([32]byte, bool) {
+	var out [32]byte
+	if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
+		return out, false
+	}
+	for i := 0; i < 32; i++ {
+		hi, ok1 := hexNibble(s[2+i*2])
+		lo, ok2 := hexNibble(s[3+i*2])
+		if !ok1 || !ok2 {
+			return out, false
+		}
+		out[i] = (hi << 4) | lo
+	}
+	return out, true
+}
+
+func hexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// noteBlockHash passively records any (blockHash -> blockNumber) pair present
+// in an EVM response (cache hit or upstream answer) using the method's
+// configured respRefs. Because blockHash cryptographically commits to the
+// header number, the mapping is immutable.
+func (n *Network) noteBlockHash(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) {
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
+		return
+	}
+	he := common.HistoryEvidenceOfNetworkId(string(common.ArchitectureEvm) + ":")
+	if he == nil {
+		return
+	}
+	if bn, hash := he.AnswerBlock(ctx, req, resp); bn > 0 && len(hash) == 66 {
+		n.blockHashes.record(hash, bn)
+	}
+}
+
+// resolveBlockHashNumber resolves a 66-char block hash to its block number
+// using the chain tracker first, then the passive blockHash index.
+func (n *Network) resolveBlockHashNumber(ref string) int64 {
+	if len(ref) != 66 {
+		return 0
+	}
+	if n.chainTracker != nil {
+		if bn, ok := n.chainTracker.HeldNumber(ref); ok && bn > 0 {
+			return bn
+		}
+	}
+	return n.blockHashes.lookup(ref)
+}
+
+// extractRequestBlockRefAndNumber returns a request's block number and raw
+// block reference (hash or tag), resolving block hashes through the tracker
+// and passive index when no numeric block is cached on req.
+func (n *Network) extractRequestBlockRefAndNumber(ctx context.Context, req *common.NormalizedRequest) (string, int64) {
+	var bn int64
+	if v := req.EvmBlockNumber(); v != nil {
+		if n64, ok := v.(int64); ok {
+			bn = n64
+		}
+	}
+	ref, _ := req.EvmBlockRef().(string)
+	if bn <= 0 && len(ref) != 66 {
+		if r, x, ebn := evm.ExtractBlockReferenceFromRequest(ctx, req); ebn == nil {
+			if ref == "" {
+				ref = r
+			}
+			if x > 0 {
+				bn = x
+			}
+		}
+	}
+	if bn <= 0 && len(ref) == 66 {
+		bn = n.resolveBlockHashNumber(ref)
+	}
+	return ref, bn
+}
+
+// filterPendingSupported drops upstreams backed off for "pending" on method
+// when at least one other upstream remains and the caller did not pin
+// UseUpstream.
+func (n *Network) filterPendingSupported(ctx context.Context, req *common.NormalizedRequest, method string, ups []common.Upstream) []common.Upstream {
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm || len(ups) <= 1 {
+		return ups
+	}
+	if d := req.Directives(); d != nil && d.UseUpstream != "" {
+		return ups
+	}
+	if evm.RequestBlockTag(ctx, req) != "pending" {
+		return ups
+	}
+	now := time.Now()
+	var kept []common.Upstream
+	for i, u := range ups {
+		if n.pendingTagOff.isOff(u.Id(), method, now) {
+			if kept == nil {
+				kept = make([]common.Upstream, i, len(ups))
+				copy(kept, ups[:i])
+			}
+			continue
+		}
+		if kept != nil {
+			kept = append(kept, u)
+		}
+	}
+	if kept == nil || len(kept) == 0 {
+		return ups
+	}
+	return kept
+}
+
+// recordEvmRoutingFeedback updates pending-tag backoff and bounded-upstream
+// missing-hash memory after another upstream answered req with non-empty data.
+func (n *Network) recordEvmRoutingFeedback(ctx context.Context, req *common.NormalizedRequest, method string, winner common.Upstream, u common.Upstream, upstreamErr error, targetBlock int64) {
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	if common.IsHistorySweepContinuation(upstreamErr) {
+		return
+	}
+	now := time.Now()
+	if evm.RequestBlockTag(ctx, req) == "pending" {
+		if n.pendingTagOff.noteMissing(u.Id(), method, now) && n.logger != nil {
+			n.logger.Debug().
+				Str("network", n.Label()).
+				Str("upstream", u.Id()).
+				Str("method", method).
+				Dur("for", pendingTagOffFor).
+				Msg("pending tag backoff: skipping upstream for pending requests")
+		}
+		return
+	}
+	if targetBlock <= 0 {
+		if eu, ok := u.(common.EvmUpstream); ok {
+			minBound, maxBound := eu.EvmBlockAvailabilityBounds()
+			if minBound != math.MinInt64 || maxBound != math.MaxInt64 {
+				ref, _ := n.extractRequestBlockRefAndNumber(ctx, req)
+				if len(ref) == 66 {
+					n.blockHashes.noteMissing(u.Id(), method, ref, now)
+				}
+			}
+		}
+	}
+}
+
+// getLogsRangeMemory remembers per-upstream eth_getLogs block-range limits
+// learned from deterministic range-limit rejections. Entries expire after
+// getLogsRangeLimitTTL so upgraded vendor plans recover automatically.
+// Zero value is ready for use.
+type getLogsRangeMemory struct {
+	mu     sync.RWMutex
+	limits map[string]learnedRangeLimit
+}
+
+type learnedRangeLimit struct {
+	maxBlocks int64
+	until     time.Time
+}
+
+func (m *getLogsRangeMemory) learned(upstreamId string, now time.Time) int64 {
+	m.mu.RLock()
+	entry, ok := m.limits[upstreamId]
+	m.mu.RUnlock()
+	if !ok || !now.Before(entry.until) {
+		return 0
+	}
+	return entry.maxBlocks
+}
+
+func (m *getLogsRangeMemory) noteLimit(upstreamId string, maxBlocks int64, now time.Time) (int64, bool) {
+	if upstreamId == "" || maxBlocks <= 0 {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limits == nil {
+		m.limits = make(map[string]learnedRangeLimit, 8)
+	}
+	until := now.Add(getLogsRangeLimitTTL)
+	if cur, ok := m.limits[upstreamId]; ok && now.Before(cur.until) {
+		if cur.maxBlocks < maxBlocks {
+			// A looser observation must not refresh or extend an active tighter cap;
+			// letting the tighter cap expire on its original TTL ensures automatic
+			// recovery when a provider raises its limit.
+			return cur.maxBlocks, false
+		}
+		if cur.maxBlocks == maxBlocks {
+			m.limits[upstreamId] = learnedRangeLimit{maxBlocks: cur.maxBlocks, until: until}
+			return cur.maxBlocks, false
+		}
+	}
+	m.limits[upstreamId] = learnedRangeLimit{maxBlocks: maxBlocks, until: until}
+	return maxBlocks, true
+}
+
+// LearnedGetLogsMaxRange implements evm.GetLogsRangeMemory.
+func (n *Network) LearnedGetLogsMaxRange(upstreamId string) int64 {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return 0
+	}
+	return n.getLogsMaxRange.learned(upstreamId, time.Now())
+}
+
+// NoteGetLogsRangeLimit implements evm.GetLogsRangeMemory.
+func (n *Network) NoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated && n.logger != nil {
+		n.logger.Debug().
+			Str("network", n.Label()).
+			Str("upstream", upstreamId).
+			Int64("maxBlocks", applied).
+			Dur("ttl", getLogsRangeLimitTTL).
+			Msg("eth_getLogs range memory: learned per-upstream max block range")
+	}
+}

@@ -63,7 +63,7 @@ func (n *Network) SweepUpstreams(ctx context.Context, req *common.NormalizedRequ
 			// their own failsafe policies.
 			defer func() {
 				var shared *common.NormalizedResponse
-				if checked && !resp.IsResultEmptyish(ctx) {
+				if checked && resp.ResultPresence(ctx) == common.ResultPresent {
 					shared = resp
 				}
 				mlx.Close(ctx, shared, nil)
@@ -98,6 +98,7 @@ func (n *Network) seedHeadBlock(u common.Upstream, sh evm.SourceHeader) {
 		return
 	}
 	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, sh.Cursor().Number)))
+	req.SetAgentName(common.AgentNameChainTracker)
 	req.SetNetwork(n)
 	req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTracker})
 	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
@@ -171,7 +172,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 			missed = true
 			continue
 		}
-		if !r.IsResultEmptyish(ctx) {
+		if r.ResultPresence(ctx) == common.ResultPresent {
 			if best != nil {
 				best.Release()
 			}
@@ -194,7 +195,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 	}
 	s := req.ExecState().Snapshot()
 	return nil, common.NewErrUpstreamsExhausted(req, &req.ErrorsByUpstream, n.projectId, n.networkId, method,
-		time.Since(startTime), s.Attempts, s.Retries, s.Hedges, len(ups))
+		time.Since(startTime), s.UpstreamAttempts, s.UpstreamRetries+s.NetworkRetries, s.UpstreamHedges+s.NetworkHedges, len(ups))
 }
 
 // otherVendorsFirst moves the upstreams of vendor behind every other, in

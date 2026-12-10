@@ -173,6 +173,124 @@ func TestRunHedged_ContextCanceled(t *testing.T) {
 		"parent-cancel must surface as context.Canceled")
 }
 
+func TestRunHedged_HedgeAttemptIndexDistinguishesPrimaryFromHedges(t *testing.T) {
+	t.Parallel()
+	var seenPrimary, seenHedge atomic.Int32
+	r, err := RunHedged[[]byte](
+		context.Background(),
+		2,
+		func(int) time.Duration { return 0 }, // 0 delay exercises scheduling race
+		func(ctx context.Context) ([]byte, error) {
+			idx := HedgeAttemptIndex(ctx)
+			if idx == 0 {
+				seenPrimary.Add(1)
+				return nil, errors.New("primary failed")
+			}
+			seenHedge.Add(1)
+			return []byte("hedge"), nil
+		},
+		func(r []byte, err error) bool { return err == nil && r != nil },
+		nil,
+		HedgeHooks{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("hedge"), r)
+	assert.Equal(t, int32(1), seenPrimary.Load(), "exactly one attempt must see HedgeAttemptIndex == 0")
+	assert.GreaterOrEqual(t, seenHedge.Load(), int32(1))
+}
+
+func TestRunHedged_NestedPrimaryResetsHedgeAttemptIndex(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, WithHedgeAttemptIndex(nil, 1))
+	assert.Equal(t, 0, HedgeAttemptIndex(nil))
+
+	parentCtx := WithHedgeAttemptIndex(context.Background(), 2)
+	assert.Equal(t, 2, HedgeAttemptIndex(parentCtx))
+
+	var seenPrimary, seenHedge1 atomic.Int32
+	r, err := RunHedged[[]byte](
+		parentCtx,
+		1,
+		func(int) time.Duration { return 0 },
+		func(ctx context.Context) ([]byte, error) {
+			switch HedgeAttemptIndex(ctx) {
+			case 0:
+				seenPrimary.Add(1)
+				return nil, errors.New("inner primary failed")
+			case 1:
+				seenHedge1.Add(1)
+				return []byte("inner-hedge"), nil
+			default:
+				t.Errorf("unexpected inherited hedge index %d", HedgeAttemptIndex(ctx))
+				return nil, errors.New("inherited")
+			}
+		},
+		func(r []byte, err error) bool { return err == nil && r != nil },
+		nil,
+		HedgeHooks{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("inner-hedge"), r)
+	assert.Equal(t, int32(1), seenPrimary.Load(), "inner primary must reset inherited hedge index to 0")
+	assert.Equal(t, int32(1), seenHedge1.Load(), "inner hedge must observe index 1")
+}
+
+func TestRunHedged_StopWhenIdleExitsImmediatelyWithoutCancellingInFlightHedge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exits immediately on fast primary failure without waiting for hedgeDelay", func(t *testing.T) {
+		var calls atomic.Int32
+		start := time.Now()
+		_, err := RunHedged[[]byte](
+			context.Background(),
+			2,
+			func(int) time.Duration { return 500 * time.Millisecond },
+			func(ctx context.Context) ([]byte, error) {
+				calls.Add(1)
+				return nil, errors.New("all upstreams failed")
+			},
+			func(r []byte, err error) bool { return err == nil && r != nil },
+			nil,
+			HedgeHooks{
+				StopWhenIdle: func(r any, err error) bool { return err != nil },
+			},
+		)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load(), "StopWhenIdle must prevent redundant hedge launch")
+		assert.Less(t, elapsed, 200*time.Millisecond, "must return immediately instead of sleeping for hedgeDelay")
+	})
+
+	t.Run("does not stop when a hedge is already in flight", func(t *testing.T) {
+		var calls atomic.Int32
+		hedgeStarted := make(chan struct{})
+		r, err := RunHedged[[]byte](
+			context.Background(),
+			1,
+			func(int) time.Duration { return 15 * time.Millisecond },
+			func(ctx context.Context) ([]byte, error) {
+				if HedgeAttemptIndex(ctx) == 0 {
+					calls.Add(1)
+					<-hedgeStarted
+					return nil, errors.New("primary failed late")
+				}
+				calls.Add(1)
+				close(hedgeStarted)
+				time.Sleep(25 * time.Millisecond)
+				return []byte("hedge-won"), nil
+			},
+			func(r []byte, err error) bool { return err == nil && r != nil },
+			nil,
+			HedgeHooks{
+				StopWhenIdle: func(r any, err error) bool { return true },
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("hedge-won"), r)
+		assert.Equal(t, int32(2), calls.Load())
+	})
+}
+
 // BenchmarkHedgeTimerPool_vs_NewTimer — pins the pool win. At high
 // RPS this allocation differential is the entire reason for the
 // pool's existence; if `New` is ever <= `Pool` we should reconsider.

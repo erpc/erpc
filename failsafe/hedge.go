@@ -61,13 +61,43 @@ func releaseHedgeTimer(t *time.Timer) {
 	hedgeTimerPool.Put(t)
 }
 
-// HedgeHooks lets the caller observe hedge events. OnFire fires when an
-// extra hedge attempt is spawned — useful for metric increments. OnIdle fires
-// when every attempt returned without a winner and the next hedge waits for
-// its timer; next is when that hedge fires.
+type hedgeAttemptIndexKey struct{}
+
+// WithHedgeAttemptIndex returns a copy of ctx carrying the given 0-based
+// hedge attempt index (0 for primary / non-hedged execution, 1..maxHedges for
+// speculative hedges). Callers entering a fresh execution scope (such as a
+// nested Network.Forward) should reset this to 0 so child requests do not
+// inherit an enclosing hedge leg's index.
+func WithHedgeAttemptIndex(ctx context.Context, idx int) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, hedgeAttemptIndexKey{}, idx)
+}
+
+// HedgeAttemptIndex reports the 0-based attempt index inside RunHedged's inner
+// callback: 0 for the primary attempt and 1..maxHedges for speculative hedges.
+// Assigned synchronously before spawning each goroutine so callers can reliably
+// distinguish primary from hedge attempts regardless of goroutine scheduling.
+func HedgeAttemptIndex(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(hedgeAttemptIndexKey{}).(int)
+	return v
+}
+
+// HedgeHooks lets the caller observe and guide hedge events. OnFire fires when
+// an extra hedge attempt is spawned — useful for metric increments. OnIdle
+// fires when every attempt returned without a winner and the next hedge waits
+// for its timer; next is when that hedge fires. StopWhenIdle, when set, is
+// consulted when a non-kept result drops pending to 0 while hedgeTimer is still
+// armed; returning true returns that result immediately instead of waiting for
+// the next hedge timer.
 type HedgeHooks struct {
-	OnFire func(fireIdx int, delay time.Duration)
-	OnIdle func(next time.Time)
+	OnFire       func(fireIdx int, delay time.Duration)
+	OnIdle       func(next time.Time)
+	StopWhenIdle func(r any, err error) bool
 }
 
 // hedgeResult is the value posted to the result channel by every
@@ -126,6 +156,10 @@ func RunHedged[R any](
 			// re-evaluate here. The hook just reports "hedge idx fired".
 			hooks.OnFire(idx, 0)
 		}
+		attemptCtx := siblingCtx
+		if idx > 0 || HedgeAttemptIndex(siblingCtx) != 0 {
+			attemptCtx = WithHedgeAttemptIndex(siblingCtx, idx)
+		}
 		go func() {
 			// A panic here would kill the process: no caller frame can recover a
 			// goroutine. Surface it as this attempt's error instead.
@@ -135,7 +169,7 @@ func RunHedged[R any](
 						err = fmt.Errorf("hedge attempt panic: %v\n%s", rec, debug.Stack())
 					}
 				}()
-				return inner(siblingCtx)
+				return inner(attemptCtx)
 			}()
 			select {
 			case resultCh <- hedgeResult[R]{r: r, err: err}:
@@ -263,10 +297,16 @@ func RunHedged[R any](
 			// the receiver of the final return value owns release.
 			lastResult = res
 			lastResultSet = true
-			// If we have no more hedges to fire and no in-flight, return the
-			// last non-kept result with its error.
-			if pending == 0 && (hedgeTimer == nil) {
-				return res.r, res.err
+			// If we have no more hedges to fire and no in-flight — or the caller
+			// signaled that idle waiting after a completed attempt should stop —
+			// return the last non-kept result with its error immediately.
+			if pending == 0 {
+				if hedgeTimer == nil {
+					return res.r, res.err
+				}
+				if hooks.StopWhenIdle != nil && hooks.StopWhenIdle(res.r, res.err) {
+					return res.r, res.err
+				}
 			}
 			if pending == 0 && hooks.OnIdle != nil {
 				hooks.OnIdle(hedgeAt)

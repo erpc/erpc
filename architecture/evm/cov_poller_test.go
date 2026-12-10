@@ -746,6 +746,115 @@ func TestCovPoller_ResolveFinalizedDebounce(t *testing.T) {
 	})
 }
 
+func TestCovPoller_FinalizedPollerDebounce(t *testing.T) {
+	var finCalls atomic.Int32
+	var finVal atomic.Int64
+	finVal.Store(100)
+	h := func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+		if method == "eth_getBlockByNumber" && len(params) > 0 && params[0] == "finalized" {
+			finCalls.Add(1)
+			return covPollerResult(fmt.Sprintf(`{"number":"0x%x","timestamp":"0x67000000"}`, finVal.Load())), nil
+		}
+		return covPollerBlocks(1000, finVal.Load())(method, params)
+	}
+	p, up, ctx := covPollerNew(t, "cov-fin-explicit-debounce", h)
+	covPollerFastDebounce(p)
+	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(80 * time.Millisecond)
+
+	// Cold start: first poll fetches immediately.
+	v, err := p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v)
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Even when the network finalized head advances ahead of this upstream,
+	// periodic and demand-driven refreshes skip fetching within finalizedPollerDebounce.
+	finVal.Store(120)
+	p.tracker.SetFinalizedBlockNumber(up, 120)
+
+	v, err = p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v)
+	assert.Equal(t, int32(1), finCalls.Load(), "periodic finalized poll debounced")
+
+	assert.False(t, p.RefreshFinalized(ctx, 0), "RefreshFinalized(0) skips within finalizedPollerDebounce")
+	assert.False(t, p.RefreshFinalized(ctx, time.Millisecond), "RefreshFinalized(1ms) skips within finalizedPollerDebounce")
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Once finalizedPollerDebounce elapses, RefreshFinalized fetches again.
+	time.Sleep(100 * time.Millisecond)
+	assert.True(t, p.RefreshFinalized(ctx, time.Millisecond))
+	assert.Equal(t, int32(2), finCalls.Load())
+	assert.Equal(t, int64(120), p.FinalizedBlock())
+}
+
+// Covers the boundary case where finalizedPollerDebounce equals statePollerInterval
+// and the next periodic tick arrives inside the debounce window after the recorded
+// attempt timestamp and skips: health.Tracker must keep FinalizationLag at 0 strictly
+// beyond the old 1x-interval deadline until d + statePollerInterval elapses.
+func TestCovPoller_FinalizedPollerDebounce_SkippedBoundaryTickKeepsLagCredit(t *testing.T) {
+	var finCalls atomic.Int32
+	var finVal atomic.Int64
+	finVal.Store(100)
+	const tickInterval = 30 * time.Second
+
+	h := func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+		if method == "eth_getBlockByNumber" && len(params) > 0 && params[0] == "finalized" {
+			finCalls.Add(1)
+			return covPollerResult(fmt.Sprintf(`{"number":"0x%x","timestamp":"0x67000000"}`, finVal.Load())), nil
+		}
+		return covPollerBlocks(1000, finVal.Load())(method, params)
+	}
+	p, up, ctx := covPollerNew(t, "cov-fin-boundary-tick", h)
+	covPollerFastDebounce(p)
+	up.cfg.Evm.StatePollerInterval = common.Duration(tickInterval)
+	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(tickInterval)
+
+	// Drive the tracker clock explicitly so the assertions are independent of
+	// OS scheduler timing and strictly beyond the old 30s deadline.
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	p.tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
+	// Two peer reporters advance the corroborated network finalized block.
+	peerA := common.NewFakeUpstream("peer-a")
+	peerB := common.NewFakeUpstream("peer-b")
+	p.tracker.SetFinalizedBlockNumber(peerA, 100)
+	p.tracker.SetFinalizedBlockNumber(peerB, 100)
+
+	// Initial poll records a real attempt/report timestamp on finalizedBlockShared
+	// and reports finalized 100 to the tracker at elapsed=0.
+	v, err := p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v)
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Next periodic tick arrives inside the 30s debounce window after completion
+	// and deterministically skips without fetching the new finalized block 120.
+	finVal.Store(120)
+	v, err = p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), v, "periodic tick inside finalizedPollerDebounce must skip")
+	assert.Equal(t, int32(1), finCalls.Load())
+
+	// Advance tracker clock strictly past the old 30s credit deadline (45s > 30s),
+	// still inside finalizedPollerDebounce + statePollerInterval (60s): lag stays 0.
+	elapsed = 45 * time.Second
+	p.tracker.SetFinalizedBlockNumber(peerA, 120)
+	p.tracker.SetFinalizedBlockNumber(peerB, 120)
+	assert.Equal(t, int64(0),
+		p.tracker.GetUpstreamMethodMetrics(up, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"healthy upstream keeps zero finalization lag past 30s while waiting for the +60s tick")
+
+	// Past d + interval (65s > 60s), missing reports accrue honest finalization lag.
+	elapsed = 65 * time.Second
+	p.tracker.SetFinalizedBlockNumber(peerA, 150)
+	p.tracker.SetFinalizedBlockNumber(peerB, 150)
+	assert.Equal(t, int64(30),
+		p.tracker.GetUpstreamMethodMetrics(up, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"past finalizedPollerDebounce + statePollerInterval, missing reports count as lag")
+}
+
 // ---------------------------------------------------------------------------
 // Suggest / refresh / callbacks
 // ---------------------------------------------------------------------------
@@ -946,6 +1055,9 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, common.AskBackoff, c.Outcome)
 		assert.NoError(t, c.Err, "a backoff fetches nothing and fails nothing")
 		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
+		settle := p.Ask(ctx, common.HeadNeedNumber, 0, a.At, common.AskSettle)
+		assert.Equal(t, common.AskBackoff, settle.Outcome, "a caller that took the failed fetch waits out the backoff too")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
 		time.Sleep(cadence)
 		failing.Lock()
 		fail = false
@@ -1109,6 +1221,74 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Equal(t, int64(5), a.Block)
 	})
 
+	// joinBlocklessRead is p's Ask that joins a client read of latest in
+	// flight, which a hedge then cancels before it answers.
+	joinBlocklessRead := func(t *testing.T, p *EvmStatePoller, ctx context.Context) (common.HeadAnswer, time.Time) {
+		t.Helper()
+		joined := make(chan struct{}, 1)
+		hook := func(e *EvmStatePoller, m AskMet) {
+			if e == p && m.Outcome == common.AskInflight {
+				select {
+				case joined <- struct{}{}:
+				default:
+				}
+			}
+		}
+		AskHook.Store(&hook)
+		defer AskHook.Store(nil)
+		sent := time.Now()
+		end := p.ReadLatest(sent)
+		answers := make(chan common.HeadAnswer, 1)
+		go func() { answers <- p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock) }()
+		<-joined
+		end(nil, false)
+		return <-answers, sent
+	}
+
+	t.Run("an Ask that joins a client read that brings no block fetches", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-join-read", covPollerBlocks(42, 1))
+		covPollerDebounce(p, time.Hour)
+		a, sent := joinBlocklessRead(t, p, ctx)
+		require.NoError(t, a.Err, "the read is no fetch of the Ask's")
+		require.NotNil(t, a.Header, "the Ask fetches the head itself")
+		assert.True(t, a.At.After(sent), "its evidence is its own fetch, sent after the read")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"))
+	})
+
+	t.Run("an Ask that joins a client read that brings no block keeps the debounce and the backoff", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-join-read-paced", covPollerBlocks(42, 1))
+		covPollerDebounce(p, time.Hour)
+		first := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.Equal(t, common.AskFetched, first.Outcome)
+		a, _ := joinBlocklessRead(t, p, ctx)
+		require.NoError(t, a.Err)
+		assert.Equal(t, first.At, a.At, "the fetch before the read meets the Ask within the cadence")
+		assert.Equal(t, 1, up.callCount("eth_getBlockByNumber"), "no fetch within the cadence")
+
+		failing, fup, fctx := covPollerNew(t, "cov-ask-join-read-failing", func(string, []interface{}) (*common.NormalizedResponse, error) {
+			return nil, common.NewErrEndpointServerSideException(errors.New("boom"), nil, 500)
+		})
+		const cadence = 50 * time.Millisecond
+		covPollerDebounce(failing, cadence)
+		require.Error(t, failing.Ask(fctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock).Err)
+		time.Sleep(cadence)
+		b, _ := joinBlocklessRead(t, failing, fctx)
+		assert.Equal(t, common.AskBackoff, b.Outcome, "the failure's backoff holds")
+		assert.Equal(t, 1, fup.callCount("eth_getBlockByNumber"), "a backoff fetches nothing")
+		// Even with no prior fork fetch (lastFork == nil), a fork Ask under
+		// failure backoff reports AskBackoff and a non-zero Next.
+		forkBackoff := failing.Ask(fctx, common.HeadNeedFork, cadence, time.Time{}, common.AskClock)
+		assert.Equal(t, common.AskBackoff, forkBackoff.Outcome)
+		assert.False(t, forkBackoff.Next.IsZero(), "fork Ask under backoff reports backoff end time")
+		// An in-flight client ReadLatest after an expired failure must not
+		// reset the failure's timestamp and make HeadBackingOff read true.
+		time.Sleep(2 * cadence)
+		require.False(t, failing.HeadBackingOff(), "backoff already ended")
+		endRead := failing.ReadLatest(time.Now())
+		assert.False(t, failing.HeadBackingOff(), "an in-flight client read does not revive an expired failure backoff")
+		endRead(nil, false)
+	})
+
 	t.Run("eRPC's own refusals are no failed poll and never back off", func(t *testing.T) {
 		p, up, ctx := covPollerNew(t, "cov-ask-refused", func(string, []interface{}) (*common.NormalizedResponse, error) {
 			return nil, common.NewErrFailsafeCircuitBreakerOpen(common.ScopeUpstream, nil, nil)
@@ -1125,6 +1305,41 @@ func TestCovPoller_Ask(t *testing.T) {
 		assert.Zero(t, in.failed.Load(), "an open breaker is no node failure: the vote never expires on it")
 		assert.Equal(t, cadence, p.backoff())
 	})
+
+	t.Run("a client read that brought no block leaves the last fetch", func(t *testing.T) {
+		p, up, ctx := covPollerNew(t, "cov-ask-read-cancel", covPollerBlocks(42, 1))
+		const cadence = 20 * time.Millisecond
+		covPollerDebounce(p, cadence)
+		first := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.Equal(t, common.AskFetched, first.Outcome)
+		time.Sleep(2 * cadence)
+
+		// A hedge cancels the client's read of latest before it answers.
+		assert.Nil(t, p.ReadLatest(time.Now())(nil, false))
+		assert.Equal(t, first.At, p.LatestAskAt(), "the cancelled read is no Ask's evidence")
+
+		next := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, next.Err)
+		assert.Equal(t, common.AskFetched, next.Outcome, "the next turn fetches")
+		assert.Equal(t, 2, up.callCount("eth_getBlockByNumber"))
+
+		// A fork Ask queued behind a read that then brings no block takes
+		// its own fetch, which stays the last: the read's end restores
+		// nothing over it.
+		end := p.ReadLatest(time.Now())
+		forked := make(chan common.HeadAnswer, 1)
+		go func() { forked <- p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle) }()
+		require.Eventually(t, func() bool {
+			p.headAsk.mu.Lock()
+			defer p.headAsk.mu.Unlock()
+			return p.headAsk.inflight != nil && p.headAsk.inflight.next != nil
+		}, 5*time.Second, time.Millisecond)
+		end(nil, false)
+		fork := <-forked
+		require.NoError(t, fork.Err)
+		assert.Equal(t, fork.At, p.LatestAskAt(), "the fork fetch is the last")
+		assert.Equal(t, 3, up.callCount("eth_getBlockByNumber"), "one fetch for the fork Ask")
+	})
 }
 
 // covPollerIntake counts the poller's intake calls and keeps the last
@@ -1134,14 +1349,16 @@ type covPollerIntake struct {
 	mu             sync.Mutex
 	header         SourceHeader
 	malformed      error
+	// refuse: intake drops every header, as for a cordoned upstream.
+	refuse bool
 }
 
-func (i *covPollerIntake) Polled(_ string, sh SourceHeader, malformed error, _ HeaderKind, _ time.Time) bool {
+func (i *covPollerIntake) Observe(o Observation) bool {
 	i.polled.Add(1)
 	i.mu.Lock()
-	i.header, i.malformed = sh, malformed
+	i.header, i.malformed = o.Header, o.Malformed
 	i.mu.Unlock()
-	return true
+	return !i.refuse
 }
 func (i *covPollerIntake) PollFailed(string, time.Time)         { i.failed.Add(1) }
 func (i *covPollerIntake) PolledFinalized(string, SourceHeader) {}
@@ -1210,7 +1427,16 @@ func TestCovPoller_LargeRollbackIsReportedToTracker(t *testing.T) {
 	p.RewindLatestBlock(2_950)
 	assert.Equal(t, int64(2_950), p.LatestBlock())
 	assert.Equal(t, float64(7_000), promUtil.ToFloat64(latestGauge), "a rewind records no large rollback")
-	assert.Equal(t, float64(2_950), promUtil.ToFloat64(telemetry.MetricUpstreamLatestBlockNumber.WithLabelValues("test", up.VendorName(), up.NetworkLabel(), up.Id())))
+	latest := telemetry.MetricUpstreamLatestBlockNumber.WithLabelValues("test", up.VendorName(), up.NetworkLabel(), up.Id())
+	assert.Equal(t, float64(2_950), promUtil.ToFloat64(latest))
+
+	// A header intake refused (a cordoned upstream's, another chain's) is
+	// no report of the upstream's head: block 1, far below, lowers nothing.
+	p.BindIntake(&covPollerIntake{refuse: true})
+	a := p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskRefusal)
+	require.NoError(t, a.Err)
+	require.Nil(t, a.Header, "intake refused the header")
+	assert.Equal(t, float64(2_950), promUtil.ToFloat64(latest), "the tracker keeps the upstream's head")
 }
 
 func TestCovPoller_SetNetworkConfig(t *testing.T) {
@@ -1244,6 +1470,27 @@ func TestCovPoller_GetDiagnostics_OperatorSkipAndEarliest(t *testing.T) {
 	assert.Equal(t, int64(42), info.EarliestBlock)
 	assert.False(t, info.SchedulerRunning)
 	assert.Equal(t, int64(100), d.LatestBlock)
+	assert.False(t, d.Enabled)
+
+	// Health checks read diagnostics while an upstream bootstraps.
+	up.cfg.Evm.StatePollerInterval = common.Duration(time.Hour)
+	stop := make(chan struct{})
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = p.GetDiagnostics()
+			}
+		}
+	}()
+	_ = p.Bootstrap(ctx) // the scripted node answers no finalized tag
+	close(stop)
+	<-read
+	assert.True(t, p.GetDiagnostics().Enabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -1690,6 +1937,27 @@ func TestCovPoller_CheckTraceDataProbe(t *testing.T) {
 				"trace_block":                   {},
 				"debug_traceBlockByHash":        {resp: covPollerResult(`null`)},
 				"trace_replayBlockTransactions": {resp: covPollerResult(`[]`)},
+			},
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
+			name:   "scalar placeholder replies do not stop trace probe",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`[{"trace":[]}]`)},
+			},
+			ok:    true,
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
+			name:   "all scalar placeholders report trace unavailable",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`"0x"`)},
 			},
 			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
 		},

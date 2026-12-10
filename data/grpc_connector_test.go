@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -31,18 +33,35 @@ type bdsTestServer struct {
 	chainErr error
 	blocks   map[string][2]uint64
 	calls    atomic.Int64
+	mdMu     sync.Mutex
+	lastMD   metadata.MD
 }
 
-func (s *bdsTestServer) ChainId(context.Context, *evm.ChainIdRequest) (*evm.ChainIdResponse, error) {
+func (s *bdsTestServer) recordMD(ctx context.Context) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	s.mdMu.Lock()
+	s.lastMD = md.Copy()
+	s.mdMu.Unlock()
+}
+
+func (s *bdsTestServer) snapshotMD() metadata.MD {
+	s.mdMu.Lock()
+	defer s.mdMu.Unlock()
+	return s.lastMD.Copy()
+}
+
+func (s *bdsTestServer) ChainId(ctx context.Context, _ *evm.ChainIdRequest) (*evm.ChainIdResponse, error) {
 	s.calls.Add(1)
+	s.recordMD(ctx)
 	if s.chainErr != nil {
 		return nil, s.chainErr
 	}
 	return &evm.ChainIdResponse{ChainId: s.chainID}, nil
 }
 
-func (s *bdsTestServer) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
+func (s *bdsTestServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
 	s.calls.Add(1)
+	s.recordMD(ctx)
 	b, ok := s.blocks[req.GetBlockNumber()]
 	if !ok {
 		return &evm.GetBlockResponse{}, nil
@@ -308,7 +327,7 @@ func TestGrpcConnector_WriteSideIsUnsupported(t *testing.T) {
 	assert.Equal(t, "g", g.Id())
 	assert.ErrorContains(t, g.Set(ctx, "pk", "rk", nil, nil), "read-only")
 	assert.ErrorContains(t, g.Delete(ctx, "pk", "rk"), "read-only")
-	_, err := g.Lock(ctx, "k", time.Second)
+	_, err := g.Lock(ctx, "k", time.Second, 0)
 	assert.ErrorContains(t, err, "read-only")
 	_, _, err = g.List(ctx, ConnectorMainIndex, 1, "")
 	assert.ErrorContains(t, err, "List")
@@ -316,4 +335,39 @@ func TestGrpcConnector_WriteSideIsUnsupported(t *testing.T) {
 	assert.ErrorContains(t, err, "WatchCounterInt64")
 	cleanup() // the returned cleanup is safe to call even on error
 	assert.ErrorContains(t, g.PublishCounterInt64(ctx, "k", CounterInt64State{}), "PublishCounterInt64")
+}
+
+func TestGrpcConnector_ForwardUserId_IsOptIn(t *testing.T) {
+	srv := &bdsTestServer{chainID: 1, blocks: map[string][2]uint64{
+		"0x10": {16, 1_000},
+	}}
+	addr := startBdsTestServer(t, srv)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+	req.SetNetwork(fakeBlockNumberNetwork{})
+	req.SetUserFromTrustedHeader("edge-user-42")
+
+	// Default (ForwardUserId: false): cache reads must not forward x-erpc-user-id.
+	gcDefault := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers: []string{addr},
+		Headers: map[string]string{"x-goldsky-caller": "edge-rpc"},
+	})
+	_, err := gcDefault.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", req)
+	require.NoError(t, err)
+	md := srv.snapshotMD()
+	assert.Equal(t, []string{"edge-rpc"}, md.Get("x-goldsky-caller"))
+	assert.Empty(t, md.Get("x-erpc-user-id"), "gRPC cache connector must not forward user id by default")
+
+	// Opt-in (ForwardUserId: true): cache reads forward x-erpc-user-id alongside static headers.
+	gcOptIn := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers:       []string{addr},
+		Headers:       map[string]string{"x-goldsky-caller": "edge-rpc"},
+		ForwardUserId: true,
+	})
+	_, err = gcOptIn.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", req)
+	require.NoError(t, err)
+	md = srv.snapshotMD()
+	assert.Equal(t, []string{"edge-rpc"}, md.Get("x-goldsky-caller"))
+	assert.Equal(t, []string{"edge-user-42"}, md.Get("x-erpc-user-id"),
+		"gRPC cache connector must forward user id when forwardUserId is true")
 }

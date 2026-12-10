@@ -305,6 +305,7 @@ the relevant one before reasoning about a panel:
 - `make fmt` clean.
 - `make test-fast` green locally; `make test` (race) green in CI.
 - Brief test plan in the description.
+- **AI assistance metadata (required by CI):** include **Model**, **Harness / skills**, and **Thinking level** in the PR description (`None` for human-only PRs). Never guess your model, harness, or thinking level if not provided in runtime context — ask the user before opening the PR.
 - **Docs ride along:** any new feature, config field, changed default, new
   edge case, or new metric updates the matching page under `docs/pages/` in
   the same PR (see "Docs conventions" below).
@@ -340,8 +341,9 @@ an exhaustive `<AISection>` agent panel. Full conventions live in
 
 ## Public Repository Content
 
-- Keep branches, commits, PR titles, PR bodies, and other public text self-contained.
-- Never include private issue identifiers, private workspace URLs, or assume readers can access internal systems.
+- Keep branch names, commits, PR titles, PR bodies, PR comments, code comments, specs, docs, and tests strictly in eRPC terms and self-contained.
+- Never mention private repositories, private pull requests or issues, private issue tracker IDs, internal chat/workspace/report URLs, or operator-specific deployment, cluster, region, service, or product names in any format.
+- Never paste private production metrics, customer traffic figures, internal benchmarks, or private test runs into PR text, comments, specs, or code comments; reproduce and verify using public eRPC tests, benchmarks, or neutral synthetic fixtures.
 
 ## Additional Notes
 - All contributions fall under the [Contributor License Agreement](CLA.md) and require adherence to the [Code of Conduct](CODE_OF_CONDUCT.md).

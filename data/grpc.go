@@ -167,9 +167,14 @@ func NewGrpcConnector(
 						sd.Shutdown()
 					}
 				}()
-				// Apply headers
+				// Apply headers and opt-in user-id forwarding
 				if len(gc.headers) > 0 {
 					cli.SetHeaders(gc.headers)
+				}
+				if cfg.ForwardUserId {
+					if fwd, ok := cli.(interface{ SetForwardUserId(bool) }); ok {
+						fwd.SetForwardUserId(true)
+					}
 				}
 				// Identity is either asserted by config or probed. Probing is
 				// EVM-only: it costs a round trip, and it is the thing that
@@ -589,7 +594,7 @@ func (g *GrpcConnector) List(ctx context.Context, index string, limit int, pagin
 	return nil, "", fmt.Errorf("grpc connector is does not support List")
 }
 
-func (g *GrpcConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (g *GrpcConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	return nil, fmt.Errorf("grpc connector is read-only")
 }
 

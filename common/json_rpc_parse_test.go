@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -208,6 +209,101 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 	t.Logf("parse of a %d-byte body allocated %.3fx the body", len(envelope), ratio)
 	assert.Less(t, ratio, maxRatio)
 	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], r.GetResultBytes())
+}
+
+// TestScanJsonRpcObject_StdlibParity cross-checks the single-pass scanner
+// against encoding/json.Valid and encoding/json.Unmarshal across RFC 8259
+// edge cases (numbers, escapes, control bytes, nesting depth, key order,
+// escaped keys, duplicate keys, trailing tokens).
+func TestScanJsonRpcObject_StdlibParity(t *testing.T) {
+	deepValid := `{"id":1,"result":` + strings.Repeat("[", 70) + `1` + strings.Repeat("]", 70) + `}`
+	deepObjValid := `{"id":1,"result":` + strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70) + `}`
+	validCases := []string{
+		`{}`,
+		" \t\r\n { \t\r\n } \t\r\n ",
+		`{"jsonrpc":"2.0","id":1,"result":"0x1"}`,
+		`{"jsonrpc":"2.0","result":{"a":[1,2,true,false,null,{}]},"id":"req-1"}`,
+		`{"id":0,"result":-0}`,
+		`{"id":-1234567890,"result":[0.0,-0.5,1e10,1E+10,1.25e-3]}`,
+		`{"id":1,"result":"\"\\\/\b\f\n\r\t\u0041\u00ff\uD83D\uDE00"}`,
+		`{"id":1,"result":"\\\u0041","extra":{"nested":[true,false,null]}}`,
+		`{"i\u0064":7,"res\u0075lt":[1,2],"err\u006fr":{"code":-32000,"message":"boom"}}`,
+		`{"id":1,"id":2,"result":"first","result":"second"}`,
+		`{"id":null,"result":null,"error":null}`,
+		deepValid,
+		deepObjValid,
+	}
+
+	for _, body := range validCases {
+		b := []byte(body)
+		require.True(t, json.Valid(b), "stdlib should accept %s", body)
+
+		idB, resB, errB, badPos := scanJsonRpcObject(b)
+		require.Equal(t, -1, badPos, "scanner rejected valid JSON: %s", body)
+
+		var std struct {
+			ID     json.RawMessage `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(b, &std), body)
+		assert.Equal(t, string(std.ID), string(idB), "id mismatch for %s", body)
+		assert.Equal(t, string(std.Result), string(resB), "result mismatch for %s", body)
+		assert.Equal(t, string(std.Error), string(errB), "error mismatch for %s", body)
+	}
+
+	invalidCases := []string{
+		``,
+		`   `,
+		`null`,
+		`true`,
+		`false`,
+		`123`,
+		`"hello"`,
+		`[]`,
+		`[{"id":1}]`,
+		`{`,
+		`}`,
+		`{"id":1`,
+		`{"id":1,}`,
+		`{"id":1,"result":[1,]}`,
+		`{"id":1,"result":[1 2]}`,
+		`{"id" 1}`,
+		`{1:2}`,
+		`{"id":1 "result":2}`,
+		`{"id":1} trailing`,
+		`{"id":1}{"id":2}`,
+		`{"id":01}`,
+		`{"id":-01}`,
+		`{"id":+1}`,
+		`{"id":.5}`,
+		`{"id":1.}`,
+		`{"id":1e}`,
+		`{"id":1e+}`,
+		`{"id":-}`,
+		`{"id":1.2.3}`,
+		`{"id":tru}`,
+		`{"id":true1}`,
+		`{"id":fals}`,
+		`{"id":nul}`,
+		`{"id":"unterminated}`,
+		"{\"id\":\"raw\nnewline\"}",
+		"{\"id\":\"raw\x00nul\"}",
+		"{\"id\":\"raw\x1fctrl\"}",
+		`{"id":"\q"}`,
+		`{"id":"\x00"}`,
+		`{"id":"\u12"}`,
+		`{"id":"\u123g"}`,
+		`{"id":"\"`,
+		`{"id":1,"result":` + strings.Repeat("[", maxJsonNestingDepth) + `1` + strings.Repeat("]", maxJsonNestingDepth) + `}`,
+	}
+
+	for _, body := range invalidCases {
+		b := []byte(body)
+		_, _, _, badPos := scanJsonRpcObject(b)
+		assert.GreaterOrEqual(t, badPos, 0, "scanner should reject %q", body)
+		assert.LessOrEqual(t, badPos, len(b), "badPos out of bounds for %q", body)
+	}
 }
 
 func peek(b []byte, n int) string {

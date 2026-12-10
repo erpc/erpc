@@ -69,7 +69,7 @@ func (n *Network) startLatestRead(ctx context.Context, req *common.NormalizedReq
 // walk or more votes. Each attempt counts its outcome.
 func (n *Network) finishLatestRead(ctx context.Context, req *common.NormalizedRequest, rd *latestRead, r *common.NormalizedResponse, err error) (served bool) {
 	var block []byte
-	if err == nil && r != nil && !r.IsObjectNull(ctx) && !r.IsResultEmptyish(ctx) {
+	if err == nil && r != nil && !r.IsObjectNull(ctx) && r.ResultPresence(ctx) == common.ResultPresent {
 		if jrr, jerr := r.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error == nil {
 			block = jrr.GetResultBytes()
 		}
@@ -122,7 +122,7 @@ func (n *Network) cachedHeadBlock(ctx context.Context, req *common.NormalizedReq
 	if err != nil || resp == nil {
 		return nil
 	}
-	if _, off := evm.OffViewBlock(ctx, req, resp, req.EvmHead()); off || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if _, off := evm.OffViewBlock(ctx, req, resp, req.EvmHead()); off || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		resp.Release()
 		return nil
 	}

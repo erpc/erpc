@@ -149,12 +149,14 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 
 	t.Run("member lookup edge cases", func(t *testing.T) {
 		for _, tc := range []struct{ body, id, result string }{
-			{`{"id":1,"result":"0x1","result":"0x2"}`, "1", `"0x1"`},
-			{`{"id":1,"id":2,"result":"0x1"}`, "1", `"0x1"`},
+			{`{"id":1,"result":"0x1","result":"0x2"}`, "1", `"0x2"`},
+			{`{"id":1,"id":2,"result":"0x1"}`, "2", `"0x1"`},
 			{`{"id":1,"Result":"0x1"}`, "1", ""},
 			{`{"id":1,"res\u0075lt":"0x1"}`, "1", `"0x1"`},
 			{`{"id":1,"result":"\\\u0041"}`, "1", `"\\\u0041"`},
+			{`{"result":"0x1","id":1}`, "1", `"0x1"`},
 			{`{"id":1}`, "1", ""},
+			{`{}`, "", ""},
 		} {
 			r := &JsonRpcResponse{}
 			require.NoError(t, r.ParseFromStream(nil, strings.NewReader(tc.body), 0), tc.body)
@@ -163,7 +165,9 @@ func TestCovJsonrpc_ParseFromStream(t *testing.T) {
 		}
 		for _, body := range []string{``, ` `, `{`, `{"id":1`, `null`, `[{"id":1,"result":"0x1"}]`, `{"id":1,"result":"0x1"} x`} {
 			r := &JsonRpcResponse{}
-			assert.LessOrEqual(t, invalidJSONObjectAt([]byte(body)), len(body), body)
+			_, _, _, badPos := scanJsonRpcObject([]byte(body))
+			assert.GreaterOrEqual(t, badPos, 0, body)
+			assert.LessOrEqual(t, badPos, len(body), body)
 			assert.Error(t, r.ParseFromStream(nil, strings.NewReader(body), 0), body)
 		}
 		assert.Contains(t, jsonSyntaxError([]byte("{"), 100).Error(), "at index 1 near")
@@ -458,20 +462,23 @@ func TestCovJsonrpc_Clone(t *testing.T) {
 	assert.Nil(t, c2.resultWriter)
 }
 
-func TestCovJsonrpc_IsResultEmptyish(t *testing.T) {
+func TestCovJsonrpc_ResultPresence(t *testing.T) {
 	ctx := context.Background()
 	var nilR *JsonRpcResponse
-	assert.True(t, nilR.IsResultEmptyish())
-	assert.True(t, nilR.IsResultEmptyish(ctx))
-	assert.True(t, (&JsonRpcResponse{}).IsResultEmptyish(ctx))
-	assert.False(t, (&JsonRpcResponse{result: []byte(`"0x1"`)}).IsResultEmptyish(ctx))
-	assert.True(t, (&JsonRpcResponse{result: []byte(`"0x"`)}).IsResultEmptyish(ctx))
+	assert.Equal(t, ResultAbsent, nilR.ResultPresence(""))
+	assert.Equal(t, ResultAbsent, nilR.ResultPresence("", ctx))
+	assert.Equal(t, ResultAbsent, (&JsonRpcResponse{}).ResultPresence("", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x1"`)}).ResultPresence("eth_getBalance", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x"`)}).ResultPresence("eth_call", ctx))
+	assert.Equal(t, ResultPresent, (&JsonRpcResponse{result: []byte(`"0x0"`)}).ResultPresence("eth_maxPriorityFeePerGas", ctx))
+	assert.Equal(t, ResultAbsent, (&JsonRpcResponse{result: []byte(`null`)}).ResultPresence("eth_getBlockByNumber", ctx))
+	assert.Equal(t, ResultEmptySet, (&JsonRpcResponse{result: []byte(`[]`)}).ResultPresence("eth_getLogs", ctx))
 
 	w := &JsonRpcResponse{}
 	w.SetResultWriter(&covJsonrpcByteWriter{emptyish: true})
-	assert.True(t, w.IsResultEmptyish(ctx))
+	assert.Equal(t, ResultEmptySet, w.ResultPresence("eth_getLogs", ctx))
 	w.SetResultWriter(&covJsonrpcByteWriter{emptyish: false})
-	assert.False(t, w.IsResultEmptyish())
+	assert.Equal(t, ResultPresent, w.ResultPresence("eth_getLogs"))
 }
 
 func TestCovJsonrpc_CanonicalHashEdges(t *testing.T) {
@@ -514,13 +521,16 @@ func TestCovJsonrpc_CanonicalizeEquivalences(t *testing.T) {
 		require.NoError(t, err)
 		return h
 	}
-	// Leading zeroes in hex strings, empties and key order do not matter.
-	assert.Equal(t, hash(`{"a":"0x01","b":[1,"",null,{}],"c":"0x0"}`), hash(`{"b":[1],"a":"0x1"}`))
-	// Arrays of only emptyish elements collapse like the empty array.
-	assert.Equal(t, hash(`{"a":[null,"0x00",[]],"b":1}`), hash(`{"b":1}`))
+	// Leading zeroes in hex strings, optional empty object fields, and key order do not matter.
+	assert.Equal(t, hash(`{"a":"0x01","b":[1],"c":"0x0","d":null,"e":[]}`), hash(`{"b":[1],"a":"0x1"}`))
+	// Positional array elements (0, "", null, {}) are preserved and never collide with shorter/empty arrays.
+	assert.NotEqual(t, hash(`{"a":[1,"",null,{}]}`), hash(`{"a":[1]}`))
+	assert.NotEqual(t, hash(`{"a":[null,"0x00",[]],"b":1}`), hash(`{"b":1}`))
+	assert.NotEqual(t, hash(`null`), hash(`"null"`))
+	assert.NotEqual(t, hash(`[]`), hash(`[0]`))
 	// Booleans are never empty.
 	assert.NotEqual(t, hash(`{"a":false}`), hash(`{}`))
-	// Numbers: zero vanishes, others kept.
+	// Optional zero object fields vanish; non-zero kept.
 	assert.Equal(t, hash(`{"a":0,"b":2}`), hash(`{"b":2}`))
 	assert.NotEqual(t, hash(`{"b":2}`), hash(`{"b":3}`))
 	// Nested arrays.
@@ -534,21 +544,20 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 		wrote bool
 	}{
 		{nil, "", false},
-		{"0x00ab", "ab", true},
+		{"0x00ab", `"0xab"`, true},
 		{"", "", false},
-		{[]byte("0x0012"), "12", true},
-		{[]byte(`"0x00"`), "", false},
-		{[]byte{}, "", false},
+		{[]byte("0x0012"), `"0x12"`, true},
 		{int64(7), "7", true},
 		{json.Number("0"), "", false},
-		{map[string]interface{}{"k": "v"}, `{"k":v}`, true},
+		{map[string]interface{}{"k": "v"}, `{"k":"v"}`, true},
 		{map[string]interface{}{"k": []interface{}{}}, "", false},
-		{[]interface{}{"x", true}, "[x,true]", true},
-		{[]interface{}{map[string]interface{}{"k": ""}, "y"}, "[y]", true},
+		{[]interface{}{"x", true}, `["x",true]`, true},
+		{[]interface{}{map[string]interface{}{"k": ""}, "y"}, `[{},"y"]`, true},
+		{[]interface{}{float64(0)}, `[0]`, true},
 	}
 	for _, tc := range cases {
 		var buf bytes.Buffer
-		wrote, err := canonicalizeTo(&buf, tc.in)
+		wrote, err := canonicalizeObjectFieldTo(&buf, tc.in)
 		require.NoError(t, err, "%#v", tc.in)
 		assert.Equal(t, tc.wrote, wrote, "%#v", tc.in)
 		if tc.wrote {
@@ -556,11 +565,11 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 		}
 	}
 
-	_, err := canonicalizeTo(&bytes.Buffer{}, make(chan int))
+	_, err := canonicalizeObjectFieldTo(&bytes.Buffer{}, make(chan int))
 	assert.Error(t, err)
-	_, err = canonicalizeTo(&bytes.Buffer{}, map[string]interface{}{"k": make(chan int)})
+	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, map[string]interface{}{"k": make(chan int)})
 	assert.Error(t, err)
-	_, err = canonicalizeTo(&bytes.Buffer{}, []interface{}{make(chan int)})
+	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, []interface{}{make(chan int)})
 	assert.Error(t, err)
 
 	// Writer failures propagate from every structural write.
@@ -574,7 +583,7 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 	for _, in := range inputs {
 		for i := 1; i <= 8; i++ {
 			w := &covJsonrpcFailWriter{failAt: i}
-			_, err := canonicalizeTo(w, in)
+			_, err := canonicalizeObjectFieldTo(w, in)
 			if w.calls >= i {
 				assert.ErrorIs(t, err, errCovJsonrpcWrite, "%#v write #%d", in, i)
 			}

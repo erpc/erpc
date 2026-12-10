@@ -42,8 +42,14 @@ var (
 	MetricUpstreamEmptyResponseTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "upstream_request_empty_response_total",
-		Help:      "Total number of empty responses from upstreams.",
+		Help:      "Total number of non-present (empty_set or absent) responses from upstreams.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "user", "agent_name"})
+
+	MetricUpstreamResultPresenceTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "upstream_result_presence_total",
+		Help:      "Total number of successful upstream JSON-RPC responses by semantic ResultPresence (present, empty_set, absent).",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "presence"})
 
 	MetricUpstreamBlockHeadLag = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
@@ -397,17 +403,18 @@ var (
 	}, []string{"project", "network", "lane", "axis"})
 
 	// MetricNetworkServedTipAdvanceAgeSeconds is the time since this process
-	// last observed the served-tip VALUE change, exported at pick time. This
-	// is the universal stuck-tip detector: regardless of WHICH mechanism would
-	// freeze the tip (a failure mode nobody predicted included), a healthy
-	// network advances every block or two, so `age >> block time` on the
-	// network-wide lane, which is evaluated every second whatever the
-	// traffic, is always alert-worthy. Absent until the process
-	// observes its first change.
+	// first observed the served-tip VALUE or last observed it change, exported
+	// at pick time. This is the universal stuck-tip detector: regardless of
+	// WHICH mechanism would freeze the tip (a failure mode nobody predicted
+	// included), a healthy network advances every block or two, so
+	// `age >> block time` on the network-wide lane, which is evaluated every
+	// second whatever the traffic, is always alert-worthy. A process started
+	// on a halted chain reads its age from its first value; absent until the
+	// process observes a first value.
 	MetricNetworkServedTipAdvanceAgeSeconds = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "network_served_tip_advance_age_seconds",
-		Help:      "Seconds since the served-tip value last changed (observed in-process, exported at pick time); sustained high values on a live chain = stuck tip.",
+		Help:      "Seconds since this process first saw the served-tip value or last saw it change (exported at pick time); absent before a first value; sustained high values on a live chain = stuck tip.",
 	}, []string{"project", "network", "lane", "axis"})
 
 	// MetricNetworkServedTipRegressionTotal counts the TRANSITIONS into a guard
@@ -1106,6 +1113,14 @@ var (
 		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, pushed).",
 	}, []string{"project", "network", "reason", "outcome"})
 
+	// MetricHeadMeshEventsTotal tracks Regional Redis Head Mesh broadcasts,
+	// follower ingestions, follower poll skips, and automatic fallbacks.
+	MetricHeadMeshEventsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "head_mesh_events_total",
+		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
+	}, []string{"project", "network", "event"})
+
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
 	// served Finalized that fewer voters attested than the quorum asks of
 	// the lane's voters (spec §6.4): the others' finalized tags are given
@@ -1318,6 +1333,12 @@ var (
 		Help:      "Total number of shadow upstream requests that resulted in error.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "error"})
 
+	MetricShadowPresenceTransitionTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "shadow_presence_transition_total",
+		Help:      "Total mirrored shadow requests classified by client-visible primary_presence -> shadow_presence (present, empty_set, absent, error) for old-vs-new evaluation.",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "primary_presence", "shadow_presence"})
+
 	// Authentication metrics
 	MetricAuthFailedTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
@@ -1485,6 +1506,15 @@ var (
 		Namespace: "erpc",
 		Name:      "network_request_duration_seconds",
 		Help:      "Duration of requests for a network.",
+	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
+
+	// The labels and buckets match network_request_duration_seconds so the two
+	// compare series by series: the gap between them is time spent on earlier
+	// failed tries, retries and eRPC itself.
+	MetricNetworkAnswerDuration = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "network_answer_duration_seconds",
+		Help:      "Duration of the upstream try that answered a successful network request, from its send to its response; excludes earlier failed tries, and answers no upstream sent (cache hits, multiplexed copies).",
 	}, []string{"project", "network", "vendor", "upstream", "category", "finality", "user"})
 
 	// Per-request integrity latency overhead — the time a request waited on

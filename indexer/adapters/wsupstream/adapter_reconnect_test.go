@@ -422,6 +422,99 @@ func TestAdapterDeliversFirstNotificationAfterSubscribe(t *testing.T) {
 	assert.Equal(t, txEvent{variant: variant, raw: `"0xtx1"`}, nextTx(t, sink))
 }
 
+// gatedIntake is the adapter's intake for the head-order tests: it logs
+// each head as intake finishes it and each disconnect; with release set,
+// head 1 waits for it; head panicAt panics, as an intake bug would.
+type gatedIntake struct {
+	fakeSink
+	mu      sync.Mutex
+	log     []string
+	release chan struct{}
+	panicAt int64
+}
+
+func (g *gatedIntake) Header(_ string, raw json.RawMessage) {
+	var h struct {
+		Number string `json:"number"`
+	}
+	_ = json.Unmarshal(raw, &h)
+	n, _ := common.HexToInt64(h.Number)
+	if n == g.panicAt {
+		panic("intake bug")
+	}
+	if g.release != nil && n == 1 {
+		<-g.release
+	}
+	g.note(fmt.Sprintf("head %d", n))
+}
+
+func (g *gatedIntake) note(s string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.log = append(g.log, s)
+}
+
+func (g *gatedIntake) logged() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.log...)
+}
+
+// headsSource is a with intake g, subscribed to newHeads on server's
+// first connection, and that connection with the subscription's id.
+func headsSource(t *testing.T, server *notifyServer, g *gatedIntake) (*Adapter, *notifyConn, string) {
+	t.Helper()
+	a, _ := newTestAdapter(t, server.wsURL(t))
+	a.intake = g
+	a.disconnected = func() { g.note("disconnect") }
+	nc := <-server.newConn
+	require.Eventually(t, a.wsClient.IsConnected, 3*time.Second, 10*time.Millisecond)
+	startHeadsSource(a)
+	sub := nc.nextRequest(t, methodEthSubscribe)
+	require.Eventually(t, subscribedHeads(a), 3*time.Second, 10*time.Millisecond)
+	return a, nc, sub.SubID
+}
+
+// TestAdapterDisconnectFollowsTheHeadIntakeHolds: intake takes pushed
+// heads off the socket's reader, so the socket can close while intake
+// still holds one. The disconnect reaches intake after that head, and the
+// heads still queued from the closed socket never do: they would revive
+// the vote the disconnect expired (spec §6.1).
+func TestAdapterDisconnectFollowsTheHeadIntakeHolds(t *testing.T) {
+	server := newNotifyServer(t)
+	g := &gatedIntake{release: make(chan struct{})}
+	a, nc, subID := headsSource(t, server, g)
+
+	nc.sendNewHead(subID, 1)
+	nc.sendNewHead(subID, 2)
+	require.Eventually(t, func() bool {
+		a.pushesMu.Lock()
+		defer a.pushesMu.Unlock()
+		return a.draining && len(a.pushes) == 1
+	}, 3*time.Second, time.Millisecond, "head 1 with intake, head 2 queued")
+	require.NoError(t, nc.conn.Close())
+	time.Sleep(200 * time.Millisecond)
+	close(g.release)
+
+	require.Eventually(t, func() bool { return len(g.logged()) >= 2 }, 3*time.Second, time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, []string{"head 1", "disconnect"}, g.logged())
+}
+
+// TestAdapterSurvivesPanickingIntake: a panic in intake is counted and
+// logged, and the next pushed head still reaches intake, as on the
+// socket's reader.
+func TestAdapterSurvivesPanickingIntake(t *testing.T) {
+	server := newNotifyServer(t)
+	g := &gatedIntake{panicAt: 1}
+	_, nc, subID := headsSource(t, server, g)
+
+	nc.sendNewHead(subID, 1)
+	nc.sendNewHead(subID, 2)
+	require.Eventually(t, func() bool { return len(g.logged()) == 1 }, 3*time.Second, time.Millisecond)
+	assert.Equal(t, []string{"head 2"}, g.logged())
+}
+
 // TestAdapterDropTopicDuringSubscribe: a Set that drops a topic while its
 // subscribe is in flight must not leave the late subscription behind
 // upstream.

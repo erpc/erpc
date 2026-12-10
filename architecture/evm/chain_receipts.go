@@ -186,6 +186,9 @@ func (g *bloomGate) empty(h *chainHeader) bool {
 	if h == nil {
 		return false
 	}
+	if vh := h.verifiedCopy.Load(); vh != nil {
+		h = vh
+	}
 	if g.prof().foreignRoots {
 		gas, err := common.HexToInt64(h.parsed.GasUsed)
 		return err == nil && gas == 0

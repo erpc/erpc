@@ -89,7 +89,7 @@ func (c *covCacheConn) Delete(context.Context, string, string) error { return ni
 func (c *covCacheConn) List(context.Context, string, int, string) ([]data.KeyValuePair, string, error) {
 	return nil, "", nil
 }
-func (c *covCacheConn) Lock(context.Context, string, time.Duration) (data.DistributedLock, error) {
+func (c *covCacheConn) Lock(context.Context, string, time.Duration, time.Duration) (data.DistributedLock, error) {
 	return nil, errors.New("not supported")
 }
 func (c *covCacheConn) WatchCounterInt64(context.Context, string) (<-chan data.CounterInt64State, func(), error) {
@@ -519,7 +519,7 @@ func TestCovCache_GetEmptyishBehavior(t *testing.T) {
 			}
 			require.NotNil(t, resp)
 			assert.True(t, resp.FromCache())
-			assert.True(t, resp.IsResultEmptyish())
+			assert.NotEqual(t, common.ResultPresent, resp.ResultPresence())
 		})
 	}
 

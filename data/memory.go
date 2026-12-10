@@ -208,23 +208,23 @@ func (m *MemoryConnector) Get(ctx context.Context, index, partitionKey, rangeKey
 	return item, nil
 }
 
-func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	value, _ := m.locks.LoadOrStore(key, &sync.Mutex{})
 	mutex := value.(*sync.Mutex)
 
-	// Honor context deadline/cancellation for best-effort locking in tests
-	// Use TryLock when available; otherwise spin with backoff respecting ctx.
+	giveUp := time.Now().Add(wait)
 	tryInterval := 2 * time.Millisecond
 	for {
-		// TryLock was added in recent Go versions; if unavailable at compile time, this line should be replaced
 		if mutex.TryLock() {
 			return &memoryLock{mutex: mutex}, nil
+		}
+		if time.Now().Add(tryInterval).After(giveUp) {
+			return nil, fmt.Errorf("lock for key '%s' still held after %v", key, wait)
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(tryInterval):
-			// Back off and retry until ctx deadline
 			if tryInterval < 20*time.Millisecond {
 				tryInterval += 1 * time.Millisecond
 			}

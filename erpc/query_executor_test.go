@@ -140,6 +140,11 @@ func TestQueryExecutor_Native(t *testing.T) {
 		client.SetHeaders(map[string]string{"x-api-key": "demo"})
 
 		native := newTestQueryExecutor(t, "eth_queryLogs", newTestQueryUpstream(t, "native-real", client))
+		parent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryLogs","params":[]}`))
+		parent.SetUserFromTrustedHeader("stream-user-1")
+		native.parent = parent
+
+		// Default (forwardUserId=false): x-api-key arrives, x-erpc-user-id does not.
 		var pages int
 		err = native.Execute(ctx, &evm.QueryLogsRequest{FromBlock: util.StringPtr("0x1"), ToBlock: util.StringPtr("0x9")}, func(proto.Message) error {
 			pages++
@@ -149,6 +154,20 @@ func TestQueryExecutor_Native(t *testing.T) {
 		assert.Equal(t, 1, pages)
 		require.NotNil(t, qs.apiKey.Load(), "the QueryService server got no call")
 		assert.Equal(t, []string{"demo"}, *qs.apiKey.Load(), "x-api-key must reach the QueryService server")
+		require.NotNil(t, qs.userId.Load())
+		assert.Empty(t, *qs.userId.Load(), "streaming QueryService must not send x-erpc-user-id by default")
+
+		// Opt-in (forwardUserId=true): x-erpc-user-id reaches the QueryService stream.
+		client.(interface{ SetForwardUserId(bool) }).SetForwardUserId(true)
+		pages = 0
+		err = native.Execute(ctx, &evm.QueryLogsRequest{FromBlock: util.StringPtr("0x1"), ToBlock: util.StringPtr("0x9")}, func(proto.Message) error {
+			pages++
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, pages)
+		assert.Equal(t, []string{"stream-user-1"}, *qs.userId.Load(),
+			"streaming QueryService must send x-erpc-user-id when forwardUserId is enabled")
 	})
 
 	t.Run("a down or silent native upstream yields before its first page, and selection learns it", func(t *testing.T) {
@@ -222,16 +241,19 @@ func TestQueryExecutor_Native(t *testing.T) {
 }
 
 // headerRecordingQueryServer is a QueryService server that records the
-// x-api-key metadata of a QueryLogs call and answers one page.
+// x-api-key and x-erpc-user-id metadata of a QueryLogs call and answers one page.
 type headerRecordingQueryServer struct {
 	evm.UnimplementedQueryServiceServer
 	apiKey atomic.Pointer[[]string]
+	userId atomic.Pointer[[]string]
 }
 
 func (s *headerRecordingQueryServer) QueryLogs(req *evm.QueryLogsRequest, stream grpc.ServerStreamingServer[evm.QueryLogsResponse]) error {
 	md, _ := metadata.FromIncomingContext(stream.Context())
 	key := md.Get("x-api-key")
 	s.apiKey.Store(&key)
+	uid := md.Get("x-erpc-user-id")
+	s.userId.Store(&uid)
 	ref := &evm.CursorBlock{Number: 9, Hash: make([]byte, 32), ParentHash: make([]byte, 32)}
 	return stream.Send(&evm.QueryLogsResponse{FromBlock: ref, ToBlock: ref, CursorBlock: ref})
 }

@@ -49,7 +49,7 @@ func TestTryUpdate_LocalThenBackgroundPush(t *testing.T) {
 	// Background reconcile acquires lock, reads remote (not found), sets and publishes current value 10
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/my", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/my", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/my", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/my", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
@@ -77,7 +77,7 @@ func TestTryUpdateIfStale_UpdateFnBudgetExceeded(t *testing.T) {
 	// Background reconcile will acquire the lock once and push the final value 999
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/stale", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/stale", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/stale", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/stale", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
@@ -119,7 +119,7 @@ func TestBackgroundReconcileUsesMax(t *testing.T) {
 	// Background: acquire lock, remote higher 15, then push 15
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/recon", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/recon", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/recon", "value", nil).
 		Return([]byte(`{"v":15,"t":9999999999999,"b":"test"}`), nil).Once()
 	// best-effort publish local snapshot
@@ -146,7 +146,7 @@ func TestTryUpdate_RemoteAhead_IsAdoptedInBackground(t *testing.T) {
 
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/fg", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/fg", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	// remote ahead at 20
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/fg", "value", nil).
 		Return([]byte(`{"v":20,"t":9999999999999,"b":"test"}`), nil).Once()
@@ -174,7 +174,7 @@ func TestTryUpdateIfStale_SlowFn_BackgroundPush(t *testing.T) {
 	// Background will acquire lock and push resulting value 77
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/slow", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/slow", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/slow", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/slow", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
@@ -213,7 +213,7 @@ func TestBackgroundPushIsDeduped(t *testing.T) {
 	// Only one background reconcile should run (deduped): acquire lock once and push once
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/dedupe", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/dedupe", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/dedupe", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/dedupe", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
@@ -248,7 +248,7 @@ func TestContinueAsyncRefresh_DoesNotLeakOnStuckWorker(t *testing.T) {
 	// Background reconcile paths may fire; allow but don't require them.
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Maybe()
-	c.On("Lock", mock.Anything, mock.Anything, mock.Anything).Return(lock, nil).Maybe()
+	c.On("Lock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(lock, nil).Maybe()
 	c.On("Get", mock.Anything, ConnectorMainIndex, mock.Anything, "value", nil).Return([]byte(""), errors.New("not found")).Maybe()
 	c.On("Set", mock.Anything, mock.Anything, "value", mock.Anything, mock.Anything).Return(nil).Maybe()
 	c.On("PublishCounterInt64", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()

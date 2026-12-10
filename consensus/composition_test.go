@@ -427,7 +427,7 @@ func TestMinAgreement_SendRawTransactionExempt(t *testing.T) {
 	ext1 := taggedUpstream("external-1", "type:external")
 
 	analysis := analyze(cfg, []*execResult{
-		resultFrom(t, ext1, "0xdeadbeef", 0),
+		resultFrom(t, ext1, "0xdeadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678", 0),
 	})
 	analysis.method = "eth_sendRawTransaction"
 
@@ -712,9 +712,9 @@ func TestMissingDataWaiver_StgShape_TwoInternalsWrappedMissingData(t *testing.T)
 		requiredParticipants: []*common.ConsensusRequiredParticipant{
 			{
 				Tag: "type:internal", MinParticipants: 2, MinAgreement: 1,
-				WaiveAgreementOnMissingData:            true,
-				WaiveAgreementOnEmptyOutsideRetention:  true,
-				RetentionBlocks:                        2350000,
+				WaiveAgreementOnMissingData:           true,
+				WaiveAgreementOnEmptyOutsideRetention: true,
+				RetentionBlocks:                       2350000,
 			},
 			{Tag: "type:external", MinParticipants: 2, MinAgreement: 1},
 		},

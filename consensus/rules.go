@@ -1,8 +1,8 @@
 package consensus
 
 import (
+	"context"
 	"math/big"
-	"strings"
 
 	"github.com/erpc/erpc/common"
 )
@@ -30,11 +30,21 @@ type shortCircuitRule struct {
 // Matched case-insensitively to agree with dispatch (architecture/*/hooks.go),
 // so the exemption never turns on the casing the client happened to send.
 func isTxBroadcastMethod(method string) bool {
-	switch strings.ToLower(method) {
-	case "eth_sendrawtransaction", "sendtransaction", "sendrawtransaction":
-		return true
+	return common.IsTxBroadcastMethod(method)
+}
+
+// isValidTxBroadcastAck reports whether res carries a protocol-valid broadcast
+// acknowledgment (32-byte non-zero EVM tx hash or 64-byte decoded base58 SVM
+// signature).
+func isValidTxBroadcastAck(method string, res *common.NormalizedResponse) bool {
+	if res == nil {
+		return false
 	}
-	return false
+	jr := resultToJsonRpcResponse(res, context.Background())
+	if jr == nil {
+		return false
+	}
+	return common.IsValidTxBroadcastAck(method, jr.GetResultBytes())
 }
 
 // consensusRules defines all consensus rules in priority order
@@ -50,18 +60,18 @@ var consensusRules = []consensusRule{
 			if !isTxBroadcastMethod(a.method) {
 				return false
 			}
-			// Check if we have any non-empty response (tx hash)
+			// Check if we have any protocol-valid tx hash/signature acknowledgment.
 			for _, g := range a.groups {
-				if g.ResponseType == ResponseTypeNonEmpty && g.Count >= 1 {
+				if g.ResponseType == ResponseTypeNonEmpty && g.Count >= 1 && isValidTxBroadcastAck(a.method, g.LargestResult) {
 					return true
 				}
 			}
 			return false
 		},
 		Action: func(a *consensusAnalysis) *slotResult {
-			// Return the first valid non-empty response
+			// Return the first protocol-valid tx hash/signature response.
 			for _, g := range a.groups {
-				if g.ResponseType == ResponseTypeNonEmpty && g.LargestResult != nil {
+				if g.ResponseType == ResponseTypeNonEmpty && g.LargestResult != nil && isValidTxBroadcastAck(a.method, g.LargestResult) {
 					return &slotResult{
 						Result: g.LargestResult,
 					}
@@ -361,21 +371,31 @@ var consensusRules = []consensusRule{
 			if a.config.preferLargerResponses {
 				return false
 			}
-			best := a.getBestByCount()
-			if best == nil || best.Count < a.config.agreementThreshold {
+			validGroups := a.getValidGroups()
+			bestCount := 0
+			hasBestConsensusErr := false
+			for _, g := range validGroups {
+				if g.Count > bestCount {
+					bestCount = g.Count
+					hasBestConsensusErr = g.ResponseType == ResponseTypeConsensusError
+				} else if g.Count == bestCount && g.ResponseType == ResponseTypeConsensusError {
+					hasBestConsensusErr = true
+				}
+			}
+			if bestCount < a.config.agreementThreshold {
 				return false
 			}
 			// If the best is an agreed error, allow generic threshold rule to return it
-			if best.ResponseType == ResponseTypeConsensusError {
+			if hasBestConsensusErr {
 				return false
 			}
-			// Count how many valid groups share the best count
+			// Count how many valid groups share the best valid count
 			countWithBest := 0
-			for _, g := range a.getValidGroups() {
+			for _, g := range validGroups {
 				if g.ResponseType == ResponseTypeConsensusError {
 					continue
 				}
-				if g.Count == best.Count {
+				if g.Count == bestCount {
 					countWithBest++
 					if countWithBest > 1 {
 						return true
@@ -547,9 +567,9 @@ var consensusRules = []consensusRule{
 			if !a.config.preferNonEmpty {
 				return false
 			}
-			acceptMostCommon := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
-				a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
-			if !acceptMostCommon {
+			isDisputeAcceptMost := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult
+			isLowParticipantsAcceptMost := a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult && a.isLowParticipants(a.config.agreementThreshold)
+			if !(isDisputeAcceptMost || isLowParticipantsAcceptMost) {
 				return false
 			}
 			best := a.getBestByCount()
@@ -585,29 +605,76 @@ var consensusRules = []consensusRule{
 			}
 		},
 	},
-	// Tie above threshold without preference -> dispute
+	// Tie above threshold when no active preference resolves it -> dispute.
+	//
+	// When preferLargerResponses is off, preferNonEmpty alone only breaks ties
+	// between NonEmpty and Empty/ConsensusError (handled by earlier rules). It
+	// cannot distinguish two tied NonEmpty groups (e.g. 2×"0x1" vs 2×"0x100"),
+	// two tied Empty groups (e.g. 2×null vs 2×[]), or two tied ConsensusError
+	// groups — all of those must dispute deterministically rather than letting
+	// the generic threshold rule return whichever tied group Go map iteration
+	// visits first.
 	{
-		Description: "dispute when there is a tie at or above threshold without preference",
+		Description: "dispute when there is a tie at or above threshold without a resolving preference",
 		Condition: func(a *consensusAnalysis) bool {
-			// If any preference is active (non-empty or larger), skip and let preference rules resolve
-			if a.config.preferNonEmpty || a.config.preferLargerResponses {
+			if a.config.preferLargerResponses {
 				return false
 			}
-			best := a.getBestByCount()
-			if best == nil || best.Count < a.config.agreementThreshold {
+			// Compute the leading count strictly over valid groups (excluding
+			// infrastructure error groups) so e.g. 3 transport failures + 2
+			// present-A + 2 present-B still detects the 2-2 tie and disputes.
+			validGroups := a.getValidGroups()
+			bestCount := 0
+			for _, g := range validGroups {
+				if g.Count > bestCount {
+					bestCount = g.Count
+				}
+			}
+			if bestCount < a.config.agreementThreshold {
 				return false
 			}
-			// Count how many groups share the best count
-			countWithBest := 0
-			for _, g := range a.getValidGroups() {
-				if g.Count == best.Count {
-					countWithBest++
-					if countWithBest > 1 {
-						return true
+			if !a.config.preferNonEmpty {
+				countWithBest := 0
+				for _, g := range validGroups {
+					if g.Count == bestCount {
+						countWithBest++
+						if countWithBest > 1 {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			nonEmptyAtBest := 0
+			emptyAtBest := 0
+			errAtBest := 0
+			nonMissingErrAtBest := 0
+			for _, g := range validGroups {
+				if g.Count != bestCount {
+					continue
+				}
+				switch g.ResponseType {
+				case ResponseTypeNonEmpty:
+					nonEmptyAtBest++
+				case ResponseTypeEmpty:
+					emptyAtBest++
+				case ResponseTypeConsensusError:
+					errAtBest++
+					if !groupIsMissingDataAbstention(g) {
+						nonMissingErrAtBest++
 					}
 				}
 			}
-			return false
+			// Dispute any same-class tie (2x data-A vs 2x data-B, 2x null vs 2x [],
+			// 2x err-A vs 2x err-B), any empty-vs-consensus-error tie (2x null vs
+			// 2x revert), and any present-vs-non-missing-error tie (e.g. 2x eth_call
+			// success vs 2x execution revert), since preferNonEmpty under ReturnError
+			// must not mask an agreed execution error or pick by map iteration order.
+			// Missing-data abstentions without a waiver opt-in remain excluded so
+			// missing×2 + data×2 keeps its established default behavior.
+			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1 ||
+				(emptyAtBest > 0 && errAtBest > 0) ||
+				(nonEmptyAtBest > 0 && nonMissingErrAtBest > 0)
 		},
 		Action: func(a *consensusAnalysis) *slotResult {
 			return &slotResult{
@@ -916,11 +983,11 @@ var shortCircuitRules = []shortCircuitRule{
 			if !isTxBroadcastMethod(a.method) {
 				return false
 			}
-			// Short-circuit as soon as we have any valid non-empty response (tx hash)
+			// Short-circuit as soon as we have any protocol-valid tx hash/signature.
 			// Once a tx is accepted by any node, it will propagate through the
 			// network, so we don't need to wait for consensus.
 			for _, g := range a.groups {
-				if g.ResponseType == ResponseTypeNonEmpty && g.Count >= 1 {
+				if g.ResponseType == ResponseTypeNonEmpty && g.Count >= 1 && isValidTxBroadcastAck(a.method, g.LargestResult) {
 					return true
 				}
 			}
@@ -960,9 +1027,29 @@ var shortCircuitRules = []shortCircuitRule{
 			// over Empty / MissingData-abstention results, never over an already-
 			// agreed ConsensusError, so waiting cannot change the winner here.
 			acceptMostCommon := a.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
-				a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
+				(a.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult && a.isLowParticipants(a.config.agreementThreshold))
 			if acceptMostCommon && (a.config.preferNonEmpty || a.config.preferLargerResponses) {
 				return false
+			}
+			// When preferLargerResponses is off and remaining slots could still tie
+			// this error quorum (e.g. a 4-participant threshold-2 round where 2
+			// slots returned error A and 2 remaining slots could return error B ->
+			// 2-2 tie disputed by errAtBest > 1), require an unassailable lead just
+			// like unassailable_lead does for results.
+			if !a.config.preferLargerResponses && a.hasRemaining() {
+				secondCount := 0
+				for _, g := range a.getValidGroups() {
+					if g.Hash == best.Hash {
+						continue
+					}
+					if g.Count > secondCount {
+						secondCount = g.Count
+					}
+				}
+				remaining := a.config.maxParticipants - a.collectedResponses
+				if best.Count-secondCount <= remaining {
+					return false
+				}
 			}
 			return true
 		},
@@ -1009,10 +1096,12 @@ var shortCircuitRules = []shortCircuitRule{
 			// Raw collected count, not deduplicated votes: a deduplicated
 			// duplicate consumed a slot and can no longer arrive.
 			remaining := a.config.maxParticipants - a.collectedResponses
-			// Without size preference, allow potential ties to short-circuit once threshold is met
-			// and the lead is unassailable by the number of remaining responses.
+			// Only short-circuit when remaining votes cannot even tie the current
+			// leader: a tie (leadOverSecond == remaining) can turn a 2-1 lead into
+			// a 2-2 dispute once the final vote lands (e.g. two data votes vs two
+			// null/empty votes under returnError).
 			leadOverSecond := best.Count - secondCount
-			return leadOverSecond >= remaining
+			return leadOverSecond > remaining
 		},
 	},
 }

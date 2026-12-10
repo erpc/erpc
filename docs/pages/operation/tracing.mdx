@@ -261,7 +261,7 @@ Full struct: <SourceLink file="common/config.go" lines="218-235" />.
 |---|---|---|---|
 | `tracing.enabled` | bool | `false` (Go zero value) | Master switch. When `false`, sets `IsTracingEnabled = false` globally; all span calls are no-ops (<SourceLink file="common/tracing_core.go" lines="53-58" />). |
 | `tracing.endpoint` | string | `"localhost:4317"` (gRPC) or `"http://localhost:4318"` (HTTP) — derived from `protocol` in `SetDefaults` (<SourceLink file="common/defaults.go" lines="622-628" />) | OTLP collector endpoint. gRPC: `host:port` with no scheme. HTTP: `http(s)://host:port[/path]` or `host:port`; the URL scheme decides TLS (`http://` with `tls.enabled` is an init error), and a URL without a path exports to `/v1/traces`. **Footgun:** `OTEL_EXPORTER_OTLP_ENDPOINT` is always overridden by this field even when it holds the default value. |
-| `tracing.protocol` | TracingProtocol | `"grpc"` (<SourceLink file="common/defaults.go" lines="619-621" />) | `"grpc"` uses `otlptracegrpc`; `"http"` uses `otlptracehttp`. Any other value → error at init (<SourceLink file="common/tracing_core.go" lines="71-78" />). |
+| `tracing.protocol` | TracingProtocol | `"grpc"` (<SourceLink file="common/defaults.go" lines="619-621" />) | `"grpc"` uses `otlptracegrpc`; `"http"` uses `otlptracehttp`. Both default to `gzip` export compression unless overridden by `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` or `OTEL_EXPORTER_OTLP_COMPRESSION`. Any other value → error at init (<SourceLink file="common/tracing_core.go" lines="71-78" />). |
 | `tracing.sampleRate` | float64 | `1.0` (<SourceLink file="common/defaults.go" lines="629-631" />) | `<= 0` → `NeverSample()`, `>= 1.0` → `AlwaysSample()`, otherwise → `ParentBased(TraceIDRatioBased(rate))`. **Footgun:** `SetDefaults` replaces `0` with `1.0`, so `sampleRate: 0` in YAML means "always sample", not "never sample". To keep tracing on but silent, use a very small positive value like `0.0000001`. |
 | `tracing.detailed` | bool | `false` (Go zero value) | When `true`, sets `IsTracingDetailed = true`, enabling `StartDetailSpan` calls. Roughly 2× span count. Includes request params, block numbers, lock spans, hook execution spans. |
 | `tracing.serviceName` | string | `"erpc"` (<SourceLink file="common/defaults.go" lines="632-634" />) | OTel `service.name` resource attribute. |
@@ -286,6 +286,7 @@ empty matcher (neither field) never matches (<SourceLink file="common/tracing_co
 |---|---|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | **Overridden.** eRPC always passes `WithEndpoint(cfg.Endpoint)`; this env var is silently ignored. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | **Partially overridden.** Only takes effect when `tracing.headers` is nil/empty in config. |
+| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | **Honored; default is `gzip`.** When neither variable is set (or both are blank), eRPC defaults both gRPC and HTTP trace exporters to `gzip`. When either is set (for example `none` or `gzip`), eRPC omits its default option so the OpenTelemetry SDK retains standard precedence (`OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` over `OTEL_EXPORTER_OTLP_COMPRESSION`). |
 | `OTEL_SERVICE_NAME` | **Not explicitly overridden, but eRPC always sets `service.name`.** eRPC builds its resource with `semconv.ServiceNameKey.String(cfg.ServiceName)`. If the OTel SDK's default detectors also read `OTEL_SERVICE_NAME`, last-writer-wins resource merge semantics apply; eRPC's explicit value is always present. |
 | `OTEL_TRACES_SAMPLER` | **Ignored.** eRPC supplies its own sampler via explicit SDK option. |
 | `OTEL_PROPAGATORS` | **Ignored.** eRPC explicitly sets TraceContext + Baggage propagators. |
@@ -561,12 +562,12 @@ only when `tracing.enabled && tracing.detailed`; "direct" = calls `tracer.Start`
 | `Http.ReceivedRequest` | normal | `common/tracing_util.go:L96` |
 | `HttpJsonRpcClient.sendSingleRequest` | normal | `clients/http_json_rpc_client.go:L675` |
 | `HttpServer.WriteResponse` | detail | `erpc/http_server.go:L680` |
-| `JsonRpcRequest.Lock` | detail | `common/json_rpc.go:L1412` |
-| `JsonRpcRequest.RLock` | detail | `common/json_rpc.go:L1418` |
-| `JsonRpcResponse.IsResultEmptyish` | detail | `common/json_rpc.go:L869` |
-| `JsonRpcResponse.ParseFromStream` | detail | `common/json_rpc.go:L288` |
-| `JsonRpcResponse.PeekBytesByPath` | detail | `common/json_rpc.go:L558` |
-| `JsonRpcResponse.PeekStringByPath` | detail | `common/json_rpc.go:L536` |
+| `JsonRpcRequest.Lock` | detail | `common/json_rpc.go:L1685` |
+| `JsonRpcRequest.RLock` | detail | `common/json_rpc.go:L1691` |
+| `JsonRpcResponse.ResultPresence` | detail | `common/json_rpc.go:L850` |
+| `JsonRpcResponse.ParseFromStream` | detail | `common/json_rpc.go:L290` |
+| `JsonRpcResponse.PeekBytesByPath` | detail | `common/json_rpc.go:L470` |
+| `JsonRpcResponse.PeekStringByPath` | detail | `common/json_rpc.go:L448` |
 | `Multiplexer.Close` | detail | `erpc/multiplexer.go:L37` |
 | `Network.EnrichStatePoller` | detail | `erpc/networks.go:L2146` |
 | `Network.Forward` | normal | `erpc/networks.go:L943` |
@@ -613,7 +614,7 @@ only when `tracing.enabled && tracing.detailed`; "direct" = calls `tracer.Start`
 | `RedisConnector.PublishCounterInt64` | normal | `data/redis.go:L558` |
 | `RedisConnector.Set` | normal | `data/redis.go:L281` |
 | `RedisConnector.Unlock` | normal | `data/redis.go:L612` |
-| `Request.GenerateCacheHash` | detail | `common/json_rpc.go:L1685` |
+| `Request.GenerateCacheHash` | detail | `common/json_rpc.go:L1958` |
 | `Request.Handle` | direct | `common/tracing_util.go:L165` |
 | `Request.Lock` | detail | `common/request.go:L925` |
 | `Request.RLock` | detail | `common/request.go:L931` |
