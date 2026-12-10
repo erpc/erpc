@@ -304,6 +304,36 @@ func TestScanJsonRpcObject_StdlibParity(t *testing.T) {
 		assert.GreaterOrEqual(t, badPos, 0, "scanner should reject %q", body)
 		assert.LessOrEqual(t, badPos, len(b), "badPos out of bounds for %q", body)
 	}
+
+	// Exhaustively test every byte value 0x00..0xff in every SWAR lane 0..7
+	// (plus a second word) to verify zero lane-borrow false negatives/positives.
+	for lane := range 8 {
+		for val := range 256 {
+			c := byte(val)
+			buf := make([]byte, 16)
+			for k := range buf {
+				buf[k] = 'a'
+			}
+			buf[lane] = c
+			if c == '"' || c == '\\' {
+				// Unescaped quote closes early (trailing junk); unescaped '\' breaks escape.
+				body := append([]byte(`{"id":1,"result":"`), buf...)
+				body = append(body, '"', '}')
+				_, _, _, badPos := scanJsonRpcObject(body)
+				assert.GreaterOrEqual(t, badPos, 0, "lane=%d byte=0x%02x should fail", lane, c)
+				continue
+			}
+			body := append([]byte(`{"id":1,"result":"`), buf...)
+			body = append(body, '"', '}')
+			_, resB, _, badPos := scanJsonRpcObject(body)
+			if c < 0x20 {
+				assert.GreaterOrEqual(t, badPos, 0, "lane=%d ctrl=0x%02x should fail", lane, c)
+			} else {
+				assert.Equal(t, -1, badPos, "lane=%d byte=0x%02x should pass", lane, c)
+				assert.Equal(t, `"`+string(buf)+`"`, string(resB))
+			}
+		}
+	}
 }
 
 func peek(b []byte, n int) string {

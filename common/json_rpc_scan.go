@@ -1,6 +1,7 @@
 package common
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 )
@@ -123,44 +124,61 @@ func skipJSONSpace(data []byte, i int) int {
 // the index after the closing '"', whether any escape sequence appeared, and
 // badPos (-1 when valid).
 func scanJSONString(data []byte, i int) (next int, hasEsc bool, badPos int) {
+	const (
+		lo = 0x0101010101010101
+		hi = 0x8080808080808080
+	)
 	i++
 	n := len(data)
 	for i < n {
-		c := data[i]
-		if jsonStrStop[c] == 0 {
-			i++
-			continue
-		}
-		if c == '"' {
-			return i + 1, hasEsc, -1
-		}
-		if c == '\\' {
-			hasEsc = true
-			i++
-			if i >= n {
-				return i, hasEsc, i - 1
+		// SWAR fast path: advance 8 plain ASCII bytes at a time when every lane
+		// is in [0x20, 0x7f] and none is '"' (0x22) or '\\' (0x5c).
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(data[i:])
+			q := w ^ (uint64('"') * lo)
+			bs := w ^ (uint64('\\') * lo)
+			if (w|(w-0x20*lo)|(q-lo)|(bs-lo))&hi != 0 {
+				break
 			}
-			switch data[i] {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			i += 8
+		}
+		for i < n {
+			c := data[i]
+			if jsonStrStop[c] == 0 {
 				i++
-			case 'u':
-				if i+5 > n {
-					return i, hasEsc, i
+				continue
+			}
+			if c == '"' {
+				return i + 1, hasEsc, -1
+			}
+			if c == '\\' {
+				hasEsc = true
+				i++
+				if i >= n {
+					return i, hasEsc, i - 1
 				}
-				for k := 1; k <= 4; k++ {
-					h := data[i+k]
-					if !('0' <= h && h <= '9' || 'a' <= h && h <= 'f' || 'A' <= h && h <= 'F') {
+				switch data[i] {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+					i++
+				case 'u':
+					if i+5 > n {
 						return i, hasEsc, i
 					}
+					for k := 1; k <= 4; k++ {
+						h := data[i+k]
+						if !('0' <= h && h <= '9' || 'a' <= h && h <= 'f' || 'A' <= h && h <= 'F') {
+							return i, hasEsc, i
+						}
+					}
+					i += 5
+				default:
+					return i, hasEsc, i
 				}
-				i += 5
-			default:
-				return i, hasEsc, i
+				break // resume SWAR fast path after escape
 			}
-			continue
+			// Unescaped control character (< 0x20).
+			return i, hasEsc, i
 		}
-		// Unescaped control character (< 0x20).
-		return i, hasEsc, i
 	}
 	return n, hasEsc, n
 }
