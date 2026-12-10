@@ -20,7 +20,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("drops ineligible upstreams preserving order", func(t *testing.T) {
 		ups := []common.Upstream{archive1, full1, archive2, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		require.Equal(t, 2, dropped)
 		require.Len(t, eligible, 2)
 		assert.Equal(t, "full-1", eligible[0].Id())
@@ -29,7 +29,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("returns input slice untouched when all are eligible", func(t *testing.T) {
 		ups := []common.Upstream{full1, archive1, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_getLogs")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_getLogs")
 		assert.Equal(t, 0, dropped)
 		// Same backing array, no copy: the selection-policy cache slice is
 		// passed through as-is on the hot path.
@@ -39,7 +39,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("all ineligible reports full drop", func(t *testing.T) {
 		ups := []common.Upstream{archive1, archive2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		assert.Equal(t, 2, dropped)
 		assert.Empty(t, eligible)
 		// The Forward call-site keeps the original list in this case so the
@@ -49,7 +49,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("does not mutate the input slice", func(t *testing.T) {
 		ups := []common.Upstream{full1, archive1, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		require.Equal(t, 1, dropped)
 		require.Len(t, eligible, 2)
 		assert.Equal(t, "full-1", ups[0].Id())

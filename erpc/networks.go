@@ -837,7 +837,7 @@ type tipMethods struct {
 }
 
 // nonServers is the upstreams excluded from method's voters (tipScope):
-// those that do not serve it (servesMethod, the filter Forward applies),
+// those that do not serve it (common.ServesMethod, the filter Forward applies),
 // none when no upstream serves it, as Forward then keeps them all, and
 // none for eth_blockNumber, answered from the view whatever its voters. A
 // request pays one atomic load, one epoch compare and, on a network whose
@@ -927,7 +927,7 @@ func (n *Network) uniformMethodFilters(ctx context.Context) bool {
 }
 
 // computeNonServers is the registered upstreams that do not serve method
-// (servesMethod), nil when every one or none serves it.
+// (common.ServesMethod), nil when every one or none serves it.
 func (n *Network) computeNonServers(ctx context.Context, method string) []common.Upstream {
 	if n.upstreamsRegistry == nil {
 		return nil
@@ -935,7 +935,7 @@ func (n *Network) computeNonServers(ctx context.Context, method string) []common
 	var excluded []common.Upstream
 	serving := 0
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-		if servesMethod(u, method) {
+		if common.ServesMethod(u, method) {
 			serving++
 		} else {
 			excluded = append(excluded, u)
@@ -2751,14 +2751,16 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// emit instant "method ignored" skips; under consensus fan-out those
 	// skips become phantom participants.
 	//
-	// Selection-policy rules (excludeIf, blockMethods, ...) judge the whole
-	// network, blind to method support, so they can leave a method with no
-	// upstream that serves it. They rank; they never remove a method's last
-	// capable upstreams: the method then takes the capable ones the policy
-	// left out (capableLeftOut). Only when no registered upstream serves the
-	// method does the list stay as is, so the request fails with the
-	// descriptive per-upstream "method ignored" error.
-	if eligible, dropped := filterMethodEligible(upsList, method); dropped > 0 {
+	// Selection-policy rules (excludeIf, blockMethods, ...) under a scope
+	// without a method axis judge the whole network, blind to method
+	// support, so they can leave a method with no upstream that serves it
+	// (per-method slots pool only serving upstreams: policy.methodPool).
+	// They rank; they never remove a method's last capable upstreams: the
+	// method then takes the capable ones the policy left out
+	// (capableLeftOut). Only when no registered upstream serves the method
+	// does the list stay as is, so the request fails with the descriptive
+	// per-upstream "method ignored" error.
+	if eligible, dropped := common.FilterMethodEligible(upsList, method); dropped > 0 {
 		if len(eligible) == 0 {
 			eligible = n.capableLeftOut(ctx, req, method)
 			if len(eligible) > 0 {
@@ -3235,7 +3237,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		for _, u := range reg {
 			all = append(all, u)
 		}
-		if eligible, dropped := filterMethodEligible(all, method); dropped > 0 {
+		if eligible, dropped := common.FilterMethodEligible(all, method); dropped > 0 {
 			all = eligible
 		}
 		req.SetNetworkUpstreams(all)
@@ -5253,7 +5255,7 @@ func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method strin
 		// Forward keeps the full list when no upstream serves the method, so
 		// this is "unsupported", not a multi-upstream problem.
 		if len(targeted) > 0 {
-			if eligible, _ := filterMethodEligible(targeted, method); len(eligible) == 0 {
+			if eligible, _ := common.FilterMethodEligible(targeted, method); len(eligible) == 0 {
 				return common.NewErrNotImplemented(fmt.Sprintf("method %s is not supported by any targeted upstream", method))
 			}
 		}
@@ -5272,43 +5274,6 @@ func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method strin
 	return nil
 }
 
-// filterMethodEligible returns the upstreams expected to serve `method`
-// (servesMethod), plus the number dropped. The input slice is never mutated —
-// selection-policy slots hand out their cached backing array as read-only —
-// and is returned as-is when nothing is dropped.
-func filterMethodEligible(ups []common.Upstream, method string) ([]common.Upstream, int) {
-	eligible := ups
-	dropped := 0
-	for i, u := range ups {
-		if !servesMethod(u, method) {
-			if dropped == 0 {
-				// First drop: materialize a fresh slice with the survivors so far.
-				eligible = make([]common.Upstream, i, len(ups))
-				copy(eligible, ups[:i])
-			}
-			dropped++
-			continue
-		}
-		if dropped > 0 {
-			eligible = append(eligible, u)
-		}
-	}
-	return eligible, dropped
-}
-
-// servesMethod reports whether u is expected to serve method ("" = any) per
-// its ignoreMethods/allowMethods config (Upstream.ShouldHandleMethod, which is
-// memoized per method). Matcher errors fail open (the upstream stays in) so a
-// malformed pattern degrades to the forward-time skip rather than silently
-// shrinking the pool.
-func servesMethod(u common.Upstream, method string) bool {
-	if method == "" {
-		return true
-	}
-	ok, err := u.ShouldHandleMethod(method)
-	return ok || err != nil
-}
-
 // capableLeftOut returns the network's upstreams, in registry order, that
 // serve method and that neither a cordon nor an open circuit breaker for
 // method at the request's finality removes. selectionOrder takes them when
@@ -5317,7 +5282,7 @@ func (n *Network) capableLeftOut(ctx context.Context, req *common.NormalizedRequ
 	finality := req.Finality(ctx)
 	var out []common.Upstream
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-		if !servesMethod(u, method) || u.IsDown(method, finality) {
+		if !common.ServesMethod(u, method) || u.IsDown(method, finality) {
 			continue
 		}
 		if _, cordoned := u.CordonedReason(method); cordoned {

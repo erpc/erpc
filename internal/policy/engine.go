@@ -836,6 +836,9 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 			return out
 		}
 	}
+	if key.method != "*" {
+		upstreamsFn = methodPool(upstreamsFn, key.method)
+	}
 	s := newSlot(e, networkID, label, key.method, key.finality, key.boundary, upstreamsFn, reg.cfg)
 	e.slots[key] = s
 	e.mu.Unlock()
@@ -844,6 +847,24 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 	// tick completes, hence the wildcard fallback in `GetOrdered`.
 	s.start(e.appCtx)
 	return s, wildcard
+}
+
+// methodPool narrows a per-method slot's pool to the upstreams whose
+// ignoreMethods/allowMethods let them serve the method. An upstream that
+// never gets the method has no samples for it, so no health rule excludes
+// it: left in the pool, it keeps whenEmpty() from firing when every upstream
+// that serves the method is excluded, and requests then reach only
+// upstreams that skip the method ("method ignored", no attempt made). When
+// no upstream serves the method the pool stays whole, as Forward does, so
+// the request still fails with each upstream's own reason.
+func methodPool(base func() []common.Upstream, method string) func() []common.Upstream {
+	return func() []common.Upstream {
+		all := base()
+		if eligible, _ := common.FilterMethodEligible(all, method); len(eligible) > 0 {
+			return eligible
+		}
+		return all
+	}
 }
 
 // SetPaused gates every slot's ticker. While paused, the goroutine still
