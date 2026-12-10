@@ -1691,6 +1691,90 @@ func TestWebSocket_MethodFiltering(t *testing.T) {
 		errObj := resp["error"].(map[string]interface{})
 		assert.Contains(t, errObj["message"], "not supported")
 	})
+
+	t.Run("AuthenticatedIgnoredMethodRecordsUserMetrics", func(t *testing.T) {
+		setupGock()
+		t.Cleanup(util.ResetGock)
+		common.SetErrorLabelMode(common.ErrorLabelModeCompact)
+		t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
+
+		const (
+			projectId = "test_ws"
+			networkId = "evm:123"
+			userId    = "ws-circle-user"
+			secretVal = "ws-secret"
+			deniedMet = "debug_traceBlockByNumber"
+			agentName = "curl"
+		)
+
+		cfg := &common.Config{
+			Server: &common.ServerConfig{
+				ListenV4: util.BoolPtr(true),
+			},
+			Projects: []*common.ProjectConfig{
+				{
+					Id:            projectId,
+					IgnoreMethods: []string{"*"},
+					AllowMethods:  []string{"eth_chainId"},
+					Auth: &common.AuthConfig{
+						Strategies: []*common.AuthStrategyConfig{
+							{
+								Type: common.AuthTypeSecret,
+								Secret: &common.SecretStrategyConfig{
+									Id:    userId,
+									Value: secretVal,
+								},
+							},
+						},
+					},
+					Networks: []*common.NetworkConfig{
+						{
+							Architecture: common.ArchitectureEvm,
+							Evm:          &common.EvmNetworkConfig{ChainId: 123},
+						},
+					},
+					Upstreams: []*common.UpstreamConfig{
+						{
+							Type:     common.UpstreamTypeEvm,
+							Endpoint: "http://rpc1.localhost",
+							Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+						},
+					},
+				},
+			},
+			RateLimiters: &common.RateLimiterConfig{},
+		}
+
+		addr, cleanup := setupTestERPCServer(t, cfg)
+		defer cleanup()
+
+		recvCounter := telemetry.CounterHandle(
+			telemetry.MetricNetworkRequestsReceived,
+			projectId, networkId, deniedMet, common.DataFinalityStateUnknown.String(), userId, agentName,
+		)
+		failCounter := telemetry.CounterHandle(
+			telemetry.MetricNetworkFailedRequests,
+			projectId, networkId, deniedMet, "0", string(common.ErrCodeProjectMethodIgnored), string(common.SeverityInfo), common.DataFinalityStateUnknown.String(), userId, agentName,
+		)
+		recvBefore := testutil.ToFloat64(recvCounter)
+		failBefore := testutil.ToFloat64(failCounter)
+
+		hdr := http.Header{
+			"X-ERPC-Secret-Token": []string{secretVal},
+			"User-Agent":          []string{"curl/8.5.0"},
+		}
+		conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://%s/%s/evm/123", addr, projectId), hdr)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		resp := sendAndReceive(t, conn, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"%s","params":[]}`, deniedMet))
+		require.NotNil(t, resp["error"])
+		errObj := resp["error"].(map[string]interface{})
+		assert.Equal(t, float64(common.JsonRpcErrorUnsupportedException), errObj["code"])
+		assert.Equal(t, fmt.Sprintf("method not supported: %s", deniedMet), errObj["message"])
+		assert.Equal(t, recvBefore+1, testutil.ToFloat64(recvCounter))
+		assert.Equal(t, failBefore+1, testutil.ToFloat64(failCounter))
+	})
 }
 
 // TestWebSocket_FailedSubscribeKeepsConnectionOpen: a failed subscribe must

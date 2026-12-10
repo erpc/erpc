@@ -42,8 +42,14 @@ var (
 	MetricUpstreamEmptyResponseTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "upstream_request_empty_response_total",
-		Help:      "Total number of empty responses from upstreams.",
+		Help:      "Total number of non-present (empty_set or absent) responses from upstreams.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "user", "agent_name"})
+
+	MetricUpstreamResultPresenceTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "upstream_result_presence_total",
+		Help:      "Total number of successful upstream JSON-RPC responses by semantic ResultPresence (present, empty_set, absent).",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "presence"})
 
 	MetricUpstreamBlockHeadLag = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
@@ -1107,6 +1113,14 @@ var (
 		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, pushed).",
 	}, []string{"project", "network", "reason", "outcome"})
 
+	// MetricHeadMeshEventsTotal tracks Regional Redis Head Mesh broadcasts,
+	// follower ingestions, follower poll skips, and automatic fallbacks.
+	MetricHeadMeshEventsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "head_mesh_events_total",
+		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
+	}, []string{"project", "network", "event"})
+
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
 	// served Finalized that fewer voters attested than the quorum asks of
 	// the lane's voters (spec §6.4): the others' finalized tags are given
@@ -1318,6 +1332,12 @@ var (
 		Name:      "shadow_response_error_total",
 		Help:      "Total number of shadow upstream requests that resulted in error.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "error"})
+
+	MetricShadowPresenceTransitionTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "shadow_presence_transition_total",
+		Help:      "Total mirrored shadow requests classified by client-visible primary_presence -> shadow_presence (present, empty_set, absent, error) for old-vs-new evaluation.",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "primary_presence", "shadow_presence"})
 
 	// Authentication metrics
 	MetricAuthFailedTotal = DefineLabeledCounter(prometheus.CounterOpts{

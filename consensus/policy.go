@@ -55,6 +55,8 @@ type config struct {
 	preferHighestValueFor   map[string][]string
 	blockEvidenceFields     map[string][]string
 	fireAndForget           bool
+	lazyParticipants        bool
+	tiebreakerDelay         *common.AdaptiveDuration
 	maxWaitOnResult         *common.AdaptiveDuration
 	maxWaitOnEmpty          *common.AdaptiveDuration
 	requiredParticipants    []*common.ConsensusRequiredParticipant
@@ -130,6 +132,14 @@ func (b *builder) WithBlockEvidenceFields(m map[string][]string) *builder {
 	return b
 }
 func (b *builder) WithFireAndForget(v bool) *builder { b.cfg.fireAndForget = v; return b }
+func (b *builder) WithLazyParticipants(v bool) *builder {
+	b.cfg.lazyParticipants = v
+	return b
+}
+func (b *builder) WithTiebreakerDelay(d *common.AdaptiveDuration) *builder {
+	b.cfg.tiebreakerDelay = d
+	return b
+}
 func (b *builder) WithMaxWaitOnResult(d *common.AdaptiveDuration) *builder {
 	b.cfg.maxWaitOnResult = d
 	return b

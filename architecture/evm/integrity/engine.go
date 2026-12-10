@@ -136,12 +136,11 @@ func Validate(ctx context.Context, in Input) Result {
 	if len(enabled) == 0 {
 		return Result{}
 	}
-	// Emptyish responses ("[]"/null) usually mean "nothing there / not yet
-	// available" (retryEmpty's territory), so most checks never see them. But
-	// for eth_getLogs an empty result IS the worst corruption shape — every
-	// log silently dropped — so checks that opt in (AllowEmptyish) still run;
-	// everything else keeps today's short-circuit.
-	emptyish := in.Response.IsObjectNull() || in.Response.IsResultEmptyish()
+	// Non-present responses ("[]"/null) usually mean "nothing there / not yet
+	// available", so most checks never see them. For eth_getLogs an empty array
+	// IS the worst corruption shape — every log silently dropped — so checks
+	// that opt in (AllowEmptyish) still run; everything else short-circuits.
+	emptyish := in.Response.IsObjectNull() || in.Response.ResultPresence(ctx) != common.ResultPresent
 	if emptyish && !anyAllowsEmptyish(enabled) {
 		return Result{}
 	}

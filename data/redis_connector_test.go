@@ -305,6 +305,38 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 	})
 }
 
+func TestRedisPubSubManager_PollAllKeysRefreshesHeadSubscribersWithoutCounters(t *testing.T) {
+	ctx, c, _ := newReadyRedisConnector(t, nil)
+	key := "v1/stage/latestHead/evm:42161/blockpi"
+
+	// Register ONLY a head subscriber (zero counter subscribers).
+	updates, cleanup, err := c.WatchSharedHead(ctx, key)
+	require.NoError(t, err)
+	defer cleanup()
+
+	polled := SharedHeadState{
+		Number:    123456,
+		Hash:      "0xabc",
+		RawHeader: []byte(`{"number":"0x1e240","hash":"0xabc"}`),
+		SentAt:    time.Now().UnixNano(),
+		RecvAt:    time.Now().UnixNano(),
+		UpdatedBy: "peer-pod",
+	}
+	payload, err := common.SonicCfg.Marshal(polled)
+	require.NoError(t, err)
+	require.NoError(t, c.client.Load().Set(ctx, "head:"+key, payload, time.Minute).Err())
+
+	c.pubsubManager.pollAllKeys()
+	select {
+	case st := <-updates:
+		assert.Equal(t, polled.Number, st.Number)
+		assert.Equal(t, polled.Hash, st.Hash)
+		assert.Equal(t, polled.UpdatedBy, st.UpdatedBy)
+	case <-time.After(5 * time.Second):
+		t.Fatal("pollAllKeys did not deliver stored shared head without counter subscribers")
+	}
+}
+
 func TestRedisPubSubManager_GetCurrentValue(t *testing.T) {
 	ctx, c, _ := newReadyRedisConnector(t, nil)
 	m := c.pubsubManager

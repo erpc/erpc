@@ -3,7 +3,6 @@ package upstream
 import (
 	"context"
 	"errors"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,9 +28,6 @@ type upstreamExecutor struct {
 	// Cached fields from cfg for hot-path access.
 	method     string
 	finalities []common.DataFinalityState
-
-	// emptyResultAccept is the method list for hedge cancellation.
-	emptyResultAccept []string
 }
 
 // NewUpstreamExecutor builds a per-(method, finality) executor for an
@@ -76,11 +72,6 @@ func NewUpstreamExecutor(cfg *common.UpstreamFailsafeConfig, logger *zerolog.Log
 	if cfg.CircuitBreaker != nil {
 		e.breaker = failsafe.NewBreaker(cfg.CircuitBreaker, logger)
 	}
-	if cfg.Retry != nil && cfg.Retry.EmptyResultAccept != nil {
-		e.emptyResultAccept = cfg.Retry.EmptyResultAccept
-	} else {
-		e.emptyResultAccept = common.DefaultEmptyResultAccept()
-	}
 	return e, nil
 }
 
@@ -112,15 +103,32 @@ func hedgeFromCtx(ctx context.Context) bool {
 	return false
 }
 
+// invokeUpstreamAttempt increments the per-request upstream attempt counter
+// right before invoking the physical transport call and passes the exact
+// 1-based sequence number to inner so concurrent hedges and consensus slots
+// never observe each other's increments.
+func invokeUpstreamAttempt(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	inner func(ctx context.Context, isHedge bool, attempt int) (*common.NormalizedResponse, error),
+	isHedge bool,
+) (*common.NormalizedResponse, error) {
+	attempt := 1
+	if st := req.ExecState(); st != nil {
+		attempt = int(st.UpstreamAttempts.Add(1))
+	}
+	return inner(ctx, isHedge, attempt)
+}
+
 // Run applies retry / hedge / breaker / timeout to `inner`, as the request's
 // UpstreamPolicies allow.
 func (e *upstreamExecutor) Run(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	inner func(ctx context.Context, isHedge bool) (*common.NormalizedResponse, error),
+	inner func(ctx context.Context, isHedge bool, attempt int) (*common.NormalizedResponse, error),
 ) (*common.NormalizedResponse, error) {
 	if e == nil {
-		return inner(ctx, false)
+		return invokeUpstreamAttempt(ctx, req, inner, false)
 	}
 
 	startTime := time.Now()
@@ -132,7 +140,7 @@ func (e *upstreamExecutor) Run(
 	case common.UpstreamPoliciesTracker, common.UpstreamPoliciesTrackerFill:
 		// The network's tracker sweep skips upstreams whose breaker is open,
 		// before they spend a rate permit, and bounds each attempt itself.
-		return inner(ctx, false)
+		return invokeUpstreamAttempt(ctx, req, inner, false)
 	}
 
 	// Retry loop wraps hedge wrapper.
@@ -173,7 +181,7 @@ func (e *upstreamExecutor) wrapTimeout(err error, startTime time.Time) error {
 func (e *upstreamExecutor) callWithTimeout(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	inner func(ctx context.Context, isHedge bool) (*common.NormalizedResponse, error),
+	inner func(ctx context.Context, isHedge bool, attempt int) (*common.NormalizedResponse, error),
 	isHedge bool,
 ) (*common.NormalizedResponse, error) {
 	if e.timeout != nil {
@@ -183,7 +191,7 @@ func (e *upstreamExecutor) callWithTimeout(
 			defer cancel()
 		}
 	}
-	return inner(ctx, isHedge)
+	return invokeUpstreamAttempt(ctx, req, inner, isHedge)
 }
 
 func (e *upstreamExecutor) runRetry(
@@ -201,9 +209,8 @@ func (e *upstreamExecutor) runRetry(
 	var lastResp *common.NormalizedResponse
 	retriesAttempted := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if st := req.ExecState(); st != nil {
-			st.UpstreamAttempts.Add(1)
-			if attempt > 0 {
+		if attempt > 0 {
+			if st := req.ExecState(); st != nil {
 				st.UpstreamRetries.Add(1)
 			}
 		}
@@ -283,7 +290,7 @@ func (e *upstreamExecutor) computeDelay(_ *common.NormalizedRequest, _ *common.N
 func (e *upstreamExecutor) runHedge(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	inner func(ctx context.Context, isHedge bool) (*common.NormalizedResponse, error),
+	inner func(ctx context.Context, isHedge bool, attempt int) (*common.NormalizedResponse, error),
 ) (*common.NormalizedResponse, error) {
 	if e.cfg == nil || e.cfg.Hedge == nil || e.cfg.Hedge.MaxCount <= 0 {
 		return e.callBreakerWithTimeout(ctx, req, inner, false)
@@ -340,9 +347,6 @@ func (e *upstreamExecutor) runHedge(
 	hooks := failsafe.HedgeHooks{
 		OnFire: func(fireIdx int, d time.Duration) {
 			if st := req.ExecState(); st != nil {
-				// Hedge fire = one extra inner invocation at the upstream
-				// scope: counts as both an attempt and a hedge.
-				st.UpstreamAttempts.Add(1)
 				st.UpstreamHedges.Add(1)
 			}
 		},
@@ -361,7 +365,7 @@ func (e *upstreamExecutor) runHedge(
 func (e *upstreamExecutor) callBreakerWithTimeout(
 	ctx context.Context,
 	req *common.NormalizedRequest,
-	inner func(ctx context.Context, isHedge bool) (*common.NormalizedResponse, error),
+	inner func(ctx context.Context, isHedge bool, attempt int) (*common.NormalizedResponse, error),
 	isHedge bool,
 ) (*common.NormalizedResponse, error) {
 	// Breaker eligibility check — internal probes and hedge attempts do NOT
@@ -418,22 +422,17 @@ func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe
 		}
 		return failsafe.OutcomeIgnore
 	}
-	// Success path: syncing + emptyish opens, otherwise close.
+	// Success path: syncing + ResultAbsent opens breaker; valid scalar zeros
+	// (ResultPresent) and empty sets (ResultEmptySet) do not trip the breaker.
 	if resp != nil && resp.Request() != nil {
 		up := resp.Request().LastUpstream()
 		if ups, ok := up.(common.EvmUpstream); ok {
-			if ups.EvmSyncingState() == common.EvmSyncingStateSyncing && resp.IsResultEmptyish() {
+			if ups.EvmSyncingState() == common.EvmSyncingStateSyncing && resp.ResultPresence() == common.ResultAbsent {
 				return failsafe.OutcomeFailure
 			}
 		}
 	}
 	return failsafe.OutcomeSuccess
-}
-
-// shouldSkipForEmptyResultAccept checks whether the given method is in the
-// caller-provided accept list. Helper used by callers.
-func (e *upstreamExecutor) shouldSkipForEmptyResultAccept(method string) bool {
-	return slices.Contains(e.emptyResultAccept, method)
 }
 
 // String describes the executor for logs. Not on the hot path.

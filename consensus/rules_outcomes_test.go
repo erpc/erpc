@@ -89,11 +89,11 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
 					errorFrom(a, errors.New("dial timeout"), 0),
-					resultFrom(t, b, "0xhash", 1),
+					resultFrom(t, b, "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef", 1),
 					errorFrom(c, errors.New("connection reset"), 2),
 				}
 			},
-			wantValue: `"0xhash"`,
+			wantValue: `"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"`,
 		},
 		{
 			name:   "highest value wins only among values meeting the threshold",
@@ -290,7 +290,7 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferLargerResponses: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
+					resultOf(t, a, nil, 0),
 					errorFrom(b, revertedErr(), 1),
 					errorFrom(c, invalidParamsErr(), 2),
 				}
@@ -303,12 +303,25 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
 			wantValue: `"0xdata"`,
+		},
+		{
+			name: "accept-most-common + prefer-non-empty preserves agreed valid scalar zero 0x0 over minority non-zero",
+			cfg: &config{maxParticipants: 3, agreementThreshold: 2, disputeBehavior: acceptMost,
+				preferNonEmpty: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{
+					resultFrom(t, a, "0x0", 0),
+					resultFrom(t, b, "0x0", 1),
+					resultFrom(t, c, "0x1", 2),
+				}
+			},
+			wantValue: `"0x0"`,
 		},
 		{
 			name: "accept-most-common + prefer-non-empty overrides an agreed execution error",
@@ -329,8 +342,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
@@ -369,8 +382,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
@@ -381,12 +394,12 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, disputeBehavior: returnErr},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					resultFrom(t, c, "0xdata", 2),
 				}
 			},
-			wantValue: `"0x"`,
+			wantValue: `null`,
 		},
 		{
 			name: "tie between two data groups at threshold disputes",
@@ -433,8 +446,8 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			cfg:  &config{maxParticipants: 4, agreementThreshold: 2, preferLargerResponses: true},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
-					resultFrom(t, b, "0x", 1),
+					resultOf(t, a, nil, 0),
+					resultOf(t, b, nil, 1),
 					errorFrom(c, revertedErr(), 2),
 					errorFrom(d, revertedErr(), 3),
 				}
@@ -504,11 +517,12 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			wantCode: common.ErrCodeConsensusDispute,
 		},
 		{
-			name: "low participants + accept-most-common falls back to an empty result",
-			cfg:  &config{maxParticipants: 3, agreementThreshold: 3, lowParticipantsBehavior: lowAcceptMost},
+			name:   "low participants + accept-most-common falls back to an empty result",
+			cfg:    &config{maxParticipants: 3, agreementThreshold: 3, lowParticipantsBehavior: lowAcceptMost},
+			method: "eth_getLogs",
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{
-					resultFrom(t, a, "0x", 0),
+					resultOf(t, a, nil, 0),
 					resultOf(t, b, []interface{}{}, 1),
 					errorFrom(c, errors.New("dial timeout"), 2),
 				}
@@ -617,7 +631,7 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				// Both empties tie at one vote; either is a valid empty answer.
 				require.NoError(t, winner.Error)
 				require.NotNil(t, winner.Result)
-				assert.True(t, winner.Result.IsResultEmptyish(), "an empty result must be returned")
+				assert.NotEqual(t, common.ResultPresent, winner.Result.ResultPresence(), "an empty result must be returned")
 			}
 		})
 	}
@@ -698,10 +712,24 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			wantReason: "unassailable_lead",
 		},
 		{
-			name: "lead over a dissenter still unassailable with one slot left",
+			name: "lead of 1 over a dissenter with 1 slot left keeps waiting (could tie 2-2)",
 			cfg:  &config{maxParticipants: 4, agreementThreshold: 2},
 			results: func(t *testing.T) []*execResult {
 				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), resultFrom(t, c, "0xb", 2)}
+			},
+		},
+		{
+			name: "2 data + 1 null with 1 slot left keeps waiting (4th null can tie 2-2 dispute)",
+			cfg:  &config{maxParticipants: 4, agreementThreshold: 2, disputeBehavior: common.ConsensusDisputeBehaviorReturnError, preferNonEmpty: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), emptyResultFrom(t, c, 2)}
+			},
+		},
+		{
+			name: "lead of 3 over 0 with 1 slot left is strictly unassailable",
+			cfg:  &config{maxParticipants: 4, agreementThreshold: 2},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{resultFrom(t, a, "0xa", 0), resultFrom(t, b, "0xa", 1), resultFrom(t, c, "0xa", 2)}
 			},
 			wantReason: "unassailable_lead",
 		},
@@ -731,7 +759,7 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			name: "prefer-non-empty with an empty leader keeps waiting",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, preferNonEmpty: true},
 			results: func(t *testing.T) []*execResult {
-				return []*execResult{resultFrom(t, a, "0x", 0), resultFrom(t, b, "0x", 1)}
+				return []*execResult{resultOf(t, a, nil, 0), resultOf(t, b, nil, 1)}
 			},
 		},
 		{
@@ -867,5 +895,64 @@ func TestExtractFieldValues(t *testing.T) {
 				assert.Equal(t, w, got[i].Int64())
 			}
 		})
+	}
+}
+
+// TestConsensus_TiedPresentQuorumsDisputeUnderDefaults verifies that under the
+// default consensus settings (disputeBehavior=returnError, preferNonEmpty=true,
+// preferLargerResponses=false), a 4-participant threshold-2 split with two
+// votes for each of two different present results (of different sizes) MUST
+// dispute deterministically rather than letting Go map iteration pick a winner.
+func TestConsensus_TiedPresentQuorumsDisputeUnderDefaults(t *testing.T) {
+	cfg := &config{
+		maxParticipants:         4,
+		agreementThreshold:      2,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+		preferNonEmpty:          true,
+		preferLargerResponses:   false,
+	}
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+	u4 := common.NewFakeUpstream("rpc-4")
+
+	for i := 0; i < 50; i++ {
+		analysis := analyze(cfg, []*execResult{
+			resultFrom(t, u1, "0x1", 0),
+			resultFrom(t, u2, "0x1", 1),
+			resultFrom(t, u3, "0x1234567890abcdef", 2),
+			resultFrom(t, u4, "0x1234567890abcdef", 3),
+		})
+		winner := winnerOf(cfg, analysis)
+		require.NotNil(t, winner)
+		require.Error(t, winner.Error, "iter %d: tied 2-2 present quorums under defaults must dispute", i)
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
+		assert.Nil(t, winner.Result)
+	}
+
+	// 7-participant threshold-2 round with 3 infrastructure errors + 2 present-A
+	// + 2 present-B: infrastructure errors must NOT mask the 2-2 tie among valid groups.
+	cfg7 := *cfg
+	cfg7.maxParticipants = 7
+	u5 := common.NewFakeUpstream("rpc-5")
+	u6 := common.NewFakeUpstream("rpc-6")
+	u7 := common.NewFakeUpstream("rpc-7")
+	infraErr := errors.New("dial timeout")
+	for i := 0; i < 50; i++ {
+		analysis := analyze(&cfg7, []*execResult{
+			errorFrom(u1, infraErr, 0),
+			errorFrom(u2, infraErr, 1),
+			errorFrom(u3, infraErr, 2),
+			resultFrom(t, u4, "0x1", 3),
+			resultFrom(t, u5, "0x1", 4),
+			resultFrom(t, u6, "0x1234567890abcdef", 5),
+			resultFrom(t, u7, "0x1234567890abcdef", 6),
+		})
+		winner := winnerOf(&cfg7, analysis)
+		require.NotNil(t, winner)
+		require.Error(t, winner.Error, "iter %d: 3 infra errors + 2-2 present split must still dispute", i)
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
+		assert.Nil(t, winner.Result)
 	}
 }

@@ -91,7 +91,7 @@ func TestEnforceNonNullTaggedBlocks(t *testing.T) {
 		// Assert: Should return null without error for tagged blocks when enforcement is disabled
 		assert.NoError(t, err)
 		assert.NotNil(t, result)
-		assert.True(t, result.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, result.ResultPresence())
 	})
 
 	t.Run("NumericBlockWithEnforcementDisabled_StillReturnsError", func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestEnforceNonNullTaggedBlocks(t *testing.T) {
 		// Assert: Should return null without error for "latest" tag when enforcement is disabled
 		assert.NoError(t, err)
 		assert.NotNil(t, result)
-		assert.True(t, result.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, result.ResultPresence())
 	})
 
 	// #477: "latest" is interpolated to the Head's number, and the null-for-tag
@@ -190,7 +190,7 @@ func TestEnforceNonNullTaggedBlocks(t *testing.T) {
 		result, err := enforceNonNullBlock(context.Background(), request, response)
 		assert.NoError(t, err)
 		require.NotNil(t, result)
-		assert.True(t, result.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, result.ResultPresence())
 	})
 
 	t.Run("TaggedBlockWithNilDirectives_DefaultsToNoEnforce", func(t *testing.T) {
@@ -214,7 +214,7 @@ func TestEnforceNonNullTaggedBlocks(t *testing.T) {
 		// The defaults are applied at network level via DirectiveDefaults.SetDefaults()
 		assert.NoError(t, err)
 		assert.NotNil(t, result)
-		assert.True(t, result.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, result.ResultPresence())
 	})
 }
 
@@ -244,6 +244,6 @@ func TestUnservedNull_PreservesNullRoundError(t *testing.T) {
 		out, ok := unservedNull(context.Background(), newReq(), transient)
 		require.True(t, ok)
 		require.NotNil(t, out)
-		assert.True(t, out.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, out.ResultPresence())
 	})
 }

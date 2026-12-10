@@ -1019,25 +1019,52 @@ type bandSweep struct {
 // selectable upstream gives it, so a short upstream's out-of-gas revert
 // never replaces missing data from fitter peers. nil: none within W, and
 // the last answer is the request's.
+// filterHedgeSkipTags removes upstreams carrying any tag listed in
+// hedge.skipTags on speculative hedge legs (idx > 0). Returns ups unchanged on
+// primary/failover legs or when skipTags is empty.
+func filterHedgeSkipTags(ctx context.Context, ups []common.Upstream) []common.Upstream {
+	skipTags := common.HedgeSkipTagsOf(ctx)
+	if len(skipTags) == 0 || len(ups) == 0 {
+		return ups
+	}
+	out := make([]common.Upstream, 0, len(ups))
+	for _, u := range ups {
+		if !common.UpstreamMatchesAnyTag(u, skipTags) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	if sw.missed == nil {
 		sw.missed, sw.guessed, sw.since = map[string]int64{}, map[string]bool{}, time.Now()
 	}
 	sw.missed[u.Id()] = n.reachedHead(u, credit)
-	selectable := req.SelectableUpstreams()
+	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
 	fit := callGasFit(ctx, req)
 	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// When an unpinned read began above the lane's ceiling (no counted report
+	// reached block yet), do not spray every untried upstream on a miss: try
+	// only untried upstreams that may hold block (mayHold), else wait in
+	// awaitBandHolder for the first selectable upstream to qualify. Pinned
+	// (Held) blocks already exist and keep the full sweep.
+	refusal := req.HeadRefusal()
+	aboveCeiling := refusal != nil && !refusal.Held && refusal.Ceiling > 0 && block > refusal.Ceiling
 	var next []common.Upstream
 	for _, r := range selectable {
 		if _, seen := attempted[r.Id()]; !seen && !(skipShort && fit.short(r)) {
+			if aboveCeiling && !n.mayHold(r, block, credit, nil) {
+				continue
+			}
 			next = append(next, r)
 		}
 	}
 	if len(next) > 0 {
 		next = n.bandOrder(req, next, block, credit, fit)
 	} else {
-		r := n.awaitBandHolder(ctx, req, selectable, sw, block, credit, fit, skipShort)
+		r := n.awaitBandHolder(ctx, req, selectable, attempted, sw, block, credit, fit, skipShort, aboveCeiling)
 		if r == nil {
 			return nil
 		}
@@ -1050,9 +1077,8 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
 // (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals by round trip (byRoundTrip).
+// then unmeasured, then only-lacked; equals stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
-	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
@@ -1077,15 +1103,15 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's
 // Latest after a miss (spec §6.4 band): only the selectable routed upstreams
-// the leg has not tried whose evidence reaches the block (mayHold), fastest
-// first (byRoundTrip); nil with none, and the last answer is the request's.
+// the leg has not tried whose evidence reaches the block (mayHold), in
+// selection order; nil with none, and the last answer is the request's.
 // The first attempt's order can put such a holder behind (a syncing archive,
 // a stale hash vote); an upstream with no evidence of the block is no
 // holder to ask.
 func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	var next []common.Upstream
-	for _, u := range req.SelectableUpstreams() {
+	for _, u := range filterHedgeSkipTags(ctx, req.SelectableUpstreams()) {
 		if _, seen := attempted[u.Id()]; !seen && n.mayHold(u, block, credit, nil) {
 			next = append(next, u)
 		}
@@ -1093,7 +1119,6 @@ func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest
 	if len(next) == 0 {
 		return nil
 	}
-	n.byRoundTrip(next)
 	return reserveFrom(req, next, "no holder left for the band read")
 }
 
@@ -1139,7 +1164,7 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // sight (ChainTracker.HoldAt, surely). It waits at most W from the leg's
 // first miss, or until ctx ends; nil then. Without a span the wait was a
 // gap in a trace between the miss and the retry.
-func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, sw *bandSweep, block, credit int64, fit gasFit, skipShort bool) common.Upstream {
+func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, attempted map[string]struct{}, sw *bandSweep, block, credit int64, fit gasFit, skipShort, aboveCeiling bool) common.Upstream {
 	start := time.Now()
 	ctx, span := common.StartSpan(ctx, "Network.awaitBandHolder", trace.WithAttributes(attribute.Int64("block", block)))
 	outcome := "timeout"
@@ -1168,10 +1193,22 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			if skipShort && fit.short(u) {
 				continue
 			}
-			// Only an upstream that answered: one the availability gate
-			// skipped would be skipped again.
+			// Only an upstream that answered (or, when aboveCeiling skipped
+			// the upfront sweep, an untried upstream whose own evidence now
+			// reaches block): one the availability gate skipped would be
+			// skipped again.
 			was, missed := sw.missed[u.Id()]
 			if !missed {
+				if !aboveCeiling {
+					continue
+				}
+				if _, seen := attempted[u.Id()]; seen {
+					continue
+				}
+				if n.mayHold(u, block, credit, nil) {
+					outcome = "holder"
+					return u
+				}
 				continue
 			}
 			if head := n.reachedHead(u, credit); head > was && common.EvmHeadReaches(u, head, block) {
@@ -1489,7 +1526,7 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 // byHashBlock is the number of the block resp names when req is of the
 // by-hash family (byHashFamily), else 0.
 func byHashBlock(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) int64 {
-	if resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return 0
 	}
 	jrq, err := req.JsonRpcRequest(ctx)

@@ -54,6 +54,37 @@ func (sc *subscriberChannel) sendKeepLatest(value CounterInt64State) {
 	}
 }
 
+type headSubscriberChannel struct {
+	ch        chan SharedHeadState
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (sc *headSubscriberChannel) close() {
+	sc.closeOnce.Do(func() { close(sc.done) })
+}
+
+func (sc *headSubscriberChannel) sendKeepLatest(value SharedHeadState) {
+	for {
+		select {
+		case sc.ch <- value:
+			return
+		case <-sc.done:
+			return
+		default:
+		}
+		select {
+		case queued := <-sc.ch:
+			if queued.SentAt > value.SentAt {
+				value = queued
+			}
+		case <-sc.done:
+			return
+		default:
+		}
+	}
+}
+
 // RedisPubSubManager is a self-healing manager for Redis pubsub subscriptions.
 // Key design principles:
 // - Transparent reconnection - subscribers never see disconnections
@@ -61,15 +92,16 @@ func (sc *subscriberChannel) sendKeepLatest(value CounterInt64State) {
 // - Copy-on-write pattern for subscriber management
 // - Zero disruption to active subscribers during reconnection
 type RedisPubSubManager struct {
-	connector    *RedisConnector // Reference to get current client
-	logger       *zerolog.Logger
-	appCtx       context.Context
-	cancel       context.CancelFunc
-	pubsub       *redis.PubSub
-	subscribers  sync.Map     // map[string][]*subscriberChannel - NEVER cleared
-	mu           sync.RWMutex // Protects pubsub operations
-	running      atomic.Bool
-	pollInterval time.Duration
+	connector       *RedisConnector // Reference to get current client
+	logger          *zerolog.Logger
+	appCtx          context.Context
+	cancel          context.CancelFunc
+	pubsub          *redis.PubSub
+	subscribers     sync.Map     // map[string][]*subscriberChannel - NEVER cleared
+	headSubscribers sync.Map     // map[string][]*headSubscriberChannel - NEVER cleared
+	mu              sync.RWMutex // Protects pubsub operations
+	running         atomic.Bool
+	pollInterval    time.Duration
 }
 
 // NewRedisPubSubManager creates a new centralized pubsub manager
@@ -145,6 +177,12 @@ func (m *RedisPubSubManager) stop() {
 		}
 		return true
 	})
+	m.headSubscribers.Range(func(key, value interface{}) bool {
+		for _, sc := range value.([]*headSubscriberChannel) {
+			sc.close()
+		}
+		return true
+	})
 
 	m.logger.Info().Msg("stopped redis pubsub manager")
 }
@@ -178,12 +216,16 @@ func (m *RedisPubSubManager) reconnectPubSub() error {
 		return fmt.Errorf("main redis client unhealthy: %w", err)
 	}
 
-	// Create new pubsub subscription
-	m.pubsub = client.PSubscribe(m.appCtx, "counter:*")
+	// Create new pubsub subscription for shared counters and optional head mesh
+	m.pubsub = client.PSubscribe(m.appCtx, "counter:*", "head:*")
 
-	// Wait for subscription confirmation with timeout
+	// Wait for subscription confirmation with timeout (two patterns -> two confirmations)
 	confirmCtx, cancelConfirm := context.WithTimeout(m.appCtx, 10*time.Second)
-	_, err = m.pubsub.Receive(confirmCtx)
+	for range 2 {
+		if _, err = m.pubsub.Receive(confirmCtx); err != nil {
+			break
+		}
+	}
 	cancelConfirm()
 
 	if err != nil {
@@ -192,7 +234,7 @@ func (m *RedisPubSubManager) reconnectPubSub() error {
 			_ = m.pubsub.Close()
 			m.pubsub = nil
 		}
-		return fmt.Errorf("failed to subscribe to counter:* pattern: %w", err)
+		return fmt.Errorf("failed to subscribe to counter:*/head:* patterns: %w", err)
 	}
 
 	m.logger.Info().Msg("pubsub reconnected successfully")
@@ -338,6 +380,15 @@ func (m *RedisPubSubManager) runMessageLoop() error {
 					Str("key", key).
 					Str("payload", msg.Payload).
 					Msg("failed to parse counter state from pubsub message")
+			} else if msg != nil && strings.HasPrefix(msg.Channel, "head:") {
+				key := strings.TrimPrefix(msg.Channel, "head:")
+				if st, ok := parseSharedHeadState([]byte(msg.Payload)); ok {
+					m.notifyHeadSubscribers(key, st)
+					continue
+				}
+				m.logger.Debug().
+					Str("key", key).
+					Msg("failed to parse shared head state from pubsub message")
 			}
 		}
 	}
@@ -380,17 +431,23 @@ func (m *RedisPubSubManager) pollAllKeys() {
 		return true
 	})
 
-	if len(keys) == 0 {
-		return
-	}
+	if len(keys) > 0 {
+		m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
 
-	m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
-
-	for _, key := range keys {
-		if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
-			m.notifySubscribers(key, val)
+		for _, key := range keys {
+			if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
+				m.notifySubscribers(key, val)
+			}
 		}
 	}
+
+	m.headSubscribers.Range(func(k, _ interface{}) bool {
+		key := k.(string)
+		if st, ok, err := m.getCurrentHeadValue(m.appCtx, key); err == nil && ok {
+			m.notifyHeadSubscribers(key, st)
+		}
+		return true
+	})
 }
 
 // getCurrentValue fetches the current value of a counter
@@ -453,6 +510,93 @@ func (m *RedisPubSubManager) notifySubscribers(key string, value CounterInt64Sta
 		return
 	}
 	for _, sc := range subsValue.([]*subscriberChannel) {
+		sc.sendKeepLatest(value)
+	}
+}
+
+// SubscribeHead registers a subscriber for Regional Redis Head Mesh broadcasts
+// on head:<key> and seeds it with the latest stored snapshot when present.
+func (m *RedisPubSubManager) SubscribeHead(key string) (<-chan SharedHeadState, func(), error) {
+	if m.appCtx.Err() != nil {
+		return nil, nil, fmt.Errorf("pubsub manager is stopped")
+	}
+	if !m.running.Load() {
+		if err := m.start(); err != nil {
+			return nil, nil, fmt.Errorf("failed to start pubsub manager: %w", err)
+		}
+	}
+
+	sc := &headSubscriberChannel{
+		ch:   make(chan SharedHeadState, 1),
+		done: make(chan struct{}),
+	}
+	m.addHeadSubscriber(key, sc)
+
+	go func() {
+		if st, ok, err := m.getCurrentHeadValue(m.appCtx, key); err == nil && ok {
+			sc.sendKeepLatest(st)
+		}
+	}()
+
+	cleanup := func() {
+		m.removeHeadSubscriber(key, sc)
+		sc.close()
+	}
+	return sc.ch, cleanup, nil
+}
+
+func (m *RedisPubSubManager) getCurrentHeadValue(ctx context.Context, key string) (SharedHeadState, bool, error) {
+	client := m.connector.client.Load()
+	if client == nil {
+		return SharedHeadState{}, false, fmt.Errorf("redis client not available")
+	}
+	gctx, cancel := context.WithTimeout(ctx, m.connector.getTimeout)
+	defer cancel()
+	val, err := client.Get(gctx, "head:"+key).Bytes()
+	if err != nil {
+		if err == redis.Nil {
+			return SharedHeadState{}, false, nil
+		}
+		return SharedHeadState{}, false, err
+	}
+	st, ok := parseSharedHeadState(val)
+	return st, ok, nil
+}
+
+func (m *RedisPubSubManager) addHeadSubscriber(key string, sc *headSubscriberChannel) {
+	value, _ := m.headSubscribers.LoadOrStore(key, []*headSubscriberChannel{})
+	existing := value.([]*headSubscriberChannel)
+	newChannels := make([]*headSubscriberChannel, len(existing)+1)
+	copy(newChannels, existing)
+	newChannels[len(existing)] = sc
+	m.headSubscribers.Store(key, newChannels)
+}
+
+func (m *RedisPubSubManager) removeHeadSubscriber(key string, sc *headSubscriberChannel) {
+	value, ok := m.headSubscribers.Load(key)
+	if !ok {
+		return
+	}
+	existing := value.([]*headSubscriberChannel)
+	newChannels := make([]*headSubscriberChannel, 0, len(existing)-1)
+	for _, c := range existing {
+		if c != sc {
+			newChannels = append(newChannels, c)
+		}
+	}
+	if len(newChannels) == 0 {
+		m.headSubscribers.Delete(key)
+	} else {
+		m.headSubscribers.Store(key, newChannels)
+	}
+}
+
+func (m *RedisPubSubManager) notifyHeadSubscribers(key string, value SharedHeadState) {
+	subsValue, ok := m.headSubscribers.Load(key)
+	if !ok {
+		return
+	}
+	for _, sc := range subsValue.([]*headSubscriberChannel) {
 		sc.sendKeepLatest(value)
 	}
 }

@@ -711,6 +711,27 @@ func (e *ErrProjectNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
 }
 
+type ErrProjectMethodIgnored struct{ BaseError }
+
+const ErrCodeProjectMethodIgnored ErrorCode = "ErrProjectMethodIgnored"
+
+var NewErrProjectMethodIgnored = func(projectId string, method string) error {
+	return &ErrProjectMethodIgnored{
+		BaseError{
+			Code:    ErrCodeProjectMethodIgnored,
+			Message: fmt.Sprintf("method not supported: %s", method),
+			Details: map[string]interface{}{
+				"projectId": projectId,
+				"method":    method,
+			},
+		},
+	}
+}
+
+func (e *ErrProjectMethodIgnored) ErrorStatusCode() int {
+	return http.StatusOK
+}
+
 type ErrProjectAlreadyExists struct{ BaseError }
 
 var NewErrProjectAlreadyExists = func(projectId string) error {
@@ -2739,6 +2760,35 @@ func IsRetryableTowardNetwork(err error) bool {
 	return true
 }
 
+// IsExplicitlyRetryableTowardNetwork reports whether err explicitly opted into
+// retrying across other upstreams via WithRetryableTowardNetwork(true) — e.g.
+// a provider-specific compatibility mismatch such as an older node rejecting an
+// EIP-1898 object block selector or block tag. Unlike IsRetryableTowardNetwork
+// (which defaults to true when unspecified), this returns true only when the
+// normalizer positively set retryableTowardNetwork=true.
+func IsExplicitlyRetryableTowardNetwork(err error) bool {
+	if err == nil {
+		return false
+	}
+	for cur := error(err); cur != nil; {
+		cse, ok := cur.(StandardError)
+		if !ok {
+			break
+		}
+		if base := cse.Base(); base != nil && base.Details != nil {
+			if rt, ok := base.Details["retryableTowardNetwork"].(bool); ok {
+				return rt
+			}
+		}
+		next := cse.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
 // IsRetryableExecutionException reports whether err is an execution exception
 // its normalizer marked WithRetryableTowardNetwork(true): a verdict only as
 // fresh as the node's state (eth_sendRawTransaction "nonce too high"), so
@@ -2920,6 +2970,12 @@ func IsRetryableTowardsUpstream(err error) bool {
 		return false
 	}
 
+	// A client-side error explicitly marked non-retryable toward the network
+	// (malformed arguments/payload) will fail identically on the same upstream too.
+	if HasErrorCode(err, ErrCodeEndpointClientSideException) && !IsRetryableTowardNetwork(err) {
+		return false
+	}
+
 	// If the upstream is hitting capacity limits -> no retry
 	if IsCapacityIssue(err) {
 		return false
@@ -2952,6 +3008,7 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeProjectMethodIgnored,
 	))
 }
 

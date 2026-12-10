@@ -185,6 +185,18 @@ func TestIsRetryableTowardNetwork_ClientError(t *testing.T) {
 		// Client errors don't have retryableTowardNetwork: false set explicitly,
 		// so they're retryable toward network by default
 		assert.True(t, result, "Client-side errors are retryable toward network by default")
+		assert.True(t, IsRetryableTowardsUpstream(clientErr), "Default client-side errors remain retryable toward upstream")
+	})
+
+	t.Run("ClientError_NonRetryableTowardNetwork_StopsUpstreamRetryToo", func(t *testing.T) {
+		// Covers both EVM rule 18d and BDS/gRPC InvalidArgument (common/grpc_errors.go)
+		// which return ErrEndpointClientSideException.WithRetryableTowardNetwork(false).
+		clientErr := NewErrEndpointClientSideException(
+			NewErrJsonRpcExceptionInternal(-32602, JsonRpcErrorInvalidArgument, "invalid argument", nil, nil),
+		).WithRetryableTowardNetwork(false)
+
+		assert.False(t, IsRetryableTowardNetwork(clientErr))
+		assert.False(t, IsRetryableTowardsUpstream(clientErr), "non-retryable client errors must not retry on the same upstream")
 	})
 }
 

@@ -1,6 +1,7 @@
 package svm
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -65,6 +66,30 @@ const (
 	svmCodeLongTermStorageUnreachable = -32019 // LongTermStorageUnreachable: this node's bigtable backend is down
 	svmCodeFilterTxNotFound           = -32020 // FilterTransactionNotFound: getSignaturesForAddress `before`/`until` signature unknown to this node (agave 4.1+; older nodes answer an empty page)
 )
+
+// IsBlockStatusNotAvailableYet reports whether err (or any cause inside an
+// ErrUpstreamsExhausted) carries Solana's explicit indexing-in-progress error
+// code (-32014 BlockStatusNotAvailableYet). Agave checks a transaction-history
+// write watermark separately from block rooting, so even an already-rooted slot
+// can briefly return -32014 while history is still flushing and should retain
+// catch-up retries and delay.
+func IsBlockStatusNotAvailableYet(err error) bool {
+	if err == nil {
+		return false
+	}
+	causes := []error{err}
+	var ue *common.ErrUpstreamsExhausted
+	if errors.As(err, &ue) {
+		causes = ue.Errors()
+	}
+	for _, c := range causes {
+		var jre *common.ErrJsonRpcExceptionInternal
+		if errors.As(c, &jre) && jre.OriginalCode() == svmCodeBlockStatusNotAvail {
+			return true
+		}
+	}
+	return false
+}
 
 func (e *JsonRpcErrorExtractor) Extract(
 	resp *http.Response,

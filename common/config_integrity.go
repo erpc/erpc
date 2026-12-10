@@ -163,6 +163,15 @@ type IntegrityConfig struct {
 	// Profiles are named settings an operator defines; a request may select one
 	// by name via header when HeaderMode permits.
 	Profiles map[string]*IntegritySettings `yaml:"profiles,omitempty" json:"profiles,omitempty"`
+	// TrustUnverifiedEmptyBlockHeaders opts an opaque-header chain (where no
+	// header format has reproduced any block hash, e.g. Flow EVM) into
+	// accepting empty block-collection arrays (eth_getBlockReceipts,
+	// debug_traceBlockByNumber, arbtrace_block) on pinned
+	// transactionsRoot == EmptyTrieRoot and gasUsed == 0 alone. Lives on
+	// IntegrityConfig (not IntegritySettings) so per-request profiles cannot
+	// mix strict and lenient callers across multiplexing and cache; ignored
+	// once any header on the network verifies. Default false.
+	TrustUnverifiedEmptyBlockHeaders *bool `yaml:"trustUnverifiedEmptyBlockHeaders,omitempty" json:"trustUnverifiedEmptyBlockHeaders,omitempty"`
 }
 
 // IntegrityCheckConfig overrides a single check by its catalog id.
@@ -237,6 +246,10 @@ func MergeIntegrityConfig(base, over *IntegrityConfig) *IntegrityConfig {
 	if over.HeaderMode != "" {
 		out.HeaderMode = over.HeaderMode
 	}
+	if over.TrustUnverifiedEmptyBlockHeaders != nil {
+		v := *over.TrustUnverifiedEmptyBlockHeaders
+		out.TrustUnverifiedEmptyBlockHeaders = &v
+	}
 	for name, p := range over.Profiles {
 		if out.Profiles == nil {
 			out.Profiles = make(map[string]*IntegritySettings, len(over.Profiles))
@@ -277,6 +290,10 @@ func (c *IntegrityConfig) Copy() *IntegrityConfig {
 		return nil
 	}
 	copied := &IntegrityConfig{HeaderMode: c.HeaderMode}
+	if c.TrustUnverifiedEmptyBlockHeaders != nil {
+		v := *c.TrustUnverifiedEmptyBlockHeaders
+		copied.TrustUnverifiedEmptyBlockHeaders = &v
+	}
 	if s := c.IntegritySettings.Copy(); s != nil {
 		copied.IntegritySettings = *s
 	}

@@ -12,6 +12,7 @@ func TestIntegrityConfig_YAMLInlineRoundTrip(t *testing.T) {
 	src := `
 level: corroborated
 headerMode: profiles
+trustUnverifiedEmptyBlockHeaders: true
 budget:
   maxPerSecond: 50
   maxConcurrent: 8
@@ -38,6 +39,8 @@ profiles:
 	// Inline IntegritySettings fields must hoist to the top level.
 	assert.Equal(t, "corroborated", cfg.Level)
 	assert.Equal(t, "profiles", cfg.HeaderMode)
+	require.NotNil(t, cfg.TrustUnverifiedEmptyBlockHeaders)
+	assert.True(t, *cfg.TrustUnverifiedEmptyBlockHeaders)
 
 	require.NotNil(t, cfg.Budget)
 	assert.Equal(t, 50, cfg.Budget.MaxPerSecond)
@@ -60,10 +63,12 @@ profiles:
 }
 
 func TestMergeIntegrityConfig(t *testing.T) {
+	tru, fls := true, false
 	project := &IntegrityConfig{
-		IntegritySettings: IntegritySettings{Level: "corroborated", Budget: &IntegrityBudgetConfig{MaxPerSecond: 10}},
-		HeaderMode:        "off",
-		Profiles:          map[string]*IntegritySettings{"a": {Level: "intrinsic"}},
+		IntegritySettings:                IntegritySettings{Level: "corroborated", Budget: &IntegrityBudgetConfig{MaxPerSecond: 10}},
+		HeaderMode:                       "off",
+		TrustUnverifiedEmptyBlockHeaders: &tru,
+		Profiles:                         map[string]*IntegritySettings{"a": {Level: "intrinsic"}},
 	}
 	network := &IntegrityConfig{
 		IntegritySettings: IntegritySettings{Level: "authoritative"}, // overrides level only
@@ -82,8 +87,18 @@ func TestMergeIntegrityConfig(t *testing.T) {
 		require.NotNil(t, m.Budget)
 		assert.Equal(t, 10, m.Budget.MaxPerSecond) // inherited from project
 		assert.Equal(t, "off", m.HeaderMode)       // inherited (network unset)
-		assert.Contains(t, m.Profiles, "a")        // project profile kept
-		assert.Contains(t, m.Profiles, "b")        // network profile added
+		require.NotNil(t, m.TrustUnverifiedEmptyBlockHeaders)
+		assert.True(t, *m.TrustUnverifiedEmptyBlockHeaders) // inherited from project
+		assert.Contains(t, m.Profiles, "a")                 // project profile kept
+		assert.Contains(t, m.Profiles, "b")                 // network profile added
+	})
+	t.Run("network overrides trustUnverifiedEmptyBlockHeaders without aliasing", func(t *testing.T) {
+		over := &IntegrityConfig{TrustUnverifiedEmptyBlockHeaders: &fls}
+		m := MergeIntegrityConfig(project, over)
+		require.NotNil(t, m.TrustUnverifiedEmptyBlockHeaders)
+		assert.False(t, *m.TrustUnverifiedEmptyBlockHeaders)
+		*m.TrustUnverifiedEmptyBlockHeaders = true
+		assert.False(t, *over.TrustUnverifiedEmptyBlockHeaders)
 	})
 	t.Run("result is a deep copy of inputs", func(t *testing.T) {
 		m := MergeIntegrityConfig(project, network)
@@ -101,13 +116,15 @@ func TestIntegrityConfig_CopyIsDeep(t *testing.T) {
 			Budget:          &IntegrityBudgetConfig{MaxPerSecond: 10},
 			InvalidBehavior: &IntegrityInvalidBehaviorConfig{Finalized: "hardReject", Unfinalized: "recordOnly"},
 		},
-		HeaderMode: "full",
-		Profiles:   map[string]*IntegritySettings{"p": {Level: "intrinsic"}},
+		HeaderMode:                       "full",
+		TrustUnverifiedEmptyBlockHeaders: &tru,
+		Profiles:                         map[string]*IntegritySettings{"p": {Level: "intrinsic"}},
 	}
 	cp := orig.Copy()
 
 	// Mutate every nested field of the original; the copy must be unaffected.
 	orig.Level = "off"
+	*orig.TrustUnverifiedEmptyBlockHeaders = false
 	*orig.Checks["x"].Enabled = false
 	orig.Checks["x"].Params["a"] = "z"
 	orig.Budget.MaxPerSecond = 0
@@ -116,6 +133,8 @@ func TestIntegrityConfig_CopyIsDeep(t *testing.T) {
 
 	assert.Equal(t, "authoritative", cp.Level)
 	assert.Equal(t, "full", cp.HeaderMode)
+	require.NotNil(t, cp.TrustUnverifiedEmptyBlockHeaders)
+	assert.True(t, *cp.TrustUnverifiedEmptyBlockHeaders)
 	assert.True(t, *cp.Checks["x"].Enabled)
 	assert.Equal(t, "b", cp.Checks["x"].Params["a"])
 	assert.Equal(t, 10, cp.Budget.MaxPerSecond)

@@ -712,35 +712,8 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					return
 				}
 
-				shouldHandleMethod, err := isMethodAllowed(project, method)
-				if err != nil {
-					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, &common.TRUE)
-					common.EndRequestSpan(requestCtx, nil, err)
-					return
-				}
-
-				if !shouldHandleMethod {
-					jsonrpcVersion := "2.0"
-					var reqId interface{}
-					if jrr, _ := nq.JsonRpcRequest(); jrr != nil {
-						jsonrpcVersion = jrr.JSONRPC
-						reqId = jrr.ResponseID(isSvmRequest(nq, common.NetworkArchitecture(architecture)))
-					}
-					responses[index] = &HttpJsonRpcErrorResponse{
-						Jsonrpc: jsonrpcVersion,
-						Id:      reqId,
-						Error: map[string]interface{}{
-							"code":    int(common.JsonRpcErrorUnsupportedException),
-							"message": fmt.Sprintf("method not supported: %s", method),
-						},
-						Cause:   nil,
-						Request: nq,
-					}
-					common.EndRequestSpan(requestCtx, nil, nil)
-					return
-				}
-
 				var ap *auth.AuthPayload
+				var err error
 
 				if project != nil {
 					ap, err = auth.NewPayloadFromHttp(method, r.RemoteAddr, headers, queryArgs)
@@ -865,6 +838,12 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					responses[index] = processErrorBody(&rlg, &startedAt, nq, common.NewErrInvalidRequest(fmt.Errorf(
 						"architecture and chain must be provided in URL (for example /<project>/evm/42161) or in request body (for example \"networkId\":\"evm:42161\") or configureed via domain aliasing",
 					)), s.serverCfg.IncludeErrorDetails)
+					common.EndRequestSpan(requestCtx, nil, err)
+					return
+				}
+
+				if err := project.CheckMethodAllowed(networkId, nq, method, headers, queryArgs); err != nil {
+					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
 					common.EndRequestSpan(requestCtx, nil, err)
 					return
 				}
@@ -1960,6 +1939,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeRequestBodyTooLarge,
 			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
+			common.ErrCodeProjectMethodIgnored,
 		) {
 			logger.Debug().Err(err).Object("request", nq).Object("response", respMarshaler).Msg("forward request errored with client-side exception")
 		} else if errors.Is(err, context.Canceled) {
@@ -1988,15 +1968,15 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 // ("networkId"), so a batch spanning networks is held to each network's own
 // limit. Requests whose network does not resolve fail on their own later.
 func clientBatchCapError(ctx context.Context, project *PreparedProject, requests []json.RawMessage, architecture, chainId string) (common.NetworkArchitecture, error) {
+	if !projectHasClientBatchCap(project.Config) {
+		return "", nil
+	}
 	if architecture != "" && chainId != "" {
 		nw, err := project.GetNetwork(ctx, architecture+":"+chainId)
 		if err != nil {
 			return "", nil
 		}
 		return networkBatchCapError(nw, len(requests))
-	}
-	if !projectHasClientBatchCap(project.Config) {
-		return "", nil
 	}
 	byHint := make(map[string]int)
 	for _, raw := range requests {

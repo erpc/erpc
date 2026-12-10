@@ -9,6 +9,7 @@ import (
 
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -69,6 +70,9 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 			if m != "eth_getTransactionByHash" {
 				return false
 			}
+			if r.AgentName() != common.AgentNameIntegrity || r.User() != nil {
+				return false
+			}
 			// Strengthen the matcher: the probe must carry the expected tx hash
 			// in params. A regression in extractTxHashFromSendRawTransaction
 			// (e.g. wrong type-N decode) would otherwise be invisible because
@@ -87,6 +91,8 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 		).Once()
 
 		req := makeSendRawTxRequest(t)
+		req.SetAgentName("compose-bundler-hub")
+		req.SetUser(&common.User{Id: "project_sendraw"})
 		resp, err := networkPostForward_eth_sendRawTransaction(
 			context.Background(), n, req, nil, makeExhaustedError(),
 		)
@@ -369,4 +375,63 @@ func TestNetworkPostForward_eth_sendRawTransaction(t *testing.T) {
 		require.NotNil(t, resp)
 		n.AssertExpectations(t)
 	})
+}
+
+type stubVerifyUpstream struct {
+	common.Upstream
+	id   string
+	resp *common.NormalizedResponse
+}
+
+func (s *stubVerifyUpstream) Id() string { return s.id }
+
+func (s *stubVerifyUpstream) Forward(ctx context.Context, nq *common.NormalizedRequest, byPassMethodExclusion bool, isHedgeAttempt bool) (*common.NormalizedResponse, error) {
+	return s.resp, nil
+}
+
+// TestVerifyAndHandleNonceTooLow_RequiresMatchingTxHash verifies that the
+// per-upstream nonce-too-low verification hook refuses scalar no-data replies
+// ("0x", "0x0") and mismatched transaction objects, synthesizing a broadcast
+// acknowledgment ONLY when the lookup result's hash matches the submitted tx.
+func TestVerifyAndHandleNonceTooLow_RequiresMatchingTxHash(t *testing.T) {
+	nonceErr := common.NewErrEndpointNonceException(
+		common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorNumber(-32000), "nonce too low", nil, nil),
+		common.NonceExceptionReasonNonceTooLow,
+	)
+
+	cases := []struct {
+		name      string
+		body      []byte
+		wantSynth bool
+	}{
+		{"ScalarEmptyHex", []byte(`"0x"`), false},
+		{"ScalarZeroHex", []byte(`"0x0"`), false},
+		{"MismatchedTxHash", []byte(`{"hash":"0x9999999999999999999999999999999999999999999999999999999999999999","nonce":"0x1"}`), false},
+		{"MatchingTxHash", []byte(`{"hash":"` + sendRawTxFixtureHash + `","nonce":"0x1"}`), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &stubVerifyUpstream{
+				id: "rpc1",
+				resp: common.NewNormalizedResponse().WithJsonRpcResponse(
+					common.MustNewJsonRpcResponseFromBytes([]byte(`1`), tc.body, nil),
+				),
+			}
+
+			req := makeSendRawTxRequest(t)
+			lg := zerolog.Nop()
+			resp, err := verifyAndHandleNonceTooLow(context.Background(), u, req, sendRawTxFixtureHash, nonceErr, &lg)
+			if tc.wantSynth {
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				jrr, jerr := resp.JsonRpcResponse()
+				require.NoError(t, jerr)
+				assert.Equal(t, `"`+sendRawTxFixtureHash+`"`, string(jrr.GetResultBytes()))
+			} else {
+				require.Error(t, err, "%s must NOT synthesize a broadcast acknowledgment", tc.name)
+				assert.Nil(t, resp)
+			}
+		})
+	}
 }

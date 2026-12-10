@@ -3,18 +3,17 @@ package upstream
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coocood/freecache"
 	gostats "github.com/lyft/gostats"
 	"github.com/rs/zerolog"
 
 	"github.com/envoyproxy/ratelimit/src/limiter"
-	"github.com/envoyproxy/ratelimit/src/redis"
 	"github.com/envoyproxy/ratelimit/src/settings"
 	"github.com/envoyproxy/ratelimit/src/stats"
 	"github.com/envoyproxy/ratelimit/src/utils"
@@ -71,6 +70,12 @@ func (r *RateLimitersRegistry) bootstrap() error {
 			// Cache stays nil - rate limiting will fail-open until Redis connects
 			r.logger.Warn().Err(err).Msg("failed to initialize Redis rate limiter on first attempt (rate limiting will fail-open until connected, retrying in background)")
 		}
+		if r.appCtx != nil && r.appCtx.Done() != nil {
+			go func() {
+				<-r.appCtx.Done()
+				r.closeCache()
+			}()
+		}
 	} else if r.cfg.Store != nil && r.cfg.Store.Driver == "memory" {
 		// Explicitly configured for memory
 		r.envoyCache = NewMemoryRateLimitCache(
@@ -118,57 +123,49 @@ func (r *RateLimitersRegistry) connectRedisTask(ctx context.Context) (err error)
 
 	r.logger.Debug().Str("url", util.RedactEndpoint(url)).Bool("tls", useTLS).Int("poolSize", poolSize).Msg("attempting to connect to Redis for rate limiting")
 
-	var client redis.Client
-	if iam := r.cfg.Store.Redis.IAMAuth; iam != nil && iam.Enabled {
-		client, err = data.NewIAMRateLimitClient(r.cfg.Store.Redis)
-		if err != nil {
-			return fmt.Errorf("rate-limiter redis IAM connect: %w", err)
-		}
-	} else {
-		client = redis.NewClientImpl(
-			store.Scope("erpc_rl"),
-			useTLS,
-			r.cfg.Store.Redis.Username,
-			"tcp",
-			"single",
-			url,
-			poolSize,
-			// No implicit pipelining: each check is already one explicit
-			// pipeline, and radix's window would only delay it (5ms window
-			// measured +23ms per 4-command check).
-			0,
-			0,
-			nil,
-			false,
-			nil,
-		)
+	client, err := data.NewRedisRateLimitClient(ctx, r.cfg.Store.Redis)
+	if err != nil {
+		return fmt.Errorf("rate-limiter redis connect: %w", err)
 	}
 
-	cache := redis.NewFixedRateLimitCacheImpl(
+	cache := newRedisRateLimitCache(
 		client,
-		nil,
-		utils.NewTimeSourceImpl(),
-		// Locked: concurrent DoLimit calls draw expiry jitter from it.
-		rand.New(utils.NewLockedSource(time.Now().UnixNano())), // #nosec G404
+		poolSize,
+		r.cfg.Store.Redis.GetTimeout.Duration(),
 		5,
-		// Remembers keys over their limit until the window ends, so denials
-		// skip Redis. Eviction only costs a Redis call.
-		freecache.NewCache(overLimitCacheBytes),
 		defaultNearLimitRatio(r.cfg.Store.NearLimitRatio),
 		defaultCacheKeyPrefix(r.cfg.Store.CacheKeyPrefix),
 		mgr,
-		false,
 	)
 
 	// Successfully connected - update the cache
 	// Note: statsManager is NOT updated here to avoid data races.
 	// The statsManager created in bootstrap() is sufficient and identical.
 	r.cacheMu.Lock()
+	if r.appCtx != nil && r.appCtx.Err() != nil {
+		r.cacheMu.Unlock()
+		_ = cache.Close()
+		return r.appCtx.Err()
+	}
+	prev := r.envoyCache
 	r.envoyCache = cache
 	r.cacheMu.Unlock()
+	if closer, ok := prev.(io.Closer); ok {
+		_ = closer.Close()
+	}
 
 	r.logger.Info().Str("url", util.RedactEndpoint(url)).Msg("successfully connected to Redis for rate limiting")
 	return nil
+}
+
+func (r *RateLimitersRegistry) closeCache() {
+	r.cacheMu.Lock()
+	prev := r.envoyCache
+	r.envoyCache = nil
+	r.cacheMu.Unlock()
+	if closer, ok := prev.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 // initializeBudgets creates the rate limiter budgets

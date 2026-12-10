@@ -50,6 +50,14 @@ func TestCovValidation_SharedState(t *testing.T) {
 		}, "sharedState.lockTtl (2s) should be at least as long as fallbackTimeout (3s)"},
 		{"lockMaxWait not below fallbackTimeout", func(s *SharedStateConfig) { s.LockMaxWait = Duration(time.Second) }, "sharedState.lockMaxWait (1s) should be less than fallbackTimeout (1s)"},
 		{"updateMaxWait not below fallbackTimeout", func(s *SharedStateConfig) { s.UpdateMaxWait = Duration(2 * time.Second) }, "sharedState.updateMaxWait (2s) should be less than fallbackTimeout (1s)"},
+		{"headMesh leaseTtl too small", func(s *SharedStateConfig) {
+			en := true
+			s.HeadMesh = &HeadMeshConfig{Enabled: &en, LeaseTtl: Duration(time.Second), FallbackAfter: Duration(2 * time.Second)}
+		}, "sharedState.headMesh.leaseTtl (1s) should be at least 2s"},
+		{"headMesh fallbackAfter too small", func(s *SharedStateConfig) {
+			en := true
+			s.HeadMesh = &HeadMeshConfig{Enabled: &en, LeaseTtl: Duration(15 * time.Second), FallbackAfter: Duration(100 * time.Millisecond)}
+		}, "sharedState.headMesh.fallbackAfter (100ms) should be at least 500ms"},
 	})
 }
 

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -685,6 +686,69 @@ func TestNetworkQuery_Shim(t *testing.T) {
 			assert.True(t, tr.ClockRuns(), "%s: an absent toBlock reads latest", transport)
 		}
 	})
+	t.Run("shim subrequests preserve parent agent_name without user or auth strategy", func(t *testing.T) {
+		nw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		ups := nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId)
+		require.Len(t, ups, 1)
+
+		type seenSubreq struct {
+			user   string
+			agent  string
+			authOk bool
+		}
+		var (
+			mu       sync.Mutex
+			captured []seenSubreq
+		)
+		baseClient := ups[0].Client
+		ups[0].Client = &recordingQueryClient{
+			ClientInterface: baseClient,
+			onSend: func(r *common.NormalizedRequest) {
+				if m, err := r.Method(); err == nil && m == "eth_getBlockByNumber" {
+					_, authOk := r.ExecState().AuthStrategy()
+					mu.Lock()
+					captured = append(captured, seenSubreq{
+						user:   r.UserId(),
+						agent:  r.AgentName(),
+						authOk: authOk,
+					})
+					mu.Unlock()
+				}
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]}`))
+		req.SetAgentName("compose-bundler-hub")
+		req.SetUser(&common.User{Id: "project_shim_ctx"})
+		authStrat := "secret"
+		req.ExecState().SetAuthStrategy(&authStrat)
+
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		mu.Lock()
+		got := append([]seenSubreq(nil), captured...)
+		mu.Unlock()
+		require.NotEmpty(t, got, "shim must forward eth_getBlockByNumber subrequest")
+		for _, c := range got {
+			assert.Equal(t, "compose-bundler-hub", c.agent, "shim subrequest must inherit parent agent_name")
+			assert.Equal(t, "n/a", c.user, "shim subrequest must not inherit parent user into perUser rate-limit buckets")
+			assert.False(t, c.authOk, "shim subrequest must not inherit parent auth strategy into consensus selector")
+		}
+	})
+}
+
+type recordingQueryClient struct {
+	clients.ClientInterface
+	onSend func(*common.NormalizedRequest)
+}
+
+func (c *recordingQueryClient) SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	if c.onSend != nil {
+		c.onSend(req)
+	}
+	return c.ClientInterface.SendRequest(ctx, req)
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
