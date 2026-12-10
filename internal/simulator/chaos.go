@@ -103,8 +103,8 @@ type Expectation struct {
 	MinSuccess   *float64 `yaml:"minSuccess"`
 	MaxP50Ms     *float64 `yaml:"maxP50Ms"`
 	MaxP99Ms     *float64 `yaml:"maxP99Ms"`
-	MaxAttempts  *float64 `yaml:"maxAttempts"` // mean upstream calls per request
-	MaxRepeats   *float64 `yaml:"maxRepeats"`  // mean calls per request to an upstream already asked
+	MaxAttempts  *float64 `yaml:"maxAttempts"` // mean upstream calls per request that called one
+	MaxRepeats   *float64 `yaml:"maxRepeats"`  // mean calls per such request to an upstream already asked
 	MaxEmpty     *float64 `yaml:"maxEmpty"`    // share of successes with an empty result
 	ForbidError  string   `yaml:"forbidError"` // no client error may contain it
 }
@@ -489,18 +489,23 @@ type PhaseReport struct {
 }
 
 type MethodStats struct {
-	Method      string         `json:"method"`
-	Requests    int            `json:"requests"`
-	SuccessRate float64        `json:"successRate"`
-	P50Ms       float64        `json:"p50Ms"`
-	P90Ms       float64        `json:"p90Ms"`
-	P99Ms       float64        `json:"p99Ms"`
-	MaxMs       float64        `json:"maxMs"`
-	Attempts    float64        `json:"attempts"`  // mean upstream calls per request
-	Repeats     float64        `json:"repeats"`   // mean calls per request to an upstream already asked
-	EmptyRate   float64        `json:"emptyRate"` // share of successes with an empty result
-	Winners     map[string]int `json:"winners"`
-	Errors      map[string]int `json:"errors,omitempty"`
+	Method      string  `json:"method"`
+	Requests    int     `json:"requests"`
+	SuccessRate float64 `json:"successRate"`
+	P50Ms       float64 `json:"p50Ms"`
+	P90Ms       float64 `json:"p90Ms"`
+	P99Ms       float64 `json:"p99Ms"`
+	MaxMs       float64 `json:"maxMs"`
+	// NoCallRate is the share answered with no upstream call: a multiplexed
+	// follower, a cache hit, or an answer or refusal from eRPC itself.
+	NoCallRate float64 `json:"noCallRate"`
+	// Attempts and Repeats average over the requests that called an
+	// upstream, so followers sharing a leader's call do not dilute them.
+	Attempts  float64        `json:"attempts"`  // mean upstream calls per calling request
+	Repeats   float64        `json:"repeats"`   // mean calls per calling request to an upstream already asked
+	EmptyRate float64        `json:"emptyRate"` // share of successes with an empty result
+	Winners   map[string]int `json:"winners"`   // upstream that served each success that called one
+	Errors    map[string]int `json:"errors,omitempty"`
 }
 
 type CheckResult struct {
@@ -513,7 +518,7 @@ type CheckResult struct {
 func statsOf(method string, samples []chaosSample, after time.Duration) MethodStats {
 	st := MethodStats{Method: method, Winners: map[string]int{}, Errors: map[string]int{}}
 	var lat []float64
-	ok, attempts, repeats, empty := 0, 0, 0, 0
+	ok, calling, attempts, repeats, empty := 0, 0, 0, 0, 0
 	for _, s := range samples {
 		if s.offset < after {
 			continue
@@ -525,11 +530,16 @@ func statsOf(method string, samples []chaosSample, after time.Duration) MethodSt
 		}
 		st.Requests++
 		lat = append(lat, s.ms)
-		attempts += s.attempts
-		repeats += s.repeats
+		if s.attempts > 0 {
+			calling++
+			attempts += s.attempts
+			repeats += s.repeats
+		}
 		if s.ok {
 			ok++
-			st.Winners[s.winner]++
+			if s.winner != "" {
+				st.Winners[s.winner]++
+			}
 			if s.empty {
 				empty++
 			}
@@ -546,8 +556,11 @@ func statsOf(method string, samples []chaosSample, after time.Duration) MethodSt
 	st.P90Ms = quantile(lat, 0.90)
 	st.P99Ms = quantile(lat, 0.99)
 	st.MaxMs = lat[len(lat)-1]
-	st.Attempts = float64(attempts) / float64(st.Requests)
-	st.Repeats = float64(repeats) / float64(st.Requests)
+	st.NoCallRate = float64(st.Requests-calling) / float64(st.Requests)
+	if calling > 0 {
+		st.Attempts = float64(attempts) / float64(calling)
+		st.Repeats = float64(repeats) / float64(calling)
+	}
 	if ok > 0 {
 		st.EmptyRate = float64(empty) / float64(ok)
 	}
@@ -622,13 +635,13 @@ func (r *ChaosReport) Markdown() string {
 			}
 			fmt.Fprintf(&b, "Random faults, seed %d: %s\n\n", r.Seed, strings.Join(draws, "; "))
 		}
-		b.WriteString("| method | requests | success | empty | p50 ms | p99 ms | max ms | upstream calls/req | repeats/req | served by | top client error |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
+		b.WriteString("| method | requests | success | empty | p50 ms | p99 ms | max ms | no upstream call | upstream calls/req | repeats/req | served by | top client error |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, s := range p.Stats {
 			if s.Requests == 0 {
 				continue
 			}
-			fmt.Fprintf(&b, "| %s | %d | %.2f%% | %.2f%% | %.0f | %.0f | %.0f | %.2f | %.2f | %s | %s |\n",
-				s.Method, s.Requests, s.SuccessRate*100, s.EmptyRate*100, s.P50Ms, s.P99Ms, s.MaxMs, s.Attempts, s.Repeats, topShares(s.Winners, 3), topError(s.Errors))
+			fmt.Fprintf(&b, "| %s | %d | %.2f%% | %.2f%% | %.0f | %.0f | %.0f | %.1f%% | %.2f | %.2f | %s | %s |\n",
+				s.Method, s.Requests, s.SuccessRate*100, s.EmptyRate*100, s.P50Ms, s.P99Ms, s.MaxMs, s.NoCallRate*100, s.Attempts, s.Repeats, topShares(s.Winners, 3), topError(s.Errors))
 		}
 		for _, c := range p.Checks {
 			verdict := "PASS"

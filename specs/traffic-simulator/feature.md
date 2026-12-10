@@ -318,7 +318,10 @@ A rule's `set` takes the upstream knobs (`base`, `jitter`, `error`,
 override them per method, and `errors` to answer with exact HTTP statuses
 and bodies. Expectations: `minSuccess`, `maxP50Ms`, `maxP99Ms`,
 `maxAttempts` (upstream calls per request), `maxRepeats` (calls to an
-upstream the request already asked), `maxEmpty`, `forbidError`.
+upstream the request already asked), `maxEmpty`, `forbidError`. Both call
+counts average over the requests that called an upstream; the report shows
+the rest (multiplexed followers, cache hits, eRPC's own answers) as
+"no upstream call".
 
 Each run writes `<scenario>-<target>.md`, `.json` and `.jsonl` (every
 request's attempts) to `-chaos-out`; exit code 1 means an expectation
