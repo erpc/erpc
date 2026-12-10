@@ -2749,13 +2749,27 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// skipped at forward time anyway — but letting it into the request's
 	// upstream list makes it consume retry/hedge/consensus attempts and
 	// emit instant "method ignored" skips; under consensus fan-out those
-	// skips become phantom participants. When EVERY upstream ignores the
-	// method, keep the full list so the request fails with the descriptive
-	// per-upstream "method ignored" error instead of a generic
-	// "no upstreams found".
-	if eligible, dropped := filterMethodEligible(upsList, method); dropped > 0 && len(eligible) > 0 {
-		upstreamSpan.SetAttributes(attribute.Int("upstreams.method_ineligible", dropped))
-		upsList = eligible
+	// skips become phantom participants.
+	//
+	// Selection-policy rules (excludeIf, blockMethods, ...) judge the whole
+	// network, blind to method support, so they can leave a method with no
+	// upstream that serves it. They rank; they never remove a method's last
+	// capable upstreams: the method then takes the capable ones the policy
+	// left out (capableLeftOut). Only when no registered upstream serves the
+	// method does the list stay as is, so the request fails with the
+	// descriptive per-upstream "method ignored" error.
+	if eligible, dropped := filterMethodEligible(upsList, method); dropped > 0 {
+		if len(eligible) == 0 {
+			eligible = n.capableLeftOut(ctx, req, method)
+			if len(eligible) > 0 {
+				upstreamSpan.SetAttributes(attribute.Int("upstreams.capable_left_out", len(eligible)))
+				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method).Inc()
+			}
+		}
+		if len(eligible) > 0 {
+			upstreamSpan.SetAttributes(attribute.Int("upstreams.method_ineligible", dropped))
+			upsList = eligible
+		}
 	}
 	upstreamSpan.SetAttributes(attribute.Int("upstreams.count", len(upsList)))
 	if common.IsTracingDetailed() {
@@ -5293,6 +5307,25 @@ func servesMethod(u common.Upstream, method string) bool {
 	}
 	ok, err := u.ShouldHandleMethod(method)
 	return ok || err != nil
+}
+
+// capableLeftOut returns the network's upstreams, in registry order, that
+// serve method and that neither a cordon nor an open circuit breaker for
+// method at the request's finality removes. selectionOrder takes them when
+// the selection policy's order holds no upstream that serves method.
+func (n *Network) capableLeftOut(ctx context.Context, req *common.NormalizedRequest, method string) []common.Upstream {
+	finality := req.Finality(ctx)
+	var out []common.Upstream
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		if !servesMethod(u, method) || u.IsDown(method, finality) {
+			continue
+		}
+		if _, cordoned := u.CordonedReason(method); cordoned {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 // evmTargetBlock is the block a request targets: the response's, or the
