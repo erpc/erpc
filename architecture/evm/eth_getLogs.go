@@ -577,25 +577,14 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetUpstream(up), nil
 }
 
-func upstreamPostForward_eth_getLogs(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.eth_getLogs", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
-}
-
-// networkPostForward_eth_getLogs performs network-level error-based splitting on 413-like errors
+// networkPostForward_eth_getLogs normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive error-based splitting on
+// range-too-large errors. Normalization runs here (after failover and consensus)
+// rather than per-upstream so a lagging node's `null` stays ResultAbsent during
+// failover and never masquerades as a confirmed `[]` vote.
 func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.GetLogsSplitOnError == nil || !*ncfg.Evm.GetLogsSplitOnError {
@@ -637,7 +626,7 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 		return rs, re
 	}
 	if rs != nil {
-		rs.Release()
+		go rs.Release()
 	}
 	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetSource(common.SourceSplit), nil
 }
@@ -670,8 +659,8 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 
 	first := true
 	for _, response := range responses {
-		if response == nil || response.IsResultEmptyish() {
-			continue // Skip empty results
+		if response == nil || !response.HasNonEmptyArrayResult() {
+			continue // Skip empty or malformed non-array results before trimming brackets
 		}
 
 		if !first {
@@ -704,7 +693,7 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 	return n, nil
 }
 
-func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
+func (g *GetLogsMultiResponseWriter) IsEmptyArray() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -716,7 +705,7 @@ func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
 		if response == nil {
 			continue
 		}
-		if !response.IsResultEmptyish() {
+		if response.HasNonEmptyArrayResult() {
 			return false
 		}
 	}
@@ -1008,6 +997,24 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 					r.AgentName(),
 				).Inc()
 				errs = append(errs, jrr.Error)
+				mu.Unlock()
+				rs.Release()
+				return
+			}
+
+			// Validate array shape before counting this split child as successful:
+			// preserve intentional JSON null compatibility, while rejecting any
+			// malformed non-array or missing result (e.g. `"0x"`, `{}`, `""`,
+			// `123`, or omitted result) instead of serving a partial range.
+			if !jrr.IsArrayResult() && !jrr.IsNullResult() {
+				mu.Lock()
+				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
+					n.ProjectId(),
+					n.Label(),
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+				errs = append(errs, fmt.Errorf("unexpected non-array eth_getLogs split result: %s", jrr.GetResultString()))
 				mu.Unlock()
 				rs.Release()
 				return

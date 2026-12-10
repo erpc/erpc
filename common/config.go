@@ -1586,7 +1586,7 @@ type EvmMulticall3Config struct {
 }
 
 // EvmQueryShimConfig lets an upstream serve the sub-requests (eth_getBlockByNumber,
-// eth_getBlockReceipts, eth_getLogs, trace_block / debug_traceBlockByNumber) the
+// eth_getBlockReceipts, eth_getLogs, debug_traceBlockByNumber) the
 // eth_query* executor issues when no native QueryService upstream answers. The
 // sub-requests go through the network like any request; the budget bounds the
 // work of one MIP-16 page.
@@ -1868,11 +1868,15 @@ type RetryPolicyConfig struct {
 	BackoffMaxDelay Duration `yaml:"backoffMaxDelay,omitempty" json:"backoffMaxDelay" tstype:"Duration"`
 	BackoffFactor   float32  `yaml:"backoffFactor,omitempty" json:"backoffFactor"`
 	Jitter          Duration `yaml:"jitter,omitempty" json:"jitter" tstype:"Duration"`
-	// EmptyResultAccept lists methods for which an empty/null result is considered valid
-	// and should NOT be retried (e.g. eth_getLogs, eth_call where empty is a legitimate response).
+	// EmptyResultAccept lists methods for which an absent (`null`) or unverified
+	// empty-set (`[]`) result should be accepted immediately without sweeping or
+	// retrying. Valid scalar zeros ("0x0", "0x", 0, false), range-query empty
+	// sets ("[]"), and verified empty blocks are already accepted automatically
+	// via ResultPresence classification and do not need to be listed here.
 	EmptyResultAccept []string `yaml:"emptyResultAccept,omitempty" json:"emptyResultAccept"`
-	// @deprecated: use EmptyResultAccept instead.
-	EmptyResultIgnore []string `yaml:"emptyResultIgnore,omitempty" json:"emptyResultIgnore"`
+	// Deprecated: use EmptyResultAccept instead. Retained as a yaml-only key for
+	// config compatibility; SetDefaults migrates it into EmptyResultAccept.
+	EmptyResultIgnore []string `yaml:"emptyResultIgnore,omitempty" json:"-"`
 	// EmptyResultMaxAttempts limits total attempts when retries are triggered due to empty responses.
 	EmptyResultMaxAttempts int `yaml:"emptyResultMaxAttempts,omitempty" json:"emptyResultMaxAttempts"`
 	// EmptyResultDelay is the fixed fallback delay before retrying when the requested
@@ -3334,12 +3338,9 @@ type EvmNetworkConfig struct {
 	// Default: 128 blocks.
 	MaxRetryableBlockDistance *int64 `yaml:"maxRetryableBlockDistance,omitempty" json:"maxRetryableBlockDistance,omitempty"`
 
-	// MarkEmptyAsErrorMethods lists methods for which an empty/null result from an upstream
-	// should be treated as a "missing data" error, triggering retry on other upstreams.
-	// This is useful for point-lookups (blocks, transactions, receipts, traces) where an
-	// empty result likely means the upstream hasn't indexed that data yet.
-	// Default includes common point-lookup methods like eth_getBlockByNumber, eth_getTransactionByHash, etc.
-	MarkEmptyAsErrorMethods []string `yaml:"markEmptyAsErrorMethods,omitempty" json:"markEmptyAsErrorMethods,omitempty"`
+	// Deprecated: replaced by ResultPresence classification. Retained as a yaml-only
+	// key so existing configs keep loading; SetDefaults warns and ignores it.
+	MarkEmptyAsErrorMethods []string `yaml:"markEmptyAsErrorMethods,omitempty" json:"-"`
 
 	// LocalAnswers turns off eRPC's own answer for a method on this network:
 	// `{net_peerCount: false}` routes net_peerCount to the upstreams. Every
@@ -3377,10 +3378,10 @@ type EvmNetworkConfig struct {
 	IdempotentTransactionBroadcast *bool `yaml:"idempotentTransactionBroadcast,omitempty" json:"idempotentTransactionBroadcast,omitempty"`
 
 	// EmptyResultConfidence sets how confirmed a concrete numeric block must be for an
-	// empty/null point-lookup result to be treated as retryable missing-data, versus a
-	// truthful "not yet produced/confirmed" empty returned without retrying. Applies to
-	// MarkEmptyAsErrorMethods when the RetryEmpty directive is on; tags and block-hash
-	// lookups never qualify, and it fails open when the head is unknown.
+	// absent/unverified-empty point-lookup result to be treated as retryable missing-data,
+	// versus a truthful "not yet produced/confirmed" empty returned without retrying.
+	// Applies when the RetryEmpty directive is on; tags and block-hash lookups never
+	// qualify, and it fails open when the head is unknown.
 	//   - blockHead (default): retry empties for blocks at/below the latest head; a
 	//     block above the head isn't produced yet → return the empty truthfully.
 	//   - finalizedBlock: stricter — only retry empties for blocks at/below the

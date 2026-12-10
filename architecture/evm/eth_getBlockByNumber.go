@@ -220,7 +220,7 @@ func NullAnswer(req *common.NormalizedRequest, block int64) (*common.NormalizedR
 // A request for a tag, interpolated or not (the tag stays in EvmBlockRef,
 // spec §7, #477), follows the EnforceNonNullTaggedBlocks directive.
 func enforceNonNullBlock(ctx context.Context, nq *common.NormalizedRequest, nr *common.NormalizedResponse) (*common.NormalizedResponse, error) {
-	if nr != nil && !nr.IsObjectNull() && !nr.IsResultEmptyish() {
+	if nr != nil && !nr.IsObjectNull(ctx) && nr.ResultPresence(ctx) == common.ResultPresent {
 		return nr, nil
 	}
 

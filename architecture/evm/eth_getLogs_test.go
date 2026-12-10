@@ -1047,6 +1047,37 @@ func TestGetLogsMultiResponseWriter_SubResponseFreedDuringWrite_NoPanic(t *testi
 	<-done
 }
 
+// TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild verifies that
+// split eth_getLogs merging validates each child is a JSON array before
+// trimming outer brackets: malformed non-array scalars/objects (such as `"0x"`,
+// `123`, or `{}`) are skipped rather than spliced into invalid JSON, while
+// valid and whitespace-padded arrays merge cleanly.
+func TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild(t *testing.T) {
+	valid1 := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil)
+	malformedStr := common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`"0x"`), nil)
+	malformedNum := common.MustNewJsonRpcResponseFromBytes([]byte(`3`), []byte(`123`), nil)
+	malformedObj := common.MustNewJsonRpcResponseFromBytes([]byte(`4`), []byte(`{"bad":true}`), nil)
+	paddedValid := common.MustNewJsonRpcResponseFromBytes([]byte(`5`), []byte("  [{\"address\":\"0x2\"}] \n"), nil)
+
+	writer := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{
+		valid1, malformedStr, malformedNum, malformedObj, paddedValid,
+	})
+	assert.False(t, writer.IsEmptyArray())
+
+	var buf bytes.Buffer
+	_, err := writer.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"address":"0x1"},{"address":"0x2"}]`, buf.String())
+
+	// All-malformed children must still produce a valid empty JSON array.
+	onlyBad := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{malformedStr, malformedNum, malformedObj})
+	assert.True(t, onlyBad.IsEmptyArray())
+	buf.Reset()
+	_, err = onlyBad.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.Equal(t, `[]`, buf.String())
+}
+
 func TestNetworkPostForward_NoSplitOnNonTooLargeError(t *testing.T) {
 	n := new(mockNetwork)
 	r := createTestRequest(map[string]interface{}{
@@ -1146,6 +1177,67 @@ func TestExecuteGetLogsSubRequests_DeterministicOrder(t *testing.T) {
 
 	mockNetwork.AssertExpectations(t)
 	mockUpstream.AssertExpectations(t)
+}
+
+// TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit verifies that
+// when one split child returns a malformed non-array or missing result (`"0x"`,
+// `{}`, `""`, or omitted bytes) next to a valid log array, executeGetLogsSubRequests
+// fails the split instead of dropping the child and returning a partial range,
+// while still preserving intentional JSON `null` compatibility.
+func TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		childBody []byte
+		wantErr   bool
+	}{
+		{"ScalarHex", []byte(`"0x"`), true},
+		{"EmptyObject", []byte(`{}`), true},
+		{"EmptyString", []byte(`""`), true},
+		{"MissingResultBytes", nil, true},
+		{"IntentionalJsonNull", []byte(`null`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockNetwork := new(mockNetwork)
+			mockNetwork.On("Config").Return(&common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}}).Maybe()
+			mockNetwork.On("ProjectId").Return("test")
+			mockNetwork.On("Label").Return("evm:1").Maybe()
+			mockNetwork.On("Forward", mock.Anything, mock.Anything).Return(
+				func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+					jreq, _ := r.JsonRpcRequest()
+					filter := jreq.Params[0].(map[string]interface{})
+					if filter["fromBlock"].(string) == "0x1" {
+						return common.NewNormalizedResponse().WithJsonRpcResponse(
+							common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil),
+						), nil
+					}
+					return common.NewNormalizedResponse().WithJsonRpcResponse(
+						common.MustNewJsonRpcResponseFromBytes([]byte(`1`), tc.childBody, nil),
+					), nil
+				},
+				nil,
+			).Times(2)
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}],"id":1}`))
+			subs := []ethGetLogsSubRequest{
+				{fromBlock: 0x1, toBlock: 0x1},
+				{fromBlock: 0x2, toBlock: 0x2},
+			}
+			res, _, err := executeGetLogsSubRequests(context.Background(), mockNetwork, req, subs, "", "")
+			if tc.wantErr {
+				require.Error(t, err, "%s child must fail the split rather than returning a partial range", tc.name)
+				assert.Nil(t, res)
+				assert.Contains(t, err.Error(), "non-array")
+			} else {
+				require.NoError(t, err, "intentional JSON null child must remain compatible")
+				require.NotNil(t, res)
+				var buf bytes.Buffer
+				_, werr := res.WriteResultTo(&buf, false)
+				require.NoError(t, werr)
+				assert.JSONEq(t, `[{"address":"0x1"}]`, buf.String())
+			}
+			mockNetwork.AssertExpectations(t)
+		})
+	}
 }
 
 func TestExecuteGetLogsSubRequests_WithNestedSplits(t *testing.T) {

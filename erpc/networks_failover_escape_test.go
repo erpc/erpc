@@ -484,7 +484,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
-		require.False(t, jrr.IsResultEmptyish(), "fallback must return a non-null block header")
+		require.Equal(t, common.ResultPresent, resp.ResultPresence(), "fallback must return a non-null block header")
 		num, err := jrr.PeekStringByPath(ctx, "number")
 		require.NoError(t, err)
 		assert.Equal(t, "0x3ea", num)
@@ -648,9 +648,9 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		require.NotNil(t, resp)
 		defer resp.Release()
 
-		jrr, err := resp.JsonRpcResponse()
+		_, err = resp.JsonRpcResponse()
 		require.NoError(t, err)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 		assert.Contains(t, []string{"primary-1", "primary-2"}, resp.UpstreamId())
 		assert.Equal(t, before+1, promUtil.ToFloat64(counter), "the escape must still have been tried")
 	})

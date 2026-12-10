@@ -72,7 +72,7 @@ func (w *covJsonrpcByteWriter) WriteTo(out io.Writer, trimSides bool) (int64, er
 	n, err := out.Write(b)
 	return int64(n), err
 }
-func (w *covJsonrpcByteWriter) IsResultEmptyish() bool { return w.emptyish }
+func (w *covJsonrpcByteWriter) IsEmptyArray() bool { return w.emptyish }
 func (w *covJsonrpcByteWriter) Size(_ ...context.Context) (int, error) {
 	if w.sizeErr != nil {
 		return 0, w.sizeErr

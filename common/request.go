@@ -433,6 +433,10 @@ type NormalizedRequest struct {
 	evmBlockNumber      atomic.Value
 	// evmHead is the lane's Head this request took once (spec §7).
 	evmHead atomic.Pointer[EvmHead]
+	// evmWirePinHeight records the explicit block height pinned onto the wire
+	// by evm.PinLatestTag (WithWireParams) without altering parsed params, so
+	// error-path shadow mirroring can reuse the actual attempted wire pin.
+	evmWirePinHeight atomic.Int64
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
 	// evmPinned is whether the view pinned its block when first asked
@@ -587,20 +591,36 @@ func (r *NormalizedRequest) SetLastValidResponse(ctx context.Context, nrs *Norma
 	if nrs.IsIntegrityRejected() {
 		return false
 	}
-	prevLV := r.lastValidResponse.Load()
-	prevIsEmpty := prevLV == nil || prevLV.IsObjectNull(ctx) || prevLV.IsResultEmptyish(ctx)
-	newIsEmpty := nrs.IsObjectNull(ctx) || nrs.IsResultEmptyish(ctx)
-	if prevIsEmpty || !newIsEmpty {
-		r.lastValidResponse.Store(nrs)
-		if !nrs.IsObjectNull(ctx) {
-			ups := nrs.Upstream()
-			if ups != nil {
-				r.SetLastUpstream(ups)
-			}
+	// Never save a malformed transaction broadcast acknowledgment (e.g. "0x0",
+	// "0x", short base58) as a successful fallback response.
+	if method, err := r.Method(); err == nil && IsTxBroadcastMethod(method) {
+		if jrr, jerr := nrs.JsonRpcResponse(ctx); jerr != nil || jrr == nil || !IsValidTxBroadcastAck(method, jrr.GetResultBytes()) {
+			return false
 		}
-		return true
 	}
-	return false
+	newRank := 0
+	if !nrs.IsObjectNull(ctx) {
+		newRank = nrs.ResultPresence(ctx).Rank()
+	}
+	for {
+		prevLV := r.lastValidResponse.Load()
+		prevRank := 0
+		if prevLV != nil && !prevLV.IsObjectNull(ctx) {
+			prevRank = prevLV.ResultPresence(ctx).Rank()
+		}
+		if newRank < prevRank {
+			return false
+		}
+		if r.lastValidResponse.CompareAndSwap(prevLV, nrs) {
+			if !nrs.IsObjectNull(ctx) {
+				ups := nrs.Upstream()
+				if ups != nil {
+					r.SetLastUpstream(ups)
+				}
+			}
+			return true
+		}
+	}
 }
 
 func (r *NormalizedRequest) LastValidResponse() *NormalizedResponse {
@@ -1318,6 +1338,24 @@ func (r *NormalizedRequest) MarshalJSON() ([]byte, error) {
 	}
 
 	return nil, nil
+}
+
+// SetEvmWirePinHeight records the explicit block height pinned onto the wire
+// by evm.PinLatestTag for this request.
+func (r *NormalizedRequest) SetEvmWirePinHeight(h int64) {
+	if r == nil || h <= 0 {
+		return
+	}
+	r.evmWirePinHeight.Store(h)
+}
+
+// EvmWirePinHeight returns the explicit block height pinned onto the wire by
+// evm.PinLatestTag, or 0 if no wire pin was applied.
+func (r *NormalizedRequest) EvmWirePinHeight() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.evmWirePinHeight.Load()
 }
 
 // EvmHead is the Head r took, nil before it took one.
@@ -2064,19 +2102,26 @@ func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream 
 		return
 	}
 
-	// Store errors/empty-results for reporting (error messages, metrics).
-	// Used by ErrUpstreamsExhausted, the "wrong empty" metric, and error
-	// state labels. Also used as a within-round gate in NextUpstream for
+	// Store errors/non-present results for reporting (error messages, metrics).
+	// Used by ErrUpstreamsExhausted, the "wrong empty" metric, EveryUpstreamAnsweredEmpty,
+	// and error state labels. Also used as a within-round gate in NextUpstream for
 	// permanent errors (method ignored, execution exception).
+	//
+	// Valid scalar zeros ("0x0", "0x", 0, false) classify as ResultPresent and
+	// are NEVER recorded as synthetic ErrEndpointMissingData.
+	presence := ResultAbsent
+	if err == nil && resp != nil {
+		presence = resp.ResultPresence(ctx)
+	}
 	if err != nil {
 		r.ErrorsByUpstream.Store(upstream, err)
 		r.headsAtError.Store(upstream, latestBlockOf(upstream))
-	} else if resp != nil && resp.IsResultEmptyish(ctx) {
+	} else if resp != nil && presence != ResultPresent {
 		jr, jrErr := resp.JsonRpcResponse(ctx)
 		if jr == nil {
-			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded emptyish but cannot extract json-rpc response: %v", jrErr), upstream))
+			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded %s but cannot extract json-rpc response: %v", presence, jrErr), upstream))
 		} else {
-			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded emptyish: %v", jr.GetResultString()), upstream))
+			r.ErrorsByUpstream.Store(upstream, NewErrEndpointMissingData(fmt.Errorf("upstream responded %s: %v", presence, jr.GetResultString()), upstream))
 		}
 		r.headsAtError.Store(upstream, latestBlockOf(upstream))
 	}
@@ -2085,12 +2130,12 @@ func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream 
 	// subsequent failsafe round:
 	// - No response (pre-flight skip like block unavailable): retryable
 	// - Error that's retryable toward the upstream: transient failure
-	// - Empty result: data may appear after emptyResultDelay
+	// - Absent / empty-set result: data may appear after emptyResultDelay
 	// Permanent errors (method ignored, execution exception with response)
 	// stay consumed. The ErrorsByUpstream gate in NextUpstream provides
 	// additional within-round protection for those.
-	isEmptyResult := hasResponse && err == nil && resp != nil && resp.IsResultEmptyish(ctx)
-	canReUse := !hasResponse || (err != nil && IsRetryableTowardsUpstream(err)) || isEmptyResult
+	isNonPresent := hasResponse && err == nil && presence != ResultPresent
+	canReUse := !hasResponse || (err != nil && IsRetryableTowardsUpstream(err)) || isNonPresent
 	if canReUse {
 		r.ConsumedUpstreams.Delete(upstream)
 	}

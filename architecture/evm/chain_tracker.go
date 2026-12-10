@@ -406,6 +406,16 @@ func (s *feedState) pinAt(n uint64) *chainHeader {
 	return nil
 }
 
+// pinByHash returns the pinned header whose full 32-byte hash equals want, or nil.
+func (s *feedState) pinByHash(want [32]byte) *chainHeader {
+	for i := len(s.pins) - 1; i >= 0; i-- {
+		if s.pins[i].hash == want {
+			return s.pins[i]
+		}
+	}
+	return nil
+}
+
 // pinned is c's header while c is pinned.
 func (s *feedState) pinned(c indexer.Cursor) *chainHeader {
 	if h := s.pinAt(c.Number); h != nil && h.hash == c.Hash {
@@ -968,9 +978,12 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if nd != nil && nd.h.number != h.number {
 		return
 	}
-	// A header verifies when any held copy of its hash does.
+	// A header verifies when any held copy of its hash does; record the exact
+	// copy whose hash recomputed so verified field checks (such as saysEmpty)
+	// read that authentic copy rather than an earlier unverified copy's fields.
 	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
 		if h.verify(t.chainID()); h.verified.Load() {
+			nd.h.verifiedCopy.Store(h)
 			nd.h.verified.Store(true)
 			t.headersVerified().Store(true)
 		}
@@ -4560,12 +4573,20 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
+func init() {
+	common.RegisterVerifiedEmptyBlockFn(HasVerifiedEmptyBlock)
+}
+
 // HasVerifiedEmptyBlock reports whether the pinned header at the request's
 // block proves it has no transactions and used no gas, so its receipts and
-// traces are empty: its hash recomputes, its transactionsRoot is the
-// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
-// source headers carry no transactions, but only fields the hash commits
-// to; a chain whose profile turns transactionsRootRecompute off may leave
+// traces are empty: its transactionsRoot is the empty-trie root and its
+// gasUsed is 0 (saysEmpty), fields its hash commits to when it recomputes.
+// On a chain where no header format has reproduced any block hash
+// (!headersVerified, e.g. Flow EVM), setting
+// integrity.trustUnverifiedEmptyBlockHeaders: true on the network waives the
+// hash recomputation and trusts those pinned fields alone; once any header on
+// the network verifies, neither a hash mismatch nor an unencodable copy is
+// trusted. A chain whose profile turns transactionsRootRecompute off may leave
 // system transactions out of the root, so it proves nothing there. It never
 // fetches.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
@@ -4578,6 +4599,7 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 		return false
 	}
 	jrq.RLockWithTrace(ctx)
+	method := jrq.Method
 	var ref string
 	if len(jrq.Params) > 0 {
 		ref, _ = jrq.Params[0].(string)
@@ -4586,12 +4608,31 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if original, ok := req.EvmBlockRef().(string); ok && original != "" && original != "*" && (original[0] < '0' || original[0] > '9') {
 		return false
 	}
-	if _, ok := trimHexPrefix(ref); !ok || len(ref) < 3 {
+	digits, ok := trimHexPrefix(ref)
+	if !ok || len(ref) < 3 {
 		return false
 	}
-	number, err := common.HexToInt64(ref)
-	if err != nil || number < 0 {
-		return false
+	byHashOnly := strings.EqualFold(method, "debug_traceBlockByHash")
+	var (
+		useHash  bool
+		wantHash [32]byte
+		number   int64
+	)
+	if len(digits) == 64 {
+		if !decodeHex32(ref, &wantHash) {
+			return false
+		}
+		useHash = true
+	} else {
+		if byHashOnly {
+			// A by-hash request must supply a full 32-byte block hash; never
+			// reinterpret a short hex quantity as a block height.
+			return false
+		}
+		number, err = common.HexToInt64(ref)
+		if err != nil || number < 0 {
+			return false
+		}
 	}
 	n := req.Network()
 	groupKey := ""
@@ -4606,12 +4647,20 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if t == nil {
 		return false
 	}
-	h := t.state.Load().pinAt(uint64(number))
-	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff || !h.hashRecomputes() {
+	var h *chainHeader
+	if useHash {
+		h = t.state.Load().pinByHash(wantHash)
+	} else {
+		h = t.state.Load().pinAt(uint64(number))
+	}
+	if h == nil || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
-	gas, err := common.HexToInt64(h.parsed.GasUsed)
-	return err == nil && gas == 0
+	if proof, _ := t.headerProof(h); proof == "verified" {
+		vh := h.verifiedCopy.Load()
+		return vh != nil && vh.saysEmpty()
+	}
+	return h.saysEmpty() && !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(n)
 }
 
 // --- registry: one tracker per (network, group) ---

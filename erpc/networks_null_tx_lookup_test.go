@@ -31,9 +31,10 @@ func init() {
 // first null the vendors left are asked at once, so the null takes the
 // first answer and the slowest one, not their sum. A vendor that holds the
 // transaction answers it; one that failed transiently keeps the hedge, which
-// finds it (spec §6.4 null tx lookup). The network's integrity enables that
-// one check alone, and with no integrity a null waits for the hedge and the
-// empty retry. Full HTTP server on a running simulated chain.
+// finds it (spec §6.4 null tx lookup). This check is enabled by default with
+// zero integrity config; explicitly opting out via
+// integrity.checks.nullTxLookup.enabled=false restores the hedge and empty
+// retry wait. Full HTTP server on a running simulated chain.
 func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 	const (
 		bt         = 400 * time.Millisecond
@@ -43,8 +44,11 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 	vendors := map[string]chainsim.Faults{"http-a": {}, "http-b": {}, "http-c": {}, "http-d": {}}
 	unknown := "0x" + fmt.Sprintf("%064x", 0xdead)
 
-	t.Run("with integrity off a null waits for the hedge and the empty retry", func(t *testing.T) {
-		off := newNullNode(t, bt, hedgeDelay, nil, vendors)
+	t.Run("with nullTxLookup explicitly disabled a null waits for the hedge and the empty retry", func(t *testing.T) {
+		disabled := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{integrity.NullTxLookup: {Enabled: util.BoolPtr(false)}},
+		}}
+		off := newNullNode(t, bt, hedgeDelay, disabled, vendors)
 		before := off.calls("eth_getTransactionReceipt")
 		res, took := off.lookup("eth_getTransactionReceipt", unknown)
 		after := off.calls("eth_getTransactionReceipt")
@@ -55,10 +59,8 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 		}
 	})
 
-	only := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
-		Checks: map[string]*common.IntegrityCheckConfig{integrity.NullTxLookup: {Enabled: util.BoolPtr(true)}},
-	}}
-	node := newNullNode(t, bt, hedgeDelay, only, vendors)
+	// nil integrity config enables nullTxLookup by default.
+	node := newNullNode(t, bt, hedgeDelay, nil, vendors)
 	vendor := func(id string) *chainsim.Vendor {
 		return node.vendors[slices.IndexFunc(node.vendors, func(v *chainsim.Vendor) bool { return v.ID == id })]
 	}

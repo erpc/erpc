@@ -2873,9 +2873,6 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 									Retry: &common.RetryPolicyConfig{
 										MaxAttempts: 8,
 										Delay:       common.Duration(100 * time.Millisecond),
-										// Pin empty accept list so this still sweeps both upstreams on
-										// empty (eth_getBalance is accepted by default now).
-										EmptyResultAccept: []string{},
 									},
 								},
 							},
@@ -2934,7 +2931,7 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 			Times(1).
 			Filter(func(request *http.Request) bool {
 				body := util.SafeReadBody(request)
-				return strings.Contains(string(body), "eth_getBalance")
+				return strings.Contains(string(body), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(map[string]interface{}{
@@ -2949,7 +2946,7 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 			Times(1).
 			Filter(func(request *http.Request) bool {
 				body := util.SafeReadBody(request)
-				return strings.Contains(string(body), "eth_getBalance")
+				return strings.Contains(string(body), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(map[string]interface{}{
@@ -2962,11 +2959,11 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 		sendRequest, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
 		defer shutdown()
 
-		// Prepare a getLogs request with specific parameters
+		// Prepare a finalized eth_getBlockReceipts request (sweeps both upstreams once)
 		requestBody := `{
 			"jsonrpc": "2.0",
-			"method": "eth_getBalance",
-			"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+			"method": "eth_getBlockReceipts",
+			"params": ["0x10"],
 			"id": 1
 		}`
 
@@ -3019,10 +3016,7 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 							Evm:          &common.EvmNetworkConfig{ChainId: 123},
 							Failsafe: []*common.FailsafeConfig{
 								{
-									// Pin empty accept list so the sweep still visits both
-									// upstreams on empty (eth_getBalance is accepted by
-									// default now); this test asserts no empty-RETRY rounds.
-									Retry: &common.RetryPolicyConfig{MaxAttempts: 8, Delay: common.Duration(100 * time.Millisecond), EmptyResultAccept: []string{}},
+									Retry: &common.RetryPolicyConfig{MaxAttempts: 8, Delay: common.Duration(100 * time.Millisecond)},
 								},
 							},
 						},
@@ -3058,13 +3052,13 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 			RateLimiters: &common.RateLimiterConfig{},
 		}
 
-		// Mock only the first upstream (rpc1) to respond with empty array.
+		// Mock both upstreams to respond with empty array on eth_getBlockReceipts.
 		gock.New("http://rpc1.localhost").
 			Post("/").
 			Times(1).
 			Filter(func(request *http.Request) bool {
 				body := util.SafeReadBody(request)
-				return strings.Contains(string(body), "eth_getBalance")
+				return strings.Contains(string(body), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(map[string]interface{}{
@@ -3078,7 +3072,7 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 			Times(1).
 			Filter(func(request *http.Request) bool {
 				body := util.SafeReadBody(request)
-				return strings.Contains(string(body), "eth_getBalance")
+				return strings.Contains(string(body), "eth_getBlockReceipts")
 			}).
 			Reply(200).
 			JSON(map[string]interface{}{
@@ -3093,8 +3087,8 @@ func TestHttpServer_MultipleUpstreams(t *testing.T) {
 
 		requestBody := `{
 			"jsonrpc": "2.0",
-			"method": "eth_getBalance",
-			"params": ["0x1234567890abcdef1234567890abcdef12345678"],
+			"method": "eth_getBlockReceipts",
+			"params": ["0x10"],
 			"id": 1
 		}`
 

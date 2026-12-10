@@ -351,3 +351,63 @@ func TestSvmCache_Get_ColdKeyOnRealConnectorIsAMiss(t *testing.T) {
 	require.Zero(t, afterErr-beforeErr,
 		"a cold key is not a cache failure: erpc_cache_get_error_total must stay flat")
 }
+
+// TestSvmCache_Get_RespectsEmptyBehaviorWithResultPresence verifies symmetry
+// with EvmJsonRpcCache.Get:
+//   - Cached `null` (ResultAbsent) under CacheEmptyBehaviorIgnore is treated as a miss.
+//   - Cached `null` under CacheEmptyBehaviorAllow is served as a hit.
+//   - Cached `0` on getFirstAvailableBlock (ResultPresent) is served as a hit
+//     even under CacheEmptyBehaviorIgnore.
+func TestSvmCache_Get_RespectsEmptyBehaviorWithResultPresence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	mkCache := func(t *testing.T, emptyBehavior common.CacheEmptyBehavior, stored []byte) *SvmJsonRpcCache {
+		t.Helper()
+		conn := data.NewMockConnector("svm-empty-" + emptyBehavior.String())
+		conn.On("Get", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(stored, nil)
+		base, err := NewSvmJsonRpcCache(ctx, &log.Logger, &common.CacheConfig{})
+		require.NoError(t, err)
+		c := base.WithProjectId("svm-empty-behavior")
+		p, err := data.NewCachePolicy(&common.CachePolicyConfig{
+			Network:   "*",
+			Method:    "*",
+			Finality:  common.DataFinalityStateFinalized,
+			Empty:     emptyBehavior,
+			Connector: conn.Id(),
+		}, conn)
+		require.NoError(t, err)
+		c.SetPolicies([]*data.CachePolicy{p})
+		return c
+	}
+
+	t.Run("NullIgnoredUnderIgnorePolicy", func(t *testing.T) {
+		c := mkCache(t, common.CacheEmptyBehaviorIgnore, []byte("null"))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["sig123",{"commitment":"finalized"}]}`))
+		req.SetNetwork(finalizedNetwork{})
+		resp, err := c.Get(ctx, req)
+		require.NoError(t, err)
+		require.Nil(t, resp, "cached null must be treated as miss under CacheEmptyBehaviorIgnore")
+	})
+
+	t.Run("NullServedUnderAllowPolicy", func(t *testing.T) {
+		c := mkCache(t, common.CacheEmptyBehaviorAllow, []byte("null"))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["sig123",{"commitment":"finalized"}]}`))
+		req.SetNetwork(finalizedNetwork{})
+		resp, err := c.Get(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp, "cached null must be served under CacheEmptyBehaviorAllow")
+		require.Equal(t, common.ResultAbsent, resp.ResultPresence(ctx))
+	})
+
+	t.Run("ValidScalarZeroServedUnderIgnorePolicy", func(t *testing.T) {
+		c := mkCache(t, common.CacheEmptyBehaviorIgnore, []byte("0"))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getFirstAvailableBlock","params":[]}`))
+		req.SetNetwork(finalizedNetwork{})
+		resp, err := c.Get(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp, "valid scalar zero 0 is ResultPresent and must hit under CacheEmptyBehaviorIgnore")
+		require.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	})
+}

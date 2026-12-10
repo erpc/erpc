@@ -766,7 +766,8 @@ func TestNetworkForward_TryAllUpstreams_AllEmpty_DelayBetweenRounds(t *testing.T
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, `null`, jrr.GetResultString())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 
 		t.Logf("Total calls: rpc1=%d", rpc1Calls)
 		assert.GreaterOrEqual(t, rpc1Calls, 1, "rpc1 should be called at least once")
@@ -987,7 +988,7 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 				"error":   map[string]interface{}{"code": -32000, "message": "Internal server error"},
 			})
 
-		// rpc2 returns empty/null (valid response, but emptyish)
+		// rpc2 returns "0x" (valid scalar empty hex -> ResultPresent)
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
@@ -999,7 +1000,7 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 			JSON(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      1,
-				"result":  nil,
+				"result":  "0x",
 			})
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1024,7 +1025,8 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "should return emptyish result from rpc2")
+		assert.Equal(t, `"0x"`, jrr.GetResultString(), "should return 0x result from rpc2")
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		assert.Equal(t, 1, rpc1Calls, "rpc1 should be called once")
 		assert.Equal(t, 1, rpc2Calls, "rpc2 should be called once")
@@ -1847,7 +1849,7 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 			[]*common.UpstreamConfig{
 				{Type: common.UpstreamTypeEvm, Id: "rpc1", Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
 			},
-			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
+			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true), RetryPending: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultAccept: []string{}},
 		)
 		network.PinUpstreamOrderForTest("rpc1")
@@ -2383,10 +2385,9 @@ func TestNetworkForward_EmptyResultAccept_StopsRetryForAcceptedMethod(t *testing
 		network := setupTestNetworkForMissingDataRetry(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       5,
-				Delay:             common.Duration(50 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(100 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      5,
+				Delay:            common.Duration(50 * time.Millisecond),
+				EmptyResultDelay: common.Duration(100 * time.Millisecond),
 			},
 		)
 
@@ -2403,7 +2404,8 @@ func TestNetworkForward_EmptyResultAccept_StopsRetryForAcceptedMethod(t *testing
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(), "result should be empty_set")
 
 		// Should NOT retry — empty accepted for eth_getLogs
 		t.Logf("rpc1 called %d times, elapsed %v", rpc1Calls, elapsed)
@@ -2581,7 +2583,8 @@ func TestNetworkForward_EmptyResultAccept_EthCallDefault(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, `"0x"`, jrr.GetResultString())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(), "eth_call 0x is ResultPresent")
 
 		t.Logf("rpc1 called %d times, elapsed %v", rpc1Calls, elapsed)
 		// eth_call is in default emptyResultAccept → no retry, no delay

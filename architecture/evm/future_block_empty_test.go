@@ -123,7 +123,7 @@ func TestEnforceNonNullBlock_FutureBlockNotErrored(t *testing.T) {
 		resp := mkNullResp(c.bn)
 		got, err := enforceNonNullBlock(ctx, resp.Request(), resp)
 		assert.NoError(t, err, "a %s block's null is the answer", c.name)
-		assert.True(t, got.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, got.ResultPresence())
 		assert.True(t, EmptyResultBeyondConfidence(ctx, resp.Request()), "a %s block's null is final once answered", c.name)
 	}
 

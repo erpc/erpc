@@ -63,7 +63,7 @@ func (n *Network) SweepUpstreams(ctx context.Context, req *common.NormalizedRequ
 			// their own failsafe policies.
 			defer func() {
 				var shared *common.NormalizedResponse
-				if checked && !resp.IsResultEmptyish(ctx) {
+				if checked && resp.ResultPresence(ctx) == common.ResultPresent {
 					shared = resp
 				}
 				mlx.Close(ctx, shared, nil)
@@ -172,7 +172,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 			missed = true
 			continue
 		}
-		if !r.IsResultEmptyish(ctx) {
+		if r.ResultPresence(ctx) == common.ResultPresent {
 			if best != nil {
 				best.Release()
 			}

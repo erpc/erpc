@@ -659,7 +659,7 @@ func (e *executor) runAnalyzer(
 		}
 		// A non-empty result arms (or tightens) maxWaitOnResult.
 		if maxWaitOnResult > 0 && resp != nil && resp.Err == nil &&
-			resp.Result != nil && !resp.Result.IsResultEmptyish(ctx) {
+			resp.Result != nil && resultResponseType(ctx, resp.Result) == ResponseTypeNonEmpty {
 			armTimer(now.Add(maxWaitOnResult), maxWaitOnResult)
 		}
 	}
@@ -895,7 +895,7 @@ func (e *executor) runAnalyzer(
 		// was idle past the cap, so the round ended before the cap fired).
 		trigger := "empty"
 		for _, r := range responses {
-			if r != nil && r.Err == nil && r.Result != nil && !r.Result.IsResultEmptyish(ctx) {
+			if r != nil && r.Err == nil && r.Result != nil && resultResponseType(ctx, r.Result) == ResponseTypeNonEmpty {
 				trigger = "result"
 				break
 			}
@@ -2250,13 +2250,13 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 
 						// Only do extra checks/logs if we actually log
 						if shouldLog {
-							// Debug: Log if we have a mismatch between empty response and non-empty type
-							if group.ResponseType == ResponseTypeNonEmpty && jrr.IsResultEmptyish() {
+							// Debug: Log if we have a mismatch between absent result and non-empty type
+							if group.ResponseType == ResponseTypeNonEmpty && result.Result.ResultPresence() == common.ResultAbsent {
 								lg.Warn().
 									Str("upstream", upstreamId).
 									Str("responseType", group.ResponseType.String()).
 									RawJSON("result", responseBody).
-									Msg("WARN: Response marked as non_empty but IsResultEmptyish returns true")
+									Msg("WARN: Response marked as non_empty but ResultPresence is absent")
 							}
 						}
 					} else {
@@ -2474,11 +2474,8 @@ func (e *executor) buildMisbehaviorRecord(labels metricsLabels, req *common.Norm
 		if wr, ok := any(winner.Result).(*common.NormalizedResponse); ok && wr != nil {
 			if jrr, err := wr.JsonRpcResponse(); err == nil && jrr != nil {
 				size, _ := jrr.Size()
-				hash, _ := jrr.CanonicalHash()
-				rtype := ResponseTypeNonEmpty
-				if jrr.IsResultEmptyish() || wr.IsResultEmptyish() {
-					rtype = ResponseTypeEmpty
-				}
+				hash, _ := jrr.CanonicalHashForMethod(analysis.method)
+				rtype := resultResponseType(context.Background(), wr)
 				win = winnerSnapshot{
 					ResponseType: rtype.String(),
 					Hash:         hash,

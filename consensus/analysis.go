@@ -168,7 +168,7 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 
 	// Classify and hash all responses first so deduplication can rank them.
 	for _, r := range responses {
-		classifyAndHashResponse(r, ctx, config)
+		classifyAndHashResponseWithMethod(r, ctx, config, analysis.method)
 	}
 
 	// Deduplicate by upstream ID: hedge/retry can reselect an upstream that
@@ -590,6 +590,10 @@ func resultToJsonRpcResponse(result *common.NormalizedResponse, ctx context.Cont
 
 // classifyAndHashResponse computes and caches the response type, hash, and size for a result.
 func classifyAndHashResponse(r *execResult, ctx context.Context, config *config) {
+	classifyAndHashResponseWithMethod(r, ctx, config, "")
+}
+
+func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, config *config, method string) {
 	if r.Err != nil {
 		// ErrUpstreamsExhausted means no upstream was reachable — always infrastructure.
 		// Its Cause wraps the shared ErrorsByUpstream map which may contain errors from
@@ -620,6 +624,24 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 		return
 	}
 
+	if method == "" {
+		if req := r.Result.Request(); req != nil {
+			method, _ = req.Method()
+		} else if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
+			method, _ = originalReq.Method()
+		}
+	}
+	// Exclude malformed transaction broadcast acknowledgments BEFORE canonical
+	// hashing so an oversized hash with a leading zero (e.g. 65 hex digits)
+	// cannot collide with the valid 64-digit hash under quantity normalization,
+	// poison the group's ResponseType/LargestResult, or meet agreementThreshold.
+	if isTxBroadcastMethod(method) && !isValidTxBroadcastAck(method, r.Result) {
+		r.CachedResponseType = ResponseTypeInfrastructureError
+		r.CachedHash = "error:malformed_broadcast_ack"
+		r.CachedResponseSize = 0
+		return
+	}
+
 	r.CachedResponseType = resultResponseType(ctx, r.Result)
 
 	if size, err := jr.Size(ctx); err == nil {
@@ -644,14 +666,40 @@ func errorResponseType(err error) ResponseType {
 	return ResponseTypeInfrastructureError
 }
 
-// resultResponseType classifies a result whose JSON-RPC body parsed, with the
-// NormalizedResponse-aware emptyish check that captures method-specific
-// semantics (e.g., EVM logs).
+// resultResponseType classifies a result whose JSON-RPC body parsed using
+// semantic ResultPresence:
+//   - ResultPresent (including valid scalar zeros "0x0", "0x", 0, false) ->
+//     ResponseTypeNonEmpty so PreferNonEmpty never overrides a valid zero majority.
+//   - ResultAbsent ("null") -> ResponseTypeEmpty.
+//   - ResultEmptySet ("[]" on collection methods) -> ResponseTypeNonEmpty when
+//     it is a block-collection array backed by a verified empty header;
+//     otherwise ResponseTypeEmpty (while keeping a distinct canonical hash "[]"
+//     that never collides with "null").
 func resultResponseType(ctx context.Context, result *common.NormalizedResponse) ResponseType {
-	if result != nil && result.IsResultEmptyish(ctx) {
+	if result == nil {
 		return ResponseTypeEmpty
 	}
-	return ResponseTypeNonEmpty
+	if req := result.Request(); req != nil {
+		if method, err := req.Method(); err == nil && isTxBroadcastMethod(method) {
+			if isValidTxBroadcastAck(method, result) {
+				return ResponseTypeNonEmpty
+			}
+			return ResponseTypeInfrastructureError
+		}
+	}
+	switch result.ResultPresence(ctx) {
+	case common.ResultPresent:
+		return ResponseTypeNonEmpty
+	case common.ResultEmptySet:
+		if req := result.Request(); req != nil {
+			if method, err := req.Method(); err == nil && common.IsEmptyBlockProvableMethod(method) && common.HasVerifiedEmptyBlock(req) {
+				return ResponseTypeNonEmpty
+			}
+		}
+		return ResponseTypeEmpty
+	default:
+		return ResponseTypeEmpty
+	}
 }
 
 // SlotVoteRank ranks one answer of a consensus slot by its value as a vote,
@@ -686,14 +734,22 @@ func resultOrErrorToHash(r *execResult, ctx context.Context, config *config) (st
 		return "", errNoJsonRpcResponse
 	}
 
-	if config.ignoreFields != nil {
-		if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok {
-			if method, err := originalReq.Method(); err == nil {
-				if fields, ok := methodFields(config.ignoreFields, method); ok {
-					return jr.CanonicalHashWithIgnoredFields(fields, ctx)
-				}
-			}
+	method := ""
+	if r.Result != nil {
+		if req := r.Result.Request(); req != nil {
+			method, _ = req.Method()
 		}
 	}
-	return jr.CanonicalHash()
+	if method == "" && ctx != nil {
+		if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
+			method, _ = originalReq.Method()
+		}
+	}
+
+	if config.ignoreFields != nil && method != "" {
+		if fields, ok := methodFields(config.ignoreFields, method); ok {
+			return jr.CanonicalHashWithIgnoredFieldsForMethod(method, fields, ctx)
+		}
+	}
+	return jr.CanonicalHashForMethod(method, ctx)
 }

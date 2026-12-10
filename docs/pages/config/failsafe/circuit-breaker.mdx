@@ -202,7 +202,7 @@ completed attempt from its (response, error) pair:
 
 - **OutcomeFailure**: `ErrCodeEndpointServerSideException` (5xx), `ErrCodeEndpointTransportFailure`,
   `ErrCodeEndpointUnauthorized`, `ErrCodeEndpointBillingIssue`, and a syncing upstream that
-  returns an empty/null response (`EvmSyncingStateSyncing && resp.IsResultEmptyish()`).
+  returns an absent/null response (`EvmSyncingStateSyncing && resp.ResultPresence() == ResultAbsent`).
 - **OutcomeIgnore**: request-canceled, request-skipped, rate-limit errors, timeout errors,
   client-side errors, hedge cancellations — these do not affect the window.
 - **OutcomeSuccess**: all non-error, non-syncing-empty responses.

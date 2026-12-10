@@ -137,7 +137,7 @@ func (evmHistoryEvidence) ProbeBlock(ctx context.Context, u Upstream, n int64) (
 		return "", nil, false
 	}
 	jrr, err := resp.JsonRpcResponse(ctx)
-	if err != nil || jrr == nil || jrr.Error != nil || jrr.IsResultEmptyish(ctx) {
+	if err != nil || jrr == nil || jrr.Error != nil || jrr.ResultPresence("eth_getBlockByNumber", ctx) != ResultPresent {
 		return "", nil, false
 	}
 	var blk struct {

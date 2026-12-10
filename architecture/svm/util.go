@@ -46,3 +46,16 @@ func IsNonRetryableWriteMethod(method string) bool {
 func IsSingleDispatchWriteMethod(method string) bool {
 	return strings.EqualFold(method, "requestAirdrop")
 }
+
+// IsLedgerRangeMethod reports whether method is a Solana ledger-history range
+// query (getBlocks, getBlocksWithLimit, getSignaturesForAddress) whose empty
+// array ("[]") cannot be assumed authoritative without coverage evidence:
+// Agave silently caps finalized getBlocks/getBlocksWithLimit at the node's own
+// root, and older Agave nodes answer "[]" for an unknown `before` cursor on
+// getSignaturesForAddress. Sweeping across peers lets a caught-up or deeper
+// peer answer unless explicitly opted in via retry.emptyResultAccept.
+func IsLedgerRangeMethod(method string) bool {
+	return strings.EqualFold(method, "getBlocks") ||
+		strings.EqualFold(method, "getBlocksWithLimit") ||
+		strings.EqualFold(method, "getSignaturesForAddress")
+}
