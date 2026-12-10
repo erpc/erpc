@@ -404,7 +404,7 @@ func TestNetwork_HedgeSkipOnRetryAndStopOnFastFailure(t *testing.T) {
 			return func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
 				if method == "eth_call" {
 					counter.Add(1)
-					return nil, &jsonRpcErr{Code: -32000, Message: "transient server error"}
+					return nil, &jsonRpcErr{HTTPStatus: 503, Code: -32000, Message: "transient server error"}
 				}
 				return "0x0", nil
 			}
@@ -466,7 +466,7 @@ func TestNetwork_HedgeSkipOnRetryAndStopOnFastFailure(t *testing.T) {
 				if n == 1 {
 					// Attempt 0 primary crosses 20ms hedge delay so attempt-0 hedge MUST fire, then fails.
 					time.Sleep(55 * time.Millisecond)
-					return nil, &jsonRpcErr{Code: -32000, Message: "attempt 0 slow failure"}
+					return nil, &jsonRpcErr{HTTPStatus: 503, Code: -32000, Message: "attempt 0 slow failure"}
 				}
 				// Attempt 1 retry also crosses 20ms hedge delay, yet skipOnRetry must NOT fire a second hedge.
 				time.Sleep(55 * time.Millisecond)
@@ -480,7 +480,7 @@ func TestNetwork_HedgeSkipOnRetryAndStopOnFastFailure(t *testing.T) {
 				if n == 1 {
 					// Attempt 0 hedge leg runs and fails, forcing retry attempt 1.
 					time.Sleep(45 * time.Millisecond)
-					return nil, &jsonRpcErr{Code: -32000, Message: "attempt 0 hedge failure"}
+					return nil, &jsonRpcErr{HTTPStatus: 503, Code: -32000, Message: "attempt 0 hedge failure"}
 				}
 				return "0xshould-not-be-hedged", nil
 			}
@@ -885,7 +885,7 @@ func TestNetwork_HedgeSkipTags_IntegrityAndRefusalSafety(t *testing.T) {
 		holderSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
 			if method == "eth_getTransactionReceipt" {
 				if holderCalls.Add(1) == 1 {
-					return nil, &jsonRpcErr{Code: -32000, Message: "transient upstream error"}
+					return nil, &jsonRpcErr{HTTPStatus: 503, Code: -32000, Message: "transient upstream error"}
 				}
 				return map[string]any{"transactionHash": "0xdeadbeef", "blockNumber": "0x10"}, nil
 			}
@@ -942,7 +942,7 @@ func TestNetwork_HedgeSkipTags_IntegrityAndRefusalSafety(t *testing.T) {
 		upSrv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
 			if method == "eth_call" {
 				if upCalls.Add(1) == 1 {
-					return nil, &jsonRpcErr{Code: -32000, Message: "temporary 503 failure"}
+					return nil, &jsonRpcErr{HTTPStatus: 503, Code: -32000, Message: "temporary 503 failure"}
 				}
 				return "0xrecovered", nil
 			}
