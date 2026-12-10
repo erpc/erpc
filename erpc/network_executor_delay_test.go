@@ -1085,59 +1085,69 @@ func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *te
 		assert.Less(t, elapsed, 400*time.Millisecond)
 	})
 
-	t.Run("explicit block-tag compatibility opt-in still sweeps past 2 rejecting upstreams", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+	// Rejections that only say this upstream lacks the block or tag (a node that
+	// has not indexed or traced it yet) keep sweeping: a third upstream may have it.
+	for _, tc := range []struct {
+		name, message, tag string
+		code               int
+	}{
+		{"explicit block-tag compatibility opt-in", "pending block is not available", "pending", -32602},
+		{"generic not-found answer", "entity not found", "latest", -32000},
+	} {
+		t.Run(tc.name+" still sweeps past 2 rejecting upstreams", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-		var reject1Calls, reject2Calls, okCalls atomic.Int64
-		reject1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				reject1Calls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
+			var reject1Calls, reject2Calls, okCalls atomic.Int64
+			reject1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					reject1Calls.Add(1)
+					return nil, &jsonRpcErr{Code: tc.code, Message: tc.message}
+				}
+				return "0x0", nil
+			})
+			reject2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					reject2Calls.Add(1)
+					return nil, &jsonRpcErr{Code: tc.code, Message: tc.message}
+				}
+				return "0x0", nil
+			})
+			okSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					okCalls.Add(1)
+					return "0x1234", nil
+				}
+				return "0x0", nil
+			})
+
+			upCfgs := []*common.UpstreamConfig{
+				{Id: "a-rejects-1", Type: common.UpstreamTypeEvm, Endpoint: reject1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+				{Id: "b-rejects-2", Type: common.UpstreamTypeEvm, Endpoint: reject2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+				{Id: "c-serves", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
 			}
-			return "0x0", nil
-		})
-		reject2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				reject2Calls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
-			}
-			return "0x0", nil
-		})
-		okSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				okCalls.Add(1)
-				return "0x1234", nil
-			}
-			return "0x0", nil
-		})
+			netFailsafe := []*common.FailsafeConfig{{
+				MatchMethod: "eth_call",
+				Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+				Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+			}}
 
-		upCfgs := []*common.UpstreamConfig{
-			{Id: "a-no-pending-1", Type: common.UpstreamTypeEvm, Endpoint: reject1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
-			{Id: "b-no-pending-2", Type: common.UpstreamTypeEvm, Endpoint: reject2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
-			{Id: "c-supports-pending", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
-		}
-		netFailsafe := []*common.FailsafeConfig{{
-			MatchMethod: "eth_call",
-			Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
-			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
-		}}
+			network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"` + tc.tag + `"]}`))
+			req.SetNetwork(network)
 
-		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
-		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"pending"]}`))
-		req.SetNetwork(network)
-
-		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err)
-		defer resp.Release()
-		jrr, err := resp.JsonRpcResponse()
-		require.NoError(t, err)
-		assert.Equal(t, `"0x1234"`, jrr.GetResultString())
-		assert.Equal(t, int64(1), reject1Calls.Load())
-		assert.Equal(t, int64(1), reject2Calls.Load())
-		assert.Equal(t, int64(1), okCalls.Load())
-	})
+			resp, err := network.Forward(ctx, req)
+			require.NoError(t, err)
+			defer resp.Release()
+			jrr, err := resp.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Equal(t, `"0x1234"`, jrr.GetResultString())
+			assert.Equal(t, int64(1), reject1Calls.Load())
+			assert.Equal(t, int64(1), reject2Calls.Load())
+			assert.Equal(t, int64(1), okCalls.Load())
+		})
+	}
 
 	t.Run("single upstream stops immediately without retrying itself or firing hedges", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
