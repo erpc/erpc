@@ -2387,6 +2387,19 @@ func TranslateToJsonRpcException(err error) error {
 			nil,
 		)
 	}
+	if HasErrorCode(err, ErrCodeProjectMethodIgnored) {
+		reason := "method not supported"
+		if se, ok := err.(StandardError); ok {
+			reason = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorUnsupportedException,
+			reason,
+			err,
+			nil,
+		)
+	}
 	if HasErrorCode(err, ErrCodeUpstreamMethodIgnored) {
 		var reason string
 		if se, ok := err.(StandardError); ok {
