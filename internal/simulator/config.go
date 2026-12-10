@@ -274,11 +274,15 @@ func RewriteEndpoints(cfg *common.Config, hubAddr string) []UpstreamIdentity {
 			if u.Type == "" {
 				u.Type = common.UpstreamTypeEvm
 			}
-			idents = append(idents, UpstreamIdentity{
+			id := UpstreamIdentity{
 				ID:     u.Id,
 				Vendor: u.VendorName,
 				Tags:   append([]string(nil), u.Tags...),
-			})
+			}
+			if u.Evm != nil {
+				id.ChainID = u.Evm.ChainId
+			}
+			idents = append(idents, id)
 		}
 	}
 	return idents
@@ -287,9 +291,10 @@ func RewriteEndpoints(cfg *common.Config, hubAddr string) []UpstreamIdentity {
 // UpstreamIdentity is the lookup key the orchestrator uses to materialize
 // (or refresh) a synthetic-knob entry for each upstream defined in YAML.
 type UpstreamIdentity struct {
-	ID     string
-	Vendor string
-	Tags   []string
+	ID      string
+	Vendor  string
+	Tags    []string
+	ChainID int64
 }
 
 // EndpointFor returns the loopback URL an upstream knob set advertises

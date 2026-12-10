@@ -15,6 +15,7 @@ func defaultKnobsFor(id UpstreamIdentity) UpstreamKnobs {
 		ID:               id.ID,
 		Vendor:           id.Vendor,
 		Tags:             append([]string(nil), id.Tags...),
+		ChainID:          id.ChainID,
 		BaseLatencyMs:    50,
 		JitterMs:         20,
 		ErrorRate:        0.01,

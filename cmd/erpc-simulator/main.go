@@ -45,6 +45,7 @@ package main
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -53,6 +54,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -106,6 +108,13 @@ func main() {
 	// are still rewritten to the synthetic loopback hub; the file only
 	// shapes topology (upstream ids/vendors/tags, network, failsafe).
 	seedFile := flag.String("seed-file", "", "path to a seed config YAML (overrides -preset)")
+	// `-chaos` runs a chaos suite headless (no UI): each scenario boots
+	// each target's config narrowed to one network, plays its phases, and
+	// writes <out>/<scenario>-<target>.{md,json,jsonl}. Exit code 1 means
+	// a phase broke one of its expectations.
+	chaosFile := flag.String("chaos", "", "path to a chaos suite YAML; runs headless and exits")
+	chaosOnly := flag.String("chaos-only", "", "run only the scenarios whose name matches this wildcard")
+	chaosOut := flag.String("chaos-out", ".", "directory for the chaos report files")
 	flag.Parse()
 
 	level, err := zerolog.ParseLevel(*logLevel)
@@ -121,6 +130,12 @@ func main() {
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *chaosFile != "" {
+		code := runChaos(rootCtx, logger, *chaosFile, *chaosOnly, *chaosOut)
+		stop()
+		os.Exit(code)
+	}
 
 	var dumper *simulator.Dumper
 	if *dumpFile != "" {
@@ -224,3 +239,52 @@ func noCacheHTML(h http.Handler) http.Handler {
 // eRPC YAML the editor opens with. The orchestrator parses it, rewrites
 // endpoints to the loopback hub, and synthesizes per-upstream knobs
 // with reasonable defaults the operator can re-tune live.)
+
+// runChaos plays every scenario of a chaos suite (or those whose name
+// matches only) against each target, and writes
+// <out>/<scenario>-<target>.{md,json,jsonl}; returns the exit code.
+func runChaos(ctx context.Context, logger zerolog.Logger, path, only, outDir string) int {
+	suite, err := simulator.LoadSuite(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "erpc-simulator:", err)
+		return 2
+	}
+	code, ran := 0, 0
+	for si := range suite.Scenarios {
+		sc := &suite.Scenarios[si]
+		if only != "" {
+			if ok, err := common.WildcardMatch(only, sc.Name); err != nil || !ok {
+				continue
+			}
+		}
+		for ti := range suite.Targets {
+			t := &suite.Targets[ti]
+			base := filepath.Join(outDir, sc.Name+"-"+t.Name)
+			rep, err := suite.RunScenario(ctx, logger, sc, t, base+".jsonl")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "erpc-simulator: %s on %s: %v\n", sc.Name, t.Name, err)
+				return 2
+			}
+			md := rep.Markdown()
+			js, _ := json.MarshalIndent(rep, "", "  ")
+			if err := os.WriteFile(base+".md", []byte(md), 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, "erpc-simulator:", err)
+				return 2
+			}
+			if err := os.WriteFile(base+".json", js, 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, "erpc-simulator:", err)
+				return 2
+			}
+			fmt.Print(md)
+			ran++
+			if rep.Failed() > 0 {
+				code = 1
+			}
+		}
+	}
+	if ran == 0 {
+		fmt.Fprintf(os.Stderr, "erpc-simulator: no scenario in %s matches %q\n", path, only)
+		return 2
+	}
+	return code
+}
