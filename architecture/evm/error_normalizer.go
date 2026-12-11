@@ -498,6 +498,34 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			}
 			return execErr
 		}
+		// The same halts in go-ethereum's wording (core/vm/errors.go). As
+		// server-side exceptions each was asked of every upstream again on
+		// each retry.
+		if strings.Contains(msg, "invalid jump destination") ||
+			strings.Contains(msg, "stack underflow") ||
+			strings.Contains(msg, "stack limit reached") ||
+			strings.Contains(msg, "invalid opcode") ||
+			strings.Contains(msg, "write protection") ||
+			strings.Contains(msg, "return data out of bounds") ||
+			strings.Contains(msg, "max call depth exceeded") {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorEvmReverted,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if nr != nil && nr.Request() != nil {
+				if m, _ := nr.Request().Method(); strings.ToLower(m) == "eth_sendrawtransaction" {
+					if re, ok := execErr.(common.RetryableError); ok {
+						return re.WithRetryableTowardNetwork(true)
+					}
+				}
+			}
+			return execErr
+		}
 
 		//----------------------------------------------------------------
 		// "Duplicate transaction / nonce" errors for eth_sendRawTransaction idempotency
@@ -715,7 +743,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "out of gas") ||
 			strings.Contains(msg, "gas too low") ||
 			strings.Contains(msg, "gas required exceeds allowance") ||
-			strings.Contains(msg, "IntrinsicGas") {
+			strings.Contains(msg, "IntrinsicGas") ||
+			// go-ethereum's --rpc.txfeecap: "tx fee (X ether) exceeds the
+			// configured cap (Y ether)". Node configuration, so another
+			// upstream may accept the broadcast; as a server-side exception
+			// one send asked every upstream again on each retry (24 calls).
+			strings.Contains(msg, "exceeds the configured cap") {
 
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
@@ -790,7 +823,14 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// caller saw ErrUpstreamsExhausted instead of the node's reason.
 		//----------------------------------------------------------------
 
-		if strings.Contains(ml, "gas exceeds provider limit") {
+		// revm reports the same class as "…OutOfGas(N)" (BasicOutOfGas,
+		// MemoryOutOfGas, …), e.g. "Failed to call:
+		// InvalidTransaction(BasicOutOfGas(30000000))": the call ran out at
+		// the node's gas budget N, which vendors set differently (30M and 50M
+		// seen on one chain). As a server-side exception one such eth_call or
+		// eth_estimateGas asked every upstream again on each retry: 12-15
+		// calls, 3.6 s.
+		if strings.Contains(ml, "gas exceeds provider limit") || strings.Contains(msg, "OutOfGas(") {
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -1059,22 +1099,18 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 
 		//----------------------------------------------------------------
 		// Fallback -> we consider it a server-side problem (failover / retry).
-		// A JSON-RPC error object the upstream answered with below HTTP 500 is
-		// its answer to this request: asking it again repeats it (one tx fee
-		// cap took 24 calls), so only other upstreams are asked. A 5xx, or a
-		// body eRPC could not parse, may differ on the next try.
 		//----------------------------------------------------------------
-		cause := common.NewErrJsonRpcExceptionInternal(
-			int(code),
-			code,
-			err.Message,
+		return common.NewErrEndpointServerSideException(
+			common.NewErrJsonRpcExceptionInternal(
+				int(code),
+				code,
+				err.Message,
+				nil,
+				details,
+			),
 			nil,
-			details,
+			r.StatusCode,
 		)
-		if jr != nil && jr.Error != nil && r.StatusCode < 500 && code != common.JsonRpcErrorParseException {
-			cause.WithRetryableTowardUpstream(false)
-		}
-		return common.NewErrEndpointServerSideException(cause, nil, r.StatusCode)
 	}
 
 	// -----------------------------------------------------------------------

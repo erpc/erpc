@@ -37,7 +37,7 @@ type Faults struct {
 	BareHeaders     bool          // blocks and newHeads pushes lack stateRoot (Bare): no header format encodes them
 	NullReceipts    bool          // eth_getBlockReceipts answers null
 	ReceiptsDown    bool          // eth_getBlockReceipts answers -32603
-	TxReceiptsDown  bool          // eth_getTransactionReceipt and eth_getTransactionByHash fail with HTTP 503
+	TxReceiptsDown  bool          // eth_getTransactionReceipt and eth_getTransactionByHash answer -32603
 	ReceiptsLead    time.Duration // eth_getTransactionReceipt answers a canonical block's receipts this long before the vendor serves the block, as a flashblocks node answers preconfirmed receipts; blocks, head and pushes do not move
 	LogsDown        bool          // eth_getLogs answers -32603
 	CapLogs         bool          // eth_getLogs one log short where the bloom and logIndexes hide it (lastLogCovered)
@@ -601,10 +601,6 @@ func (v *Vendor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &req)
 		reqs = []map[string]interface{}{req}
 	}
-	if f.TxReceiptsDown && v.refusesTxLookups(reqs) {
-		http.Error(w, "transaction index unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	if f.PrunedForbidden && v.prunedAny(reqs) {
 		v.prunedRefused.Add(1)
 		w.Header().Set("Content-Type", "text/html")
@@ -642,27 +638,6 @@ func (v *Vendor) prunedAny(reqs []map[string]interface{}) bool {
 		}
 	}
 	return false
-}
-
-// refusesTxLookups reports whether reqs ask a transaction lookup, which the
-// TxReceiptsDown fault fails as a whole HTTP 503; it counts each refused call.
-func (v *Vendor) refusesTxLookups(reqs []map[string]interface{}) bool {
-	asks := false
-	for _, req := range reqs {
-		method, _ := req["method"].(string)
-		asks = asks || method == "eth_getTransactionReceipt" || method == "eth_getTransactionByHash"
-	}
-	if !asks {
-		return false
-	}
-	v.chain.mu.Lock()
-	defer v.chain.mu.Unlock()
-	for _, req := range reqs {
-		method, _ := req["method"].(string)
-		v.calls.Add(1)
-		v.methodCalls[method]++
-	}
-	return true
 }
 
 // prunedLocked reports whether a call asks for a block more than
@@ -1048,6 +1023,9 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		}
 		return rs, nil
 	case "eth_getTransactionReceipt", "eth_getTransactionByHash":
+		if f.TxReceiptsDown {
+			return nil, &rpcError{Code: -32603, Message: "transaction unavailable"}
+		}
 		hs, _ := firstString(params)
 		h, ok := parseHash(hs)
 		if !ok {
