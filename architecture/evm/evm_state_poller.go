@@ -192,6 +192,7 @@ type EvmStatePoller struct {
 	sharedHeadHeader SourceHeader
 	sharedHeadAt     time.Time
 	sharedHeadRecvAt time.Time
+	sharedHeadBy     string // publisher of the last shared head
 	sharedHeadRun    int
 
 	stateMu sync.RWMutex

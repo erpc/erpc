@@ -14,10 +14,12 @@ const (
 	headMeshMaxClockDriftAge = 15 * time.Minute
 	headMeshMaxOpTimeout     = 500 * time.Millisecond
 	headMeshMaxLeaseTtl      = 10 * time.Minute
-	// headMeshTrustRun is how many shared heads in a row must come on time
-	// (headMeshBudget) before a follower skips its own fetch. Until then,
-	// and after any late head, it polls the upstream itself: a stuck or
-	// flapping leader costs fetches, never freshness.
+	// headMeshTrustRun is how many shared heads in a row one pod must
+	// publish on time (headMeshBudget) before a follower skips its own
+	// fetch. Until then, after any late head and after a head from another
+	// pod, it polls the upstream itself: a stuck or flapping leader, or a
+	// burst of fallback fetches from many pods, costs fetches, never
+	// freshness.
 	headMeshTrustRun = 3
 )
 
@@ -92,8 +94,9 @@ func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
 }
 
 // headMeshFollows returns the last shared head's send time, and whether
-// this pod follows the regional leader at now: its heads came on time
-// headMeshTrustRun times in a row, and the last is younger than maxAge.
+// this pod follows the regional leader at now: one pod published
+// headMeshTrustRun heads on time in a row, and the last is younger than
+// maxAge.
 func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
 	e.headMeshMu.RLock()
 	at, run := e.sharedHeadAt, e.sharedHeadRun
@@ -149,7 +152,9 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		e.headMeshMu.Unlock()
 		return
 	}
-	if sentAt.Sub(e.sharedHeadAt) < budget {
+	// Only one pod's on-time heads build trust: an unnamed publisher, or
+	// heads from several pods in a burst, prove no leader.
+	if st.UpdatedBy != "" && st.UpdatedBy == e.sharedHeadBy && sentAt.Sub(e.sharedHeadAt) < budget {
 		e.sharedHeadRun++
 	} else {
 		e.sharedHeadRun = 1
@@ -157,6 +162,7 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 	e.sharedHeadHeader = sh
 	e.sharedHeadAt = sentAt
 	e.sharedHeadRecvAt = recvAt
+	e.sharedHeadBy = st.UpdatedBy
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("received")

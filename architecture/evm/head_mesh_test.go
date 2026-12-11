@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -196,8 +197,9 @@ func (followerAt) LatestAskAt() time.Time { return time.Time{} }
 
 // A follower leaves an upstream's block clock turns to the regional leader,
 // and skips a fetch for the leader's shared head, only after the leader's
-// heads came on time 3 in a row, and only while they keep coming. An
-// unproven, stuck or flapping leader leaves the follower fetching itself.
+// heads came on time 3 in a row, and only while they keep coming. A burst
+// of heads from several pods, or an unproven, stuck or flapping leader,
+// leaves the follower fetching itself.
 func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	ctx := t.Context()
 	hub := data.NewInMemoryHeadMeshHub()
@@ -253,6 +255,21 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 			assert.Equal(t, before, followerUp.latestCalls.Load(), why)
 		}
 	}
+
+	// 3 pods fall back at once and each publishes its own fetch: 3 heads a
+	// few ms apart, from 3 publishers, prove no leader.
+	for i := 1; i <= 3; i++ {
+		up := newMeshFakeUpstream("trust-up", "https://trust.example/rpc", 6000)
+		p, _ := newHeadMeshTestPoller(t, hub, fmt.Sprintf("pod-burst-%d", i), up, hmCfg)
+		require.NoError(t, p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
+	}
+	require.Eventually(t, func() bool {
+		pFollower.headMeshMu.RLock()
+		defer pFollower.headMeshMu.RUnlock()
+		return strings.HasPrefix(pFollower.sharedHeadBy, "pod-burst-")
+	}, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // the burst's last publish lands
+	turnDue(true, "a burst from several pods proves no leader: the follower takes its turn")
 
 	lead()
 	time.Sleep(100 * time.Millisecond)
