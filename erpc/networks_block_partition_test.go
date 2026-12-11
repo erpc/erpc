@@ -14,6 +14,7 @@ import (
 
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
@@ -257,12 +258,12 @@ func (e *pollAgeEnv) headOf(id string) int64 {
 
 func (e *pollAgeEnv) polled(id string) int64 { return e.ups[id].EvmStatePoller().LatestBlock() }
 
-// A polled head ages by up to a poll interval (10s here, on a 2s chain); the
-// tracker credits that age (HeadCredit) and tip reads order by it. Each row is
-// one way an upstream can be wrong, and asserts that the credit never puts it
-// where a fresh head would be. "reader" and "late" come last in routing
-// order: they move the network head, and vote on eth_getBlockByNumber's
-// head only because they serve it (spec §6.2).
+// A polled head ages by up to a poll interval plus its jitter grace (10s + 2s
+// here, on a 2s chain); the tracker credits that age (HeadCredit) and tip
+// reads order by it. Each row is one way an upstream can be wrong, and asserts
+// that the credit never puts it where a fresh head would be. "reader" and
+// "late" come last in routing order: they move the network head, and vote on
+// eth_getBlockByNumber's head only because they serve it (spec §6.2).
 func TestNetwork_TipGetBlockOrdersByPollAgeCreditedHead(t *testing.T) {
 	trio := func() []servedTipFixture {
 		return []servedTipFixture{
@@ -271,6 +272,9 @@ func TestNetwork_TipGetBlockOrdersByPollAgeCreditedHead(t *testing.T) {
 			{id: "reader", latestBlock: 1000},
 		}
 	}
+	// Blocks credited after the last report: newPollAgeEnv's 10s poll period
+	// plus health.HeadReportGrace, on its 2s chain.
+	creditBlocks := int64((10*time.Second + health.HeadReportGrace(10*time.Second)) / (2 * time.Second))
 
 	t.Run("poller stops at tip after serving", func(t *testing.T) {
 		e := newPollAgeEnv(t, trio(), "fast", "slow", "reader")
@@ -280,7 +284,7 @@ func TestNetwork_TipGetBlockOrdersByPollAgeCreditedHead(t *testing.T) {
 		require.Equal(t, s, e.polled("fast"))
 		assert.Equal(t, "fast", e.first(e.head), "6s after its poll, a head 3 behind only aged: it keeps its place")
 		e.step(7)
-		assert.InDelta(t, s+5, e.headOf("fast"), 1, "the credit froze one poll period after the last report")
+		assert.InDelta(t, s+creditBlocks, e.headOf("fast"), 1, "the credit froze one poll period plus grace after the last report")
 		assert.Equal(t, "slow", e.first(e.head), "silent past its poll period while the chain moved: demoted")
 	})
 
@@ -385,7 +389,7 @@ func TestNetwork_TipGetBlockOrdersByPollAgeCreditedHead(t *testing.T) {
 		}
 		e.movers = []string{"slow", "reader"}
 		e.step(10)
-		assert.InDelta(t, s+5, e.headOf("fast"), 1, "the credit froze one poll period after the last report")
+		assert.InDelta(t, s+creditBlocks, e.headOf("fast"), 1, "the credit froze one poll period plus grace after the last report")
 		assert.Equal(t, "slow", e.first(e.head), "demoted as if it had served")
 	})
 
