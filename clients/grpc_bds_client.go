@@ -453,6 +453,7 @@ var bdsHandlers = map[string]func(*GenericGrpcBdsClient, context.Context, *bdsCo
 	"getTransaction":            (*GenericGrpcBdsClient).handleSvmGetTransaction,
 	"getBlockTime":              (*GenericGrpcBdsClient).handleSvmGetBlockTime,
 	"getBlocksWithLimit":        (*GenericGrpcBdsClient).handleSvmGetBlocksWithLimit,
+	"getSignaturesForAddress":   (*GenericGrpcBdsClient).handleSvmGetSignaturesForAddress,
 }
 
 // GrpcBdsServes reports whether a BDS server serves method: a request
@@ -1386,6 +1387,12 @@ func svmMapError(err error) error {
 		// proper JSON-RPC error, so fall through instead of inventing one.
 		return common.NewErrEndpointUnsupported(
 			fmt.Errorf("request not servable by BDS: %s", st.Message()),
+		)
+	case codes.ResourceExhausted:
+		// Reader cold-read pool saturated: treat as cache miss and fall through
+		// to a live upstream rather than surfacing a connector error.
+		return common.NewErrEndpointUnsupported(
+			fmt.Errorf("BDS reader saturated: %s", st.Message()),
 		)
 	default:
 		return fmt.Errorf("gRPC call failed: %w", err)
