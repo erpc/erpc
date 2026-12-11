@@ -24,15 +24,17 @@ import (
 // request no shadow takes costs neither; nil when none does.
 func (p *PreparedProject) shadowTargets(network *Network, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
 	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
-	// EVM eth_sendTransaction and stateful filter creation), transaction
-	// broadcasts (EVM eth_sendRawTransaction and Solana sendTransaction /
-	// sendRawTransaction), and network-configured stateful methods (e.g.
-	// eth_uninstallFilter, eth_getFilterChanges) must never be replayed to
-	// shadow upstreams — even on a primary timeout after dispatch — because
-	// replaying them can broadcast twice or mutate an unrelated backend filter.
-	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) || common.IsTxBroadcastMethod(method) {
+	// EVM eth_sendTransaction and stateful filter creation) and network-configured
+	// stateful methods (e.g. eth_uninstallFilter, eth_getFilterChanges) must never
+	// be replayed to shadow upstreams — even on a primary timeout after dispatch —
+	// because replaying them can broadcast twice or mutate an unrelated backend
+	// filter. A signed transaction broadcast (EVM eth_sendRawTransaction, Solana
+	// sendTransaction / sendRawTransaction) is the same transaction wherever it
+	// lands, so it reaches only the shadows that ask for it (shadow.txBroadcasts).
+	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
 		return nil
 	}
+	txBroadcast := common.IsTxBroadcastMethod(method)
 	for _, sm := range common.DefaultStatefulMethodNames {
 		if strings.EqualFold(method, sm) {
 			return nil
@@ -45,6 +47,9 @@ func (p *PreparedProject) shadowTargets(network *Network, method string, shadowU
 	}
 	var targets []*upstream.Upstream
 	for _, ups := range shadowUpstreams {
+		if txBroadcast && !ups.Config().Shadow.TxBroadcasts {
+			continue
+		}
 		allowed, err := ups.ShouldHandleMethod(method)
 		if err != nil {
 			p.Logger.Error().Err(err).Msg("failed to check if method is allowed for shadow upstream")
