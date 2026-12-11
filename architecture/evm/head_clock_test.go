@@ -877,7 +877,8 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		probe := c.planProbe(cands, now.Add(bt), bt, 0)
 		assert.Equal(t, "cheap-a", probe.id)
 		assert.Equal(t, now.Add(bt-150*time.Millisecond), probe.at)
-		assert.Equal(t, "cheap-a", c.aheadVoter(cands, now, bt))
+		ahead, _ := c.aheadVoter(cands, now, bt)
+		assert.Equal(t, "cheap-a", ahead)
 
 		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
 		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{order[0].id, order[1].id, order[2].id})
@@ -890,7 +891,8 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		picked, ok = c.pick(cands, bt)
 		require.True(t, ok)
 		assert.Equal(t, "cheap-b", picked.id)
-		assert.Equal(t, "cheap-b", c.aheadVoter(cands, now, bt))
+		ahead, _ = c.aheadVoter(cands, now, bt)
+		assert.Equal(t, "cheap-b", ahead)
 
 		// When both cheap voters are busy, failover reaches expensive-fast.
 		c.voter("cheap-b").out = &clockFire{id: "cheap-b"}

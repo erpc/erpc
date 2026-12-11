@@ -940,7 +940,8 @@ func (c *headClock) planProbe(cands []clockCandidate, sk time.Time, bt, pace tim
 		}
 		return at
 	}
-	if cand, ok := c.pickForProbe(c.budget(cands, sk, bt, c.busyForPlan), bt, pace, c.busyForPlan); ok {
+	pool, _ := c.budget(cands, sk, bt, c.busyForPlan)
+	if cand, ok := c.pickForProbe(pool, bt, pace, c.busyForPlan); ok {
 		return clockRung{
 			id:      cand.id,
 			at:      clamp(sk.Add(-c.rttOf(cand.id))),
@@ -1059,38 +1060,53 @@ func (c *headClock) lastFetch(cand clockCandidate) time.Time {
 // if any, is within 2 blocks of the lowest. A voter polled once a block or
 // more often always has budget. A fetch the clock
 // may send to any voter (a probe, a tail rung, the shared early fetch)
-// goes to one of them. With none of them free, it waits (nil) while a
-// clock fetch to a voter within those 2 blocks is out and not due for its
-// hedge: that answer is the block's sight, at no new fetch. Else it goes
-// to any of cands as before, so the view trails the first sight by about
-// 2 blocks at most. The interval is what the operator pays for a voter's
-// head: with a fresh cutoff of bt/4 and no budget, a vendor polled every
-// 10 s on a 0.1 s chain took a probe about once a second while free nodes
-// 1.5 blocks behind the first sight went unasked.
-func (c *headClock) budget(cands []clockCandidate, at time.Time, bt time.Duration, busy func(string) bool) []clockCandidate {
+// goes to one of them. With none of them free, it waits until a clock
+// fetch out to a voter within those 2 blocks should have answered, or at
+// the latest until that fetch's hedge (until): that answer is the block's
+// sight, at no new fetch. Else it goes to any of cands as before, so the
+// view trails the first sight by about 2 blocks at most. The interval is
+// what the operator pays for a voter's head: with a fresh cutoff of bt/4
+// and no budget, a vendor polled every 10 s on a 0.1 s chain took a probe
+// about once a second while free nodes 1.5 blocks behind the first sight
+// went unasked.
+func (c *headClock) budget(cands []clockCandidate, at time.Time, bt time.Duration, busy func(string) bool) (pool []clockCandidate, until time.Time) {
 	best := c.bestHeldWait(cands)
 	near := func(id string) bool {
 		w, measured := c.heldWaitOf(id)
 		return best < 0 || !measured || w <= best+2*bt
 	}
-	var out []clockCandidate
 	usable := false
 	for _, cand := range cands {
 		if cand.interval > 0 && c.lastFetch(cand).Add(cand.interval).After(at.Add(bt)) || !near(cand.id) {
 			continue
 		}
-		out = append(out, cand)
+		pool = append(pool, cand)
 		usable = usable || !busy(cand.id)
 	}
 	if usable {
-		return out
+		return pool, time.Time{}
 	}
 	for _, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && v.out != nil && at.Before(v.out.sent.Add(c.hedgeAfter(cand.id, bt))) && near(cand.id) {
-			return nil
+		v := c.ups[cand.id]
+		if v == nil || v.out == nil || !near(cand.id) {
+			continue
+		}
+		hedge := v.out.sent.Add(c.hedgeAfter(cand.id, bt))
+		if !at.Before(hedge) {
+			continue
+		}
+		due := v.out.sent.Add(c.rttOf(cand.id))
+		if !due.After(at) {
+			due = hedge
+		}
+		if until.IsZero() || due.Before(until) {
+			until = due
 		}
 	}
-	return cands
+	if !until.IsZero() {
+		return nil, until
+	}
+	return cands, time.Time{}
 }
 
 // clockDemand reports whether the clock runs, and the fastest pace its
@@ -1609,12 +1625,14 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 		return
 	}
 	r := clockRung{kind: "retry", at: now}
-	// A wait for a fetch out (budget) still lays the tail: fireRung sends
-	// it only to a voter with budget, or once that fetch is past its hedge.
-	pool := c.budget(cands, now, bt, c.busy)
+	// While budget waits for a fetch out, the tail still takes its place in
+	// freshness-then-selection order: fireRung holds it until then, and no
+	// voter's poll is told of a turn the clock may not send it.
+	pool, until := c.budget(cands, now, bt, c.busy)
 	if len(pool) == 0 {
 		pool = cands
 	}
+	told := until.IsZero()
 	if order := c.byFreshness(pool, best, bt); !(c.pushFed() && c.pushCached) && (c.ladder || c.tails < c.k) && len(order) > 0 {
 		cand := order[c.tails%len(order)]
 		c.tails++
@@ -1625,7 +1643,9 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 			case c.arrival && c.ladder && c.tails <= max(1, int(math.Ceil(turnsPerBlock(cands, bt)-1e-9))) &&
 				c.lastDone.Add(c.delta).Sub(c.slotAt) < bt/4:
 				r.at = c.lastDone.Add(c.delta)
-				cand.poller.ClockTurn(r.at)
+				if told {
+					cand.poller.ClockTurn(r.at)
+				}
 			case c.ladder && c.tails > 1:
 				per := time.Duration(float64(bt) / max(1, turnsPerBlock(cands, bt)))
 				if paid := c.sk.Add(time.Duration(c.tails-1) * per); paid.After(r.at) && !c.arrival {
@@ -1634,7 +1654,9 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 				if paced := c.lastFire.Add(per); paced.After(r.at) {
 					r.at = paced
 				}
-				cand.poller.ClockTurn(r.at)
+				if told {
+					cand.poller.ClockTurn(r.at)
+				}
 			}
 		}
 	} else {
@@ -1659,23 +1681,30 @@ func (c *headClock) tailGap(cands []clockCandidate, cand clockCandidate, bt time
 // clock fetch in flight is skipped: that fetch is its turn. Any other
 // fire goes to a voter whose budget leaves it a fetch now (budget): its
 // own while it still does, else the first free one in
-// freshness-then-selection order. A shared early fetch goes to that same
-// first free voter, and not at all once a proof of the target came: its
-// held fetch or proof probe is the target's one fetch.
+// freshness-then-selection order; while budget waits for a fetch out, r
+// waits too, at the time budget names. A shared early fetch goes to that
+// same first free voter, and not at all once a proof of the target came:
+// its held fetch or proof probe is the target's one fetch.
 func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Time, bt time.Duration) {
 	c := &t.clock
+	pool := cands
+	if !r.turn {
+		var until time.Time
+		if pool, until = c.budget(cands, now, bt, c.busy); !until.IsZero() {
+			r.at = until
+			c.rungs = append(c.rungs, r)
+			slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
+			return
+		}
+	}
 	var f *clockFire
 	if r.kind == "ahead" {
-		if id := c.aheadVoter(cands, now, bt); id != "" && !c.provedTarget() {
-			f = t.fireAhead(id, now)
+		if cand, ok := c.pick(pool, bt); ok && !c.provedTarget() {
+			f = t.fireAhead(cand.id, now)
 		}
 	} else {
 		id := r.id
 		cadence := max(bt, r.cadence)
-		pool := cands
-		if !r.turn {
-			pool = c.budget(cands, now, bt, c.busy)
-		}
 		needReplace := id == "" || c.busy(id) || !slices.ContainsFunc(pool, func(cand clockCandidate) bool { return cand.id == id })
 		if !needReplace && !r.turn && !r.aim.IsZero() && !c.probeVoterEligible(id, pool, bt, cadence) {
 			needReplace = true
@@ -2317,9 +2346,9 @@ func (t *ChainTracker) aheadProbe(cands []clockCandidate, now time.Time, bt time
 	if len(c.rungs) > 0 && !c.rungs[0].at.After(now.Add(bt/4)) {
 		return time.Time{}
 	}
-	id := c.aheadVoter(cands, now, bt)
+	id, until := c.aheadVoter(cands, now, bt)
 	if id == "" {
-		return time.Time{}
+		return until
 	}
 	f := t.fireAhead(id, now)
 	if f == nil {
@@ -2346,12 +2375,14 @@ func (t *ChainTracker) readAheadStale(now time.Time) bool {
 }
 
 // aheadVoter is the first free voter of cands whose budget leaves it a
-// fetch at now (budget), in freshness-then-selection order, "" with none.
-func (c *headClock) aheadVoter(cands []clockCandidate, now time.Time, bt time.Duration) string {
-	if cand, ok := c.pick(c.budget(cands, now, bt, c.busy), bt); ok {
-		return cand.id
+// fetch at now (budget), in freshness-then-selection order; "" with none,
+// with the time to look again while budget waits for a fetch out.
+func (c *headClock) aheadVoter(cands []clockCandidate, now time.Time, bt time.Duration) (string, time.Time) {
+	pool, until := c.budget(cands, now, bt, c.busy)
+	if cand, ok := c.pick(pool, bt); ok {
+		return cand.id, time.Time{}
 	}
-	return ""
+	return "", until
 }
 
 // provedTarget reports whether a proof of the target came (Proven,
