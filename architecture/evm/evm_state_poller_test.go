@@ -419,9 +419,13 @@ func TestEvmStatePoller_NextPollDelay(t *testing.T) {
 		}
 	})
 
-	t.Run("elapsed past interval clamps to cadence floor", func(t *testing.T) {
-		ans := common.HeadAnswer{Outcome: common.AskFetched, At: now.Add(-15 * time.Second)}
-		assert.Equal(t, 50*time.Millisecond, poller.nextPollDelay(interval, ans, false, now))
+	t.Run("hung, slow or failed fetch waits a full interval", func(t *testing.T) {
+		hung := common.HeadAnswer{Outcome: common.AskInflight, At: now.Add(-15 * time.Second)}
+		assert.Equal(t, interval, poller.nextPollDelay(interval, hung, false, now))
+		slow := common.HeadAnswer{Outcome: common.AskFetched, At: now.Add(-15 * time.Second)}
+		assert.Equal(t, interval, poller.nextPollDelay(interval, slow, false, now))
+		failed := common.HeadAnswer{Outcome: common.AskFetched, At: now.Add(-300 * time.Millisecond), Err: errors.New("boom")}
+		assert.Equal(t, interval, poller.nextPollDelay(interval, failed, false, now))
 	})
 
 	t.Run("shared fresh on-time leader targets leader plus follower offset", func(t *testing.T) {

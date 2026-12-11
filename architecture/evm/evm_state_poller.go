@@ -434,6 +434,12 @@ func (e *EvmStatePoller) nextPollDelay(interval time.Duration, ans common.HeadAn
 	minDelay := min(interval, max(e.pollCadence(), 10*time.Millisecond))
 	switch ans.Outcome {
 	case common.AskFetched, common.AskInflight:
+		// A failed fetch, or one sent an interval ago or more (hung or slow),
+		// waits a full interval: re-polling at the cadence floor would rejoin
+		// the same hung fetch and run the other probes every pass.
+		if ans.Err != nil || age >= interval {
+			return delay
+		}
 		return max(minDelay, delay-age)
 	case common.AskSharedFresh:
 		fb := e.headMeshFallbackAfter()
