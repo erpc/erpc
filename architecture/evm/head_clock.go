@@ -1056,28 +1056,29 @@ func (c *headClock) lastFetch(cand clockCandidate) time.Time {
 // budget narrows cands to the voters whose statePollerInterval leaves
 // them a fetch at at: their last local fetch, the clock's included, went
 // that interval less a block or more before at (as a turn lands up to a
-// block after it is due), or they set none, and their measured held wait,
-// if any, is within 2 blocks of the lowest. A voter polled once a block or
+// block after it is due), or they set none, and whose measured held wait,
+// if any, is within a block of the lowest. A voter polled once a block or
 // more often always has budget. A fetch the clock may send to any voter
 // (a probe, a tail rung, the shared early fetch) goes to one of them
 // while one is free and one keeps the lane's cadence (its round trip is
-// under a block, overCadence). Else it waits until a clock fetch out to a
-// voter within those 2 blocks that keeps the cadence should have
-// answered, or at the latest until that fetch's hedge (until): that
-// answer is the block's sight, at no new fetch. Else it goes to any of
-// cands as before, so the view trails the first sight by about 2 blocks
-// at most. Voters slower than a block alone cannot hold that bound: one
-// fetch a round trip let a 160 ms voter on a 100 ms lane trail by up to
-// 3.2 blocks. The interval is
-// what the operator pays for a voter's head: with a fresh cutoff of bt/4
-// and no budget, a vendor polled every 10 s on a 0.1 s chain took a probe
-// about once a second while free nodes 1.5 blocks behind the first sight
-// went unasked.
+// under a block, overCadence). Else it waits until a clock fetch out to
+// such a voter that keeps the cadence should have answered, or at the
+// latest until that fetch's hedge (until): that answer is the block's
+// sight, at no new fetch. Else it goes to any of cands as before. A held
+// wait at most a block over the lowest and a round trip under a block
+// keep the view within about 2 blocks of the first sight. With 2 blocks
+// of held wait allowed, a free Arbitrum node 2.1 blocks behind took
+// fetches and 11% of reads trailed main by 3 blocks or more; a 160 ms
+// voter alone on a 100 ms lane, one fetch a round trip, trailed by up to
+// 3.2 blocks. The interval is what the operator pays for a voter's head:
+// with a fresh cutoff of bt/4 and no budget, an Arbitrum vendor polled
+// every 10 s took 0.22 probes and retries a second while a free node
+// polled every 100 ms trailed it by 0.3 blocks.
 func (c *headClock) budget(cands []clockCandidate, at time.Time, bt time.Duration, busy func(string) bool) (pool []clockCandidate, until time.Time) {
 	best := c.bestHeldWait(cands)
 	near := func(id string) bool {
 		w, measured := c.heldWaitOf(id)
-		return best < 0 || !measured || w <= best+2*bt
+		return best < 0 || !measured || w <= best+bt
 	}
 	usable, keeps := false, false
 	for _, cand := range cands {
