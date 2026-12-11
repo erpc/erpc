@@ -247,7 +247,7 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].shadow.enabled` | bool | `false` | Registers into `networkShadowUpstreams`; never serves real traffic; receives async mirrored traffic post-response. |
 | `upstreams[*].shadow.sampleRate` | `*float64` | nil → effective `1.0` | Probability a real response triggers a mirror to this upstream. |
 | `upstreams[*].shadow.ignoreFields` | `map[string][]string` | nil | Per-method response fields ignored during shadow comparison. |
-| `upstreams[*].shadow.txBroadcasts` | bool | `false` | Also mirrors transaction broadcasts (`eth_sendRawTransaction`, Solana `sendTransaction`) to this shadow, after the primary answered; the shadow's answer never reaches the client. For a send-only destination such as a block builder. |
+| `upstreams[*].shadow.txBroadcasts` | bool | `false` | Also mirrors transaction broadcasts (`eth_sendRawTransaction`, Solana `sendTransaction`) to this shadow, once the primary answered or failed after reaching an upstream; the shadow's answer never reaches the client. For a send-only destination such as a block builder. |
 | `upstreams[*].routing` | object | nil; cloned wholesale from `upstreamDefaults.routing` when absent (all-or-nothing) | Routing hints for the selection-policy engine. |
 | `upstreams[*].routing.scoreMultipliers[].overall` | `*float64` | unset = 1 | Scales the upstream's final score. `2` = twice as preferred. |
 | `upstreams[*].routing.scoreMultipliers[].errorRate` / `respLatency` / `throttledRate` / `blockHeadLag` / `finalizationLag` / `misbehaviors` | `*float64` | unset = inherit preset | Per-dimension weight overrides for `sortByScore`. `0` removes contribution. |
