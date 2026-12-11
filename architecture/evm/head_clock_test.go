@@ -353,6 +353,50 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded with 45ms primary on 100ms blocks: %v", lags)
 	})
 
+	t.Run("an over-cadence due turn is kept as a vote at sight rather than becoming the sole forecast rung", func(t *testing.T) {
+		const chainBT = 100 * time.Millisecond
+		n := newClockNet(t, "evm:clock-due-over-cadence-alone",
+			laneVoter{id: "vendor-slow-due", interval: chainBT, rtt: 160 * time.Millisecond},
+			laneVoter{id: "vendor-fast-peer", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+		)
+		n.realDelay = true
+		n.mintEvery(chainBT)
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		sampled := n.sampledAt()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= sampled+2
+		}, 10*time.Second, 10*time.Millisecond)
+		hStart, ok := n.c.View().Head()
+		require.True(t, ok)
+		startBlock := hStart.Number
+		n.mu.Lock()
+		baseFast := n.asks["vendor-fast-peer"]
+		n.mu.Unlock()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= startBlock+15
+		}, 10*time.Second, 15*time.Millisecond)
+		n.mu.Lock()
+		gotFast := n.asks["vendor-fast-peer"] - baseFast
+		n.mu.Unlock()
+		assert.GreaterOrEqual(t, gotFast, 8, "with no voter with budget that keeps cadence, the cadence-capable peer must take forecast probes instead of letting the 160ms due turn hold the 100ms lane (fast=%d)", gotFast)
+		var lags []time.Duration
+		for k := startBlock + 2; k <= startBlock+14; k++ {
+			if l, ok := n.lag(k); ok {
+				lags = append(lags, l)
+			}
+		}
+		require.GreaterOrEqual(t, len(lags), 8, "steady-state blocks must be sighted when slow due turn votes at sight: %v", lags)
+		slices.Sort(lags)
+		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded when slow due turn votes at sight: %v", lags)
+	})
+
 	t.Run("an over-cadence due turn is kept as a vote at sight, and the voter with budget takes the forecast probes", func(t *testing.T) {
 		const chainBT = 100 * time.Millisecond
 		n := newClockNet(t, "evm:clock-due-over-cadence",
