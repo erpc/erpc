@@ -289,6 +289,13 @@ func (r *JsonRpcResponse) SetIDBytes(idBytes []byte) error {
 // sync.Pool exists for.
 const largeResultZeroCopyThreshold = 4 * 64 * 1024
 
+// stdlibControlByteFallbackMaxBytes caps the body size eligible to fall back
+// from stdlib encoding/json to SonicCfg when stdlib rejects unescaped control
+// bytes (< 0x20, e.g. raw \t or \n) inside a JSON string literal. This keeps
+// backwards compatibility with main for vendor revert messages and logs while
+// preventing multi-megabyte responses from triggering sonic's arm64 DOM spike.
+const stdlibControlByteFallbackMaxBytes = 2 * 1024 * 1024
+
 func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reader, expectedSize int) error {
 	return r.parseFromStream(ctx, reader, expectedSize, runtime.GOARCH == "arm64")
 }
@@ -314,11 +321,12 @@ func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reade
 	// <100 bytes) — the copy is essentially free, and stashing them as
 	// slices into the buffer would prevent the pool reuse for every
 	// response, large or small.
-	var temp struct {
+	type rawEnvelope struct {
 		ID     json.RawMessage        `json:"id"`
 		Result sonic.NoCopyRawMessage `json:"result"`
 		Error  json.RawMessage        `json:"error"`
 	}
+	var temp rawEnvelope
 
 	// Whether to release the buffer back to sync.Pool when this function
 	// returns. We default to true and flip it off only when we keep a
@@ -340,6 +348,16 @@ func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reade
 	var unmarshalErr error
 	if useStdlibForLarge && len(data) > largeResultZeroCopyThreshold {
 		unmarshalErr = json.Unmarshal(data, &temp)
+		if unmarshalErr != nil && len(data) <= stdlibControlByteFallbackMaxBytes {
+			var synErr *json.SyntaxError
+			if errors.As(unmarshalErr, &synErr) {
+				msg := synErr.Error()
+				if strings.HasSuffix(msg, "in string literal") || strings.HasSuffix(msg, "in string") {
+					temp = rawEnvelope{}
+					unmarshalErr = SonicCfg.Unmarshal(data, &temp)
+				}
+			}
+		}
 	} else {
 		unmarshalErr = SonicCfg.Unmarshal(data, &temp)
 	}

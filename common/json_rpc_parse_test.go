@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -220,16 +221,27 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 
 // TestParseFromStream_StdlibLargePathParity exercises the >256 KiB stdlib
 // decode branch on every architecture (including amd64 CI) and checks parity
-// with SonicCfg on valid responses and error handling.
+// with SonicCfg on valid responses, raw control bytes, and strictness edges.
 func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 	pad := strings.Repeat("a", largeResultZeroCopyThreshold+1024)
+	padOver2MiB := strings.Repeat("b", stdlibControlByteFallbackMaxBytes+1024)
+	// Probe SonicCfg capabilities at runtime so expectations hold across amd64,
+	// arm64, and Go versions where sonic falls back to encoding/json (Go 1.27+).
+	var probe struct {
+		Result sonic.NoCopyRawMessage `json:"result"`
+	}
+	sonicToleratesControlBytes := SonicCfg.Unmarshal([]byte(`{"result":"a`+"\t"+`b"}`), &probe) == nil
+	sonicSkipsUnvalidated := SonicCfg.Unmarshal([]byte(`{"result":"a\qb"}`), &probe) == nil
+
 	cases := []struct {
-		name      string
-		body      string
-		wantID    any
-		wantRes   string
-		wantErr   bool
-		wantParse bool
+		name           string
+		body           string
+		wantID         any
+		wantRes        string
+		wantErrCode    int
+		wantErrMsg     string
+		wantSonicParse bool
+		wantStdParse   bool
 	}{
 		{
 			name:    "large_result",
@@ -250,38 +262,83 @@ func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 			wantRes: fmt.Sprintf(`%q`, pad),
 		},
 		{
-			name:    "large_error",
-			body:    fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"error":{"code":-32000,"message":%q}}`, pad),
-			wantID:  int64(13),
-			wantErr: true,
+			name:        "large_error",
+			body:        fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"error":{"code":-32000,"message":%q}}`, pad),
+			wantID:      int64(13),
+			wantErrCode: -32000,
+			wantErrMsg:  pad,
 		},
 		{
-			name:      "invalid_json_body",
-			body:      fmt.Sprintf(`{"jsonrpc":"2.0","id":15,"result":%q} trailing`, pad),
-			wantParse: true,
+			name:           "raw_tab_in_result_under_2mib_parity",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":14,"result":"%s`+"\t"+`end"}`, pad),
+			wantID:         int64(14),
+			wantRes:        fmt.Sprintf(`"%s`+"\t"+`end"`, pad),
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   !sonicToleratesControlBytes,
+		},
+		{
+			name:           "raw_lf_in_error_msg_under_2mib_parity",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":16,"error":{"code":3,"message":"execution reverted:`+"\n"+`insufficient balance","data":"0x%s"}}`, pad),
+			wantID:         int64(16),
+			wantErrCode:    3,
+			wantErrMsg:     "execution reverted:\ninsufficient balance",
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   !sonicToleratesControlBytes,
+		},
+		{
+			name:           "raw_tab_over_2mib_guarded",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":17,"result":"%s`+"\t"+`end"}`, padOver2MiB),
+			wantID:         int64(17),
+			wantRes:        fmt.Sprintf(`"%s`+"\t"+`end"`, padOver2MiB),
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   true,
+		},
+		{
+			name:           "invalid_escape_in_result",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":18,"result":"%s\q"}`, pad),
+			wantID:         int64(18),
+			wantRes:        fmt.Sprintf(`"%s\q"`, pad),
+			wantSonicParse: !sonicSkipsUnvalidated,
+			wantStdParse:   true,
+		},
+		{
+			name:           "trailing_comma_in_result",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"result":[%q,]}`, pad),
+			wantID:         int64(19),
+			wantRes:        fmt.Sprintf(`[%q,]`, pad),
+			wantSonicParse: !sonicSkipsUnvalidated,
+			wantStdParse:   true,
+		},
+		{
+			name:           "invalid_json_body",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":15,"result":%q} trailing`, pad),
+			wantSonicParse: true,
+			wantStdParse:   true,
 		},
 	}
 
 	for _, tc := range cases {
 		for _, useStdlib := range []bool{false, true} {
 			mode := "sonic"
+			wantParse := tc.wantSonicParse
 			if useStdlib {
 				mode = "stdlib"
+				wantParse = tc.wantStdParse
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				r := &JsonRpcResponse{}
 				err := r.parseFromStream(nil, strings.NewReader(tc.body), len(tc.body), useStdlib)
-				if tc.wantParse {
+				if wantParse {
 					require.Error(t, err)
 					assert.Equal(t, tc.body, r.GetResultString())
 					return
 				}
 				require.NoError(t, err)
 				assert.Equal(t, tc.wantID, r.ID())
-				if tc.wantErr {
+				if tc.wantErrCode != 0 {
 					require.NotNil(t, r.Error)
-					assert.Equal(t, -32000, r.Error.Code)
-					assert.Equal(t, pad, r.Error.Message)
+					assert.Equal(t, tc.wantErrCode, r.Error.Code)
+					assert.Equal(t, tc.wantErrMsg, r.Error.Message)
 				} else {
 					got := r.GetResultBytes()
 					assert.Equal(t, tc.wantRes, string(got))
