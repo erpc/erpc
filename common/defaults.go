@@ -2306,6 +2306,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			v := *defaults.MaxClientBatchSize
 			n.MaxClientBatchSize = &v
 		}
+		if n.MaxResponseBytes == nil && defaults.MaxResponseBytes != nil {
+			v := *defaults.MaxResponseBytes
+			n.MaxResponseBytes = &v
+		}
 		if len(defaults.Failsafe) > 0 {
 			if len(n.Failsafe) == 0 {
 				n.Failsafe = make([]*FailsafeConfig, len(defaults.Failsafe))

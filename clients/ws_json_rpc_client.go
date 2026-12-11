@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bytedance/sonic/ast"
+	"github.com/bytedance/sonic/encoder"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
@@ -109,6 +111,11 @@ type WsJsonRpcClient struct {
 	// requests with the same caller id don't collide in pending. The
 	// caller's id is restored on the response.
 	wireIDCounter atomic.Uint64
+
+	// maxReadBytes caches the network's maxResponseBytes cap so readLoop and
+	// connect can enforce gorilla's conn.SetReadLimit before buffering an
+	// oversized frame (covering both RPC replies and subscription notifications).
+	maxReadBytes atomic.Int64
 }
 
 // WsSubscription ties an eth_subscribe or eth_unsubscribe request to the
@@ -147,15 +154,6 @@ type wsPending struct {
 type wsPendingResult struct {
 	message []byte
 	err     error
-}
-
-// wsMessage holds the fields that tell a response (id) from a notification
-// (method).
-type wsMessage struct {
-	ID     interface{}     `json:"id,omitempty"`
-	Method string          `json:"method,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
 }
 
 type wsNotificationParams struct {
@@ -327,6 +325,10 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		return nil, err
 	}
 
+	if maxBytes := maxResponseBytesForRequest(req); maxBytes > 0 {
+		c.maxReadBytes.Store(maxBytes)
+	}
+
 	if err := c.writeToConn(conn, websocket.TextMessage, requestBody); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, idKey)
@@ -371,7 +373,15 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		common.SetTraceSpanError(span, result.err)
 		return nil, result.err
 	}
-	nr := common.NewNormalizedResponse().WithRequest(req).WithBody(io.NopCloser(bytes.NewReader(result.message)))
+	if maxBytes := maxResponseBytesForRequest(req); maxBytes > 0 && int64(len(result.message)) > maxBytes {
+		tooLargeErr := common.NewErrEndpointResponseTooLarge(maxBytes)
+		common.SetTraceSpanError(span, tooLargeErr)
+		return nil, tooLargeErr
+	}
+	nr := common.NewNormalizedResponse().
+		WithRequest(req).
+		WithBody(io.NopCloser(bytes.NewReader(result.message))).
+		WithExpectedSize(len(result.message))
 	// Restore the caller's original JSON-RPC id on the response.
 	jrr, perr := nr.JsonRpcResponse(ctx)
 	if perr == nil && jrr != nil {
@@ -444,6 +454,9 @@ func (c *WsJsonRpcClient) connect() error {
 
 	// Every pong (here) and data frame (in readLoop) extends the liveness
 	// deadline and disarms a probe.
+	if limit := c.maxReadBytes.Load(); limit > 0 {
+		conn.SetReadLimit(limit)
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(c.pongWait))
 	conn.SetPongHandler(func(string) error {
 		c.probing.CompareAndSwap(conn, nil)
@@ -547,26 +560,37 @@ func (c *WsJsonRpcClient) readLoop() {
 			continue
 		}
 
+		limit := c.maxReadBytes.Load()
+		if limit > 0 {
+			conn.SetReadLimit(limit)
+		}
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if c.appCtx.Err() != nil {
 				return
 			}
-			var netErr net.Error
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				c.logger.Info().Msg("websocket connection closed normally")
-			} else if errors.As(err, &netErr) && netErr.Timeout() {
-				c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
-					Msg("websocket peer silent beyond liveness deadline, reconnecting")
+			var teardownErr error
+			if errors.Is(err, websocket.ErrReadLimit) && limit > 0 {
+				c.logger.Warn().Int64("maxResponseBytes", limit).Msg("websocket frame exceeded maxResponseBytes read limit, reconnecting")
+				teardownErr = common.NewErrEndpointResponseTooLarge(limit)
 			} else {
-				c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
+				var netErr net.Error
+				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					c.logger.Info().Msg("websocket connection closed normally")
+				} else if errors.As(err, &netErr) && netErr.Timeout() {
+					c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
+						Msg("websocket peer silent beyond liveness deadline, reconnecting")
+				} else {
+					c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
+				}
+				teardownErr = common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err))
 			}
 			// Only a connection that outlived a liveness window resets the
 			// backoff; one dropped right after the handshake keeps growing it.
 			if time.Since(connectedAt) >= c.pongWait {
 				backoff = wsReconnectMin
 			}
-			c.teardownConn(conn, common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err)))
+			c.teardownConn(conn, teardownErr)
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}
@@ -616,21 +640,34 @@ func (c *WsJsonRpcClient) recoverPanic(scope string) {
 }
 
 // handleMessage dispatches one frame read from connection epoch.
+//
+// Envelope routing locates only the small routing keys (id, method, and params
+// or subscription result when needed) instead of unmarshalling the whole frame
+// into a struct: sonic's arm64 struct decoder (optdec) builds a full DOM tree
+// even for json.RawMessage fields, allocating 9-13x on large eth_getLogs frames.
 func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 	defer c.recoverPanic("ws-upstream-message")
-	var msg wsMessage
-	if err := common.SonicCfg.Unmarshal(message, &msg); err != nil {
+	if !isValidJSONObject(message) {
+		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
+		return
+	}
+	src := util.B2Str(message)
+
+	idRaw, err := wsRawMember(src, "id")
+	if err != nil {
 		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
 		return
 	}
-
-	if msg.Method != "" && msg.ID == nil {
-		c.handleNotification(msg.Method, msg.Params, epoch)
-		return
+	var id interface{}
+	if len(idRaw) > 0 {
+		if err := common.SonicCfg.UnmarshalFromString(idRaw, &id); err != nil {
+			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			return
+		}
 	}
 
-	if msg.ID != nil {
-		idKey := normalizeIDKey(msg.ID)
+	if id != nil {
+		idKey := normalizeIDKey(id)
 
 		c.pendingMu.Lock()
 		p, ok := c.pending[idKey]
@@ -642,20 +679,24 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 			c.logger.Debug().Str("id", idKey).Msg("received response for unknown request ID")
 			return
 		}
-		var subID string
-		if p.sub != nil && common.SonicCfg.Unmarshal(msg.Result, &subID) == nil && subID != "" {
-			if abandoned {
-				go c.UnsubscribeOrphan(subID, epoch)
-				return
+		if p.sub != nil {
+			if resultRaw, rerr := wsRawMember(src, "result"); rerr == nil && len(resultRaw) > 0 {
+				var subID string
+				if common.SonicCfg.UnmarshalFromString(resultRaw, &subID) == nil && subID != "" {
+					if abandoned {
+						go c.UnsubscribeOrphan(subID, epoch)
+						return
+					}
+					// The id outlives the frame it was decoded from.
+					subID = strings.Clone(subID)
+					// Register before the next frame is read so no notification
+					// is dropped as belonging to an unknown subscription.
+					c.subHandlersMu.Lock()
+					c.subHandlers[subID] = p.sub.Handler
+					c.subHandlersMu.Unlock()
+					p.sub.ID, p.sub.Epoch = subID, epoch
+				}
 			}
-			// The id outlives the frame it was decoded from.
-			subID = strings.Clone(subID)
-			// Register before the next frame is read so no notification
-			// is dropped as belonging to an unknown subscription.
-			c.subHandlersMu.Lock()
-			c.subHandlers[subID] = p.sub.Handler
-			c.subHandlersMu.Unlock()
-			p.sub.ID, p.sub.Epoch = subID, epoch
 		}
 		if !abandoned {
 			p.ch <- &wsPendingResult{message: message}
@@ -663,7 +704,54 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 		return
 	}
 
+	methodRaw, err := wsRawMember(src, "method")
+	if err != nil {
+		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+		return
+	}
+	var method string
+	if len(methodRaw) > 0 {
+		if err := common.SonicCfg.UnmarshalFromString(methodRaw, &method); err != nil {
+			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			return
+		}
+	}
+	if method != "" {
+		paramsRaw, err := wsRawMember(src, "params")
+		if err != nil {
+			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			return
+		}
+		var params []byte
+		if len(paramsRaw) > 0 {
+			params = []byte(paramsRaw)
+		}
+		c.handleNotification(method, params, epoch)
+		return
+	}
+
 	c.logger.Debug().Str("raw", string(message)).Msg("received unhandled websocket message")
+}
+
+func isValidJSONObject(data []byte) bool {
+	if ok, _ := encoder.Valid(data); !ok {
+		return false
+	}
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func wsRawMember(src, key string) (string, error) {
+	s := ast.NewSearcher(src)
+	s.ValidateJSON = false
+	n, err := s.GetByPath(key)
+	if err == ast.ErrNotExist {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return n.Raw()
 }
 
 func (c *WsJsonRpcClient) handleNotification(method string, params []byte, epoch uint64) {

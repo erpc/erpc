@@ -1937,6 +1937,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeAuthRateLimitRuleExceeded,
 			common.ErrCodeJsonRpcRequestUnmarshal,
 			common.ErrCodeRequestBodyTooLarge,
+			common.ErrCodeEndpointResponseTooLarge,
 			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
 			common.ErrCodeProjectMethodIgnored,
