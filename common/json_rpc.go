@@ -348,13 +348,19 @@ func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reade
 	var unmarshalErr error
 	if useStdlibForLarge && len(data) > largeResultZeroCopyThreshold {
 		unmarshalErr = json.Unmarshal(data, &temp)
-		if unmarshalErr != nil && len(data) <= stdlibControlByteFallbackMaxBytes {
+		if unmarshalErr != nil {
 			var synErr *json.SyntaxError
-			if errors.As(unmarshalErr, &synErr) {
-				msg := synErr.Error()
-				if strings.HasSuffix(msg, "in string literal") || strings.HasSuffix(msg, "in string") {
+			if errors.As(unmarshalErr, &synErr) &&
+				synErr.Offset > 0 && synErr.Offset <= int64(len(data)) &&
+				data[synErr.Offset-1] < 0x20 {
+				if len(data) <= stdlibControlByteFallbackMaxBytes {
 					temp = rawEnvelope{}
 					unmarshalErr = SonicCfg.Unmarshal(data, &temp)
+				} else {
+					log.Warn().
+						Int("bodyBytes", len(data)).
+						Int64("offset", synErr.Offset).
+						Msg("arm64 stdlib json parse rejected raw control byte above 2 MiB fallback cap")
 				}
 			}
 		}

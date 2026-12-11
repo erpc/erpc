@@ -227,6 +227,8 @@ func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 	padOver2MiB := strings.Repeat("b", stdlibControlByteFallbackMaxBytes+1024)
 	// Probe SonicCfg capabilities at runtime so expectations hold across amd64,
 	// arm64, and Go versions where sonic falls back to encoding/json (Go 1.27+).
+	// Note: on arm64 (Go 1.26), sonic's optdec already rejects invalid escapes
+	// and trailing commas; only amd64's SIMD skipper skips them unvalidated.
 	var probe struct {
 		Result sonic.NoCopyRawMessage `json:"result"`
 	}
