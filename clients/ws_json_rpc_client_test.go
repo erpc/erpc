@@ -754,3 +754,172 @@ func TestWsClientSubscribeClaimedThenCallerCancels(t *testing.T) {
 	assert.Equal(t, "0x1", sub.ID, "a completed subscribe must reach its caller")
 	assert.True(t, registered())
 }
+
+// A handler that sends a request on the connection its notification came
+// from gets the answer: handlers don't run on the goroutine that reads it.
+func TestWsClientHandlerRequestOnSameConnectionGetsAnswer(t *testing.T) {
+	requests := make(chan wsTestRequest, 16)
+	client := newTestWsClient(t, newSubscribeServer(t, 0, requests))
+
+	answered := make(chan error, 1)
+	sub := &WsSubscription{Handler: func([]byte) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		answered <- sendSubscriptionRPC(ctx, client, nil, "eth_chainId", `[]`)
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, sendSubscriptionRPC(ctx, client, sub, "eth_subscribe", `["newHeads"]`))
+
+	select {
+	case err := <-answered:
+		require.NoError(t, err, "the handler's request timed out: its answer was never read")
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never finished")
+	}
+}
+
+func newTestWsClientWithQueueCap(t *testing.T, u *url.URL, queueCap int) *WsJsonRpcClient {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.WarnLevel)
+	c, err := newWsJsonRpcClient(ctx, &logger, "test-project", common.NewFakeUpstream("test-ws-upstream"), u, nil, nil, queueCap)
+	require.NoError(t, err)
+	return c
+}
+
+// Notifications reach their handler in wire order, and a full queue only
+// makes the reader wait: none is lost once the handler catches up.
+func TestWsClientNotificationsInOrderThroughFullQueue(t *testing.T) {
+	server := newFakeWsServer(t)
+	client := newTestWsClientWithQueueCap(t, server.wsURL(t), 2)
+	conn := <-server.newConn
+
+	const n = 20
+	release := make(chan struct{})
+	got := make(chan string, n)
+	subID := subscribeNewHeads(t, client, func(params []byte) {
+		<-release
+		var p wsNotificationParams
+		_ = common.SonicCfg.Unmarshal(params, &p)
+		var head struct {
+			Number string `json:"number"`
+		}
+		_ = common.SonicCfg.Unmarshal(p.Result, &head)
+		got <- head.Number
+	})
+	for i := 1; i <= n; i++ {
+		conn.sendNewHead(subID, fmt.Sprintf("0x%x", i))
+	}
+	require.Eventually(t, func() bool { return len(client.notifications) == cap(client.notifications) }, 2*time.Second, time.Millisecond, "queue never filled")
+	close(release)
+
+	for i := 1; i <= n; i++ {
+		select {
+		case num := <-got:
+			require.Equal(t, fmt.Sprintf("0x%x", i), num)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("notification %d never arrived", i)
+		}
+	}
+}
+
+// The disconnect callback runs after every notification the dead
+// connection delivered, as when handlers ran on the read loop.
+func TestWsClientDisconnectCallbackFollowsQueuedNotifications(t *testing.T) {
+	compressWsLiveness(t)
+	server := newFakeWsServer(t)
+	client := newTestWsClient(t, server.wsURL(t))
+	conn1 := <-server.newConn
+
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	subID := subscribeNewHeads(t, client, func([]byte) {
+		entered <- struct{}{}
+		<-release
+		record("notification")
+	})
+	disconnected := make(chan struct{}, 1)
+	client.SetOnDisconnect("test", func() {
+		record("disconnect")
+		disconnected <- struct{}{}
+	})
+
+	conn1.sendNewHead(subID, "0x1")
+	conn1.sendNewHead(subID, "0x2")
+	<-entered
+	require.Eventually(t, func() bool { return len(client.notifications) == 1 }, 2*time.Second, time.Millisecond)
+	_ = conn1.conn.UnderlyingConn().Close()
+	time.Sleep(3 * client.pingInterval)
+	close(release)
+
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("disconnect callback never ran")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"notification", "notification", "disconnect"}, events)
+}
+
+// A notification for a subscription nobody owns is not dispatched; the
+// client cancels it upstream, as before.
+func TestWsClientUnknownSubscriptionNotificationIsUnsubscribed(t *testing.T) {
+	var sent atomic.Bool
+	requests := make(chan wsTestRequest, 16)
+	u := newWsTestServer(t, func(conn *websocket.Conn) {
+		for {
+			if sent.CompareAndSwap(false, true) {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xdead","result":"x"}}`))
+			}
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req wsTestRequest
+			_ = common.SonicCfg.Unmarshal(msg, &req)
+			requests <- req
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":true}`))
+		}
+	})
+	client := newTestWsClient(t, u)
+
+	select {
+	case req := <-requests:
+		assert.Equal(t, "eth_unsubscribe", req.Method)
+		assert.Equal(t, []interface{}{"0xdead"}, req.Params)
+	case <-time.After(3 * time.Second):
+		t.Fatal("orphan notification was never unsubscribed")
+	}
+	assert.Zero(t, len(client.notifications), "an orphan notification must not be queued")
+}
+
+// BenchmarkWsClientHandleNotification measures the read loop's cost per
+// notification frame.
+func BenchmarkWsClientHandleNotification(b *testing.B) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := zerolog.Nop()
+	u, _ := url.Parse("ws://127.0.0.1:1")
+	c := &WsJsonRpcClient{
+		Url: u, appCtx: ctx, logger: &logger, upstream: common.NewFakeUpstream("bench"),
+		pending:       make(map[string]*wsPending),
+		subHandlers:   map[string]func([]byte){"0x1": func([]byte) {}},
+		notifications: make(chan wsNotification, wsNotificationQueueCap),
+	}
+	go c.dispatchLoop()
+	frame := []byte(`{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x1","result":{"number":"0x10","hash":"0xabc","parentHash":"0xdef"}}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.handleMessage(frame, 1)
+	}
+}
