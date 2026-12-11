@@ -48,11 +48,13 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // of req gets that value, so retries, hedges, the cache key and
 // interpolation all see the same Latest. A request naming the finalized
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
-// Finality). A read of latest (evm.ReadsLatest), one naming the finalized
-// tag too, is the block clock's demand (§6.8); the first after W
-// without demand waits for the view to reach the idle edge's fetch,
-// before the cache: a cache hit is pinned to that Head too. A head number
-// waits only on the first read after a quiet spell (§6.8 poll demand). A
+// Finality). A read of latest (evm.ReadsLatest) is the block clock's
+// demand (§6.8); the first after W without demand waits for the view to
+// reach the idle edge's fetch, before the cache: a cache hit is pinned to
+// that Head too. A head number waits only on the first read after a quiet
+// spell (§6.8 poll demand); the first finalized-tag read after a quiet
+// spell also runs LatestRead alongside refreshFinalized so viewHead does
+// not clamp the fresh finalized height to the pre-spell Latest. A
 // network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
@@ -79,6 +81,17 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
+						"wake-latest-read",
+						fmt.Sprintf("project:%s network:%s", n.projectId, n.networkId),
+						common.ErrorFingerprint(rec),
+					).Inc()
+					n.logger.Error().Interface("panic", rec).Str("stack", string(debug.Stack())).
+						Msg("unexpected panic while waiting for wake head")
+				}
+			}()
 			t.LatestRead(ctx, number || !reads)
 		}()
 		n.refreshFinalized(ctx, s.sel)
