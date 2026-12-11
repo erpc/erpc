@@ -265,6 +265,22 @@ func (nr *NetworksRegistry) Bootstrap(appCtx context.Context) {
 	})
 }
 
+// GetPreparedNetwork returns an already-bootstrapped network without triggering
+// lazy initialization. Returns nil when the network has not been prepared.
+func (nr *NetworksRegistry) GetPreparedNetwork(networkId string) *Network {
+	if pn, ok := nr.preparedNetworks.Load(networkId); ok {
+		return pn.(*Network)
+	}
+	canonicalId, ok := util.CanonicalNetworkId(networkId)
+	if !ok {
+		return nil
+	}
+	if pn, ok := nr.preparedNetworks.Load(canonicalId); ok {
+		return pn.(*Network)
+	}
+	return nil
+}
+
 func (nr *NetworksRegistry) GetNetwork(ctx context.Context, networkId string) (*Network, error) {
 	// Networks are stored only under canonical ids, so a hit needs no parse.
 	if pn, ok := nr.preparedNetworks.Load(networkId); ok {

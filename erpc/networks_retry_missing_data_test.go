@@ -2074,7 +2074,8 @@ func TestNetworkForward_RetryEmptyDisabled_BlocksMissingData(t *testing.T) {
 // Test: Method-ignored upstream permanently gated, retryable upstream retried.
 // Two upstreams: rpc1 ignores eth_getBlockByNumber, rpc2 returns server error
 // then succeeds on retry. rpc1 should stay gated (never HTTP-called), rpc2
-// should succeed after retry.
+// should succeed after retry. A node-limit or EVM-halt answer is gated the
+// same way: a retry never asks an upstream for the answer it already gave.
 func TestNetworkForward_PermanentErrorGated_RetryableRetried(t *testing.T) {
 	t.Run("MethodIgnored_StaysGated_RetryableSucceeds", func(t *testing.T) {
 		util.ResetGock()
@@ -2146,6 +2147,65 @@ func TestNetworkForward_PermanentErrorGated_RetryableRetried(t *testing.T) {
 		// rpc2 should have been called twice (503 then success), rpc1 never HTTP-called
 		assert.Equal(t, 2, rpc2Calls, "rpc2 should be called twice (error then success)")
 	})
+
+	for _, tc := range []struct {
+		name, method, params, message string
+		code                          int
+		// sweep: another upstream may answer differently (node limits), so
+		// every upstream is asked once; else the first answer is final.
+		sweep bool
+	}{
+		{"GasCapOutOfGas", "eth_call", `[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]`,
+			"Failed to call: InvalidTransaction(BasicOutOfGas(30000000))", -32603, true},
+		{"TxFeeCap", "eth_sendRawTransaction", `["` + sampleSignedTx + `"]`,
+			"tx fee (23.81 ether) exceeds the configured cap (1.00 ether)", -32000, true},
+		{"GethInvalidJump", "eth_call", `[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]`,
+			"invalid jump destination", -32000, false},
+	} {
+		t.Run(tc.name+"_NeverAskedTwice", func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			calls := map[string]int{}
+			for _, host := range []string{"rpc1", "rpc2"} {
+				gock.New("http://" + host + ".localhost").
+					Post("").
+					Filter(func(r *http.Request) bool {
+						return strings.Contains(util.SafeReadBody(r), tc.method)
+					}).
+					Persist().
+					Reply(200).
+					Map(func(r *http.Response) *http.Response { calls[host]++; return r }).
+					JSON(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"error":   map[string]interface{}{"code": tc.code, "message": tc.message},
+					})
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			network := setupTestNetworkForMissingDataRetry(t, ctx, nil,
+				&common.RetryPolicyConfig{
+					MaxAttempts: 3,
+					Delay:       common.Duration(10 * time.Millisecond),
+				},
+			)
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":` + tc.params + `}`))
+			_, err := network.Forward(ctx, req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.message)
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointExecutionException), "an execution outcome, not an endpoint failure: %v", err)
+			if tc.sweep {
+				assert.Equal(t, map[string]int{"rpc1": 1, "rpc2": 1}, calls, "each upstream asked once")
+			} else {
+				assert.LessOrEqual(t, calls["rpc1"]+calls["rpc2"], 1, "the first answer is final")
+			}
+		})
+	}
 }
 
 // Test: Single upstream errors are consistently wrapped in ErrUpstreamsExhausted.

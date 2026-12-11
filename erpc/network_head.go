@@ -1096,9 +1096,8 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
 // (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals by round trip (byRoundTrip).
+// then unmeasured, then only-lacked; equals stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
-	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
@@ -1123,8 +1122,8 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's
 // Latest after a miss (spec §6.4 band): only the selectable routed upstreams
-// the leg has not tried whose evidence reaches the block (mayHold), fastest
-// first (byRoundTrip); nil with none, and the last answer is the request's.
+// the leg has not tried whose evidence reaches the block (mayHold), in
+// selection order; nil with none, and the last answer is the request's.
 // The first attempt's order can put such a holder behind (a syncing archive,
 // a stale hash vote); an upstream with no evidence of the block is no
 // holder to ask.
@@ -1139,7 +1138,6 @@ func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest
 	if len(next) == 0 {
 		return nil
 	}
-	n.byRoundTrip(next)
 	return reserveFrom(req, next, "no holder left for the band read")
 }
 

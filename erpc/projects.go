@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -134,6 +135,75 @@ func (p *PreparedProject) AcceptsConsumerPayload(ctx context.Context, req *commo
 		return p.consumerAuthRegistry.AcceptsPayload(ctx, req, ap)
 	}
 	return nil
+}
+
+// networkLabelIfKnown resolves the metric label for an already-configured or
+// prepared network without triggering lazy network bootstrap. Unconfigured
+// network IDs collapse to "<unknown>" to bound network label cardinality.
+func (p *PreparedProject) networkLabelIfKnown(networkId string) string {
+	if nw := p.networksRegistry.GetPreparedNetwork(networkId); nw != nil {
+		return nw.Label()
+	}
+	if canonicalId, ok := util.CanonicalNetworkId(networkId); ok {
+		if cfg := p.FindNetworkConfig(canonicalId); cfg != nil {
+			if cfg.Alias != "" {
+				return cfg.Alias
+			}
+			return canonicalId
+		}
+	}
+	return "<unknown>"
+}
+
+// CheckMethodAllowed enforces project-level ignoreMethods / allowMethods after
+// authentication and network ID parsing, but before lazy network bootstrap so
+// denied requests never trigger upstream probing or poller startup. Denied
+// calls are attributed to user, known network, and agent_name on the standard
+// network request counters without consuming project rate-limit permits or
+// skewing request duration histograms.
+func (p *PreparedProject) CheckMethodAllowed(networkId string, nq *common.NormalizedRequest, method string, headers http.Header, queryArgs map[string][]string) error {
+	allowed, err := isMethodAllowed(p, method)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+	deniedErr := common.NewErrProjectMethodIgnored(p.Config.Id, method)
+	if nq != nil {
+		uaMode := common.UserAgentTrackingModeSimplified
+		if p.Config != nil && p.Config.UserAgentMode != "" {
+			uaMode = p.Config.UserAgentMode
+		}
+		nq.EnrichFromHttp(headers, queryArgs, uaMode)
+		networkLabel := p.networkLabelIfKnown(networkId)
+		finality := common.DataFinalityStateUnknown.String()
+		// Keep raw method attribution for identified callers (auth strategy or
+		// trusted header), but collapse anonymous denials on no-auth projects to
+		// "<ignored>" so unauthenticated random methods cannot explode Prometheus
+		// series cardinality in either compact or verbose errorLabelMode.
+		category := method
+		metricErr := deniedErr
+		if nq.User() == nil {
+			category = "<ignored>"
+			metricErr = common.NewErrProjectMethodIgnored(p.Config.Id, "<ignored>")
+		}
+		telemetry.CounterHandle(telemetry.MetricNetworkRequestsReceived,
+			p.Config.Id, networkLabel, category, finality, nq.UserId(), nq.AgentName(),
+		).Inc()
+		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
+			p.Config.Id,
+			networkLabel,
+			category,
+			"0",
+			common.ErrorFingerprint(metricErr),
+			string(common.ClassifySeverity(deniedErr)),
+			finality,
+			nq.UserId(),
+			nq.AgentName(),
+		).Inc()
+	}
+	return deniedErr
 }
 
 func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *common.NormalizedRequest) (*common.NormalizedResponse, error) {

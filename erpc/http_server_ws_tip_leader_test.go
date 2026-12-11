@@ -108,11 +108,10 @@ func mockHashedLatest(id, body string) {
 		JSON([]byte(body))
 }
 
-// "latest" goes to the upstreams as the tag, by round trip (spec §6.4
-// client read): rpc2 answers its tip at once, and rpc1's lagging answer,
-// which the view does not take, makes the leg read the Head's number from
-// rpc2, the upstream whose poller has the tip. Either way the client gets
-// rpc2's tip block, never the lagging sibling's.
+// "latest" goes to the upstreams as the tag, in selection order among
+// holders (spec §6.4 client read): rpc2 holds the tip while rpc1 lags, so
+// splitHolders puts rpc2 first and the client gets rpc2's tip block, never
+// the lagging sibling's.
 func TestHttpServer_GetBlockByNumberLatest_InterpolatedReachesTipUpstream(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -315,12 +314,11 @@ func TestHttpServer_GetBlockByNumber_NearTipPrefersTipUpstream(t *testing.T) {
 		"lagging sibling must not receive the near-tip getBlock")
 }
 
-// Only a head tag reads the Head by round trip (spec §6.4): rpc1, the
-// policy's first, answers block reads in 30 ms; rpc2, last, in 5 ms, but
-// hangs reads of its finalized block 3 s, as a fast upstream did in
-// production. "finalized" and "safe" keep the policy's order and answer
-// from rpc1; "latest" still goes to the faster rpc2.
-func TestHttpServer_GetBlockByNumber_OnlyHeadTagsRouteByRoundTrip(t *testing.T) {
+// All block tags keep the selection policy's order among holders (spec §6.4):
+// rpc1, the policy's first, answers block reads in 30 ms; rpc2, last, in 5 ms,
+// and hangs reads of its finalized block 3 s. "finalized", "safe", and "latest"
+// all keep the policy's order and answer from rpc1 while rpc1 holds the block.
+func TestHttpServer_GetBlockByNumber_AllTagsRespectSelectionOrder(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	const tip, fin = int64(0x22228889), int64(0x22228879)
@@ -407,5 +405,5 @@ func TestHttpServer_GetBlockByNumber_OnlyHeadTagsRouteByRoundTrip(t *testing.T) 
 	upstream, number, took := read("latest")
 	t.Logf("latest: answered by %s in %s", upstream, took)
 	assert.Equal(t, tipHex, number)
-	assert.Equal(t, "rpc2", upstream, "latest goes by round trip, fastest first")
+	assert.Equal(t, "rpc1", upstream, "latest keeps the policy's order among holders")
 }

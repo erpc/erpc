@@ -620,6 +620,9 @@ func (p *stateProber) probeTagStates(ctx context.Context) {
 	serves := make(map[string]bool, len(ups))
 	for _, u := range ups {
 		serves[u.Id()], _ = u.ShouldHandleMethod("eth_call")
+		if cfg := u.Config(); cfg != nil && cfg.Evm.StatePollerSkipped() {
+			serves[u.Id()] = false
+		}
 	}
 	now := time.Now()
 	floor := p.tagFloor()

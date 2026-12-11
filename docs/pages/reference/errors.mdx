@@ -80,7 +80,7 @@ StandardError interface
     │   ├── ErrAuthUnauthorized, ErrAuthRateLimitRuleExceeded
     │
     ├── Project / Network
-    │   ├── ErrProjectNotFound, ErrProjectAlreadyExists
+    │   ├── ErrProjectNotFound, ErrProjectAlreadyExists, ErrProjectMethodIgnored
     │   ├── ErrNetworkNotFound, ErrNetworkNotSupported, ErrNetworkInitializing
     │   ├── ErrNetworkNoUpstreamsAvailable
     │   ├── ErrUnknownNetworkID, ErrUnknownNetworkArchitecture
@@ -162,6 +162,7 @@ Legend:
 | 7 | `ErrAuthRateLimitRuleExceeded` | no (capacity) | yes | 429 | −32005 | auth-level budget |
 | 8 | `ErrProjectNotFound` | yes | yes | 404 | −32603 | project not configured |
 | 9 | `ErrProjectAlreadyExists` | n/a | n/a | — | — | startup duplicate |
+| 9b | `ErrProjectMethodIgnored` | yes | yes | 200 | −32601 | project `ignoreMethods` / `allowMethods` gate (`severity="info"`) |
 | 10 | `ErrNetworkNotFound` | yes | yes | 404 | −32603 | network not configured |
 | 11 | `ErrUnknownNetworkID` | yes | yes | 200 | −32603 | — |
 | 12 | `ErrUnknownNetworkArchitecture` | yes | yes | 200 | −32603 | — |
@@ -281,14 +282,16 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 8 | "execution timeout" | `ErrEndpointServerSideException` | −32015 | yes | yes |
 | 9 | Reverts: "reverted", "VM execution error", "VM Exception", "intrinsic gas too high", reth `RevertError { output: Some(0x…) \| None }` (−32603, no `data`; the `0x…` bytes become `data`) | `ErrEndpointExecutionException` | 3 | no | no (yes for `eth_sendRawTransaction`) |
 | 10 | "EVM error: InvalidJump" (Berachain) | `ErrEndpointExecutionException` | 3 | no | no (yes for `eth_sendRawTransaction`) |
+| 10b | go-ethereum EVM halts (`core/vm/errors.go`): "invalid jump destination", "stack underflow", "stack limit reached", "invalid opcode", "write protection", "return data out of bounds", "max call depth exceeded" | `ErrEndpointExecutionException` | 3 | no | no (yes for `eth_sendRawTransaction`) |
 | 11 | Duplicate-tx: "already known", "tx already in mempool", "transaction already exists", etc. — **must precede rule 14** | `ErrEndpointNonceException` (`already_known`) | −32003 | yes | no |
 | 12 | Nonce conflict: "nonce too low", "nonce has already been used" | `ErrEndpointNonceException` (`nonce_too_low`) | −32003 | yes | no |
 | 12b | Mempool policy rejections: "existing transaction had higher priority", "newer transaction had higher priority", "transaction fee too low", whole-message "rejected" (Monad `EthTxPoolDropReason`, surfaced as −32603 with no `data`); "underpriced" (geth-family "transaction underpriced", "replacement transaction underpriced") | `ErrEndpointExecutionException` | −32003 | no | no (yes for `eth_sendRawTransaction` — pool contents are node-local) |
 | 12c | Nonce gap: "nonce too high" (geth, reth, Nethermind; Besu −32006), "Transaction nonce is too distant from current sender nonce" (Besu), "nonce gap too large" (Erigon) | `ErrEndpointExecutionException` | −32003 | no | yes, every method — a lagging node reads the correct nonce as a gap |
 | 13 | "insufficient funds", "insufficient balance" | `ErrEndpointExecutionException` | −32003 | no | yes (`trace_*`/`debug_*`/`eth_trace*` only — state-reconstruction artifact; non-retried for writes & live simulations) |
-| 14 | code == −32003, "out of gas", "gas too low", "gas required exceeds allowance" (`eth_estimateGas` out of gas at its cap; go-ethereum estimator, seen on Arbitrum nitro), "IntrinsicGas" | `ErrEndpointExecutionException` | −32003 | no | no (yes for `eth_sendRawTransaction`) |
+| 14 | code == −32003, "out of gas", "gas too low", "gas required exceeds allowance" (`eth_estimateGas` out of gas at its cap; go-ethereum estimator, seen on Arbitrum nitro), "IntrinsicGas", "exceeds the configured cap" (go-ethereum `--rpc.txfeecap`) | `ErrEndpointExecutionException` | −32003 | no | no (yes for `eth_sendRawTransaction`) |
 | 14b | "invalid chain id" (the transaction's chainId does not match the network) | `ErrEndpointExecutionException` | −32003 | no | **no**, including `eth_sendRawTransaction` |
 | 14c | "exceeds block gas limit" (the transaction's gas limit is above the block gas limit) | `ErrEndpointExecutionException` | −32003 | no | **no**, including `eth_sendRawTransaction` |
+| 14d | "gas exceeds provider limit" (Monad), revm "…OutOfGas(N)" such as "InvalidTransaction(BasicOutOfGas(30000000))": the node's own gas budget | `ErrEndpointExecutionException` | −32000 | no | yes, every method — another upstream may allow more gas |
 | 15a | "not found"/"not available" AND ("Method"\|"module") | `ErrEndpointUnsupported` | −32601 | no | yes |
 | 15b | same outer AND ("header"\|"block"\|"transaction"\|"state") | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 15c | same outer, neither 15a nor 15b | `ErrEndpointClientSideException` | −32600 | yes | yes |
@@ -590,6 +593,7 @@ Past that threshold the verdict is immediate: the request does not wait out the 
 30. **A nonce gap keeps breakers closed and keeps failover.** "nonce too high" and its Besu/Erigon wordings come from nodes that keep no queue for future nonces. The node answered correctly, so rule 12c maps them to `ErrEndpointExecutionException`, which never counts toward the circuit breaker. The verdict is only as fresh as the node's head: a node that has not applied the sender's last mined transaction reads the correct next nonce as a gap. So every method keeps failover (a send, and an `eth_call` or `eth_estimateGas` that sets the nonce), and an up-to-date upstream answers, in a plain retry and in a consensus broadcast. A broadcast does not end on such a refusal while participants are outstanding, even when it meets the agreement threshold, because any acceptance wins. Before, they fell through to rule 20: each refusal was retried on every upstream and counted toward the breaker, so a relayer's nonce gap opened the breakers and refused its `eth_getTransactionCount` reads as well. Confirmed by `TestNetwork_SendRawTransaction_FireAndForget/NonceTooHigh*`.
 31. **The upstream sweep moves on after a retryable execution exception.** An execution exception marked retryable toward the network (rules 12b, 12c, 13 for tracing, 14 for `eth_sendRawTransaction`, and send reverts) asks the next upstream within the same network attempt, so failover needs no network retry policy. Before, the sweep ended at the first upstream and only a network retry reached the next one. A broadcast's consensus also waits for outstanding participants after such a refusal, for rules 12b and 12c alike.
 32. **Filecoin Lotus null rounds (`code 12`) are permanent `ErrEndpointMissingData`.** When Lotus answers `"requested epoch was a null round (N)"` with code `12`, eRPC wraps `ErrNullRound` inside `ErrEndpointMissingData` marked `permanentMissingData=true` while preserving native code `12`, message, and `data` on the wire. It stays retryable across upstreams once (so a minority fork or skewed `latest` still fails over to an upstream with a block), is never retried against the same upstream or after a delay, never opens the circuit breaker or increments upstream failure/wrong-empty counters, never gets overwritten by synthetic `null` in `unservedNull`/head-refusal, and participates in consensus as `ResponseTypeConsensusError` (`missingdata:permanent`) so agreeing participants short-circuit cleanly. Source: [`architecture/evm/error_normalizer.go`](https://github.com/erpc/erpc/blob/main/architecture/evm/error_normalizer.go), [`consensus/analysis_missing_data_test.go`](https://github.com/erpc/erpc/blob/main/consensus/analysis_missing_data_test.go).
+33. **Node limits are asked of each upstream once.** go-ethereum's fee cap (`tx fee (X ether) exceeds the configured cap (Y ether)`, rule 14) and revm's `…OutOfGas(N)` (rule 14d) are node configuration: vendors set different caps (30M and 50M gas seen on one chain). Each upstream answers once, then the request ends with the node's message. Before, both fell through to rule 20 and every network retry asked every upstream again (24 calls for one fee-cap send, 12-15 calls and 3.6 s for one gas-cap estimate). Other unclassified errors keep rule 20's retryable default.
 
 ### Observability
 
