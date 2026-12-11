@@ -271,8 +271,10 @@ func (n *clockNet) clockAsks(t *testing.T, total int) map[string]int {
 // early is the clock's last rungs and tail rungs that answered early.
 func (n *clockNet) early() float64 {
 	var sum float64
-	for _, kind := range []string{"probe", "retry"} {
-		sum += testutil.ToFloat64(telemetry.MetricHeadClockTotal.WithLabelValues(n.c.projectId(), n.c.networkLabel(), n.c.laneLabel(), kind, "early"))
+	for _, u := range n.ups {
+		for _, kind := range []string{"probe", "retry"} {
+			sum += testutil.ToFloat64(telemetry.MetricHeadClockTotal.WithLabelValues(n.c.projectId(), n.c.networkLabel(), n.c.laneLabel(), u.Id(), kind, "early"))
+		}
 	}
 	return sum
 }
