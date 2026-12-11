@@ -26,6 +26,8 @@ type PollDemand struct {
 	// active is latched: the pollers poll while it is set. False at boot,
 	// when only the boot poll runs. Stored only under mu.
 	active atomic.Bool
+	// wokeAt is the UnixNano when active last transitioned false -> true.
+	wokeAt atomic.Int64
 	woken  atomic.Pointer[chan struct{}]
 	// onChange runs under mu at each change of active, before a wake
 	// latches it: a woken poll's answer finds what it did.
@@ -68,7 +70,11 @@ func (d *PollDemand) Hold(open func() bool) {
 }
 
 func (d *PollDemand) demanded(now time.Time) bool {
-	return d.held.Load() || now.UnixNano()-d.lastAt.Load() < int64(d.cooldown)
+	if d.held.Load() {
+		return true
+	}
+	last := d.lastAt.Load()
+	return last > 0 && now.UnixNano()-last < int64(d.cooldown)
 }
 
 // Tick reports whether a poll's tick at now has demand, so it polls. A
@@ -102,6 +108,7 @@ func (d *PollDemand) wakeLocked() {
 	if d.active.Load() {
 		return
 	}
+	d.wokeAt.Store(time.Now().UnixNano())
 	if d.onChange != nil {
 		d.onChange(true)
 	}
@@ -114,6 +121,12 @@ func (d *PollDemand) wakeLocked() {
 // the first tick without demand.
 func (d *PollDemand) Active() bool {
 	return d.active.Load()
+}
+
+// WokeAt returns the UnixNano when the network last woke from quiet (or 0
+// before its first wake).
+func (d *PollDemand) WokeAt() int64 {
+	return d.wokeAt.Load()
 }
 
 // Woken is closed at the next wake.

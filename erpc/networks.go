@@ -168,8 +168,7 @@ type Network struct {
 
 	// pollDemand is the network's poll demand on this instance (spec §6.8):
 	// its upstreams' state pollers poll while it has demand.
-	pollDemand       *common.PollDemand
-	pollDemandWokeAt atomic.Int64
+	pollDemand *common.PollDemand
 }
 
 // ClientRequested marks a client request on the network (spec §6.8 poll
@@ -192,7 +191,10 @@ func (n *Network) PollDemandActive() bool {
 // PollDemandWokeAt returns the unix nanoseconds when the network last woke
 // from a quiet spell (or boot), or 0 when poll demand is absent or not yet woken.
 func (n *Network) PollDemandWokeAt() int64 {
-	return n.pollDemandWokeAt.Load()
+	if n.pollDemand == nil {
+		return 0
+	}
+	return n.pollDemand.WokeAt()
 }
 
 // pollDemandChanged runs at each change of the network's poll demand
@@ -207,7 +209,6 @@ func (n *Network) pollDemandChanged(active bool) {
 	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(v)
 	switch {
 	case active:
-		n.pollDemandWokeAt.Store(time.Now().UnixNano())
 		if n.metricsTracker != nil {
 			n.metricsTracker.ResumeHeads(n.networkId)
 		}
@@ -1122,7 +1123,7 @@ func (n *Network) refreshFinalized(ctx context.Context, sel string) {
 	if n.cfg != nil {
 		q = n.cfg.Evm.ServedTipQuorum()
 	}
-	woke := n.pollDemandWokeAt.Load()
+	woke := n.PollDemandWokeAt()
 	fresh, afterWake := 0, 0
 	s.each(func(u common.Upstream, _ int64) bool {
 		sp := u.(common.EvmUpstream).EvmStatePoller()
@@ -1144,10 +1145,13 @@ func (n *Network) refreshFinalized(ctx context.Context, sel string) {
 		defer t.Stop()
 		select {
 		case <-done:
+			if l.dirty.Load() {
+				n.refreshLaneRecovered(l)
+			}
 		case <-ctx.Done():
 		case <-t.C:
 		}
-	} else if woke > 0 && afterWake >= need && l.dirty.Load() {
+	} else if woke > 0 && afterWake >= need && l.finalizedRefreshedAt.Load() < woke && l.dirty.Load() {
 		n.refreshLaneRecovered(l)
 	}
 }

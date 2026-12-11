@@ -649,6 +649,7 @@ func (t *ChainTracker) clear() {
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
 	t.pendingHeld = make(map[string]bool)
+	t.headVoted = false
 	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
 	t.readAhead.Store(0)
