@@ -990,8 +990,9 @@ func (c *headClock) busy(id string) bool {
 }
 
 // dueTurns are the candidates whose turn is due by at (spec §6.8): each
-// is polled, and its last local fetch, the clock's included, was sent
-// its interval or more before at. At most ceil(Σ min(1, bt/I)) of them
+// is polled, its last local fetch, the clock's included, was sent its
+// interval or more before at, and no regional Head Mesh leader takes the
+// turn for this instance (meshCovers). At most ceil(Σ min(1, bt/I)) of them
 // a block, the lane's turns per block, the longest waiting first; wait
 // are the due voters past them, which wait a block, as their polls'
 // extra block allows: a block where two turns of a 0.28-a-block lane
@@ -1004,7 +1005,7 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 	}
 	var dues []due
 	for _, cand := range cands {
-		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) {
+		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) && !meshCovers(cand.poller, at) {
 			dues = append(dues, due{cand, last})
 		}
 	}
@@ -1018,6 +1019,14 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 		}
 	}
 	return turns, wait
+}
+
+// meshCovers reports whether a regional Head Mesh leader takes poller's
+// turn at at (EvmStatePoller.HeadMeshCovers): its fetch reaches this
+// instance as a shared head, so every pod fetching the turn would repeat it.
+func meshCovers(poller common.EvmStatePoller, at time.Time) bool {
+	m, ok := poller.(interface{ HeadMeshCovers(time.Time) bool })
+	return ok && m.HeadMeshCovers(at)
 }
 
 // turnsPerBlock is Σ min(1, bt/I) over cands: how many of their turns
