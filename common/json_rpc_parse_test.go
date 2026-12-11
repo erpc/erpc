@@ -3,10 +3,12 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,6 +182,213 @@ func TestParseFromStream_LargeResultZeroCopy(t *testing.T) {
 	// for resultCopy on every call, plus internal Sonic alloc. Post-fix
 	// the result-bytes are zero-copied.
 	t.Logf("AllocsPerRun=%v for 1 MiB result", avgBytes)
+}
+
+// TestParseFromStream_LargeResultMemory verifies that parsing a large
+// eth_getLogs array through the arm64 stdlib fallback allocates ~1x the body
+// (vs 9-13x from sonic's arm64 optdec DOM) and caps zero-copy slices so append
+// cannot alias buffer slack. Calls parseFromStream(..., true) so amd64 CI
+// exercises the exact arm64 decode path too.
+func TestParseFromStream_LargeResultMemory(t *testing.T) {
+	maxRatio := 1.5
+	if raceEnabled {
+		// -race adds an extra body-sized allocation in util.ReadAll.
+		maxRatio = 2.5
+	}
+
+	envelope := buildLargeLogsEnvelope(20_000)
+
+	parse := func() *JsonRpcResponse {
+		r := &JsonRpcResponse{}
+		require.NoError(t, r.parseFromStream(nil, bytes.NewReader(envelope), len(envelope), true))
+		return r
+	}
+	parse() // warm-up
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := parse()
+	runtime.ReadMemStats(&after)
+
+	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(envelope))
+	t.Logf("parse of a %d-byte body via stdlib large path allocated %.3fx the body", len(envelope), ratio)
+	assert.Less(t, ratio, maxRatio)
+
+	got := r.GetResultBytes()
+	assert.Equal(t, envelope[len(`{"jsonrpc":"2.0","id":1,"result":`):len(envelope)-1], got)
+	assert.Equal(t, len(got), cap(got), "zero-copy result slice must be 3-index capped so append cannot alias buffer slack")
+}
+
+// TestParseFromStream_StdlibLargePathParity exercises the >256 KiB stdlib
+// decode branch on every architecture (including amd64 CI) and checks parity
+// with SonicCfg on valid responses, raw control bytes, and strictness edges.
+func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
+	pad := strings.Repeat("a", largeResultZeroCopyThreshold+1024)
+	padOver2MiB := strings.Repeat("b", stdlibSyntaxFallbackMaxBytes+1024)
+	// Probe SonicCfg capabilities at runtime so expectations hold across amd64,
+	// arm64, and Go versions where sonic falls back to encoding/json (Go 1.27+).
+	// Note: on arm64 (Go 1.26), sonic's optdec already rejects invalid escapes
+	// and trailing commas; only amd64's SIMD skipper skips them unvalidated.
+	var probe struct {
+		Result sonic.NoCopyRawMessage `json:"result"`
+	}
+	sonicToleratesControlBytes := SonicCfg.Unmarshal([]byte(`{"result":"a`+"\t"+`b"}`), &probe) == nil
+	sonicSkipsUnvalidated := SonicCfg.Unmarshal([]byte(`{"result":"a\qb"}`), &probe) == nil
+
+	cases := []struct {
+		name           string
+		body           string
+		wantID         any
+		wantRes        string
+		wantErrCode    int
+		wantErrMsg     string
+		wantSonicParse bool
+		wantStdParse   bool
+	}{
+		{
+			name:    "large_result",
+			body:    fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"result":%q}`, pad),
+			wantID:  int64(7),
+			wantRes: fmt.Sprintf(`%q`, pad),
+		},
+		{
+			name:    "duplicate_result_last_wins",
+			body:    fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"result":"0x1","result":%q}`, pad),
+			wantID:  int64(9),
+			wantRes: fmt.Sprintf(`%q`, pad),
+		},
+		{
+			name:    "uppercase_Result_key",
+			body:    fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"Result":%q}`, pad),
+			wantID:  int64(11),
+			wantRes: fmt.Sprintf(`%q`, pad),
+		},
+		{
+			name:        "large_error",
+			body:        fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"error":{"code":-32000,"message":%q}}`, pad),
+			wantID:      int64(13),
+			wantErrCode: -32000,
+			wantErrMsg:  pad,
+		},
+		{
+			name:           "raw_tab_in_result_under_2mib_parity",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":14,"result":"%s`+"\t"+`end"}`, pad),
+			wantID:         int64(14),
+			wantRes:        fmt.Sprintf(`"%s`+"\t"+`end"`, pad),
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   !sonicToleratesControlBytes,
+		},
+		{
+			name:           "raw_lf_in_error_msg_under_2mib_parity",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":16,"error":{"code":3,"message":"execution reverted:`+"\n"+`insufficient balance","data":"0x%s"}}`, pad),
+			wantID:         int64(16),
+			wantErrCode:    3,
+			wantErrMsg:     "execution reverted:\ninsufficient balance",
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   !sonicToleratesControlBytes,
+		},
+		{
+			name:           "raw_tab_over_2mib_guarded",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":17,"result":"%s`+"\t"+`end"}`, padOver2MiB),
+			wantID:         int64(17),
+			wantRes:        fmt.Sprintf(`"%s`+"\t"+`end"`, padOver2MiB),
+			wantSonicParse: !sonicToleratesControlBytes,
+			wantStdParse:   true,
+		},
+		{
+			name:           "invalid_escape_in_result",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":18,"result":"%s\q"}`, pad),
+			wantID:         int64(18),
+			wantRes:        fmt.Sprintf(`"%s\q"`, pad),
+			wantSonicParse: !sonicSkipsUnvalidated,
+			wantStdParse:   !sonicSkipsUnvalidated,
+		},
+		{
+			name:           "trailing_comma_in_result",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"result":[%q,]}`, pad),
+			wantID:         int64(19),
+			wantRes:        fmt.Sprintf(`[%q,]`, pad),
+			wantSonicParse: !sonicSkipsUnvalidated,
+			wantStdParse:   !sonicSkipsUnvalidated,
+		},
+		{
+			name:           "invalid_json_body",
+			body:           fmt.Sprintf(`{"jsonrpc":"2.0","id":15,"result":%q} trailing`, pad),
+			wantSonicParse: true,
+			wantStdParse:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, useStdlib := range []bool{false, true} {
+			mode := "sonic"
+			wantParse := tc.wantSonicParse
+			if useStdlib {
+				mode = "stdlib"
+				wantParse = tc.wantStdParse
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				r := &JsonRpcResponse{}
+				err := r.parseFromStream(nil, strings.NewReader(tc.body), len(tc.body), useStdlib)
+				if wantParse {
+					require.Error(t, err)
+					assert.Equal(t, tc.body, r.GetResultString())
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantID, r.ID())
+				if tc.wantErrCode != 0 {
+					require.NotNil(t, r.Error)
+					assert.Equal(t, tc.wantErrCode, r.Error.Code)
+					assert.Equal(t, tc.wantErrMsg, r.Error.Message)
+				} else {
+					got := r.GetResultBytes()
+					assert.Equal(t, tc.wantRes, string(got))
+					assert.Equal(t, len(got), cap(got))
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkParseFromStream_LargeResult(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		logs int
+	}{
+		{"400KB", 1000},
+		{"8MB", 20_000},
+	} {
+		envelope := buildLargeLogsEnvelope(tc.logs)
+		for _, useStdlib := range []bool{false, true} {
+			mode := "sonic"
+			if useStdlib {
+				mode = "stdlib"
+			}
+			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					r := &JsonRpcResponse{}
+					if err := r.parseFromStream(nil, bytes.NewReader(envelope), len(envelope), useStdlib); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func buildLargeLogsEnvelope(logs int) []byte {
+	var b bytes.Buffer
+	b.WriteString(`{"jsonrpc":"2.0","id":1,"result":[`)
+	for i := range logs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"address":"0x%040x","topics":["0x%064x","0x%064x"],"data":"0x%0128x","blockNumber":"0x%x","logIndex":"0x%x","removed":false}`, i, i, i+1, i, 1000+i, i)
+	}
+	b.WriteString(`]}`)
+	return b.Bytes()
 }
 
 func peek(b []byte, n int) string {

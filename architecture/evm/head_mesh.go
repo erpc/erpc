@@ -14,6 +14,13 @@ const (
 	headMeshMaxClockDriftAge = 15 * time.Minute
 	headMeshMaxOpTimeout     = 500 * time.Millisecond
 	headMeshMaxLeaseTtl      = 10 * time.Minute
+	// headMeshTrustRun is how many shared heads in a row one pod must
+	// publish on time (headMeshBudget) before a follower skips its own
+	// fetch. Until then, after any late head and after a head from another
+	// pod, it polls the upstream itself: a stuck or flapping leader, or a
+	// burst of fallback fetches from many pods, costs fetches, never
+	// freshness.
+	headMeshTrustRun = 3
 )
 
 func (e *EvmStatePoller) initHeadMesh(sharedState data.SharedStateRegistry) {
@@ -31,7 +38,6 @@ func (e *EvmStatePoller) initHeadMesh(sharedState data.SharedStateRegistry) {
 	}
 	e.sharedHead = shv
 	e.headMeshCfg = hmCfg
-	e.headMeshStartedAt = time.Now()
 	shv.OnHeader(e.onSharedHead)
 }
 
@@ -45,12 +51,25 @@ func (e *EvmStatePoller) headMeshOpTimeout() time.Duration {
 	return t
 }
 
-func (e *EvmStatePoller) headMeshLeaseTtl(pace time.Duration) time.Duration {
+// headMeshPace is how far apart the leader's fetches of the upstream lie at
+// most: its poll interval, never below the cadence, and the block a clock
+// turn may land after it (latestPace).
+func (e *EvmStatePoller) headMeshPace() time.Duration {
+	pace := e.pollCadence()
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
+		pace = max(pace, cfg.Evm.StatePollerInterval.Duration())
+	}
+	return pace + min(e.tracker.GetNetworkBlockTime(e.upstream.NetworkId()), pace)
+}
+
+// headMeshLeaseTtl outlives two of the leader's paces, so a healthy leader
+// keeps the lease from one fetch to the next.
+func (e *EvmStatePoller) headMeshLeaseTtl() time.Duration {
 	ttl := 15 * time.Second
 	if e.headMeshCfg != nil && e.headMeshCfg.LeaseTtl.Duration() > 0 {
 		ttl = e.headMeshCfg.LeaseTtl.Duration()
 	}
-	if scaled := 2 * pace; scaled > ttl {
+	if scaled := 2 * e.headMeshPace(); scaled > ttl {
 		ttl = min(scaled, headMeshMaxLeaseTtl)
 	}
 	return ttl
@@ -58,27 +77,43 @@ func (e *EvmStatePoller) headMeshLeaseTtl(pace time.Duration) time.Duration {
 
 func (e *EvmStatePoller) headMeshSnapshotTtl() time.Duration {
 	ttl := 60 * time.Second
-	pace := e.pollCadence()
-	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
-		if iv := cfg.Evm.StatePollerInterval.Duration(); iv > pace {
-			pace = iv
-		}
-	}
-	if lease := e.headMeshLeaseTtl(pace); 3*lease > ttl {
+	if lease := e.headMeshLeaseTtl(); 3*lease > ttl {
 		ttl = min(3*lease, headMeshMaxClockDriftAge)
 	}
 	return ttl
 }
 
-func (e *EvmStatePoller) headMeshFallbackBudget(pace time.Duration) time.Duration {
+// headMeshBudget is how old a shared head may be at pace: pace and
+// FallbackAfter.
+func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
 	fb := 2 * time.Second
 	if e.headMeshCfg != nil && e.headMeshCfg.FallbackAfter.Duration() > 0 {
 		fb = e.headMeshCfg.FallbackAfter.Duration()
 	}
-	if pace > 0 {
-		return pace + fb
+	return pace + fb
+}
+
+// headMeshFollows returns the last shared head's send time, and whether
+// this pod follows the regional leader at now: it does not hold the lease
+// itself, one pod published headMeshTrustRun heads on time in a row, and
+// the last is younger than maxAge. A lease holder never follows: the heads
+// it hears are other pods' fallback fetches, not a leader's.
+func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
+	e.headMeshMu.RLock()
+	at, run, leaseUntil := e.sharedHeadAt, e.sharedHeadRun, e.headMeshLeaseUntil
+	e.headMeshMu.RUnlock()
+	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(at) < maxAge
+}
+
+// HeadMeshCovers reports whether the regional leader takes this upstream's
+// block clock turn at at: the pod follows a leader whose last head is
+// younger than the leader's pace allows (dueTurns).
+func (e *EvmStatePoller) HeadMeshCovers(at time.Time) bool {
+	if e.IsObjectNull() || e.sharedHead == nil {
+		return false
 	}
-	return fb
+	_, ok := e.headMeshFollows(at, e.headMeshBudget(e.headMeshPace()))
+	return ok
 }
 
 func (e *EvmStatePoller) emitHeadMeshEvent(event string) {
@@ -112,14 +147,23 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		return
 	}
 
+	budget := e.headMeshBudget(e.headMeshPace())
 	e.headMeshMu.Lock()
 	if !e.sharedHeadAt.IsZero() && sentAt.Before(e.sharedHeadAt) {
 		e.headMeshMu.Unlock()
 		return
 	}
+	// Only one pod's on-time heads build trust: an unnamed publisher, or
+	// heads from several pods in a burst, prove no leader.
+	if st.UpdatedBy != "" && st.UpdatedBy == e.sharedHeadBy && sentAt.Sub(e.sharedHeadAt) < budget {
+		e.sharedHeadRun++
+	} else {
+		e.sharedHeadRun = 1
+	}
 	e.sharedHeadHeader = sh
 	e.sharedHeadAt = sentAt
 	e.sharedHeadRecvAt = recvAt
+	e.sharedHeadBy = st.UpdatedBy
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("received")
@@ -183,59 +227,37 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 	return time.Time{}, false
 }
 
-// tryHeadMeshLease coordinates the regional single-leader poller lease for an
-// AskPoll/AskClock that would otherwise start a new upstream HTTP fetch.
-// Returning (_, true) means a healthy regional leader holds the lease and this
-// follower skips the local HTTP fetch.
+// tryHeadMeshLease meets an AskPoll/AskClock at pace that would start an
+// upstream fetch: (at, true) skips the fetch for the shared head sent at
+// at; false fetches locally, as the lease's leader, on a lease error, or
+// unless the pod follows the leader (headMeshFollows) within the pace.
 func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duration) (time.Time, bool) {
-	if e.sharedHead == nil {
-		return time.Time{}, false
-	}
-
-	budget := e.headMeshFallbackBudget(pace)
-
-	if e.headMeshCfg.IsFollowerOnly() {
-		e.headMeshMu.RLock()
-		sharedAt := e.sharedHeadAt
-		sharedRecv := e.sharedHeadRecvAt
-		e.headMeshMu.RUnlock()
-		if !sharedRecv.IsZero() && time.Since(sharedRecv) < budget {
-			e.emitHeadMeshEvent("follower_skip")
-			return sharedAt, true
+	if !e.headMeshCfg.IsFollowerOnly() {
+		ttl := e.headMeshLeaseTtl()
+		leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
+		acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, ttl)
+		cancel()
+		if err != nil {
+			e.logger.Debug().Err(err).Msg("head mesh lease check failed; falling back to local poll")
+			e.emitHeadMeshEvent("lease_error_fallback")
+			return time.Time{}, false
 		}
-		e.emitHeadMeshEvent("stale_fallback")
-		return time.Time{}, false
+		var leaseUntil time.Time
+		if acquired {
+			leaseUntil = time.Now().Add(ttl)
+		}
+		e.headMeshMu.Lock()
+		e.headMeshLeaseUntil = leaseUntil
+		e.headMeshMu.Unlock()
+		if acquired {
+			return time.Time{}, false
+		}
 	}
-
-	leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
-	defer cancel()
-	acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, e.headMeshLeaseTtl(pace))
-	if err != nil {
-		e.logger.Debug().Err(err).Msg("head mesh lease check failed; falling back to local poll")
-		e.emitHeadMeshEvent("lease_error_fallback")
-		return time.Time{}, false
-	}
-	if acquired {
-		return time.Time{}, false
-	}
-
-	// Read the latest shared snapshot after the lease round-trip so a header
-	// published while TryAcquireLease was in flight still counts as fresh.
-	e.headMeshMu.RLock()
-	sharedAt := e.sharedHeadAt
-	sharedRecv := e.sharedHeadRecvAt
-	e.headMeshMu.RUnlock()
-
-	now := time.Now()
-	if !sharedRecv.IsZero() && now.Sub(sharedRecv) < budget {
+	// Read the shared head after the lease round-trip, so one published
+	// while TryAcquireLease was in flight counts.
+	if at, ok := e.headMeshFollows(time.Now(), e.headMeshBudget(pace)); ok {
 		e.emitHeadMeshEvent("follower_skip")
-		return sharedAt, true
-	}
-	// Brief startup grace window while a healthy leader finishes its first poll.
-	// Return a zero evidence timestamp because no real header has arrived yet.
-	if sharedRecv.IsZero() && now.Sub(e.headMeshStartedAt) < e.headMeshCfg.FallbackAfter.Duration() {
-		e.emitHeadMeshEvent("follower_skip")
-		return time.Time{}, true
+		return at, true
 	}
 	e.emitHeadMeshEvent("stale_fallback")
 	return time.Time{}, false

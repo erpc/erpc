@@ -1,6 +1,7 @@
 package data
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -130,11 +131,16 @@ func (m *MemoryConnector) Set(ctx context.Context, partitionKey, rangeKey string
 
 	key := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
 
+	// Copy value out of the caller's slice so cached entries neither retain
+	// oversized upstream read buffers (cap > len on chunked >256 KiB responses)
+	// nor alias memory the caller may later mutate (see Connector.Set contract).
+	stored := bytes.Clone(value)
+
 	if ttl != nil && *ttl > 0 {
-		if m.cache.SetWithTTL(key, value, 0, *ttl) {
+		if m.cache.SetWithTTL(key, stored, 0, *ttl) {
 			m.trackKey(key)
 		}
-	} else if m.cache.Set(key, value, 0) {
+	} else if m.cache.Set(key, stored, 0) {
 		m.trackKey(key)
 	}
 
