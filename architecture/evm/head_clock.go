@@ -1969,11 +1969,8 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	if edge == nil || t.state.Load().viewHead() == nil {
 		return
 	}
-	if number {
-		woke := t.pollDemandWokeAt()
-		if woke == 0 || t.headReportedAt.Load() >= woke {
-			return
-		}
+	if number && !t.AwaitingWakeHead() {
+		return
 	}
 	w := time.NewTimer(t.W())
 	defer w.Stop()
@@ -1982,6 +1979,14 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	case <-ctx.Done():
 	case <-w.C:
 	}
+}
+
+// AwaitingWakeHead reports whether the network woke from a quiet spell and
+// no non-held head report or idle edge has completed since the wake (§6.8
+// poll demand).
+func (t *ChainTracker) AwaitingWakeHead() bool {
+	woke := t.pollDemandWokeAt()
+	return woke > 0 && t.headReportedAt.Load() < woke
 }
 
 func (t *ChainTracker) pollDemandWokeAt() int64 {

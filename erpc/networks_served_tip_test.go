@@ -2210,6 +2210,16 @@ func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Build a valid stage-1 latest header (block 12_000, > maxBackfill ahead
+	// of pre-spell 10_000 as after an hour-long quiet spell) so the chain
+	// tracker adopts it as a new root and does not clamp finalized (11_900)
+	// down to pre-spell latest (10_000).
+	vh0 := newVerifyingHeader(t, 10_000, "0x0000000000000000000000000000000000000000000000000000000000000000", uint64(time.Now().Add(-2*time.Hour).Unix()))
+	latestStage0 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh0.raw[:len(vh0.raw)-1]) + `,"hash":"` + vh0.hash + `"}}`)
+	vh1 := newVerifyingHeader(t, 12_000, "0x0000000000000000000000000000000000000000000000000000000000000001", uint64(time.Now().Add(-time.Hour).Unix()))
+	latestStage1 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh1.raw[:len(vh1.raw)-1]) + `,"hash":"` + vh1.hash + `"}}`)
+	vh2 := newVerifyingHeader(t, 14_000, "0x0000000000000000000000000000000000000000000000000000000000000002", uint64(time.Now().Unix()))
+	latestStage2 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh2.raw[:len(vh2.raw)-1]) + `,"hash":"` + vh2.hash + `"}}`)
 	var stage atomic.Int32
 	for _, id := range []string{"fin-wake-a", "fin-wake-b"} {
 		id := id
@@ -2217,11 +2227,50 @@ func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
 			req.Post("").
 				Persist().
 				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 0 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				JSON(latestStage0)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 1 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				Delay(80 * time.Millisecond).
+				JSON(latestStage1)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 2 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				Delay(80 * time.Millisecond).
+				JSON(latestStage2)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
 					return r.URL.Host == id+".localhost" && stage.Load() == 1 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
 				}).
 				Reply(200).
-				Delay(40 * time.Millisecond).
-				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`))
+				Delay(30 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x2e7c","timestamp":"0x6702b600"}}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 2 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				Delay(30 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x364c","timestamp":"0x6702c400"}}`))
 		})
 		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
 			req.Post("").
@@ -2241,6 +2290,7 @@ func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
 		cfg.PollDemandCooldown = common.Duration(50 * time.Millisecond)
 	})
 
+	network.sources.start(ctx)
 	setServedTipFinalized(t, ups[0], 9_998)
 	setServedTipFinalized(t, ups[1], 9_998)
 
@@ -2258,7 +2308,26 @@ func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
 	r.SetNetwork(network)
 	h := network.EvmHead(ctx, r)
 	require.NotNil(t, h)
-	assert.Equal(t, int64(9_999), h.Finalized, "first finalized read after a quiet spell must wait for the refresh instead of serving pre-spell finalized")
+	assert.Equal(t, int64(11_900), h.Finalized, "first finalized read after a quiet spell must wait for both finalized and latest refreshes so viewHead does not clamp finalized to the pre-spell latest")
+	assert.Equal(t, int64(12_000), h.Latest, "first finalized read after a quiet spell must also advance the tracker head")
+
+	// A second quiet spell woken by a request naming BOTH finalized and latest
+	// (eth_getLogs fromBlock:"finalized" toBlock:"latest") also refreshes both
+	// concurrently within W.
+	require.Eventually(t, func() bool { return !network.PollDemandActive() }, 2*time.Second, 10*time.Millisecond,
+		"network must re-enter a quiet spell")
+	time.Sleep(2*w + 50*time.Millisecond)
+
+	stage.Store(2)
+	network.ClientRequested()
+
+	rBoth := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"finalized","toBlock":"latest"}]}`))
+	rBoth.SetNetwork(network)
+	startBoth := time.Now()
+	hBoth := network.EvmHead(ctx, rBoth)
+	assert.Less(t, time.Since(startBoth), w, "concurrent finalized+latest wake must finish well within W")
+	assert.Equal(t, int64(13_900), hBoth.Finalized, "finalized+latest wake must advance finalized")
+	assert.Equal(t, int64(14_000), hBoth.Latest, "finalized+latest wake must advance latest")
 
 	// SVM networks do not instantiate poll demand (EVM only).
 	svmNet, err := NewNetwork(ctx, &log.Logger, "proj", &common.NetworkConfig{
