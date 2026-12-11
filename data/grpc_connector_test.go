@@ -29,12 +29,14 @@ import (
 // does: each tag maps to a fixed block (number, timestamp).
 type bdsTestServer struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chainID  uint64
-	chainErr error
-	blocks   map[string][2]uint64
-	calls    atomic.Int64
-	mdMu     sync.Mutex
-	lastMD   metadata.MD
+	chainID     uint64
+	chainErr    error
+	blocks      map[string][2]uint64
+	coldBlocks  map[string]bool
+	calls       atomic.Int64
+	mdMu        sync.Mutex
+	lastMD      metadata.MD
+	lastChainMD metadata.MD
 }
 
 func (s *bdsTestServer) recordMD(ctx context.Context) {
@@ -53,6 +55,10 @@ func (s *bdsTestServer) snapshotMD() metadata.MD {
 func (s *bdsTestServer) ChainId(ctx context.Context, _ *evm.ChainIdRequest) (*evm.ChainIdResponse, error) {
 	s.calls.Add(1)
 	s.recordMD(ctx)
+	md, _ := metadata.FromIncomingContext(ctx)
+	s.mdMu.Lock()
+	s.lastChainMD = md.Copy()
+	s.mdMu.Unlock()
 	if s.chainErr != nil {
 		return nil, s.chainErr
 	}
@@ -62,6 +68,14 @@ func (s *bdsTestServer) ChainId(ctx context.Context, _ *evm.ChainIdRequest) (*ev
 func (s *bdsTestServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
 	s.calls.Add(1)
 	s.recordMD(ctx)
+	if s.coldBlocks[req.GetBlockNumber()] {
+		md, _ := metadata.FromIncomingContext(ctx)
+		for _, v := range md.Get("x-read-tier") {
+			if v == "memory-only" {
+				return nil, status.Error(codes.OutOfRange, "block outside memory tier")
+			}
+		}
+	}
 	b, ok := s.blocks[req.GetBlockNumber()]
 	if !ok {
 		return &evm.GetBlockResponse{}, nil
@@ -370,4 +384,94 @@ func TestGrpcConnector_ForwardUserId_IsOptIn(t *testing.T) {
 	assert.Equal(t, []string{"edge-rpc"}, md.Get("x-goldsky-caller"))
 	assert.Equal(t, []string{"edge-user-42"}, md.Get("x-erpc-user-id"),
 		"gRPC cache connector must forward user id when forwardUserId is true")
+}
+
+func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *testing.T) {
+	srv := &bdsTestServer{
+		chainID: 1,
+		blocks: map[string][2]uint64{
+			"earliest":  {10, 100},
+			"latest":    {500, 5_000},
+			"finalized": {400, 4_000},
+			"0x10":      {16, 1_000},
+			"0x14":      {20, 2_000},
+		},
+		coldBlocks: map[string]bool{
+			"earliest": true,
+			"0x10":     true,
+		},
+	}
+	addr := startBdsTestServer(t, srv)
+
+	gc := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers:       []string{addr},
+		Headers:       map[string]string{"x-caller": "cache-client"},
+		GetHeaders:    map[string]string{"x-read-tier": "memory-only"},
+		ForwardUserId: true,
+	})
+
+	// Bootstrap ChainId probe must not attach getHeaders.
+	srv.mdMu.Lock()
+	chainMD := srv.lastChainMD.Copy()
+	srv.mdMu.Unlock()
+	assert.Empty(t, chainMD.Get("x-read-tier"))
+
+	// Background head poller must not attach getHeaders (so cold earliest resolves).
+	gc.pollBlockHeadsOnce(context.Background())
+	gc.mu.RLock()
+	assert.Equal(t, uint64(10), gc.earliestByNetwork["evm:1"])
+	gc.mu.RUnlock()
+
+	makeReq := func(blockHex string) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["%s",false]}`, blockHex,
+		)))
+		req.SetNetwork(fakeBlockNumberNetwork{})
+		req.SetUserFromTrustedHeader("user-42")
+		return req
+	}
+
+	// Wrap in FailsafeConnector with a tight 2/2 circuit breaker to prove
+	// OUT_OF_RANGE / MissingData responses count as clean cache misses.
+	lg := zerolog.Nop()
+	fc, err := NewFailsafeConnector(context.Background(), &lg, gc, []*common.FailsafeConfig{{
+		MatchMethod: "*",
+		Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(250 * time.Millisecond)},
+		CircuitBreaker: &common.CircuitBreakerPolicyConfig{
+			FailureThresholdCount:    2,
+			FailureThresholdCapacity: 2,
+			HalfOpenAfter:            common.Duration(time.Minute),
+		},
+	}}, nil)
+	require.NoError(t, err)
+
+	// Repeated misses must all return ErrRecordNotFound and keep the breaker closed.
+	for range 5 {
+		_, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", makeReq("0x10"))
+		require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "expected miss, got %v", err)
+	}
+	md := srv.snapshotMD()
+	assert.Equal(t, []string{"memory-only"}, md.Get("x-read-tier"))
+	assert.Equal(t, []string{"cache-client"}, md.Get("x-caller"))
+	assert.Equal(t, []string{"user-42"}, md.Get("x-erpc-user-id"))
+
+	// Present block hits immediately with the breaker still closed.
+	got, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"number":"0x14"`)
+
+	// Precedence: operator-pinned grpc.headers override matching getHeaders keys.
+	gcPinned := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers: []string{addr},
+		Headers: map[string]string{
+			"x-caller":    "cache-client",
+			"x-read-tier": "any",
+		},
+		GetHeaders: map[string]string{
+			"x-read-tier": "memory-only",
+		},
+	})
+	_, err = gcPinned.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"any"}, srv.snapshotMD().Get("x-read-tier"))
 }

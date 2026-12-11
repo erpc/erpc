@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	grpcmd "google.golang.org/grpc/metadata"
 )
 
 const GrpcDriverName = "grpc"
@@ -47,9 +49,11 @@ type GrpcConnector struct {
 	// latest block per network, number and timestamp in lockstep (see recordLatest)
 	latestByNetwork map[string]latestBlock
 	// headers to apply to all clients
-	headers     map[string]string
-	initializer *util.Initializer
-	getTimeout  time.Duration
+	headers map[string]string
+	// flattened key/value metadata pairs attached only on cache Get() calls
+	getHeaderPairs []string
+	initializer    *util.Initializer
+	getTimeout     time.Duration
 }
 
 var _ Connector = (*GrpcConnector)(nil)
@@ -127,6 +131,19 @@ func NewGrpcConnector(
 	if cfg.Headers != nil {
 		for k, v := range cfg.Headers {
 			gc.headers[k] = v
+		}
+	}
+	if len(cfg.GetHeaders) > 0 {
+		keys := make([]string, 0, len(cfg.GetHeaders))
+		for k := range cfg.GetHeaders {
+			if k != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		gc.getHeaderPairs = make([]string, 0, len(keys)*2)
+		for _, k := range keys {
+			gc.getHeaderPairs = append(gc.getHeaderPairs, strings.ToLower(k), cfg.GetHeaders[k])
 		}
 	}
 
@@ -379,6 +396,9 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 			defer cancel()
 		}
 	}
+	if len(g.getHeaderPairs) > 0 {
+		callCtx = grpcmd.AppendToOutgoingContext(callCtx, g.getHeaderPairs...)
+	}
 
 	// The backing reader has no eth_blockNumber RPC; derive it from the latest
 	// block. Read getBlockByNumber("latest") and return just its number in the
@@ -401,9 +421,10 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 		} else {
 			span.SetAttributes(attribute.String("grpc.send_result", "nil_response"))
 		}
-		// The reader refuses what it does not store (another tracer, a
-		// balance at a tag): that is a miss, not a connector error.
-		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+		// The reader refuses what it does not support or does not hold
+		// (UNIMPLEMENTED, NOT_FOUND, OUT_OF_RANGE): that is a clean cache
+		// miss, not a connector error that should trip the circuit breaker.
+		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported, common.ErrCodeEndpointMissingData) {
 			return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
 		}
 		return nil, err
