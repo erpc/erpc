@@ -1911,11 +1911,14 @@ func (s *chaosSeed) orphanCached() {
 
 func (s *chaosSeed) mailboxBurst() {
 	v := s.pick(s.wsA, s.wsB)
+	// Every pushed head is counted once: by intake's outcome, or as
+	// superseded in the push queue, which drops the oldest queued head
+	// past 64 while intake falls behind the socket.
 	heads := func() (n float64) {
 		for _, o := range []string{"voted", "duplicate", "gated_voter", "gated_identity", "malformed"} {
 			n += testutil.ToFloat64(telemetry.MetricChainTrackerSourceHeadsTotal.WithLabelValues("test_ws", "evm:123", v.ID, o))
 		}
-		return n
+		return n + testutil.ToFloat64(telemetry.MetricUpstreamSubscriptionHeadsSupersededTotal.WithLabelValues("test_ws", "evm:123", v.ID))
 	}
 	stalled, release := s.hook.stallOn(v.ID)
 	select {
@@ -1937,7 +1940,7 @@ func (s *chaosSeed) mailboxBurst() {
 		burst[i] = b.JSON()
 	}
 	pushed := v.Push(burst...)
-	require.Eventually(s.t, func() bool { return heads()-before >= float64(pushed) }, 5*time.Second, 10*time.Millisecond, "intake takes the burst")
+	require.Eventually(s.t, func() bool { return heads()-before >= float64(pushed) }, 5*time.Second, 10*time.Millisecond, "intake takes or supersedes the burst")
 	handled := s.hook.countFrom(v.ID)
 	release()
 	s.addQuiet(interval{from, time.Now()})

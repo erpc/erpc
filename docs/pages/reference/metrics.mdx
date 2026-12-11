@@ -347,6 +347,7 @@ All metric names carry the `erpc_` prefix. Full definitions: <SourceLink file="t
 | `erpc_upstream_subscriptions_active` | gauge | project, network, upstream, kind | `eth_subscribe` subscriptions live on upstream WebSocket connections: `newHeads` on each subscription source, plus `newPendingTransactions` while a client subscribes to it. |
 | `erpc_upstream_subscription_events_total` | counter | project, network, upstream, kind | Subscription notifications received from upstreams, before dedup. |
 | `erpc_upstream_subscription_event_bytes_total` | counter | project, network, upstream, kind | Bytes of those notifications. |
+| `erpc_upstream_subscription_heads_superseded_total` | counter | project, network, upstream | `newHeads` pushes dropped before intake: with 64 heads queued for intake, a newer push supersedes the oldest queued one. A rising rate means intake falls behind that upstream's socket. |
 | `erpc_subscription_dedup_dropped_total` | counter | project, network, kind | `newPendingTransactions` events dropped as duplicates of one already delivered from another upstream. |
 | `erpc_subscription_dedup_entries` | gauge | project, network | Keys held by the network's `newPendingTransactions` dedup window. |
 | `erpc_network_subscription_last_head_timestamp_seconds` | gauge | project, network | Unix time the network-wide chain tracker's confirmed head last changed. Alert on `time() - this` well past the block time: heads have stopped. |
