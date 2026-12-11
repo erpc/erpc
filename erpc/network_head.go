@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -67,11 +68,26 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 		req.ApplyDirectiveDefaults(n.cfg.DirectiveDefaults)
 	}
 	s := n.requestScope(ctx, req)
-	if evm.NamesFinalizedTag(ctx, req) {
+	finalized := evm.NamesFinalizedTag(ctx, req)
+	reads, number := evm.ReadsLatest(ctx, n, req)
+	t := n.laneTracker(s.sel)
+	if finalized && t != nil && t.AwaitingWakeHead() {
+		// viewHead clamps Finalized to Latest, so the first finalized read
+		// after a quiet spell needs a fresh Latest head alongside the
+		// finalized refresh; run both concurrently so the total wait is ≤ W.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t.LatestRead(ctx, number || !reads)
+		}()
 		n.refreshFinalized(ctx, s.sel)
-	}
-	if reads, number := evm.ReadsLatest(ctx, n, req); reads {
-		if t := n.laneTracker(s.sel); t != nil {
+		wg.Wait()
+	} else {
+		if finalized {
+			n.refreshFinalized(ctx, s.sel)
+		}
+		if reads && t != nil {
 			t.LatestRead(ctx, number)
 		}
 	}
