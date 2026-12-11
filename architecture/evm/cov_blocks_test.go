@@ -312,7 +312,9 @@ func TestCovBlocks_SendRawTransaction_NonceTooLowVerification(t *testing.T) {
 	assert.Nil(t, out)
 	require.Error(t, err)
 	assert.Equal(t, 1, probed)
-	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointClientSideException))
+	// The lookup answered an error: no verdict, so the refusal stays
+	// retryable toward the network.
+	assert.True(t, common.IsRetryableExecutionException(err))
 	var jre *common.ErrJsonRpcExceptionInternal
 	require.True(t, errors.As(err, &jre))
 	assert.Equal(t, common.JsonRpcErrorTransactionRejected, jre.NormalizedCode())
