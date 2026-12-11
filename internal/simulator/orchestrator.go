@@ -626,6 +626,7 @@ func (o *Orchestrator) Execute(ctx context.Context, method string, paramsRaw jso
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	net.ClientRequested()
 	resp, err := net.Forward(rctx, req)
 	dur := time.Since(start)
 

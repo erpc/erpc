@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -492,6 +493,310 @@ func TestHeadMesh_UnboundEndFetchNoPanicAndNoStaleReplay(t *testing.T) {
 	require.True(t, ok2)
 	assert.Equal(t, HeaderForkPolled, obs2.Kind)
 	assert.Equal(t, uint64(1102), obs2.Header.Cursor().Number)
+}
+
+// meshPodAsks records, per poller, each latest Ask that the poll loop made
+// (AskHook): when, and whether it started an upstream fetch.
+type meshPodAsks struct {
+	mu   sync.Mutex
+	asks map[*EvmStatePoller][]AskMet
+	at   map[*EvmStatePoller][]time.Time
+}
+
+func (r *meshPodAsks) record(e *EvmStatePoller, m AskMet) {
+	r.mu.Lock()
+	r.asks[e] = append(r.asks[e], m)
+	r.at[e] = append(r.at[e], time.Now())
+	r.mu.Unlock()
+}
+
+// fetches returns the send times of the upstream fetches of latest that the
+// Asks of e started (AskMet.At of an AskFetched is the fetch's send time),
+// and the count of all Asks of e.
+func (r *meshPodAsks) fetches(e *EvmStatePoller) (fetched []time.Time, asks int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, m := range r.asks[e] {
+		if m.Outcome == common.AskFetched {
+			fetched = append(fetched, m.At)
+		}
+	}
+	return fetched, len(r.asks[e])
+}
+
+func maxObservedBlock(in *recordingIntake) int64 {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	var n int64
+	for _, o := range in.obs {
+		if o.Header.h != nil {
+			n = max(n, int64(o.Header.Cursor().Number))
+		}
+	}
+	return n
+}
+
+// The poll rule (spec §6.8 poll demand) and the Head Mesh work together when
+// the leader pod's network goes quiet: pod A holds the lease and polls, pod B
+// follows. A's network loses its poll demand, so A stops polling and stops
+// renewing the lease. B, whose network stays busy, falls back to its own
+// polls within the fallback budget, takes the lease once A's expires, and
+// its head keeps advancing. When A's network wakes, A follows B: it neither
+// steals the lease back nor polls beside B.
+func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
+	ctx := t.Context()
+	const (
+		interval      = 200 * time.Millisecond // statePollerInterval = poll pace
+		cooldown      = 400 * time.Millisecond // pollDemandCooldown
+		leaseTtl      = 700 * time.Millisecond // headMesh.leaseTtl (> 2 × pace)
+		fallbackAfter = 300 * time.Millisecond // headMesh.fallbackAfter
+		blockTime     = 100 * time.Millisecond
+		// sched is the scheduling allowance on the lease bound only: the
+		// probe sees B's lease at B's first tick after A's lease expired.
+		sched = 50 * time.Millisecond
+	)
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "us-west-2",
+		LeaseTtl:      common.Duration(leaseTtl),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	// Each pod has its own client of the same upstream: identical id and
+	// endpoint, so one mesh key, and separate upstream call counters.
+	skip := true
+	newUp := func() *meshFakeUpstream {
+		u := newMeshFakeUpstream("quicknode-eth", "https://eth.quiknode.pro/key", 1000)
+		u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+		u.cfg.Evm.SkipSyncingCheck = &skip
+		return u
+	}
+	upA, upB := newUp(), newUp()
+	require.Equal(t, common.UniqueUpstreamKey(upA), common.UniqueUpstreamKey(upB))
+	pA, _ := newHeadMeshTestPoller(t, hub, "pod-a", upA, hmCfg)
+	pB, inB := newHeadMeshTestPoller(t, hub, "pod-b", upB, hmCfg)
+	require.Equal(t, leaseTtl, pA.headMeshLeaseTtl(interval))
+	require.Equal(t, interval+fallbackAfter, pA.headMeshFallbackBudget(interval))
+
+	rec := &meshPodAsks{asks: map[*EvmStatePoller][]AskMet{}, at: map[*EvmStatePoller][]time.Time{}}
+	hook := func(e *EvmStatePoller, m AskMet) {
+		if e == pA || e == pB {
+			rec.record(e, m)
+		}
+	}
+	AskHook.Store(&hook)
+	t.Cleanup(func() { AskHook.Store(nil) })
+
+	// leaseHeld probes the hub as a third owner with a lease that expires at
+	// once: false while the lease is free, true while a pod holds it.
+	probe := hub.NewConnector(ctx, nil).(data.HeadMeshConnector)
+	leaseKey := fmt.Sprintf("%s/%s/latestHead/%s", data.HeadMeshSchemaVersion, hmCfg.KeyPrefix, common.UniqueUpstreamKey(upA))
+	leaseHeld := func() bool {
+		got, err := probe.TryAcquireHeadLease(ctx, leaseKey, "probe", time.Nanosecond)
+		require.NoError(t, err)
+		return !got
+	}
+
+	var bg sync.WaitGroup
+	stopAll := make(chan struct{})
+	defer func() { close(stopAll); bg.Wait() }()
+
+	// The chain makes a block every blockTime.
+	var chainMu sync.Mutex
+	producedAt := map[int64]time.Time{1000: time.Now()}
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		tk := time.NewTicker(blockTime)
+		defer tk.Stop()
+		for n := int64(1001); ; n++ {
+			select {
+			case <-stopAll:
+				return
+			case <-tk.C:
+			}
+			chainMu.Lock()
+			producedAt[n] = time.Now()
+			chainMu.Unlock()
+			upA.blockNum.Store(n)
+			upB.blockNum.Store(n)
+		}
+	}()
+
+	// clients sends a client request to a network's demand every 50 ms until
+	// stop closes.
+	clients := func(d *common.PollDemand, stop <-chan struct{}) {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			tk := time.NewTicker(50 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				d.Request()
+				select {
+				case <-stop:
+					return
+				case <-stopAll:
+					return
+				case <-tk.C:
+				}
+			}
+		}()
+	}
+	dA := common.NewPollDemand(cooldown, nil)
+	dB := common.NewPollDemand(cooldown, nil)
+	stopA := make(chan struct{})
+	clients(dA, stopA)
+	clients(dB, stopAll)
+
+	// Pod A boots first, takes the lease and publishes; pod B boots after
+	// it saw A's header. Each network binds demand after its upstream boots.
+	require.NoError(t, pA.Bootstrap(ctx))
+	pA.BindDemand(dA)
+	require.Eventually(t, func() bool { return maxObservedBlock(inB) >= 1000 }, 2*time.Second, 5*time.Millisecond)
+	require.NoError(t, pB.Bootstrap(ctx))
+	pB.BindDemand(dB)
+
+	// staleness: how long B has missed a block the chain made, sampled every
+	// 5 ms from B's boot to the end; B's served head is the newest block its
+	// intake observed, shared or polled.
+	var staleMu sync.Mutex
+	var maxStale time.Duration
+	var maxStaleAt time.Time
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		tk := time.NewTicker(5 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopAll:
+				return
+			case <-tk.C:
+			}
+			h := maxObservedBlock(inB)
+			chainMu.Lock()
+			next, ok := producedAt[h+1]
+			chainMu.Unlock()
+			if !ok {
+				continue
+			}
+			if s := time.Since(next); s > 0 {
+				staleMu.Lock()
+				if s > maxStale {
+					maxStale, maxStaleAt = s, time.Now()
+				}
+				staleMu.Unlock()
+			}
+		}
+	}()
+
+	// Phase 1: both networks busy. A polls; B follows and fetches nothing.
+	time.Sleep(5 * interval)
+	aFetched, _ := rec.fetches(pA)
+	bFetched, bAsks := rec.fetches(pB)
+	require.GreaterOrEqual(t, len(aFetched), 3, "the leader pod A polls latest every pace or two")
+	require.Positive(t, bAsks, "pod B's poll loop runs")
+	require.Empty(t, bFetched, "pod B follows A (follower_skip) and fetches no latest")
+	require.True(t, leaseHeld())
+
+	// Phase 2: A's network goes quiet; B's stays busy.
+	close(stopA)
+	quietFrom := time.Now()
+	require.Eventually(t, func() bool { return !dA.Active() }, cooldown+3*interval, 5*time.Millisecond,
+		"pod A's network kept its demand past the cooldown")
+	quietAt := time.Now()
+	time.Sleep(50 * time.Millisecond) // a pass in flight at the quiet tick ends
+	aFetched, aAsks := rec.fetches(pA)
+	aCalls := upA.calls.Load()
+	require.NotEmpty(t, aFetched)
+	aLast := aFetched[len(aFetched)-1]
+	t.Logf("pod A: last request %v before quiet; last latest fetch %v after the last request",
+		quietAt.Sub(quietFrom), aLast.Sub(quietFrom))
+	assert.LessOrEqual(t, aLast.Sub(quietFrom), cooldown+interval,
+		"pod A polled past the cooldown + one pace after its last client request")
+
+	// B takes the lease once A's expired: A renewed it at its last Ask at
+	// the latest, and B Asks every pace.
+	rec.mu.Lock()
+	aLastAsk := rec.at[pA][len(rec.at[pA])-1]
+	rec.mu.Unlock()
+	if d := time.Until(aLastAsk.Add(leaseTtl)); d > 0 {
+		time.Sleep(d)
+	}
+	var leaseAt time.Time
+	require.Eventually(t, func() bool {
+		if leaseHeld() {
+			leaseAt = time.Now()
+			return true
+		}
+		return false
+	}, 3*interval, 2*time.Millisecond, "no pod took the lease after pod A's expired")
+	t.Logf("pod B holds the lease %v after pod A's last Ask (bound %v)", leaseAt.Sub(aLastAsk), leaseTtl+interval+sched)
+	assert.LessOrEqual(t, leaseAt.Sub(aLastAsk), leaseTtl+interval+sched,
+		"pod B took the lease later than lease TTL + one pace after pod A's last Ask")
+
+	// Hold the quiet spell for 4 more paces.
+	headAtLease := maxObservedBlock(inB)
+	time.Sleep(4 * interval)
+
+	aFetched2, aAsks2 := rec.fetches(pA)
+	assert.Equal(t, aAsks, aAsks2, "a quiet pod A Asked (and so renewed the lease)")
+	assert.Equal(t, len(aFetched), len(aFetched2), "a quiet pod A fetched latest")
+	assert.Equal(t, aCalls, upA.calls.Load(), "a quiet pod A sent upstream calls")
+	assert.False(t, dA.Active())
+
+	bFetched, _ = rec.fetches(pB)
+	require.NotEmpty(t, bFetched, "pod B never polled after pod A went quiet")
+	bFirst := bFetched[0]
+	t.Logf("pod B's first own latest fetch %v after pod A's last (bound %v, fallback budget %v); pod B fetched %d times in the spell",
+		bFirst.Sub(aLast), leaseTtl+interval, interval+fallbackAfter, len(bFetched))
+	assert.True(t, bFirst.After(aLast), "pod B polled before pod A stopped")
+	assert.LessOrEqual(t, bFirst.Sub(aLast), leaseTtl+interval,
+		"pod B's first own poll came later than lease TTL + one pace after pod A's last poll")
+	assert.GreaterOrEqual(t, len(bFetched), 2, "pod B keeps polling once it leads")
+	assert.Greater(t, maxObservedBlock(inB), headAtLease, "pod B's head stopped advancing")
+	assert.True(t, leaseHeld())
+
+	// Phase 3: A's network wakes and stays busy. B holds the lease and
+	// publishes, so A follows: no latest fetch from A, at most one fetch
+	// per pace across both pods.
+	wakeAt := time.Now()
+	clients(dA, stopAll)
+	require.Eventually(t, dA.Active, time.Second, 2*time.Millisecond)
+	time.Sleep(6 * interval)
+	aFetched3, aAsks3 := rec.fetches(pA)
+	assert.Greater(t, aAsks3, aAsks2, "a woken pod A did not Ask")
+	assert.Equal(t, len(aFetched2), len(aFetched3), "a woken pod A fetched latest beside pod B")
+	assert.True(t, leaseHeld(), "nobody holds the lease after pod A woke")
+
+	bFetched3, _ := rec.fetches(pB)
+	var window []time.Time
+	for _, ts := range append(aFetched3[len(aFetched2):], bFetched3...) {
+		if ts.After(wakeAt) {
+			window = append(window, ts)
+		}
+	}
+	slices.SortFunc(window, time.Time.Compare)
+	assert.GreaterOrEqual(t, len(window), 2, "pod B stopped polling after pod A woke")
+	assert.LessOrEqual(t, len(window), 7, "more than one fetch per pace across both pods after wake")
+	minGap := time.Duration(1<<63 - 1)
+	for i := 1; i < len(window); i++ {
+		gap := window[i].Sub(window[i-1])
+		minGap = min(minGap, gap)
+		// Allow time.Ticker scheduling jitter on pod B's own ticks; double
+		// polling from both pods would produce much shorter gaps and >7 fetches.
+		assert.GreaterOrEqual(t, gap, interval-25*time.Millisecond, "two latest fetches much less than one pace apart")
+	}
+	t.Logf("after the wake: %d latest fetches across both pods, min gap %v (pace %v)", len(window), minGap, interval)
+
+	staleMu.Lock()
+	t.Logf("pod B's head: max staleness %v at %v after pod A went quiet (bound %v)",
+		maxStale, maxStaleAt.Sub(quietAt), leaseTtl+interval)
+	assert.LessOrEqual(t, maxStale, leaseTtl+interval, "pod B served a head older than lease TTL + one pace")
+	staleMu.Unlock()
 }
 
 func TestHeadMesh_SlowPollerLeaseAndSnapshotScaling(t *testing.T) {

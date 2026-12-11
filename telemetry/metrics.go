@@ -325,6 +325,12 @@ var (
 		Help:      "Blocks between the network-wide chain tracker's highest pin and its view's Head.",
 	}, []string{"project", "network"})
 
+	MetricNetworkPollDemand = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "network_poll_demand",
+		Help:      "1 while the network has poll demand on this instance (a client request within pollDemandCooldown, or an open tap), 0 in a quiet spell, when its upstreams' state polls stop.",
+	}, []string{"project", "network"})
+
 	// MetricHeadClockTotal counts a lane's block clock fetches, one per
 	// answer, by kind (rung, probe, retry, vote, catch_up, guarantee,
 	// holder, edge, cold, held: a by-hash answer's block fetched by number,

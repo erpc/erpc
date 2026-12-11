@@ -165,6 +165,59 @@ type Network struct {
 	taps         *indexer.Taps
 	mempool      *mempool.Feed
 	bg           util.Goroutines
+
+	// pollDemand is the network's poll demand on this instance (spec §6.8):
+	// its upstreams' state pollers poll while it has demand.
+	pollDemand *common.PollDemand
+}
+
+// ClientRequested marks a client request on the network (spec §6.8 poll
+// demand). Only client entries call it: Forward also serves internal
+// callers (the state prober, getLogs splits), which would keep a network
+// awake forever.
+func (n *Network) ClientRequested() {
+	if n.pollDemand != nil {
+		n.pollDemand.Request()
+	}
+	evm.ClientRequested(n)
+}
+
+// PollDemandActive reports whether the network's upstreams poll on this
+// instance (spec §6.8 poll demand). A network without it reports no lag.
+func (n *Network) PollDemandActive() bool {
+	return n.pollDemand == nil || n.pollDemand.Active()
+}
+
+// PollDemandWokeAt returns the unix nanoseconds when the network last woke
+// from a quiet spell (or boot), or 0 when poll demand is absent or not yet woken.
+func (n *Network) PollDemandWokeAt() int64 {
+	if n.pollDemand == nil {
+		return 0
+	}
+	return n.pollDemand.WokeAt()
+}
+
+// pollDemandChanged runs at each change of the network's poll demand
+// (spec §6.8): the gauge follows it; a wake ends the behind streaks, since
+// no poll ran in the spell before it to prove an upstream stalled; a quiet
+// sets the lags again, which read 0 without demand.
+func (n *Network) pollDemandChanged(active bool) {
+	v := 0.0
+	if active {
+		v = 1
+	}
+	telemetry.MetricNetworkPollDemand.WithLabelValues(n.projectId, n.Label()).Set(v)
+	switch {
+	case active:
+		if n.metricsTracker != nil {
+			n.metricsTracker.ResumeHeads(n.networkId)
+		}
+	case !active:
+		if n.chainTracker != nil {
+			n.chainTracker.Quieted()
+		}
+		n.headsChanged()
+	}
 }
 
 // wait waits, once the app ctx ended, until no goroutine of the network's
@@ -209,9 +262,11 @@ type servedTipLane struct {
 	// evaluation last found no voter backing it (holdFinalized). Guarded
 	// by mu.
 	finalizedFloor int64
-	// finalizedRefreshing: a background finalized refresh runs
-	// (refreshFinalized).
-	finalizedRefreshing atomic.Bool
+	// finalizedRefresh holds the done channel of the in-flight background
+	// finalized refresh (goPollFinalized), nil while none runs.
+	// finalizedRefreshedAt (unix ns) records when the last one completed.
+	finalizedRefresh     atomic.Pointer[chan struct{}]
+	finalizedRefreshedAt atomic.Int64
 	// finalizedReadAt (unix ns) is the lane's last finalized-tag request:
 	// within 2 W of it the lane has finality demand (refreshFinalized).
 	finalizedReadAt atomic.Int64
@@ -1041,13 +1096,15 @@ func isSimpleGroupSelector(selector string) bool {
 
 // refreshFinalized refreshes the finalized numbers of selector sel's
 // voters for a finalized-tag request (spec §6.4 Finality, §6.8). The
-// request never waits for it: it takes Finalized at once, and the refresh
-// runs in the background, one at a time per lane. While the lane's head
-// makes its finality steps due (dueFinalizedStep started one within W),
-// its requests poll nothing. Otherwise, while q voters reported finalized
-// within W the refresh polls one voter; at the idle edge, fewer than q
-// such reports, as many as Finalized lacks, so the next request takes
-// their answers.
+// request does not wait for it unless the network just woke from a quiet
+// spell with fewer than q finalized reports since the wake (and within W),
+// in which case it waits at most W for one refresh so the first finalized
+// read after a spell does not serve a pre-spell block. While the lane's
+// head makes its finality steps due (dueFinalizedStep started one within
+// W), its requests poll nothing. Otherwise, while q voters reported
+// finalized within W the refresh polls one voter; at the idle edge, fewer
+// than q such reports, as many as Finalized lacks, so the next request
+// takes their answers.
 func (n *Network) refreshFinalized(ctx context.Context, sel string) {
 	l := n.laneFor(sel)
 	if l == nil {
@@ -1066,15 +1123,37 @@ func (n *Network) refreshFinalized(ctx context.Context, sel string) {
 	if n.cfg != nil {
 		q = n.cfg.Evm.ServedTipQuorum()
 	}
-	fresh := 0
+	woke := n.PollDemandWokeAt()
+	fresh, afterWake := 0, 0
 	s.each(func(u common.Upstream, _ int64) bool {
 		sp := u.(common.EvmUpstream).EvmStatePoller()
-		if sp.FinalizedBlock() > 0 && !finalizedTagless(sp) && time.Since(sp.FinalizedReportAt()) <= w {
-			fresh++
+		if sp.FinalizedBlock() > 0 && !finalizedTagless(sp) {
+			at := sp.FinalizedReportAt()
+			if time.Since(at) <= w {
+				fresh++
+			}
+			if woke > 0 && at.UnixNano() >= woke {
+				afterWake++
+			}
 		}
 		return true
 	})
-	n.goPollFinalized(context.WithoutCancel(ctx), l, sel, s, q, w, max(1, q.Of(s.attesting())-fresh), 0)
+	need := q.Of(s.attesting())
+	done, _ := n.goPollFinalized(context.WithoutCancel(ctx), l, sel, s, q, w, max(1, need-fresh), 0)
+	if woke > 0 && fresh < need && afterWake < need && l.finalizedRefreshedAt.Load() < woke {
+		t := time.NewTimer(w)
+		defer t.Stop()
+		select {
+		case <-done:
+			if l.dirty.Load() {
+				n.refreshLaneRecovered(l)
+			}
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	} else if woke > 0 && afterWake >= need && l.finalizedRefreshedAt.Load() < woke && l.dirty.Load() {
+		n.refreshLaneRecovered(l)
+	}
 }
 
 // dueFinalizedStep starts lane l's refresh for its next finality step
@@ -1099,20 +1178,30 @@ func (n *Network) dueFinalizedStep(l *servedTipLane, finalized, latest int64) {
 	if n.cfg != nil {
 		q = n.cfg.Evm.ServedTipQuorum()
 	}
-	if n.goPollFinalized(n.appCtx, l, l.selector, s, q, w, 0, finalized+size) {
+	if _, started := n.goPollFinalized(n.appCtx, l, l.selector, s, q, w, 0, finalized+size); started {
 		l.finalizedDueAt.Store(latest)
 		l.finalizedDueStartedAt.Store(time.Now().UnixNano())
 	}
 }
 
 // goPollFinalized runs pollFinalized in the background unless lane l
-// already runs a finalized refresh; started reports whether it did.
-func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel string, s voterSet, q common.ServedTipQuorum, w time.Duration, slots int, step int64) (started bool) {
-	if !l.finalizedRefreshing.CompareAndSwap(false, true) {
-		return false
+// already runs a finalized refresh; done closes when the in-flight refresh
+// finishes and started reports whether this call launched it.
+func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel string, s voterSet, q common.ServedTipQuorum, w time.Duration, slots int, step int64) (done <-chan struct{}, started bool) {
+	ch := make(chan struct{})
+	if !l.finalizedRefresh.CompareAndSwap(nil, &ch) {
+		if cur := l.finalizedRefresh.Load(); cur != nil {
+			return *cur, false
+		}
+		close(ch)
+		return ch, false
 	}
 	go func() {
-		defer l.finalizedRefreshing.Store(false)
+		defer func() {
+			l.finalizedRefreshedAt.Store(time.Now().UnixNano())
+			l.finalizedRefresh.Store(nil)
+			close(ch)
+		}()
 		defer func() {
 			if rec := recover(); rec != nil {
 				telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
@@ -1126,7 +1215,7 @@ func (n *Network) goPollFinalized(ctx context.Context, l *servedTipLane, sel str
 		}()
 		n.pollFinalized(ctx, sel, s, q, w, slots, step)
 	}()
-	return true
+	return ch, true
 }
 
 // pollFinalized polls the finalized numbers of voters s of selector sel

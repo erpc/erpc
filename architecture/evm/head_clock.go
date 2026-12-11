@@ -1100,7 +1100,14 @@ func (t *ChainTracker) runClock() {
 			c.edgeDone = true
 		}
 	}
+	if t.headVoted {
+		t.headVoted = false
+		if edge == nil {
+			t.headReportedAt.Store(now.UnixNano())
+		}
+	}
 	if edge != nil && c.edgeDone {
+		t.headReportedAt.Store(now.UnixNano())
 		close(*edge)
 		t.edge.Store(nil)
 		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
@@ -1950,9 +1957,11 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // the idle edge, which fetches heads at once; every tag read of that edge
 // waits for the view to reach the fetched head, at most W or until ctx
 // ends, so none serves a Head older than it; with no pins yet nothing
-// waits, and tags pass through (§7). A head number (number) never waits:
-// it answers from the view at once, as the old image answered from its
-// pollers, and the edge's fetch moves the view for the next read (§7).
+// waits, and tags pass through (§7). A head number (number) answers from
+// the view at once, as the old image answered from its pollers, and the
+// edge's fetch moves the view for the next read (§7); after a quiet spell
+// it waits like a tag until a non-held head report or an idle edge has
+// completed since the wake (§6.8 poll demand).
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Swap(now.UnixNano())
@@ -1966,8 +1975,14 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 			edge = t.edge.Load()
 		}
 	}
-	if number || edge == nil || t.state.Load().viewHead() == nil {
+	if edge == nil || t.state.Load().viewHead() == nil {
 		return
+	}
+	if number {
+		woke := t.pollDemandWokeAt()
+		if woke == 0 || t.headReportedAt.Load() >= woke {
+			return
+		}
 	}
 	w := time.NewTimer(t.W())
 	defer w.Stop()
@@ -1976,6 +1991,13 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	case <-ctx.Done():
 	case <-w.C:
 	}
+}
+
+func (t *ChainTracker) pollDemandWokeAt() int64 {
+	if n, ok := t.network.(interface{ PollDemandWokeAt() int64 }); ok {
+		return n.PollDemandWokeAt()
+	}
+	return 0
 }
 
 // MarkRead marks a read that needs the lane's view to move, a lane tap's
