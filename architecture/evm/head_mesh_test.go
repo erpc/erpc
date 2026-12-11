@@ -160,9 +160,9 @@ func TestHeadMesh_SingleLeaderDedupesReplicasAndFeedsIntake(t *testing.T) {
 			o2.Kind == HeaderShared && o3.Kind == HeaderShared
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Pod-2 and Pod-3 periodic polls skip HTTP calls and return AskSharedFresh + header.
-	ans2 := p2.Ask(ctx, common.HeadNeedHash, 100*time.Millisecond, time.Time{}, common.AskPoll)
-	ans3 := p3.Ask(ctx, common.HeadNeedHash, 100*time.Millisecond, time.Time{}, common.AskClock)
+	// Pod-2 and Pod-3 take the shared head, fresh within their pace, with no HTTP call.
+	ans2 := p2.Ask(ctx, common.HeadNeedHash, time.Second, time.Time{}, common.AskPoll)
+	ans3 := p3.Ask(ctx, common.HeadNeedHash, time.Second, time.Time{}, common.AskClock)
 	require.NoError(t, ans2.Err)
 	require.NoError(t, ans3.Err)
 	assert.Equal(t, common.AskSharedFresh, ans2.Outcome)
@@ -185,6 +185,93 @@ func TestHeadMesh_SingleLeaderDedupesReplicasAndFeedsIntake(t *testing.T) {
 		o3, _ := in3.last()
 		return o1.Header.Cursor().Number == 501 && o2.Header.Cursor().Number == 501 && o3.Header.Cursor().Number == 501
 	}, 2*time.Second, 5*time.Millisecond)
+}
+
+// A follower skips its own fetch of a turn only after the leader's shared
+// heads came on time 3 in a row, and only while they keep coming: then the
+// region fetches the upstream once a turn. An unproven, stuck or flapping
+// leader leaves the follower fetching itself.
+func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	const (
+		interval      = 300 * time.Millisecond
+		fallbackAfter = 200 * time.Millisecond // on time: heads under 500ms apart
+		turnLag       = 250 * time.Millisecond // a follower's turn after the leader's
+	)
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "trust-test",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+	leaderUp := newMeshFakeUpstream("trust-up", "https://trust.example/rpc", 6000)
+	leaderUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+	followerUp := newMeshFakeUpstream("trust-up", "https://trust.example/rpc", 6000)
+	followerUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
+	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
+
+	// Each pod's block clock takes its turn of the upstream: an Ask the
+	// shared head no longer meets by the Ask's own pace.
+	block := int64(6000)
+	lead := func() {
+		block++
+		leaderUp.blockNum.Store(block)
+		followerUp.blockNum.Store(block)
+		ans := pLeader.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, ans.Err)
+		require.Equal(t, common.AskFetched, ans.Outcome, "the lease holder fetches its turn")
+		require.Eventually(t, func() bool {
+			o, ok := inFollower.last()
+			return ok && o.Kind == HeaderShared && o.Header.Cursor().Number == uint64(block)
+		}, 2*time.Second, 5*time.Millisecond)
+	}
+	follow := func(wantFetch bool, why string) {
+		time.Sleep(turnLag)
+		before := followerUp.latestCalls.Load()
+		ans := pFollower.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, ans.Err)
+		require.NotNil(t, ans.Header)
+		assert.Equal(t, uint64(block), ans.Header.(SourceHeader).Cursor().Number, why)
+		if wantFetch {
+			assert.Equal(t, common.AskFetched, ans.Outcome, why)
+			assert.Equal(t, before+1, followerUp.latestCalls.Load(), why)
+		} else {
+			assert.Equal(t, common.AskSharedFresh, ans.Outcome, why)
+			assert.Equal(t, before, followerUp.latestCalls.Load(), why)
+		}
+	}
+	restOfTurn := func() { time.Sleep(interval - turnLag) }
+
+	lead()
+	follow(true, "one shared head proves nothing yet: the follower fetches its turn")
+	restOfTurn()
+	lead()
+	time.Sleep(interval)
+	lead()
+	follow(false, "3 on-time heads: the leader's fetch meets the follower's turn")
+
+	// The leader stops: past the budget the follower fetches its own turn.
+	time.Sleep(2 * interval)
+	follow(true, "a stuck leader: the follower fetches its turn")
+
+	// The leader comes back late, then flaps: each late head restarts the count.
+	restOfTurn()
+	lead()
+	follow(true, "a late head restarts the count")
+	restOfTurn()
+	lead()
+	time.Sleep(2 * interval)
+	lead()
+	follow(true, "a flapping leader stays unproven")
+	restOfTurn()
+	lead()
+	time.Sleep(interval)
+	lead()
+	follow(false, "3 on-time heads again: the follower trusts the leader again")
+	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each of its turns")
 }
 
 func TestHeadMesh_StaleLeaderAndRedisErrorFallbackAutomatically(t *testing.T) {
@@ -298,7 +385,7 @@ func TestHeadMesh_FollowerOnlyCrossRegionModeAndDisabledDefault(t *testing.T) {
 		return ok && o.Header.Cursor().Number == 900
 	}, 2*time.Second, 5*time.Millisecond)
 
-	ansRemote := pRemote.Ask(ctx, common.HeadNeedHash, 30*time.Millisecond, time.Time{}, common.AskPoll)
+	ansRemote := pRemote.Ask(ctx, common.HeadNeedHash, time.Second, time.Time{}, common.AskPoll)
 	require.NoError(t, ansRemote.Err)
 	assert.Equal(t, common.AskSharedFresh, ansRemote.Outcome)
 	assert.Equal(t, int32(1), sharedUp.calls.Load())
@@ -400,10 +487,12 @@ func TestHeadMesh_SlowPollerLeaseAndSnapshotScaling(t *testing.T) {
 	up.cfg.Evm.StatePollerInterval = common.Duration(300 * time.Second)
 	p, _ := newHeadMeshTestPoller(t, hub, "pod-slow", up, hmCfg)
 
-	assert.Equal(t, 10*time.Minute, p.headMeshLeaseTtl(300*time.Second))
-	assert.Equal(t, 6*time.Minute, p.headMeshLeaseTtl(180*time.Second))
-	assert.Equal(t, 15*time.Second, p.headMeshLeaseTtl(5*time.Second))
+	assert.Equal(t, 10*time.Minute, p.headMeshLeaseTtl())
 	assert.Equal(t, headMeshMaxClockDriftAge, p.headMeshSnapshotTtl())
+	up.cfg.Evm.StatePollerInterval = common.Duration(180 * time.Second)
+	assert.Equal(t, 6*time.Minute, p.headMeshLeaseTtl())
+	up.cfg.Evm.StatePollerInterval = common.Duration(5 * time.Second)
+	assert.Equal(t, 15*time.Second, p.headMeshLeaseTtl())
 }
 
 type countingSharedHead struct {
@@ -603,32 +692,4 @@ func TestHeadMesh_LocalDebounceInflightAndBackoffDoNotTouchLease(t *testing.T) {
 	healthyAns := pHealthy.Ask(ctx, common.HeadNeedHash, 5*time.Second, res1.At, common.AskPoll)
 	require.NoError(t, healthyAns.Err)
 	assert.Equal(t, common.AskFetched, healthyAns.Outcome)
-}
-
-func TestHeadMesh_StartupGraceReturnsZeroEvidenceTimestamp(t *testing.T) {
-	ctx := t.Context()
-	hub := data.NewInMemoryHeadMeshHub()
-	en := true
-	hmCfg := &common.HeadMeshConfig{
-		Enabled:       &en,
-		KeyPrefix:     "startup-grace-test",
-		LeaseTtl:      common.Duration(15 * time.Second),
-		FallbackAfter: common.Duration(2 * time.Second),
-	}
-
-	// Leader acquires the lease while pub/sub delivery is paused so follower has
-	// no shared header yet and hits the startup grace branch.
-	hub.SetDropPubSub(true)
-	sharedUp := newMeshFakeUpstream("grace-up", "https://grace.example/rpc", 5000)
-	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", sharedUp, hmCfg)
-	pFollower, _ := newHeadMeshTestPoller(t, hub, "pod-follower", sharedUp, hmCfg)
-
-	require.NoError(t, pLeader.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll).Err)
-	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
-
-	graceAns := pFollower.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
-	require.NoError(t, graceAns.Err)
-	assert.Equal(t, common.AskSharedFresh, graceAns.Outcome)
-	assert.True(t, graceAns.At.IsZero(), "startup grace with no received header must return zero At so callers do not record a synthetic future timestamp")
-	assert.Equal(t, int32(1), sharedUp.latestCalls.Load())
 }

@@ -182,13 +182,13 @@ type EvmStatePoller struct {
 	sharedStateRegistry data.SharedStateRegistry
 
 	// Regional Redis Head Mesh (opt-in via sharedState.headMesh.enabled).
-	sharedHead        data.SharedHeadVariable
-	headMeshCfg       *common.HeadMeshConfig
-	headMeshMu        sync.RWMutex
-	sharedHeadHeader  SourceHeader
-	sharedHeadAt      time.Time
-	sharedHeadRecvAt  time.Time
-	headMeshStartedAt time.Time
+	sharedHead       data.SharedHeadVariable
+	headMeshCfg      *common.HeadMeshConfig
+	headMeshMu       sync.RWMutex
+	sharedHeadHeader SourceHeader
+	sharedHeadAt     time.Time
+	sharedHeadRecvAt time.Time
+	sharedHeadRun    int
 
 	stateMu sync.RWMutex
 
@@ -1080,7 +1080,7 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 		if f, outcome, at, inHand, handled := e.headAsk.meetExisting(need, pace, after, now, cadence, benched); handled {
 			return f, outcome, at, inHand
 		}
-		if at, ok := e.tryHeadMeshLease(ctx, pace); ok {
+		if at, ok := e.tryHeadMeshLease(ctx); ok {
 			return nil, common.AskSharedFresh, at, true
 		}
 		now = time.Now()
