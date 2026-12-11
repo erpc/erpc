@@ -512,6 +512,14 @@ type GrpcConnectorConfig struct {
 	// trustUserIdHeader. Enable only for trusted internal BDS backends; default
 	// false prevents leaking caller identities to third-party providers.
 	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
+
+	// GetHeaders are optional gRPC metadata key/value pairs attached only on
+	// cache Get() calls — never on bootstrap eth_chainId probes or background
+	// head polls (earliest/latest/finalized). Use for per-read hints (such as
+	// memory-only read tiers or cache routing tags) that must not affect chain
+	// discovery or head tracking. Keys must be lowercase per gRPC metadata
+	// rules; keys pinned in grpc.headers take precedence on collision.
+	GetHeaders map[string]string `yaml:"getHeaders,omitempty" json:"getHeaders,omitempty"`
 }
 
 type MemoryConnectorConfig struct {
