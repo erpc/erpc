@@ -33,8 +33,11 @@ import (
 //
 //  1. r < throttleRate  →  HTTP 429
 //  2. r < +timeoutRate  →  server hangs past the eRPC timeout
-//  3. r < +errorRate    →  HTTP 500 / JSON-RPC error
+//  3. r < +errorRate    →  HTTP 500 / JSON-RPC error (or one of Errors)
 //     otherwise            →  successful JSON-RPC response
+//
+// Methods overrides these fields for matching methods, so one upstream can
+// be fast on reads and slow or failing on one method family.
 //
 // BlockLag is reported via `eth_blockNumber` responses (subtracted from
 // the simulator's notion of head height). `Available=false` makes the
@@ -44,6 +47,7 @@ type UpstreamKnobs struct {
 	ID       string   `json:"id"`
 	Vendor   string   `json:"vendor"`
 	Tags     []string `json:"tags"`
+	ChainID  int64    `json:"chainId"`  // answered on eth_chainId / net_version
 	Endpoint string   `json:"endpoint"` // The synthetic loopback URL eRPC uses.
 
 	// Behaviour (live-tunable from the UI).
@@ -67,6 +71,32 @@ type UpstreamKnobs struct {
 	// InjectFailureUntilMs forces error+timeout to ~1.0 until this
 	// wall-clock time (unix-millis). 0 = no override.
 	InjectFailureUntilMs int64 `json:"injectFailureUntilMs,omitempty"`
+
+	// Methods are per-method overrides; the first matching entry wins.
+	Methods []MethodFault `json:"methods,omitempty"`
+	// Errors replaces the built-in error mix: an error outcome sends one
+	// of these replies, picked uniformly.
+	Errors []SyntheticResponse `json:"errors,omitempty"`
+}
+
+// MethodFault overrides an upstream's behaviour for the methods its Match
+// pattern names (eRPC wildcard syntax, e.g. "debug_trace*|trace_*"). A nil
+// field keeps the upstream's own value.
+type MethodFault struct {
+	Match         string              `json:"match"`
+	BaseLatencyMs *float64            `json:"base,omitempty"`
+	JitterMs      *float64            `json:"jitter,omitempty"`
+	ErrorRate     *float64            `json:"error,omitempty"`
+	TimeoutRate   *float64            `json:"timeoutRate,omitempty"`
+	ThrottleRate  *float64            `json:"throttleRate,omitempty"`
+	Errors        []SyntheticResponse `json:"errors,omitempty"`
+}
+
+// SyntheticResponse is one exact reply for an error outcome: a vendor's
+// real HTTP status and body. "$id" in Body becomes the request's JSON-RPC id.
+type SyntheticResponse struct {
+	Status int    `json:"status"`
+	Body   string `json:"body"`
 }
 
 // AppliesInjectedFailure returns true when the upstream is currently

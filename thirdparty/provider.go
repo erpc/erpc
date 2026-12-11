@@ -31,28 +31,34 @@ func (p *Provider) Id() string {
 }
 
 func (p *Provider) SupportsNetwork(ctx context.Context, networkId string) (bool, error) {
-	if p.config.IgnoreNetworks != nil {
-		for _, n := range p.config.IgnoreNetworks {
-			if n == networkId {
-				return false, nil
-			}
-		}
+	if allowed, decided := NetworkListsAllow(p.config, networkId); decided {
+		return allowed, nil
 	}
-
-	if p.config.OnlyNetworks != nil {
-		for _, n := range p.config.OnlyNetworks {
-			if n == networkId {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
 	return p.vendor.SupportsNetwork(ctx, p.logger, p.config.Settings, networkId)
 }
 
+// NetworkListsAllow applies the provider's own ignoreNetworks and onlyNetworks
+// lists. decided is false when neither list rules on networkId, so only the
+// vendor can say whether it serves the network.
+func NetworkListsAllow(cfg *common.ProviderConfig, networkId string) (allowed bool, decided bool) {
+	for _, n := range cfg.IgnoreNetworks {
+		if n == networkId {
+			return false, true
+		}
+	}
+	if cfg.OnlyNetworks != nil {
+		for _, n := range cfg.OnlyNetworks {
+			if n == networkId {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	return false, false
+}
+
 func (p *Provider) GenerateUpstreamConfigs(ctx context.Context, logger *zerolog.Logger, networkId string) ([]*common.UpstreamConfig, error) {
-	upsCfg, err := p.buildBaseUpstreamConfig(networkId)
+	upsCfg, err := p.BaseUpstreamConfig(networkId)
 	if err != nil {
 		return nil, err
 	}
@@ -81,11 +87,12 @@ func (p *Provider) expandEnvVars(upsCfgs []*common.UpstreamConfig) {
 	}
 }
 
-// buildBaseUpstreamConfig uses the ProviderConfig's Overrides map to find an
+// BaseUpstreamConfig uses the ProviderConfig's Overrides map to find an
 // upstream override whose key can wildcard-match the given networkId. If it finds
 // a match, it copies that UpstreamConfig. Otherwise, it creates an empty base
 // config. Then it applies the UpstreamIdTemplate to generate the new upstream ID.
-func (p *Provider) buildBaseUpstreamConfig(networkId string) (*common.UpstreamConfig, error) {
+// It never calls the vendor, so it needs no vendor and no network access.
+func (p *Provider) BaseUpstreamConfig(networkId string) (*common.UpstreamConfig, error) {
 	var baseCfg *common.UpstreamConfig
 
 	// Look for a matching override in the ProviderConfig.Overrides using wildcard

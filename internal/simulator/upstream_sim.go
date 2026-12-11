@@ -2,7 +2,9 @@ package simulator
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/erpc/erpc/common"
+	gethcrypto "github.com/ethereum/go-ethereum/crypto"
 )
 
 // UpstreamHub runs ONE HTTP server multiplexed across N synthetic
@@ -53,6 +58,11 @@ const (
 	// inspects raw responses in the dumper. Absolute value doesn't
 	// matter for the EMA (it only reads diffs).
 	simGenesisUnix int64 = 1_438_269_973 // Aug 2015, near Eth mainnet genesis
+	// Depth of the "safe" and "finalized" tags behind each upstream's
+	// head: Ethereum's 1 and 2 epochs, so finality-scoped failsafe and
+	// policy rules see realistic finalized / unfinalized splits.
+	simSafeDepth      int64 = 32
+	simFinalizedDepth int64 = 64
 )
 
 // blockTimestamp returns the synthetic Unix seconds for `block`. Same
@@ -280,16 +290,17 @@ func (h *UpstreamHub) AddUpstream(k UpstreamKnobs) {
 	h.knobs[k.ID] = &copy
 }
 
-// RefreshIdentity updates the vendor / tags of an existing knob entry
-// without touching its behavioural fields. Called on every config
-// reload so the YAML's tag changes propagate even when the operator
+// RefreshIdentity updates the vendor / tags / chain of an existing knob
+// entry without touching its behavioural fields. Called on every config
+// reload so the YAML's identity changes propagate even when the operator
 // keeps the same upstream ID.
-func (h *UpstreamHub) RefreshIdentity(id, vendor string, tags []string) {
+func (h *UpstreamHub) RefreshIdentity(id UpstreamIdentity) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if k, ok := h.knobs[id]; ok {
-		k.Vendor = vendor
-		k.Tags = append(k.Tags[:0:0], tags...)
+	if k, ok := h.knobs[id.ID]; ok {
+		k.Vendor = id.Vendor
+		k.Tags = append(k.Tags[:0:0], id.Tags...)
+		k.ChainID = id.ChainID
 	}
 }
 
@@ -341,6 +352,12 @@ func (h *UpstreamHub) UpdateKnob(id string, patch UpstreamKnobPatch) (UpstreamKn
 	if patch.InjectFailureUntilMs != nil {
 		k.InjectFailureUntilMs = *patch.InjectFailureUntilMs
 	}
+	if patch.Methods != nil {
+		k.Methods = *patch.Methods
+	}
+	if patch.Errors != nil {
+		k.Errors = *patch.Errors
+	}
 	return *k, true
 }
 
@@ -368,6 +385,9 @@ type UpstreamKnobPatch struct {
 	Available            *bool    `json:"available,omitempty"`
 	DataAvailability     *float64 `json:"dataAvailability,omitempty"`
 	InjectFailureUntilMs *int64   `json:"injectFailureUntilMs,omitempty"`
+	// Methods and Errors replace the whole list when set.
+	Methods *[]MethodFault       `json:"methods,omitempty"`
+	Errors  *[]SyntheticResponse `json:"errors,omitempty"`
 }
 
 // ---------- HTTP handler -----------------------------------------------
@@ -420,7 +440,18 @@ func (h *UpstreamHub) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	// Upstreams with `jsonRpc.enableGzip` send gzip request bodies.
+	var src io.Reader = r.Body
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			http.Error(w, "gzip: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		src = gz
+	}
+	body, err := io.ReadAll(io.LimitReader(src, 1<<20))
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
@@ -438,27 +469,21 @@ func (h *UpstreamHub) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad batch: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		out := make([]json.RawMessage, 0, len(batch))
-		for _, req := range batch {
-			resp, status := h.respondOne(r.Context(), &snap, injected, req)
-			if status >= 500 || status == http.StatusTooManyRequests {
-				// the entire batch fails on the first transport-layer error
-				w.WriteHeader(status)
+		full := []byte("[")
+		for i, req := range batch {
+			rep := h.respondOne(r.Context(), &snap, injected, req)
+			if rep.status != http.StatusOK {
+				// the entire batch fails on the first non-200 reply
+				writeReply(w, rep)
 				return
 			}
-			b, _ := json.Marshal(resp)
-			out = append(out, b)
-		}
-		full := []byte("[")
-		for i, b := range out {
 			if i > 0 {
 				full = append(full, ',')
 			}
-			full = append(full, b...)
+			full = append(full, rep.body...)
 		}
 		full = append(full, ']')
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(full)
+		writeReply(w, reply{status: http.StatusOK, body: full})
 		return
 	}
 
@@ -467,32 +492,84 @@ func (h *UpstreamHub) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	resp, status := h.respondOne(r.Context(), &snap, injected, req)
-	if status >= 500 || status == http.StatusTooManyRequests {
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","error":{"code":-32603,"message":"upstream error"}}`)
+	writeReply(w, h.respondOne(r.Context(), &snap, injected, req))
+}
+
+// reply is what the fake upstream sends for one JSON-RPC request. A zero
+// status sends nothing: eRPC's own timeout or cancellation already fired.
+type reply struct {
+	status int
+	body   []byte
+}
+
+func writeReply(w http.ResponseWriter, rep reply) {
+	if rep.status == 0 {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(rep.status)
+	_, _ = w.Write(rep.body)
+}
+
+// genericUpstreamError is the body of the built-in transport-level
+// failures (5xx, 429).
+var genericUpstreamError = []byte(`{"jsonrpc":"2.0","error":{"code":-32603,"message":"upstream error"}}`)
+
+func jsonReply(status int, resp *jsonRPCResponse) reply {
 	b, _ := json.Marshal(resp)
-	_, _ = w.Write(b)
+	return reply{status: status, body: b}
+}
+
+// behaviour is an upstream's latency and outcome dials for one method:
+// its own knobs with the first matching MethodFault applied.
+type behaviour struct {
+	base, jitter                         float64
+	errorRate, timeoutRate, throttleRate float64
+	errors                               []SyntheticResponse
+}
+
+func (k *UpstreamKnobs) behaviourFor(method string) behaviour {
+	b := behaviour{
+		base: k.BaseLatencyMs, jitter: k.JitterMs,
+		errorRate: k.ErrorRate, timeoutRate: k.TimeoutRate, throttleRate: k.ThrottleRate,
+		errors: k.Errors,
+	}
+	for _, f := range k.Methods {
+		if ok, err := common.WildcardMatch(f.Match, method); err != nil || !ok {
+			continue
+		}
+		setIf(&b.base, f.BaseLatencyMs)
+		setIf(&b.jitter, f.JitterMs)
+		setIf(&b.errorRate, f.ErrorRate)
+		setIf(&b.timeoutRate, f.TimeoutRate)
+		setIf(&b.throttleRate, f.ThrottleRate)
+		if f.Errors != nil {
+			b.errors = f.Errors
+		}
+		break
+	}
+	return b
+}
+
+func setIf(dst *float64, v *float64) {
+	if v != nil {
+		*dst = *v
+	}
 }
 
 // respondOne sleeps for the simulated latency, rolls the outcome, and
-// returns either a status code ≥ 500 (transport-layer failure) or a
-// well-formed JSON-RPC response. The simulator's eRPC instance will see
-// a real HTTP-layer outcome that matches the operator's knobs.
-func (h *UpstreamHub) respondOne(ctx context.Context, k *UpstreamKnobs, injected bool, req jsonRPCRequest) (*jsonRPCResponse, int) {
-	delay := sampleLatency(k)
+// returns the reply the fake upstream sends: a transport-level failure,
+// a JSON-RPC error, or a well-formed result. The simulator's eRPC
+// instance sees a real HTTP-layer outcome that matches the knobs.
+func (h *UpstreamHub) respondOne(ctx context.Context, k *UpstreamKnobs, injected bool, req jsonRPCRequest) reply {
+	b := k.behaviourFor(req.Method)
+	delay := sampleLatency(b.base, b.jitter)
 
-	errRate := k.ErrorRate
-	timeoutRate := k.TimeoutRate
-	throttleRate := k.ThrottleRate
 	if injected {
 		// "Inject failure" overrides the dials toward total degradation
 		// without permanently overwriting the operator's slider values.
-		errRate = math.Max(errRate, 0.9)
-		timeoutRate = math.Max(timeoutRate, 0.3)
+		b.errorRate = math.Max(b.errorRate, 0.9)
+		b.timeoutRate = math.Max(b.timeoutRate, 0.3)
 	}
 	// math/rand is the correct tool for SIMULATION randomness
 	// (throttle/timeout/error dispatch on synthetic upstreams). The
@@ -502,8 +579,8 @@ func (h *UpstreamHub) respondOne(ctx context.Context, k *UpstreamKnobs, injected
 
 	// Throttle BEFORE sleeping — represents the rate-limiter rejecting
 	// the request at the door (fast 429).
-	if roll < throttleRate {
-		return nil, http.StatusTooManyRequests
+	if roll < b.throttleRate {
+		return reply{status: http.StatusTooManyRequests, body: genericUpstreamError}
 	}
 
 	// Sleep for the simulated work. Context cancellation (eRPC timeout)
@@ -512,20 +589,31 @@ func (h *UpstreamHub) respondOne(ctx context.Context, k *UpstreamKnobs, injected
 	case <-ctx.Done():
 		// Outcome the eRPC executor will see is "timeout" because we
 		// never wrote a response; let the connection drop.
-		return nil, 0
+		return reply{}
 	case <-time.After(delay):
 	}
 
-	roll -= throttleRate
-	if roll < timeoutRate {
-		// Hang past the eRPC per-attempt timeout. We do this by sleeping
-		// for the cancelled-context's remaining deadline (capped at 30s
-		// so a misconfigured simulator doesn't leak goroutines).
-		<-time.After(30 * time.Second)
-		return nil, 0
+	roll -= b.throttleRate
+	if roll < b.timeoutRate {
+		// Hang past the eRPC per-attempt timeout: wait until eRPC gives
+		// up, capped at 30s so a misconfigured simulator doesn't leak
+		// goroutines.
+		select {
+		case <-ctx.Done():
+		case <-time.After(30 * time.Second):
+		}
+		return reply{}
 	}
-	roll -= timeoutRate
-	if roll < errRate {
+	roll -= b.timeoutRate
+	if roll < b.errorRate {
+		if len(b.errors) > 0 {
+			e := b.errors[rand.IntN(len(b.errors))] // #nosec G404 — simulator-only
+			id := string(req.ID)
+			if id == "" {
+				id = "null"
+			}
+			return reply{status: e.Status, body: []byte(strings.ReplaceAll(e.Body, "$id", id))}
+		}
 		// Spread the synthetic error across a realistic mix so the
 		// visualization shows varied failure modes instead of every
 		// error being identical. The dispatch is rolled per-call so
@@ -533,22 +621,21 @@ func (h *UpstreamHub) respondOne(ctx context.Context, k *UpstreamKnobs, injected
 		errMode := rand.IntN(5) // #nosec G404 — simulator-only error-mode dispatch
 		switch errMode {
 		case 0: // server error 500
-			return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID,
-				Error: &jsonRPCError{Code: -32603, Message: "synthetic internal error"}}, http.StatusInternalServerError
+			return reply{status: http.StatusInternalServerError, body: genericUpstreamError}
 		case 1: // bad gateway 502
-			return nil, http.StatusBadGateway
+			return reply{status: http.StatusBadGateway, body: genericUpstreamError}
 		case 2: // service unavailable 503
-			return nil, http.StatusServiceUnavailable
+			return reply{status: http.StatusServiceUnavailable, body: genericUpstreamError}
 		case 3: // JSON-RPC server-side execution revert
-			return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID,
-				Error: &jsonRPCError{Code: -32000, Message: "execution reverted"}}, http.StatusOK
+			return jsonReply(http.StatusOK, &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID,
+				Error: &jsonRPCError{Code: -32000, Message: "execution reverted"}})
 		default: // generic JSON-RPC internal error
-			return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID,
-				Error: &jsonRPCError{Code: -32603, Message: "upstream backend error"}}, http.StatusOK
+			return jsonReply(http.StatusOK, &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID,
+				Error: &jsonRPCError{Code: -32603, Message: "upstream backend error"}})
 		}
 	}
 
-	return h.synthResult(k, req), http.StatusOK
+	return jsonReply(http.StatusOK, h.synthResult(k, req))
 }
 
 // synthResult returns a plausible-looking response for the methods eRPC
@@ -569,9 +656,9 @@ func (h *UpstreamHub) synthResult(k *UpstreamKnobs, req jsonRPCRequest) *jsonRPC
 		head := h.headFor(k.ID).headBlock.Load() - int64(k.BlockLag)
 		resp.Result = json.RawMessage(fmt.Sprintf(`"0x%x"`, head))
 	case "eth_chainId":
-		resp.Result = json.RawMessage(`"0x1"`)
+		resp.Result = json.RawMessage(fmt.Sprintf(`"0x%x"`, k.chainID()))
 	case "net_version":
-		resp.Result = json.RawMessage(`"1"`)
+		resp.Result = json.RawMessage(fmt.Sprintf(`"%d"`, k.chainID()))
 	case "eth_syncing":
 		resp.Result = json.RawMessage(`false`)
 	case "eth_getBalance":
@@ -599,6 +686,14 @@ func (h *UpstreamHub) synthResult(k *UpstreamKnobs, req jsonRPCRequest) *jsonRPC
 		resp.Result = json.RawMessage(fmt.Sprintf(`"0x%064x"`, absHashFromParams(req.Params)))
 	case "eth_estimateGas":
 		resp.Result = json.RawMessage(`"0x5208"`)
+	case "eth_sendRawTransaction":
+		// A node answers with the tx hash: keccak256 of the raw bytes.
+		raw, _ := firstStringParam(req.Params)
+		b, err := hex.DecodeString(strings.TrimPrefix(raw, "0x"))
+		if err != nil {
+			b = []byte(raw)
+		}
+		resp.Result = json.RawMessage(fmt.Sprintf(`"0x%x"`, gethcrypto.Keccak256(b)))
 	case "eth_gasPrice":
 		resp.Result = json.RawMessage(`"0x3b9aca00"`)
 	case "eth_getTransactionCount":
@@ -609,17 +704,25 @@ func (h *UpstreamHub) synthResult(k *UpstreamKnobs, req jsonRPCRequest) *jsonRPC
 	case "eth_getBlockByNumber":
 		head := h.headFor(k.ID).headBlock.Load() - int64(k.BlockLag)
 		block := head
-		// "latest" stays at this upstream's head. Specific block
-		// numbers are honoured. The upstream "has" any block at or
-		// below its current head — historical-block lookups always
-		// succeed; future-block lookups (above head + lag) miss.
-		if v, ok := firstStringParam(req.Params); ok && strings.HasPrefix(v, "0x") {
-			if n, err := parseHex(v); err == nil {
-				block = n
-				if n > head {
-					// Beyond this upstream's view → no data.
-					resp.Result = json.RawMessage(`null`)
-					return resp
+		// "latest" stays at this upstream's head; "safe" and "finalized"
+		// trail it like eth mainnet does. Specific block numbers are
+		// honoured. The upstream "has" any block at or below its current
+		// head — historical-block lookups always succeed; future-block
+		// lookups (above head + lag) miss.
+		if v, ok := firstStringParam(req.Params); ok {
+			switch {
+			case v == "finalized":
+				block = head - simFinalizedDepth
+			case v == "safe":
+				block = head - simSafeDepth
+			case strings.HasPrefix(v, "0x"):
+				if n, err := parseHex(v); err == nil {
+					block = n
+					if n > head {
+						// Beyond this upstream's view → no data.
+						resp.Result = json.RawMessage(`null`)
+						return resp
+					}
 				}
 			}
 		}
@@ -678,13 +781,38 @@ func (h *UpstreamHub) synthResult(k *UpstreamKnobs, req jsonRPCRequest) *jsonRPC
 			resp.Result = json.RawMessage(`[]`)
 			return resp
 		}
+		// The log sits in the filter's own range (eRPC's integrity check
+		// rejects logs outside it), capped at this upstream's head.
 		head := h.headFor(k.ID).headBlock.Load() - int64(k.BlockLag)
+		block := head - 1
+		var filter []struct {
+			ToBlock string `json:"toBlock"`
+		}
+		if json.Unmarshal(req.Params, &filter) == nil && len(filter) > 0 {
+			if n, err := parseHex(filter[0].ToBlock); err == nil && n < block {
+				block = n
+			}
+		}
 		resp.Result = json.RawMessage(fmt.Sprintf(
 			`[{"address":"0x%040x","topics":["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"],"data":"0x","blockNumber":"0x%x","transactionHash":"0x%064x","logIndex":"0x0"}]`,
-			uint64(0xfeed), head-1, absHashFromParams(req.Params),
+			uint64(0xfeed), block, absHashFromParams(req.Params),
 		))
 	case "eth_feeHistory":
 		resp.Result = json.RawMessage(`{"oldestBlock":"0x0","reward":[],"baseFeePerGas":["0x0"],"gasUsedRatio":[]}`)
+	case "debug_traceBlockByNumber", "debug_traceBlockByHash":
+		// One transaction's callTracer frame per block: a non-empty
+		// trace, so eRPC's empty-result retries stay out of the way.
+		resp.Result = json.RawMessage(fmt.Sprintf(
+			`[{"txHash":"0x%064x","result":{"type":"CALL","from":"0x%040x","to":"0x%040x","value":"0x0","gas":"0x5208","gasUsed":"0x5208","input":"0x","output":"0x"}}]`,
+			absHashFromParams(req.Params), uint64(0xdead), uint64(0xbeef)))
+	case "debug_traceTransaction", "debug_traceCall":
+		resp.Result = json.RawMessage(fmt.Sprintf(
+			`{"type":"CALL","from":"0x%040x","to":"0x%040x","value":"0x0","gas":"0x5208","gasUsed":"0x5208","input":"0x","output":"0x%064x"}`,
+			uint64(0xdead), uint64(0xbeef), absHashFromParams(req.Params)))
+	case "trace_block", "trace_transaction", "trace_filter":
+		resp.Result = json.RawMessage(fmt.Sprintf(
+			`[{"action":{"callType":"call","from":"0x%040x","to":"0x%040x","value":"0x0","gas":"0x5208","input":"0x"},"result":{"gasUsed":"0x5208","output":"0x"},"subtraces":0,"traceAddress":[],"transactionHash":"0x%064x","type":"call"}]`,
+			uint64(0xdead), uint64(0xbeef), absHashFromParams(req.Params)))
 
 	// ── SVM (Solana) methods ─────────────────────────────────────────
 	// Same head/knob model as EVM: the per-upstream head (minus the
@@ -899,13 +1027,22 @@ func parseHex(s string) (int64, error) {
 	return v, nil
 }
 
-func sampleLatency(k *UpstreamKnobs) time.Duration {
+func sampleLatency(base, jitter float64) time.Duration {
 	g := math.Abs(gaussian())
-	ms := k.BaseLatencyMs + g*k.JitterMs*0.6
+	ms := base + g*jitter*0.6
 	if ms < 1 {
 		ms = 1
 	}
 	return time.Duration(ms * float64(time.Millisecond))
+}
+
+// chainID is the chain the upstream claims; upstreams without an evm
+// block keep the seed's eth-mainnet answer.
+func (k *UpstreamKnobs) chainID() int64 {
+	if k.ChainID == 0 {
+		return 1
+	}
+	return k.ChainID
 }
 
 // gaussian returns a Box-Muller standard normal sample.

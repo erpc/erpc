@@ -886,8 +886,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					upstream,
 				)
 			} else {
-				// by default, we retry this type of client-side exception, as the root cause
-				// might be an unsupported method or missing data, that another upstream might support.
+				// The root cause is usually data this upstream lacks or a method it
+				// does not serve ("entity not found" on debug_traceBlockByNumber
+				// from a node that has not traced the block): another upstream
+				// may answer. Ask each upstream once (a client-side error is
+				// never re-asked of the same upstream) rather than stopping once
+				// two upstreams agree, which two nodes missing the same block do.
 				return common.NewErrEndpointClientSideException(
 					common.NewErrJsonRpcExceptionInternal(
 						int(code),
@@ -896,7 +900,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 						nil,
 						details,
 					),
-				)
+				).WithRetryableTowardNetwork(true)
 			}
 		}
 
