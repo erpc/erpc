@@ -538,11 +538,12 @@ func maxObservedBlock(in *recordingIntake) int64 {
 
 // The poll rule (spec §6.8 poll demand) and the Head Mesh work together when
 // the leader pod's network goes quiet: pod A holds the lease and polls, pod B
-// follows. A's network loses its poll demand, so A stops polling and stops
-// renewing the lease. B, whose network stays busy, falls back to its own
-// polls within the fallback budget, takes the lease once A's expires, and
-// its head keeps advancing. When A's network wakes, A follows B: it neither
-// steals the lease back nor polls beside B.
+// follows once A's heads came on time (headMeshTrustRun). A's network loses
+// its poll demand, so A stops polling and stops renewing the lease. B, whose
+// network stays busy, falls back to its own polls within the fallback
+// budget, takes the lease once A's expires, and its head keeps advancing.
+// When A's network wakes, A follows B, whose heads it heard while quiet: it
+// neither steals the lease back nor polls beside B.
 func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	ctx := t.Context()
 	const (
@@ -577,8 +578,8 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	require.Equal(t, common.UniqueUpstreamKey(upA), common.UniqueUpstreamKey(upB))
 	pA, _ := newHeadMeshTestPoller(t, hub, "pod-a", upA, hmCfg)
 	pB, inB := newHeadMeshTestPoller(t, hub, "pod-b", upB, hmCfg)
-	require.Equal(t, leaseTtl, pA.headMeshLeaseTtl(interval))
-	require.Equal(t, interval+fallbackAfter, pA.headMeshFallbackBudget(interval))
+	require.Equal(t, leaseTtl, pA.headMeshLeaseTtl())
+	require.Equal(t, interval+fallbackAfter, pA.headMeshBudget(interval))
 
 	rec := &meshPodAsks{asks: map[*EvmStatePoller][]AskMet{}, at: map[*EvmStatePoller][]time.Time{}}
 	hook := func(e *EvmStatePoller, m AskMet) {
@@ -651,11 +652,15 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	clients(dA, stopA)
 	clients(dB, stopAll)
 
-	// Pod A boots first, takes the lease and publishes; pod B boots after
-	// it saw A's header. Each network binds demand after its upstream boots.
+	// Pod A boots first, takes the lease and publishes; pod B boots once A's
+	// heads came on time headMeshTrustRun times in a row, so B follows A
+	// from its first poll. Each network binds demand after its upstream boots.
 	require.NoError(t, pA.Bootstrap(ctx))
 	pA.BindDemand(dA)
-	require.Eventually(t, func() bool { return maxObservedBlock(inB) >= 1000 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, ok := pB.headMeshFollows(time.Now(), pB.headMeshBudget(interval))
+		return ok
+	}, 10*interval, 5*time.Millisecond, "pod B never trusted pod A's heads")
 	require.NoError(t, pB.Bootstrap(ctx))
 	pB.BindDemand(dB)
 
@@ -696,10 +701,10 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	// Phase 1: both networks busy. A polls; B follows and fetches nothing.
 	time.Sleep(5 * interval)
 	aFetched, _ := rec.fetches(pA)
-	bFetched, bAsks := rec.fetches(pB)
+	bPhase1, bAsks := rec.fetches(pB)
 	require.GreaterOrEqual(t, len(aFetched), 3, "the leader pod A polls latest every pace or two")
 	require.Positive(t, bAsks, "pod B's poll loop runs")
-	require.Empty(t, bFetched, "pod B follows A (follower_skip) and fetches no latest")
+	require.Empty(t, bPhase1, "pod B follows A (follower_skip) and fetches no latest")
 	require.True(t, leaseHeld())
 
 	// Phase 2: A's network goes quiet; B's stays busy.
@@ -748,7 +753,8 @@ func TestHeadMesh_QuietLeaderHandsPollingToBusyPod(t *testing.T) {
 	assert.Equal(t, aCalls, upA.calls.Load(), "a quiet pod A sent upstream calls")
 	assert.False(t, dA.Active())
 
-	bFetched, _ = rec.fetches(pB)
+	bAll, _ := rec.fetches(pB)
+	bFetched := bAll[len(bPhase1):]
 	require.NotEmpty(t, bFetched, "pod B never polled after pod A went quiet")
 	bFirst := bFetched[0]
 	t.Logf("pod B's first own latest fetch %v after pod A's last (bound %v, fallback budget %v); pod B fetched %d times in the spell",
