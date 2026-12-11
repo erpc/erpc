@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -352,22 +353,37 @@ func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
 	e.demand.Store(d)
 }
 
-// demandTick waits for the next tick of ticker that polls (spec §6.8 poll
-// demand): one with demand, or the wake that pays an owed one, after which
-// the next tick is a full interval later. False once appCtx ended.
-func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration) bool {
+func randDuration(maxD time.Duration) time.Duration {
+	if maxD <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(maxD)))
+}
+
+// wakeJitter returns a bounded random stagger in [0, min(interval/5, 2s)) so
+// upstreams waking together from a quiet spell do not stay phase-locked on the
+// exact same millisecond while still never polling faster than interval.
+func wakeJitter(interval time.Duration) time.Duration {
+	return randDuration(min(interval/5, 2*time.Second))
+}
+
+// demandWait waits for timer to fire while the network has poll demand, or for
+// the wake that pays an owed tick (spec §6.8 poll demand). It returns ok=false
+// once appCtx ended; woke is true when a quiet spell just ended. Whenever ok is
+// true, timer has already fired and its channel is drained.
+func (e *EvmStatePoller) demandWait(timer *time.Timer) (ok, woke bool) {
 	// woken is set while a tick is owed: the wake that pays it closes it.
 	var woken <-chan struct{}
 	for {
 		select {
 		case <-e.appCtx.Done():
-			return false
-		case <-ticker.C:
+			return false, false
+		case <-timer.C:
 			// The network binds demand after the loop starts (the
 			// upstream bootstraps before it joins): read it at the tick.
 			d := e.demand.Load()
 			if d == nil || d.Tick(time.Now()) {
-				return true
+				return true, false
 			}
 			// Woken before Active: a wake latches active before it closes
 			// Woken, so a wake that Active misses closes woken.
@@ -375,28 +391,84 @@ func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration)
 			if !d.Active() {
 				continue
 			}
+			return true, true
 		case <-woken:
+			return true, true
 		}
-		ticker.Reset(interval)
-		return true
 	}
 }
 
 // pollLoop runs a full state poll every interval while the network has
 // poll demand (spec §6.8): its latest part is met by any local fetch sent
-// within latestPace.
+// within latestPace, and ticks satisfied early reschedule from that fetch's
+// send time rather than waiting a full extra interval.
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for e.demandTick(ticker, interval) {
-		e.pollPass(interval)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		ok, woke := e.demandWait(timer)
+		if !ok {
+			break
+		}
+		ans := e.pollPass(interval)
+		timer.Reset(e.nextPollDelay(interval, ans, woke, time.Now()))
 	}
 	e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 }
 
+// nextPollDelay computes how long pollLoop waits before its next pass.
+// Anchoring to ans.At keeps fetches on a 1x interval cadence without HTTP RTT
+// drift or 2x gaps when an off-tick fetch meets withinPace; Head Mesh
+// followers target leader + a jittered offset so they read fresh pub/sub heads
+// without racing the leader's RTT or stampeding on failover; waking from a
+// quiet spell adds bounded wakeJitter so upstreams do not stay phase-locked.
+func (e *EvmStatePoller) nextPollDelay(interval time.Duration, ans common.HeadAnswer, woke bool, now time.Time) time.Duration {
+	minDelay := min(interval, max(e.pollCadence(), 10*time.Millisecond))
+	if ans.At.IsZero() {
+		if woke {
+			return interval + wakeJitter(interval)
+		}
+		return interval
+	}
+	age := now.Sub(ans.At)
+	if age < 0 {
+		age = 0
+	}
+	switch ans.Outcome {
+	case common.AskSharedFresh:
+		fb := e.headMeshFallbackAfter()
+		if age < interval {
+			// Stay behind the leader's publish RTT so steady-state followers
+			// resolve via zero-Redis tryHeadMeshFresh instead of racing.
+			base := min(fb/2, interval/4)
+			offset := base/2 + randDuration(base)
+			next := interval - age + offset
+			return max(minDelay, min(next, interval+base+base/2))
+		}
+		// Leader is late and we skipped under the fallback budget: re-check
+		// right past budget expiry (staggered across followers) instead of
+		// sleeping another full interval or hammering Redis.
+		budget := e.headMeshBudget(interval)
+		pad := max(5*time.Millisecond, min(25*time.Millisecond, interval/10))
+		stagger := randDuration(min(fb/4, interval/4))
+		return max(minDelay, min(interval, budget-age+pad+stagger))
+	case common.AskFetched, common.AskInflight:
+		next := interval - age
+		if woke {
+			next += wakeJitter(interval)
+		}
+		return max(minDelay, next)
+	default:
+		if woke {
+			return interval + wakeJitter(interval)
+		}
+		return interval
+	}
+}
+
 // pollPass is one full state poll, its latest part met by any local fetch
 // sent within latestPace. A panic ends the pass, never the loop.
-func (e *EvmStatePoller) pollPass(interval time.Duration) {
+func (e *EvmStatePoller) pollPass(interval time.Duration) (latestAns common.HeadAnswer) {
 	defer e.recoverHeadPanic("poll-loop")
 	// Calculate timeout based on shared state config:
 	// 1. Wait for distributed lock (up to lockTtl)
@@ -417,7 +489,9 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 
 	nctx, cancel := context.WithTimeout(e.appCtx, timeout)
 	defer cancel()
-	if err := e.poll(nctx, e.latestPace(interval), e.loadPollAt(), true); err != nil {
+	var err error
+	latestAns, err = e.poll(nctx, e.latestPace(interval), e.loadPollAt(), true)
+	if err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
 				Msgf("shutting down evm state poller due to context cancellation (e.g. app exiting)")
@@ -425,6 +499,7 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 			e.logger.Warn().Err(err).Msgf("failed to poll evm state")
 		}
 	}
+	return latestAns
 }
 
 func (e *EvmStatePoller) loadPollAt() time.Time {
@@ -500,7 +575,8 @@ func (e *EvmStatePoller) bindPolledLocked() {
 // Poll fetches the upstream's state: latest, finalized, syncing and the
 // earliest probes.
 func (e *EvmStatePoller) Poll(ctx context.Context) error {
-	return e.poll(ctx, 0, time.Time{}, false)
+	_, err := e.poll(ctx, 0, time.Time{}, false)
+	return err
 }
 
 // poll is Poll with its latest part met by a local fetch sent within
@@ -510,10 +586,11 @@ func (e *EvmStatePoller) Poll(ctx context.Context) error {
 // periodic poll). advancePollAt advances lastPollAt unconditionally (used by
 // periodic pollPass); explicit Poll calls only seed lastPollAt when still zero
 // so mid-interval manual/retry polls can still satisfy the next scheduled tick.
-func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration, after time.Time, advancePollAt bool) error {
+func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration, after time.Time, advancePollAt bool) (common.HeadAnswer, error) {
 	var wg sync.WaitGroup
 	var errs []error
 	ermu := &sync.Mutex{}
+	var latestAns common.HeadAnswer
 
 	// Latest: an Ask with a hash need, a local fetch (spec §6.3, §6.8):
 	// a hash vote, and the block time sample of a poll-only network; the
@@ -527,6 +604,7 @@ func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration, aft
 		actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
 		defer cancel()
 		ans := e.Ask(actx, common.HeadNeedHash, latestPace, after, common.AskPoll)
+		latestAns = ans
 		e.recordPollAt(ans.At, !advancePollAt)
 		err := ans.Err
 		if err != nil && actx.Err() != nil && ctx.Err() == nil {
@@ -626,10 +704,10 @@ func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration, aft
 	wg.Wait()
 
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return latestAns, errors.Join(errs...)
 	}
 
-	return nil
+	return latestAns, nil
 }
 
 // resolveDebounce returns the debounce interval for poll methods.
@@ -2573,9 +2651,13 @@ func (e *EvmStatePoller) initializeEarliestBlockDetectionAndStartScheduler(ctx c
 // the earliest available block for a given probe. Uses TryUpdateIfStale for cross-instance
 // coordination so only one container instance performs the binary search at a time.
 func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.EvmAvailabilityProbeType, rate time.Duration) {
-	ticker := time.NewTicker(rate)
-	defer ticker.Stop()
-	for e.demandTick(ticker, rate) {
+	timer := time.NewTimer(rate)
+	defer timer.Stop()
+	for {
+		ok, woke := e.demandWait(timer)
+		if !ok {
+			return
+		}
 		// A search gets half a period. Without a deadline here it gets only
 		// sharedState.fallbackTimeout (3s by default), and a node with slow
 		// probes cannot finish ~30 of them in that time.
@@ -2593,6 +2675,11 @@ func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.Ev
 				Str("upstreamId", e.upstream.Config().Id).
 				Msg("earliest block update cycle failed; will retry")
 		}
+		next := rate
+		if woke {
+			next += wakeJitter(rate)
+		}
+		timer.Reset(next)
 	}
 }
 

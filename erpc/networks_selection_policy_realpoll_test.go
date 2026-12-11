@@ -529,12 +529,17 @@ func TestNetworkPolicy_RealPoll_SlowPolledUpstreamAtTipStaysIn(t *testing.T) {
 	assert.NotContains(t, excluded, "slow", "a slow-polled upstream at the tip must stay in rotation")
 	assert.Contains(t, order, "slow")
 
-	// Slow stops reporting. 26s after its last report the chain made 65
-	// blocks; one poll period (25 blocks) is credited, the rest is lag.
+	// Slow stops reporting. At 11.6s (inside 10s poll period + 2s jitter grace),
+	// slow still keeps its credit so ordinary poll/RTT/failover jitter does not
+	// exclude it. By 26s after its last report the chain made 65 blocks; one poll
+	// period + 2s grace (30 blocks) is credited, and the rest (35 blocks) is lag.
 	slowReports = false
+	runTo(79) // 11.6s since step 50
+	assert.LessOrEqual(t, blockHeadLagOf(t, network, "slow"), int64(1),
+		"small poll/RTT jitter inside the grace window must not count as lag")
 	runTo(115)
-	assert.GreaterOrEqual(t, blockHeadLagOf(t, network, "slow"), int64(39),
-		"a report missing past one poll period counts as lag again")
+	assert.GreaterOrEqual(t, blockHeadLagOf(t, network, "slow"), int64(34),
+		"a report missing past poll period + grace counts as lag again")
 	_, excluded = tick()
 	assert.Contains(t, excluded, "slow", "an upstream whose reports stopped must be excluded")
 }

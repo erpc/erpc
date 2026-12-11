@@ -1056,3 +1056,250 @@ func TestHeadMesh_LocalDebounceInflightAndBackoffDoNotTouchLease(t *testing.T) {
 	require.NoError(t, healthyAns.Err)
 	assert.Equal(t, common.AskFetched, healthyAns.Outcome)
 }
+
+// Regression test: a lease-holding leader must never skip its own periodic poll
+// in tryHeadMeshFresh after hearing a peer's fallback/settle publish. Skipping
+// breaks followers' trust runs and locks both pods into a 2x-interval
+// stale_fallback ping-pong cycle.
+func TestHeadMesh_LeaseHolderNeverSkipsPollOnPeerFallbackPublish(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	const (
+		interval      = 250 * time.Millisecond
+		fallbackAfter = 60 * time.Millisecond
+	)
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "leader-no-skip",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	leaderUp := newMeshFakeUpstream("elysium-alchemy", "https://elysium.alchemy.example/rpc", 5000)
+	leaderUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+	followerUp := newMeshFakeUpstream("elysium-alchemy", "https://elysium.alchemy.example/rpc", 5000)
+	followerUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
+
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
+	pFollower, _ := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
+
+	// t=0: Leader polls and acquires the regional lease.
+	require.NoError(t, pLeader.Poll(ctx))
+	require.Equal(t, int32(1), leaderUp.latestCalls.Load())
+
+	// t=30ms: Follower performs a fallback/settle fetch and publishes SentAt=t+30ms.
+	time.Sleep(30 * time.Millisecond)
+	leaderUp.blockNum.Store(5001)
+	followerUp.blockNum.Store(5001)
+	settleAns := pFollower.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle)
+	require.NoError(t, settleAns.Err)
+	require.Eventually(t, func() bool {
+		pLeader.headMeshMu.RLock()
+		defer pLeader.headMeshMu.RUnlock()
+		return pLeader.sharedHeadBy == "pod-follower"
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// t=190ms (160ms < interval since follower's publish, strictly newer than
+	// leader's lastPollAt at t=0): Leader's periodic pollPass runs. Because
+	// pod-leader holds the lease, it MUST still poll rather than skipping via
+	// tryHeadMeshFresh on pod-follower's publish.
+	time.Sleep(160 * time.Millisecond)
+	leaderUp.blockNum.Store(5002)
+	followerUp.blockNum.Store(5002)
+	pLeader.pollPass(interval)
+	assert.Equal(t, int32(2), leaderUp.latestCalls.Load(),
+		"lease-holding leader must not skip its own poll on a peer's fallback/settle publish")
+}
+
+// End-to-end regression test for the Dec 11 incident: two Head Mesh pods with
+// realistic upstream HTTP RTT wake slightly apart (follower ticks inside
+// leader's RPC RTT) after the follower already trusts the leader. Previously,
+// both pods locked into a continuous 2x-interval stale_fallback ping-pong cycle.
+func TestHeadMesh_TwoPodsSynchronizedWakeNeverPingPongAt2xInterval(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	const (
+		interval      = 200 * time.Millisecond
+		fallbackAfter = 60 * time.Millisecond
+		leaseTtl      = 15 * time.Second
+		rpcRTT        = 30 * time.Millisecond
+	)
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "sync-wake-mesh",
+		LeaseTtl:      common.Duration(leaseTtl),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	skip := true
+	newUp := func() *meshFakeUpstream {
+		u := newMeshFakeUpstream("elysium-alchemy", "https://elysium-sync.example/rpc", 8000)
+		u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+		u.cfg.Evm.SkipSyncingCheck = &skip
+		delay := func(callCtx context.Context) {
+			select {
+			case <-time.After(rpcRTT):
+			case <-callCtx.Done():
+			}
+		}
+		u.onLatest.Store(&delay)
+		return u
+	}
+	upA, upB := newUp(), newUp()
+	pA, _ := newHeadMeshTestPoller(t, hub, "pod-a", upA, hmCfg)
+	pB, _ := newHeadMeshTestPoller(t, hub, "pod-b", upB, hmCfg)
+
+	rec := &meshPodAsks{asks: map[*EvmStatePoller][]AskMet{}, at: map[*EvmStatePoller][]time.Time{}}
+	hook := func(e *EvmStatePoller, m AskMet) {
+		if e == pA || e == pB {
+			rec.record(e, m)
+		}
+	}
+	AskHook.Store(&hook)
+	t.Cleanup(func() { AskHook.Store(nil) })
+
+	// Advance chain every 20ms (fast chain).
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tk := time.NewTicker(20 * time.Millisecond)
+		defer tk.Stop()
+		for n := int64(8001); ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-tk.C:
+				upA.blockNum.Store(n)
+				upB.blockNum.Store(n)
+			}
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+
+	// Pod A starts first and builds a trusted run on pod B.
+	dA := common.NewPollDemand(10*time.Second, nil)
+	dB := common.NewPollDemand(10*time.Second, nil)
+	dA.Request()
+	require.NoError(t, pA.Bootstrap(ctx))
+	pA.BindDemand(dA)
+	require.Eventually(t, func() bool {
+		_, ok := pB.headMeshFollows(time.Now(), pB.headMeshBudget(interval))
+		return ok
+	}, 10*interval, 5*time.Millisecond, "pod B never trusted pod A's heads")
+
+	// Start pod B right after one of pod A's fetches starts (inside pod A's
+	// RPC RTT), and trigger a single settle/fallback publish from pod B right
+	// after pod A's fetch — previously this locked both pods into a 2x cycle
+	// where leader skipped every other tick and follower stale_fallback'd.
+	require.NoError(t, pB.Bootstrap(ctx))
+	pB.BindDemand(dB)
+	dB.Request()
+	// Wait for pod A to start a fresh fetch, then have pod B publish a settle
+	// head inside pod A's poll window.
+	aBefore, _ := rec.fetches(pA)
+	require.Eventually(t, func() bool {
+		cur, _ := rec.fetches(pA)
+		return len(cur) > len(aBefore)
+	}, 3*interval, 5*time.Millisecond)
+	time.Sleep(rpcRTT / 2)
+	require.NoError(t, pB.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
+
+	windowStart := time.Now()
+	time.Sleep(7 * interval)
+
+	aAll, _ := rec.fetches(pA)
+	bAll, _ := rec.fetches(pB)
+	var aWin, bWin []time.Time
+	for _, ts := range aAll {
+		if ts.After(windowStart) {
+			aWin = append(aWin, ts)
+		}
+	}
+	for _, ts := range bAll {
+		if ts.After(windowStart) {
+			bWin = append(bWin, ts)
+		}
+	}
+
+	// Pod A (lease leader) must keep polling at ~1x interval (~6-7 times in
+	// 7*interval), never dropping to 2x interval (~3 times), and pod B must
+	// follow without stale_fallback double-polling.
+	require.GreaterOrEqual(t, len(aWin), 5,
+		"leader pod A dropped below 1x interval cadence (A=%d B=%d)", len(aWin), len(bWin))
+	assert.LessOrEqual(t, len(bWin), 1,
+		"follower pod B should not keep falling back while leader A is healthy (A=%d B=%d)", len(aWin), len(bWin))
+	for i := 1; i < len(aWin); i++ {
+		gap := aWin[i].Sub(aWin[i-1])
+		assert.LessOrEqual(t, gap, interval+100*time.Millisecond,
+			"leader poll gap %v stretched toward 2x interval (%v)", gap, interval)
+	}
+}
+
+// Verify that when a Head Mesh leader stops polling, a follower that just
+// skipped under the fallback budget re-checks right after budget expiry rather
+// than sleeping a full extra interval.
+func TestHeadMesh_FollowerFailsOverNearBudgetNotFullExtraInterval(t *testing.T) {
+	ctx := t.Context()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+	const (
+		interval      = 400 * time.Millisecond
+		fallbackAfter = 120 * time.Millisecond // budget = 520ms
+	)
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "fast-failover",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	skip := true
+	newUp := func() *meshFakeUpstream {
+		u := newMeshFakeUpstream("failover-up", "https://failover.example/rpc", 9000)
+		u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+		u.cfg.Evm.SkipSyncingCheck = &skip
+		return u
+	}
+	leaderUp, followerUp := newUp(), newUp()
+	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
+	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
+
+	// Leader builds headMeshTrustRun=3 on-time heads manually, then stops.
+	block := int64(9000)
+	var lastLeaderAt time.Time
+	for range headMeshTrustRun {
+		block++
+		leaderUp.blockNum.Store(block)
+		followerUp.blockNum.Store(block)
+		ans := pLeader.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		lastLeaderAt = ans.At
+		require.Eventually(t, func() bool {
+			o, ok := inFollower.last()
+			return ok && o.Header.Cursor().Number == uint64(block)
+		}, 2*time.Second, 5*time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
+	}
+	require.True(t, pFollower.HeadMeshCovers(time.Now()))
+
+	// Start follower's pollLoop while leader is silent; chain advances.
+	block++
+	followerUp.blockNum.Store(block)
+	require.NoError(t, pFollower.Bootstrap(ctx))
+
+	// Follower's first periodic tick skips under budget (~480ms < 520ms), then
+	// MUST re-check right past budget expiry (~520-620ms) instead of waiting a
+	// full extra interval (~880ms).
+	require.Eventually(t, func() bool {
+		return followerUp.latestCalls.Load() >= 1
+	}, interval+fallbackAfter+250*time.Millisecond, 5*time.Millisecond,
+		"follower did not fall back shortly after budget expiry")
+	elapsed := time.Since(lastLeaderAt)
+	assert.Less(t, elapsed, 2*interval,
+		"follower failover took %v (>= 2x interval %v); expected recheck near budget %v",
+		elapsed, 2*interval, interval+fallbackAfter)
+}

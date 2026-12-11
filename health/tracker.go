@@ -1910,6 +1910,20 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 	return max(period, debounce)
 }
 
+// headReportCreditPeriod is how long headReport.presumed keeps crediting
+// network progress between latest reports: one pollPeriod plus a bounded
+// jitter grace (20% of pollPeriod, capped at 2s) so ordinary HTTP RTT,
+// wake stagger, and Head Mesh failover (default fallbackAfter=2s) do not
+// trigger false lag exclusions on fast chains while a stopped poller still
+// accrues lag quickly rather than waiting for headBench.
+func headReportCreditPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	if period <= 0 {
+		return 0
+	}
+	return period + min(2*time.Second, period/5)
+}
+
 // finalizedPollPeriod is how often an upstream's finalized block is fetched:
 // at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
 // poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
@@ -2682,7 +2696,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	lagHead := func(ups common.Upstream, meta *NetworkMetadata) int64 {
 		h := meta.evmLatestBlockNumber.Load()
 		if !meta.headBenched.Load() {
-			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
+			return meta.headReport.presumed(h, ntwBn, now, headReportCreditPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
 			return min(h, meta.headBenchRef)
