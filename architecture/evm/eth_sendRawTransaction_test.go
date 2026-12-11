@@ -385,6 +385,8 @@ type stubVerifyUpstream struct {
 
 func (s *stubVerifyUpstream) Id() string { return s.id }
 
+func (s *stubVerifyUpstream) ShouldHandleMethod(string) (bool, error) { return true, nil }
+
 func (s *stubVerifyUpstream) Forward(ctx context.Context, nq *common.NormalizedRequest, byPassMethodExclusion bool, isHedgeAttempt bool) (*common.NormalizedResponse, error) {
 	return s.resp, nil
 }

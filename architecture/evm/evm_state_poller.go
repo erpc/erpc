@@ -292,6 +292,10 @@ func (e *EvmStatePoller) Bootstrap(ctx context.Context) error {
 		e.logger.Debug().Msg("skipping evm state poller for upstream as interval is 0")
 		return nil
 	}
+	if e.skipped() {
+		e.logger.Debug().Msg("skipping evm state poller for upstream as skipStatePoller is set")
+		return nil
+	}
 
 	e.logger.Debug().Msgf("bootstrapping evm state poller to track upstream latest/finalized blocks and syncing states")
 
@@ -935,7 +939,7 @@ var errHeldNotFound = errors.New("node answered no block")
 // the head schedule's single flight and backoff stay the polls' (§6.8).
 func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.HeadAnswer {
 	bound := e.pollSrc.Load()
-	if e.IsObjectNull() || !e.askable() || bound == nil {
+	if e.IsObjectNull() || !e.askable() || e.skipped() || bound == nil {
 		return common.HeadAnswer{Outcome: common.AskBackoff}
 	}
 	ctx, cancel := context.WithTimeout(ctx, askTimeout)
@@ -960,6 +964,13 @@ func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.He
 // askable: the poller has a latest counter to Ask for.
 func (e *EvmStatePoller) askable() bool {
 	return e.latestBlockShared != nil
+}
+
+// skipped: skipStatePoller is set, so no Ask, finalized refresh or poll
+// sends the upstream a request; pushed heads still land.
+func (e *EvmStatePoller) skipped() bool {
+	cfg := e.upstream.Config()
+	return cfg != nil && cfg.Evm.StatePollerSkipped()
 }
 
 // AskHook, when set, hears how each Ask of a poller was met. Tests use it
@@ -989,7 +1000,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	switch {
 	case reason == common.AskPoll && e.pushMeets(need, pace, after):
 		outcome, at, inHand = common.AskPushed, time.Unix(0, e.pushedAt.Load()), true
-	case e.askable():
+	case e.askable() && !e.skipped():
 		f, outcome, at, inHand = e.askFetch(ctx, trace.SpanContextFromContext(ctx), need, pace, after, reason)
 	}
 	// An idle wait is a backoff to every caller; only the metric tells
@@ -1447,7 +1458,7 @@ func nodeFailedPoll(err error) bool {
 // upstream has no finalized poll to refresh: its finalized tag is given up
 // (spec §6.8).
 func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
-	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.givenUp(&e.finalizedGiveUp) {
+	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.skipped() || e.givenUp(&e.finalizedGiveUp) {
 		return false
 	}
 	if maxAge <= 0 {
@@ -2100,7 +2111,7 @@ func absInt64(v int64) int64 {
 }
 
 func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, error) {
-	if e.givenUp(&e.finalizedGiveUp) {
+	if e.skipped() || e.givenUp(&e.finalizedGiveUp) {
 		return 0, nil
 	}
 	ctx, span := common.StartDetailSpan(ctx, "EvmStatePoller.PollFinalizedBlockNumber",

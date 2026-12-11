@@ -215,6 +215,9 @@ type Upstream struct {
 	evmMulticall3        *evm.Multicall3Batcher
 	// True after successful chainId detection/validation; enables short-circuit in EvmGetChainId.
 	chainIdValidated atomic.Bool
+	// chainIdUnsupportedLogged: the configured chainId stood in for an
+	// eth_chainId the endpoint does not serve, and that was logged.
+	chainIdUnsupportedLogged atomic.Bool
 	// Highest block at which the integrity state probe PROVED this upstream
 	// holds the state trie (0 = never proven). See EvmStateProvenBlock.
 	stateProvenBlock atomic.Int64
@@ -1488,6 +1491,15 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 			cfg.Evm = &common.EvmUpstreamConfig{}
 		}
 		nid, err := u.EvmGetChainId(ctx)
+		if err != nil && cfg.Evm.ChainId > 0 && common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			// A send-only endpoint (e.g. a sequencer) refuses eth_chainId; the
+			// configured chain id stands, as no answer contradicts it.
+			if u.chainIdUnsupportedLogged.CompareAndSwap(false, true) {
+				u.logger.Info().Err(err).Int64("chainId", cfg.Evm.ChainId).
+					Msg("upstream does not support eth_chainId, registering it with the configured chainId")
+			}
+			nid, err = strconv.FormatInt(cfg.Evm.ChainId, 10), nil
+		}
 		if err != nil {
 			// RPC / network failure — potentially transient (provider outage,
 			// rate limit during startup, DNS blip). Leave the init error
