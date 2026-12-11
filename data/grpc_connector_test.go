@@ -460,4 +460,17 @@ func TestGrpcConnector_HotOnly_SendsHeaderAndMapsColdSkipToMiss(t *testing.T) {
 	got, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
 	require.NoError(t, err)
 	assert.Contains(t, string(got), `"number":"0x14"`)
+
+	// Precedence: operator-pinned grpc.headers override matching per-call keys.
+	gcPinned := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers: []string{addr},
+		Headers: map[string]string{
+			"x-goldsky-caller":  "edge-rpc",
+			"x-prism-read-tier": "any",
+		},
+		HotOnly: true,
+	})
+	_, err = gcPinned.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"any"}, srv.snapshotMD().Get("x-prism-read-tier"))
 }

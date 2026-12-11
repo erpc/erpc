@@ -1092,15 +1092,16 @@ func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.Norm
 	}
 	existing, hasExisting := metadata.FromOutgoingContext(ctx)
 	md := make(metadata.MD, len(c.headers)+len(existing)+1)
-	for k, v := range c.headers {
-		md.Set(k, v)
-	}
-	// Preserve per-call outgoing metadata (such as x-prism-read-tier set by
-	// GrpcConnector.Get) alongside connector-level grpc.headers.
+	// Start from per-call outgoing metadata (such as x-prism-read-tier set by
+	// GrpcConnector.Get) and overlay configured grpc.headers so operator-pinned
+	// keys always win on collision.
 	if hasExisting {
 		for k, vals := range existing {
 			md[k] = append([]string(nil), vals...)
 		}
+	}
+	for k, v := range c.headers {
+		md.Set(k, v)
 	}
 	// Trusted BDS backends (such as Prism's per-caller cold-read pool) read
 	// this key when opted in via grpc.forwardUserId. A value the operator
