@@ -94,14 +94,15 @@ func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
 }
 
 // headMeshFollows returns the last shared head's send time, and whether
-// this pod follows the regional leader at now: one pod published
-// headMeshTrustRun heads on time in a row, and the last is younger than
-// maxAge.
+// this pod follows the regional leader at now: it does not hold the lease
+// itself, one pod published headMeshTrustRun heads on time in a row, and
+// the last is younger than maxAge. A lease holder never follows: the heads
+// it hears are other pods' fallback fetches, not a leader's.
 func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
 	e.headMeshMu.RLock()
-	at, run := e.sharedHeadAt, e.sharedHeadRun
+	at, run, leaseUntil := e.sharedHeadAt, e.sharedHeadRun, e.headMeshLeaseUntil
 	e.headMeshMu.RUnlock()
-	return at, run >= headMeshTrustRun && now.Sub(at) < maxAge
+	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(at) < maxAge
 }
 
 // HeadMeshCovers reports whether the regional leader takes this upstream's
@@ -232,14 +233,22 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 // unless the pod follows the leader (headMeshFollows) within the pace.
 func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duration) (time.Time, bool) {
 	if !e.headMeshCfg.IsFollowerOnly() {
+		ttl := e.headMeshLeaseTtl()
 		leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
-		acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, e.headMeshLeaseTtl())
+		acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, ttl)
 		cancel()
 		if err != nil {
 			e.logger.Debug().Err(err).Msg("head mesh lease check failed; falling back to local poll")
 			e.emitHeadMeshEvent("lease_error_fallback")
 			return time.Time{}, false
 		}
+		var leaseUntil time.Time
+		if acquired {
+			leaseUntil = time.Now().Add(ttl)
+		}
+		e.headMeshMu.Lock()
+		e.headMeshLeaseUntil = leaseUntil
+		e.headMeshMu.Unlock()
 		if acquired {
 			return time.Time{}, false
 		}

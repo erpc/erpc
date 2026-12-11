@@ -309,6 +309,22 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	turnDue(false, "3 on-time heads again: the leader takes the turn again")
 	ask(false, "3 on-time heads again: a fresh shared head meets the fire")
 	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each time")
+
+	// The follower's own fetches (fallback turns, fork checks) reach the
+	// leader as 3 on-time heads from one pod. The lease holder never follows
+	// them: its turn stays due.
+	for range 3 {
+		require.NoError(t, pFollower.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
+		time.Sleep(30 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		pLeader.headMeshMu.RLock()
+		defer pLeader.headMeshMu.RUnlock()
+		return pLeader.sharedHeadBy == "pod-follower" && pLeader.sharedHeadRun >= headMeshTrustRun
+	}, 2*time.Second, 5*time.Millisecond)
+	leaderCand := clockCandidate{id: "trust-up", poller: followerAt{pLeader}, interval: interval}
+	leaderTurns, _ := (&headClock{}).dueTurns([]clockCandidate{leaderCand}, time.Now(), interval)
+	assert.Len(t, leaderTurns, 1, "the lease holder followed a follower's heads and skipped its own turn")
 }
 
 func TestHeadMesh_StaleLeaderAndRedisErrorFallbackAutomatically(t *testing.T) {
