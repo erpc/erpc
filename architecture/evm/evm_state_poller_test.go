@@ -426,6 +426,9 @@ func TestEvmStatePoller_NextPollDelay(t *testing.T) {
 		assert.Equal(t, interval, poller.nextPollDelay(interval, slow, false, now))
 		failed := common.HeadAnswer{Outcome: common.AskFetched, At: now.Add(-300 * time.Millisecond), Err: errors.New("boom")}
 		assert.Equal(t, interval, poller.nextPollDelay(interval, failed, false, now))
+		waitEnded := common.HeadAnswer{Outcome: common.AskFetched, At: now.Add(-300 * time.Millisecond), Err: context.DeadlineExceeded}
+		assert.Equal(t, 9700*time.Millisecond, poller.nextPollDelay(interval, waitEnded, false, now),
+			"the poll's own wait ending is no failed fetch: keep the fetch-anchored delay")
 	})
 
 	t.Run("shared fresh on-time leader targets leader plus follower offset", func(t *testing.T) {
