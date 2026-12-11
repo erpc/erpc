@@ -224,7 +224,7 @@ func TestParseFromStream_LargeResultMemory(t *testing.T) {
 // with SonicCfg on valid responses, raw control bytes, and strictness edges.
 func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 	pad := strings.Repeat("a", largeResultZeroCopyThreshold+1024)
-	padOver2MiB := strings.Repeat("b", stdlibControlByteFallbackMaxBytes+1024)
+	padOver2MiB := strings.Repeat("b", stdlibSyntaxFallbackMaxBytes+1024)
 	// Probe SonicCfg capabilities at runtime so expectations hold across amd64,
 	// arm64, and Go versions where sonic falls back to encoding/json (Go 1.27+).
 	// Note: on arm64 (Go 1.26), sonic's optdec already rejects invalid escapes
@@ -301,7 +301,7 @@ func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 			wantID:         int64(18),
 			wantRes:        fmt.Sprintf(`"%s\q"`, pad),
 			wantSonicParse: !sonicSkipsUnvalidated,
-			wantStdParse:   true,
+			wantStdParse:   !sonicSkipsUnvalidated,
 		},
 		{
 			name:           "trailing_comma_in_result",
@@ -309,7 +309,7 @@ func TestParseFromStream_StdlibLargePathParity(t *testing.T) {
 			wantID:         int64(19),
 			wantRes:        fmt.Sprintf(`[%q,]`, pad),
 			wantSonicParse: !sonicSkipsUnvalidated,
-			wantStdParse:   true,
+			wantStdParse:   !sonicSkipsUnvalidated,
 		},
 		{
 			name:           "invalid_json_body",

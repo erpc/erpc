@@ -289,12 +289,13 @@ func (r *JsonRpcResponse) SetIDBytes(idBytes []byte) error {
 // sync.Pool exists for.
 const largeResultZeroCopyThreshold = 4 * 64 * 1024
 
-// stdlibControlByteFallbackMaxBytes caps the body size eligible to fall back
-// from stdlib encoding/json to SonicCfg when stdlib rejects unescaped control
-// bytes (< 0x20, e.g. raw \t or \n) inside a JSON string literal. This keeps
-// backwards compatibility with main for vendor revert messages and logs while
-// preventing multi-megabyte responses from triggering sonic's arm64 DOM spike.
-const stdlibControlByteFallbackMaxBytes = 2 * 1024 * 1024
+// stdlibSyntaxFallbackMaxBytes caps the body size eligible to fall back from
+// stdlib encoding/json to SonicCfg on a *json.SyntaxError (e.g. unescaped
+// control bytes like raw \t or \n in vendor revert messages or logs). This
+// preserves exact parity with main for <=2 MiB responses across both v1 and
+// jsonv2 stdlib backends while preventing multi-megabyte responses from
+// triggering sonic's arm64 DOM allocation spike.
+const stdlibSyntaxFallbackMaxBytes = 2 * 1024 * 1024
 
 func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reader, expectedSize int) error {
 	return r.parseFromStream(ctx, reader, expectedSize, runtime.GOARCH == "arm64")
@@ -348,20 +349,16 @@ func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reade
 	var unmarshalErr error
 	if useStdlibForLarge && len(data) > largeResultZeroCopyThreshold {
 		unmarshalErr = json.Unmarshal(data, &temp)
-		if unmarshalErr != nil {
-			var synErr *json.SyntaxError
-			if errors.As(unmarshalErr, &synErr) &&
-				synErr.Offset > 0 && synErr.Offset <= int64(len(data)) &&
-				data[synErr.Offset-1] < 0x20 {
-				if len(data) <= stdlibControlByteFallbackMaxBytes {
-					temp = rawEnvelope{}
-					unmarshalErr = SonicCfg.Unmarshal(data, &temp)
-				} else {
-					log.Warn().
-						Int("bodyBytes", len(data)).
-						Int64("offset", synErr.Offset).
-						Msg("arm64 stdlib json parse rejected raw control byte above 2 MiB fallback cap")
-				}
+		var synErr *json.SyntaxError
+		if errors.As(unmarshalErr, &synErr) {
+			if len(data) <= stdlibSyntaxFallbackMaxBytes {
+				temp = rawEnvelope{}
+				unmarshalErr = SonicCfg.Unmarshal(data, &temp)
+			} else {
+				log.Warn().
+					Int("bodyBytes", len(data)).
+					Int64("offset", synErr.Offset).
+					Msg("arm64 stdlib json parse syntax error above 2 MiB fallback cap")
 			}
 		}
 	} else {
