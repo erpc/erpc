@@ -2765,7 +2765,7 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 			eligible = n.capableLeftOut(ctx, method)
 			if len(eligible) > 0 {
 				upstreamSpan.SetAttributes(attribute.Int("upstreams.capable_left_out", len(eligible)))
-				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method).Inc()
+				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method, "no_capable_in_order").Inc()
 			}
 		}
 		if len(eligible) > 0 {
@@ -4036,17 +4036,32 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				return nil, cause
 			}
 
-			// Fallback escape: once the routed upstreams are exhausted without
-			// a usable result, sweep the untried fallback tier once per
-			// request. Errors non-retryable toward the network do not
-			// escalate, consensus keeps its fixed participant set, and a
-			// tag-filtered speculative hedge leg only escalates when the full
-			// eligible escape pool survives skipTags filtering (so it can never
-			// consume the request-wide MarkEscalatedToFallbacks() CAS while
-			// excluding a tagged fallback the primary leg still needs).
+			// Escape: once the routed upstreams are exhausted without a usable
+			// result, sweep an untried pool once per request. With failover
+			// configured the pool is the fallback tier; otherwise, when the
+			// last refusal was a capacity limit (HTTP 429), it is the upstreams
+			// that serve the method and that the selection policy left out
+			// (capableLeftOut), so one provider's limit does not reach the
+			// client while another can answer. Errors non-retryable toward
+			// the network do not escalate, consensus keeps its fixed
+			// participant set, and a tag-filtered speculative hedge leg only
+			// escalates when the full eligible escape pool survives skipTags
+			// filtering (so it can never consume the request-wide
+			// MarkEscalatedToFallbacks() CAS while excluding a tagged fallback
+			// the primary leg still needs).
 			if (bestResp == nil || (!failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
-				n.cfg.Failover.Enabled() && !failsafeExecutor.runsConsensus(effectiveReq) {
+				!failsafeExecutor.runsConsensus(effectiveReq) {
+				var pool []common.Upstream
+				capacity := false
+				if n.cfg.Failover.Enabled() {
+					for _, fb := range n.upstreamsRegistry.GetFallbackEscapeUpstreams(execSpanCtx, n.networkId, method, effectiveReq.Finality(execSpanCtx)) {
+						pool = append(pool, fb)
+					}
+				} else if common.HasErrorCode(lastErr, common.ErrCodeEndpointCapacityExceeded) {
+					pool = n.capableLeftOut(execSpanCtx, method)
+					capacity = true
+				}
 				// A use-upstream pin narrows the escape exactly as it narrows
 				// NextUpstream.
 				var selector string
@@ -4054,7 +4069,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					selector = d.UseUpstream
 				}
 				var fallbacks []common.Upstream
-				for _, fb := range n.upstreamsRegistry.GetFallbackEscapeUpstreams(execSpanCtx, n.networkId, method, effectiveReq.Finality(execSpanCtx)) {
+				for _, fb := range pool {
 					if selector != "" {
 						if matches, _ := common.UpstreamMatchesSelector(selector, fb); !matches {
 							continue
@@ -4084,10 +4099,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						return nil, common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "no more fallback upstreams left")
 					}
 
-					telemetry.MetricNetworkFallbackEscapeTotal.WithLabelValues(
-						n.projectId, n.Label(), method,
-					).Inc()
-					lg.Debug().Int("fallbacks", maxLoopIterations).Msg("escalating to fallback upstreams")
+					if capacity {
+						telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(
+							n.projectId, n.Label(), method, "capacity",
+						).Inc()
+					} else {
+						telemetry.MetricNetworkFallbackEscapeTotal.WithLabelValues(
+							n.projectId, n.Label(), method,
+						).Inc()
+					}
+					lg.Debug().Int("fallbacks", maxLoopIterations).Bool("capacity", capacity).Msg("escalating to fallback upstreams")
 
 					continue escalationLoop
 				}
@@ -5277,9 +5298,10 @@ func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method strin
 // capableLeftOut returns the network's upstreams, in registry order, that
 // serve method and that no cordon for method removes. selectionOrder takes
 // them when the selection policy's order holds no upstream that serves
-// method. An open circuit breaker is left to Forward: Breaker.State still
-// reads Open after HalfOpenAfter has elapsed, when the next call would be
-// admitted as the half-open trial.
+// method; the escape sweeps the untried ones after a capacity refusal. An
+// open circuit breaker is left to Forward: Breaker.State still reads Open
+// after HalfOpenAfter has elapsed, when the next call would be admitted as
+// the half-open trial.
 func (n *Network) capableLeftOut(ctx context.Context, method string) []common.Upstream {
 	var out []common.Upstream
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {

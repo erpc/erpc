@@ -790,3 +790,79 @@ func TestNetwork_ConsensusSlotSkippedByBlockAvailability(t *testing.T) {
 	}
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted), "got %v", err)
 }
+
+// Without failover configured, the selection policy never leaves a request
+// without an upstream that serves its method: the default policy routes only
+// to the primaries while the fallback tier waits, and the primaries' method
+// config or a capacity refusal would otherwise fail the request.
+func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
+	ignoreEthCall := func(ids ...string) func([]*common.UpstreamConfig) {
+		return func(cfgs []*common.UpstreamConfig) {
+			for _, cfg := range cfgs {
+				for _, id := range ids {
+					if cfg.Id == id {
+						cfg.IgnoreMethods = []string{"eth_call"}
+					}
+				}
+			}
+		}
+	}
+	served := func(t *testing.T, network *Network, ctx context.Context) string {
+		t.Helper()
+		req := ethCallRequest(1, "0x3e8")
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		return strings.Trim(jrr.GetResultString(), `"`)
+	}
+
+	t.Run("policy order holds no upstream that serves the method", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			configure:      ignoreEthCall("primary-1", "primary-2"),
+		})
+		counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_call", "no_capable_in_order")
+		before := promUtil.ToFloat64(counter)
+
+		assert.Contains(t, []string{"0x3333", "0x4444"}, served(t, network, ctx),
+			"the fallback tier serves eth_call when every routed primary ignores it")
+		assert.Equal(t, before+1, promUtil.ToFloat64(counter))
+	})
+
+	t.Run("the only routed upstream that serves the method answers 429", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			configure:      ignoreEthCall("primary-2"),
+			mocks: func() {
+				gock.New("http://rpc1.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						return strings.Contains(util.SafeReadBody(r), "eth_call")
+					}).
+					Reply(429).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}`))
+			},
+		})
+		counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_call", "capacity")
+		before := promUtil.ToFloat64(counter)
+
+		assert.Contains(t, []string{"0x3333", "0x4444"}, served(t, network, ctx),
+			"a capacity refusal is retried once on the upstreams the policy left out")
+		assert.Equal(t, before+1, promUtil.ToFloat64(counter))
+	})
+}

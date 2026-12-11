@@ -1077,15 +1077,17 @@ var (
 		Help:      "Total number of times the per-request fallback escape hatch fired because the primary upstream set was exhausted with retryable errors.",
 	}, []string{"project", "network", "category"})
 
-	// MetricSelectionCapableFallbackTotal counts requests whose selection-policy
-	// order held no upstream that serves the method, so they took the capable
-	// upstreams the policy left out. Nonzero means a policy rule removed every
-	// upstream able to serve a method.
+	// MetricSelectionCapableFallbackTotal counts requests sent to the upstreams
+	// that serve the method and that the selection policy left out. reason
+	// "no_capable_in_order": the policy order held none that serves the
+	// method. reason "capacity": the routed upstreams ended on a capacity
+	// refusal (HTTP 429). Nonzero means a policy rule or a provider limit
+	// would otherwise have failed the request.
 	MetricSelectionCapableFallbackTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "selection_capable_fallback_total",
-		Help:      "Requests whose selection-policy order held no upstream that serves the method, served instead by the capable upstreams the policy left out.",
-	}, []string{"project", "network", "category"})
+		Help:      "Requests sent to the upstreams that serve the method and that the selection policy left out, by reason: no_capable_in_order or capacity.",
+	}, []string{"project", "network", "category", "reason"})
 
 	// MetricHeadRefusalTotal counts the refusal rule's outcomes for requests
 	// naming a block (spec §6.4, §17): served, thin_found and thin_missing

@@ -281,7 +281,7 @@ Per-upstream `routing.scoreMultipliers` on the upstream config merge with the ch
 - **Health filters** (higher-level wrappers): `removeCordoned()`, `removeByErrorRate(threshold)`, `removeByThrottling(threshold)`, `removeByMisbehavior(threshold)`, `removeByLag(blocks)`, `removeByLatency(ms)`, `keepHealthy()`, `removeByMinRequests(n)`.
 - **Tier selection**: `preferTag(pat, opts?)`, `preferVendor(name, opts?)`.
 - **Diversity**: `spreadAcrossTags(prefix)` — interleaves the sorted list so adjacent positions come from different tag-partitions (e.g. `"region:"`).
-- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty.
+- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty. With a method axis in `evalScope`, the pool holds only the upstreams that serve the method, so `whenEmpty` fires when every one of them is excluded. Under any scope, a request whose order holds no upstream that serves the method goes to the ones that do (see [Failover](/config/projects/networks#failover)).
 - **Conditional/finality branching**: `when(mask, fn)`, `byFinality(handlers)`, `if(cond, fn)`, `unless(cond, fn)`, `fallbackTo(fn)`, `ensureMin(n, fn)`.
 
 **`hasMatchingTag` semantics** (used by `byTag`, `excludeTag`, `preferTag`, `includeIf` string targets — [`internal/policy/stdlib/stdlib.js:L267-293`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js#L267-L293)):
