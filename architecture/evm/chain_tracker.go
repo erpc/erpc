@@ -155,14 +155,17 @@ type ChainTracker struct {
 	pending   map[string]*node // source upstream id -> a vote its walk holds back
 	// voteAt and pendingAt are the evidence times of votes and pending
 	// votes: a poll's send time, a push's receive time (spec §6.4).
-	voteAt      map[string]time.Time
-	pendingAt   map[string]time.Time
-	settle      *settleState // §6 rule 5; nil until the first round
-	pins        []*node      // root..head, parentHash-linked
-	pendingMove *move        // committed move awaiting publish/signalMove
-	maxHeld     *chainHeader
-	wakeAt      time.Time
-	wake        *time.Timer
+	voteAt         map[string]time.Time
+	pendingAt      map[string]time.Time
+	pendingHeld    map[string]bool
+	headVoted      bool
+	headReportedAt atomic.Int64
+	settle         *settleState // §6 rule 5; nil until the first round
+	pins           []*node      // root..head, parentHash-linked
+	pendingMove    *move        // committed move awaiting publish/signalMove
+	maxHeld        *chainHeader
+	wakeAt         time.Time
+	wake           *time.Timer
 	// clock is the lane's block clock (spec §6.8): it fetches the next
 	// block's head when no push brings it.
 	clock headClock
@@ -645,6 +648,8 @@ func (t *ChainTracker) clear() {
 	t.pending = make(map[string]*node)
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
+	t.pendingHeld = make(map[string]bool)
+	t.headVoted = false
 	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
 	t.readAhead.Store(0)
@@ -1050,6 +1055,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// Rule 3: the vote moves once its walk ends; until then the previous
 	// one stays.
 	t.pending[msg.upstream], t.pendingAt[msg.upstream] = nd, msg.at
+	t.pendingHeld[msg.upstream] = msg.via == HeaderHeld
 }
 
 // moveVotes ends the walks nothing waits on and moves the votes whose walks
@@ -1066,14 +1072,20 @@ func (t *ChainTracker) promote() {
 		if !t.alive(nd) {
 			delete(t.pending, u)
 			delete(t.pendingAt, u)
+			delete(t.pendingHeld, u)
 			continue
 		}
 		if t.walking(nd) {
 			continue
 		}
 		at := t.pendingAt[u]
+		held := t.pendingHeld[u]
 		delete(t.pending, u)
 		delete(t.pendingAt, u)
+		delete(t.pendingHeld, u)
+		if !held {
+			t.headVoted = true
+		}
 		switch cur := t.votes[u]; {
 		case cur == nd:
 			t.voteAt[u] = maxTime(t.voteAt[u], at)
@@ -2729,11 +2741,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		}
 		return
 	}
-	lag := 0
-	if len(s.pins) > 0 {
-		lag = len(s.pins) - 1 - s.view
-	}
-	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+	t.setConfirmLag(s)
 	if h != nil && h != prev {
 		telemetry.GaugeHandle(telemetry.MetricNetworkSubscriptionLastHeadTimestamp, t.projectId(), t.networkLabel()).SetToCurrentTime()
 		// The state probes run on each change of the network-wide Head
@@ -2742,6 +2750,24 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			p.latestChanged()
 		}
 	}
+}
+
+// setConfirmLag exports the network-wide tracker's confirm lag: 0 while
+// its network has no poll demand (spec §6.8 no alert from quiet), when no
+// poll moves the pins. It runs on the tracker only.
+func (t *ChainTracker) setConfirmLag(s *feedState) {
+	lag := 0
+	n, ok := t.network.(interface{ PollDemandActive() bool })
+	if len(s.pins) > 0 && (!ok || n.PollDemandActive()) {
+		lag = len(s.pins) - 1 - s.view
+	}
+	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+}
+
+// Quieted sets the confirm lag again once the network lost its poll
+// demand: on the tracker, so it lands after any write that read demand.
+func (t *ChainTracker) Quieted() {
+	t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.setConfirmLag(t.state.Load()) }})
 }
 
 // laneLabel is the tracker's lane as metrics label it: "all" for the

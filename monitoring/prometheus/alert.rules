@@ -47,7 +47,7 @@ groups:
       description: "Request rate for upstream {{ $labels.upstream }} is {{ $value | humanize }} requests/second over the last 5 minutes"
 
   - alert: LowRequestRate
-    expr: sum(rate(erpc_upstream_request_total[5m])) by (upstream) < 1
+    expr: sum(rate(erpc_upstream_request_total[5m]) unless on (project, network, instance) erpc_network_poll_demand == 0) by (upstream) < 1
     for: 15m
     labels:
       severity: warning

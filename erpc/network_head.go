@@ -51,7 +51,8 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // tag too, is the block clock's demand (§6.8); the first after W
 // without demand waits for the view to reach the idle edge's fetch,
 // before the cache: a cache hit is pinned to that Head too. A head number
-// never waits. A network-wide client request's
+// waits only on the first read after a quiet spell (§6.8 poll demand). A
+// network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
 // seeds, probes) takes the tracker's own Head, so it neither starts the
@@ -377,6 +378,20 @@ func (n *Network) startHeads() {
 	})
 }
 
+// upstreamJoined binds ups's state poller to the network's poll demand
+// (spec §6.8), a shadow upstream's too: its polls cost as much. A regular
+// upstream's head counters are then watched (watchHeadCounters).
+func (n *Network) upstreamJoined(ups *upstream.Upstream) {
+	if n.pollDemand != nil {
+		if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
+			p.BindDemand(n.pollDemand)
+		}
+	}
+	if !ups.Config().IsShadow() {
+		n.watchHeadCounters(ups)
+	}
+}
+
 // watchHeadCounters makes every move of ups's head counters, by a poll, a
 // push or another instance, and every change of its chain-identity cordon,
 // which moves it in or out of the ceiling and the voters, mark its lanes
@@ -477,9 +492,9 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	// The latest axis's lag is main's: the ballot's Freshest less the
 	// served Head. A lane without read demand stops its clock while the
 	// polls move the ballot, and its next read fetches a fresh head, so
-	// it lags by nothing a client reads.
+	// it lags by nothing a client reads, nor without poll demand (§6.8).
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.ClockRuns() && n.PollDemandActive() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -627,7 +642,11 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 		if l.gauges == nil {
 			l.gauges = n.bindLaneGauges(l.label)
 		}
-		l.gauges.finalized.observe(tip, pick.Freshest, l.finalized.age())
+		freshest := pick.Freshest
+		if !n.PollDemandActive() {
+			freshest = 0 // no lag without poll demand (§6.8)
+		}
+		l.gauges.finalized.observe(tip, freshest, l.finalized.age())
 	}
 	return tip
 }

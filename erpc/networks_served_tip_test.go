@@ -221,6 +221,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 	err = network.Bootstrap(ctx)
 	require.NoError(t, err)
 	network.PinUpstreamOrderForTest()
+	// The test's requests reach Forward, not a client entry: give the
+	// network the poll demand a client request would (spec §6.8).
+	network.pollDemand.Request()
 	time.Sleep(250 * time.Millisecond)
 
 	upsList := upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(chainID))
@@ -2197,4 +2200,72 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 		"debounced voter is not polled within finalizedPollerDebounce even when first in byAge and stepRound (polls %v → %v)", before, now)
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
 		"same round moves past fin-0-slow to poll both un-debounced voters (polls %v → %v)", before, now)
+}
+
+func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stage atomic.Int32
+	for _, id := range []string{"fin-wake-a", "fin-wake-b"} {
+		id := id
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 1 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				Delay(40 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 0 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`))
+		})
+	}
+
+	network, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "fin-wake-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, statePollerInterval: 100 * time.Millisecond},
+		{id: "fin-wake-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, statePollerInterval: 100 * time.Millisecond},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)}, headRefreshInterval, func(cfg *common.NetworkConfig) {
+		cfg.PollDemandCooldown = common.Duration(50 * time.Millisecond)
+	})
+
+	setServedTipFinalized(t, ups[0], 9_998)
+	setServedTipFinalized(t, ups[1], 9_998)
+
+	// Let the cooldown lapse so a real quiet spell begins (active → false),
+	// then wait past W so the pre-spell finalized reports are stale.
+	require.Eventually(t, func() bool { return !network.PollDemandActive() }, 2*time.Second, 10*time.Millisecond,
+		"network must enter a quiet spell after pollDemandCooldown")
+	w := health.FreshnessWindow(network.EvmBlockTime())
+	time.Sleep(w + 50*time.Millisecond)
+
+	stage.Store(1)
+	network.ClientRequested()
+
+	r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+	r.SetNetwork(network)
+	h := network.EvmHead(ctx, r)
+	require.NotNil(t, h)
+	assert.Equal(t, int64(9_999), h.Finalized, "first finalized read after a quiet spell must wait for the refresh instead of serving pre-spell finalized")
+
+	// SVM networks do not instantiate poll demand (EVM only).
+	svmNet, err := NewNetwork(ctx, &log.Logger, "proj", &common.NetworkConfig{
+		Architecture: common.ArchitectureSvm,
+		Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+	}, nil, nil, nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, svmNet.pollDemand)
+	assert.True(t, svmNet.PollDemandActive())
 }

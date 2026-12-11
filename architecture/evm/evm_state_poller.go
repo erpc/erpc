@@ -90,6 +90,10 @@ type EvmStatePoller struct {
 	// ticker goroutine is bound to appCtx and has no other stop mechanism, so
 	// spawning a duplicate would poll the upstream forever.
 	started atomic.Bool
+	// demand is the network's poll demand (BindDemand): the loops poll only
+	// at a tick with demand. Nil until the upstream joins a network, when
+	// they poll at every tick.
+	demand atomic.Pointer[common.PollDemand]
 	// bg runs every goroutine of the poller: its loop, Ask fetches,
 	// verifications and probes. Wait waits for them once appCtx ended.
 	bg util.Goroutines
@@ -338,20 +342,54 @@ func (e *EvmStatePoller) Wait() {
 	}
 }
 
-// pollLoop runs a full state poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within latestPace.
-func (e *EvmStatePoller) pollLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+// BindDemand gates the poll loops on the network's poll demand.
+func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
+	if e.IsObjectNull() {
+		return
+	}
+	e.demand.Store(d)
+}
+
+// demandTick waits for the next tick of ticker that polls (spec §6.8 poll
+// demand): one with demand, or the wake that pays an owed one, after which
+// the next tick is a full interval later. False once appCtx ended.
+func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration) bool {
+	// woken is set while a tick is owed: the wake that pays it closes it.
+	var woken <-chan struct{}
 	for {
 		select {
 		case <-e.appCtx.Done():
-			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
-			return
+			return false
 		case <-ticker.C:
+			// The network binds demand after the loop starts (the
+			// upstream bootstraps before it joins): read it at the tick.
+			d := e.demand.Load()
+			if d == nil || d.Tick(time.Now()) {
+				return true
+			}
+			// Woken before Active: a wake latches active before it closes
+			// Woken, so a wake that Active misses closes woken.
+			woken = d.Woken()
+			if !d.Active() {
+				continue
+			}
+		case <-woken:
 		}
+		ticker.Reset(interval)
+		return true
+	}
+}
+
+// pollLoop runs a full state poll every interval while the network has
+// poll demand (spec §6.8): its latest part is met by any local fetch sent
+// within latestPace.
+func (e *EvmStatePoller) pollLoop(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for e.demandTick(ticker, interval) {
 		e.pollPass(interval)
 	}
+	e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 }
 
 // pollPass is one full state poll, its latest part met by any local fetch
@@ -2535,28 +2573,23 @@ func (e *EvmStatePoller) initializeEarliestBlockDetectionAndStartScheduler(ctx c
 func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.EvmAvailabilityProbeType, rate time.Duration) {
 	ticker := time.NewTicker(rate)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-e.appCtx.Done():
-			return
-		case <-ticker.C:
-			// A search gets half a period. Without a deadline here it gets only
-			// sharedState.fallbackTimeout (3s by default), and a node with slow
-			// probes cannot finish ~30 of them in that time.
-			// Staleness is a quarter period: the counter dates each attempt after
-			// its tick, so with staleness = rate the next tick read it as fresh
-			// and searches ran every other tick, failed ones too. A report from
-			// another instance in the last quarter still skips the tick.
-			ctx, cancel := context.WithTimeout(e.appCtx, rate/2)
-			_, err := e.PollEarliestBlockNumber(ctx, probe, rate/4)
-			cancel()
-			if err != nil {
-				e.logger.Debug().
-					Err(err).
-					Str("probe", string(probe)).
-					Str("upstreamId", e.upstream.Config().Id).
-					Msg("earliest block update cycle failed; will retry")
-			}
+	for e.demandTick(ticker, rate) {
+		// A search gets half a period. Without a deadline here it gets only
+		// sharedState.fallbackTimeout (3s by default), and a node with slow
+		// probes cannot finish ~30 of them in that time.
+		// Staleness is a quarter period: the counter dates each attempt after
+		// its tick, so with staleness = rate the next tick read it as fresh
+		// and searches ran every other tick, failed ones too. A report from
+		// another instance in the last quarter still skips the tick.
+		ctx, cancel := context.WithTimeout(e.appCtx, rate/2)
+		_, err := e.PollEarliestBlockNumber(ctx, probe, rate/4)
+		cancel()
+		if err != nil {
+			e.logger.Debug().
+				Err(err).
+				Str("probe", string(probe)).
+				Str("upstreamId", e.upstream.Config().Id).
+				Msg("earliest block update cycle failed; will retry")
 		}
 	}
 }

@@ -2304,6 +2304,9 @@ func (j *JsonRpcUpstreamConfig) SetDefaults() error {
 }
 
 func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *NetworkDefaults) error {
+	if n.PollDemandCooldown <= 0 {
+		n.PollDemandCooldown = Duration(DefaultPollDemandCooldown)
+	}
 	if defaults != nil {
 		if n.RateLimitBudget == "" {
 			n.RateLimitBudget = defaults.RateLimitBudget

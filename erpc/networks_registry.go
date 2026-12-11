@@ -16,6 +16,7 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
@@ -207,9 +208,6 @@ func NewNetwork(
 	if policyEngine != nil {
 		policyEngine.OnEligibleChanged(network.networkId, network.headsChanged)
 	}
-	if upstreamsRegistry != nil {
-		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.watchHeadCounters)
-	}
 
 	if nwCfg.Architecture == "" {
 		nwCfg.Architecture = common.ArchitectureEvm
@@ -223,11 +221,20 @@ func NewNetwork(
 	}
 
 	if nwCfg.Architecture == common.ArchitectureEvm {
+		network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollDemandChanged)
+		telemetry.MetricNetworkPollDemand.WithLabelValues(projectId, network.Label()).Set(0)
+	}
+	if upstreamsRegistry != nil {
+		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.upstreamJoined)
+	}
+
+	if nwCfg.Architecture == common.ArchitectureEvm {
 		// Intake, sources and taps first: trackers read their voters from
 		// intake from their first message on, and intake reaches the sources.
 		network.intake = newNetworkIntake(network)
 		network.sources = newSourceReconciler(network)
 		network.taps = indexer.NewTaps(network.logger, projectId, func(string) {
+			network.pollDemand.Hold(func() bool { return len(network.taps.Demand(network.Label())) > 0 })
 			network.sources.demandChanged()
 			evm.DemandChanged(network)
 		})
