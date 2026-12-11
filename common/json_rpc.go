@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/bytedance/sonic"
 	"github.com/bytedance/sonic/ast"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
@@ -298,13 +300,27 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		return err
 	}
 
-	// Validate and slice top-level members in a single byte pass instead of
-	// unmarshalling into a struct: sonic's arm64 decoder (optdec) builds a full
-	// DOM tree and allocates 9-13x the body on large eth_getLogs arrays, while
-	// amd64 Unmarshal copies the full body via string(data).
+	// Use sonic.NoCopyRawMessage instead of std json.RawMessage so the
+	// unmarshaler skips the std-lib `*m = append((*m)[0:0], data...)` copy
+	// and just stores a slice into `data` (= buf.Bytes()). We then choose
+	// per-field whether to copy out so the buffer can be released, or hold
+	// the slice and keep the buffer alive (large-result fast path).
 	//
-	// ID and Error are copied because they are small, and a slice into the
-	// buffer would keep every buffer out of the pool.
+	// ID and Error stay copy-on-parse because they're small (typically
+	// <100 bytes) — the copy is essentially free, and stashing them as
+	// slices into the buffer would prevent the pool reuse for every
+	// response, large or small.
+	var temp struct {
+		ID     json.RawMessage        `json:"id"`
+		Result sonic.NoCopyRawMessage `json:"result"`
+		Error  json.RawMessage        `json:"error"`
+	}
+
+	// Whether to release the buffer back to sync.Pool when this function
+	// returns. We default to true and flip it off only when we keep a
+	// zero-copy slice into the buffer for the result. The buffer struct
+	// itself is small; the underlying byte array stays alive via r.result
+	// until the response is GC'd / Free()'d.
 	keepBuffer := false
 	defer func() {
 		if returnBuf != nil && !keepBuffer {
@@ -312,8 +328,18 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		}
 	}()
 
-	idRaw, resultRaw, errorRaw, badPos := scanJsonRpcObject(data)
-	if badPos >= 0 {
+	// On arm64, sonic's optdec parses the full body into a DOM tree before
+	// decoding temp, allocating 9-13x the body on large eth_getLogs arrays.
+	// Above the zero-copy cutoff on arm64, stdlib encoding/json unmarshals
+	// into sonic.NoCopyRawMessage with ~1x total allocation (~466 B overhead)
+	// while leaving amd64 and all <=256 KiB responses on Sonic untouched.
+	var unmarshalErr error
+	if runtime.GOARCH == "arm64" && len(data) > largeResultZeroCopyThreshold {
+		unmarshalErr = json.Unmarshal(data, &temp)
+	} else {
+		unmarshalErr = SonicCfg.Unmarshal(data, &temp)
+	}
+	if unmarshalErr != nil {
 		// Parse error: copy data before stashing it for diagnostics so the
 		// buffer can return to the pool. Exceptional path, not hot.
 		dataCopy := make([]byte, len(data))
@@ -321,43 +347,48 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		r.resultMu.Lock()
 		r.result = dataCopy
 		r.resultMu.Unlock()
-		return jsonSyntaxError(data, badPos)
+		return unmarshalErr
 	}
 
-	if len(idRaw) > 0 {
-		idCopy := make([]byte, len(idRaw))
-		copy(idCopy, idRaw)
+	if len(temp.ID) > 0 {
+		idCopy := make([]byte, len(temp.ID))
+		copy(idCopy, temp.ID)
 		r.idMu.Lock()
 		r.idBytes = idCopy
 		r.idMu.Unlock()
 	}
 
-	if len(resultRaw) > 0 {
-		if len(resultRaw) > largeResultZeroCopyThreshold {
+	if len(temp.Result) > 0 {
+		if len(temp.Result) > largeResultZeroCopyThreshold {
 			// Large result: zero-copy. r.result becomes a slice into the
 			// buffer's backing array. We MUST NOT return the buffer to the
 			// pool because a future BorrowBuf caller would Reset() and
-			// overwrite our bytes — silent data corruption.
+			// overwrite our bytes — silent data corruption (the lifetime
+			// mismatch the original 2× copy was guarding against).
 			//
 			// Above the threshold ReturnBuf() would have discarded the
 			// buffer anyway (cap > 256 KiB), so this is purely deferring
 			// when the underlying byte array gets GC'd.
 			r.resultMu.Lock()
-			r.result = resultRaw
+			r.result = []byte(temp.Result[:len(temp.Result):len(temp.Result)])
 			r.resultMu.Unlock()
 			keepBuffer = true
 		} else {
 			// Small result: copy so the buffer can return to the pool now.
-			resultCopy := make([]byte, len(resultRaw))
-			copy(resultCopy, resultRaw)
+			// Single fresh allocation — vs the previous code's two copies
+			// (one inside std-lib RawMessage.UnmarshalJSON, one explicit
+			// resultCopy). NoCopyRawMessage on `temp.Result` skipped the
+			// first; the explicit copy here is the only one that runs.
+			resultCopy := make([]byte, len(temp.Result))
+			copy(resultCopy, temp.Result)
 			r.resultMu.Lock()
 			r.result = resultCopy
 			r.resultMu.Unlock()
 		}
 	}
 
-	if len(errorRaw) > 0 {
-		if err := r.ParseError(string(errorRaw)); err != nil {
+	if len(temp.Error) > 0 {
+		if err := r.ParseError(string(temp.Error)); err != nil {
 			return err
 		}
 	}

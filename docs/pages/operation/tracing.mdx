@@ -562,12 +562,12 @@ only when `tracing.enabled && tracing.detailed`; "direct" = calls `tracer.Start`
 | `Http.ReceivedRequest` | normal | `common/tracing_util.go:L96` |
 | `HttpJsonRpcClient.sendSingleRequest` | normal | `clients/http_json_rpc_client.go:L675` |
 | `HttpServer.WriteResponse` | detail | `erpc/http_server.go:L680` |
-| `JsonRpcRequest.Lock` | detail | `common/json_rpc.go:L1685` |
-| `JsonRpcRequest.RLock` | detail | `common/json_rpc.go:L1691` |
-| `JsonRpcResponse.ResultPresence` | detail | `common/json_rpc.go:L850` |
-| `JsonRpcResponse.ParseFromStream` | detail | `common/json_rpc.go:L290` |
-| `JsonRpcResponse.PeekBytesByPath` | detail | `common/json_rpc.go:L470` |
-| `JsonRpcResponse.PeekStringByPath` | detail | `common/json_rpc.go:L448` |
+| `JsonRpcRequest.Lock` | detail | `common/json_rpc.go:L1229` |
+| `JsonRpcRequest.RLock` | detail | `common/json_rpc.go:L1235` |
+| `JsonRpcResponse.ResultPresence` | detail | `common/json_rpc.go` |
+| `JsonRpcResponse.ParseFromStream` | detail | `common/json_rpc.go:L288` |
+| `JsonRpcResponse.PeekBytesByPath` | detail | `common/json_rpc.go:L486` |
+| `JsonRpcResponse.PeekStringByPath` | detail | `common/json_rpc.go:L464` |
 | `Multiplexer.Close` | detail | `erpc/multiplexer.go:L37` |
 | `Network.EnrichStatePoller` | detail | `erpc/networks.go:L2146` |
 | `Network.Forward` | normal | `erpc/networks.go:L943` |
@@ -614,7 +614,7 @@ only when `tracing.enabled && tracing.detailed`; "direct" = calls `tracer.Start`
 | `RedisConnector.PublishCounterInt64` | normal | `data/redis.go:L558` |
 | `RedisConnector.Set` | normal | `data/redis.go:L281` |
 | `RedisConnector.Unlock` | normal | `data/redis.go:L612` |
-| `Request.GenerateCacheHash` | detail | `common/json_rpc.go:L1958` |
+| `Request.GenerateCacheHash` | detail | `common/json_rpc.go:L1387` |
 | `Request.Handle` | direct | `common/tracing_util.go:L165` |
 | `Request.Lock` | detail | `common/request.go:L925` |
 | `Request.RLock` | detail | `common/request.go:L931` |
