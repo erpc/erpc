@@ -83,14 +83,17 @@ func (e *EvmStatePoller) headMeshSnapshotTtl() time.Duration {
 	return ttl
 }
 
+func (e *EvmStatePoller) headMeshFallbackAfter() time.Duration {
+	if e.headMeshCfg != nil && e.headMeshCfg.FallbackAfter.Duration() > 0 {
+		return e.headMeshCfg.FallbackAfter.Duration()
+	}
+	return 2 * time.Second
+}
+
 // headMeshBudget is how old a shared head may be at pace: pace and
 // FallbackAfter.
 func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
-	fb := 2 * time.Second
-	if e.headMeshCfg != nil && e.headMeshCfg.FallbackAfter.Duration() > 0 {
-		fb = e.headMeshCfg.FallbackAfter.Duration()
-	}
-	return pace + fb
+	return pace + e.headMeshFallbackAfter()
 }
 
 // headMeshFollows returns the last shared head's send time, and whether
@@ -218,8 +221,13 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 		return time.Time{}, false
 	}
 	e.headMeshMu.RLock()
-	sharedAt := e.sharedHeadAt
+	sharedAt, leaseUntil := e.sharedHeadAt, e.headMeshLeaseUntil
 	e.headMeshMu.RUnlock()
+	// A lease holder never follows: the heads it hears are other pods'
+	// fallback or settle fetches, not a leader's.
+	if now.Before(leaseUntil) {
+		return time.Time{}, false
+	}
 	if !sharedAt.IsZero() && withinPace(sharedAt, after, now, pace) {
 		e.emitHeadMeshEvent("follower_skip")
 		return sharedAt, true

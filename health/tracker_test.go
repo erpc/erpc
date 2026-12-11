@@ -2146,3 +2146,59 @@ func BenchmarkGetUpstreamMetrics_IndexScaling(b *testing.B) {
 		})
 	}
 }
+
+func TestHeadReportCreditCoversPollJitterGraceAndStillFlagsSilentUpstream(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
+	fastA := common.NewFakeUpstream("fast-a")
+	fastA.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	fastB := common.NewFakeUpstream("fast-b")
+	fastB.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	slow := common.NewFakeUpstream("slow-10s")
+	slow.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(10 * time.Second)}
+
+	// t=0: all three report block 1000 on a 100ms-block chain (~10 blocks/s).
+	tracker.SetLatestBlockNumber(fastA, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(fastB, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(slow, 1000, start.Unix())
+
+	// t=10s and t=11.9s: inside 10s pollPeriod + 2s jitter/failover/wake grace.
+	// Healthy slow poller must keep 0 lag rather than crossing blockNumberLagAbove(16)
+	// on ordinary RTT, wake stagger, or Head Mesh failover.
+	for _, step := range []struct {
+		at    time.Duration
+		block int64
+	}{
+		{10 * time.Second, 1100},
+		{11 * time.Second, 1110},
+		{11900 * time.Millisecond, 1119},
+	} {
+		elapsed = step.at
+		ts := start.Add(elapsed).Unix()
+		tracker.SetLatestBlockNumber(fastA, step.block, ts)
+		tracker.SetLatestBlockNumber(fastB, step.block, ts)
+		assert.Equal(t, int64(0),
+			tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+			"slow poller should retain lag credit within pollPeriod + grace at %v", step.at)
+	}
+
+	// t=14s (2s past the 12s credit window): an upstream whose poller actually stopped
+	// must quickly accrue honest lag rather than staying blind until headBench (30s+).
+	elapsed = 14 * time.Second
+	ts := start.Add(elapsed).Unix()
+	tracker.SetLatestBlockNumber(fastA, 1140, ts)
+	tracker.SetLatestBlockNumber(fastB, 1140, ts)
+	assert.Equal(t, int64(21),
+		tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+		"past pollPeriod + grace, missing reports must accrue lag")
+
+	// Zero-interval unconfigured upstream must keep 0 grace so existing
+	// non-polled lag semantics stay unchanged; finalized axis shares the same grace.
+	noInterval := common.NewFakeUpstream("no-interval")
+	assert.Equal(t, time.Duration(0), headReportCreditPeriod(noInterval, 0))
+	assert.Equal(t, time.Duration(0), finalizedPollPeriod(noInterval, 0))
+	assert.Equal(t, 12*time.Second, finalizedPollPeriod(slow, 0))
+}
