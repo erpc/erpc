@@ -636,12 +636,8 @@ func (s voterSet) rank(u common.Upstream) (head int64, rank int, ok bool) {
 		return 0, 0, false
 	}
 	head, rank, ok = tipVoterRank(u, s.q.finalized, s.n.metricsTracker)
-	if !ok && s.q.kind == admissionVote && !syncing(u) {
-		if eu, isEvm := u.(common.EvmUpstream); isEvm {
-			if sp := eu.EvmStatePoller(); sp != nil && !sp.IsObjectNull() {
-				return 0, 0, true
-			}
-		}
+	if !ok && s.q.kind == admissionVote && !syncing(u) && headPolled(u) {
+		return 0, 0, true
 	}
 	return head, rank, ok
 }
@@ -763,6 +759,19 @@ const taglessRank = 4
 func finalizedTagless(sp common.EvmStatePoller) bool {
 	p, ok := sp.(interface{ FinalizedTagless() bool })
 	return ok && p.FinalizedTagless()
+}
+
+// headPolled reports whether u's state poller fetches its head: an EVM
+// upstream with a poller, unless skipStatePoller is set (its head then
+// comes from pushes only).
+func headPolled(u common.Upstream) bool {
+	eu, ok := u.(common.EvmUpstream)
+	if !ok {
+		return false
+	}
+	sp := eu.EvmStatePoller()
+	cfg := u.Config()
+	return sp != nil && !sp.IsObjectNull() && (cfg == nil || !cfg.Evm.StatePollerSkipped())
 }
 
 // tipRanks counts a voter set's candidates by tipVoterRank.
@@ -1000,7 +1009,7 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 		if syncing(c) || chainIdCordoned(c) || slices.Contains(hv.Voters, c.Id()) {
 			continue
 		}
-		if eu, ok := c.(common.EvmUpstream); ok && eu.EvmStatePoller() != nil && !eu.EvmStatePoller().IsObjectNull() {
+		if headPolled(c) {
 			hv.Others = append(hv.Others, c.Id())
 		}
 	}

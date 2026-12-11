@@ -1517,11 +1517,13 @@ type EvmUpstreamConfig struct {
 	// Use for nodes that always return a syncing object (e.g. Pharos/Antora) where the response is
 	// misleading and causes circuit breaker false positives.
 	SkipSyncingCheck *bool `yaml:"skipSyncingCheck,omitempty" json:"skipSyncingCheck"`
-	// SkipStatePoller turns off background polling (latest/finalized block,
-	// eth_syncing, earliest-block probes) for this upstream, e.g. a fallback
-	// that bills every request. The upstream then has no known block, which
-	// block-availability treats as unknown, so it stays selectable. Heads
-	// pushed by a WebSocket subscription are still accepted.
+	// SkipStatePoller stops every request eRPC sends this upstream on its
+	// own (latest/finalized/eth_syncing polls, earliest-block probes, block
+	// clock head asks, selection-policy shadow probes), e.g. a fallback that
+	// bills every request or a send-only endpoint. The upstream then has no
+	// known block and casts no head vote; block-availability treats it as
+	// unknown, so it stays selectable. Heads pushed by a WebSocket
+	// subscription are still accepted.
 	SkipStatePoller *bool `yaml:"skipStatePoller,omitempty" json:"skipStatePoller"`
 	// HeadLagToleranceBlocks lets the block-availability gate send requests pinned up to N blocks
 	// ABOVE this upstream's observed head instead of rerouting them as stale. Useful for upstreams
@@ -1715,6 +1717,12 @@ func (c *EvmAvailabilityBoundConfig) Moves() bool {
 		return false
 	}
 	return c.LatestBlockMinus != nil || (c.EarliestBlockPlus != nil && c.UpdateRate > 0)
+}
+
+// StatePollerSkipped reports whether skipStatePoller is set: eRPC then sends
+// the upstream no request of its own (polls, head asks, probes).
+func (c *EvmUpstreamConfig) StatePollerSkipped() bool {
+	return c != nil && c.SkipStatePoller != nil && *c.SkipStatePoller
 }
 
 func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {

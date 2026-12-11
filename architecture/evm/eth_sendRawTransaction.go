@@ -211,6 +211,13 @@ func verifyAndHandleNonceTooLow(
 
 	span.SetAttributes(attribute.String("tx_hash", txHash))
 
+	// An upstream that does not serve the lookup (a send-only endpoint)
+	// cannot verify the transaction: the original error stands.
+	if ok, _ := u.ShouldHandleMethod("eth_getTransactionByHash"); !ok {
+		span.SetAttributes(attribute.Bool("verify_unsupported", true))
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+
 	// Create a request for eth_getTransactionByHash
 	// Use a new random ID since this is an internal verification request
 	getTxReq := buildGetTransactionByHashRequest(txHash)
