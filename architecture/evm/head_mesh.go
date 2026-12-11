@@ -81,14 +81,35 @@ func (e *EvmStatePoller) headMeshSnapshotTtl() time.Duration {
 	return ttl
 }
 
-// headMeshBudget is how far apart two shared heads may be sent, and how old
-// the last may be, for the leader to be on time: its pace and FallbackAfter.
-func (e *EvmStatePoller) headMeshBudget() time.Duration {
+// headMeshBudget is how old a shared head may be at pace: pace and
+// FallbackAfter.
+func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
 	fb := 2 * time.Second
 	if e.headMeshCfg != nil && e.headMeshCfg.FallbackAfter.Duration() > 0 {
 		fb = e.headMeshCfg.FallbackAfter.Duration()
 	}
-	return e.headMeshPace() + fb
+	return pace + fb
+}
+
+// headMeshFollows returns the last shared head's send time, and whether
+// this pod follows the regional leader at now: its heads came on time
+// headMeshTrustRun times in a row, and the last is younger than maxAge.
+func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
+	e.headMeshMu.RLock()
+	at, run := e.sharedHeadAt, e.sharedHeadRun
+	e.headMeshMu.RUnlock()
+	return at, run >= headMeshTrustRun && now.Sub(at) < maxAge
+}
+
+// HeadMeshCovers reports whether the regional leader takes this upstream's
+// block clock turn at at: the pod follows a leader whose last head is
+// younger than the leader's pace allows (dueTurns).
+func (e *EvmStatePoller) HeadMeshCovers(at time.Time) bool {
+	if e.IsObjectNull() || e.sharedHead == nil {
+		return false
+	}
+	_, ok := e.headMeshFollows(at, e.headMeshBudget(e.headMeshPace()))
+	return ok
 }
 
 func (e *EvmStatePoller) emitHeadMeshEvent(event string) {
@@ -122,7 +143,7 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		return
 	}
 
-	budget := e.headMeshBudget()
+	budget := e.headMeshBudget(e.headMeshPace())
 	e.headMeshMu.Lock()
 	if !e.sharedHeadAt.IsZero() && sentAt.Before(e.sharedHeadAt) {
 		e.headMeshMu.Unlock()
@@ -199,11 +220,11 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 	return time.Time{}, false
 }
 
-// tryHeadMeshLease meets an AskPoll/AskClock that would start an upstream
-// fetch: (at, true) skips the fetch for the shared head sent at at; false
-// fetches locally, as the lease's leader, on a lease error, or while the
-// shared heads are not on time (headMeshTrustRun).
-func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context) (time.Time, bool) {
+// tryHeadMeshLease meets an AskPoll/AskClock at pace that would start an
+// upstream fetch: (at, true) skips the fetch for the shared head sent at
+// at; false fetches locally, as the lease's leader, on a lease error, or
+// unless the pod follows the leader (headMeshFollows) within the pace.
+func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duration) (time.Time, bool) {
 	if !e.headMeshCfg.IsFollowerOnly() {
 		leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
 		acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, e.headMeshLeaseTtl())
@@ -219,13 +240,9 @@ func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context) (time.Time, bool)
 	}
 	// Read the shared head after the lease round-trip, so one published
 	// while TryAcquireLease was in flight counts.
-	budget := e.headMeshBudget()
-	e.headMeshMu.RLock()
-	sharedAt, run := e.sharedHeadAt, e.sharedHeadRun
-	e.headMeshMu.RUnlock()
-	if run >= headMeshTrustRun && time.Since(sharedAt) < budget {
+	if at, ok := e.headMeshFollows(time.Now(), e.headMeshBudget(pace)); ok {
 		e.emitHeadMeshEvent("follower_skip")
-		return sharedAt, true
+		return at, true
 	}
 	e.emitHeadMeshEvent("stale_fallback")
 	return time.Time{}, false

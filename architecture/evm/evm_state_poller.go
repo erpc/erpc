@@ -1080,7 +1080,7 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 		if f, outcome, at, inHand, handled := e.headAsk.meetExisting(need, pace, after, now, cadence, benched); handled {
 			return f, outcome, at, inHand
 		}
-		if at, ok := e.tryHeadMeshLease(ctx); ok {
+		if at, ok := e.tryHeadMeshLease(ctx, pace); ok {
 			return nil, common.AskSharedFresh, at, true
 		}
 		now = time.Now()

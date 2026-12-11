@@ -187,18 +187,23 @@ func TestHeadMesh_SingleLeaderDedupesReplicasAndFeedsIntake(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 }
 
-// A follower skips its own fetch of a turn only after the leader's shared
-// heads came on time 3 in a row, and only while they keep coming: then the
-// region fetches the upstream once a turn. An unproven, stuck or flapping
-// leader leaves the follower fetching itself.
+// followerAt is a follower's poller whose own last fetch is long past, so
+// only the Head Mesh decides whether its block clock turn is due.
+type followerAt struct{ *EvmStatePoller }
+
+func (followerAt) LatestAskAt() time.Time { return time.Time{} }
+
+// A follower leaves an upstream's block clock turns to the regional leader,
+// and skips a fetch for the leader's shared head, only after the leader's
+// heads came on time 3 in a row, and only while they keep coming. An
+// unproven, stuck or flapping leader leaves the follower fetching itself.
 func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	ctx := t.Context()
 	hub := data.NewInMemoryHeadMeshHub()
 	en := true
 	const (
-		interval      = 300 * time.Millisecond
-		fallbackAfter = 200 * time.Millisecond // on time: heads under 500ms apart
-		turnLag       = 250 * time.Millisecond // a follower's turn after the leader's
+		interval      = 300 * time.Millisecond // the leader's turn: heads under 500ms apart are on time
+		fallbackAfter = 200 * time.Millisecond // a clock Ask takes a shared head under 210ms old
 	)
 	hmCfg := &common.HeadMeshConfig{
 		Enabled:       &en,
@@ -213,8 +218,6 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
 	pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", followerUp, hmCfg)
 
-	// Each pod's block clock takes its turn of the upstream: an Ask the
-	// shared head no longer meets by the Ask's own pace.
 	block := int64(6000)
 	lead := func() {
 		block++
@@ -222,14 +225,20 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 		followerUp.blockNum.Store(block)
 		ans := pLeader.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
 		require.NoError(t, ans.Err)
-		require.Equal(t, common.AskFetched, ans.Outcome, "the lease holder fetches its turn")
+		require.Equal(t, common.AskFetched, ans.Outcome, "the lease holder fetches")
 		require.Eventually(t, func() bool {
 			o, ok := inFollower.last()
 			return ok && o.Kind == HeaderShared && o.Header.Cursor().Number == uint64(block)
 		}, 2*time.Second, 5*time.Millisecond)
 	}
-	follow := func(wantFetch bool, why string) {
-		time.Sleep(turnLag)
+	// turnDue: the follower's block clock takes the upstream's turn itself.
+	turnDue := func(want bool, why string) {
+		cand := clockCandidate{id: "trust-up", poller: followerAt{pFollower}, interval: interval}
+		turns, _ := (&headClock{}).dueTurns([]clockCandidate{cand}, time.Now(), interval)
+		assert.Equal(t, want, len(turns) == 1, why)
+	}
+	// ask: a block clock fire at the follower.
+	ask := func(wantFetch bool, why string) {
 		before := followerUp.latestCalls.Load()
 		ans := pFollower.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
 		require.NoError(t, ans.Err)
@@ -243,35 +252,45 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 			assert.Equal(t, before, followerUp.latestCalls.Load(), why)
 		}
 	}
-	restOfTurn := func() { time.Sleep(interval - turnLag) }
 
 	lead()
-	follow(true, "one shared head proves nothing yet: the follower fetches its turn")
-	restOfTurn()
+	time.Sleep(100 * time.Millisecond)
+	turnDue(true, "one shared head proves nothing yet: the follower takes its turn")
+	ask(true, "one shared head proves nothing yet: the follower fetches")
+	time.Sleep(200 * time.Millisecond)
 	lead()
 	time.Sleep(interval)
 	lead()
-	follow(false, "3 on-time heads: the leader's fetch meets the follower's turn")
+	time.Sleep(100 * time.Millisecond)
+	turnDue(false, "3 on-time heads: the leader takes the follower's turn")
+	ask(false, "3 on-time heads: a fresh shared head meets the fire")
+	time.Sleep(200 * time.Millisecond)
+	turnDue(false, "the leader's next turn is not late yet")
+	ask(true, "a shared head older than the fire's pace: the fire fetches, so tips stay fresh")
 
-	// The leader stops: past the budget the follower fetches its own turn.
-	time.Sleep(2 * interval)
-	follow(true, "a stuck leader: the follower fetches its turn")
+	// The leader stops: once its next head is late, the follower takes the turn.
+	time.Sleep(interval)
+	turnDue(true, "a stuck leader: the follower takes its turn")
 
 	// The leader comes back late, then flaps: each late head restarts the count.
-	restOfTurn()
 	lead()
-	follow(true, "a late head restarts the count")
-	restOfTurn()
+	time.Sleep(100 * time.Millisecond)
+	turnDue(true, "a late head restarts the count")
+	ask(true, "a late head restarts the count")
+	time.Sleep(150 * time.Millisecond)
 	lead()
 	time.Sleep(2 * interval)
 	lead()
-	follow(true, "a flapping leader stays unproven")
-	restOfTurn()
+	time.Sleep(100 * time.Millisecond)
+	turnDue(true, "a flapping leader stays unproven")
+	time.Sleep(150 * time.Millisecond)
 	lead()
 	time.Sleep(interval)
 	lead()
-	follow(false, "3 on-time heads again: the follower trusts the leader again")
-	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each of its turns")
+	time.Sleep(100 * time.Millisecond)
+	turnDue(false, "3 on-time heads again: the leader takes the turn again")
+	ask(false, "3 on-time heads again: a fresh shared head meets the fire")
+	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each time")
 }
 
 func TestHeadMesh_StaleLeaderAndRedisErrorFallbackAutomatically(t *testing.T) {
