@@ -19,9 +19,15 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	grpcmd "google.golang.org/grpc/metadata"
 )
 
 const GrpcDriverName = "grpc"
+
+const (
+	headerPrismReadTier  = "x-prism-read-tier"
+	prismReadTierHotOnly = "hot-only"
+)
 
 // GrpcConnector implements a read-through connector backed by BDS gRPC servers.
 // It is read-only: Set/Delete/List/Lock/Watch/Publish are no-ops or unsupported.
@@ -48,6 +54,7 @@ type GrpcConnector struct {
 	latestByNetwork map[string]latestBlock
 	// headers to apply to all clients
 	headers     map[string]string
+	hotOnly     bool
 	initializer *util.Initializer
 	getTimeout  time.Duration
 }
@@ -121,6 +128,7 @@ func NewGrpcConnector(
 		finalizedByNetwork: make(map[string]uint64),
 		latestByNetwork:    make(map[string]latestBlock),
 		headers:            map[string]string{},
+		hotOnly:            cfg.HotOnly,
 		initializer:        util.NewInitializer(ctx, &lg, nil),
 		getTimeout:         cfg.GetTimeout.Duration(),
 	}
@@ -379,6 +387,9 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 			defer cancel()
 		}
 	}
+	if g.hotOnly {
+		callCtx = grpcmd.AppendToOutgoingContext(callCtx, headerPrismReadTier, prismReadTierHotOnly)
+	}
 
 	// The backing reader has no eth_blockNumber RPC; derive it from the latest
 	// block. Read getBlockByNumber("latest") and return just its number in the
@@ -401,9 +412,10 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 		} else {
 			span.SetAttributes(attribute.String("grpc.send_result", "nil_response"))
 		}
-		// The reader refuses what it does not store (another tracer, a
-		// balance at a tag): that is a miss, not a connector error.
-		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+		// The reader refuses what it does not store (unsupported method/tag,
+		// out-of-range block, or hot-only cold-read skip): that is a clean
+		// cache miss, not a connector error.
+		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported, common.ErrCodeEndpointMissingData) {
 			return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
 		}
 		return nil, err

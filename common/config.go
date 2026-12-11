@@ -512,6 +512,14 @@ type GrpcConnectorConfig struct {
 	// trustUserIdHeader. Enable only for trusted internal BDS backends; default
 	// false prevents leaking caller identities to third-party providers.
 	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
+
+	// HotOnly attaches `x-prism-read-tier: hot-only` on cache Get() calls so
+	// backing Prism readers answer only from their in-memory live store and
+	// skip cold archive storage with a fast miss (OUT_OF_RANGE /
+	// cold_read_skipped). Bootstrap probes (eth_chainId) and background head
+	// polls (earliest/latest/finalized) do not send this header. Cold misses
+	// fall through cleanly to PolicyEngine upstream routing.
+	HotOnly bool `yaml:"hotOnly,omitempty" json:"hotOnly,omitempty"`
 }
 
 type MemoryConnectorConfig struct {

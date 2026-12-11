@@ -1074,9 +1074,9 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers and, when
-// grpc.forwardUserId is enabled, req's user id as outgoing metadata; ctx
-// unchanged when there is neither.
+// WithHeaders returns ctx carrying any existing outgoing metadata merged with
+// the configured grpc.headers and, when grpc.forwardUserId is enabled, req's
+// user id as outgoing metadata; ctx unchanged when there is none.
 func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
 	if c == nil {
 		return ctx
@@ -1090,9 +1090,17 @@ func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.Norm
 	if len(c.headers) == 0 && userId == "" {
 		return ctx
 	}
-	md := make(metadata.MD, len(c.headers)+1)
+	existing, hasExisting := metadata.FromOutgoingContext(ctx)
+	md := make(metadata.MD, len(c.headers)+len(existing)+1)
 	for k, v := range c.headers {
 		md.Set(k, v)
+	}
+	// Preserve per-call outgoing metadata (such as x-prism-read-tier set by
+	// GrpcConnector.Get) alongside connector-level grpc.headers.
+	if hasExisting {
+		for k, vals := range existing {
+			md[k] = append([]string(nil), vals...)
+		}
 	}
 	// Trusted BDS backends (such as Prism's per-caller cold-read pool) read
 	// this key when opted in via grpc.forwardUserId. A value the operator

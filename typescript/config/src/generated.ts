@@ -739,6 +739,15 @@ export interface GrpcConnectorConfig {
    * false prevents leaking caller identities to third-party providers.
    */
   forwardUserId?: boolean;
+  /**
+   * HotOnly attaches `x-prism-read-tier: hot-only` on cache Get() calls so
+   * backing Prism readers answer only from their in-memory live store and
+   * skip cold archive storage with a fast miss (OUT_OF_RANGE /
+   * cold_read_skipped). Bootstrap probes (eth_chainId) and background head
+   * polls (earliest/latest/finalized) do not send this header. Cold misses
+   * fall through cleanly to PolicyEngine upstream routing.
+   */
+  hotOnly?: boolean;
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
