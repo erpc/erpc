@@ -1081,7 +1081,7 @@ func (t *ChainTracker) runClock() {
 	c := &t.clock
 	defer t.publishCredit()
 	if c.skips > 0 {
-		telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), "probe", "skipped_push").Add(float64(c.skips))
+		telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), "", "probe", "skipped_push").Add(float64(c.skips))
 		c.skips = 0
 	}
 	now, bt := time.Now(), t.BlockTime()
@@ -1934,13 +1934,13 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	t.countFire(f, a, outcome)
 }
 
-// countFire counts fire f's answer by kind and outcome; an Ask another
-// fetch met is joined: it fetched nothing.
+// countFire counts fire f's answer by its voter, kind and outcome; an Ask
+// another fetch met is joined: it fetched nothing.
 func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome string) {
 	if a.Outcome != common.AskFetched {
 		outcome = "joined"
 	}
-	telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), f.kind, outcome).Inc()
+	telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), f.id, f.kind, outcome).Inc()
 }
 
 // LatestRead marks a read of the lane's latest (spec §6.8 demand): for

@@ -1047,7 +1047,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	if outcome == askIdle {
 		outcome = common.AskBackoff
 	}
-	e.askCounts.Inc(telemetry.MetricHeadAskTotal, askCount{e.projectId, e.netLabel(), reason, label}, askCountLabels)
+	e.askCounts.Inc(telemetry.MetricHeadAskTotal, askCount{e.projectId, e.netLabel(), e.upstream.Id(), reason, label}, askCountLabels)
 	if hook := AskHook.Load(); hook != nil {
 		(*hook)(e, AskMet{Reason: reason, After: after, Outcome: outcome, At: at, InHand: inHand})
 	}
@@ -1073,13 +1073,13 @@ func (e *EvmStatePoller) pushMeets(need common.HeadNeed, pace time.Duration, aft
 
 // askCount is one series of erpc_head_ask_total.
 type askCount struct {
-	project, network string
-	reason           common.AskReason
-	outcome          common.AskOutcome
+	project, network, upstream string
+	reason                     common.AskReason
+	outcome                    common.AskOutcome
 }
 
 func askCountLabels(k askCount) []string {
-	return []string{k.project, k.network, string(k.reason), string(k.outcome)}
+	return []string{k.project, k.network, k.upstream, string(k.reason), string(k.outcome)}
 }
 
 // askIdle labels, in erpc_head_ask_total only, an Ask the idle wait alone
