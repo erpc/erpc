@@ -353,11 +353,12 @@ func TestBlockClockTarget(t *testing.T) {
 		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded with 45ms primary on 100ms blocks: %v", lags)
 	})
 
-	t.Run("an over-cadence due turn is kept as a vote at sight rather than becoming the sole forecast rung", func(t *testing.T) {
+	t.Run("an over-cadence due turn is kept as a vote at sight, and the voter with budget takes the forecast probes", func(t *testing.T) {
 		const chainBT = 100 * time.Millisecond
 		n := newClockNet(t, "evm:clock-due-over-cadence",
 			laneVoter{id: "vendor-slow-due", interval: chainBT, rtt: 160 * time.Millisecond},
 			laneVoter{id: "vendor-fast-peer", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+			laneVoter{id: "free-fast", interval: chainBT, rtt: 15 * time.Millisecond},
 		)
 		n.realDelay = true
 		n.mintEvery(chainBT)
@@ -375,7 +376,7 @@ func TestBlockClockTarget(t *testing.T) {
 		require.True(t, ok)
 		startBlock := hStart.Number
 		n.mu.Lock()
-		baseFast := n.asks["vendor-fast-peer"]
+		baseFast, baseFree := n.asks["vendor-fast-peer"], n.asks["free-fast"]
 		n.mu.Unlock()
 		require.Eventually(t, func() bool {
 			n.c.MarkRead()
@@ -383,9 +384,10 @@ func TestBlockClockTarget(t *testing.T) {
 			return ok && h.Number >= startBlock+15
 		}, 10*time.Second, 15*time.Millisecond)
 		n.mu.Lock()
-		gotFast := n.asks["vendor-fast-peer"] - baseFast
+		gotFast, gotFree := n.asks["vendor-fast-peer"]-baseFast, n.asks["free-fast"]-baseFree
 		n.mu.Unlock()
-		assert.GreaterOrEqual(t, gotFast, 8, "cadence-capable peer must take forecast probes instead of letting 160ms due turn monopolize 100ms lane (fast=%d)", gotFast)
+		assert.GreaterOrEqual(t, gotFree, 8, "the cadence-capable voter with budget must take the forecast probes, not the 160ms due turn (free=%d)", gotFree)
+		assert.LessOrEqual(t, gotFast, 2, "the voter polled every 10 s is asked only when no voter with budget is free (fast=%d)", gotFast)
 		var lags []time.Duration
 		for k := startBlock + 2; k <= startBlock+14; k++ {
 			if l, ok := n.lag(k); ok {
@@ -875,7 +877,7 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		probe := c.planProbe(cands, now.Add(bt), bt, 0)
 		assert.Equal(t, "cheap-a", probe.id)
 		assert.Equal(t, now.Add(bt-150*time.Millisecond), probe.at)
-		assert.Equal(t, "cheap-a", c.aheadVoter(cands, bt))
+		assert.Equal(t, "cheap-a", c.aheadVoter(cands, now, bt))
 
 		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
 		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{order[0].id, order[1].id, order[2].id})
@@ -888,7 +890,7 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		picked, ok = c.pick(cands, bt)
 		require.True(t, ok)
 		assert.Equal(t, "cheap-b", picked.id)
-		assert.Equal(t, "cheap-b", c.aheadVoter(cands, bt))
+		assert.Equal(t, "cheap-b", c.aheadVoter(cands, now, bt))
 
 		// When both cheap voters are busy, failover reaches expensive-fast.
 		c.voter("cheap-b").out = &clockFire{id: "cheap-b"}
