@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,6 +244,10 @@ func TestNetworksBootstrap_SendOnlyUpstream(t *testing.T) {
 	rawTx, err := tx.MarshalBinary()
 	require.NoError(t, err)
 	txHash := tx.Hash().Hex()
+	// mined: the tx is on chain, so a re-send answers "nonce too low"; the
+	// send-only upstream answers at once, rpc-a later.
+	var mined atomic.Bool
+	const nonceTooLow = "nonce too low: next nonce 8, tx nonce 7"
 
 	rpcA, rpcACalls := startCountingRpc(t, func(method string, params []json.RawMessage) (any, int, string) {
 		switch method {
@@ -253,7 +258,16 @@ func TestNetworksBootstrap_SendOnlyUpstream(t *testing.T) {
 		case "eth_blockNumber":
 			return fmt.Sprintf("0x%x", head), 0, ""
 		case "eth_sendRawTransaction":
+			if mined.Load() {
+				time.Sleep(300 * time.Millisecond)
+				return nil, -32000, nonceTooLow
+			}
 			return txHash, 0, ""
+		case "eth_getTransactionByHash":
+			if mined.Load() {
+				return map[string]any{"hash": txHash, "nonce": "0x7", "blockNumber": fmt.Sprintf("0x%x", head)}, 0, ""
+			}
+			return nil, 0, ""
 		case "eth_getBlockByNumber":
 			var ref string
 			_ = json.Unmarshal(params[0], &ref)
@@ -274,6 +288,9 @@ func TestNetworksBootstrap_SendOnlyUpstream(t *testing.T) {
 	})
 	sequencer, sequencerCalls := startCountingRpc(t, func(method string, _ []json.RawMessage) (any, int, string) {
 		if method == "eth_sendRawTransaction" {
+			if mined.Load() {
+				return nil, -32000, nonceTooLow
+			}
 			return txHash, 0, ""
 		}
 		return nil, -32601, "rpc method is not allowed"
@@ -375,4 +392,13 @@ projects:
 	time.Sleep(time.Second)
 	require.Equal(t, map[string]int{"eth_chainId": 1, "eth_sendRawTransaction": 1}, sequencerCalls.snapshot(),
 		"the send-only upstream must receive nothing but the client send")
+
+	// 6. A re-send of the mined tx: the send-only upstream's fast "nonce too
+	// low", which it cannot verify, must not decide the broadcast; rpc-a's
+	// verified answer wins and the client gets the tx hash.
+	mined.Store(true)
+	require.Equal(t, txHash, call("eth_sendRawTransaction", fmt.Sprintf(`["0x%x"]`, rawTx))["result"])
+	for m := range sequencerCalls.snapshot() {
+		require.Contains(t, []string{"eth_chainId", "eth_sendRawTransaction"}, m, "the send-only upstream must receive only sends")
+	}
 }

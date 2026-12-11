@@ -212,10 +212,10 @@ func verifyAndHandleNonceTooLow(
 	span.SetAttributes(attribute.String("tx_hash", txHash))
 
 	// An upstream that does not serve the lookup (a send-only endpoint)
-	// cannot verify the transaction: the original error stands.
+	// cannot verify the transaction.
 	if ok, _ := u.ShouldHandleMethod("eth_getTransactionByHash"); !ok {
 		span.SetAttributes(attribute.Bool("verify_unsupported", true))
-		return nil, createNormalizedNonceTooLowError(originalErr)
+		return nil, createUnverifiedNonceTooLowError(originalErr)
 	}
 
 	// Create a request for eth_getTransactionByHash
@@ -232,7 +232,7 @@ func verifyAndHandleNonceTooLow(
 	if err != nil {
 		span.SetAttributes(attribute.String("forward_error", err.Error()))
 		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to verify tx on-chain, returning original error")
-		return nil, createNormalizedNonceTooLowError(originalErr)
+		return nil, createUnverifiedNonceTooLowError(originalErr)
 	}
 
 	// Check if the transaction was found
@@ -247,14 +247,14 @@ func verifyAndHandleNonceTooLow(
 	if err != nil {
 		span.SetAttributes(attribute.String("parse_response_error", err.Error()))
 		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to parse verification response, returning original error")
-		return nil, createNormalizedNonceTooLowError(originalErr)
+		return nil, createUnverifiedNonceTooLowError(originalErr)
 	}
 
 	// Parse the transaction response to verify it matches
 	if jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("response_has_error", true))
 		lg.Debug().Str("txHash", txHash).Msg("verification response has error, returning original error")
-		return nil, createNormalizedNonceTooLowError(originalErr)
+		return nil, createUnverifiedNonceTooLowError(originalErr)
 	}
 
 	// Cross-check the returned tx object's "hash" field against the submitted
@@ -417,37 +417,57 @@ func networkPostForward_eth_sendRawTransaction(
 	return createSyntheticSuccessResponse(ctx, nq, txHash)
 }
 
-// createNormalizedNonceTooLowError creates a normalized error for nonce-too-low mismatch cases.
-// Per the plan: use JSON-RPC code -32003 (Transaction rejected) while preserving the upstream message.
+// createNormalizedNonceTooLowError is the error of a nonce too low that the
+// verification answered definitively (tx not found, or another tx at the
+// nonce): -32003 (Transaction rejected) with the upstream's message, final.
 func createNormalizedNonceTooLowError(originalErr error) error {
-	// Extract the original message from the error
-	var message string
-	var dupErr *common.ErrEndpointNonceException
-	if errors.As(originalErr, &dupErr) {
-		if cause := dupErr.GetCause(); cause != nil {
-			var jrpcErr *common.ErrJsonRpcExceptionInternal
-			if errors.As(cause, &jrpcErr) {
-				message = jrpcErr.Message
-			} else {
-				message = cause.Error()
-			}
-		} else {
-			message = dupErr.Message
-		}
-	} else {
-		message = "nonce too low"
-	}
-
-	// Return a client-side exception with normalized code -32003 (Transaction rejected)
 	return common.NewErrEndpointClientSideException(
 		common.NewErrJsonRpcExceptionInternal(
 			int(common.JsonRpcErrorTransactionRejected), // -32003
 			common.JsonRpcErrorTransactionRejected,
-			message,
+			nonceTooLowMessage(originalErr),
 			nil,
 			map[string]interface{}{
 				"retryableTowardNetwork": false,
 			},
 		),
 	).WithRetryableTowardNetwork(false)
+}
+
+// createUnverifiedNonceTooLowError is the error of a nonce too low that the
+// upstream could not verify (it does not serve the lookup, or the lookup
+// failed): a node-local refusal, no verdict. Shaped as the normalizer's
+// mempool refusals, it stays retryable toward the network, so a broadcast
+// waits for the other upstreams and any acceptance wins.
+func createUnverifiedNonceTooLowError(originalErr error) error {
+	execErr := common.NewErrEndpointExecutionException(
+		common.NewErrJsonRpcExceptionInternal(
+			int(common.JsonRpcErrorTransactionRejected), // -32003
+			common.JsonRpcErrorTransactionRejected,
+			nonceTooLowMessage(originalErr),
+			nil,
+			nil,
+		),
+	)
+	if re, ok := execErr.(common.RetryableError); ok {
+		return re.WithRetryableTowardNetwork(true)
+	}
+	return execErr
+}
+
+// nonceTooLowMessage is the upstream's own message of a nonce exception.
+func nonceTooLowMessage(originalErr error) string {
+	var dupErr *common.ErrEndpointNonceException
+	if !errors.As(originalErr, &dupErr) {
+		return "nonce too low"
+	}
+	cause := dupErr.GetCause()
+	if cause == nil {
+		return dupErr.Message
+	}
+	var jrpcErr *common.ErrJsonRpcExceptionInternal
+	if errors.As(cause, &jrpcErr) {
+		return jrpcErr.Message
+	}
+	return cause.Error()
 }
