@@ -357,14 +357,14 @@ func randDuration(maxD time.Duration) time.Duration {
 	if maxD <= 0 {
 		return 0
 	}
-	return time.Duration(rand.Int64N(int64(maxD)))
+	return rand.N(maxD) // #nosec G404 -- poll scheduling jitter, not security-sensitive
 }
 
-// wakeJitter returns a bounded random stagger in [0, min(interval/5, 2s)) so
-// upstreams waking together from a quiet spell do not stay phase-locked on the
-// exact same millisecond while still never polling faster than interval.
+// wakeJitter returns a bounded random stagger in [0, health.HeadReportGrace(interval))
+// so upstreams waking together from a quiet spell do not stay phase-locked on
+// the exact same millisecond while still never polling faster than interval.
 func wakeJitter(interval time.Duration) time.Duration {
-	return randDuration(min(interval/5, 2*time.Second))
+	return randDuration(health.HeadReportGrace(interval))
 }
 
 // demandWait waits for timer to fire while the network has poll demand, or for
@@ -423,46 +423,32 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 // without racing the leader's RTT or stampeding on failover; waking from a
 // quiet spell adds bounded wakeJitter so upstreams do not stay phase-locked.
 func (e *EvmStatePoller) nextPollDelay(interval time.Duration, ans common.HeadAnswer, woke bool, now time.Time) time.Duration {
-	minDelay := min(interval, max(e.pollCadence(), 10*time.Millisecond))
+	delay := interval
+	if woke {
+		delay += wakeJitter(interval)
+	}
 	if ans.At.IsZero() {
-		if woke {
-			return interval + wakeJitter(interval)
-		}
-		return interval
+		return delay
 	}
-	age := now.Sub(ans.At)
-	if age < 0 {
-		age = 0
-	}
+	age := max(time.Duration(0), now.Sub(ans.At))
+	minDelay := min(interval, max(e.pollCadence(), 10*time.Millisecond))
 	switch ans.Outcome {
+	case common.AskFetched, common.AskInflight:
+		return max(minDelay, delay-age)
 	case common.AskSharedFresh:
 		fb := e.headMeshFallbackAfter()
+		slack := min(fb/2, interval/4)
 		if age < interval {
 			// Stay behind the leader's publish RTT so steady-state followers
 			// resolve via zero-Redis tryHeadMeshFresh instead of racing.
-			base := min(fb/2, interval/4)
-			offset := base/2 + randDuration(base)
-			next := interval - age + offset
-			return max(minDelay, min(next, interval+base+base/2))
+			return max(minDelay, interval-age+slack/2+randDuration(slack))
 		}
 		// Leader is late and we skipped under the fallback budget: re-check
 		// right past budget expiry (staggered across followers) instead of
 		// sleeping another full interval or hammering Redis.
-		budget := e.headMeshBudget(interval)
-		pad := max(5*time.Millisecond, min(25*time.Millisecond, interval/10))
-		stagger := randDuration(min(fb/4, interval/4))
-		return max(minDelay, min(interval, budget-age+pad+stagger))
-	case common.AskFetched, common.AskInflight:
-		next := interval - age
-		if woke {
-			next += wakeJitter(interval)
-		}
-		return max(minDelay, next)
+		return max(minDelay, min(interval, interval+fb-age+minDelay+randDuration(slack)))
 	default:
-		if woke {
-			return interval + wakeJitter(interval)
-		}
-		return interval
+		return delay
 	}
 }
 

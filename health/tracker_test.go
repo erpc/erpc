@@ -2153,20 +2153,20 @@ func TestHeadReportCreditCoversPollJitterGraceAndStillFlagsSilentUpstream(t *tes
 	var elapsed time.Duration
 	tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
 
-	prismA := common.NewFakeUpstream("prism-a")
-	prismA.Config().Evm = &common.EvmUpstreamConfig{ChainId: 99901, StatePollerInterval: common.Duration(5 * time.Second)}
-	prismB := common.NewFakeUpstream("prism-b")
-	prismB.Config().Evm = &common.EvmUpstreamConfig{ChainId: 99901, StatePollerInterval: common.Duration(5 * time.Second)}
-	vendor := common.NewFakeUpstream("vendor-10s")
-	vendor.Config().Evm = &common.EvmUpstreamConfig{ChainId: 99901, StatePollerInterval: common.Duration(10 * time.Second)}
+	fastA := common.NewFakeUpstream("fast-a")
+	fastA.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	fastB := common.NewFakeUpstream("fast-b")
+	fastB.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	slow := common.NewFakeUpstream("slow-10s")
+	slow.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(10 * time.Second)}
 
 	// t=0: all three report block 1000 on a 100ms-block chain (~10 blocks/s).
-	tracker.SetLatestBlockNumber(prismA, 1000, start.Unix())
-	tracker.SetLatestBlockNumber(prismB, 1000, start.Unix())
-	tracker.SetLatestBlockNumber(vendor, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(fastA, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(fastB, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(slow, 1000, start.Unix())
 
 	// t=10s and t=11.9s: inside 10s pollPeriod + 2s jitter/failover/wake grace.
-	// Healthy vendor must keep 0 lag rather than crossing blockNumberLagAbove(16)
+	// Healthy slow poller must keep 0 lag rather than crossing blockNumberLagAbove(16)
 	// on ordinary RTT, wake stagger, or Head Mesh failover.
 	for _, step := range []struct {
 		at    time.Duration
@@ -2178,25 +2178,27 @@ func TestHeadReportCreditCoversPollJitterGraceAndStillFlagsSilentUpstream(t *tes
 	} {
 		elapsed = step.at
 		ts := start.Add(elapsed).Unix()
-		tracker.SetLatestBlockNumber(prismA, step.block, ts)
-		tracker.SetLatestBlockNumber(prismB, step.block, ts)
+		tracker.SetLatestBlockNumber(fastA, step.block, ts)
+		tracker.SetLatestBlockNumber(fastB, step.block, ts)
 		assert.Equal(t, int64(0),
-			tracker.GetUpstreamMethodMetrics(vendor, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
-			"vendor should retain lag credit within pollPeriod + grace at %v", step.at)
+			tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+			"slow poller should retain lag credit within pollPeriod + grace at %v", step.at)
 	}
 
-	// t=14s (2s past the 12s credit window): a vendor whose poller actually stopped
+	// t=14s (2s past the 12s credit window): an upstream whose poller actually stopped
 	// must quickly accrue honest lag rather than staying blind until headBench (30s+).
 	elapsed = 14 * time.Second
 	ts := start.Add(elapsed).Unix()
-	tracker.SetLatestBlockNumber(prismA, 1140, ts)
-	tracker.SetLatestBlockNumber(prismB, 1140, ts)
+	tracker.SetLatestBlockNumber(fastA, 1140, ts)
+	tracker.SetLatestBlockNumber(fastB, 1140, ts)
 	assert.Equal(t, int64(21),
-		tracker.GetUpstreamMethodMetrics(vendor, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+		tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
 		"past pollPeriod + grace, missing reports must accrue lag")
 
 	// Zero-interval unconfigured upstream must keep 0 grace so existing
-	// non-polled lag semantics stay unchanged.
+	// non-polled lag semantics stay unchanged; finalized axis shares the same grace.
 	noInterval := common.NewFakeUpstream("no-interval")
 	assert.Equal(t, time.Duration(0), headReportCreditPeriod(noInterval, 0))
+	assert.Equal(t, time.Duration(0), finalizedPollPeriod(noInterval, 0))
+	assert.Equal(t, 12*time.Second, finalizedPollPeriod(slow, 0))
 }

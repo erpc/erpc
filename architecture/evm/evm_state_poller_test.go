@@ -435,12 +435,13 @@ func TestEvmStatePoller_NextPollDelay(t *testing.T) {
 	})
 
 	t.Run("shared fresh late leader rechecks right after fallback budget", func(t *testing.T) {
-		// Leader fetched 11s ago (budget = 12s): follower should recheck in ~1s + [25ms, 525ms).
+		// Leader fetched 11s ago (budget = 12s, minDelay = 50ms, slack = 1s):
+		// follower should recheck in 1s + 50ms + [0, 1s) = [1.05s, 2.05s).
 		ans := common.HeadAnswer{Outcome: common.AskSharedFresh, At: now.Add(-11 * time.Second)}
 		for range 50 {
 			got := poller.nextPollDelay(interval, ans, false, now)
-			assert.GreaterOrEqual(t, got, 1025*time.Millisecond)
-			assert.Less(t, got, 1525*time.Millisecond)
+			assert.GreaterOrEqual(t, got, 1050*time.Millisecond)
+			assert.Less(t, got, 2050*time.Millisecond)
 		}
 	})
 

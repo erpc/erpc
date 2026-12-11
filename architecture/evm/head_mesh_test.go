@@ -1076,9 +1076,9 @@ func TestHeadMesh_LeaseHolderNeverSkipsPollOnPeerFallbackPublish(t *testing.T) {
 		FallbackAfter: common.Duration(fallbackAfter),
 	}
 
-	leaderUp := newMeshFakeUpstream("elysium-alchemy", "https://elysium.alchemy.example/rpc", 5000)
+	leaderUp := newMeshFakeUpstream("mesh-up-a", "https://mesh-a.example/rpc", 5000)
 	leaderUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
-	followerUp := newMeshFakeUpstream("elysium-alchemy", "https://elysium.alchemy.example/rpc", 5000)
+	followerUp := newMeshFakeUpstream("mesh-up-a", "https://mesh-a.example/rpc", 5000)
 	followerUp.cfg.Evm.StatePollerInterval = common.Duration(interval)
 
 	pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", leaderUp, hmCfg)
@@ -1112,11 +1112,11 @@ func TestHeadMesh_LeaseHolderNeverSkipsPollOnPeerFallbackPublish(t *testing.T) {
 		"lease-holding leader must not skip its own poll on a peer's fallback/settle publish")
 }
 
-// End-to-end regression test for the Dec 11 incident: two Head Mesh pods with
-// realistic upstream HTTP RTT wake slightly apart (follower ticks inside
-// leader's RPC RTT) after the follower already trusts the leader. Previously,
-// both pods locked into a continuous 2x-interval stale_fallback ping-pong cycle.
-func TestHeadMesh_TwoPodsSynchronizedWakeNeverPingPongAt2xInterval(t *testing.T) {
+// End-to-end regression test: two Head Mesh pods with realistic upstream HTTP
+// RTT where a trusted follower publishes a settle fetch during the leader's
+// poll window. Previously, the lease-holding leader skipped subsequent polls
+// via tryHeadMeshFresh and lost its 1x cadence while the follower fell back.
+func TestHeadMesh_LeaderKeepsCadenceAfterPeerSettlePublish(t *testing.T) {
 	ctx := t.Context()
 	hub := data.NewInMemoryHeadMeshHub()
 	en := true
@@ -1135,7 +1135,7 @@ func TestHeadMesh_TwoPodsSynchronizedWakeNeverPingPongAt2xInterval(t *testing.T)
 
 	skip := true
 	newUp := func() *meshFakeUpstream {
-		u := newMeshFakeUpstream("elysium-alchemy", "https://elysium-sync.example/rpc", 8000)
+		u := newMeshFakeUpstream("mesh-up-b", "https://mesh-b.example/rpc", 8000)
 		u.cfg.Evm.StatePollerInterval = common.Duration(interval)
 		u.cfg.Evm.SkipSyncingCheck = &skip
 		delay := func(callCtx context.Context) {
