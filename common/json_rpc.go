@@ -290,6 +290,10 @@ func (r *JsonRpcResponse) SetIDBytes(idBytes []byte) error {
 const largeResultZeroCopyThreshold = 4 * 64 * 1024
 
 func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reader, expectedSize int) error {
+	return r.parseFromStream(ctx, reader, expectedSize, runtime.GOARCH == "arm64")
+}
+
+func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reader, expectedSize int, useStdlibForLarge bool) error {
 	if len(ctx) > 0 {
 		_, span := StartDetailSpan(ctx[0], "JsonRpcResponse.ParseFromStream")
 		defer span.End()
@@ -334,7 +338,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 	// into sonic.NoCopyRawMessage with ~1x total allocation (~466 B overhead)
 	// while leaving amd64 and all <=256 KiB responses on Sonic untouched.
 	var unmarshalErr error
-	if runtime.GOARCH == "arm64" && len(data) > largeResultZeroCopyThreshold {
+	if useStdlibForLarge && len(data) > largeResultZeroCopyThreshold {
 		unmarshalErr = json.Unmarshal(data, &temp)
 	} else {
 		unmarshalErr = SonicCfg.Unmarshal(data, &temp)
