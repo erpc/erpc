@@ -466,11 +466,19 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 // TestShadowCompare_SkipConditions mirrors a concrete-height eth_getBalance
 // through shadowTargets and executeShadowRequests, the path Forward takes.
 // Only the control shadow may be sent the request; the ignored-method,
-// zero-sample-rate and invalid-pattern shadows are no targets, and the
-// out-of-range one is skipped before any goroutine is spawned.
+// zero-sample-rate, invalid-pattern and broadcast-only shadows are no
+// targets, and the out-of-range one is skipped before any goroutine is
+// spawned. A transaction broadcast then reaches only the shadow that asks for
+// broadcasts (shadow.txBroadcasts), never the control shadow.
 func TestShadowCompare_SkipConditions(t *testing.T) {
 	zero := 0.0
-	f := newShadowCmpFixture(t, "shadowcmp_skip", nil,
+	skipPoller := true
+	// The broadcast-only shadow is polled for nothing, but bootstrap still asks
+	// its chain id; no state-poller mock covers rpc6.
+	answerChainId := func(*common.UpstreamConfig, *common.NetworkConfig) {
+		shadowCmpMock("rpc6.localhost", "eth_chainId", `{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)
+	}
+	f := newShadowCmpFixture(t, "shadowcmp_skip", answerChainId,
 		&common.UpstreamConfig{
 			Id:            "shadowcmp-skip-ignored",
 			Endpoint:      "http://rpc2.localhost",
@@ -495,6 +503,14 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 			Id:       "shadowcmp-skip-control",
 			Endpoint: "http://rpc7.localhost",
 		},
+		&common.UpstreamConfig{
+			Id:            "shadowcmp-skip-txbroadcast",
+			Endpoint:      "http://rpc6.localhost",
+			Evm:           &common.EvmUpstreamConfig{SkipStatePoller: &skipPoller},
+			IgnoreMethods: []string{"*"},
+			AllowMethods:  []string{"eth_sendRawTransaction"},
+			Shadow:        &common.ShadowUpstreamConfig{TxBroadcasts: true},
+		},
 	)
 	control := f.shadowUpstream(t, "shadowcmp-skip-control")
 	shadowCmpWaitHead(t, control, 0x33338888)
@@ -507,6 +523,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 		"shadowcmp-skip-sampled":    shadowCmpMock("rpc3.localhost", method, reply),
 		"shadowcmp-skip-recent":     shadowCmpMock("rpc4.localhost", method, reply),
 		"shadowcmp-skip-badpattern": shadowCmpMock("rpc5.localhost", method, reply),
+		"shadowcmp-skip-txbroadcast": shadowCmpMock("rpc6.localhost", method, reply),
 	}
 	controlHits := shadowCmpMock("rpc7.localhost", method, reply)
 
@@ -527,6 +544,24 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 		assert.Equal(t, 0, hits.count(), "%s must not be sent the request", id)
 		assert.Equal(t, before[id], shadowCmpOutcomes(id, method), "%s records no outcome", id)
 	}
+
+	const send = "eth_sendRawTransaction"
+	const txHash = `"0x13c62105bdc5c15eb6825beb8d50b93fc0e89d0a1aaf73fd368cc20e064e8d42"`
+	sendReply := `{"jsonrpc":"2.0","id":1,"result":` + txHash + `}`
+	broadcastHits := shadowCmpMock("rpc6.localhost", send, sendReply)
+	controlSendHits := shadowCmpMock("rpc7.localhost", send, sendReply)
+	beforeBroadcast := shadowCmpOutcomes("shadowcmp-skip-txbroadcast", send)
+	beforeControlSend := shadowCmpOutcomes("shadowcmp-skip-control", send)
+
+	sendResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, send, f.network.ShadowUpstreams()), sendResp.Request(), sendResp, nil, common.DataFinalityStateUnknown)
+
+	shadowCmpAwait(t, "shadowcmp-skip-txbroadcast", send, beforeBroadcast, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 1, broadcastHits.count(), "the broadcast shadow is sent the transaction once")
+	assert.Equal(t, 0, controlSendHits.count(), "a shadow without txBroadcasts is never sent a transaction")
+	assert.Equal(t, beforeControlSend, shadowCmpOutcomes("shadowcmp-skip-control", send), "the control shadow records no broadcast outcome")
 }
 
 // shadowCmpWriter is a result writer whose Size fails or panics.

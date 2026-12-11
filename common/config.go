@@ -1311,6 +1311,13 @@ type ShadowUpstreamConfig struct {
 	// visibly large multicalls) diverges by construction and reports a mismatch that says nothing
 	// about correctness. Default false: the shadow is sent the primary's params as they are.
 	PinBlockTag bool `yaml:"pinBlockTag,omitempty" json:"pinBlockTag,omitempty"`
+	// TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
+	// Solana sendTransaction) the client made, as it does any mirrored request: after the primary
+	// answered, with the shadow's answer never reaching the client. It suits a destination whose
+	// acceptance proves nothing, such as a block builder that acknowledges transactions it can
+	// never include: joined to the network, it would answer first and hide every real rejection.
+	// Default false: broadcasts are never mirrored.
+	TxBroadcasts bool `yaml:"txBroadcasts,omitempty" json:"txBroadcasts,omitempty"`
 }
 
 // Deprecated: UpstreamIntegrityConfig is a non-functional legacy stub (never
