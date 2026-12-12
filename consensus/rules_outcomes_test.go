@@ -704,6 +704,22 @@ func TestShouldShortCircuit_Reasons(t *testing.T) {
 			wantReason: "consensus_error_threshold",
 		},
 		{
+			name: "agreed error under return-error with prefer-larger keeps waiting when remaining slots can reach threshold",
+			cfg: &config{maxParticipants: 4, agreementThreshold: 2,
+				disputeBehavior: common.ConsensusDisputeBehaviorReturnError, preferLargerResponses: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{errorFrom(a, revertedErr(), 0), errorFrom(b, revertedErr(), 1)}
+			},
+		},
+		{
+			name: "3 errors in 5-slot threshold-2 prefer-larger round keeps waiting for 2 remaining slots",
+			cfg: &config{maxParticipants: 5, agreementThreshold: 2,
+				disputeBehavior: common.ConsensusDisputeBehaviorReturnError, preferLargerResponses: true},
+			results: func(t *testing.T) []*execResult {
+				return []*execResult{errorFrom(a, revertedErr(), 0), errorFrom(b, revertedErr(), 1), errorFrom(c, revertedErr(), 2)}
+			},
+		},
+		{
 			name: "unassailable data lead short-circuits",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2},
 			results: func(t *testing.T) []*execResult {
