@@ -259,14 +259,14 @@ func (v *sharedHeadVariable) Close() {
 // InMemoryHeadMeshHub simulates a shared regional Redis instance for head
 // pub/sub and atomic leader leases across multiple in-process eRPC replicas.
 type InMemoryHeadMeshHub struct {
-	mu           sync.Mutex
-	leases       map[string]inMemoryHeadLease
-	heads        map[string]SharedHeadState
-	subs         map[string][]*headSubscriberChannel
-	leaseErr     error
-	publishErr   error
-	dropPubSub   bool
-	nowFn        func() time.Time
+	mu         sync.Mutex
+	leases     map[string]inMemoryHeadLease
+	heads      map[string]SharedHeadState
+	subs       map[string][]*headSubscriberChannel
+	leaseErr   error
+	publishErr error
+	dropPubSub bool
+	nowFn      func() time.Time
 }
 
 type inMemoryHeadLease struct {
