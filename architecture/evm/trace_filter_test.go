@@ -1,14 +1,18 @@
 package evm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // createTestTraceFilterRequest builds a NormalizedRequest for either
@@ -648,5 +652,52 @@ func TestNetworkPostForward_trace_filter(t *testing.T) {
 		tooLarge := common.NewErrEndpointRequestTooLarge(errors.New("too large"), common.EvmBlockRangeTooLarge)
 		_, re := networkPostForward_trace_filter(context.Background(), n, req, nil, tooLarge)
 		assert.ErrorIs(t, re, tooLarge)
+	})
+
+	t.Run("recurses_across_multiple_bisection_levels", func(t *testing.T) {
+		ctx := context.Background()
+		splitCfg := &common.NetworkConfig{
+			Evm: &common.EvmNetworkConfig{
+				TraceFilterSplitOnError:     util.BoolPtr(true),
+				TraceFilterSplitConcurrency: 4,
+			},
+		}
+		var net *queryTestNetwork
+		net = &queryTestNetwork{
+			cfg: splitCfg,
+			forwardFn: func(fctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				r.SetNetwork(net)
+				jrq, err := r.JsonRpcRequest(fctx)
+				require.NoError(t, err)
+				filter := jrq.Params[0].(map[string]interface{})
+				fb, tb := filter["fromBlock"].(string), filter["toBlock"].(string)
+				fromAddrs, _ := filter["fromAddress"].([]interface{})
+				if fb != tb || len(fromAddrs) > 1 {
+					tooLarge := common.NewErrEndpointRequestTooLarge(errors.New("too large"), common.EvmBlockRangeTooLarge)
+					return networkPostForward_trace_filter(fctx, net, r, nil, tooLarge)
+				}
+				body := fmt.Sprintf(`[{"blockNumber":%q,"from":%q}]`, fb, fromAddrs[0].(string))
+				jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`"0x1"`), []byte(body), nil)
+				return networkPostForward_trace_filter(fctx, net, r, common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(jrr), nil)
+			},
+		}
+
+		req := createTestTraceFilterRequest("trace_filter", map[string]interface{}{
+			"fromBlock":   "0x1",
+			"toBlock":     "0x4",
+			"fromAddress": []interface{}{"0xaaa", "0xbbb"},
+		})
+		rs, re := net.Forward(ctx, req)
+		require.NoError(t, re)
+		require.NotNil(t, rs)
+
+		jrr, err := rs.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		var buf bytes.Buffer
+		_, err = jrr.WriteResultTo(&buf, false)
+		require.NoError(t, err)
+		var traces []map[string]interface{}
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &traces))
+		assert.Len(t, traces, 8)
 	})
 }
