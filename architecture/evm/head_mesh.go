@@ -190,8 +190,18 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 	}
 }
 
+// publishSharedHead shares a fetched head with the region's other pods,
+// only while this pod holds the lease: a follower's fallback head, shared,
+// would reset the other followers' trust in the leader (onSharedHead), and
+// each reset makes more of them fall back.
 func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time) {
 	if e.sharedHead == nil || e.headMeshCfg.IsFollowerOnly() || sh.h == nil || len(sh.h.raw) == 0 {
+		return
+	}
+	e.headMeshMu.RLock()
+	leader := time.Now().Before(e.headMeshLeaseUntil)
+	e.headMeshMu.RUnlock()
+	if !leader {
 		return
 	}
 	raw := bytes.Clone(sh.h.raw)
