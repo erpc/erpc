@@ -1031,14 +1031,13 @@ var shortCircuitRules = []shortCircuitRule{
 			if acceptMostCommon && (a.config.preferNonEmpty || a.config.preferLargerResponses) {
 				return false
 			}
-			// When preferLargerResponses is off and remaining slots could still tie
-			// this error quorum (e.g. a 4-participant threshold-2 round where 2
-			// slots returned error A and 2 remaining slots could return error B ->
-			// 2-2 tie disputed by errAtBest > 1), require an unassailable lead just
-			// like unassailable_lead does for results.
-			if !a.config.preferLargerResponses && a.hasRemaining() {
+			if a.hasRemaining() {
 				secondCount := 0
+				validAbove := 0
 				for _, g := range a.getValidGroups() {
+					if g.Count >= a.config.agreementThreshold {
+						validAbove++
+					}
 					if g.Hash == best.Hash {
 						continue
 					}
@@ -1047,7 +1046,16 @@ var shortCircuitRules = []shortCircuitRule{
 					}
 				}
 				remaining := a.config.maxParticipants - a.collectedResponses
-				if best.Count-secondCount <= remaining {
+				if a.config.preferLargerResponses {
+					// Under preferLargerResponses (Rule 14), any second valid group reaching
+					// agreementThreshold changes the outcome to the largest non-empty (or a
+					// dispute when only empty/error groups exist).
+					if validAbove > 1 || secondCount+remaining >= a.config.agreementThreshold {
+						return false
+					}
+				} else if best.Count-secondCount <= remaining {
+					// When preferLargerResponses is off and remaining slots could still tie
+					// this error quorum, require an unassailable lead just like unassailable_lead.
 					return false
 				}
 			}
