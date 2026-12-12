@@ -263,16 +263,16 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 			p, _ := newHeadMeshTestPoller(t, hub, fmt.Sprintf("pod-burst-%d", i), up, hmCfg)
 			require.NoError(t, p.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
 		}
-		time.Sleep(30 * time.Millisecond) // a publish would have landed
+		time.Sleep(30 * time.Millisecond) // the publishes land
 	}
 
-	// Pods without the lease publish nothing: the follower hears no head
-	// and, with no leader yet, takes its turn.
+	// Pods without the lease share their heads, but those prove no leader:
+	// the follower hears them and, with no leader yet, takes its turn.
 	burst()
 	pFollower.headMeshMu.RLock()
 	heard := !pFollower.sharedHeadAt.IsZero()
 	pFollower.headMeshMu.RUnlock()
-	assert.False(t, heard, "a pod without the lease published its fallback fetch")
+	assert.True(t, heard, "a fallback head is shared as data")
 	turnDue(true, "no leader yet: the follower takes its turn")
 
 	lead()
@@ -286,9 +286,9 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	turnDue(false, "3 on-time heads: the leader takes the follower's turn")
 	ask(false, "3 on-time heads: a fresh shared head meets the fire")
-	// Other pods' fallback fetches are not published, so they cannot reset
-	// the follower's trust in an on-time leader (with 3+ pods each reset
-	// made more followers fall back).
+	// Other pods' fallback heads are shared but leave the count alone, so
+	// they cannot reset the follower's trust in an on-time leader (with 3+
+	// pods each reset made more followers fall back).
 	burst()
 	turnDue(false, "fallback fetches of other pods leave the trusted leader's turn")
 	time.Sleep(200 * time.Millisecond)
@@ -319,17 +319,22 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	ask(false, "3 on-time heads again: a fresh shared head meets the fire")
 	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each time")
 
-	// The follower's own fetches (fallback turns, fork checks) are not
-	// published: it does not hold the lease. The lease holder hears no peer
-	// head, and its own turn stays due.
+	// The follower's own fetches (fallback turns, fork checks) reach the
+	// leader as heads of a pod without the lease: they build no trust, and
+	// the lease holder never follows anyway. Its own turn stays due.
 	for range 3 {
 		require.NoError(t, pFollower.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
 		time.Sleep(30 * time.Millisecond)
 	}
+	require.Eventually(t, func() bool {
+		pLeader.headMeshMu.RLock()
+		defer pLeader.headMeshMu.RUnlock()
+		return !pLeader.sharedHeadAt.IsZero()
+	}, 2*time.Second, 5*time.Millisecond)
 	pLeader.headMeshMu.RLock()
-	leaderHeard := !pLeader.sharedHeadAt.IsZero()
+	leaderRun := pLeader.sharedLeaderRun
 	pLeader.headMeshMu.RUnlock()
-	assert.False(t, leaderHeard, "the follower published a head")
+	assert.Zero(t, leaderRun, "a follower's heads built trust")
 	leaderCand := clockCandidate{id: "trust-up", poller: followerAt{pLeader}, interval: interval}
 	leaderTurns, _ := (&headClock{}).dueTurns([]clockCandidate{leaderCand}, time.Now(), interval)
 	assert.Len(t, leaderTurns, 1, "the lease holder skipped its own turn")
@@ -1065,9 +1070,9 @@ func TestHeadMesh_LocalDebounceInflightAndBackoffDoNotTouchLease(t *testing.T) {
 	assert.Equal(t, common.AskFetched, healthyAns.Outcome)
 }
 
-// A lease-holding leader never skips its own periodic poll for a follower's
-// fallback or settle fetch: the follower does not hold the lease, so it
-// publishes nothing the leader could skip on.
+// Regression test: a lease-holding leader must never skip its own periodic poll
+// in tryHeadMeshFresh after hearing a peer's fallback/settle publish. Skipping
+// locks the pods into a 2x-interval stale_fallback ping-pong cycle.
 func TestHeadMesh_LeaseHolderNeverSkipsPollOnPeerFallbackPublish(t *testing.T) {
 	ctx := t.Context()
 	hub := data.NewInMemoryHeadMeshHub()
@@ -1095,21 +1100,22 @@ func TestHeadMesh_LeaseHolderNeverSkipsPollOnPeerFallbackPublish(t *testing.T) {
 	require.NoError(t, pLeader.Poll(ctx))
 	require.Equal(t, int32(1), leaderUp.latestCalls.Load())
 
-	// t=30ms: the follower makes a fallback/settle fetch. It does not hold
-	// the lease, so it publishes nothing the leader could skip on.
+	// t=30ms: the follower makes a fallback/settle fetch and shares it.
 	time.Sleep(30 * time.Millisecond)
 	leaderUp.blockNum.Store(5001)
 	followerUp.blockNum.Store(5001)
 	settleAns := pFollower.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle)
 	require.NoError(t, settleAns.Err)
-	time.Sleep(30 * time.Millisecond) // a publish would have landed
-	pLeader.headMeshMu.RLock()
-	heard := !pLeader.sharedHeadAt.IsZero()
-	pLeader.headMeshMu.RUnlock()
-	require.False(t, heard, "the follower published its fallback fetch")
+	require.Eventually(t, func() bool {
+		pLeader.headMeshMu.RLock()
+		defer pLeader.headMeshMu.RUnlock()
+		return !pLeader.sharedHeadAt.IsZero()
+	}, 2*time.Second, 5*time.Millisecond)
 
-	// t=190ms: the leader's periodic pollPass runs. It holds the lease and
-	// heard no peer head, so it polls on its own cadence.
+	// t=190ms (160ms < interval since the follower's publish, strictly newer
+	// than the leader's lastPollAt at t=0): the leader's periodic pollPass
+	// runs. It holds the lease, so it polls rather than skipping on the
+	// follower's head.
 	time.Sleep(160 * time.Millisecond)
 	leaderUp.blockNum.Store(5002)
 	followerUp.blockNum.Store(5002)

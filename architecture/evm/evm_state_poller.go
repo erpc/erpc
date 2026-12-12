@@ -190,11 +190,12 @@ type EvmStatePoller struct {
 	sharedHead         data.SharedHeadVariable
 	headMeshCfg        *common.HeadMeshConfig
 	headMeshMu         sync.RWMutex
-	sharedHeadHeader   SourceHeader
+	sharedHeadHeader   SourceHeader // newest shared head, from any pod
 	sharedHeadAt       time.Time
 	sharedHeadRecvAt   time.Time
-	sharedHeadBy       string // publisher of the last shared head
-	sharedHeadRun      int
+	sharedLeaderBy     string    // pod of the last lease holder's head
+	sharedLeaderAt     time.Time // send time of the last lease holder's head
+	sharedLeaderRun    int       // that pod's on-time heads in a row
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
 
 	stateMu sync.RWMutex

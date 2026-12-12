@@ -29,6 +29,9 @@ type SharedHeadState struct {
 	SentAt    int64           `json:"s"` // unix nanoseconds when leader sent the upstream poll
 	RecvAt    int64           `json:"r"` // unix nanoseconds when leader received the response
 	UpdatedBy string          `json:"b,omitempty"`
+	// Leader is set when the publisher held the upstream's lease: only such
+	// heads build a follower's trust in the leader.
+	Leader bool `json:"l,omitempty"`
 }
 
 func parseSharedHeadState(raw []byte) (SharedHeadState, bool) {

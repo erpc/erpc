@@ -96,16 +96,16 @@ func (e *EvmStatePoller) headMeshBudget(pace time.Duration) time.Duration {
 	return pace + e.headMeshFallbackAfter()
 }
 
-// headMeshFollows returns the last shared head's send time, and whether
+// headMeshFollows returns the newest shared head's send time, and whether
 // this pod follows the regional leader at now: it does not hold the lease
-// itself, one pod published headMeshTrustRun heads on time in a row, and
-// the last is younger than maxAge. A lease holder never follows: the heads
-// it hears are other pods' fallback fetches, not a leader's.
+// itself, the lease holder published headMeshTrustRun heads on time in a
+// row, and its last is younger than maxAge. A lease holder never follows:
+// the heads it hears are other pods' fallback fetches, not a leader's.
 func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
 	e.headMeshMu.RLock()
-	at, run, leaseUntil := e.sharedHeadAt, e.sharedHeadRun, e.headMeshLeaseUntil
+	at, leaderAt, run, leaseUntil := e.sharedHeadAt, e.sharedLeaderAt, e.sharedLeaderRun, e.headMeshLeaseUntil
 	e.headMeshMu.RUnlock()
-	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(at) < maxAge
+	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(leaderAt) < maxAge
 }
 
 // HeadMeshCovers reports whether the regional leader takes this upstream's
@@ -156,17 +156,20 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		e.headMeshMu.Unlock()
 		return
 	}
-	// Only one pod's on-time heads build trust: an unnamed publisher, or
-	// heads from several pods in a burst, prove no leader.
-	if st.UpdatedBy != "" && st.UpdatedBy == e.sharedHeadBy && sentAt.Sub(e.sharedHeadAt) < budget {
-		e.sharedHeadRun++
-	} else {
-		e.sharedHeadRun = 1
+	// Only the lease holder's on-time heads build trust. Another pod's
+	// fallback head is shared as data but leaves the count alone: with 3+
+	// pods, letting it reset the count made every follower fall back.
+	if st.Leader {
+		if st.UpdatedBy != "" && st.UpdatedBy == e.sharedLeaderBy && sentAt.Sub(e.sharedLeaderAt) < budget {
+			e.sharedLeaderRun++
+		} else {
+			e.sharedLeaderRun = 1
+		}
+		e.sharedLeaderBy, e.sharedLeaderAt = st.UpdatedBy, sentAt
 	}
 	e.sharedHeadHeader = sh
 	e.sharedHeadAt = sentAt
 	e.sharedHeadRecvAt = recvAt
-	e.sharedHeadBy = st.UpdatedBy
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("received")
@@ -191,9 +194,7 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 }
 
 // publishSharedHead shares a fetched head with the region's other pods,
-// only while this pod holds the lease: a follower's fallback head, shared,
-// would reset the other followers' trust in the leader (onSharedHead), and
-// each reset makes more of them fall back.
+// marked as the leader's while this pod holds the lease.
 func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time) {
 	if e.sharedHead == nil || e.headMeshCfg.IsFollowerOnly() || sh.h == nil || len(sh.h.raw) == 0 {
 		return
@@ -201,9 +202,6 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 	e.headMeshMu.RLock()
 	leader := time.Now().Before(e.headMeshLeaseUntil)
 	e.headMeshMu.RUnlock()
-	if !leader {
-		return
-	}
 	raw := bytes.Clone(sh.h.raw)
 	st := data.SharedHeadState{
 		Number:    int64(sh.h.number),
@@ -211,6 +209,7 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 		RawHeader: raw,
 		SentAt:    sent.UnixNano(),
 		RecvAt:    recv.UnixNano(),
+		Leader:    leader,
 	}
 	ttl := e.headMeshSnapshotTtl()
 	e.bg.Go(func() {
