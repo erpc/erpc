@@ -333,6 +333,11 @@ func TestEffectiveCommitment(t *testing.T) {
 		// level to apply, which is different from an unknown one.
 		{"no-param method", unpinned, "getHealth", `[]`, ""},
 		{"write method carries preflightCommitment", unpinned, "sendTransaction", `["tx"]`, ""},
+		{"simulateTransaction defaults to finalized", unpinned, "simulateTransaction", `["tx"]`, "finalized"},
+		{"simulateTransaction honors network commitment", pinnedConfirmed, "simulateTransaction", `["tx"]`, "confirmed"},
+		{"simulateTransaction honors caller commitment", pinnedConfirmed, "simulateTransaction", `["tx", {"commitment":"finalized"}]`, "finalized"},
+		{"requestAirdrop defaults to finalized", unpinned, "requestAirdrop", `["pubkey", 100]`, "finalized"},
+		{"requestAirdrop honors network commitment", pinnedConfirmed, "requestAirdrop", `["pubkey", 100]`, "confirmed"},
 		{"getSignatureStatuses config has no commitment", unpinned, "getSignatureStatuses", `[["sig"]]`, ""},
 	} {
 		tc := tc
@@ -385,5 +390,54 @@ func TestFinality_UnpinnedCommitment_CacheStaysStrictRoutingFollowsNode(t *testi
 	}}
 	if got := GetFinality(ctx, pinned, newReq("getBlock", `[100]`), nil); got != common.DataFinalityStateFinalized {
 		t.Errorf("pinned finalized getBlock: expected Finalized, got %v", got)
+	}
+
+	// Pre- vs post-injection invariance across read and write/effectful methods.
+	handler := &SvmArchitectureHandler{}
+	for _, netCfg := range []*common.NetworkConfig{
+		{Architecture: common.ArchitectureSvm},
+		{Architecture: common.ArchitectureSvm, Svm: &common.SvmNetworkConfig{Commitment: "finalized"}},
+		{Architecture: common.ArchitectureSvm, Svm: &common.SvmNetworkConfig{Commitment: "confirmed"}},
+		{Architecture: common.ArchitectureSvm, Svm: &common.SvmNetworkConfig{Commitment: "processed"}},
+	} {
+		n := &fakeNetwork{cfg: netCfg}
+		for _, call := range []struct{ method, params string }{
+			{"getSlot", `[]`},
+			{"getBlock", `[100]`},
+			{"sendTransaction", `["AQ=="]`},
+			{"simulateTransaction", `["AQ=="]`},
+			{"simulateTransaction", `["AQ==", {"minContextSlot": 250}]`},
+			{"requestAirdrop", `["11111111111111111111111111111111", 1000]`},
+		} {
+			req := newReq(call.method, call.params)
+			req.SetNetwork(n)
+			preRes, _, _ := resolveCommitment(ctx, n, req)
+			preFin := GetFinality(ctx, n, req, nil)
+			preFc := FailsafeCommitment(ctx, n, req)
+			preEff := effectiveCommitment(ctx, n, req)
+			preIsFin := IsFinalizedCommitment(ctx, n, req)
+
+			_, _, err := handler.HandleProjectPreForward(ctx, n, req)
+			if err != nil {
+				t.Fatalf("%s%s pre-forward failed: %v", call.method, call.params, err)
+			}
+
+			if postRes, _, _ := resolveCommitment(ctx, n, req); postRes != preRes {
+				t.Errorf("%s%s resolveCommitment changed after injection: %q -> %q", call.method, call.params, preRes, postRes)
+			}
+
+			if got := GetFinality(ctx, n, req, nil); got != preFin {
+				t.Errorf("%s%s GetFinality changed after injection: %v -> %v", call.method, call.params, preFin, got)
+			}
+			if got := FailsafeCommitment(ctx, n, req); got != preFc {
+				t.Errorf("%s%s FailsafeCommitment changed after injection: %q -> %q", call.method, call.params, preFc, got)
+			}
+			if got := effectiveCommitment(ctx, n, req); got != preEff {
+				t.Errorf("%s%s effectiveCommitment changed after injection: %q -> %q", call.method, call.params, preEff, got)
+			}
+			if got := IsFinalizedCommitment(ctx, n, req); got != preIsFin {
+				t.Errorf("%s%s IsFinalizedCommitment changed after injection: %v -> %v", call.method, call.params, preIsFin, got)
+			}
+		}
 	}
 }
