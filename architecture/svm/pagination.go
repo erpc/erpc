@@ -3,6 +3,8 @@ package svm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,10 +70,43 @@ func projectPreForward_scanCursor(ctx context.Context, r *common.NormalizedReque
 	}
 	if prev, ok := predPubkey(key); ok {
 		cfg["paginationKey"] = encodePubkey(prev)
+		// Widen a positive page limit by one to make room for a leading pred(key)
+		// account on from-key providers; normalizeScanPage trims an unconsumed
+		// extra slot on after-key providers so every provider returns the same
+		// page length and limit=1 never stalls on an empty stripped page.
+		if limit, ok := scanConfigLimit(cfg["limit"]); ok && limit < math.MaxInt64 {
+			cfg["limit"] = limit + 1
+		}
 	} else {
 		delete(cfg, "paginationKey")
 	}
 	rpcReq.InvalidateCacheHash()
+}
+
+func scanConfigLimit(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if u, err := strconv.ParseInt(n.String(), 10, 64); err == nil && u > 0 {
+			return u, true
+		}
+	case float64:
+		if n >= 1 && n == math.Trunc(n) && n < float64(math.MaxInt64) {
+			return int64(n), true
+		}
+	case int64:
+		if n > 0 {
+			return n, true
+		}
+	case int:
+		if n > 0 {
+			return int64(n), true
+		}
+	case uint64:
+		if n > 0 && n <= math.MaxInt64 {
+			return int64(n), true
+		}
+	}
+	return 0, false
 }
 
 // upstreamPostForward_scanCursor rewrites one upstream's page to the cursor
@@ -86,7 +121,8 @@ func upstreamPostForward_scanCursor(ctx context.Context, req *common.NormalizedR
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return
 	}
-	result := normalizeScanResult(jrr.GetResultBytes(), sentScanCursor(ctx, req, idx))
+	sent, pageLimit := sentScanParams(ctx, req, idx)
+	result := normalizeScanResult(jrr.GetResultBytes(), sent, pageLimit)
 	if result == nil {
 		return
 	}
@@ -97,35 +133,45 @@ func upstreamPostForward_scanCursor(ctx context.Context, req *common.NormalizedR
 	resp.WithJsonRpcResponse(normalized)
 }
 
-// sentScanCursor is the paginationKey the upstream was sent, or "".
-func sentScanCursor(ctx context.Context, req *common.NormalizedRequest, idx int) string {
+// sentScanParams returns the paginationKey the upstream was sent (or "") and
+// the caller's original positive page limit before projectPreForward_scanCursor
+// widened it by one (0 when no limit was widened).
+func sentScanParams(ctx context.Context, req *common.NormalizedRequest, idx int) (string, int64) {
 	rpcReq, err := req.JsonRpcRequest(ctx)
 	if err != nil || rpcReq == nil {
-		return ""
+		return "", 0
 	}
 	rpcReq.RLock()
 	defer rpcReq.RUnlock()
 	if idx >= len(rpcReq.Params) {
-		return ""
+		return "", 0
 	}
 	cfg, ok := rpcReq.Params[idx].(map[string]interface{})
 	if !ok {
-		return ""
+		return "", 0
 	}
 	cursor, _ := cfg["paginationKey"].(string)
-	return cursor
+	var pageLimit int64
+	if sentKey, ok := decodePubkey(cursor); ok {
+		if _, hasSucc := succPubkey(sentKey); hasSucc {
+			if sentLimit, ok := scanConfigLimit(cfg["limit"]); ok && sentLimit >= 2 {
+				pageLimit = sentLimit - 1
+			}
+		}
+	}
+	return cursor, pageLimit
 }
 
 // normalizeScanResult returns the result with its page rewritten, or nil when
 // the page needs no change or is not a V2 page. The page is the result itself,
 // or its "value" when the caller asked withContext.
-func normalizeScanResult(result []byte, sent string) []byte {
+func normalizeScanResult(result []byte, sent string, pageLimit int64) []byte {
 	var outer map[string]sonic.NoCopyRawMessage
 	if common.SonicCfg.Unmarshal(result, &outer) != nil {
 		return nil
 	}
 	if list := scanPageList(outer); list != "" {
-		if !normalizeScanPage(outer, list, sent) {
+		if !normalizeScanPage(outer, list, sent, pageLimit) {
 			return nil
 		}
 		return encodeRawObject(outer)
@@ -138,7 +184,7 @@ func normalizeScanResult(result []byte, sent string) []byte {
 	if common.SonicCfg.Unmarshal(value, &page) != nil {
 		return nil
 	}
-	if list := scanPageList(page); list == "" || !normalizeScanPage(page, list, sent) {
+	if list := scanPageList(page); list == "" || !normalizeScanPage(page, list, sent, pageLimit) {
 		return nil
 	}
 	encoded := encodeRawObject(page)
@@ -168,12 +214,13 @@ func scanPageList(page map[string]sonic.NoCopyRawMessage) string {
 // account stays: a provider that answers after the key then names the last
 // account its filter rejected, and a page that starts at that account rejects
 // it again.
-func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string) bool {
+func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string, pageLimit int64) bool {
 	var accounts []sonic.NoCopyRawMessage
 	if common.SonicCfg.Unmarshal(page[list], &accounts) != nil {
 		return false
 	}
 	changed := false
+	droppedSent := false
 	if sent != "" && len(accounts) > 0 && accountPubkey(accounts[0]) == sent {
 		accounts = accounts[1:]
 		page[list] = encodeRawArray(accounts)
@@ -183,9 +230,40 @@ func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string
 			page["count"] = strconv.AppendInt(nil, count-1, 10)
 		}
 		changed = true
+		droppedSent = true
+	}
+	if pageLimit > 0 && int64(len(accounts)) > pageLimit {
+		accounts = accounts[:pageLimit]
+		page[list] = encodeRawArray(accounts)
+		if _, ok := page["count"]; ok {
+			page["count"] = strconv.AppendInt(nil, pageLimit, 10)
+		}
+		if lastKey, ok := decodePubkey(accountPubkey(accounts[len(accounts)-1])); ok {
+			if succ, ok := succPubkey(lastKey); ok {
+				page["paginationKey"] = strconv.AppendQuote(nil, encodePubkey(succ))
+			} else {
+				page["paginationKey"] = sonic.NoCopyRawMessage("null")
+			}
+		}
+		return true
 	}
 	var next *string
-	if common.SonicCfg.Unmarshal(page["paginationKey"], &next) != nil || next == nil || len(accounts) == 0 {
+	if common.SonicCfg.Unmarshal(page["paginationKey"], &next) != nil || next == nil {
+		return changed
+	}
+	if len(accounts) == 0 {
+		// When the only returned account was the rewound pred(cursor) itself and
+		// the provider echoed succ(sent) — the cursor the client already asked for —
+		// no accounts exist at or after that cursor, so clear paginationKey to
+		// prevent repeating the identical empty page indefinitely.
+		if droppedSent {
+			if sentKey, ok := decodePubkey(sent); ok {
+				if succ, ok := succPubkey(sentKey); ok && *next == encodePubkey(succ) {
+					page["paginationKey"] = sonic.NoCopyRawMessage("null")
+					return true
+				}
+			}
+		}
 		return changed
 	}
 	if *next != accountPubkey(accounts[len(accounts)-1]) {
