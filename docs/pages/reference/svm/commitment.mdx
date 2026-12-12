@@ -157,7 +157,7 @@ When the configured default is `processed` and the target method is in that set,
 | `simulateTransaction` | 1 | `commitment` |
 | `requestAirdrop` | 2 | `commitment` |
 
-`sendRawTransaction` is intentionally absent — it is a non-spec alias carrying a raw transaction string with no config object to normalize. These methods are never cached, so the driver here is cross-upstream consistency, not cache-key stability. The write path honors a caller-supplied value, skips when no valid network default is set, clamps, and never corrupts a legacy non-object slot or fabricates missing positional args.
+`sendRawTransaction` is intentionally absent — it is a non-spec alias carrying a raw transaction string with no config object to normalize. These methods are never cached, so the driver here is cross-upstream consistency, not cache-key stability. The write path honors a caller-supplied value, skips when no valid network default is set, clamps, and never corrupts a legacy non-object slot or fabricates missing positional args. For `simulateTransaction` and `requestAirdrop` (whose config carries `commitment`), `effectiveCommitment` and `IsFinalizedCommitment` resolve the bank-evaluation commitment from the same request shape plus network default (falling back to Solana's `finalized` default when unpinned), keeping pre- and post-injection answers identical.
 
 **`minContextSlot` is a node-freshness floor, not a history bound.** Per the Solana RPC reference it is the minimum bank slot at which a request may be **evaluated**. It is *not* a lower bound on returned history and never restricts how far back a query may look — `getBalance(pubkey, {minContextSlot: 1})` still answers at the current head. Consequently:
 

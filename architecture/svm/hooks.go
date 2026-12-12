@@ -588,6 +588,13 @@ func resolveCommitment(ctx context.Context, n common.Network, r *common.Normaliz
 	if err != nil {
 		return "", commitmentSkip, -1
 	}
+	// Write/effectful methods express commitment via writeCommitmentField rather
+	// than read-path options; keep them off resolveCommitment so pre- and
+	// post-injection evaluations never diverge once networkPreForward_injectWriteCommitment
+	// populates m["commitment"] on simulateTransaction or requestAirdrop.
+	if _, isWrite := writeCommitmentField[method]; isWrite {
+		return "", commitmentSkip, -1
+	}
 	rpcReq, err := r.JsonRpcRequest(ctx)
 	if err != nil {
 		return "", commitmentSkip, -1
@@ -690,11 +697,55 @@ func effectiveCommitment(ctx context.Context, n common.Network, r *common.Normal
 		return ""
 	}
 	if _, hasCommitment := commitmentOptionsIndex[method]; !hasCommitment {
+		if target, ok := writeCommitmentField[method]; ok && target.field == "commitment" {
+			if c := resolveWriteBankCommitment(ctx, n, r, method, target); c != "" {
+				return c
+			}
+			return solanaDefaultCommitment
+		}
 		return ""
 	}
 	// The node's own default is never a level the method rejects, so no clamp is
 	// needed here (clampCommitmentForMethod only narrows "processed").
 	return solanaDefaultCommitment
+}
+
+// resolveWriteBankCommitment resolves the bank-evaluation commitment pinned on
+// a write/effectful method whose config carries a "commitment" field
+// (simulateTransaction, requestAirdrop), purely from request shape + network
+// config so pre- and post-injection answers are identical.
+func resolveWriteBankCommitment(ctx context.Context, n common.Network, r *common.NormalizedRequest, method string, target writeCommitmentTarget) string {
+	rpcReq, err := r.JsonRpcRequest(ctx)
+	if err != nil || rpcReq == nil {
+		return ""
+	}
+	rpcReq.RLock()
+	defer rpcReq.RUnlock()
+
+	if target.idx < len(rpcReq.Params) {
+		m, ok := rpcReq.Params[target.idx].(map[string]interface{})
+		if !ok {
+			return ""
+		}
+		if v, ok := m[target.field].(string); ok && v != "" {
+			return strings.ToLower(v)
+		}
+	} else if target.idx > len(rpcReq.Params) {
+		return ""
+	}
+
+	if n == nil {
+		return ""
+	}
+	cfg := n.Config()
+	if cfg == nil || cfg.Svm == nil || cfg.Svm.Commitment == "" {
+		return ""
+	}
+	def := strings.ToLower(cfg.Svm.Commitment)
+	if def != "finalized" && def != "confirmed" && def != "processed" {
+		return ""
+	}
+	return clampCommitmentForMethod(method, def)
 }
 
 // FailsafeCommitment is the level a network failsafe `matchCommitment` rule
