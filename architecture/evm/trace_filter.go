@@ -520,7 +520,9 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			dr.SkipCacheRead = skipCacheRead
 			sbnrq.SetDirectives(dr)
 			sbnrq.SetNetwork(n)
-			sbnrq.SetParentRequestId(r.ID())
+			if r.CompositeType() != common.CompositeTypeTraceFilterSplitOnError {
+				sbnrq.SetParentRequestId(r.ID())
+			}
 			sbnrq.CopyHttpContextFrom(r)
 
 			rs, re := n.Forward(ctx, sbnrq)

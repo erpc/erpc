@@ -940,7 +940,9 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			}
 			sbnrq.SetDirectives(dr)
 			sbnrq.SetNetwork(n)
-			sbnrq.SetParentRequestId(r.ID())
+			if r.CompositeType() != common.CompositeTypeLogsSplitOnError {
+				sbnrq.SetParentRequestId(r.ID())
+			}
 
 			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
 			sbnrq.CopyHttpContextFrom(r)

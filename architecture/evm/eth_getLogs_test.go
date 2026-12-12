@@ -1876,3 +1876,85 @@ func TestExecuteGetLogsSubRequests_MergedResponseSizeBudget(t *testing.T) {
 		assert.Greater(t, size, 200, "all four pieces should have been merged")
 	})
 }
+
+func TestNetworkPostForward_eth_getLogs_RecursiveReactiveBisection(t *testing.T) {
+	ctx := context.Background()
+	addrA := "0x000000000000000000000000000000000000000a"
+	addrB := "0x000000000000000000000000000000000000000b"
+	topicA := "0x" + strings.Repeat("a1", 32)
+	topicB := "0x" + strings.Repeat("b2", 32)
+
+	splitCfg := &common.NetworkConfig{
+		Architecture: common.ArchitectureEvm,
+		Evm: &common.EvmNetworkConfig{
+			ChainId:                 1,
+			GetLogsMaxAllowedRange:  30000,
+			GetLogsSplitOnError:     util.BoolPtr(true),
+			GetLogsSplitConcurrency: 4,
+		},
+	}
+
+	// Simulate an upstream that rejects any multi-block, multi-address, or
+	// multi-topic0 eth_getLogs filter with -32012, accepting only 1-block,
+	// 1-address, 1-topic0 leaf requests through networkPostForward_eth_getLogs.
+	var net *queryTestNetwork
+	net = &queryTestNetwork{
+		cfg: splitCfg,
+		forwardFn: func(fctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			req.SetNetwork(net)
+			jrq, err := req.JsonRpcRequest(fctx)
+			require.NoError(t, err)
+			filter := jrq.Params[0].(map[string]interface{})
+			fb, tb := filter["fromBlock"].(string), filter["toBlock"].(string)
+			addrs, isAddrArr := filter["address"].([]interface{})
+			var t0Arr []interface{}
+			if tps, ok := filter["topics"].([]interface{}); ok && len(tps) > 0 {
+				t0Arr, _ = tps[0].([]interface{})
+			}
+
+			tooLarge := fb != tb || (isAddrArr && len(addrs) > 1) || len(t0Arr) > 1
+			var resp *common.NormalizedResponse
+			var fwdErr error
+			if tooLarge {
+				jre := common.NewErrJsonRpcExceptionInternal(int(common.JsonRpcErrorEvmLargeRange), common.JsonRpcErrorEvmLargeRange, "exceed max range/addresses/topics", nil, nil)
+				fwdErr = common.NewErrEndpointRequestTooLarge(jre, common.EvmBlockRangeTooLarge)
+			} else {
+				var addrStr string
+				if isAddrArr && len(addrs) == 1 {
+					addrStr = addrs[0].(string)
+				} else if s, ok := filter["address"].(string); ok {
+					addrStr = s
+				}
+				t0Str := t0Arr[0].(string)
+				body := fmt.Sprintf(`[{"blockNumber":%q,"address":%q,"topics":[%q]}]`, fb, addrStr, t0Str)
+				jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(body), nil)
+				resp = common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
+			}
+			return networkPostForward_eth_getLogs(fctx, net, req, resp, fwdErr)
+		},
+	}
+
+	// 4 blocks × 2 addresses × 2 topic0 values = 16 leaf sub-requests across 4 recursion levels:
+	// [0x1..0x4] -> [0x1..0x2]+[0x3..0x4] -> single blocks -> single address -> single topic0.
+	parent := createTestRequest(map[string]interface{}{
+		"fromBlock": "0x1",
+		"toBlock":   "0x4",
+		"address":   []interface{}{addrA, addrB},
+		"topics":    []interface{}{[]interface{}{topicA, topicB}},
+	})
+	out, err := net.Forward(ctx, parent)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+
+	jrr, err := out.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	_, err = jrr.WriteResultTo(&buf, false)
+	require.NoError(t, err)
+
+	var logs []map[string]interface{}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &logs))
+	require.Len(t, logs, 16)
+	assert.Equal(t, "0x1", logs[0]["blockNumber"])
+	assert.Equal(t, "0x4", logs[15]["blockNumber"])
+}
