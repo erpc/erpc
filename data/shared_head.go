@@ -175,12 +175,18 @@ func (v *sharedHeadVariable) processRemote(st SharedHeadState) {
 		v.mu.Unlock()
 		return
 	}
-	if v.hasLatest && st.SentAt <= v.latest.SentAt {
+	// An older head still reaches the callbacks when it is the leader's: a
+	// fallback fetch sent after it may have landed first, and followers
+	// count the leader's heads toward trust.
+	newer := !v.hasLatest || st.SentAt > v.latest.SentAt
+	if !newer && !st.Leader {
 		v.mu.Unlock()
 		return
 	}
-	v.latest = st
-	v.hasLatest = true
+	if newer {
+		v.latest = st
+		v.hasLatest = true
+	}
 	cbs := make([]func(SharedHeadState), len(v.callbacks))
 	copy(cbs, v.callbacks)
 	v.mu.Unlock()

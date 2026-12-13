@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -197,8 +198,9 @@ func (followerAt) LatestAskAt() time.Time { return time.Time{} }
 // A follower leaves an upstream's block clock turns to the regional leader,
 // and skips a fetch for the leader's shared head, only after the leader's
 // heads came on time 3 in a row, and only while they keep coming. Other
-// pods' fallback fetches are not published, so they never reset that trust;
-// an unproven, stuck or flapping leader leaves the follower fetching itself.
+// pods' fallback heads are shared but never reset that trust, even when one
+// lands before the leader's older head; an unproven, stuck or flapping
+// leader leaves the follower fetching itself.
 func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	ctx := t.Context()
 	hub := data.NewInMemoryHeadMeshHub()
@@ -318,6 +320,27 @@ func TestHeadMesh_FollowerTrustsOnlyAnOnTimeLeader(t *testing.T) {
 	turnDue(false, "3 on-time heads again: the leader takes the turn again")
 	ask(false, "3 on-time heads again: a fresh shared head meets the fire")
 	assert.Equal(t, int32(block-6000), leaderUp.latestCalls.Load(), "the leader fetched each time")
+
+	// A fallback fetch sent after the leader's lands first: the leader's
+	// older head still counts, so trust lasts from that head, not the one
+	// before it.
+	lead()
+	time.Sleep(350 * time.Millisecond)
+	pFollower.headMeshMu.RLock()
+	raw, hash := bytes.Clone(pFollower.sharedHeadHeader.h.raw), pFollower.sharedHeadHeader.h.hashHex
+	pFollower.headMeshMu.RUnlock()
+	leaderSent := time.Now().Add(-10 * time.Millisecond)
+	overUp := newMeshFakeUpstream("trust-up", "https://trust.example/rpc", 6000)
+	overUp.blockNum.Store(block)
+	pOver, _ := newHeadMeshTestPoller(t, hub, "pod-overtake", overUp, hmCfg)
+	require.NoError(t, pOver.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
+	time.Sleep(30 * time.Millisecond) // the fallback head lands first
+	require.NoError(t, pLeader.sharedHead.Publish(ctx, data.SharedHeadState{
+		Number: block, Hash: hash, RawHeader: raw,
+		SentAt: leaderSent.UnixNano(), RecvAt: time.Now().UnixNano(), Leader: true,
+	}, time.Minute))
+	time.Sleep(220 * time.Millisecond)
+	turnDue(false, "the overtaken leader head counts: its age, not the head before it, sets trust")
 
 	// The follower's own fetches (fallback turns, fork checks) reach the
 	// leader as heads of a pod without the lease: they build no trust, and

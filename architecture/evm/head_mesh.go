@@ -14,12 +14,11 @@ const (
 	headMeshMaxClockDriftAge = 15 * time.Minute
 	headMeshMaxOpTimeout     = 500 * time.Millisecond
 	headMeshMaxLeaseTtl      = 10 * time.Minute
-	// headMeshTrustRun is how many shared heads in a row one pod must
+	// headMeshTrustRun is how many heads in a row the lease holder must
 	// publish on time (headMeshBudget) before a follower skips its own
-	// fetch. Until then, after any late head and after a head from another
-	// pod, it polls the upstream itself: a stuck or flapping leader, or a
-	// burst of fallback fetches from many pods, costs fetches, never
-	// freshness.
+	// fetch. Until then, and after any late head, it polls the upstream
+	// itself: a stuck or flapping leader costs fetches, never freshness.
+	// Heads of pods without the lease are shared but leave the count alone.
 	headMeshTrustRun = 3
 )
 
@@ -152,20 +151,22 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 
 	budget := e.headMeshBudget(e.headMeshPace())
 	e.headMeshMu.Lock()
-	if !e.sharedHeadAt.IsZero() && sentAt.Before(e.sharedHeadAt) {
-		e.headMeshMu.Unlock()
-		return
-	}
 	// Only the lease holder's on-time heads build trust. Another pod's
 	// fallback head is shared as data but leaves the count alone: with 3+
-	// pods, letting it reset the count made every follower fall back.
-	if st.Leader {
+	// pods, letting it reset the count made every follower fall back. The
+	// count comes before the newest-head check: a fallback fetch sent after
+	// the leader's can still land first.
+	if st.Leader && sentAt.After(e.sharedLeaderAt) {
 		if st.UpdatedBy != "" && st.UpdatedBy == e.sharedLeaderBy && sentAt.Sub(e.sharedLeaderAt) < budget {
 			e.sharedLeaderRun++
 		} else {
 			e.sharedLeaderRun = 1
 		}
 		e.sharedLeaderBy, e.sharedLeaderAt = st.UpdatedBy, sentAt
+	}
+	if !e.sharedHeadAt.IsZero() && sentAt.Before(e.sharedHeadAt) {
+		e.headMeshMu.Unlock()
+		return
 	}
 	e.sharedHeadHeader = sh
 	e.sharedHeadAt = sentAt
