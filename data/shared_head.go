@@ -330,10 +330,7 @@ type inMemoryHeadMeshConnector struct {
 }
 
 func (c *inMemoryHeadMeshConnector) WatchSharedHead(ctx context.Context, key string) (<-chan SharedHeadState, func(), error) {
-	sc := &headSubscriberChannel{
-		ch:   make(chan SharedHeadState, 1),
-		done: make(chan struct{}),
-	}
+	sc := newHeadSubscriberChannel()
 	c.hub.mu.Lock()
 	c.hub.subs[key] = append(c.hub.subs[key], sc)
 	initial, hasInitial := c.hub.heads[key]
