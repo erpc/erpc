@@ -92,11 +92,18 @@ func New(opts Options) (*RedisTransport, error) {
 	if opts.MaxStoreBytes <= 0 {
 		opts.MaxStoreBytes = defaultMaxStoreBytes
 	}
-	zenc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	zenc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithWindowSize(256<<10),
+	)
 	if err != nil {
 		return nil, err
 	}
-	zdec, err := zstd.NewReader(nil)
+	zdec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(2),
+		zstd.WithDecoderLowmem(true),
+	)
 	if err != nil {
 		_ = zenc.Close()
 		return nil, err

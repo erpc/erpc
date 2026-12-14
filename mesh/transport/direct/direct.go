@@ -140,11 +140,18 @@ func New(opts Options) (*DirectTransport, error) {
 		opts.GossipFanout = defaultGossipFanout
 	}
 
-	zenc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	zenc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithWindowSize(256<<10),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("init zstd encoder: %w", err)
 	}
-	zdec, err := zstd.NewReader(nil)
+	zdec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(2),
+		zstd.WithDecoderLowmem(true),
+	)
 	if err != nil {
 		_ = zenc.Close()
 		return nil, fmt.Errorf("init zstd decoder: %w", err)
