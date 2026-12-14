@@ -106,6 +106,7 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 			ClusterKey: "mesh-svm",
 			HeadMesh: &common.HeadMeshConfig{
 				Enabled:       &enabled,
+				SvmSlots:      &enabled,
 				LeaseTtl:      common.Duration(5 * time.Second),
 				FallbackAfter: common.Duration(250 * time.Millisecond),
 			},
@@ -242,6 +243,7 @@ func TestSvmStatePoller_SlotMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
 		require.NoError(t, err)
 		hmCfg := &common.HeadMeshConfig{
 			Enabled:       &en,
+			SvmSlots:      &en,
 			LeaseTtl:      common.Duration(5 * time.Second),
 			FallbackAfter: common.Duration(500 * time.Millisecond),
 		}
@@ -304,4 +306,105 @@ func TestSvmStatePoller_SvmSlotsEnableFlag(t *testing.T) {
 	}, "pod-svm-off", hub.NewConnector(ctx, mem))
 	p := NewSvmStatePoller("prj", ctx, &lg, &countingSvmUpstream{}, health.NewTracker(&lg, "prj", time.Minute), reg)
 	require.Nil(t, p.sharedSlot, "svmSlots: false must disable SVM slot mesh even when HeadMesh is enabled")
+
+	// Legacy database.sharedState.headMesh: {enabled: true} without explicit svmSlots
+	// must NOT opt into SVM slot mesh on upgrade.
+	memLeg, err := data.NewMemoryConnector(ctx, &lg, "mem-svm-legacy", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	regLeg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey: "svm-legacy",
+		HeadMesh:   &common.HeadMeshConfig{Enabled: &en},
+	}, "pod-svm-legacy", hub.NewConnector(ctx, memLeg))
+	pLeg := NewSvmStatePoller("prj", ctx, &lg, &countingSvmUpstream{}, health.NewTracker(&lg, "prj", time.Minute), regLeg)
+	require.Nil(t, pLeg.sharedSlot, "legacy headMesh.enabled: true without explicit svmSlots must keep SVM slot mesh off")
+}
+
+func TestSvmStatePoller_TrafficSkipLeaderPublishesAndShredLagFollowerRecoversLocally(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en := true
+
+	makePoller := func(podID string) (*SvmStatePoller, *countingSvmUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey: "svm-traffic-shred",
+			HeadMesh: &common.HeadMeshConfig{
+				Enabled:       &en,
+				SvmSlots:      &en,
+				LeaseTtl:      common.Duration(5 * time.Second),
+				FallbackAfter: common.Duration(400 * time.Millisecond),
+			},
+		}, podID, hub.NewConnector(ctx, mem))
+		u := &countingSvmUpstream{}
+		u.slot.Store(700000)
+		p := NewSvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.SetDebounceInterval(30 * time.Millisecond)
+		return p, u
+	}
+
+	pLeader, uLeader := makePoller("svm-busy-leader")
+	pFollower, uFollower := makePoller("svm-quiet-follower")
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Busy leader gets fresh local traffic (SuggestLatestSlot + SuggestFinalizedSlot),
+	// so Poll takes trafficSkip with ZERO getSlot RPCs — yet MUST still publish those fresh
+	// traffic-observed slots so the quiet follower earns its 2-sample trust run!
+	for round := int64(1); round <= 3; round++ {
+		pLeader.SuggestLatestSlot(700000 + round)
+		pLeader.SuggestFinalizedSlot(700000 + round)
+		require.NoError(t, pLeader.Poll(ctx))
+		time.Sleep(35 * time.Millisecond)
+	}
+	require.Equal(t, int32(0), uLeader.getSlotCnt.Load(), "busy leader must take trafficSkip with zero getSlot RPCs")
+	require.Eventually(t, func() bool {
+		pFollower.slotMeshMu.RLock()
+		defer pFollower.slotMeshMu.RUnlock()
+		return pFollower.procLeaderRun >= svmMeshTrustRun && pFollower.finLeaderRun >= svmMeshTrustRun
+	}, time.Second, 10*time.Millisecond, "quiet follower must earn trust from busy leader's traffic-skip publications")
+
+	// 2. Shred-lag recovery: leader keeps publishing stalled processed slot 700003 while
+	// follower's local backend advances past MaxShredInsertSlotLagThreshold. Follower's
+	// IsHealthy() turns false (even though transport healthy==true), so follower MUST refuse
+	// peer skip, run its own processed probe, and recover IsHealthy()==true!
+	advancedSlot := int64(700003) + common.MaxShredInsertSlotLagThreshold + 25
+	uFollower.slot.Store(advancedSlot)
+
+	// First tick: follower trusts stale peer processed slot (700003), skips getSlot, runs
+	// local shred probe (advancedSlot), and detects shred lag -> IsHealthy() becomes false!
+	require.NoError(t, pFollower.Poll(ctx))
+	require.True(t, pFollower.healthy.Load(), "transport liveness remains true because shred answered")
+	require.False(t, pFollower.IsHealthy(), "shred lag against stale peer slot must mark IsHealthy() false")
+
+	// Leader continues publishing stale slot 700003 right before follower's next tick.
+	pLeader.SuggestLatestSlot(700003)
+	pLeader.SuggestFinalizedSlot(700003)
+	require.NoError(t, pLeader.Poll(ctx))
+	time.Sleep(35 * time.Millisecond)
+
+	// Next tick: because !IsHealthy(), follower refuses peer skip, polls local getSlot
+	// (getting advancedSlot), clears lag, and recovers IsHealthy()==true!
+	beforeProc := uFollower.procCnt.Load()
+	require.NoError(t, pFollower.Poll(ctx))
+	require.Greater(t, uFollower.procCnt.Load(), beforeProc, "shred-lagged follower must probe local processed slot despite continuing peer reports")
+	require.True(t, pFollower.IsHealthy(), "local processed probe must recover follower health")
+
+	// 3. Delayed peer slot message stamped BEFORE a local Rewind must NOT restore the
+	// old higher processed or finalized slot via takenBeforeDrop(sentAt).
+	preDropSentAt := time.Now().Add(-500 * time.Millisecond)
+	pFollower.latestSlotShared.TryUpdate(ctx, 800000, time.Now())
+	pFollower.finalizedSlotShared.TryUpdate(ctx, 799900, time.Now())
+	require.True(t, pFollower.latestSlotShared.Rewind(799000))
+	require.True(t, pFollower.finalizedSlotShared.Rewind(798900))
+
+	pFollower.onSharedSlot(data.SharedHeadState{
+		Number:    800000,
+		RawHeader: []byte(`{"p":800000,"f":799900}`),
+		SentAt:    preDropSentAt.UnixNano(),
+		UpdatedBy: "svm-busy-leader",
+		Leader:    true,
+	})
+	require.Equal(t, int64(799000), pFollower.LatestSlot(), "delayed pre-drop peer processed slot must not override local rewind")
+	require.Equal(t, int64(798900), pFollower.FinalizedSlot(), "delayed pre-drop peer finalized slot must not override local rewind")
 }

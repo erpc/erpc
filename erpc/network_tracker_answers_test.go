@@ -313,6 +313,21 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.NotEqual(t, common.SourceTracker, rcptSrc)
 	require.Greater(t, upstreamReceiptCalls.Load(), beforeRcptUps)
 
+	// Malformed object-form block selectors (short blockHash like "0x64" or dual blockHash+blockNumber)
+	// must fall through rather than hitting held block number 100 or picking one selector silently.
+	beforeBadSel := upstreamReceiptCalls.Load()
+	for _, badBody := range []string{
+		`{"jsonrpc":"2.0","id":12,"method":"eth_getBlockReceipts","params":[{"blockHash":"0x64"}]}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","blockNumber":"0x65"}]}`, h101),
+	} {
+		reqBad := common.NewNormalizedRequest([]byte(badBody))
+		respBad, berr := nwB.Forward(cancelB, reqBad)
+		require.NoError(t, berr)
+		_, badSrc := respBad.SourceLabels()
+		require.NotEqual(t, common.SourceTracker, badSrc, "malformed block receipts selector must fall through")
+	}
+	require.Equal(t, beforeBadSel+2, upstreamReceiptCalls.Load())
+
 	// 2. On Pod B, eth_getLogs for block 101 (zero bloom) is answered directly from <tracker> with 0 upstream calls!
 	reqLogs101 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
 	respLogs, err := nwB.Forward(cancelB, reqLogs101)
@@ -427,7 +442,16 @@ func TestNetworkForward_TrackerHeldAnswersFallThroughOnSingleUpstreamSelector(t 
 	ups2 := makeUps(&rpc2LogCalls, ups2Resp)
 	defer ups2.Close()
 
+	enabled := true
 	cfg := &common.Config{
+		ClusterKey: "sel-mesh",
+		Mesh: &common.MeshConfig{
+			Enabled:    &enabled,
+			InstanceId: "sel-pod",
+			Region:     "us-east-1",
+			Listen:     "127.0.0.1:0",
+			Discovery:  &common.MeshDiscoveryConfig{Driver: "static"},
+		},
 		Projects: []*common.ProjectConfig{{
 			Id: "main",
 			Networks: []*common.NetworkConfig{{
@@ -443,6 +467,7 @@ func TestNetworkForward_TrackerHeldAnswersFallThroughOnSingleUpstreamSelector(t 
 	require.NoError(t, cfg.SetDefaults(nil))
 	e, err := NewERPC(ctx, &lg, nil, nil, nil, cfg)
 	require.NoError(t, err)
+	defer e.PeerMesh().Close()
 	e.Bootstrap(ctx)
 
 	var nw *Network
@@ -477,4 +502,102 @@ func TestNetworkForward_TrackerHeldAnswersFallThroughOnSingleUpstreamSelector(t 
 	jrrSel, err := respSel.JsonRpcResponse(ctx)
 	require.NoError(t, err)
 	require.Contains(t, string(jrrSel.GetResultBytes()), "0xbeef")
+}
+
+func TestNetworkForward_TrackerHeldAnswersStayOptInWhenMeshOrPipelineDisabled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	parent99 := gethcommon.HexToHash(fmt.Sprintf("0xaa%062x", 99))
+	tx1 := gethcommon.HexToHash(fmt.Sprintf("0x11%062x", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(fmt.Sprintf("0x22%062x", 7))
+	hdr100, h100, _ := buildTestVerifiedEvmBlock(t, 100, parent99, tx1, addr1, topic0, true)
+	hdr101, h101, _ := buildTestVerifiedEvmBlock(t, 101, gethcommon.HexToHash(h100), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, false)
+
+	runCase := func(name string, meshCfg *common.MeshConfig) {
+		t.Run(name, func(t *testing.T) {
+			var logCalls atomic.Int32
+			upsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Method string `json:"method"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method {
+				case "eth_chainId":
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+				case "eth_blockNumber":
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x65"}`)
+				case "eth_syncing":
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":false}`)
+				case "eth_getBlockByNumber":
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, string(hdr101))
+				case "eth_getLogs":
+					logCalls.Add(1)
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+				default:
+					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":null}`)
+				}
+			}))
+			defer upsSrv.Close()
+
+			cfg := &common.Config{
+				ClusterKey: "optin-" + name,
+				Mesh:       meshCfg,
+				Projects: []*common.ProjectConfig{{
+					Id: "main",
+					Networks: []*common.NetworkConfig{{
+						Architecture: common.ArchitectureEvm,
+						Evm:          &common.EvmNetworkConfig{ChainId: 1},
+					}},
+					Upstreams: []*common.UpstreamConfig{{
+						Id:       "rpc1",
+						Endpoint: upsSrv.URL,
+						Evm:      &common.EvmUpstreamConfig{ChainId: 1},
+					}},
+				}},
+			}
+			require.NoError(t, cfg.SetDefaults(nil))
+			e, err := NewERPC(ctx, &lg, nil, nil, nil, cfg)
+			require.NoError(t, err)
+			if e.PeerMesh() != nil {
+				defer e.PeerMesh().Close()
+			}
+			e.Bootstrap(ctx)
+
+			var nw *Network
+			require.Eventually(t, func() bool {
+				nw, err = e.GetNetwork(ctx, "main", "evm:1")
+				return err == nil && nw != nil && nw.chainTracker != nil
+			}, 3*time.Second, 20*time.Millisecond)
+
+			nw.chainTracker.Observe("rpc1", hdr100, true)
+			nw.chainTracker.Observe("rpc1", hdr101, true)
+			nw.chainTracker.Sync(ctx)
+
+			req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
+			resp, err := nw.Forward(ctx, req)
+			require.NoError(t, err)
+			_, src := resp.SourceLabels()
+			require.NotEqual(t, common.SourceTracker, src, "held answers must stay opt-in when %s", name)
+			require.Equal(t, int32(1), logCalls.Load(), "request must forward to upstream when %s", name)
+		})
+	}
+
+	runCase("no-mesh-config", nil)
+	en, off := true, false
+	runCase("pipeline-disabled", &common.MeshConfig{
+		Enabled:    &en,
+		InstanceId: "optin-disabled-pod",
+		Region:     "us-east-1",
+		Listen:     "127.0.0.1:0",
+		Discovery:  &common.MeshDiscoveryConfig{Driver: "static"},
+		Pipelines: &common.MeshPipelinesConfig{
+			ChainTracker: &common.MeshChainTrackerPipelineConfig{
+				Enabled: &off,
+			},
+		},
+	})
 }

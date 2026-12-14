@@ -54,6 +54,14 @@ func (d *PollDemand) Cooldown() time.Duration {
 	return d.cooldown
 }
 
+// Held reports whether a local tap is currently holding demand open.
+func (d *PollDemand) Held() bool {
+	if d == nil {
+		return false
+	}
+	return d.held.Load()
+}
+
 // Request marks a client request; it is on every request's path.
 func (d *PollDemand) Request() {
 	d.lastAt.Store(time.Now().UnixNano())

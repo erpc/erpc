@@ -53,6 +53,7 @@ func TestEvmStatePoller_FinalizedMeshZeroRedisAndLeaderFailover(t *testing.T) {
 			ClusterKey: "mesh-fin",
 			HeadMesh: &common.HeadMeshConfig{
 				Enabled:       &enabled,
+				EvmFinalized:  &enabled,
 				LeaseTtl:      common.Duration(5 * time.Second),
 				FallbackAfter: common.Duration(300 * time.Millisecond),
 			},
@@ -154,6 +155,7 @@ func TestEvmStatePoller_FinalizedMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
 		require.NoError(t, err)
 		hmCfg := &common.HeadMeshConfig{
 			Enabled:       &en,
+			EvmFinalized:  &en,
 			LeaseTtl:      common.Duration(5 * time.Second),
 			FallbackAfter: common.Duration(500 * time.Millisecond),
 		}
@@ -221,6 +223,7 @@ func TestEvmStatePoller_FinalizedMeshLongPollIntervalBudgetAndShadowMaxWait(t *t
 		require.NoError(t, err)
 		hmCfg := &common.HeadMeshConfig{
 			Enabled:       &en,
+			EvmFinalized:  &en,
 			LeaseTtl:      common.Duration(5 * time.Second),
 			FallbackAfter: common.Duration(40 * time.Millisecond),
 		}
@@ -338,6 +341,12 @@ func TestEvmStatePoller_IndependentPipelineEnableFlags(t *testing.T) {
 	pOnlyLatest := makePoller("p-lat", &en, &off)
 	require.NotNil(t, pOnlyLatest.sharedHead, "evmLatest: true must subscribe to latestHead")
 	require.Nil(t, pOnlyLatest.sharedFinalized, "evmFinalized: false must not subscribe to finalizedHead")
+
+	// Legacy database.sharedState.headMesh: {enabled: true} without explicit evmFinalized
+	// must remain latest-only so upgrades preserve backward compatibility.
+	pLegacy := makePoller("p-legacy", nil, nil)
+	require.NotNil(t, pLegacy.sharedHead, "legacy headMesh.enabled: true must keep latestHead enabled")
+	require.Nil(t, pLegacy.sharedFinalized, "legacy headMesh.enabled: true without evmFinalized must stay latest-only")
 }
 
 type delayedLeaseHeadMeshConnector struct {
@@ -381,9 +390,10 @@ func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShad
 		UpdateMaxWait:   common.Duration(25 * time.Millisecond),
 		FallbackTimeout: common.Duration(70 * time.Millisecond),
 		HeadMesh: &common.HeadMeshConfig{
-			Enabled:     &en,
-			ObserveOnly: &obs,
-			LeaseTtl:    common.Duration(5 * time.Second),
+			Enabled:      &en,
+			EvmFinalized: &en,
+			ObserveOnly:  &obs,
+			LeaseTtl:     common.Duration(5 * time.Second),
 		},
 	}, "shadow-delay-pod", slowLease1)
 	slowUp1 := &slowFinalizedUpstream{meshFakeUpstream: newMeshFakeUpstream("rpc-delay-1", "http://rpc-delay-1.local", 4500), delay: 110 * time.Millisecond}
@@ -416,8 +426,9 @@ func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShad
 		UpdateMaxWait:   common.Duration(25 * time.Millisecond),
 		FallbackTimeout: common.Duration(500 * time.Millisecond),
 		HeadMesh: &common.HeadMeshConfig{
-			Enabled:  &en,
-			LeaseTtl: common.Duration(5 * time.Second),
+			Enabled:      &en,
+			EvmFinalized: &en,
+			LeaseTtl:     common.Duration(5 * time.Second),
 		},
 	}, "active-delay-pod", slowLease2)
 	upActive := newMeshFakeUpstream("rpc-delay-2", "http://rpc-delay-2.local", 4600)
@@ -479,4 +490,36 @@ func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShad
 		}
 	}()
 	wg.Wait()
+
+	// 5. Rollback during delayed shadow fetch: observation timestamp is captured at fetch START,
+	// so a pre-rollback response finishing after Rewind is rejected via takenBeforeDrop(started).
+	mem4, err := data.NewMemoryConnector(ctx, &lg, "mem-shadow-rewind", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	regRewind := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey:      "shadow-rewind",
+		UpdateMaxWait:   common.Duration(20 * time.Millisecond),
+		FallbackTimeout: common.Duration(time.Second),
+		HeadMesh: &common.HeadMeshConfig{
+			Enabled:      &en,
+			EvmFinalized: &en,
+			ObserveOnly:  &obs,
+			LeaseTtl:     common.Duration(5 * time.Second),
+		},
+	}, "shadow-rewind-pod", hub.NewConnector(ctx, mem4))
+	slowRewindUp := &slowFinalizedUpstream{meshFakeUpstream: newMeshFakeUpstream("rpc-rewind", "http://rpc-rewind.local", 5050), delay: 140 * time.Millisecond}
+	slowRewindUp.cfg.Evm.FinalizedPollerDebounce = common.Duration(10 * time.Millisecond)
+	pRewind := NewEvmStatePoller("prj", ctx, &lg, slowRewindUp, health.NewTracker(&lg, "prj", time.Minute), regRewind)
+	pRewind.stateMu.Lock()
+	pRewind.debounceInterval = 10 * time.Millisecond
+	pRewind.stateMu.Unlock()
+
+	pRewind.finalizedBlockShared.TryUpdate(ctx, 5000, time.Now())
+	_, err = pRewind.PollFinalizedBlockNumber(ctx) // returns after 20ms while 140ms fetch of 5050 is in flight
+	require.NoError(t, err)
+
+	// Rewind to 4900 while the fetch of 5050 (started earlier) is still in flight!
+	time.Sleep(25 * time.Millisecond)
+	require.True(t, pRewind.finalizedBlockShared.Rewind(4900))
+	pRewind.Wait()
+	require.Equal(t, int64(4900), pRewind.FinalizedBlock(), "stale pre-rollback shadow response must be rejected by start-time timestamp")
 }

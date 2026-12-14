@@ -380,11 +380,11 @@ func (h *HeadMeshConfig) IsEvmLatestEnabled() bool {
 }
 
 func (h *HeadMeshConfig) IsEvmFinalizedEnabled() bool {
-	return h.IsEnabled() && (h.EvmFinalized == nil || *h.EvmFinalized)
+	return h.IsEnabled() && h.EvmFinalized != nil && *h.EvmFinalized
 }
 
 func (h *HeadMeshConfig) IsSvmSlotsEnabled() bool {
-	return h.IsEnabled() && (h.SvmSlots == nil || *h.SvmSlots)
+	return h.IsEnabled() && h.SvmSlots != nil && *h.SvmSlots
 }
 
 // CachingStrategy controls write-side admission when combined with a response

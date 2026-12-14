@@ -175,9 +175,10 @@ type Network struct {
 	peerMesh        *mesh.Mesh
 	meshCfg         *common.MeshConfig
 	receiptHub      *evm.ReceiptMeshHub
-	demandHub       *DemandMeshHub
-	healthHub       *HealthMeshHub
-	lastDemandPubMs atomic.Int64
+	demandHub         *DemandMeshHub
+	healthHub         *HealthMeshHub
+	lastDemandPubMs   atomic.Int64
+	tapDemandRenewing atomic.Bool
 }
 
 // ClientRequested marks a client request on the network (spec §6.8 poll

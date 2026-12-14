@@ -4414,7 +4414,7 @@ func (t *ChainTracker) resolveReceipts(ctx context.Context, blockHash string, nu
 		// The sweep asked every upstream, and each failed the block.
 	case h != nil && ctx.Err() == nil:
 		r = t.refetchedReceipts(ctx, h)
-		ok = r != nil
+		ok = r != nil && !r.fromLogs
 	case errors.Is(res.err, errFetchBackoff):
 		return nil, false
 	}
