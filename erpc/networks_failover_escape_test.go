@@ -81,11 +81,12 @@ func mockEthCallReturning(host string, resultHex string) {
 		JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":"%s"}`, resultHex)))
 }
 
-// headBoundedAvailability makes an upstream serve only blocks up to its
-// polled head; the availability gate has no such implicit bound.
+// headBoundedAvailability sets a moving upper lag margin (latest - 1) so
+// failover-escape tests can trigger retryable and non-retryable availability
+// skips deterministically.
 func headBoundedAvailability() *common.EvmBlockAvailabilityConfig {
 	return &common.EvmBlockAvailabilityConfig{
-		Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+		Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 	}
 }
 
@@ -277,10 +278,10 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Primaries at 1000 skip block 1002; the fallbacks at 1002 serve it.
+		// Primaries at 1000 (cap 999) skip block 1002; fallbacks at 1003 (cap 1002) serve it.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -311,8 +312,8 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		defer cancel()
 
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -347,7 +348,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// on its own; only the escape counter is asserted.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: false,   // <-- disabled
 		})
 
@@ -437,10 +438,10 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Every upstream reports 1002, but the primaries return null for it.
+		// Every upstream reports 1003 (cap 1002), but the primaries return null for it.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 			mocks: func() {
 				nullBlock := `{"jsonrpc":"2.0","id":1,"result":null}`
@@ -505,8 +506,8 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// Every provider returns the same verdict for this error, so sweeping
 		// the fallbacks cannot help.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: true,
 			mocks: func() {
 				mockEthCallError("rpc1.localhost", -32000, "sender is over rate limit")
@@ -570,11 +571,11 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Primaries at 1000 skip block 1002; the fallbacks at 1002 could serve
-		// it, but a pin that excludes them must keep the request off them.
+		// Primaries at 1000 (cap 999) skip block 1002; fallbacks at 1003 (cap 1002)
+		// could serve it, but a pin that excludes them must keep the request off them.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -613,8 +614,8 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// The primaries answer null for block 1002 and the fallbacks fail
 		// retryably, with no retry left: the client must still get the null.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 			failsafe: []*common.FailsafeConfig{{
 				MatchMethod: "*",
@@ -664,8 +665,8 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// list, so the sweep has tried them before the escape is considered.
 		var fallbackHits atomic.Int64
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: true,
 			noPolicy:       true,
 			mocks: func() {

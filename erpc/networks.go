@@ -4904,17 +4904,20 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 		return common.NewErrUpstreamBlockUnavailable(eu.Id(), bn, latestBlock, finalizedBlock), false
 	}
 
-	// Above the configured upper bound. Normalization pins "latest"/"finalized"
-	// to a number, so the target never moves; waiting helps only when the bound
-	// itself moves and the gap is within MaxRetryableBlockDistance. A bound
-	// that follows the upstream's head reads the head routing reads
-	// (mayHold): a counter polled every 10s is blocks stale, so ordering
-	// put a credited upstream first that a gate on the counter alone then
-	// skipped. One that still lacks the block answers missing, and the
-	// refusal rule's retry takes the next.
+	// Above the configured upper bound. Fixed caps (exactBlock, earliestBlockPlus)
+	// and explicit lag margins (latestBlockMinus > 0) remain hard bounds; waiting
+	// helps only when the bound moves and the gap is within
+	// MaxRetryableBlockDistance. A live head guard (latestBlockMinus: 0) never
+	// hard-refuses an upstream before trying it: polled heads can lag several
+	// blocks on fast chains, and routing already orders proved holders and
+	// unbounded upstreams ahead of unproved head-guarded upstreams (splitHolders,
+	// bandOrder), while a real miss retries on the next upstream.
 	var upper *common.EvmAvailabilityBoundConfig
 	if cfg := eu.Config(); cfg != nil && cfg.Evm != nil && cfg.Evm.BlockAvailability != nil {
 		upper = cfg.Evm.BlockAvailability.Upper
+	}
+	if isHeadUpperBound(u) {
+		return nil, false
 	}
 	if maxBound != math.MaxInt64 && bn > maxBound && upper != nil && upper.LatestBlockMinus != nil {
 		head := n.requestHead(ctx, req)
@@ -4936,6 +4939,28 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 	}
 
 	return nil, false
+}
+
+// isHeadUpperBound reports whether u's blockAvailability.upper is a live head
+// guard (latestBlockMinus: 0 with no exactBlock or earliestBlockPlus). Unlike a
+// fixed upper cap or a non-zero lag margin, a zero-margin upper bound tracks a
+// moving head whose polled counter can lag by seconds: routing orders unproved
+// head-guarded upstreams after proved and unbounded upstreams rather than
+// hard-refusing them before an attempt.
+func isHeadUpperBound(u common.Upstream) bool {
+	if u == nil {
+		return false
+	}
+	cfg := u.Config()
+	if cfg == nil || cfg.Evm == nil || cfg.Evm.BlockAvailability == nil {
+		return false
+	}
+	upper := cfg.Evm.BlockAvailability.Upper
+	return upper != nil &&
+		upper.ExactBlock == nil &&
+		upper.EarliestBlockPlus == nil &&
+		upper.LatestBlockMinus != nil &&
+		*upper.LatestBlockMinus == 0
 }
 
 // eligibleUpstreamIDsForBoundary derives the block-availability "lane" for a
@@ -4982,6 +5007,9 @@ func (n *Network) eligibleUpstreamIDsForBoundary(ctx context.Context, method str
 		// unbounded, hence always-eligible — for non-EVM or boundless
 		// upstreams, so no special-casing is needed here.
 		minBound, maxBound := u.EvmBlockAvailabilityBounds()
+		if isHeadUpperBound(u) {
+			maxBound = math.MaxInt64
+		}
 		bounds[i] = upstreamBlockBounds{id: u.Id(), min: minBound, max: maxBound}
 	}
 	return eligibleLane(bounds, bn)
@@ -5553,7 +5581,8 @@ func (n *Network) partitionUpstreamsByLatestBlock(ups []common.Upstream, bn, cre
 }
 
 // splitHolders splits ups, in order, into the upstreams that may hold
-// block bn (mayHold) and the rest.
+// block bn (mayHold) and the rest, keeping unproved live-head-guarded
+// upstreams (upper.latestBlockMinus: 0) after unbounded unproved upstreams.
 func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds func(common.Upstream) bool) (front, back []common.Upstream) {
 	front = make([]common.Upstream, 0, len(ups))
 	for _, u := range ups {
@@ -5563,6 +5592,7 @@ func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds fu
 			back = append(back, u)
 		}
 	}
+	back = stablePartition(back, isHeadUpperBound)
 	return front, back
 }
 

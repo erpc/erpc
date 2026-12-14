@@ -1300,9 +1300,10 @@ func TestCheckUpstreamBlockAvailability_BlockBeyondLatest_ReturnsRetryableError(
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest: an explicit "serve only blocks up to the head" bound.
+			// Upper = latest - 1: a moving upper cap below the head exercises
+			// non-retryable distance gating (> MaxRetryableBlockDistance).
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1373,10 +1374,10 @@ func TestCheckUpstreamBlockAvailability_SmallDistance_IsRetryable(t *testing.T) 
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest: a block just ahead of the head is above this bound but
-			// within MaxRetryableBlockDistance, so the skip is retryable.
+			// Upper = latest - 1: a block ahead of this moving cap within
+			// MaxRetryableBlockDistance is a retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1471,10 +1472,10 @@ func TestCheckUpstreamBlockAvailability_ErrorHasCorrectDetails(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest, so a block beyond the head is rejected and the error
-			// carries the upstream's latest/finalized for diagnostics.
+			// Upper = latest - 1: a block beyond the moving cap is rejected and the
+			// error carries the upstream's latest/finalized for diagnostics.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1561,10 +1562,10 @@ func TestRetryableBlockUnavailability_NoInfiniteLoop(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest makes a block just ahead of the head a retryable skip,
+			// Upper = latest - 1 makes a block ahead of the cap a retryable skip,
 			// which is the condition this test exercises for the no-spin guarantee.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1715,9 +1716,9 @@ func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(120 * time.Second),
 			StatePollerDebounce: common.Duration(1 * time.Nanosecond), // Near-zero debounce so every PollLatestBlockNumber fires (0 is overridden to 5s by defaults)
-			// Upper = latest turns a block ahead of the head into a retryable skip.
+			// Upper = latest - 1 turns a block ahead of the moving cap into a retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1855,9 +1856,9 @@ func TestHandleBlockSkip_NonRetryableDoesNotTriggerRefresh(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(120 * time.Second),
 			StatePollerDebounce: common.Duration(1 * time.Nanosecond),
-			// Upper = latest; a block far beyond the head is a non-retryable skip.
+			// Upper = latest - 1; a block far beyond the moving cap is a non-retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
