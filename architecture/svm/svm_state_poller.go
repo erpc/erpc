@@ -111,9 +111,11 @@ type SvmStatePoller struct {
 	// peer-seeded observation on the next tick's fast path.
 	firstAvailableSlotPending atomic.Bool
 
-	shredInsertSlot       atomic.Int64
-	maxShredInsertSlotLag atomic.Int64
-	healthy               atomic.Bool
+	shredInsertSlot           atomic.Int64
+	maxShredInsertSlotLag     atomic.Int64
+	finalizedIndexingLag      atomic.Int64
+	finalizedIndexingLagKnown atomic.Bool
+	healthy                   atomic.Bool
 
 	// debounceInterval is the GATE: the minimum wall-clock interval between
 	// network polls (see SvmNetworkConfig.StatePollerDebounce). The ticker fires
@@ -490,6 +492,18 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// (and on a skipped tick the shared value is traffic-fed and current).
 	if shredSlot > 0 {
 		e.shredInsertSlot.Store(shredSlot)
+		// Measure finalized indexing lag from this paired poll rather than
+		// capping later live getSlot answers against the old absolute
+		// shredSlot: under a long statePollerDebounce the absolute watermark
+		// freezes while live traffic advances finalizedSlot.
+		if fin := e.FinalizedSlot(); fin > 0 {
+			var idxLag int64
+			if fin > shredSlot {
+				idxLag = fin - shredSlot
+			}
+			e.finalizedIndexingLag.Store(idxLag)
+			e.finalizedIndexingLagKnown.Store(true)
+		}
 		if latest := e.LatestSlot(); latest > 0 {
 			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
 			// structurally >= the replayed (processed) slot, so ingestion lag is
@@ -616,12 +630,27 @@ func (e *SvmStatePoller) FinalizedSlot() int64 {
 	return e.finalizedSlotShared.GetValue()
 }
 
+func (e *SvmStatePoller) LatestObservedAt() time.Time {
+	return e.latestSlotShared.ReportAt()
+}
+
+func (e *SvmStatePoller) FinalizedObservedAt() time.Time {
+	return e.finalizedSlotShared.ReportAt()
+}
+
 func (e *SvmStatePoller) ShredInsertSlot() int64 {
 	return e.shredInsertSlot.Load()
 }
 
 func (e *SvmStatePoller) MaxShredInsertSlotLag() int64 {
 	return e.maxShredInsertSlotLag.Load()
+}
+
+func (e *SvmStatePoller) FinalizedIndexingLag() (int64, bool) {
+	if !e.finalizedIndexingLagKnown.Load() {
+		return 0, false
+	}
+	return e.finalizedIndexingLag.Load(), true
 }
 
 // IsHealthy reports both probe-derived liveness (see deadPollsBeforeUnhealthy)

@@ -1172,12 +1172,17 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	}
 	// Gate on the method before any response inspection: this is the hot path
 	// for every SVM response, including multi-megabyte getBlock results.
+	// getSlot returns a bare integer rather than a context envelope, so parse
+	// it directly without scanning JSON objects.
 	method, err := r.Method()
 	if err != nil {
 		return
 	}
-	if _, envelope := contextSlotMethods[method]; !envelope {
-		return
+	isGetSlot := strings.EqualFold(method, "getSlot")
+	if !isGetSlot {
+		if _, envelope := contextSlotMethods[method]; !envelope {
+			return
+		}
 	}
 	sup, ok := u.(common.SvmUpstream)
 	if !ok {
@@ -1191,11 +1196,17 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return
 	}
-	slotStr, err := jrr.PeekStringByPath(ctx, "context", "slot")
-	if err != nil || slotStr == "" {
-		return
+	var slot int64
+	if isGetSlot {
+		raw := strings.TrimSpace(string(jrr.GetResultBytes()))
+		slot, err = strconv.ParseInt(raw, 10, 64)
+	} else {
+		slotStr, peekErr := jrr.PeekStringByPath(ctx, "context", "slot")
+		if peekErr != nil || slotStr == "" {
+			return
+		}
+		slot, err = strconv.ParseInt(slotStr, 10, 64)
 	}
-	slot, err := strconv.ParseInt(slotStr, 10, 64)
 	if err != nil || slot <= 0 {
 		return
 	}
@@ -1304,14 +1315,14 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	}
 	reqCtx := context.WithValue(ctx, common.RequestContextKey, nq)
 
-	// For finalized commitment, cap the response to the highest slot the provider
-	// pool has actually indexed. getSlot(finalized) reflects the consensus layer;
-	// getBlock on a just-finalized slot returns -32004 until the provider's indexer
-	// writes it. We use min(finalizedTip, indexedTip) so that neither a slow
-	// indexer nor a fast one can push callers into the un-indexed window.
-	// When indexedTip is unavailable (poller cold or provider doesn't support
-	// getMaxShredInsertSlot) we fall back to finalizedTip - 32, the fixed
-	// one-epoch lag that has always been safe for mainnet providers.
+	// For finalized commitment, subtract the pool's observed finalized indexing
+	// lag (finalizedSlot - shredInsertSlot from paired state polls, 0 when the
+	// indexer keeps up with finality). Measuring relative lag instead of capping
+	// against the raw absolute shredInsertSlot keeps live getSlot(finalized)
+	// advancing across long statePollerDebounce windows while still keeping
+	// callers out of the un-indexed window on slow indexers. When no paired
+	// shred observation exists (cold poller or getMaxShredInsertSlot unsupported)
+	// fall back to finalizedTip - 32.
 	//
 	// finalizedTip here is the MAJORITY tip (SvmHighestFinalizedSlot), not the
 	// pool max the getBlock guard bounds by: advertising a head is where a lone
@@ -1325,15 +1336,12 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	switch commitment {
 	case "finalized":
 		finalizedTip := svmNet.SvmHighestFinalizedSlot(reqCtx)
-		indexedTip := svmNet.SvmHighestIndexedSlot(reqCtx)
-		if finalizedTip > 0 && indexedTip > 0 {
-			if indexedTip < finalizedTip {
-				highestSlot = indexedTip
+		if finalizedTip > 0 {
+			if lag, known := svmNet.SvmFinalizedIndexingLag(reqCtx); known {
+				highestSlot = finalizedTip - lag
 			} else {
-				highestSlot = finalizedTip
+				highestSlot = finalizedTip - finalizedIndexingLagFallback
 			}
-		} else if finalizedTip > 0 {
-			highestSlot = finalizedTip - finalizedIndexingLagFallback
 		}
 	case "confirmed":
 		// No confirmed tip exists to floor against. The poller tracks the
@@ -1382,7 +1390,21 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	}
 
 	method, _ := nq.Method()
-	if ups := nr.Upstream(); ups != nil {
+	ups := nr.Upstream()
+	if slotNumber > highestSlot {
+		// Pin-down: the response is ahead of the safe finalized slot — not
+		// staleness, so keep MetricUpstreamStaleLatestBlock clean (mirrors EVM
+		// eth_blockNumber.go).
+		evt := network.Logger().Debug().
+			Str("method", method).
+			Int64("knownHighestSlot", highestSlot).
+			Int64("responseSlot", slotNumber).
+			Bool("fromCache", nr.FromCache())
+		if ups != nil {
+			evt = evt.Str("upstreamId", ups.Id())
+		}
+		evt.Msg("response is ahead of safe finalized slot, capping to safe slot")
+	} else if ups != nil {
 		telemetry.MetricUpstreamStaleLatestBlock.WithLabelValues(
 			network.ProjectId(), ups.VendorName(), network.Label(), ups.Id(), method,
 		).Inc()

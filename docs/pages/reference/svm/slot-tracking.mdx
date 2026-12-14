@@ -109,6 +109,7 @@ https://docs.erpc.cloud/reference/svm/slot-tracking.llms.txt`}
 | `FinalizedSlot()` | `getSlot {"commitment":"finalized"}` | The latest rooted slot |
 | `ShredInsertSlot()` | `getMaxShredInsertSlot` | Blockstore-ingestion watermark |
 | `MaxShredInsertSlotLag()` | derived | `maxShredInsertSlot − processedSlot` |
+| `FinalizedIndexingLag()` | derived | `max(0, finalizedSlot − maxShredInsertSlot)` from the last paired poll (`known=false` until observed) |
 | `FirstAvailableSlot()` | `getBlocksWithLimit(0, 1)` | The oldest block the node serves, from the same storage `getBlock` reads (long-term storage included). Probed for every upstream. `known=false` until observed; unknown is **not** slot 0. |
 
 **There is deliberately no confirmed tip.** Nothing polls `getSlot {"commitment":"confirmed"}`, and that absence is load-bearing for the `getSlot` correction below.
@@ -117,9 +118,9 @@ https://docs.erpc.cloud/reference/svm/slot-tracking.llms.txt`}
 
 **Per-tick fan-out.** Up to three concurrent calls: `getSlot(processed)`, `getSlot(finalized)`, `getMaxShredInsertSlot`. Each runs in its own panic-recovered goroutine so a single bad response cannot take down the process. There is no dedicated `getHealth` probe — liveness is derived from these same outcomes (see below). Every upstream also refreshes its floor with `getBlocksWithLimit(0, 1)` after the fan-out joins: at most once per 30 s, shared across eRPC instances.
 
-**Traffic-gated polling.** Solana responses whose result is the `RpcResponse<T>` envelope carry a `context.slot` telling eRPC which slot the node was at when it answered. That observation is harvested on the response path and fed into the poller, routed by the request's **effective commitment**: a finalized-commitment response feeds the finalized view *and* the latest view (a finalized slot is always a valid lower bound for the latest view); weaker commitments feed only the latest view. When both slot views are traffic-fresh within the debounce window, the tick **skips its two `getSlot` calls** — bounded at 4 consecutive skips, so live traffic can never fully starve independent verification. `getMaxShredInsertSlot` always runs. On busy networks this roughly halves background poll quota on metered vendors.
+**Traffic-gated polling.** Solana responses whose result is the `RpcResponse<T>` envelope carry a `context.slot`, and `getSlot` returns the slot directly as a bare integer. Both are harvested on the response path and fed into the poller, routed by the request's **effective commitment**: a finalized-commitment response feeds the finalized view *and* the latest view (a finalized slot is always a valid lower bound for the latest view); weaker commitments feed only the latest view. When both slot views are traffic-fresh within the debounce window, the tick **skips its two `getSlot` calls** — bounded at 4 consecutive skips, so live traffic can never fully starve independent verification. `getMaxShredInsertSlot` always runs. On busy networks this roughly halves background poll quota on metered vendors.
 
-The envelope check runs *first*, before the response body is touched: every other method returns a bare value, so peeking for `context.slot` there is a guaranteed miss — and not a free one, since the walk traverses the whole result and full `getBlock` responses reach multiple megabytes.
+The method check runs *first*, before the response body is touched: other non-envelope methods (`getBlock`, `getTransaction`, …) return bare values that carry no slot signal, so skipping them avoids scanning multi-megabyte payloads.
 
 **Cross-pod convergence.** Both slot views live in shared counters keyed by the unique upstream key, so horizontal replicas converge without each pod paying its own poll cost. The tracker is fed only from the counter's `OnValue` callback — it fires once per *accepted* value whatever the source (this poller's fetch, a live-traffic suggestion, or cross-instance propagation) and stays silent when the counter rejects a lower slot, so the tracker can never be fed a slot the counter itself refused. Rollback tolerance is `DefaultToleratedSlotRollback = 1024`; a backwards jump beyond that is recorded as a large-rollback event — the signature of a load balancer swapping in a node on another fork, a snapshot restore, or a cross-wired endpoint.
 
@@ -162,7 +163,7 @@ The floor is chosen **per commitment**, and never exceeds the tip for the commit
 
 | Effective commitment | Floor |
 |---|---|
-| `finalized` | `min(finalizedTip, indexedTip)`; when the indexed tip is unknown, `finalizedTip − 32`. **Clamped from both directions** — stale values are raised, values above the floor are capped down. `finalizedTip` here is the **majority** tip, because this value is advertised to clients and a lone rogue upstream must not inflate it. |
+| `finalized` | `finalizedTip − finalizedIndexingLag` (the minimum observed `max(0, finalized − shredInsert)` from paired polls); when no paired shred observation exists, `finalizedTip − 32`. **Clamped from both directions** — stale values are raised, values above the safe tip are capped down. `finalizedTip` is `max(freshMajority, allMajority)` (fresh voters observed within `min(debounce + 2s, 5s)`), so a lone rogue upstream cannot inflate a freshly polled pool while idle backups under a long debounce do not freeze active upstreams. |
 | `confirmed` | **Passed through uncorrected.** |
 | `processed` | The processed tip (`LatestSlot()`). Stale values are raised only; a value above the tip is left alone. |
 
@@ -170,7 +171,7 @@ The floor is chosen **per commitment**, and never exceeds the tip for the commit
 
 `confirmed` is passed through because **no confirmed tip is tracked**. The poller's `LatestSlot` is the *processed* slot, and processed runs ahead of confirmed — flooring a confirmed answer with it would hand back a slot that is not confirmed and may never be, since its fork can be abandoned. That is a commitment-contract violation, not a freshness improvement, so eRPC declines to fabricate a confirmed tip.
 
-The `finalized` branch caps downward for a different reason: `getSlot(finalized)` reflects the **consensus** layer, but `getBlock` on a just-finalized slot returns `-32004` until the provider's indexer writes it. Using `min(finalizedTip, indexedTip)` means neither a slow indexer nor a fast one can push callers into the un-indexed window. When the indexed tip is unavailable — cold poller, or a vendor that does not implement `getMaxShredInsertSlot` — the fallback is a fixed 32-slot lag.
+The `finalized` branch caps downward for a different reason: `getSlot(finalized)` reflects the **consensus** layer, but `getBlock` on a just-finalized slot returns `-32004` until the provider's indexer writes it. Subtracting the paired poll's observed indexing lag (`finalizedIndexingLag`) keeps callers out of the un-indexed window on slow indexers without freezing `getSlot(finalized)` against a stale boot `shredInsertSlot` when `statePollerDebounce` is long. When no paired shred observation exists — cold poller, or a vendor that does not implement `getMaxShredInsertSlot` — the fallback is a fixed 32-slot lag.
 
 **`getBlockHeight` is never corrected.** Only `getSlot` is routed to the corrector. Block height is a different counter that trails the slot number by every skipped slot, so rewriting a `getBlockHeight` answer to a slot value would be straightforwardly wrong. It is passed through untouched.
 
@@ -431,7 +432,7 @@ The filter is defensive throughout: an upstream with no state poller is **includ
 9. **A cold poller neither cordons nor guards.** Both features treat unknown state as healthy/available, so a freshly-started instance behaves as if every upstream were fine until the first samples land.
 10. **The poller does not lift a manual cordon.** The edge-trigger flag records that *this poller* cordoned; an operator's `Cordon` via the admin API is untouched by recovery.
 11. **Large-rollback events are recorded, not acted on.** A backwards slot jump beyond 1024 is surfaced as `erpc_upstream_block_head_large_rollback`; it does not itself cordon.
-12. **`context.slot` harvesting only covers envelope methods.** `getSlot`, `getBlock`, and `getTransaction` return bare values and contribute nothing to the traffic gate. `getProgramAccounts` is included because its envelope form is opt-in via `withContext: true` and the non-envelope miss is cheap.
+12. **Response-path slot harvesting covers `getSlot` and envelope methods.** `getBlock` and `getTransaction` return bare values without a slot signal and are skipped before body inspection. `getProgramAccounts` is included because its envelope form is opt-in via `withContext: true` and the non-envelope miss is cheap.
 13. **Declared `svm.blockAvailability` shares `enforceBlockAvailability`.** Setting the switch to `false` disables the declared window and the `getBlock` guard together. There is no second knob.
 14. **The observed floor is never a default gate.** The floor is probed for every upstream, but no slot-named read is skipped on it unless the upstream declares `firstAvailableSlotPlus`. `exactSlot` / `latestSlotMinus` bounds ignore it entirely.
 15. **`firstAvailableSlotPlus` with an unobserved floor is unbounded.** Unknown floor is not slot 0 — the request forwards until the poller has a real sample.
@@ -457,7 +458,7 @@ The SVM poller feeds the shared health tracker, so the standard upstream gauges 
 | `erpc_upstream_cordoned` | gauge | `1` while cordoned; the `reason` label carries the poller's exact string |
 | `erpc_upstream_cordon_event_total` | counter | Increments only on a cordon **transition** (edge-triggered) |
 | `erpc_upstream_cordon_duration_seconds` | histogram | Observed on uncordon |
-| `erpc_upstream_stale_latest_block_total` | counter | A `getSlot` answer was corrected upward or capped |
+| `erpc_upstream_stale_latest_block_total` | counter | A `getSlot` answer was upgraded upward because the upstream returned a slot older than the known tip (downward pin-downs do not increment this counter) |
 | `erpc_upstream_svm_first_available_slot` | gauge | The oldest block an upstream serves, from `getBlocksWithLimit(0, 1)`. Absent until first observed; set on any accepted value including cross-pod propagation |
 | `erpc_upstream_stale_lower_bound_total{confidence="configured"}` | counter | A slot-named read skipped an upstream below its declared `svm.blockAvailability.lower` |
 | `erpc_upstream_stale_upper_bound_total{confidence="configured"}` | counter | A slot-named read skipped an upstream above its declared `svm.blockAvailability.upper` |

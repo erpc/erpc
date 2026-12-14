@@ -1303,8 +1303,57 @@ func TestSvmStatePoller_ColdPoller_DoesNotCordon(t *testing.T) {
 
 	require.Zero(t, p.ShredInsertSlot(), "no shred observation should have landed")
 	require.Zero(t, p.MaxShredInsertSlotLag())
+	lag, known := p.FinalizedIndexingLag()
+	require.False(t, known, "unobserved shred watermark must report unknown indexing lag")
+	require.Zero(t, lag)
 	require.True(t, p.IsHealthy(), "a missing shred signal must not read as unhealthy")
 	require.Empty(t, up.cordons(), "a poller with no shred observation must never cordon")
+}
+
+func TestSvmStatePoller_FinalizedIndexingLag(t *testing.T) {
+	t.Parallel()
+	up := newScriptedUpstream()
+
+	// Healthy node: shred watermark leads finalized slot → observed lag is 0.
+	up.script("getSlot:processed", []byte(`10060`))
+	up.script("getSlot:finalized", []byte(`10000`))
+	up.script("getMaxShredInsertSlot", []byte(`10060`))
+
+	p := newPollerWithUpstream(t, up)
+	lag, known := p.FinalizedIndexingLag()
+	require.False(t, known)
+	require.Zero(t, lag)
+
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag, "healthy node with shred >= finalized must record 0 indexing lag")
+	require.False(t, p.FinalizedObservedAt().IsZero())
+
+	// Traffic advances finalized past the old boot shred slot without a poll:
+	// the recorded relative lag remains 0 instead of inflating against boot shred.
+	p.SuggestFinalizedSlot(11500)
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag)
+
+	// Next poll sees indexer trailing finalized by 32 slots → lag becomes 32.
+	up.script("getSlot:processed", []byte(`12060`))
+	up.script("getSlot:finalized", []byte(`12000`))
+	up.script("getMaxShredInsertSlot", []byte(`11968`))
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Equal(t, int64(32), lag)
+
+	// Indexer catches back up → lag drops back to 0.
+	up.script("getSlot:processed", []byte(`13060`))
+	up.script("getSlot:finalized", []byte(`13000`))
+	up.script("getMaxShredInsertSlot", []byte(`13050`))
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag)
 }
 
 // TestSvmStatePoller_Bootstrap_StartsAtMostOneLoop guards the ticker-goroutine

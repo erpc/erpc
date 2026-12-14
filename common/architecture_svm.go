@@ -47,8 +47,15 @@ type SvmStatePoller interface {
 
 	LatestSlot() int64
 	FinalizedSlot() int64
+	LatestObservedAt() time.Time
+	FinalizedObservedAt() time.Time
 	ShredInsertSlot() int64
 	MaxShredInsertSlotLag() int64
+	// FinalizedIndexingLag reports how many slots this upstream's shred-insert
+	// watermark trailed its finalized slot on the last paired poll (0 when the
+	// indexer keeps up with finality). known=false means no paired observation
+	// has landed yet (cold poller or getMaxShredInsertSlot unsupported).
+	FinalizedIndexingLag() (lag int64, known bool)
 	IsHealthy() bool
 
 	// FirstAvailableSlot is the upstream's REPORTED ledger floor, a hint rather

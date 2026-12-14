@@ -293,6 +293,10 @@ type SvmNetwork interface {
 	// a slot holds it, even before its next shred-insert poll.
 	SvmHighestLatestSlotMax(ctx context.Context) int64
 	SvmHighestIndexedSlot(ctx context.Context) int64
+	// SvmFinalizedIndexingLag reports the pool's minimum observed finalized
+	// indexing lag (finalizedSlot - shredInsertSlot, floored at 0) from paired
+	// state polls. known=false means no upstream has a paired shred observation.
+	SvmFinalizedIndexingLag(ctx context.Context) (lag int64, known bool)
 	SvmEnforceBlockAvailability() bool
 }
 

@@ -396,13 +396,14 @@ func (finalizedNetwork) Architecture() common.NetworkArchitecture { return commo
 func (finalizedNetwork) Config() *common.NetworkConfig {
 	return &common.NetworkConfig{Architecture: common.ArchitectureSvm}
 }
-func (finalizedNetwork) Logger() *zerolog.Logger                          { l := log.Logger; return &l }
-func (finalizedNetwork) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
-func (finalizedNetwork) SvmHighestLatestSlot(context.Context) int64       { return 0 }
-func (finalizedNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return 0 }
-func (finalizedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 { return 0 }
-func (finalizedNetwork) SvmHighestLatestSlotMax(context.Context) int64    { return 0 }
-func (finalizedNetwork) SvmHighestIndexedSlot(context.Context) int64      { return 0 }
+func (finalizedNetwork) Logger() *zerolog.Logger                               { l := log.Logger; return &l }
+func (finalizedNetwork) GetMethodMetrics(string) common.TrackedMetrics         { return nil }
+func (finalizedNetwork) SvmHighestLatestSlot(context.Context) int64            { return 0 }
+func (finalizedNetwork) SvmHighestFinalizedSlot(context.Context) int64         { return 0 }
+func (finalizedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64      { return 0 }
+func (finalizedNetwork) SvmHighestLatestSlotMax(context.Context) int64         { return 0 }
+func (finalizedNetwork) SvmHighestIndexedSlot(context.Context) int64           { return 0 }
+func (finalizedNetwork) SvmFinalizedIndexingLag(context.Context) (int64, bool) { return 0, false }
 func (finalizedNetwork) Forward(context.Context, *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	return nil, nil
 }
