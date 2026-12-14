@@ -13,6 +13,8 @@ import (
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -174,4 +176,29 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return !tr1.IsCordoned(upBad1, "*")
 	}, time.Second, 20*time.Millisecond, "advisory mesh-hint cordon must lift on uncordon / TTL expiry")
+
+	// 5. ObserveOnly shadow mode evaluates hints and emits shadow_would_apply without mutating local state.
+	hubs[1].observeOnly = true
+	beforeCordonShadow := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "shadow_would_apply"))
+	beforeRangeShadow := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply"))
+	hubs[1].handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Ranges: []rangeLimitHintItem{{
+			NetworkId:  "evm:1",
+			UpstreamId: "rpc-good",
+			MaxBlocks:  250,
+		}},
+		Cordons: []cordonHintItem{{
+			UpstreamId: upBad0.Id(),
+			Method:     "*",
+			Class:      common.CordonClassAvailability,
+			Reason:     "shadow-test",
+			SetAtMs:    time.Now().UnixMilli(),
+			Active:     true,
+		}},
+	})
+	require.False(t, tr1.IsCordoned(upBad1, "*"), "observeOnly must not apply cordon locally")
+	require.Equal(t, int64(0), nws[1].LearnedGetLogsMaxRange("rpc-good"), "observeOnly must not mutate local range cap")
+	require.Equal(t, beforeCordonShadow+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "shadow_would_apply")))
+	require.Equal(t, beforeRangeShadow+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply")))
 }

@@ -74,6 +74,7 @@ type HealthMeshHub struct {
 	publishInterval time.Duration
 	cordonTtl       time.Duration
 	minPeerQuorum   int
+	observeOnly     bool
 
 	mu          sync.RWMutex
 	projects    map[string]*PreparedProject
@@ -109,6 +110,7 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 		publishInterval: pubInt,
 		cordonTtl:       cordonTtl,
 		minPeerQuorum:   quorum,
+		observeOnly:     cfg.IsObserveOnly(),
 		projects:        make(map[string]*PreparedProject),
 		networks:        make(map[string]*Network),
 		votes:           make(map[cordonVoteKey]map[string]time.Time),
@@ -261,8 +263,12 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 		nw := h.networks[batch.ProjectId+"/"+r.NetworkId]
 		h.mu.RUnlock()
 		if nw != nil {
-			nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks)
-			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "applied").Inc()
+			if h.observeOnly {
+				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply").Inc()
+			} else {
+				nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks)
+				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "applied").Inc()
+			}
 		}
 	}
 
@@ -332,6 +338,10 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 		if existingReason != "" && !strings.HasPrefix(existingReason, meshHintReasonPrefix) {
 			continue
 		}
+		if h.observeOnly {
+			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "shadow_would_apply").Inc()
+			continue
+		}
 		hintReason := meshHintReasonPrefix + c.Reason
 		if c.Reason == "" {
 			hintReason = meshHintReasonPrefix + "peer-reported"
@@ -375,7 +385,7 @@ func (h *HealthMeshHub) retractVote(vk cordonVoteKey, sender string, tracker *he
 			delete(h.votes, vk)
 			delete(h.appliedHint, vk)
 			h.mu.Unlock()
-			if strings.HasPrefix(tracker.CordonClassReason(up, vk.method, vk.class), meshHintReasonPrefix) {
+			if !h.observeOnly && strings.HasPrefix(tracker.CordonClassReason(up, vk.method, vk.class), meshHintReasonPrefix) {
 				tracker.UncordonClass(up, vk.method, "mesh-hint-retracted", vk.class)
 			}
 			return

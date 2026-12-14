@@ -134,7 +134,7 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled()) {
 		r.demandHub = NewDemandMeshHub(m)
 	}
-	if cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.HealthHints.IsEnabled() {
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.HealthHints.IsEnabled()) {
 		var hcfg *common.MeshHealthHintsPipelineConfig
 		if cfg != nil && cfg.Pipelines != nil {
 			hcfg = cfg.Pipelines.HealthHints
