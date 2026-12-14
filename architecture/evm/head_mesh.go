@@ -38,6 +38,11 @@ func (e *EvmStatePoller) initHeadMesh(sharedState data.SharedStateRegistry) {
 	e.sharedHead = shv
 	e.headMeshCfg = hmCfg
 	shv.OnHeader(e.onSharedHead)
+
+	if sfv := hmr.GetSharedHead("finalizedHead/" + common.UniqueUpstreamKey(e.upstream)); sfv != nil {
+		e.sharedFinalized = sfv
+		sfv.OnHeader(e.onSharedFinalized)
+	}
 }
 
 func (e *EvmStatePoller) headMeshOpTimeout() time.Duration {
@@ -279,4 +284,131 @@ func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duratio
 	}
 	e.emitHeadMeshEvent("stale_fallback")
 	return time.Time{}, false
+}
+
+// finalizedMeshTrustRun is how many on-time finalized heads in a row the lease
+// holder must publish before followers skip their own finalized polls.
+const finalizedMeshTrustRun = 2
+
+func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
+	if e.appCtx.Err() != nil || e.ChainIdCordoned() {
+		return
+	}
+	sh, err := ParseSourceHeader(st.RawHeader)
+	if err != nil || sh.h == nil || int64(sh.h.number) != st.Number || sh.h.hashHex == "" {
+		return
+	}
+	recvAt := time.Now()
+	sentAt := time.Unix(0, st.SentAt)
+	if sentAt.After(recvAt) {
+		sentAt = recvAt
+	}
+	if recvAt.Sub(sentAt) > headMeshMaxClockDriftAge {
+		return
+	}
+
+	budget := e.finalizedDebounce() + e.headMeshFallbackAfter()
+	e.headMeshMu.Lock()
+	if st.Leader && sentAt.After(e.sharedFinLeaderAt) {
+		if st.UpdatedBy != "" && st.UpdatedBy == e.sharedFinLeaderBy && sentAt.Sub(e.sharedFinLeaderAt) < budget {
+			e.sharedFinLeaderRun++
+		} else {
+			e.sharedFinLeaderRun = 1
+		}
+		e.sharedFinLeaderBy, e.sharedFinLeaderAt = st.UpdatedBy, sentAt
+	}
+	if !e.sharedFinAt.IsZero() && sentAt.Before(e.sharedFinAt) {
+		e.headMeshMu.Unlock()
+		return
+	}
+	e.sharedFinAt = sentAt
+	e.headMeshMu.Unlock()
+
+	e.emitHeadMeshEvent("finalized_received")
+
+	if e.finalizedBlockShared != nil {
+		e.bg.Go(func() {
+			e.finalizedBlockShared.TryUpdate(e.appCtx, st.Number, sentAt)
+		})
+	}
+	if e.tracker != nil {
+		e.tracker.SetFinalizedBlockNumber(e.upstream, st.Number)
+	}
+	if bound := e.pollSrc.Load(); bound != nil {
+		bound.intake.PolledFinalized(e.upstream.Id(), sh)
+	}
+}
+
+func (e *EvmStatePoller) publishSharedFinalized(sh SourceHeader, sent, recv time.Time) {
+	if e.sharedFinalized == nil || e.headMeshCfg.IsFollowerOnly() || sh.h == nil || len(sh.h.raw) == 0 {
+		return
+	}
+	e.headMeshMu.RLock()
+	leader := time.Now().Before(e.finMeshLeaseUntil)
+	e.headMeshMu.RUnlock()
+	st := data.SharedHeadState{
+		Number:    int64(sh.h.number),
+		Hash:      sh.h.hashHex,
+		RawHeader: bytes.Clone(sh.h.raw),
+		SentAt:    sent.UnixNano(),
+		RecvAt:    recv.UnixNano(),
+		Leader:    leader,
+	}
+	ttl := max(3*e.finalizedDebounce(), e.headMeshSnapshotTtl())
+	if ttl > headMeshMaxClockDriftAge {
+		ttl = headMeshMaxClockDriftAge
+	}
+	e.bg.Go(func() {
+		ctx, cancel := context.WithTimeout(e.appCtx, e.headMeshOpTimeout())
+		defer cancel()
+		if err := e.sharedFinalized.Publish(ctx, st, ttl); err != nil {
+			e.logger.Debug().Err(err).Int64("finalizedBlock", st.Number).Msg("failed to publish shared finalized head to mesh")
+			return
+		}
+		e.emitHeadMeshEvent("finalized_published")
+	})
+}
+
+// tryFinalizedMeshSkip coordinates single-leader finalized polling over the
+// mesh (direct P2P or Redis). Returns true when this pod follows a trusted
+// fresh leader and skips its local eth_getBlockByNumber("finalized") RPC.
+func (e *EvmStatePoller) tryFinalizedMeshSkip(ctx context.Context, debounce time.Duration) bool {
+	if e.sharedFinalized == nil {
+		return false
+	}
+	now := time.Now()
+	ttl := max(2*debounce, e.headMeshLeaseTtl())
+	if ttl > headMeshMaxLeaseTtl {
+		ttl = headMeshMaxLeaseTtl
+	}
+	if !e.headMeshCfg.IsFollowerOnly() {
+		leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
+		acquired, err := e.sharedFinalized.TryAcquireLease(leaseCtx, ttl)
+		cancel()
+		if err != nil {
+			e.emitHeadMeshEvent("finalized_lease_error_fallback")
+			return false
+		}
+		var leaseUntil time.Time
+		if acquired {
+			leaseUntil = time.Now().Add(ttl)
+		}
+		e.headMeshMu.Lock()
+		e.finMeshLeaseUntil = leaseUntil
+		e.headMeshMu.Unlock()
+		if acquired {
+			return false
+		}
+	}
+
+	budget := debounce + e.headMeshFallbackAfter()
+	e.headMeshMu.RLock()
+	leaderAt, run, leaseUntil := e.sharedFinLeaderAt, e.sharedFinLeaderRun, e.finMeshLeaseUntil
+	e.headMeshMu.RUnlock()
+	if !now.Before(leaseUntil) && run >= finalizedMeshTrustRun && now.Sub(leaderAt) < budget {
+		e.emitHeadMeshEvent("finalized_follower_skip")
+		return true
+	}
+	e.emitHeadMeshEvent("finalized_stale_fallback")
+	return false
 }

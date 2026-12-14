@@ -67,6 +67,7 @@ type ProjectsRegistry struct {
 	peerMesh             *mesh.Mesh
 	meshCfg              *common.MeshConfig
 	receiptHub           *evm.ReceiptMeshHub
+	demandHub            *DemandMeshHub
 	// userScript is the compiled program of the user's TS config file
 	// (when LoadConfig went through the .ts path). nil for YAML. Passed
 	// into every project's policy.Engine so its runtime pool can
@@ -129,9 +130,12 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 		}
 		r.receiptHub = evm.NewReceiptMeshHub(m, scope, ttl)
 	}
+	if cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled() {
+		r.demandHub = NewDemandMeshHub(m)
+	}
 	for _, pp := range r.preparedProjects {
 		if pp != nil && pp.networksRegistry != nil {
-			pp.networksRegistry.AttachPeerMesh(m, cfg, r.receiptHub)
+			pp.networksRegistry.AttachPeerMesh(m, cfg, r.receiptHub, r.demandHub)
 		}
 	}
 }

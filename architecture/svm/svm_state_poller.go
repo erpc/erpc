@@ -165,6 +165,15 @@ type SvmStatePoller struct {
 	// rotation, making cordon/uncordon edge-triggered and keeping a recovery
 	// from lifting an operator's manual cordon. See applyHealthToRouting.
 	cordonedByHealth atomic.Bool
+
+	// Peer mesh slot sharing (direct P2P or Redis via HeadMeshRegistry).
+	sharedSlot     data.SharedHeadVariable
+	slotMeshCfg    *common.HeadMeshConfig
+	slotMeshMu     sync.RWMutex
+	slotLeaderBy   string
+	slotLeaderAt   time.Time
+	slotLeaderRun  int
+	slotLeaseUntil time.Time
 }
 
 func NewSvmStatePoller(
@@ -203,6 +212,8 @@ func NewSvmStatePoller(
 
 		firstAvailableSlotShared: firstAvailableShared,
 	}
+
+	e.initSlotMesh(sharedState)
 
 	// Any accepted floor CHANGE marks the floor known and refreshes the gauge,
 	// whatever produced it (this instance's fetch, or a peer's push). OnValue
@@ -387,7 +398,10 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	}
 
 	skipSlots := false
-	if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
+	meshSkip, meshLeader := e.trySvmSlotMesh(ctx, d)
+	if meshSkip {
+		skipSlots = true
+	} else if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
 		nowMs := time.Now().UnixMilli()
 		window := d.Milliseconds()
 		latestAt := e.lastExternalLatestAt.Load()
@@ -398,9 +412,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			skipSlots = true
 		}
 	}
-	if skipSlots {
+	if skipSlots && !meshSkip {
 		e.slotPollSkips++
-	} else {
+	} else if !skipSlots {
 		e.slotPollSkips = 0
 	}
 
@@ -414,6 +428,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// Shared variable for shred → filled by the shred goroutine, read after Wait.
 	// Only the shred goroutine writes, so no atomics needed.
 	var shredSlot int64
+	var polledLatest, polledFinalized int64
 
 	if !skipSlots {
 		// skipProcessedSlotProbe:true (Alpenglow mode): the finalized
@@ -430,6 +445,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 				slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
 				outLatest = outcome
 				if slot > 0 {
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}()
@@ -444,11 +460,13 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			slot, outcome := e.fetchSlot(ctx, reqGetSlotFinalized)
 			outFinalized = outcome
 			if slot > 0 {
+				polledFinalized = slot
 				e.suggestFinalizedSlot(slot)
 				if skipProcessed {
 					// The root trails the processed tip by ~1 slot, so the
 					// finalized sample is also a valid latest-view
 					// observation (same rule the traffic harvest applies).
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}
@@ -467,6 +485,10 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	}()
 
 	wg.Wait()
+
+	if !skipSlots && (polledLatest > 0 || polledFinalized > 0) {
+		e.publishSharedSlot(meshLeader, polledLatest, polledFinalized)
+	}
 
 	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
 	// probeNoSignal on every probe carries no evidence — the counter and the

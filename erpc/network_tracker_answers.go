@@ -14,17 +14,21 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// AttachPeerMesh binds the optional peer mesh, config, and shared receipt hub
+// AttachPeerMesh binds the optional peer mesh, config, and shared hubs
 // onto this network and its chain tracker.
-func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub) {
+func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub) {
 	if n == nil {
 		return
 	}
 	n.peerMesh = m
 	n.meshCfg = cfg
 	n.receiptHub = receiptHub
+	n.demandHub = demandHub
 	if n.chainTracker != nil && receiptHub != nil {
 		receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
+	}
+	if demandHub != nil {
+		demandHub.RegisterNetwork(n)
 	}
 }
 
