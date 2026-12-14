@@ -1169,5 +1169,23 @@ func TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenG
 		orderedAtTip := n.preferTipLeaderForNearTipGetBlock(append(frontAtTip, backAtTip...), "eth_getBlockByNumber", 100, guardedLeader, 100, nil)
 		require.Equal(t, []string{"guarded-leader", "unbounded", "guarded-other"},
 			[]string{orderedAtTip[0].Id(), orderedAtTip[1].Id(), orderedAtTip[2].Id()})
+
+		// Mixed partition: a guarded peer with hold proof for 101 via noteHeld
+		// stays in the proved prefix; unproved guarded-leader must stay behind
+		// both guarded-proved and unbounded, promoting only before guarded-other.
+		guardedProved := makeGuarded("guarded-proved", 99)
+		n.noteHeld(guardedProved, 101)
+
+		mixed3 := []common.Upstream{guardedProved, unbounded, guardedLeader}
+		f3, b3 := n.splitHolders(mixed3, 101, 100, nil)
+		ordered3 := n.preferTipLeaderForNearTipGetBlock(append(f3, b3...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-proved", "unbounded", "guarded-leader"},
+			[]string{ordered3[0].Id(), ordered3[1].Id(), ordered3[2].Id()})
+
+		mixed4 := []common.Upstream{guardedProved, guardedOther, guardedLeader, unbounded}
+		f4, b4 := n.splitHolders(mixed4, 101, 100, nil)
+		ordered4 := n.preferTipLeaderForNearTipGetBlock(append(f4, b4...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-proved", "unbounded", "guarded-leader", "guarded-other"},
+			[]string{ordered4[0].Id(), ordered4[1].Id(), ordered4[2].Id(), ordered4[3].Id()})
 	})
 }

@@ -5689,10 +5689,11 @@ func (n *Network) preferTipLeaderForNearTipGetBlock(ups []common.Upstream, metho
 		return ups
 	}
 	// An unproved live-head-guarded leader (bn == tip+1, upper.latestBlockMinus: 0)
-	// promotes only within the guarded tier, never ahead of unbounded peers.
+	// promotes only within the unproved guarded suffix, never ahead of proved
+	// holders or unbounded peers.
 	insertAt := 0
-	if bn == tip+1 && isHeadUpperBound(leader) {
-		for insertAt < at && !isHeadUpperBound(ups[insertAt]) {
+	if bn == tip+1 && isHeadUpperBound(leader) && !n.hasHoldProof(leader, bn, tip, holds) {
+		for insertAt < at && (n.hasHoldProof(ups[insertAt], bn, tip, holds) || !isHeadUpperBound(ups[insertAt])) {
 			insertAt++
 		}
 		if at <= insertAt {
