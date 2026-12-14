@@ -120,8 +120,10 @@ func (n *Network) tryTrackerHeldAnswer(
 			}
 		}
 	case "eth_getlogs":
-		if f := logfilter.Parse(params); f != nil {
-			raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+		if !hasContradictoryLogFilter(params) {
+			if f := logfilter.Parse(params); f != nil {
+				raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+			}
 		}
 	}
 
@@ -172,4 +174,25 @@ func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 		}
 	}
 	return "", false
+}
+
+// hasContradictoryLogFilter detects eth_getLogs filters that combine blockHash
+// with fromBlock or toBlock so they fall through to standard error handling.
+func hasContradictoryLogFilter(params []any) bool {
+	if len(params) == 0 {
+		return false
+	}
+	m, ok := params[0].(map[string]any)
+	if !ok {
+		return false
+	}
+	if bh, ok := m["blockHash"]; ok && bh != nil && bh != "" {
+		if fb, ok := m["fromBlock"]; ok && fb != nil && fb != "" {
+			return true
+		}
+		if tb, ok := m["toBlock"]; ok && tb != nil && tb != "" {
+			return true
+		}
+	}
+	return false
 }
