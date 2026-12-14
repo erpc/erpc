@@ -116,7 +116,7 @@ func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (t
 // block clock turn at at: the pod follows a leader whose last head is
 // younger than the leader's pace allows (dueTurns).
 func (e *EvmStatePoller) HeadMeshCovers(at time.Time) bool {
-	if e.IsObjectNull() || e.sharedHead == nil {
+	if e.IsObjectNull() || e.sharedHead == nil || e.headMeshCfg.IsObserveOnly() {
 		return false
 	}
 	_, ok := e.headMeshFollows(at, e.headMeshBudget(e.headMeshPace()))
@@ -244,6 +244,10 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 		return time.Time{}, false
 	}
 	if !sharedAt.IsZero() && withinPace(sharedAt, after, now, pace) {
+		if e.headMeshCfg.IsObserveOnly() {
+			e.emitHeadMeshEvent("shadow_follower_skip")
+			return time.Time{}, false
+		}
 		e.emitHeadMeshEvent("follower_skip")
 		return sharedAt, true
 	}
@@ -279,6 +283,10 @@ func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duratio
 	// Read the shared head after the lease round-trip, so one published
 	// while TryAcquireLease was in flight counts.
 	if at, ok := e.headMeshFollows(time.Now(), e.headMeshBudget(pace)); ok {
+		if e.headMeshCfg.IsObserveOnly() {
+			e.emitHeadMeshEvent("shadow_follower_skip")
+			return time.Time{}, false
+		}
 		e.emitHeadMeshEvent("follower_skip")
 		return at, true
 	}
@@ -406,6 +414,10 @@ func (e *EvmStatePoller) tryFinalizedMeshSkip(ctx context.Context, debounce time
 	leaderAt, run, leaseUntil := e.sharedFinLeaderAt, e.sharedFinLeaderRun, e.finMeshLeaseUntil
 	e.headMeshMu.RUnlock()
 	if !now.Before(leaseUntil) && run >= finalizedMeshTrustRun && now.Sub(leaderAt) < budget {
+		if e.headMeshCfg.IsObserveOnly() {
+			e.emitHeadMeshEvent("finalized_shadow_follower_skip")
+			return false
+		}
 		e.emitHeadMeshEvent("finalized_follower_skip")
 		return true
 	}

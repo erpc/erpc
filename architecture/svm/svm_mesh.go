@@ -139,6 +139,10 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 	e.slotMeshMu.RUnlock()
 
 	if !now.Before(leaseUntil) && run >= svmMeshTrustRun && now.Sub(leaderAt) < budget {
+		if e.slotMeshCfg.IsObserveOnly() {
+			telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_shadow_follower_skip").Inc()
+			return false, false
+		}
 		telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_follower_skip").Inc()
 		return true, false
 	}

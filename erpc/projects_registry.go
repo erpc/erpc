@@ -130,7 +130,7 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 		}
 		r.receiptHub = evm.NewReceiptMeshHub(m, scope, ttl)
 	}
-	if cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled() {
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled()) {
 		r.demandHub = NewDemandMeshHub(m)
 	}
 	for _, pp := range r.preparedProjects {

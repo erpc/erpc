@@ -13,6 +13,8 @@ import (
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -127,12 +129,29 @@ func TestEvmStatePoller_FinalizedMeshZeroRedisAndLeaderFailover(t *testing.T) {
 		require.Equal(t, before, ups[i].calls.Load(), "follower pod-%d must skip finalized RPCs while leader is fresh", i)
 	}
 
+	// ObserveOnly shadow mode emits finalized_shadow_follower_skip without skipping local polls.
+	followerIdx := (leaderIdx + 1) % n
+	observe := true
+	pollers[followerIdx].headMeshCfg.ObserveOnly = &observe
+	beforeShadowCalls := ups[followerIdx].calls.Load()
+	beforeShadowMetric := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pollers[followerIdx].netLabel(), "finalized_shadow_follower_skip",
+	))
+	time.Sleep(25 * time.Millisecond)
+	_, err := pollers[followerIdx].PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Greater(t, ups[followerIdx].calls.Load(), beforeShadowCalls, "observeOnly must still run local finalized poll")
+	require.Equal(t, beforeShadowMetric+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pollers[followerIdx].netLabel(), "finalized_shadow_follower_skip",
+	)))
+	require.False(t, pollers[followerIdx].HeadMeshCovers(time.Now()), "observeOnly must not report HeadMeshCovers")
+	pollers[followerIdx].headMeshCfg.ObserveOnly = nil
+
 	// Simulate leader stopping: after budget (debounce 20ms + fallbackAfter 300ms), follower falls back locally!
 	time.Sleep(400 * time.Millisecond)
-	followerIdx := (leaderIdx + 1) % n
 	ups[followerIdx].blockNum.Store(1010)
 	beforeFallback := ups[followerIdx].calls.Load()
-	_, err := pollers[followerIdx].PollFinalizedBlockNumber(ctx)
+	_, err = pollers[followerIdx].PollFinalizedBlockNumber(ctx)
 	require.NoError(t, err)
 	require.Greater(t, ups[followerIdx].calls.Load(), beforeFallback, "follower must fall back locally when leader goes stale")
 	_ = data.HeadMeshSchemaVersion

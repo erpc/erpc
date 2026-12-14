@@ -14,6 +14,8 @@ import (
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -149,10 +151,25 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 		require.Equal(t, before, ups[i].getSlotCnt.Load(), "follower svm-pod-%d must skip getSlot while leader is fresh", i)
 	}
 
+	// ObserveOnly shadow mode emits svm_shadow_follower_skip without skipping local getSlot polls.
+	followerIdx := (leaderIdx + 1) % n
+	observe := true
+	pollers[followerIdx].slotMeshCfg.ObserveOnly = &observe
+	beforeShadowCalls := ups[followerIdx].getSlotCnt.Load()
+	beforeShadowMetric := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", ups[followerIdx].NetworkId(), "svm_shadow_follower_skip",
+	))
+	time.Sleep(25 * time.Millisecond)
+	require.NoError(t, pollers[followerIdx].Poll(ctx))
+	require.Greater(t, ups[followerIdx].getSlotCnt.Load(), beforeShadowCalls, "observeOnly must still run local getSlot poll")
+	require.Equal(t, beforeShadowMetric+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", ups[followerIdx].NetworkId(), "svm_shadow_follower_skip",
+	)))
+	pollers[followerIdx].slotMeshCfg.ObserveOnly = nil
+
 	// If leader goes silent past DefaultPollInterval (400ms) + FallbackAfter (250ms),
 	// follower automatically falls back to local getSlot polling.
 	time.Sleep(720 * time.Millisecond)
-	followerIdx := (leaderIdx + 1) % n
 	ups[followerIdx].slot.Store(500100)
 	before := ups[followerIdx].getSlotCnt.Load()
 	require.NoError(t, pollers[followerIdx].Poll(ctx))
