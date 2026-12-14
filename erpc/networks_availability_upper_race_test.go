@@ -1139,4 +1139,35 @@ func TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenG
 			"unbounded peer with HoldKnown wait must rank ahead of unproved guarded peer in awaitHolder")
 		require.Equal(t, "guarded-unmeasured", ordered[1].Id())
 	})
+
+	t.Run("NearTipGetBlockByNumberKeepsUnprovedGuardedLeaderBehindUnbounded", func(t *testing.T) {
+		n := pathsBareNetwork(nil)
+		makeGuarded := func(id string, head int64) common.Upstream {
+			return pathsFakeUpstream(id, head, head-10, func(u *common.FakeUpstream) {
+				u.Config().Evm = &common.EvmUpstreamConfig{
+					BlockAvailability: &common.EvmBlockAvailabilityConfig{
+						Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+					},
+				}
+			})
+		}
+		unbounded := pathsFakeUpstream("unbounded", 99, 90)
+		guardedOther := makeGuarded("guarded-other", 99)
+		guardedLeader := makeGuarded("guarded-leader", 100)
+
+		// Split + preferTipLeaderForNearTipGetBlock for bn=101 (leader tip+1):
+		// neither peer has proof for 101, so guarded-leader promotes ahead of
+		// guarded-other within the guarded tier, never ahead of unbounded.
+		ups := []common.Upstream{guardedOther, guardedLeader, unbounded}
+		front, back := n.splitHolders(ups, 101, 100, nil)
+		ordered := n.preferTipLeaderForNearTipGetBlock(append(front, back...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"unbounded", "guarded-leader", "guarded-other"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id()})
+
+		// For bn=100 (leader's own tip), guarded-leader HAS proof and runs first.
+		frontAtTip, backAtTip := n.splitHolders(ups, 100, 100, nil)
+		orderedAtTip := n.preferTipLeaderForNearTipGetBlock(append(frontAtTip, backAtTip...), "eth_getBlockByNumber", 100, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-leader", "unbounded", "guarded-other"},
+			[]string{orderedAtTip[0].Id(), orderedAtTip[1].Id(), orderedAtTip[2].Id()})
+	})
 }
