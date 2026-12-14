@@ -410,11 +410,32 @@ func (d *DirectTransport) Owner(scope transport.Scope, key string) (discovery.Pe
 }
 
 func (d *DirectTransport) TryAcquireLease(_ context.Context, scope transport.Scope, key string, _ time.Duration) (bool, error) {
-	owner, ok := d.Owner(scope, key)
+	self := d.Self()
+	if self.FollowerOnly {
+		return false, nil
+	}
+	d.peersMu.RLock()
+	cur := d.peers
+	d.peersMu.RUnlock()
+	now := time.Now()
+	candidates := transport.FilterPeersByScope(self, cur, scope, true)
+	eligible := candidates[:0]
+	for _, p := range candidates {
+		if p.FollowerOnly {
+			continue
+		}
+		if p.ID == self.ID || !d.breaker.IsOpen(p.ID, now) {
+			eligible = append(eligible, p)
+		}
+	}
+	if len(eligible) == 0 {
+		return true, nil
+	}
+	owner, ok := transport.OwnerHRW(eligible, key)
 	if !ok {
 		return true, nil
 	}
-	return owner.ID == d.Self().ID, nil
+	return owner.ID == self.ID, nil
 }
 
 func (d *DirectTransport) Publish(_ context.Context, scope transport.Scope, topic, key string, payload []byte) error {
@@ -562,19 +583,38 @@ func (d *DirectTransport) rankGetCandidates(self discovery.Peer, scope transport
 	}
 
 	if scope == transport.ScopeGlobal {
-		var localReg, remoteReg []discovery.Peer
+		var localReg, remoteReg, allUnadded []discovery.Peer
 		for _, p := range peers {
 			if _, ok := added[p.ID]; ok {
 				continue
 			}
+			allUnadded = append(allUnadded, p)
 			if transport.LocalityRank(self, p) < 2 {
 				localReg = append(localReg, p)
 			} else {
 				remoteReg = append(remoteReg, p)
 			}
 		}
-		out = append(out, transport.RankHRW(localReg, hrwKey)...)
-		out = append(out, transport.RankHRW(remoteReg, hrwKey)...)
+		rankedLocal := transport.RankHRW(localReg, hrwKey)
+		rankedRemote := transport.RankHRW(remoteReg, hrwKey)
+		// Put writes to the global HRW owner across all peers. When a global
+		// lookup has no PreferredPeer and >= 1 local peer, try 1 fast regional
+		// peer first and reserve the 2nd attempt for the global HRW write owner
+		// whenever that owner lives in a remote region.
+		if len(out) == 0 && len(rankedLocal) >= 1 && len(rankedRemote) >= 1 {
+			if globalOwner, ok := transport.OwnerHRW(allUnadded, hrwKey); ok && transport.LocalityRank(self, globalOwner) == 2 {
+				out = append(out, rankedLocal[0], globalOwner)
+				out = append(out, rankedLocal[1:]...)
+				for _, p := range rankedRemote {
+					if p.ID != globalOwner.ID {
+						out = append(out, p)
+					}
+				}
+				return out
+			}
+		}
+		out = append(out, rankedLocal...)
+		out = append(out, rankedRemote...)
 		return out
 	}
 
@@ -940,6 +980,9 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 			continue
 		}
 		activeAddrs[p.Addr] = struct{}{}
+		if p.Addr == self.Addr {
+			continue
+		}
 		if enr, ok := d.enriched[p.Addr]; ok {
 			p.ID = enr.ID
 			if enr.Region != "" {
@@ -948,13 +991,18 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 			if enr.Zone != "" {
 				p.Zone = enr.Zone
 			}
-		} else if p.ID == p.Addr || p.Region == "" {
+			p.FollowerOnly = enr.FollowerOnly
+			if self.ID != "" && p.ID == self.ID {
+				continue
+			}
+			merged = append(merged, p)
+		} else {
+			// Resolve each peer's advertised instanceId, region, zone, and
+			// followerOnly flag via /mesh/v1/info before admitting it into
+			// elections so all pods hash identical candidate identities even
+			// when Kubernetes pod names differ from mesh.instanceId.
 			probeAddrs = append(probeAddrs, p)
 		}
-		if p.Addr == self.Addr || (self.ID != "" && p.ID == self.ID) {
-			continue
-		}
-		merged = append(merged, p)
 	}
 	d.peers = discovery.NormalizePeers(merged)
 
@@ -1020,21 +1068,27 @@ func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
 	raw := append([]discovery.Peer(nil), d.rawPeers...)
 	d.peersMu.Unlock()
 
-	// Re-merge with enriched metadata (filtering self if DNS returned our own IP).
+	// Re-merge with enriched metadata (filtering self and unenriched peers).
 	self := d.Self()
 	merged := make([]discovery.Peer, 0, len(raw))
 	d.peersMu.Lock()
 	for _, rp := range raw {
-		if enr, ok := d.enriched[rp.Addr]; ok {
-			rp.ID = enr.ID
-			if enr.Region != "" {
-				rp.Region = enr.Region
-			}
-			if enr.Zone != "" {
-				rp.Zone = enr.Zone
-			}
+		if rp.Addr == "" || rp.Addr == self.Addr {
+			continue
 		}
-		if rp.Addr == self.Addr || (self.ID != "" && rp.ID == self.ID) {
+		enr, ok := d.enriched[rp.Addr]
+		if !ok {
+			continue
+		}
+		rp.ID = enr.ID
+		if enr.Region != "" {
+			rp.Region = enr.Region
+		}
+		if enr.Zone != "" {
+			rp.Zone = enr.Zone
+		}
+		rp.FollowerOnly = enr.FollowerOnly
+		if self.ID != "" && rp.ID == self.ID {
 			continue
 		}
 		merged = append(merged, rp)

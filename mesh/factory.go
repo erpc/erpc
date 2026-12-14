@@ -25,11 +25,12 @@ func NewFromConfig(ctx context.Context, logger *zerolog.Logger, cfg *common.Mesh
 		return nil, nil
 	}
 	self := discovery.Peer{
-		ID:     resolveInstanceID(cfg.InstanceId),
-		Addr:   strings.TrimSpace(cfg.Advertise),
-		Region: strings.TrimSpace(cfg.Region),
-		Zone:   strings.TrimSpace(cfg.Zone),
-		Ready:  true,
+		ID:           resolveInstanceID(cfg.InstanceId),
+		Addr:         strings.TrimSpace(cfg.Advertise),
+		Region:       strings.TrimSpace(cfg.Region),
+		Zone:         strings.TrimSpace(cfg.Zone),
+		FollowerOnly: cfg.IsFollowerOnly(),
+		Ready:        true,
 	}
 
 	var tr transport.Transport
