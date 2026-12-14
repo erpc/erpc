@@ -22,7 +22,7 @@ import (
 // those that allow the method and win their sample roll. It runs in the
 // client's request path before the response is parsed and cloned, so a
 // request no shadow takes costs neither; nil when none does.
-func (p *PreparedProject) shadowTargets(network *Network, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
+func (p *PreparedProject) shadowTargets(network *Network, origReq *common.NormalizedRequest, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
 	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
 	// EVM eth_sendTransaction and stateful filter creation) and network-configured
 	// stateful methods (e.g. eth_uninstallFilter, eth_getFilterChanges) must never
@@ -30,11 +30,18 @@ func (p *PreparedProject) shadowTargets(network *Network, method string, shadowU
 	// because replaying them can broadcast twice or mutate an unrelated backend
 	// filter. A signed transaction broadcast (EVM eth_sendRawTransaction, Solana
 	// sendTransaction / sendRawTransaction) is the same transaction wherever it
-	// lands, so it reaches only the shadows that ask for it (shadow.txBroadcasts).
+	// lands, so it reaches only the shadows that ask for it (shadow.txBroadcasts)
+	// and match any explicit UseUpstream selector on the request.
 	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
 		return nil
 	}
 	txBroadcast := common.IsTxBroadcastMethod(method)
+	var useUpstream string
+	if txBroadcast && origReq != nil {
+		if dirs := origReq.Directives(); dirs != nil {
+			useUpstream = dirs.UseUpstream
+		}
+	}
 	for _, sm := range common.DefaultStatefulMethodNames {
 		if strings.EqualFold(method, sm) {
 			return nil
@@ -47,8 +54,16 @@ func (p *PreparedProject) shadowTargets(network *Network, method string, shadowU
 	}
 	var targets []*upstream.Upstream
 	for _, ups := range shadowUpstreams {
-		if txBroadcast && !ups.Config().Shadow.TxBroadcasts {
-			continue
+		if txBroadcast {
+			if !ups.Config().Shadow.TxBroadcasts {
+				continue
+			}
+			if useUpstream != "" {
+				match, err := common.UpstreamMatchesSelector(useUpstream, ups)
+				if err != nil || !match {
+					continue
+				}
+			}
 		}
 		allowed, err := ups.ShouldHandleMethod(method)
 		if err != nil {
@@ -108,6 +123,9 @@ func (p *PreparedProject) executeShadowRequests(
 	}
 
 	method, _ := origReq.Method()
+	if common.IsTxBroadcastMethod(method) && (resp == nil || primaryErr != nil) {
+		return
+	}
 
 	var (
 		originalSize       int
@@ -131,6 +149,9 @@ func (p *PreparedProject) executeShadowRequests(
 			primaryPresence = resp.ResultPresence(ctx).String()
 		}
 		resp.RUnlock()
+		if common.IsTxBroadcastMethod(method) && primaryEnvelopeErr {
+			return
+		}
 		if primaryFinality == common.DataFinalityStateUnknown {
 			if pf := resp.Finality(ctx); pf != common.DataFinalityStateUnknown {
 				primaryFinality = pf
