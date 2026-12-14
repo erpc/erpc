@@ -1793,7 +1793,7 @@ func (e *EvmStatePoller) BindIntake(intake PollIntake) {
 	a.mu.Unlock()
 	if late {
 		e.observe(src, sh, nil, HeaderPolled, f.sent, f.recv)
-	} else if e.sharedHead != nil {
+	} else if e.sharedHead != nil && !e.headMeshCfg.IsObserveOnly() {
 		e.headMeshMu.RLock()
 		msh, msent, mrecv := e.sharedHeadHeader, e.sharedHeadAt, e.sharedHeadRecvAt
 		e.headMeshMu.RUnlock()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -588,4 +589,51 @@ func TestDirectTransport_GlobalGetReservesAttemptForRemoteWriteOwner(t *testing.
 	require.True(t, found)
 	require.Equal(t, "pod-3", peerID)
 	require.Equal(t, []byte("remote-value"), val)
+}
+
+func TestDirectTransport_StaggeredStartupHandshakeRetryAndPeersCallback(t *testing.T) {
+	ctx := context.Background()
+
+	// Pick an unused local TCP port for pod-b, then close the reservation listener
+	// so pod-b is offline when pod-a starts.
+	resLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addrB := resLn.Addr().String()
+	require.NoError(t, resLn.Close())
+
+	// Start pod-a with static discovery naming pod-b BEFORE pod-b is listening (never call Update again!).
+	var peerChanges atomic.Int32
+	nA, err := New(Options{
+		Self:       discovery.Peer{ID: "stagger-a", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: addrB}}),
+	})
+	require.NoError(t, err)
+	nA.SetOnPeersChanged(func() { peerChanges.Add(1) })
+	require.NoError(t, nA.Start(ctx))
+	defer nA.Close()
+
+	// Pod-a's initial /mesh/v1/info probe fails because pod-b is still offline.
+	time.Sleep(80 * time.Millisecond)
+	require.Empty(t, nA.Peers(transport.ScopeRegion))
+
+	// Now bring pod-b online on addrB without calling Update on pod-a's static discoverer.
+	nB, err := New(Options{
+		Self:       discovery.Peer{ID: "stagger-b", Region: "us-east-1"},
+		Listen:     addrB,
+		Discoverer: discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: nA.Self().Addr}}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, nB.Start(ctx))
+	defer nB.Close()
+
+	// Pod-a's bounded-backoff handshake retry must automatically discover & admit stagger-b
+	// and fire OnPeersChanged so both pods converge on identical membership.
+	require.Eventually(t, func() bool {
+		psA := nA.Peers(transport.ScopeRegion)
+		psB := nB.Peers(transport.ScopeRegion)
+		return len(psA) == 1 && psA[0].ID == "stagger-b" &&
+			len(psB) == 1 && psB[0].ID == "stagger-a"
+	}, 2*time.Second, 20*time.Millisecond)
+	require.GreaterOrEqual(t, peerChanges.Load(), int32(1))
 }
