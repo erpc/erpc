@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -270,13 +271,14 @@ func TestNetwork_SimulateV1_EmptyInputIsNotRetried(t *testing.T) {
 }
 
 // eth_simulateV1 obeys the same per-upstream and network gas caps as eth_call:
-// upstreams whose measured cap is below blockOverrides.gasLimit or any call's
-// gas go last (and stay out of hedge races), gas values above the network cap
-// are lowered while values within the cap stay intact, and a node's -38026
-// ClientLimitExceededError fails over to another upstream without retrying the
-// refusing upstream again.
+// upstreams whose measured cap is below the aggregate explicit call gas or
+// blockOverrides.gasLimit go last (and stay out of hedge races), call gas
+// above the network cap is lowered while blockOverrides.gasLimit is preserved
+// verbatim, automatic cap computation ignores upstreams that do not serve
+// eth_simulateV1, and a node's -38026 ClientLimitExceededError fails over to
+// another upstream without retrying the refusing upstream again.
 func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
-	t.Run("RoutesByCapLowersOversizedFieldsAndKeepsShortUpstreamOutOfHedge", func(t *testing.T) {
+	t.Run("RoutesByCapLowersCallGasPreservesBlockGasLimitAndHandlesMultiCallBatch", func(t *testing.T) {
 		util.ResetGock()
 		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
@@ -331,43 +333,114 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 				// the 50M upstream out of the race.
 				reply.Delay(150 * time.Millisecond)
 			}
-			reply.JSON(map[string]interface{}{
-				"jsonrpc": "2.0",
-				"id":      1,
-				"result":  []map[string]interface{}{{"hash": "0x" + id}},
+			// Echo the simulated block header gasLimit from the request when present.
+			reply.Map(func(res *http.Response) *http.Response {
+				gasLimit := "0x1c9c380"
+				if sent, ok := lastBody[id].Load().(string); ok && strings.Contains(sent, `"gasLimit":"0x3b9aca00"`) {
+					gasLimit = "0x3b9aca00"
+				}
+				payload := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":[{"hash":"0x%s","gasLimit":"%s"}]}`, id, gasLimit)
+				res.Header.Set("Content-Type", "application/json")
+				res.Body = io.NopCloser(strings.NewReader(payload))
+				return res
 			})
 		}
 
-		// blockOverrides.gasLimit = 1B (> 600M network cap) is lowered to 600M;
-		// calls[0].gas = 500M (<= 600M) stays 500M; calls[1].gas = 800M (> 600M)
-		// is lowered to 600M; second block's 30M gasLimit stays 30M.
+		// blockOverrides.gasLimit = 1B (> 600M network cap) is preserved verbatim
+		// so the simulated header and GASLIMIT opcode stay unchanged; calls[0].gas
+		// = 500M (<= 600M) stays 500M; calls[1].gas = 800M (> 600M) is lowered
+		// to 600M; second block's 30M gasLimit and 20M call gas stay intact.
 		reqBody := `{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"blockOverrides":{"gasLimit":"0x3b9aca00"},"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1dcd6500"},{"to":"0x0000000000000000000000000000000000000002","gas":"0x2faf0800"}]},{"blockOverrides":{"gasLimit":"0x1c9c380"},"calls":[{"to":"0x0000000000000000000000000000000000000003","gas":"0x1312d00"}]}]},"latest"]}`
 		resp, err := network.Forward(ctx, common.NewNormalizedRequest([]byte(reqBody)))
 		require.NoError(t, err)
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Contains(t, string(jrr.GetResultBytes()), `"0x`+high+`"`)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"gasLimit":"0x3b9aca00"`, "simulated header gasLimit stays 1B")
 		assert.Equal(t, int32(1), calls[high].Load(), "600M upstream answers the simulation")
-		assert.Equal(t, int32(0), calls[low].Load(), "50M upstream must not run or hedge a 600M simulation")
+		assert.Equal(t, int32(0), calls[low].Load(), "50M upstream must not run or hedge a high-gas simulation")
 
 		sent, _ := lastBody[high].Load().(string)
-		assert.NotContains(t, sent, `"0x3b9aca00"`, "1B blockOverrides.gasLimit lowered to 600M")
+		assert.Contains(t, sent, `"gasLimit":"0x3b9aca00"`, "1B blockOverrides.gasLimit preserved verbatim")
 		assert.NotContains(t, sent, `"0x2faf0800"`, "800M call gas lowered to 600M")
-		assert.Contains(t, sent, `"gasLimit":"0x23c34600"`, "lowered blockOverrides.gasLimit is 600M")
 		assert.Contains(t, sent, `"gas":"0x23c34600"`, "lowered call gas is 600M")
 		assert.Contains(t, sent, `"gas":"0x1dcd6500"`, "500M call gas within cap is preserved")
-		assert.Contains(t, sent, `"gasLimit":"0x1c9c380"`, "30M blockOverrides.gasLimit within cap is preserved")
+		assert.Contains(t, sent, `"gasLimit":"0x1c9c380"`, "30M blockOverrides.gasLimit preserved")
 		assert.Contains(t, sent, `"gas":"0x1312d00"`, "20M call gas within cap is preserved")
+
+		// Multi-call batch: two 30M calls each fit 50M individually, but their
+		// 60M aggregate crosses the 50M upstream's shared gas pool, so the 600M
+		// upstream must handle it and keep the 50M upstream out of the hedge.
+		batchReq := `{"jsonrpc":"2.0","id":2,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1c9c380"},{"to":"0x0000000000000000000000000000000000000002","gas":"0x1c9c380"}]}]},"latest"]}`
+		resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(batchReq)))
+		require.NoError(t, err)
+		jrr, err = resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0x`+high+`"`)
+		assert.Equal(t, int32(2), calls[high].Load(), "600M upstream runs the 30M+30M batch")
+		assert.Equal(t, int32(0), calls[low].Load(), "50M upstream must not run or hedge a 60M batch")
 
 		// A small 30M simulation fits both upstreams, so the policy's first
 		// upstream (low) serves it.
-		smallReq := `{"jsonrpc":"2.0","id":2,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1c9c380"}]}]},"latest"]}`
+		smallReq := `{"jsonrpc":"2.0","id":3,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1c9c380"}]}]},"latest"]}`
 		resp, err = network.Forward(ctx, common.NewNormalizedRequest([]byte(smallReq)))
 		require.NoError(t, err)
 		jrr, err = resp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Contains(t, string(jrr.GetResultBytes()), `"0x`+low+`"`)
 		assert.Equal(t, int32(1), calls[low].Load())
+	})
+
+	t.Run("MethodFilteredCallOnlyUpstreamDoesNotLowerSimulateV1Cap", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// rpc3 serves eth_call only (50M cap) and ignores eth_simulateV1.
+		// rpc4 serves eth_simulateV1 (100M cap). With default quorum 2, rpc3
+		// must not participate in eth_simulateV1's cap ballot and lower an 80M
+		// simulation to 50M.
+		network := setupSendRawTxNetwork(t, ctx, []*common.UpstreamConfig{
+			{
+				Type:          common.UpstreamTypeEvm,
+				Id:            "rpc3",
+				Endpoint:      "http://rpc3.localhost",
+				IgnoreMethods: []string{"eth_simulateV1"},
+				Evm:           &common.EvmUpstreamConfig{ChainId: 123, CallGasCap: 50_000_000},
+			},
+			{
+				Type:     common.UpstreamTypeEvm,
+				Id:       "rpc4",
+				Endpoint: "http://rpc4.localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123, CallGasCap: 100_000_000},
+			},
+		}, &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 123},
+		})
+
+		var sentBody atomic.Value
+		gock.New("http://rpc4.localhost").Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				if r.URL.Host != "rpc4.localhost" || !strings.Contains(body, `"eth_simulateV1"`) {
+					return false
+				}
+				sentBody.Store(body)
+				return true
+			}).
+			Reply(200).JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []map[string]interface{}{{"hash": "0xrpc4"}}})
+
+		// 80M = 0x4c4b400: fits rpc4's 100M cap and must not be lowered to 50M.
+		simReq := `{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x4c4b400"}]}]},"latest"]}`
+		resp, err := network.Forward(ctx, common.NewNormalizedRequest([]byte(simReq)))
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0xrpc4"`)
+		assert.Contains(t, sentBody.Load(), `"gas":"0x4c4b400"`, "80M simulation must not be lowered by call-only 50M upstream")
 	})
 
 	t.Run("ClientAdjustableLimitFailsOverOncePerUpstreamAndPreservesCode", func(t *testing.T) {

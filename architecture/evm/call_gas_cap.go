@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -136,10 +137,12 @@ func (e *EvmStatePoller) callGasLeft(ctx context.Context, gas int64) (int64, err
 	return left, nil
 }
 
-// CallGas is the largest gas limit named by an eth_call or eth_simulateV1
-// request; 0 when the method is another or names none. For eth_call it reads
-// params[0].gas; for eth_simulateV1 it reads every blockStateCalls[].calls[].gas
-// and blockStateCalls[].blockOverrides.gasLimit.
+// CallGas is the gas demand named by an eth_call or eth_simulateV1 request;
+// 0 when the method is another or names none. For eth_call it reads
+// params[0].gas. For eth_simulateV1 it returns the larger of the saturating
+// sum of explicit blockStateCalls[].calls[].gas (a conservative routing hint
+// for simulators that share one gas pool across calls) and the largest
+// blockStateCalls[].blockOverrides.gasLimit.
 func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	method, _ := req.Method()
 	if method != "eth_call" && method != "eth_simulateV1" {
@@ -165,35 +168,42 @@ func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	if !ok {
 		return 0
 	}
-	var maxGas uint64
+	var sumCallGas, maxBlockGas uint64
 	for _, b := range blocks {
 		bm, ok := b.(map[string]interface{})
 		if !ok {
 			continue
 		}
 		if bo, ok := bm["blockOverrides"].(map[string]interface{}); ok {
-			if g := mapHexGas(bo, "gasLimit"); g > maxGas {
-				maxGas = g
+			if g := mapHexGas(bo, "gasLimit"); g > maxBlockGas {
+				maxBlockGas = g
 			}
 		}
 		if calls, ok := bm["calls"].([]interface{}); ok {
 			for _, c := range calls {
 				if cm, ok := c.(map[string]interface{}); ok {
-					if g := mapHexGas(cm, "gas"); g > maxGas {
-						maxGas = g
+					g := mapHexGas(cm, "gas")
+					if sumCallGas > math.MaxUint64-g {
+						sumCallGas = math.MaxUint64
+					} else {
+						sumCallGas += g
 					}
 				}
 			}
 		}
 	}
-	return maxGas
+	if maxBlockGas > sumCallGas {
+		return maxBlockGas
+	}
+	return sumCallGas
 }
 
-// CapCallGas lowers any gas limit in jrq above cap to cap: params[0].gas for
-// eth_call, and every blockStateCalls[].blockOverrides.gasLimit and
-// blockStateCalls[].calls[].gas for eth_simulateV1. It clones only the
-// containers along each modified path (replaceParamAtPath): the client's
-// parsed params may be shared.
+// CapCallGas lowers any call gas limit in jrq above cap to cap: params[0].gas
+// for eth_call, and each blockStateCalls[].calls[].gas for eth_simulateV1.
+// blockOverrides.gasLimit is preserved verbatim because it sets the simulated
+// block header and GASLIMIT opcode rather than an individual call budget. Each
+// modified slice or map is cloned at most once so shared caller params are
+// never mutated in place.
 func CapCallGas(jrq *common.JsonRpcRequest, cap uint64) {
 	if jrq == nil || cap == 0 {
 		return
@@ -208,14 +218,12 @@ func CapCallGas(jrq *common.JsonRpcRequest, cap uint64) {
 		return
 	}
 	hexCap := fmt.Sprintf("0x%x", cap)
-	params := jrq.Params
-	changed := false
 	switch jrq.Method {
 	case "eth_call":
 		if mapHexGas(first, "gas") > cap {
-			if np, ok := replaceParamAtPath(params, []interface{}{0, "gas"}, hexCap); ok {
-				params = np
-				changed = true
+			if np, ok := replaceParamAtPath(jrq.Params, []interface{}{0, "gas"}, hexCap); ok {
+				jrq.Params = np
+				jrq.InvalidateCacheHash()
 			}
 		}
 	case "eth_simulateV1":
@@ -223,33 +231,53 @@ func CapCallGas(jrq *common.JsonRpcRequest, cap uint64) {
 		if !ok {
 			return
 		}
+		var newBlocks []interface{}
 		for i, b := range blocks {
 			bm, ok := b.(map[string]interface{})
 			if !ok {
 				continue
 			}
-			if bo, ok := bm["blockOverrides"].(map[string]interface{}); ok && mapHexGas(bo, "gasLimit") > cap {
-				if np, ok := replaceParamAtPath(params, []interface{}{0, "blockStateCalls", i, "blockOverrides", "gasLimit"}, hexCap); ok {
-					params = np
-					changed = true
-				}
+			calls, ok := bm["calls"].([]interface{})
+			if !ok {
+				continue
 			}
-			if calls, ok := bm["calls"].([]interface{}); ok {
-				for j, c := range calls {
-					if cm, ok := c.(map[string]interface{}); ok && mapHexGas(cm, "gas") > cap {
-						if np, ok := replaceParamAtPath(params, []interface{}{0, "blockStateCalls", i, "calls", j, "gas"}, hexCap); ok {
-							params = np
-							changed = true
-						}
-					}
+			var newCalls []interface{}
+			for j, c := range calls {
+				cm, ok := c.(map[string]interface{})
+				if !ok || mapHexGas(cm, "gas") <= cap {
+					continue
 				}
+				if newCalls == nil {
+					newCalls = make([]interface{}, len(calls))
+					copy(newCalls, calls)
+				}
+				newCalls[j] = cloneMapWith(cm, "gas", hexCap)
+			}
+			if newCalls != nil {
+				if newBlocks == nil {
+					newBlocks = make([]interface{}, len(blocks))
+					copy(newBlocks, blocks)
+				}
+				newBlocks[i] = cloneMapWith(bm, "calls", newCalls)
 			}
 		}
+		if newBlocks != nil {
+			newParams := make([]interface{}, len(jrq.Params))
+			copy(newParams, jrq.Params)
+			newParams[0] = cloneMapWith(first, "blockStateCalls", newBlocks)
+			jrq.Params = newParams
+			jrq.InvalidateCacheHash()
+		}
 	}
-	if changed {
-		jrq.Params = params
-		jrq.InvalidateCacheHash()
+}
+
+func cloneMapWith(m map[string]interface{}, key string, val interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		out[k] = v
 	}
+	out[key] = val
+	return out
 }
 
 func mapHexGas(m map[string]interface{}, key string) uint64 {

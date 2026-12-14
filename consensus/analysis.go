@@ -525,8 +525,12 @@ func (a *consensusAnalysis) getLeaderFirstErrorIncludingInfra() error {
 // --- Helper and Utility Functions ---
 
 // isConsensusValidError checks if an error can be part of consensus (e.g., EVM revert).
+// Network-retryable execution refusals (such as per-node gas caps or -38026
+// ClientLimitExceededError) reflect local node configuration rather than chain
+// state and must not count as a consensus vote.
 func isConsensusValidError(err error) bool {
-	return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException)
+	return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) &&
+		!common.IsRetryableTowardNetwork(err)
 }
 
 // isAgreedUponError checks for errors that are not execution-related but can be agreed upon (e.g., invalid params).

@@ -10,31 +10,32 @@ import (
 	"github.com/erpc/erpc/telemetry"
 )
 
-// lowerCallGas lowers any gas limit an eth_call or eth_simulateV1 names above
-// the network's cap (callGasCap), as a node lowers it to its own cap. It runs
-// before the multiplexer and the cache, so both key the lowered call.
+// lowerCallGas lowers any call gas limit an eth_call or eth_simulateV1 names
+// above the network's cap (callGasCap), as a node lowers it to its own cap. It
+// runs before the multiplexer and the cache, so both key the lowered call.
 func (n *Network) lowerCallGas(ctx context.Context, req *common.NormalizedRequest) {
 	gas := evm.CallGas(ctx, req)
 	if gas == 0 {
 		return
 	}
-	if c := n.callGasCap(ctx); c > 0 && gas > c {
+	method, _ := req.Method()
+	if c := n.callGasCap(ctx, method); c > 0 && gas > c {
 		if jrq, err := req.JsonRpcRequest(ctx); err == nil {
 			evm.CapCallGas(jrq, c)
 		}
 	}
 }
 
-// callGasCap is the most gas one eth_call may use on the network:
+// callGasCap is the most gas one call of method may use on the network:
 // evm.callGasCap when set, else the highest cap that evm.callGasCapQuorum
-// of the upstreams serving eth_call give (upstreamCallGasCap), among those
+// of the upstreams serving method give (upstreamCallGasCap), among those
 // the request's use-upstream selector matches; 0 while none is known or any
 // is still measuring, as the caps known then are a part of the ballot and
 // may name a cap below the network's. The largest cap alone would be a
 // promise one node keeps, broken whenever it is down; the lowest would let
-// one small node refuse every big call. The cap of a request with no
+// one small node refuse every big call. The cap of an eth_call with no
 // selector is the network's gauge.
-func (n *Network) callGasCap(ctx context.Context) uint64 {
+func (n *Network) callGasCap(ctx context.Context, method string) uint64 {
 	var c uint64
 	sel := ""
 	if n.cfg.Evm != nil && n.cfg.Evm.CallGasCap > 0 {
@@ -50,10 +51,10 @@ func (n *Network) callGasCap(ctx context.Context) uint64 {
 					continue
 				}
 			}
-			if !servesMethod(u, "eth_call") {
+			if !servesMethod(u, method) {
 				continue
 			}
-			// Every upstream is read, so one call starts every probe.
+			// Every eligible upstream is read, so one call starts every probe.
 			uc, m := upstreamCallGasCap(u)
 			measuring = measuring || m
 			if uc > 0 {
@@ -69,7 +70,7 @@ func (n *Network) callGasCap(ctx context.Context) uint64 {
 			c = caps[len(caps)-q.Of(len(caps))]
 		}
 	}
-	if sel == "" && n.callGasCapShown.Swap(c) != c {
+	if sel == "" && method == "eth_call" && n.callGasCapShown.Swap(c) != c {
 		if c == 0 {
 			telemetry.MetricNetworkCallGasCap.DeleteLabelValues(n.projectId, n.Label())
 		} else {

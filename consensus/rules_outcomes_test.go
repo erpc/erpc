@@ -553,6 +553,24 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			wantCode: common.ErrCodeEndpointExecutionException,
 		},
 		{
+			name: "network-retryable provider limit (-38026) does not count as a consensus vote",
+			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, lowParticipantsBehavior: lowAcceptMost},
+			results: func(t *testing.T) []*execResult {
+				limitErr := func() error {
+					err := common.NewErrEndpointExecutionException(
+						common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
+					)
+					return err.(common.RetryableError).WithRetryableTowardNetwork(true)
+				}
+				return []*execResult{
+					errorFrom(a, limitErr(), 0),
+					errorFrom(b, limitErr(), 1),
+					resultFrom(t, c, "0xa", 2),
+				}
+			},
+			wantValue: `"0xa"`,
+		},
+		{
 			name: "split below threshold without dispute preference disputes",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2},
 			results: func(t *testing.T) []*execResult {
