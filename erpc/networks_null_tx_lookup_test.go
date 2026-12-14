@@ -134,6 +134,80 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 	}
 }
 
+func TestNullTxLookup_MinConfirmationsCancelsSlowTail(t *testing.T) {
+	const (
+		bt         = 400 * time.Millisecond
+		hedgeDelay = time.Second
+		fast       = 15 * time.Millisecond
+		slow       = 400 * time.Millisecond
+	)
+	vendors := map[string]chainsim.Faults{
+		"http-a": {SlowTxReceipts: fast},
+		"http-b": {SlowTxReceipts: fast},
+		"http-c": {SlowTxReceipts: slow},
+		"http-d": {SlowTxReceipts: slow},
+	}
+	unknown := "0x" + fmt.Sprintf("%064x", 0xbeef)
+	quorum := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+		Checks: map[string]*common.IntegrityCheckConfig{
+			integrity.NullTxLookup: {
+				Params: map[string]string{"minConfirmations": "2"},
+			},
+		},
+	}}
+
+	node := newNullNode(t, bt, hedgeDelay, quorum, vendors)
+	vendor := func(id string) *chainsim.Vendor {
+		return node.vendors[slices.IndexFunc(node.vendors, func(v *chainsim.Vendor) bool { return v.ID == id })]
+	}
+
+	t.Run("returns null once minConfirmations upstreams confirm without waiting for slow peers or hedge", func(t *testing.T) {
+		// Run once to let fast upstreams win score ordering, then measure deterministically
+		// across 3 consecutive lookups: once fast peers rank ahead of slow peers, every null
+		// settles on the 2-upstream fast quorum in ~2*fast (< slow), cancelling slow peers.
+		_, _ = node.lookup("eth_getTransactionReceipt", unknown)
+		var fastest time.Duration
+		for i := range 3 {
+			res, took := node.lookup("eth_getTransactionReceipt", unknown)
+			assert.Equal(t, "null", string(res))
+			if i == 0 || took < fastest {
+				fastest = took
+			}
+		}
+		assert.Less(t, fastest, slow, "settled on the fast quorum without waiting for slow peers or hedge")
+	})
+
+	t.Run("transient errors do not count toward minConfirmations so recovery hedge still finds receipt", func(t *testing.T) {
+		var b *chainsim.Block
+		for n := node.chain.Tip().Number - 10; ; n-- {
+			if c := node.chain.CanonAt(n); c != nil && c.TxCount() > 0 {
+				b = c
+				break
+			}
+		}
+		holder := vendor("http-d")
+		// Only http-a answers a clean null (pruned); http-b, http-c, and holder fail transiently,
+		// so minConfirmations=2 is not met and the recovery hedge stays armed until holder heals.
+		vendor("http-a").Update(func(f *chainsim.Faults) { f.Pruned = 5 })
+		vendor("http-b").Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true })
+		vendor("http-c").Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true })
+		holder.Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true; f.SlowTxReceipts = fast })
+		t.Cleanup(func() {
+			for _, v := range node.vendors {
+				v.Update(func(f *chainsim.Faults) { f.Pruned, f.TxReceiptsDown = 0, false })
+			}
+		})
+		heal := time.AfterFunc(hedgeDelay/2, func() {
+			holder.Update(func(f *chainsim.Faults) { f.TxReceiptsDown = false })
+		})
+		defer heal.Stop()
+
+		res, took := node.lookup("eth_getTransactionReceipt", b.TxHash(0).Hex())
+		assert.Contains(t, string(res), b.TxHash(0).Hex(), "result: %s", res)
+		assert.GreaterOrEqual(t, took, hedgeDelay, "hedge recovered when transient errors blocked quorum")
+	})
+}
+
 // nullNode is one eRPC instance on a running simulated chain whose HTTP
 // vendors have the given faults, the given integrity, a hedge of delay and
 // the default empty retry on transaction lookups, and retry-empty on for

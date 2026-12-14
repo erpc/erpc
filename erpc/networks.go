@@ -1924,9 +1924,14 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 // sum of their round trips, the slowest's in full. It returns the first
 // non-empty answer and cancels the other asks; nil when none found the
 // transaction.
-func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error)) *common.NormalizedResponse {
+func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error), minConfirmations int) *common.NormalizedResponse {
 	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
 	defer span.End()
+	// The caller already received one clean null from the first upstream.
+	if minConfirmations == 1 {
+		span.SetAttributes(attribute.Int("asked", 0), attribute.String("outcome", "null_quorum"))
+		return nil
+	}
 	var ups []common.Upstream
 	for {
 		u, err := next()
@@ -1960,11 +1965,19 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 			answers <- answer{r, err}
 		}()
 	}
+	confirmed := 1
 	for range ups {
 		a := <-answers
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
 			span.SetAttributes(attribute.String("outcome", "found"))
 			return a.r
+		}
+		if a.err == nil && a.r != nil {
+			confirmed++
+			if minConfirmations > 0 && confirmed >= minConfirmations {
+				span.SetAttributes(attribute.String("outcome", "null_quorum"))
+				return nil
+			}
 		}
 	}
 	span.SetAttributes(attribute.String("outcome", "null"))
@@ -3898,7 +3911,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
-						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
+						minConf := evm.NullTxLookupMinConfirmations(n, effectiveReq)
+						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send, minConf)
 						if found == nil {
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits

@@ -2090,6 +2090,34 @@ func (r *NormalizedRequest) EveryUpstreamAnsweredEmpty() bool {
 	return selectable > 0
 }
 
+// EmptyConfirmations counts how many selectable upstreams cleanly confirmed
+// an empty result (ErrCodeEndpointMissingData) alongside the total selectable
+// upstream count. Transient errors (timeouts, 429, 5xx) and in-flight attempts
+// are not counted as confirmations.
+func (r *NormalizedRequest) EmptyConfirmations() (confirmed int, selectable int) {
+	if r == nil {
+		return 0, 0
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+
+	for _, upstream := range r.upstreamList {
+		if !r.matchesUseUpstreamLocked(upstream) {
+			continue
+		}
+		selectable++
+		stored, ok := r.ErrorsByUpstream.Load(upstream)
+		if !ok {
+			continue
+		}
+		err, _ := stored.(error)
+		if err != nil && HasErrorCode(err, ErrCodeEndpointMissingData) {
+			confirmed++
+		}
+	}
+	return confirmed, selectable
+}
+
 func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream Upstream, resp *NormalizedResponse, err error) {
 	r.upstreamMutex.Lock()
 	defer r.upstreamMutex.Unlock()
