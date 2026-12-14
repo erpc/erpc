@@ -23,8 +23,11 @@ func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHu
 	n.peerMesh = m
 	n.meshCfg = cfg
 	n.receiptHub = receiptHub
-	if n.chainTracker != nil && receiptHub != nil {
-		receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
+	if n.chainTracker != nil {
+		n.chainTracker.SetServeHeldAnswers(n.servesTrackerHeldAnswers())
+		if receiptHub != nil {
+			receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
+		}
 	}
 }
 
