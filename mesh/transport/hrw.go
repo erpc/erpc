@@ -41,7 +41,7 @@ func FilterPeersByScope(self discovery.Peer, peers []discovery.Peer, scope Scope
 		if isSelfPeer(self, p) {
 			continue
 		}
-		if scope == ScopeRegion && self.Region != "" && p.Region != "" && p.Region != self.Region {
+		if scope == ScopeRegion && strings.TrimSpace(self.Region) != strings.TrimSpace(p.Region) {
 			continue
 		}
 		add(p)
@@ -61,7 +61,7 @@ func isSelfPeer(self, candidate discovery.Peer) bool {
 
 // LocalityRank returns 0 for same-zone, 1 for same-region, 2 for cross-region.
 func LocalityRank(self, peer discovery.Peer) int {
-	if self.Region != "" && peer.Region != "" && self.Region != peer.Region {
+	if strings.TrimSpace(self.Region) != strings.TrimSpace(peer.Region) {
 		return 2
 	}
 	if self.Zone != "" && peer.Zone != "" && self.Zone == peer.Zone {

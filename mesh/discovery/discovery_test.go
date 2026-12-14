@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,6 +47,39 @@ func TestStaticDiscoverer(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected updated snapshot")
 	}
+
+	// Concurrent Update + Subscribe must never deadlock on the 1-slot initial snapshot channel.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if i%2 == 0 {
+					d.Update([]Peer{{ID: "pod-a", Addr: "10.0.0.1:4090"}})
+				} else {
+					d.Update([]Peer{{ID: "pod-b", Addr: "10.0.0.2:4090"}})
+				}
+			}
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		subCh, unsubFn := d.Subscribe()
+		select {
+		case <-subCh:
+		case <-time.After(time.Second):
+			close(stop)
+			wg.Wait()
+			t.Fatal("Subscribe did not seed snapshot")
+		}
+		unsubFn()
+	}
+	close(stop)
+	wg.Wait()
 }
 
 type fakeDNSResolver struct {
@@ -212,4 +246,58 @@ func TestKubernetesDiscoverer_TokenRotation(t *testing.T) {
 		v, _ := lastAuth.Load().(string)
 		return v == "Bearer token-v2"
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestKubernetesDiscoverer_SkipsSliceWhenNamedPortMissing(t *testing.T) {
+	readyTrue := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		resp := k8sEndpointSliceList{
+			Items: []k8sEndpointSlice{{
+				// Slice advertises ONLY an unrelated "http" listener, NOT "mesh".
+				Ports: []k8sEndpointPort{{Name: "http", Port: 4000}},
+				Endpoints: []k8sEndpoint{{
+					Addresses:  []string{"10.2.0.10"},
+					Conditions: &k8sEndpointConditions{Ready: &readyTrue},
+					TargetRef:  &k8sEndpointTargetRef{Name: "erpc-0"},
+				}},
+			}},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	// With PortName="mesh" and no explicit numeric fallback (Port=0), the slice
+	// MUST be skipped rather than probing unrelated port 4000 with mesh credentials.
+	kSkip, err := NewKubernetesDiscoverer(KubernetesOptions{
+		APIServer:       srv.URL,
+		Namespace:       "erpc-ns",
+		Service:         "erpc-headless",
+		PortName:        "mesh",
+		Token:           "secret-token",
+		HTTPClient:      srv.Client(),
+		RefreshInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	require.NoError(t, kSkip.Start(context.Background()))
+	defer kSkip.Close()
+	require.Empty(t, kSkip.Peers(), "missing named mesh port without numeric fallback must skip slice")
+
+	// When an explicit numeric fallback Port=4090 is configured, it is still honored.
+	kFallback, err := NewKubernetesDiscoverer(KubernetesOptions{
+		APIServer:       srv.URL,
+		Namespace:       "erpc-ns",
+		Service:         "erpc-headless",
+		PortName:        "mesh",
+		Port:            4090,
+		Token:           "secret-token",
+		HTTPClient:      srv.Client(),
+		RefreshInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	require.NoError(t, kFallback.Start(context.Background()))
+	defer kFallback.Close()
+	peers := kFallback.Peers()
+	require.Len(t, peers, 1)
+	require.Equal(t, "10.2.0.10:4090", peers[0].Addr)
 }

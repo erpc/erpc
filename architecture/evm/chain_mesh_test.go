@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,14 +491,13 @@ func (b *orderedRedisBackend) Set(_ context.Context, part, key string, val []byt
 }
 func (b *orderedRedisBackend) PublishRaw(_ context.Context, ch string, payload []byte) error {
 	b.mu.Lock()
-	subs := append([]chan []byte(nil), b.subs[ch]...)
-	b.mu.Unlock()
-	for _, sub := range subs {
+	for _, sub := range b.subs[ch] {
 		select {
 		case sub <- append([]byte(nil), payload...):
 		default:
 		}
 	}
+	b.mu.Unlock()
 	return nil
 }
 func (b *orderedRedisBackend) SubscribeRaw(_ context.Context, ch string) (<-chan []byte, func(), error) {
@@ -506,7 +506,20 @@ func (b *orderedRedisBackend) SubscribeRaw(_ context.Context, ch string) (<-chan
 	b.subs[ch] = append(b.subs[ch], c)
 	b.mu.Unlock()
 	var once sync.Once
-	return c, func() { once.Do(func() { close(c) }) }, nil
+	return c, func() {
+		once.Do(func() {
+			b.mu.Lock()
+			list := b.subs[ch]
+			for i, sub := range list {
+				if sub == c {
+					b.subs[ch] = append(list[:i], list[i+1:]...)
+					break
+				}
+			}
+			close(c)
+			b.mu.Unlock()
+		})
+	}, nil
 }
 func (b *orderedRedisBackend) TryAcquireHeadLease(_ context.Context, _, _ string, _ time.Duration) (bool, error) {
 	return true, nil
@@ -563,4 +576,218 @@ func TestReceiptMeshHub_RedisNotifyPublishesAvailOnlyAfterStorePut(t *testing.T)
 	r, _, hit := hubWaiter.PullReceipts(ctx, "main", "evm:1", b100, tW.heldHeader(b100), tW.fetch.bloom, true)
 	require.True(t, hit, "waiter waking on Redis avail must find receipts already stored by Put")
 	require.NotNil(t, r)
+}
+
+type meshReceiptTestUpstream struct{ common.Upstream }
+
+func (meshReceiptTestUpstream) Id() string                           { return "vendor-a" }
+func (meshReceiptTestUpstream) ShouldHandleMethod(string) (bool, error) { return true, nil }
+
+// meshReceiptSweepNet serves eth_getBlockReceipts for registered block hashes
+// via SweepUpstreams so ChainTracker.runJob and checkTrust run end-to-end.
+type meshReceiptSweepNet struct {
+	logOnlyNetwork
+	proj     string
+	id       string
+	mu       sync.Mutex
+	receipts map[string]json.RawMessage // blockHash hex -> receipts JSON
+	delay    map[string]time.Duration
+	fetches  atomic.Int32
+}
+
+func (n *meshReceiptSweepNet) ProjectId() string { return n.proj }
+func (n *meshReceiptSweepNet) Id() string        { return n.id }
+func (n *meshReceiptSweepNet) Label() string     { return n.id }
+func (n *meshReceiptSweepNet) EvmAllUpstreams(context.Context) []common.Upstream {
+	return []common.Upstream{meshReceiptTestUpstream{}}
+}
+
+func (n *meshReceiptSweepNet) SweepUpstreams(ctx context.Context, req *common.NormalizedRequest, _ string, check func(*common.NormalizedResponse) error) (*common.NormalizedResponse, error) {
+	body := string(req.Body())
+	n.mu.Lock()
+	var matched json.RawMessage
+	var d time.Duration
+	for bh, raw := range n.receipts {
+		if strings.Contains(strings.ToLower(body), strings.ToLower(bh)) {
+			matched = raw
+			d = n.delay[bh]
+			break
+		}
+	}
+	n.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	n.fetches.Add(1)
+	if len(matched) == 0 {
+		return nil, fmt.Errorf("block receipts not registered in test net")
+	}
+	resp := common.NewNormalizedResponse().
+		WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), matched, nil)).
+		SetUpstream(meshReceiptTestUpstream{})
+	return resp, check(resp)
+}
+
+func TestChainTracker_HeldLogs_NonZeroBloomTriggersTrustCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	parent99 := gethcommon.HexToHash(testHash("ee", 99))
+	tx1 := gethcommon.HexToHash(testHash("81", 1))
+	addrInBlock := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	addrMissing := gethcommon.HexToAddress("0x000000000000000000000000000000000000dead")
+	topic0 := gethcommon.HexToHash(testHash("82", 7))
+
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addrInBlock, topic0, []byte{0x01}, true)
+	hdr101, h101, receipts101 := buildVerifiedBlockAndReceipts(t, 101, gethcommon.HexToHash(h100), tx1, addrInBlock, topic0, []byte{0x02}, true)
+	hdr102, h102, receipts102 := buildVerifiedBlockAndReceipts(t, 102, gethcommon.HexToHash(h101), tx1, addrInBlock, topic0, []byte{0x03}, true)
+
+	net := &meshReceiptSweepNet{
+		proj: "main",
+		id:   "evm:1",
+		receipts: map[string]json.RawMessage{
+			h100: receipts100,
+			h101: receipts101,
+			h102: receipts102,
+		},
+	}
+	trk := StartChainTrackers(ctx, net)
+	trk.Observe("u1", hdr100, true)
+	trk.Observe("u1", hdr101, true)
+	trk.Sync(ctx)
+
+	// Cold tracker (bloom not yet trusted): querying a filter that misses block 100's
+	// NONZERO bloom must return miss (safe) AND trigger t.wantTrust() -> checkTrust fetch!
+	fMissHash := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": strings.ToLower(addrMissing.Hex())}})
+	_, _, hitCold := trk.HeldLogs(ctx, fMissHash, false)
+	require.False(t, hitCold, "cold tracker without learned bloom trust must not skip nonzero bloom")
+	require.Eventually(t, func() bool {
+		return net.fetches.Load() > 0 && !trk.fetch.bloom.trustBusy.Load()
+	}, 2*time.Second, 15*time.Millisecond, "HeldLogs missing a nonzero bloom must schedule bloom trust check via t.provesNoLogs")
+
+	// Once bloom trust is earned, observe a fresh unheld nonzero-bloom block 102 and verify
+	// a filter missing its nonzero bloom answers [] ("bloom_empty") via the range path AND
+	// schedules a trust refresh when due.
+	trk.Observe("u1", hdr102, true)
+	trk.Sync(ctx)
+	var b102 [32]byte
+	require.True(t, decodeHex32(h102, &b102))
+	require.Nil(t, trk.heldReceiptsOf(b102))
+
+	trk.fetch.bloom.trusted.Store(true)
+	trk.fetch.bloom.trustAt.Store(0)
+	beforeFetches := net.fetches.Load()
+
+	fRangeMiss := logfilter.Parse([]any{map[string]any{
+		"fromBlock": "0x66",
+		"toBlock":   "0x66",
+		"address":   strings.ToLower(addrMissing.Hex()),
+	}})
+	raw, src, hitTrusted := trk.HeldLogs(ctx, fRangeMiss, false)
+	require.True(t, hitTrusted, "trusted nonzero bloom miss must answer [] without fetching block 102 receipts")
+	require.Equal(t, "bloom_empty", src)
+	require.Equal(t, "[]", string(raw))
+	require.Eventually(t, func() bool {
+		return net.fetches.Load() > beforeFetches
+	}, 2*time.Second, 15*time.Millisecond, "trusted nonzero bloom miss must refresh bloom trust when due")
+}
+
+func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 25 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 25 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("f1", 99))
+	tx1 := gethcommon.HexToHash(testHash("f2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("f3", 7))
+
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x11}, true)
+	hdr101, h101, receipts101 := buildVerifiedBlockAndReceipts(t, 101, gethcommon.HexToHash(h100), tx1, addr1, topic0, []byte{0x22}, true)
+
+	netA := &meshReceiptSweepNet{
+		proj:     "main",
+		id:       "evm:1",
+		receipts: map[string]json.RawMessage{h100: receipts100, h101: receipts101},
+		delay:    map[string]time.Duration{h100: 15 * time.Millisecond},
+	}
+	netB := &meshReceiptSweepNet{
+		proj:     "main",
+		id:       "evm:1",
+		receipts: map[string]json.RawMessage{h100: receipts100, h101: receipts101},
+		delay:    map[string]time.Duration{h100: 15 * time.Millisecond},
+	}
+
+	tA := StartChainTrackers(ctx, netA)
+	tB := StartChainTrackers(ctx, netB)
+	hubA := NewReceiptMeshHub(mA, transport.ScopeRegion, time.Minute)
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubA.RegisterTracker("main", "evm:1", tA)
+	hubB.RegisterTracker("main", "evm:1", tB)
+
+	for _, trk := range []*ChainTracker{tA, tB} {
+		trk.Observe("u1", hdr100, true)
+		trk.Observe("u1", hdr101, true)
+		trk.Sync(ctx)
+	}
+
+	// 1. Deduplication: both trackers start background receipt jobs for the SAME
+	// initially unheld block 100. The HRW owner fetches upstream once and notifies avail;
+	// the non-owner wakes, pulls verified receipts over HTTP/2, and makes 0 upstream calls.
+	var b100, b101 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+	require.True(t, decodeHex32(h101, &b101))
+
+	tA.mb.put(trackerMsg{kind: msgCall, fn: func() { tA.startJob(tA.heldHeader(b100), true) }})
+	tB.mb.put(trackerMsg{kind: msgCall, fn: func() { tB.startJob(tB.heldHeader(b100), true) }})
+
+	require.Eventually(t, func() bool {
+		return tA.heldReceiptsOf(b100) != nil && tB.heldReceiptsOf(b100) != nil
+	}, 2*time.Second, 15*time.Millisecond, "both trackers must end up holding block 100 receipts")
+	require.Equal(t, int32(1), netA.fetches.Load()+netB.fetches.Load(), "owner/waiter deduplication must issue exactly 1 upstream eth_getBlockReceipts call across both trackers")
+
+	// 2. Fallback when no avail hint arrives: run startJob ONLY on the non-owner for
+	// unheld block 101 (so the owner never fetches or sends an avail hint). The waiter
+	// must time out its stagger window and fall back to fetching upstream itself.
+	nonOwnerTracker := tA
+	nonOwnerNet := netA
+	if hubA.IsReceiptOwner(ctx, "main", "evm:1", b101) {
+		nonOwnerTracker = tB
+		nonOwnerNet = netB
+	}
+	require.False(t, nonOwnerTracker.receiptHub.Load().IsReceiptOwner(ctx, "main", "evm:1", b101))
+	beforeFallback := nonOwnerNet.fetches.Load()
+	nonOwnerTracker.mb.put(trackerMsg{kind: msgCall, fn: func() {
+		nonOwnerTracker.startJob(nonOwnerTracker.heldHeader(b101), true)
+	}})
+	require.Eventually(t, func() bool {
+		return nonOwnerTracker.heldReceiptsOf(b101) != nil
+	}, 2*time.Second, 15*time.Millisecond, "waiter must fall back to upstream fetch when no owner avail hint arrives")
+	require.Equal(t, beforeFallback+1, nonOwnerNet.fetches.Load(), "waiter fallback must fetch upstream once")
 }

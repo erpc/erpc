@@ -232,6 +232,7 @@ type verifiedPeerLogJSON struct {
 	Data             string   `json:"data"`
 	BlockHash        string   `json:"blockHash"`
 	BlockNumber      string   `json:"blockNumber"`
+	BlockTimestamp   string   `json:"blockTimestamp,omitempty"`
 	TransactionHash  string   `json:"transactionHash"`
 	TransactionIndex string   `json:"transactionIndex"`
 	LogIndex         string   `json:"logIndex"`
@@ -406,6 +407,7 @@ func verifyAndBuildPeerLogs(
 				Data:             dataHex,
 				BlockHash:        hdr.hashHex,
 				BlockNumber:      blockNumHex,
+				BlockTimestamp:   hdr.parsed.Timestamp,
 				TransactionHash:  txHashHex,
 				TransactionIndex: txIdxHex,
 				LogIndex:         hexutil.EncodeUint64(logIdx),

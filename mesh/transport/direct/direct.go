@@ -642,9 +642,11 @@ func (d *DirectTransport) doGet(ctx context.Context, peer discovery.Peer, namesp
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
+		d.revalidatePeer(peer.Addr, false)
 		return nil, false, err
 	}
 	defer resp.Body.Close()
+	d.checkPeerResponseHeaders(peer, resp)
 
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
@@ -691,9 +693,11 @@ func (d *DirectTransport) doPut(ctx context.Context, peer discovery.Peer, namesp
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
+		d.revalidatePeer(peer.Addr, false)
 		return err
 	}
 	defer resp.Body.Close()
+	d.checkPeerResponseHeaders(peer, resp)
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("peer %s kv put status %d", peer.ID, resp.StatusCode)
@@ -768,8 +772,10 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			cancel()
 			if err != nil {
 				d.breaker.RecordFailure(w.peer.ID, time.Now())
+				d.revalidatePeer(w.peer.Addr, false)
 				continue
 			}
+			d.checkPeerResponseHeaders(w.peer, resp)
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -807,7 +813,111 @@ func (d *DirectTransport) handleInfo(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(d.Self())
 }
 
+func (d *DirectTransport) writeSelfHeaders(w http.ResponseWriter) {
+	self := d.Self()
+	if self.ID != "" {
+		w.Header().Set("X-Mesh-Peer-Id", self.ID)
+	}
+	w.Header().Set("X-Mesh-Follower-Only", strconv.FormatBool(self.FollowerOnly))
+}
+
+func (d *DirectTransport) checkPeerResponseHeaders(peer discovery.Peer, resp *http.Response) {
+	if resp == nil {
+		return
+	}
+	gotID := resp.Header.Get("X-Mesh-Peer-Id")
+	gotFollowerStr := resp.Header.Get("X-Mesh-Follower-Only")
+	mismatch := gotID != "" && gotID != peer.ID
+	if !mismatch && gotFollowerStr != "" {
+		if gotFollower, err := strconv.ParseBool(gotFollowerStr); err == nil && gotFollower != peer.FollowerOnly {
+			mismatch = true
+		}
+	}
+	if mismatch {
+		d.revalidatePeer(peer.Addr, true)
+	}
+}
+
+func (d *DirectTransport) revalidatePeer(addr string, invalidateNow bool) {
+	if addr == "" || d.closed.Load() {
+		return
+	}
+	d.peersMu.Lock()
+	if !d.hasRawPeerLocked(addr) {
+		d.peersMu.Unlock()
+		return
+	}
+	var target discovery.Peer
+	for _, rp := range d.rawPeers {
+		if rp.Addr == addr {
+			target = rp
+			break
+		}
+	}
+	var staleWorker *peerPushWorker
+	changed := false
+	if invalidateNow {
+		delete(d.enriched, addr)
+		if w, ok := d.pushWrks[addr]; ok {
+			staleWorker = w
+			delete(d.pushWrks, addr)
+		}
+		nextPeers := d.rebuildPeersLocked(d.Self())
+		changed = !discovery.PeersEqual(d.peers, nextPeers)
+		d.peers = nextPeers
+	}
+	alreadyProbing := false
+	if _, inFlight := d.probing[addr]; inFlight {
+		alreadyProbing = true
+	} else {
+		d.probing[addr] = struct{}{}
+	}
+	d.peersMu.Unlock()
+
+	if staleWorker != nil {
+		staleWorker.cancel()
+	}
+	if changed {
+		d.notifyPeersChanged()
+	}
+	if alreadyProbing {
+		return
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.probePeerInfo(target)
+	}()
+}
+
+func (d *DirectTransport) rebuildPeersLocked(self discovery.Peer) []discovery.Peer {
+	merged := make([]discovery.Peer, 0, len(d.rawPeers))
+	for _, rp := range d.rawPeers {
+		if rp.Addr == "" || rp.Addr == self.Addr {
+			continue
+		}
+		enr, ok := d.enriched[rp.Addr]
+		if !ok {
+			continue
+		}
+		rp.ID = enr.ID
+		if enr.Region != "" {
+			rp.Region = enr.Region
+		}
+		if enr.Zone != "" {
+			rp.Zone = enr.Zone
+		}
+		rp.FollowerOnly = enr.FollowerOnly
+		if self.ID != "" && rp.ID == self.ID {
+			continue
+		}
+		merged = append(merged, rp)
+	}
+	return discovery.NormalizePeers(merged)
+}
+
 func (d *DirectTransport) handlePush(w http.ResponseWriter, r *http.Request) {
+	d.writeSelfHeaders(w)
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -882,6 +992,7 @@ func (d *DirectTransport) handlePush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *DirectTransport) handleKV(w http.ResponseWriter, r *http.Request) {
+	d.writeSelfHeaders(w)
 	ns := r.URL.Query().Get("ns")
 	key := r.URL.Query().Get("k")
 	if ns == "" || key == "" {
@@ -1102,33 +1213,19 @@ func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
 				return
 			}
 			d.enriched[p.Addr] = info
-			merged := make([]discovery.Peer, 0, len(d.rawPeers))
-			for _, rp := range d.rawPeers {
-				if rp.Addr == "" || rp.Addr == self.Addr {
-					continue
-				}
-				enr, ok := d.enriched[rp.Addr]
-				if !ok {
-					continue
-				}
-				rp.ID = enr.ID
-				if enr.Region != "" {
-					rp.Region = enr.Region
-				}
-				if enr.Zone != "" {
-					rp.Zone = enr.Zone
-				}
-				rp.FollowerOnly = enr.FollowerOnly
-				if self.ID != "" && rp.ID == self.ID {
-					continue
-				}
-				merged = append(merged, rp)
+			var replacedWorker *peerPushWorker
+			if w, ok := d.pushWrks[p.Addr]; ok && (w.peer.ID != info.ID || w.peer.FollowerOnly != info.FollowerOnly) {
+				replacedWorker = w
+				delete(d.pushWrks, p.Addr)
 			}
-			nextPeers := discovery.NormalizePeers(merged)
+			nextPeers := d.rebuildPeersLocked(self)
 			changed := !discovery.PeersEqual(d.peers, nextPeers)
 			d.peers = nextPeers
 			d.peersMu.Unlock()
 
+			if replacedWorker != nil {
+				replacedWorker.cancel()
+			}
 			if changed {
 				d.notifyPeersChanged()
 			}

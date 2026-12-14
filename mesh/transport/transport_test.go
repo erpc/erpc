@@ -60,6 +60,23 @@ func TestFilterPeersByScopeAndLocality(t *testing.T) {
 	require.Equal(t, "pod-c", glob[0].ID) // same zone first
 	require.Equal(t, "pod-b", glob[1].ID) // same region next
 	require.Equal(t, "pod-d", glob[2].ID) // cross-region last
+
+	// Unnamed region ("") is its own distinct region, NEVER a wildcard matching named regions.
+	unnamedSelf := discovery.Peer{ID: "pod-default-1", Addr: "10.0.2.1:4090", Region: "", Ready: true}
+	mixed := []discovery.Peer{
+		unnamedSelf,
+		{ID: "pod-default-2", Addr: "10.0.2.2:4090", Region: "", Ready: true},
+		{ID: "pod-use1", Addr: "10.0.0.1:4090", Region: "us-east-1", Ready: true},
+		{ID: "pod-euc1", Addr: "10.0.1.1:4090", Region: "eu-central-1", Ready: true},
+	}
+	unnamedReg := FilterPeersByScope(unnamedSelf, mixed, ScopeRegion, false)
+	require.Len(t, unnamedReg, 1, "unnamed region must only include other unnamed-region peers")
+	require.Equal(t, "pod-default-2", unnamedReg[0].ID)
+	require.Equal(t, 2, LocalityRank(unnamedSelf, mixed[2]), "unnamed vs named region must be cross-region")
+	require.Equal(t, 1, LocalityRank(unnamedSelf, mixed[1]), "two unnamed peers share the unnamed region")
+
+	namedReg := FilterPeersByScope(mixed[2], mixed, ScopeRegion, false)
+	require.Empty(t, namedReg, "named region must not include unnamed-region peers in ScopeRegion")
 }
 
 func TestPeerBreaker_OpenHalfOpenClose(t *testing.T) {

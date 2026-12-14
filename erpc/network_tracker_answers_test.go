@@ -300,6 +300,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(tx1.Hex()))
 	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(topic0.Hex()))
+	require.Contains(t, string(jrr100.GetResultBytes()), `"blockTimestamp":"`+hexutil.EncodeUint64(1_700_000_100)+`"`, "peer-reconstructed logs must preserve verified header blockTimestamp")
 
 	// Verbatim eth_getBlockReceipts on Pod B (without locally fetched receipts) falls through to upstream
 	// rather than serving unauthenticated RPC-only receipt fields from a peer.
@@ -320,6 +321,17 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	_, srcLbl := respLogs.SourceLabels()
 	require.Equal(t, common.SourceTracker, srcLbl)
 	require.Equal(t, int32(0), upstreamLogCalls.Load(), "zero-bloom eth_getLogs must not hit upstream")
+
+	// 2b. Contradictory eth_getLogs filter combining blockHash with fromBlock/toBlock must fall through
+	// even when the blockHash is held in ChainTracker!
+	beforeContra := upstreamLogCalls.Load()
+	reqContra := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101)))
+	respContra, err := nwB.Forward(cancelB, reqContra)
+	require.NoError(t, err)
+	require.NotNil(t, respContra)
+	_, contraSrc := respContra.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, contraSrc, "contradictory blockHash + fromBlock/toBlock filter must fall through")
+	require.Greater(t, upstreamLogCalls.Load(), beforeContra)
 
 	// 3. Mixed-directive overlap: concurrent normal request + SkipCacheRead request for identical payload
 	// must NEVER share the leader's <tracker> hit with the SkipCacheRead follower!
@@ -367,4 +379,102 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
 	))
 	require.Equal(t, beforeShadow+1, afterShadow, "observeOnly must increment shadow_* counter")
+}
+
+func TestNetworkForward_TrackerHeldAnswersFallThroughOnSingleUpstreamSelector(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	parent99 := gethcommon.HexToHash(fmt.Sprintf("0xaa%062x", 99))
+	tx1 := gethcommon.HexToHash(fmt.Sprintf("0x11%062x", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(fmt.Sprintf("0x22%062x", 7))
+
+	hdr100, h100, _ := buildTestVerifiedEvmBlock(t, 100, parent99, tx1, addr1, topic0, true)
+	hdr101, h101, _ := buildTestVerifiedEvmBlock(t, 101, gethcommon.HexToHash(h100), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, false)
+
+	var rpc1LogCalls, rpc2LogCalls atomic.Int32
+	makeUps := func(calls *atomic.Int32, logResp string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Method {
+			case "eth_chainId":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+			case "eth_blockNumber":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x65"}`)
+			case "eth_syncing":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":false}`)
+			case "eth_getBlockByNumber":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, string(hdr101))
+			case "eth_getLogs":
+				calls.Add(1)
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, logResp)
+			default:
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":null}`)
+			}
+		}))
+	}
+	ups1 := makeUps(&rpc1LogCalls, `[]`)
+	defer ups1.Close()
+	// rpc2 has a distinct tip / log answer for block 101 that differs from the network-wide tracker.
+	ups2Resp := fmt.Sprintf(`[{"address":"%s","topics":["%s"],"data":"0xbeef","blockHash":"%s","blockNumber":"0x65","transactionHash":"%s","transactionIndex":"0x0","logIndex":"0x0","removed":false}]`,
+		strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()), h101, strings.ToLower(tx1.Hex()))
+	ups2 := makeUps(&rpc2LogCalls, ups2Resp)
+	defer ups2.Close()
+
+	cfg := &common.Config{
+		Projects: []*common.ProjectConfig{{
+			Id: "main",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 1},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{Id: "rpc1", Endpoint: ups1.URL, Evm: &common.EvmUpstreamConfig{ChainId: 1}},
+				{Id: "rpc2", Endpoint: ups2.URL, Evm: &common.EvmUpstreamConfig{ChainId: 1}},
+			},
+		}},
+	}
+	require.NoError(t, cfg.SetDefaults(nil))
+	e, err := NewERPC(ctx, &lg, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	e.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		nw, err = e.GetNetwork(ctx, "main", "evm:1")
+		return err == nil && nw != nil && nw.chainTracker != nil && len(nw.upstreamsRegistry.GetNetworkUpstreams(ctx, "evm:1")) == 2
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Network-wide tracker holds block 100 and zero-bloom block 101.
+	nw.chainTracker.Observe("rpc1", hdr100, true)
+	nw.chainTracker.Observe("rpc1", hdr101, true)
+	nw.chainTracker.Sync(ctx)
+
+	// Without a UseUpstream selector, the network-wide tracker answers zero-bloom block 101 locally.
+	reqAll := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
+	respAll, err := nw.Forward(ctx, reqAll)
+	require.NoError(t, err)
+	_, srcAll := respAll.SourceLabels()
+	require.Equal(t, common.SourceTracker, srcAll)
+	require.Equal(t, int32(0), rpc1LogCalls.Load())
+	require.Equal(t, int32(0), rpc2LogCalls.Load())
+
+	// With a single-upstream selector ("rpc2") that forms no dedicated tracker lane,
+	// Forward MUST fall through to rpc2 instead of serving the network-wide tracker's answer!
+	reqSel := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
+	reqSel.SetDirectives(&common.RequestDirectives{UseUpstream: "rpc2"})
+	respSel, err := nw.Forward(ctx, reqSel)
+	require.NoError(t, err)
+	_, srcSel := respSel.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, srcSel, "explicit single-upstream selector with no tracker lane must fall through")
+	require.Equal(t, int32(1), rpc2LogCalls.Load(), "request pinned to rpc2 must reach rpc2")
+	jrrSel, err := respSel.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	require.Contains(t, string(jrrSel.GetResultBytes()), "0xbeef")
 }

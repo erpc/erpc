@@ -52,16 +52,17 @@ func (n *Network) allowsPeerReceiptsPull() bool {
 		(n.meshCfg == nil || n.meshCfg.Pipelines == nil || n.meshCfg.Pipelines.ChainTracker.IsEnabled())
 }
 
-// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts,
-// eth_getTransactionReceipt, or tip-window eth_getLogs directly from
-// ChainTracker held memory (or a bounded <=5ms verified peer mesh pull) before
-// hitting external caches or upstreams.
+// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts and
+// eth_getTransactionReceipt from locally held ChainTracker memory, and
+// tip-window eth_getLogs from local memory or a bounded <=5ms verified peer
+// mesh pull before hitting external caches or upstreams.
 //
 // Guards:
 //   - Skips if SkipCacheRead directive is set (caller asked for fresh upstream).
 //   - Skips internal tracker/prober requests (UpstreamPolicies != Configured).
 //   - Skips requests governed by a consensus failsafe policy.
-//   - Uses the request's use-upstream selector lane tracker when pinned.
+//   - For a non-empty use-upstream selector, uses a tracker ONLY when a
+//     dedicated partition lane exists for that selection; otherwise falls through.
 func (n *Network) tryTrackerHeldAnswer(
 	ctx context.Context,
 	lg *zerolog.Logger,
@@ -85,9 +86,14 @@ func (n *Network) tryTrackerHeldAnswer(
 
 	sel := ""
 	if d := req.Directives(); d != nil {
-		sel = d.UseUpstream
+		sel = strings.TrimSpace(d.UseUpstream)
 	}
-	t := n.laneTracker(sel)
+	var t *evm.ChainTracker
+	if sel == "" {
+		t = n.chainTracker
+	} else if l := n.laneFor(sel); l != nil && l.key != "" {
+		t = n.trackerOf(l)
+	}
 	if t == nil {
 		return nil, false
 	}
@@ -122,8 +128,10 @@ func (n *Network) tryTrackerHeldAnswer(
 			}
 		}
 	case "eth_getlogs":
-		if f := logfilter.Parse(params); f != nil {
-			raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+		if !hasContradictoryLogFilter(params) {
+			if f := logfilter.Parse(params); f != nil {
+				raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+			}
 		}
 	}
 
@@ -174,4 +182,25 @@ func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 		}
 	}
 	return "", false
+}
+
+// hasContradictoryLogFilter detects eth_getLogs filters that combine blockHash
+// with fromBlock or toBlock so they fall through to standard error handling.
+func hasContradictoryLogFilter(params []any) bool {
+	if len(params) == 0 {
+		return false
+	}
+	m, ok := params[0].(map[string]any)
+	if !ok {
+		return false
+	}
+	if bh, ok := m["blockHash"]; ok && bh != nil && bh != "" {
+		if fb, ok := m["fromBlock"]; ok && fb != nil && fb != "" {
+			return true
+		}
+		if tb, ok := m["toBlock"]; ok && tb != nil && tb != "" {
+			return true
+		}
+	}
+	return false
 }

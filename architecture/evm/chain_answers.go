@@ -187,7 +187,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(hash)
 		if h != nil {
-			if no, _ := gate.provesNoLogs(h, f.MayMatch); no {
+			if t.provesNoLogs(h, f.MayMatch) {
 				return json.RawMessage("[]"), "bloom_empty", true
 			}
 		}
@@ -240,7 +240,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(c.Hash)
 		if h != nil {
-			if no, _ := gate.provesNoLogs(h, f.MayMatch); no {
+			if t.provesNoLogs(h, f.MayMatch) {
 				usedBloomEmpty = true
 				continue
 			}

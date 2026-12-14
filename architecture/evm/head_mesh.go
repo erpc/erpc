@@ -406,9 +406,27 @@ func (e *EvmStatePoller) publishSharedFinalized(sh SourceHeader, sent, recv time
 	})
 }
 
+// tryFinalizedMeshFresh performs a pure in-memory check (zero lease/network
+// I/O) for active followers with a trusted fresh leader.
+func (e *EvmStatePoller) tryFinalizedMeshFresh(debounce time.Duration) bool {
+	if e.sharedFinalized == nil || e.headMeshCfg.IsObserveOnly() {
+		return false
+	}
+	now := time.Now()
+	budget := e.finalizedMeshBudget(debounce)
+	e.headMeshMu.RLock()
+	leaderAt, run, leaseUntil := e.sharedFinLeaderAt, e.sharedFinLeaderRun, e.finMeshLeaseUntil
+	e.headMeshMu.RUnlock()
+	if !now.Before(leaseUntil) && run >= finalizedMeshTrustRun && now.Sub(leaderAt) < budget {
+		e.emitHeadMeshEvent("finalized_follower_skip")
+		return true
+	}
+	return false
+}
+
 // tryFinalizedMeshSkip coordinates single-leader finalized polling over the
-// mesh (direct P2P or Redis). Returns true when this pod follows a trusted
-// fresh leader and skips its local eth_getBlockByNumber("finalized") RPC.
+// mesh (direct P2P or Redis). Runs off the foreground path inside the async
+// refresh worker so slow broker leases never delay callers past UpdateMaxWait.
 func (e *EvmStatePoller) tryFinalizedMeshSkip(ctx context.Context, debounce time.Duration) bool {
 	if e.sharedFinalized == nil {
 		return false

@@ -306,6 +306,13 @@ func (k *KubernetesDiscoverer) resolvePort(ports []k8sEndpointPort) int {
 				return int(p.Port)
 			}
 		}
+		// Never fall back to an unrelated port when a named mesh port was
+		// requested (could disclose mesh bearer credentials to a non-eRPC
+		// listener). Honor only an explicitly configured numeric fallback.
+		if k.opts.Port > 0 {
+			return k.opts.Port
+		}
+		return 0
 	}
 	if k.opts.Port > 0 {
 		return k.opts.Port

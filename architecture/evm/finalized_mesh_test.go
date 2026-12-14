@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,4 +338,145 @@ func TestEvmStatePoller_IndependentPipelineEnableFlags(t *testing.T) {
 	pOnlyLatest := makePoller("p-lat", &en, &off)
 	require.NotNil(t, pOnlyLatest.sharedHead, "evmLatest: true must subscribe to latestHead")
 	require.Nil(t, pOnlyLatest.sharedFinalized, "evmFinalized: false must not subscribe to finalizedHead")
+}
+
+type delayedLeaseHeadMeshConnector struct {
+	data.Connector
+	hm         data.HeadMeshConnector
+	leaseDelay time.Duration
+}
+
+func (d *delayedLeaseHeadMeshConnector) WatchSharedHead(ctx context.Context, key string) (<-chan data.SharedHeadState, func(), error) {
+	return d.hm.WatchSharedHead(ctx, key)
+}
+
+func (d *delayedLeaseHeadMeshConnector) PublishSharedHead(ctx context.Context, key string, state data.SharedHeadState, ttl time.Duration) error {
+	return d.hm.PublishSharedHead(ctx, key, state, ttl)
+}
+
+func (d *delayedLeaseHeadMeshConnector) TryAcquireHeadLease(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	select {
+	case <-time.After(d.leaseDelay):
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	return d.hm.TryAcquireHeadLease(ctx, key, owner, ttl)
+}
+
+func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShadow(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, off, obs := true, false, true
+
+	// 1. Delayed lease (160ms) + slow upstream (110ms > FallbackTimeout 70ms, < caller deadline 600ms)
+	// in shadow mode (UpdateMaxWait 25ms): foreground MUST return within UpdateMaxWait,
+	// AND the background refresh MUST honor the caller's longer deadline and populate FinalizedBlock.
+	mem1, err := data.NewMemoryConnector(ctx, &lg, "mem-delay-shadow", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	baseConn1 := hub.NewConnector(ctx, mem1)
+	slowLease1 := &delayedLeaseHeadMeshConnector{Connector: baseConn1, hm: baseConn1.(data.HeadMeshConnector), leaseDelay: 160 * time.Millisecond}
+	regShadow := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey:      "fin-delay-shadow",
+		UpdateMaxWait:   common.Duration(25 * time.Millisecond),
+		FallbackTimeout: common.Duration(70 * time.Millisecond),
+		HeadMesh: &common.HeadMeshConfig{
+			Enabled:     &en,
+			ObserveOnly: &obs,
+			LeaseTtl:    common.Duration(5 * time.Second),
+		},
+	}, "shadow-delay-pod", slowLease1)
+	slowUp1 := &slowFinalizedUpstream{meshFakeUpstream: newMeshFakeUpstream("rpc-delay-1", "http://rpc-delay-1.local", 4500), delay: 110 * time.Millisecond}
+	slowUp1.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
+	pShadow := NewEvmStatePoller("prj", ctx, &lg, slowUp1, health.NewTracker(&lg, "prj", time.Minute), regShadow)
+	pShadow.stateMu.Lock()
+	pShadow.debounceInterval = 15 * time.Millisecond
+	pShadow.stateMu.Unlock()
+
+	callerCtx, callerCancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer callerCancel()
+	start := time.Now()
+	_, err = pShadow.PollFinalizedBlockNumber(callerCtx)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 90*time.Millisecond, "delayed lease + slow upstream must not exceed UpdateMaxWait foreground cap")
+
+	require.Eventually(t, func() bool {
+		return pShadow.FinalizedBlock() == 4500
+	}, time.Second, 15*time.Millisecond, "shadow background refresh must honor caller deadline longer than FallbackTimeout")
+	pShadow.Wait()
+
+	// 2. Delayed lease (160ms) in ACTIVE mode (UpdateMaxWait 25ms): foreground MUST still return
+	// within UpdateMaxWait instead of blocking on lease I/O.
+	mem2, err := data.NewMemoryConnector(ctx, &lg, "mem-delay-active", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	baseConn2 := hub.NewConnector(ctx, mem2)
+	slowLease2 := &delayedLeaseHeadMeshConnector{Connector: baseConn2, hm: baseConn2.(data.HeadMeshConnector), leaseDelay: 160 * time.Millisecond}
+	regActive := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey:      "fin-delay-active",
+		UpdateMaxWait:   common.Duration(25 * time.Millisecond),
+		FallbackTimeout: common.Duration(500 * time.Millisecond),
+		HeadMesh: &common.HeadMeshConfig{
+			Enabled:  &en,
+			LeaseTtl: common.Duration(5 * time.Second),
+		},
+	}, "active-delay-pod", slowLease2)
+	upActive := newMeshFakeUpstream("rpc-delay-2", "http://rpc-delay-2.local", 4600)
+	upActive.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
+	pActive := NewEvmStatePoller("prj", ctx, &lg, upActive, health.NewTracker(&lg, "prj", time.Minute), regActive)
+	pActive.stateMu.Lock()
+	pActive.debounceInterval = 15 * time.Millisecond
+	pActive.stateMu.Unlock()
+
+	startActive := time.Now()
+	_, err = pActive.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Less(t, time.Since(startActive), 90*time.Millisecond, "active PollFinalizedBlockNumber must keep lease I/O off the foreground path")
+	require.Eventually(t, func() bool {
+		return pActive.FinalizedBlock() == 4600
+	}, time.Second, 15*time.Millisecond)
+	pActive.Wait()
+
+	// 3. Latest-only shadow mode (evmLatest: true, evmFinalized: false, observeOnly: true):
+	// must keep the shared finalized counter freshness decision instead of adding local finalized RPCs.
+	mem3, err := data.NewMemoryConnector(ctx, &lg, "mem-latest-only-obs", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	regLatestOnly := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey: "latest-only-obs",
+		HeadMesh: &common.HeadMeshConfig{
+			Enabled:      &en,
+			ObserveOnly:  &obs,
+			EvmLatest:    &en,
+			EvmFinalized: &off,
+		},
+	}, "latest-only-pod", hub.NewConnector(ctx, mem3))
+	upLatestOnly := newMeshFakeUpstream("rpc-latest-only", "http://rpc-latest-only.local", 5000)
+	upLatestOnly.cfg.Evm.FinalizedPollerDebounce = common.Duration(time.Minute)
+	pLatestOnly := NewEvmStatePoller("prj", ctx, &lg, upLatestOnly, health.NewTracker(&lg, "prj", time.Minute), regLatestOnly)
+	pLatestOnly.stateMu.Lock()
+	pLatestOnly.debounceInterval = time.Minute
+	pLatestOnly.stateMu.Unlock()
+
+	// Seed a fresh shared finalized value (as if refreshed by another pod).
+	pLatestOnly.finalizedBlockShared.TryUpdate(ctx, 5000, time.Now())
+	val, err := pLatestOnly.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(5000), val)
+	require.Equal(t, int32(0), upLatestOnly.calls.Load(), "latest-only observeOnly must not run extra finalized RPCs when shared finalized value is fresh")
+
+	// 4. finalizedDebounce + concurrent SetNetworkConfig must never deadlock on recursive stateMu.RLock.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = pLatestOnly.finalizedDebounce()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			pLatestOnly.SetNetworkConfig(&common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 1}})
+		}
+	}()
+	wg.Wait()
 }
