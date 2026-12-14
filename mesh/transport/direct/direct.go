@@ -472,24 +472,45 @@ func (d *DirectTransport) Get(ctx context.Context, scope transport.Scope, namesp
 		return nil, "", false, nil
 	}
 
-	// Try at most 2 peers (primary preferred/HRW owner + 1 fallback) within hard timeout.
+	// Try at most 2 peers (primary preferred/HRW owner + 1 fallback) under one
+	// shared lookup deadline so total latency never exceeds the configured cap.
 	maxTries := min(len(candidates), 2)
-	now := time.Now()
+	overallBudget := d.opts.RequestTimeout
+	if opts != nil && opts.Timeout > 0 {
+		overallBudget = opts.Timeout
+	} else if scope == transport.ScopeGlobal {
+		for i := 0; i < maxTries; i++ {
+			if transport.LocalityRank(self, candidates[i]) == 2 {
+				overallBudget = d.opts.CrossRegionTimeout
+				break
+			}
+		}
+	}
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, overallBudget)
+	defer lookupCancel()
+	lookupDeadline, _ := lookupCtx.Deadline()
+
 	for i := 0; i < maxTries; i++ {
+		if lookupCtx.Err() != nil {
+			break
+		}
+		now := time.Now()
 		p := candidates[i]
 		if !d.breaker.Allow(p.ID, now) {
 			continue
 		}
-		timeout := d.opts.RequestTimeout
-		if scope == transport.ScopeGlobal && transport.LocalityRank(self, p) == 2 {
-			timeout = d.opts.CrossRegionTimeout
+		rctx := lookupCtx
+		var attemptCancel context.CancelFunc
+		if (opts == nil || opts.Timeout <= 0) && scope == transport.ScopeGlobal && transport.LocalityRank(self, p) < 2 {
+			// Cap a regional attempt within a global lookup to RequestTimeout (or remaining overall budget).
+			if rem := time.Until(lookupDeadline); rem > d.opts.RequestTimeout {
+				rctx, attemptCancel = context.WithTimeout(lookupCtx, d.opts.RequestTimeout)
+			}
 		}
-		if opts != nil && opts.Timeout > 0 {
-			timeout = opts.Timeout
-		}
-		rctx, cancel := context.WithTimeout(ctx, timeout)
 		val, found, err := d.doGet(rctx, p, namespace, key)
-		cancel()
+		if attemptCancel != nil {
+			attemptCancel()
+		}
 		if err != nil {
 			d.breaker.RecordFailure(p.ID, time.Now())
 			continue
@@ -598,12 +619,9 @@ func (d *DirectTransport) doGet(ctx context.Context, peer discovery.Peer, namesp
 		return nil, false, errors.New("peer kv payload exceeds maxStoreBytes")
 	}
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "zstd") {
-		decoded, err := d.zdec.DecodeAll(body, nil)
+		decoded, err := transport.DecodeZstdBounded(body, int64(d.opts.MaxStoreBytes))
 		if err != nil {
 			return nil, false, fmt.Errorf("zstd decode: %w", err)
-		}
-		if len(decoded) > d.opts.MaxStoreBytes {
-			return nil, false, errors.New("decoded kv payload exceeds maxStoreBytes")
 		}
 		return decoded, true, nil
 	}
@@ -641,7 +659,9 @@ func (d *DirectTransport) doPut(ctx context.Context, peer discovery.Peer, namesp
 }
 
 func (d *DirectTransport) enqueuePush(peer discovery.Peer, wire []byte) {
-	if !d.breaker.Allow(peer.ID, time.Now()) {
+	// Non-consuming check here so only runPushWorker claims the single half-open
+	// probe slot once cooldown expires.
+	if d.breaker.IsOpen(peer.ID, time.Now()) {
 		return
 	}
 	d.peersMu.Lock()
@@ -691,6 +711,7 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, targetURL, bytes.NewReader(body))
 			if err != nil {
 				cancel()
+				d.breaker.RecordFailure(w.peer.ID, time.Now())
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
@@ -759,8 +780,12 @@ func (d *DirectTransport) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "zstd") {
-		decoded, derr := d.zdec.DecodeAll(body, nil)
-		if derr != nil || int64(len(decoded)) > maxEnvelope {
+		decoded, derr := transport.DecodeZstdBounded(body, maxEnvelope)
+		if derr != nil {
+			if errors.Is(derr, transport.ErrDecodedPayloadTooLarge) {
+				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid zstd push body", http.StatusBadRequest)
 			return
 		}
@@ -872,8 +897,12 @@ func (d *DirectTransport) handleKV(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.EqualFold(r.Header.Get("Content-Encoding"), "zstd") {
-			decoded, err := d.zdec.DecodeAll(body, nil)
+			decoded, err := transport.DecodeZstdBounded(body, int64(d.opts.MaxStoreBytes))
 			if err != nil {
+				if errors.Is(err, transport.ErrDecodedPayloadTooLarge) {
+					http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+					return
+				}
 				http.Error(w, "invalid zstd", http.StatusBadRequest)
 				return
 			}
@@ -1039,6 +1068,7 @@ func samplePeers(peers []discovery.Peer, k int) []discovery.Peer {
 	if len(peers) <= k {
 		return peers
 	}
+	// #nosec G404 -- non-cryptographic peer gossip fanout sampling
 	perm := mathrand.Perm(len(peers))
 	out := make([]discovery.Peer, k)
 	for i := 0; i < k; i++ {

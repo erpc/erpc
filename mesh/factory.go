@@ -52,8 +52,17 @@ func NewFromConfig(ctx context.Context, logger *zerolog.Logger, cfg *common.Mesh
 			if terr != nil {
 				return nil, fmt.Errorf("mesh tls config: %w", terr)
 			}
+			if tc.MinVersion == 0 {
+				tc.MinVersion = tls.VersionTLS12
+			}
 			tlsSrv = tc.Clone()
 			tlsCli = tc.Clone()
+			// Enforce mutual TLS on the listener whenever a CA pool is configured
+			// so unauthenticated clients without a trusted peer cert are rejected.
+			if tlsSrv.RootCAs != nil {
+				tlsSrv.ClientCAs = tlsSrv.RootCAs
+				tlsSrv.ClientAuth = tls.RequireAndVerifyClientCert
+			}
 		}
 		var token string
 		if cfg.Auth != nil {

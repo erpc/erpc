@@ -2,10 +2,23 @@ package mesh_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/mesh/discovery"
@@ -115,4 +128,132 @@ func TestMesh_ZeroRedisSharedStateAndHeadMeshOverDirectHTTP2(t *testing.T) {
 			t.Fatal("timed out waiting for peer-to-peer shared head")
 		}
 	}
+
+	// 3. ConnectorAdapter.Lock honors HRW lease denial (only 1 owner acquires lock)
+	// and Get reads authoritative owner state instead of a stale peer-local cache.
+	adapters := make([]*mesh.ConnectorAdapter, n)
+	for i := 0; i < n; i++ {
+		adapters[i] = mesh.NewConnectorAdapter(meshes[i], transport.ScopeRegion)
+	}
+	locked := 0
+	for i := 0; i < n; i++ {
+		lk, lerr := adapters[i].Lock(ctx, "counter-reconcile-key", 10*time.Second, time.Second)
+		if lerr == nil && lk != nil {
+			locked++
+		} else {
+			require.ErrorContains(t, lerr, "lock already taken")
+		}
+	}
+	require.Equal(t, 1, locked, "exactly one peer may hold the distributed lock")
+
+	// Seed a newer value via Set (writes to HRW owner) and ensure a non-owner with
+	// a stale local entry observes the owner's newer value via Get.
+	ttl := time.Minute
+	require.NoError(t, adapters[0].Set(ctx, "cnt/k1", "value", []byte("v1"), &ttl))
+	require.NoError(t, adapters[1].Set(ctx, "cnt/k1", "value", []byte("v2"), &ttl))
+	gotVal, err := adapters[0].Get(ctx, data.ConnectorMainIndex, "cnt/k1", "value", nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), gotVal)
+}
+
+func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
+	dir := t.TempDir()
+
+	// Generate ephemeral CA + leaf cert (valid for 127.0.0.1, serverAuth + clientAuth).
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "mesh-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "mesh-peer"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	require.NoError(t, err)
+
+	caFile := filepath.Join(dir, "ca.crt")
+	certFile := filepath.Join(dir, "peer.crt")
+	keyFile := filepath.Join(dir, "peer.key")
+	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600))
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}), 0o600))
+
+	enabled := true
+	cfg := &common.MeshConfig{
+		Enabled:    &enabled,
+		InstanceId: "mtls-pod-1",
+		Region:     "us-east-1",
+		Listen:     "127.0.0.1:0",
+		TLS: &common.TLSConfig{
+			Enabled:  true,
+			CertFile: certFile,
+			KeyFile:  keyFile,
+			CAFile:   caFile,
+		},
+		Discovery: &common.MeshDiscoveryConfig{Driver: "static"},
+	}
+	require.NoError(t, cfg.SetDefaults("mtls-cluster"))
+	require.NoError(t, cfg.Validate())
+
+	lg := zerolog.Nop()
+	m, err := mesh.NewFromConfig(context.Background(), &lg, cfg)
+	require.NoError(t, err)
+	require.NoError(t, m.Start(context.Background()))
+	defer m.Close()
+
+	addr := m.Self().Addr
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	// 1. Client WITHOUT a client certificate must be rejected by server mTLS.
+	noCertClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: time.Second,
+	}
+	respNoCert, errNoCert := noCertClient.Get("https://" + addr + "/mesh/v1/info")
+	if errNoCert == nil {
+		_ = respNoCert.Body.Close()
+	}
+	require.Error(t, errNoCert, "client without a trusted client certificate must be rejected by mTLS")
+
+	// 2. Client WITH a trusted CA-signed peer certificate succeeds (with zero bearer token).
+	peerCert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	require.NoError(t, err)
+	mtlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      caPool,
+				Certificates: []tls.Certificate{peerCert},
+				MinVersion:   tls.VersionTLS12,
+			},
+		},
+		Timeout: time.Second,
+	}
+	respOK, errOK := mtlsClient.Get("https://" + addr + "/mesh/v1/info")
+	require.NoError(t, errOK)
+	defer respOK.Body.Close()
+	require.Equal(t, http.StatusOK, respOK.StatusCode)
 }

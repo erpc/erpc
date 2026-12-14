@@ -179,6 +179,9 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("received")
+	if e.headMeshCfg.IsObserveOnly() {
+		return
+	}
 
 	if bound := e.pollSrc.Load(); bound != nil {
 		if e.observe(bound, sh, nil, HeaderShared, sentAt, recvAt) {

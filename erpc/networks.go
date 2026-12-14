@@ -3057,6 +3057,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// (defaultAllow would otherwise admit nil). Pre-feature warm entries
 	// still Get until TTL — flush/rotate the connector when first enabling
 	// customPolicy on a previously caching network.
+	// Evaluate per-request ChainTracker held answers BEFORE joining the in-flight
+	// multiplexer so callers with SkipCacheRead, non-configured upstream policies,
+	// or consensus failsafe never inherit a leader's tracker hit.
+	if resp, ok := n.tryTrackerHeldAnswer(ctx, &lg, req, method); ok {
+		forwardSpan.SetAttributes(attribute.Bool("tracker.held_answer", true))
+		return resp, nil
+	}
+
 	selectorOn := n.consensusPolicySelectorEnabled()
 
 	var mlx *Multiplexer
@@ -3082,14 +3090,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			attribute.String("multiplexer.role", "leader"),
 		)
 		defer n.cleanupMultiplexer(mlx)
-	}
-
-	if resp, ok := n.tryTrackerHeldAnswer(ctx, &lg, req, method); ok {
-		if mlx != nil {
-			mlx.Close(ctx, resp, nil)
-		}
-		forwardSpan.SetAttributes(attribute.Bool("tracker.held_answer", true))
-		return resp, nil
 	}
 
 	if n.cacheDal != nil && !req.ShouldSkipCacheRead("") {

@@ -36,6 +36,32 @@ type MeshAuthConfig struct {
 	Token string `yaml:"token,omitempty" json:"token,omitempty"`
 }
 
+func (a *MeshAuthConfig) MarshalJSON() ([]byte, error) {
+	if a == nil {
+		return []byte("null"), nil
+	}
+	token := ""
+	if a.Token != "" {
+		token = "REDACTED"
+	}
+	return SonicCfg.Marshal(map[string]any{
+		"token": token,
+	})
+}
+
+func (a *MeshAuthConfig) MarshalYAML() (interface{}, error) {
+	if a == nil {
+		return nil, nil
+	}
+	token := ""
+	if a.Token != "" {
+		token = "REDACTED"
+	}
+	return map[string]any{
+		"token": token,
+	}, nil
+}
+
 type MeshDiscoveryConfig struct {
 	Driver          string                    `yaml:"driver,omitempty" json:"driver,omitempty"` // "static" | "dns" | "kubernetes"
 	RefreshInterval Duration                  `yaml:"refreshInterval,omitempty" json:"refreshInterval,omitempty" tstype:"Duration"`
