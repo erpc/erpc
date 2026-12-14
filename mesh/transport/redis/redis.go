@@ -325,11 +325,14 @@ func (r *RedisTransport) Get(ctx context.Context, scope transport.Scope, namespa
 		return nil, "", false, nil
 	}
 	if isZstdFrame(raw) {
-		dec, derr := r.zdec.DecodeAll(raw, nil)
+		dec, derr := transport.DecodeZstdBounded(raw, int64(r.opts.MaxStoreBytes))
 		if derr != nil {
 			return nil, "", false, nil
 		}
 		return dec, "redis", true, nil
+	}
+	if len(raw) > r.opts.MaxStoreBytes {
+		return nil, "", false, nil
 	}
 	return raw, "redis", true, nil
 }
