@@ -749,7 +749,7 @@ func TestNetworkQuery_OwnRateLimitRules(t *testing.T) {
 			Store: &common.RateLimitStoreConfig{Driver: "memory"},
 			Budgets: []*common.RateLimitBudgetConfig{{
 				Id:    budgetID,
-				Rules: []*common.RateLimitRuleConfig{{Method: "*", MaxCount: 1, Period: common.RateLimitPeriodMinute}},
+				Rules: []*common.RateLimitRuleConfig{{Method: "*", MaxCount: 1, Period: common.RateLimitPeriodYear}},
 			}},
 		}, &log.Logger)
 		require.NoError(t, err)
