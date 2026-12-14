@@ -28,6 +28,7 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
@@ -169,6 +170,11 @@ type Network struct {
 	// pollDemand is the network's poll demand on this instance (spec §6.8):
 	// its upstreams' state pollers poll while it has demand.
 	pollDemand *common.PollDemand
+
+	// Optional generic peer mesh handles (nil when mesh is disabled).
+	peerMesh   *mesh.Mesh
+	meshCfg    *common.MeshConfig
+	receiptHub *evm.ReceiptMeshHub
 }
 
 // ClientRequested marks a client request on the network (spec §6.8 poll
@@ -3073,6 +3079,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			attribute.String("multiplexer.role", "leader"),
 		)
 		defer n.cleanupMultiplexer(mlx)
+	}
+
+	if resp, ok := n.tryTrackerHeldAnswer(ctx, &lg, req, method); ok {
+		if mlx != nil {
+			mlx.Close(ctx, resp, nil)
+		}
+		forwardSpan.SetAttributes(attribute.Bool("tracker.held_answer", true))
+		return resp, nil
 	}
 
 	if n.cacheDal != nil && !req.ShouldSkipCacheRead("") {

@@ -120,6 +120,10 @@ func NewERPC(
 		return nil, err
 	}
 
+	if peerMesh != nil {
+		projectRegistry.AttachPeerMesh(peerMesh, cfg.Mesh)
+	}
+
 	var adminAuthRegistry *auth.AuthRegistry
 	if cfg.Admin != nil && cfg.Admin.Auth != nil {
 		adminAuthRegistry, err = auth.NewAuthRegistry(appCtx, logger, "admin", cfg.Admin.Auth, rateLimitersRegistry)

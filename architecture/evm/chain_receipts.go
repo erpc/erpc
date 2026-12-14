@@ -306,6 +306,9 @@ type heldReceipts struct {
 
 	view     sync.Once
 	receipts []integrity.Receipt
+
+	txOnce   sync.Once
+	txByHash map[string]json.RawMessage
 }
 
 // logsIndex is one block's logs, verbatim, by address and topic0.
@@ -772,18 +775,47 @@ func (t *ChainTracker) holdReceipts(r *heldReceipts, upstreamId string) {
 		t.receiptsDown = time.Time{}
 	}
 	key := hexHash(r.hash)
+	var txHashes []string
+	if !r.fromLogs && len(r.raw) > 0 {
+		txHashes = extractReceiptTxHashes(r.raw)
+		for _, txH := range txHashes {
+			t.txIndex.Store(txH, key)
+		}
+	}
 	if _, seen := t.receipts.Load(key); !seen {
-		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number})
+		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number, txHashes: txHashes})
+	} else if len(txHashes) > 0 {
+		for i := range t.receiptsOrder {
+			if t.receiptsOrder[i].key == key {
+				t.receiptsOrder[i].txHashes = txHashes
+				break
+			}
+		}
 	}
 	t.receipts.Store(key, r)
 	t.evictReceipts()
 	for len(t.receiptsOrder) > t.receiptsCap() {
-		t.receipts.Delete(t.receiptsOrder[0].key)
+		ev := t.receiptsOrder[0]
+		t.receipts.Delete(ev.key)
+		for _, txH := range ev.txHashes {
+			t.txIndex.CompareAndDelete(txH, ev.key)
+		}
 		t.receiptsOrder = t.receiptsOrder[1:]
 	}
 	if r.bloom != bloomUnknown {
 		t.fetch.bloom.noted(r.h, r.bloom)
 		t.recordBloom(upstreamId, r.h, r.bloom == bloomMatch)
+	}
+	if !r.fromLogs && len(r.raw) > 0 && upstreamId != "" {
+		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+			rawCopy := bytes.Clone(r.raw)
+			hash := r.hash
+			projID := t.projectId()
+			netID := t.network.Id()
+			t.fetch.bg.Go(func() {
+				hub.NotifyHeld(t.ctx, projID, netID, hash, rawCopy)
+			})
+		}
 	}
 	t.receiptsDirty = true
 }
@@ -799,6 +831,9 @@ func (t *ChainTracker) evictReceipts() {
 	t.receiptsOrder = slices.DeleteFunc(t.receiptsOrder, func(e receiptsEntry) bool {
 		if e.number >= 0 && e.number < lo {
 			t.receipts.Delete(e.key)
+			for _, txH := range e.txHashes {
+				t.txIndex.CompareAndDelete(txH, e.key)
+			}
 			return true
 		}
 		return false
@@ -917,6 +952,40 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 	j.cancel = cancel
 	j.attempt++
 	attempt := j.attempt
+	// Before hitting external vendors on a job's first attempt, try pulling
+	// verified receipts from a mesh peer (hard <=5ms cap, full local parse +
+	// bloom verification). On peer hit, skip the vendor RPC completely.
+	if attempt == 1 && !j.logs && !j.fresh {
+		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+			hdr := j.h
+			projID := t.projectId()
+			netID := t.network.Id()
+			gate := t.fetch.bloom
+			wantIdx := hdr != nil && t.needsOf(hdr, t.wantsSnapshot())
+			t.fetch.bg.Go(func() {
+				pctx, pcancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
+				r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+				pcancel()
+				if hit && r != nil {
+					t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+						if t.jobs[hdr.hash] == j && j.attempt == attempt {
+							t.noteReceiptsFetch(true)
+							t.holdReceipts(r, "")
+							t.endJob(j, r)
+						}
+					}})
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				w := t.fetch.submit(nil, spec)
+				res := w.wait(ctx)
+				t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.jobResult(j, attempt, spec, res) }})
+			})
+			return
+		}
+	}
 	w := t.fetch.submit(nil, spec)
 	t.fetch.bg.Go(func() {
 		res := w.wait(ctx)

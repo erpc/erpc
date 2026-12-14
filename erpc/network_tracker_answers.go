@@ -1,0 +1,157 @@
+package erpc
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/evm/logfilter"
+	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/mesh"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/erpc/erpc/util"
+	"github.com/rs/zerolog"
+)
+
+// AttachPeerMesh binds the optional peer mesh, config, and shared receipt hub
+// onto this network and its chain tracker.
+func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub) {
+	if n == nil {
+		return
+	}
+	n.peerMesh = m
+	n.meshCfg = cfg
+	n.receiptHub = receiptHub
+	if n.chainTracker != nil && receiptHub != nil {
+		receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
+	}
+}
+
+func (n *Network) servesTrackerHeldAnswers() bool {
+	if n.meshCfg != nil && n.meshCfg.Pipelines != nil && n.meshCfg.Pipelines.ChainTracker != nil {
+		return n.meshCfg.Pipelines.ChainTracker.ServesHeldAnswers()
+	}
+	return true
+}
+
+func (n *Network) allowsPeerReceiptsPull() bool {
+	return n.receiptHub != nil &&
+		(n.meshCfg == nil || n.meshCfg.Pipelines == nil || n.meshCfg.Pipelines.ChainTracker.IsEnabled())
+}
+
+// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts,
+// eth_getTransactionReceipt, or tip-window eth_getLogs directly from
+// ChainTracker held memory (or a bounded <=5ms verified peer mesh pull) before
+// hitting external caches or upstreams.
+//
+// Guards:
+//   - Skips if SkipCacheRead directive is set (caller asked for fresh upstream).
+//   - Skips internal tracker/prober requests (UpstreamPolicies != Configured).
+//   - Skips requests governed by a consensus failsafe policy.
+//   - Uses the request's use-upstream selector lane tracker when pinned.
+func (n *Network) tryTrackerHeldAnswer(
+	ctx context.Context,
+	lg *zerolog.Logger,
+	req *common.NormalizedRequest,
+	method string,
+) (*common.NormalizedResponse, bool) {
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm || !n.servesTrackerHeldAnswers() {
+		return nil, false
+	}
+	if req.ShouldSkipCacheRead("") || req.UpstreamPolicies() != common.UpstreamPoliciesConfigured {
+		return nil, false
+	}
+	m := strings.ToLower(method)
+	if m != "eth_getblockreceipts" && m != "eth_gettransactionreceipt" && m != "eth_getlogs" {
+		return nil, false
+	}
+
+	if fe := n.getFailsafeExecutor(ctx, req); fe != nil && fe.runsConsensus(req) {
+		return nil, false
+	}
+
+	sel := ""
+	if d := req.Directives(); d != nil {
+		sel = d.UseUpstream
+	}
+	t := n.laneTracker(sel)
+	if t == nil {
+		return nil, false
+	}
+
+	jrq, err := req.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return nil, false
+	}
+	jrq.RLockWithTrace(ctx)
+	params := append([]any(nil), jrq.Params...)
+	jrq.RUnlock()
+	if len(params) < 1 {
+		return nil, false
+	}
+
+	allowPeer := sel == "" && n.allowsPeerReceiptsPull()
+
+	var raw json.RawMessage
+	var source string
+	var hit bool
+
+	switch m {
+	case "eth_getblockreceipts":
+		ref := extractBlockReceiptsRef(params[0])
+		if ref != "" {
+			raw, source, hit = t.HeldBlockReceipts(ctx, ref, allowPeer)
+		}
+	case "eth_gettransactionreceipt":
+		if txHash, ok := params[0].(string); ok && txHash != "" {
+			if raw, hit = t.HeldTxReceipt(txHash); hit {
+				source = "local"
+			}
+		}
+	case "eth_getlogs":
+		if f := logfilter.Parse(params); f != nil {
+			raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+		}
+	}
+
+	if !hit || len(raw) == 0 {
+		return nil, false
+	}
+
+	id := req.ID()
+	if id == nil {
+		id = util.RandomID()
+	}
+	idBytes, err := common.SonicCfg.Marshal(id)
+	if err != nil {
+		return nil, false
+	}
+	jrr, err := common.NewJsonRpcResponseFromBytes(idBytes, raw, nil)
+	if err != nil {
+		return nil, false
+	}
+	resp := common.NewNormalizedResponse().
+		WithRequest(req).
+		WithJsonRpcResponse(jrr).
+		SetSource(common.SourceTracker)
+
+	telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, source).Inc()
+	lg.Debug().Str("method", m).Str("source", source).Msg("response served from chain tracker memory")
+	return resp, true
+}
+
+func extractBlockReceiptsRef(p any) string {
+	switch v := p.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		if bh, ok := v["blockHash"].(string); ok && bh != "" {
+			return strings.TrimSpace(bh)
+		}
+		if bn, ok := v["blockNumber"].(string); ok && bn != "" {
+			return strings.TrimSpace(bn)
+		}
+	}
+	return ""
+}
