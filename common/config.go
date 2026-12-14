@@ -2405,7 +2405,11 @@ type ConsensusRequiredParticipant struct {
 	// distinct tag-matching participants returned ErrEndpointMissingData and
 	// no matching participant returned data. Sibling errors do not block the
 	// count; a matching successful result holds the quota so disagreement
-	// cannot be waived away. Default false = the quota is never waived (strict).
+	// cannot be waived away. When no non-empty group meets threshold, releasing
+	// the quota also lets a lone at-threshold permanent MissingData group (e.g.
+	// archive skip -32009) win over waived transient abstainers (e.g. pruned
+	// internals -32001) without weakening the permanence split for unwaived
+	// peers. Default false = the quota is never waived (strict).
 	WaiveAgreementOnMissingData bool `yaml:"waiveAgreementOnMissingData,omitempty" json:"waiveAgreementOnMissingData,omitempty"`
 	// WaiveAgreementOnEmptyOutsideRetention, when true, waives this entry's
 	// MinAgreement quota for a round in which at least MinAgreement distinct

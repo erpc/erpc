@@ -1450,6 +1450,15 @@ func (e *executor) enforceWinnerComposition(ctx context.Context, lg *zerolog.Log
 			return winner
 		}
 	}
+	// If the count-winner failed composition and is itself a MissingData
+	// abstention group (e.g. 3 pruned internals outnumbering 2 archives
+	// agreeing on a block or on missingdata:permanent), let the waiver
+	// promote the lone unblocked winner before failing composition.
+	if groupIsMissingDataAbstention(g) {
+		if promoted := e.promoteAbstentionWinner(ctx, lg, analysis); promoted != nil {
+			return promoted
+		}
+	}
 	// A quota tag matching zero participants in the ENTIRE round (not just
 	// the winning group) means the config is structurally unable to ever
 	// satisfy the quota right now — a typo'd tag or every tagged upstream
@@ -1504,29 +1513,34 @@ func (e *executor) enforceWinnerComposition(ctx context.Context, lg *zerolog.Log
 	}
 }
 
-// promoteAbstentionWinner rescues a synthesized dispute (no backing group)
-// when opted-in abstainers are the sole reason no winner emerged. The rules
-// engine synthesizes ErrConsensusDispute when a non-empty group ties with an
-// equally-sized empty or ConsensusError (MissingData) group at
-// agreementThreshold — the default mixed-node shape (e.g. 2 empty/MissingData
-// internals tying 2 agreeing archives). That dispute never reaches
-// enforceWinnerComposition's waiver machinery because groupOf(winner) is nil,
-// so the waivers could never fire on the exact case they were built for.
+// promoteAbstentionWinner rescues a synthesized dispute (no backing group) or
+// a composition-failing MissingData abstention majority when opted-in
+// abstainers are the sole reason no winner emerged. The rules engine
+// synthesizes ErrConsensusDispute when a lone winner ties an equally-sized
+// empty or ConsensusError (MissingData) group at agreementThreshold — the
+// default mixed-node shape (e.g. 2 empty/MissingData internals tying 2
+// agreeing archives returning either a block or missingdata:permanent). That
+// dispute never reaches enforceWinnerComposition's backed-group waiver path
+// because groupOf(winner) is nil.
 //
 // It returns a promoted winner only when EVERY guard passes:
 //   - opt-in present (empty-outside-retention and/or MissingData), so configs
 //     without either waiver are completely unaffected;
-//   - exactly ONE non-empty group meets agreementThreshold — two disagreeing
-//     non-empty groups at threshold is a real dispute, so keep it;
-//   - the waiver fires for that candidate (waivedQuotas), which reuses the same
-//     round-complete + block-proof + minAgreement-empty/MissingData guards, so
-//     mid-round or without proof this returns nil and the dispute stays
-//     provisional;
-//   - releasing the waived quotas makes the candidate satisfy composition.
+//   - if any non-empty group meets agreementThreshold: exactly ONE non-empty
+//     group meets it (two disagreeing non-empty groups is a real dispute),
+//     waivedQuotas fires for it, every competing at-threshold group is a
+//     covered abstention, and releasing waived quotas satisfies composition;
+//   - otherwise, when waiveAgreementOnMissingData is opted in and NO non-empty
+//     group meets threshold: a lone permanent-MissingData group meets
+//     threshold, missingDataWaivedQuotas fires (round-complete, no matching
+//     non-empty vote), every competing at-threshold group is a MissingData
+//     abstention whose unwaived members fall below threshold (so unwaived
+//     external permanence ties still dispute), and releasing waived quotas
+//     satisfies composition.
 //
-// On success the candidate's own quotas are recorded as waived and its largest
-// result becomes the winner. Otherwise it returns nil and the caller keeps the
-// provisional dispute unchanged.
+// On success the candidate's waived quotas are recorded and its largest result
+// (or permanent representative error) becomes the winner. Otherwise it returns
+// nil and the caller keeps the dispute unchanged.
 func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logger, analysis *consensusAnalysis) *slotResult {
 	if !anyEmptyOutsideRetentionOptIn(e.config.requiredParticipants) &&
 		!anyMissingDataWaiverOptIn(e.config.requiredParticipants) {
@@ -1545,7 +1559,7 @@ func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logg
 		cand = g
 	}
 	if cand == nil {
-		return nil
+		return e.promotePermanentMissingDataWinner(lg, analysis)
 	}
 	reasons := e.waivedQuotas(ctx, analysis, cand)
 	if len(reasons) == 0 {
@@ -1573,6 +1587,109 @@ func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logg
 		Int("count", cand.Count).
 		Msg("promoted lone non-empty group over proven-outside-retention empty abstention")
 	return &slotResult{Result: cand.LargestResult}
+}
+
+// promotePermanentMissingDataWinner promotes a lone at-threshold
+// missingdata:permanent group when no non-empty group meets threshold and the
+// MissingData waiver releases the competing transient abstainers (e.g. 2 pruned
+// internals returning -32001 tying 2 archives returning -32009 on a skipped
+// Solana slot). Keeping the permanence hash split preserves 3-vs-1 transient
+// majorities, prevents pruned internals + 1 bad archive from outvoting a
+// healthy archive, and keeps unwaived permanence ties disputing.
+func (e *executor) promotePermanentMissingDataWinner(lg *zerolog.Logger, analysis *consensusAnalysis) *slotResult {
+	if !anyMissingDataWaiverOptIn(e.config.requiredParticipants) {
+		return nil
+	}
+	var permCand *responseGroup
+	for _, g := range analysis.groups {
+		if g == nil || g.ResponseType != ResponseTypeConsensusError || g.Count < e.config.agreementThreshold {
+			continue
+		}
+		if !groupIsPermanentMissingData(g) {
+			continue
+		}
+		if permCand != nil {
+			return nil
+		}
+		permCand = g
+	}
+	if permCand == nil || permCand.RepresentativeError == nil {
+		return nil
+	}
+	waived := missingDataWaivedQuotas(analysis, e.config.requiredParticipants)
+	if len(waived) == 0 {
+		return nil
+	}
+	reasons := make(map[*common.ConsensusRequiredParticipant]string, len(waived))
+	for req := range waived {
+		reasons[req] = waiverReasonMissingData
+	}
+	if !competingAtThresholdGroupsCoveredByWaiver(analysis, permCand, e.config.agreementThreshold, reasons) {
+		return nil
+	}
+	// A competing transient MissingData group may only be cleared when removing
+	// waived-tag abstainers drops it below threshold; unwaived peers disagreeing
+	// on permanence (e.g. 2 externals -32004 vs 2 externals -32009) must still
+	// dispute.
+	if !competingMissingDataGroupsWaivedBelowThreshold(analysis, permCand, e.config.agreementThreshold, waived) {
+		return nil
+	}
+	agreeing := e.agreeingResults(analysis, permCand)
+	if !resultsSatisfyAgreementQuotasExcept(agreeing, e.config.requiredParticipants, waived) {
+		return nil
+	}
+	e.recordCompositionWaivers(lg, analysis, agreeing, reasons)
+	lg.Debug().
+		Str("hash", permCand.Hash).
+		Int("count", permCand.Count).
+		Msg("promoted permanent missing-data group over waived transient missing-data abstention")
+	return &slotResult{Error: permCand.RepresentativeError}
+}
+
+func groupIsPermanentMissingData(g *responseGroup) bool {
+	if g == nil || len(g.Results) == 0 {
+		return false
+	}
+	for _, r := range g.Results {
+		if r == nil || r.Err == nil || !common.IsPermanentlyMissingData(r.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+func competingMissingDataGroupsWaivedBelowThreshold(
+	analysis *consensusAnalysis,
+	cand *responseGroup,
+	threshold int,
+	waived map[*common.ConsensusRequiredParticipant]struct{},
+) bool {
+	for _, g := range analysis.groups {
+		if g == nil || g == cand || g.Count < threshold {
+			continue
+		}
+		unwaived := 0
+		for _, r := range g.Results {
+			if r == nil || r.Upstream == nil {
+				unwaived++
+				continue
+			}
+			matchedWaived := false
+			for req := range waived {
+				if upstreamMatchesTag(r.Upstream, req.Tag) {
+					matchedWaived = true
+					break
+				}
+			}
+			if !matchedWaived {
+				unwaived++
+			}
+		}
+		if unwaived >= threshold {
+			return false
+		}
+	}
+	return true
 }
 
 // competingAtThresholdGroupsCoveredByWaiver reports whether every response
@@ -2191,6 +2308,10 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 				}
 			}
 		}
+	} else if winner != nil && winner.Error != nil {
+		// Resolve error winners (including promoted permanent missing-data groups)
+		// to their backing group rather than falling back to map-order count ties.
+		consensusGroup = analysis.groupOf(winner)
 	}
 
 	// If no consensus group found from winner result, use the best group by count
