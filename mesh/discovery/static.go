@@ -60,12 +60,12 @@ func (h *subscriberHub) subscribe() (<-chan []Peer, func()) {
 	id := h.next
 	h.next++
 	h.subs[id] = ch
-	snap := clonePeers(h.peers)
-	h.mu.Unlock()
-
-	if len(snap) > 0 {
-		ch <- snap
+	if len(h.peers) > 0 {
+		// Seed initial snapshot while holding h.mu so a concurrent set() cannot
+		// fill the 1-slot buffer before subscribe() queues the seed.
+		ch <- clonePeers(h.peers)
 	}
+	h.mu.Unlock()
 
 	unsub := func() {
 		h.mu.Lock()

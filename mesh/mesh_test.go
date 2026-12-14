@@ -274,3 +274,198 @@ func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
 	defer respOK.Body.Close()
 	require.Equal(t, http.StatusOK, respOK.StatusCode)
 }
+
+func TestMesh_NewFromConfig_RedisWithFailsafePolicy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	enabled := true
+	cfg := &common.MeshConfig{
+		Enabled:    &enabled,
+		InstanceId: "redis-fs-pod",
+		Region:     "us-east-1",
+		Transport: &common.MeshTransportConfig{
+			Driver: "redis",
+			Redis: &common.MeshRedisTransportConfig{
+				Connector: &common.ConnectorConfig{
+					Id:     "mesh-redis-fs",
+					Driver: common.DriverRedis,
+					Redis: &common.RedisConnectorConfig{
+						URI:         "redis://127.0.0.1:1",
+						InitTimeout: common.Duration(25 * time.Millisecond),
+					},
+					FailsafeForGets: []*common.FailsafeConfig{{
+						Retry: &common.RetryPolicyConfig{
+							MaxAttempts: 2,
+							Delay:       common.Duration(5 * time.Millisecond),
+						},
+					}},
+				},
+			},
+		},
+	}
+	require.NoError(t, cfg.SetDefaults("fs-cluster"))
+	require.NoError(t, cfg.Validate())
+
+	m, err := mesh.NewFromConfig(ctx, &lg, cfg)
+	require.NoError(t, err, "FailsafeConnector wrapping RedisConnector must be accepted by mesh Redis transport")
+	require.NotNil(t, m)
+	_ = m.Close()
+}
+
+func TestMesh_SharedCounterPersistence_RollbackGuardAndOwnerCombinations(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	const n = 3
+	meshes := make([]*mesh.Mesh, n)
+	discs := make([]*discovery.StaticDiscoverer, n)
+	regs := make([]data.SharedStateRegistry, n)
+
+	for i := 0; i < n; i++ {
+		followerOnly := i == 2 // pod-2 can own KV keys while excluded from lock leases
+		discs[i] = discovery.NewStaticDiscoverer(nil)
+		tr, err := direct.New(direct.Options{
+			Self: discovery.Peer{
+				ID:           fmt.Sprintf("pod-%d", i),
+				Region:       "us-east-1",
+				FollowerOnly: followerOnly,
+			},
+			Listen:         "127.0.0.1:0",
+			Discoverer:     discs[i],
+			RequestTimeout: 50 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		m, err := mesh.New(mesh.Options{Transport: tr, FollowerOnly: followerOnly, Logger: &lg})
+		require.NoError(t, err)
+		require.NoError(t, m.Start(ctx))
+		meshes[i] = m
+		regs[i] = mesh.NewSharedStateRegistry(ctx, &lg, m, nil)
+	}
+	t.Cleanup(func() {
+		for _, m := range meshes {
+			_ = m.Close()
+		}
+	})
+
+	all := make([]discovery.Peer, n)
+	for i := 0; i < n; i++ {
+		all[i] = meshes[i].Self()
+	}
+	for i := 0; i < n; i++ {
+		discs[i].Update(all)
+	}
+	for i := 0; i < n; i++ {
+		m := meshes[i]
+		require.Eventually(t, func() bool {
+			return len(m.Peers(transport.ScopeRegion)) == n-1
+		}, time.Second, 5*time.Millisecond)
+	}
+
+	// Find a counter key whose KV owner is follower-only pod-2 (so pod-2 owns KV
+	// but CANNOT acquire the lock lease) to cover the KV-owner != lock-owner split.
+	var followerKVKey string
+	for i := 0; i < 200; i++ {
+		cand := fmt.Sprintf("cordon/admin/up-%d", i)
+		owner, ok := meshes[0].Transport().Owner(transport.ScopeRegion, "shared/kv/mesh/"+cand+"|value")
+		if ok && owner.ID == "pod-2" {
+			followerKVKey = cand
+			break
+		}
+	}
+	require.NotEmpty(t, followerKVKey, "expected a key whose KV owner is follower-only pod-2")
+
+	// 1. Head counter small-rollback guard: advance head to 101 across all 3 pods,
+	// then have a lagging peer publish 100 with a LATER timestamp. The owner must
+	// reject 100 so a joining pod-3 bootstraps 101 (not 100).
+	c0 := regs[0].GetCounterInt64("evm/latest/up-guard", 1024)
+	c1 := regs[1].GetCounterInt64("evm/latest/up-guard", 1024)
+	c2 := regs[2].GetCounterInt64("evm/latest/up-guard", 1024)
+	time.Sleep(40 * time.Millisecond)
+
+	c0.TryUpdate(ctx, 101, time.Now())
+	require.Eventually(t, func() bool {
+		return c1.GetValue() == 101 && c2.GetValue() == 101
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Send a lagging head broadcast (100 with a future timestamp) over the raw counter topic.
+	lagTopic := mesh.NewTopic[struct {
+		Key   string                 `json:"k"`
+		State data.CounterInt64State `json:"s"`
+	}](meshes[0], "shared/counter", transport.ScopeRegion)
+	require.NoError(t, lagTopic.Publish(ctx, "mesh/evm/latest/up-guard", struct {
+		Key   string                 `json:"k"`
+		State data.CounterInt64State `json:"s"`
+	}{
+		Key: "mesh/evm/latest/up-guard",
+		State: data.CounterInt64State{
+			Value:     100,
+			UpdatedAt: time.Now().Add(5 * time.Second).UnixMilli(),
+			UpdatedBy: "lagging-peer",
+		},
+	}))
+	time.Sleep(60 * time.Millisecond)
+
+	// 2. Follower-only KV owner publishes a one-shot cordon update (cannot acquire lock
+	// lease, and Publish does not echo to self): it must persist locally so pod-3 reads it.
+	cordon2 := regs[2].GetCounterInt64(followerKVKey, 0)
+	time.Sleep(40 * time.Millisecond)
+	cordon2.TryUpdate(ctx, 1, time.Now())
+	time.Sleep(60 * time.Millisecond)
+
+	// 3. Spin up pod-3 AFTER both updates and verify it bootstraps 101 (lagging 100
+	// was rejected) and cordon=1 (follower-only KV owner persisted its update).
+	disc3 := discovery.NewStaticDiscoverer(all)
+	tr3, err := direct.New(direct.Options{
+		Self:           discovery.Peer{ID: "pod-3", Region: "us-east-1"},
+		Listen:         "127.0.0.1:0",
+		Discoverer:     disc3,
+		RequestTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	m3, err := mesh.New(mesh.Options{Transport: tr3, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, m3.Start(ctx))
+	t.Cleanup(func() { _ = m3.Close() })
+	require.Eventually(t, func() bool {
+		return len(m3.Peers(transport.ScopeRegion)) == n
+	}, time.Second, 5*time.Millisecond)
+
+	reg3 := mesh.NewSharedStateRegistry(ctx, &lg, m3, nil)
+	c3 := reg3.GetCounterInt64("evm/latest/up-guard", 1024)
+	cordon3 := reg3.GetCounterInt64(followerKVKey, 0)
+
+	require.Eventually(t, func() bool {
+		return c3.GetValue() == 101 && cordon3.GetValue() == 1
+	}, 2*time.Second, 15*time.Millisecond, "joining replica must bootstrap accepted head 101 (not lagging 100) and follower-owned cordon 1")
+
+	// 4. Explicit Rewind from a non-owner must be accepted and persisted by the owner.
+	require.True(t, c1.Rewind(90))
+	require.Eventually(t, func() bool {
+		return c0.GetValue() == 90 && c2.GetValue() == 90
+	}, 2*time.Second, 15*time.Millisecond)
+
+	// Verify a fifth pod joining after Rewind bootstraps 90.
+	disc4 := discovery.NewStaticDiscoverer(all)
+	tr4, err := direct.New(direct.Options{
+		Self:           discovery.Peer{ID: "pod-4", Region: "us-east-1"},
+		Listen:         "127.0.0.1:0",
+		Discoverer:     disc4,
+		RequestTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	m4, err := mesh.New(mesh.Options{Transport: tr4, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, m4.Start(ctx))
+	t.Cleanup(func() { _ = m4.Close() })
+	require.Eventually(t, func() bool {
+		return len(m4.Peers(transport.ScopeRegion)) == n
+	}, time.Second, 5*time.Millisecond)
+	reg4 := mesh.NewSharedStateRegistry(ctx, &lg, m4, nil)
+	c4 := reg4.GetCounterInt64("evm/latest/up-guard", 1024)
+	require.Eventually(t, func() bool {
+		return c4.GetValue() == 90
+	}, 2*time.Second, 15*time.Millisecond, "joining replica must bootstrap explicit rewind value 90")
+}
