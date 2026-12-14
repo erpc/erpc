@@ -487,6 +487,10 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 	if (runProcessed || runFinalized) && (polledLatest > 0 || polledFinalized > 0) {
 		e.publishSharedSlot(meshLeader, polledLatest, polledFinalized)
+	} else if meshLeader && trafficSkip {
+		// A busy leader that skipped slot probes on fresh local traffic must still
+		// publish those fresh traffic-observed slots so quiet followers earn trust.
+		e.publishSharedSlot(true, e.LatestSlot(), e.FinalizedSlot())
 	}
 
 	// Liveness verdict from the LOCAL probe outcomes only (never a peer mesh skip):
@@ -906,10 +910,14 @@ func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
+	e.suggestLatestSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestLatestSlotAt(slot int64, at time.Time) {
 	if slot <= 0 {
 		return
 	}
-	e.latestSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.latestSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed lives in the counter's OnValue callback (NewSvmStatePoller):
 	// it also covers traffic-fed and cross-instance updates, and skips values
 	// the counter rejected.
@@ -926,9 +934,13 @@ func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestFinalizedSlot(slot int64) {
+	e.suggestFinalizedSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestFinalizedSlotAt(slot int64, at time.Time) {
 	if slot <= 0 {
 		return
 	}
-	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed: see suggestLatestSlot.
 }

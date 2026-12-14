@@ -118,14 +118,14 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 		return
 	}
 
-	// Use private suggest*Slot helpers so peer slot observations update the
-	// local slot numbers without stamping lastExternal*At (which are reserved
-	// for local client traffic proof of endpoint liveness).
+	// Use private suggest*SlotAt helpers with the validated sentAt timestamp so
+	// peer observations preserve rollback ordering (takenBeforeDrop) and never
+	// stamp lastExternal*At (reserved for local client traffic liveness).
 	if p.Processed > 0 {
-		e.suggestLatestSlot(p.Processed)
+		e.suggestLatestSlotAt(p.Processed, sentAt)
 	}
 	if p.Finalized > 0 {
-		e.suggestFinalizedSlot(p.Finalized)
+		e.suggestFinalizedSlotAt(p.Finalized, sentAt)
 	}
 	if p.FirstAvailableKnown && !e.firstAvailableSlotKnown.Load() {
 		e.firstAvailableSlotShared.TryUpdate(e.appCtx, p.FirstAvailable, sentAt)
@@ -166,8 +166,9 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 	}
 
 	// Never skip local slot probes when this instance has observed local probe
-	// failures or marked the endpoint unhealthy: verify local liveness directly.
-	if !e.healthy.Load() || e.consecutiveDeadPolls > 0 {
+	// failures or marked the endpoint unhealthy (including shred-lag cordons):
+	// verify local liveness and processed slot progression directly.
+	if !e.IsHealthy() || e.consecutiveDeadPolls > 0 {
 		return false, false, false
 	}
 

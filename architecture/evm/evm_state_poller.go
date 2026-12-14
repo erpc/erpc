@@ -2300,12 +2300,13 @@ func (e *EvmStatePoller) pollFinalizedShadow(ctx context.Context, debounce time.
 			// broker lease never extends caller wait beyond UpdateMaxWait or steals
 			// execution budget from the upstream RPC.
 			_ = e.tryFinalizedMeshSkip(e.appCtx, debounce)
+			started := time.Now()
 			fctx, cancel := context.WithTimeout(e.appCtx, fetchTimeout)
 			val, err := e.fetchFinalized(fctx)
 			cancel()
 			e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
 			if err == nil && val > 0 {
-				e.finalizedBlockShared.TryUpdate(e.appCtx, val, time.Now())
+				e.finalizedBlockShared.TryUpdate(e.appCtx, val, started)
 			}
 			e.shadowFinalizedMu.Lock()
 			e.shadowFinalizedErr = err

@@ -2,6 +2,9 @@ package erpc
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -98,6 +101,89 @@ func TestDemandMeshHub_WarmsPeerAndSustainsShortCooldownAcrossWindows(t *testing
 	nwTiny := &Network{pollDemand: common.NewPollDemand(10*time.Millisecond, nil)}
 	require.Less(t, nwTiny.demandPublishThrottle(), 10*time.Millisecond)
 	require.Equal(t, 10*time.Millisecond/3, nwTiny.demandPublishThrottle())
+
+	// 4. Open local tap holds demand on Pod A WITHOUT any ClientRequested() calls:
+	// Pod A must renew regional heartbeats while the tap stays open (keeping Pod B awake
+	// across cooldown windows), and once Pod A closes the tap, Pod B must go idle again.
+	time.Sleep(shortCooldown + 30*time.Millisecond)
+	nwActiveB.pollDemand.Tick(time.Now())
+	require.False(t, nwActiveB.PollDemandActive(), "Pod B must go quiet before tap renewal test")
+
+	nwActiveA.pollDemand.Hold(func() bool { return true })
+	nwActiveA.notifyLocalTapDemand()
+	require.Eventually(t, func() bool {
+		return nwActiveB.PollDemandActive()
+	}, time.Second, 10*time.Millisecond, "opening a local tap on Pod A must wake sibling Pod B")
+
+	tapDeadline := time.Now().Add(2*shortCooldown + 40*time.Millisecond)
+	for time.Now().Before(tapDeadline) {
+		time.Sleep(35 * time.Millisecond)
+		nwActiveB.pollDemand.Tick(time.Now())
+		require.True(t, nwActiveB.PollDemandActive(), "held local tap on Pod A must sustain Pod B beyond cooldown with zero JSON-RPC requests")
+	}
+
+	// Closing the local tap stops renewal; Pod B must go quiet after shortCooldown!
+	nwActiveA.pollDemand.Hold(func() bool { return false })
+	require.Eventually(t, func() bool {
+		nwActiveB.pollDemand.Tick(time.Now())
+		return !nwActiveB.PollDemandActive()
+	}, time.Second, 20*time.Millisecond, "Pod B must return to idle after Pod A closes its local tap")
+}
+
+func TestDemandMeshHub_ReceiverWithFollowEnabledReturnsToIdle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	upsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+	}))
+	defer upsSrv.Close()
+
+	en := true
+	const shortCooldown = 140 * time.Millisecond
+	cfg := &common.Config{
+		Projects: []*common.ProjectConfig{{
+			Id: "main",
+			Networks: []*common.NetworkConfig{{
+				Architecture:       common.ArchitectureEvm,
+				PollDemandCooldown: common.Duration(shortCooldown),
+				Evm:                &common.EvmNetworkConfig{ChainId: 1},
+				Integrity: &common.IntegrityConfig{
+					IntegritySettings: common.IntegritySettings{
+						Follow: &common.IntegrityFollowConfig{Enabled: &en},
+					},
+				},
+			}},
+			Upstreams: []*common.UpstreamConfig{{
+				Id:       "rpc1",
+				Endpoint: upsSrv.URL,
+				Evm:      &common.EvmUpstreamConfig{ChainId: 1, StatePollerInterval: common.Duration(time.Hour)},
+			}},
+		}},
+	}
+	require.NoError(t, cfg.SetDefaults(nil))
+	e, err := NewERPC(ctx, &lg, nil, nil, nil, cfg)
+	require.NoError(t, err)
+	e.Bootstrap(ctx)
+
+	var nw *Network
+	require.Eventually(t, func() bool {
+		var gerr error
+		nw, gerr = e.GetNetwork(ctx, "main", "evm:1")
+		return gerr == nil && nw != nil && nw.pollDemand != nil
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Delivering a remote heartbeat wakes pollDemand without starting a permanent
+	// ChainTracker.follow tap, so the receiver goes idle again after shortCooldown!
+	nw.applyRemoteDemand()
+	require.True(t, nw.PollDemandActive())
+	require.False(t, nw.pollDemand.Held(), "remote demand heartbeat must not hold a permanent local follow tap")
+	require.Eventually(t, func() bool {
+		nw.pollDemand.Tick(time.Now())
+		return !nw.PollDemandActive()
+	}, time.Second, 20*time.Millisecond, "receiver with integrity.follow enabled must return to idle after remote demand stops")
 }
 
 func TestNewERPC_StatePollersIndependentEnableFlags(t *testing.T) {
@@ -137,4 +223,20 @@ func TestNewERPC_StatePollersIndependentEnableFlags(t *testing.T) {
 	require.False(t, hmCfg.IsEvmLatestEnabled())
 	require.True(t, hmCfg.IsEvmFinalizedEnabled())
 	require.False(t, hmCfg.IsSvmSlotsEnabled())
+
+	// Legacy database.sharedState.headMesh: {enabled: true} without top-level mesh
+	// must keep evmLatest enabled while leaving evmFinalized and svmSlots OFF.
+	legacyCfg := &common.Config{
+		ClusterKey: "legacy-hm",
+		Database: &common.DatabaseConfig{
+			SharedState: &common.SharedStateConfig{
+				ClusterKey: "legacy-hm",
+				HeadMesh:   &common.HeadMeshConfig{Enabled: &en},
+			},
+		},
+	}
+	require.NoError(t, legacyCfg.SetDefaults(nil))
+	require.True(t, legacyCfg.Database.SharedState.HeadMesh.IsEvmLatestEnabled())
+	require.False(t, legacyCfg.Database.SharedState.HeadMesh.IsEvmFinalizedEnabled(), "legacy headMesh must not opt into evmFinalized on upgrade")
+	require.False(t, legacyCfg.Database.SharedState.HeadMesh.IsSvmSlotsEnabled(), "legacy headMesh must not opt into svmSlots on upgrade")
 }

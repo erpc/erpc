@@ -257,6 +257,7 @@ func NewNetwork(
 			network.pollDemand.Hold(func() bool { return len(network.taps.Demand(network.Label())) > 0 })
 			network.sources.demandChanged()
 			evm.DemandChanged(network)
+			network.notifyLocalTapDemand()
 		})
 		network.mempool = mempool.New(projectId, network.Label())
 		network.chainTracker = evm.StartChainTrackers(appCtx, network)

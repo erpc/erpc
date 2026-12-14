@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/mesh/transport"
 )
@@ -85,6 +84,7 @@ func (h *DemandMeshHub) RegisterNetwork(n *Network) {
 	h.mu.Lock()
 	h.networks[n.projectId+"/"+n.networkId] = n
 	h.mu.Unlock()
+	n.notifyLocalTapDemand()
 }
 
 func (h *DemandMeshHub) PublishDemand(_ context.Context, projectId, networkId string) {
@@ -141,11 +141,46 @@ func (n *Network) notifyPeerDemand() {
 	n.demandHub.PublishDemand(n.appCtx, n.projectId, n.networkId)
 }
 
-// applyRemoteDemand activates local pollDemand from a peer's heartbeat without
-// re-broadcasting (preventing gossip loops).
+// notifyLocalTapDemand publishes an immediate demand heartbeat when a local
+// tap holds pollDemand open and renews it on the network's publish throttle
+// until all local taps close (never renewing on the strength of remote heartbeats).
+func (n *Network) notifyLocalTapDemand() {
+	if n == nil || n.demandHub == nil || n.pollDemand == nil || !n.pollDemand.Held() {
+		return
+	}
+	n.notifyPeerDemand()
+	if !n.tapDemandRenewing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer func() {
+			n.tapDemandRenewing.Store(false)
+			if n.appCtx != nil && n.appCtx.Err() == nil && n.pollDemand.Held() {
+				n.notifyLocalTapDemand()
+			}
+		}()
+		interval := n.demandPublishThrottle()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-n.appCtx.Done():
+				return
+			case <-ticker.C:
+				if !n.pollDemand.Held() {
+					return
+				}
+				n.notifyPeerDemand()
+			}
+		}
+	}()
+}
+
+// applyRemoteDemand renews local pollDemand from a peer's heartbeat without
+// re-broadcasting or starting permanent local-only hooks (such as integrity
+// follow taps), so the receiver goes idle again once remote demand stops.
 func (n *Network) applyRemoteDemand() {
 	if n.pollDemand != nil {
 		n.pollDemand.Request()
 	}
-	evm.ClientRequested(n)
 }
