@@ -45,6 +45,7 @@ type Config struct {
 	HealthCheck  *HealthCheckConfig `yaml:"healthCheck,omitempty" json:"healthCheck"`
 	Admin        *AdminConfig       `yaml:"admin,omitempty" json:"admin"`
 	Database     *DatabaseConfig    `yaml:"database,omitempty" json:"database"`
+	Mesh         *MeshConfig        `yaml:"mesh,omitempty" json:"mesh,omitempty"`
 	Projects     []*ProjectConfig   `yaml:"projects,omitempty" json:"projects"`
 	RateLimiters *RateLimiterConfig `yaml:"rateLimiters,omitempty" json:"rateLimiters"`
 	Metrics      *MetricsConfig     `yaml:"metrics,omitempty" json:"metrics"`

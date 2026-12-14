@@ -1,0 +1,283 @@
+package direct
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/erpc/erpc/mesh/discovery"
+	"github.com/erpc/erpc/mesh/transport"
+	"github.com/stretchr/testify/require"
+)
+
+func startDirectCluster(t *testing.T, n int, regionFn func(i int) string, authToken string, reqTimeout time.Duration) ([]*DirectTransport, []*discovery.StaticDiscoverer) {
+	t.Helper()
+	ctx := context.Background()
+	nodes := make([]*DirectTransport, n)
+	discs := make([]*discovery.StaticDiscoverer, n)
+
+	for i := 0; i < n; i++ {
+		discs[i] = discovery.NewStaticDiscoverer(nil)
+		tr, err := New(Options{
+			Self: discovery.Peer{
+				ID:     fmt.Sprintf("pod-%d", i),
+				Region: regionFn(i),
+				Zone:   fmt.Sprintf("%s-a", regionFn(i)),
+			},
+			Listen:                  "127.0.0.1:0",
+			AuthToken:               authToken,
+			Discoverer:              discs[i],
+			RequestTimeout:          reqTimeout,
+			CrossRegionTimeout:      50 * time.Millisecond,
+			CircuitBreakerThreshold: 2,
+			CircuitBreakerCooldown:  500 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tr.Start(ctx))
+		nodes[i] = tr
+	}
+
+	allPeers := make([]discovery.Peer, n)
+	for i := 0; i < n; i++ {
+		allPeers[i] = nodes[i].Self()
+	}
+	for i := 0; i < n; i++ {
+		discs[i].Update(allPeers)
+	}
+	for i := 0; i < n; i++ {
+		nd := nodes[i]
+		require.Eventually(t, func() bool {
+			return len(nd.Peers(transport.ScopeGlobal)) == n-1
+		}, time.Second, 5*time.Millisecond)
+	}
+	t.Cleanup(func() {
+		for _, node := range nodes {
+			_ = node.Close()
+		}
+	})
+	return nodes, discs
+}
+
+func TestDirectTransport_PubSubStoreZstdAndZeroRTTLease(t *testing.T) {
+	nodes, _ := startDirectCluster(t, 3, func(int) string { return "us-east-1" }, "secret-token", 25*time.Millisecond)
+
+	// 1. PubSub topic delivery across all 3 HTTP/2 h2c pods.
+	var mu sync.Mutex
+	got := make(map[string]string)
+	doneCh := make(chan struct{}, 4)
+
+	for i := 1; i < 3; i++ {
+		id := nodes[i].Self().ID
+		nodes[i].RegisterTopic("poller/evm/latest", func(_ context.Context, msg transport.Message) {
+			mu.Lock()
+			got[id] = string(msg.Payload)
+			mu.Unlock()
+			doneCh <- struct{}{}
+		})
+	}
+
+	require.NoError(t, nodes[0].Publish(context.Background(), transport.ScopeRegion, "poller/evm/latest", "eth:1", []byte(`{"n":100}`)))
+	for i := 0; i < 2; i++ {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for HTTP/2 topic push")
+		}
+	}
+	mu.Lock()
+	require.Equal(t, `{"n":100}`, got["pod-1"])
+	require.Equal(t, `{"n":100}`, got["pod-2"])
+	mu.Unlock()
+
+	// 2. Store.Get with zstd compression (> 512B payload) routed to owning peer.
+	bigPayload := bytes.Repeat([]byte(`{"transactionHash":"0xdeadbeef","logs":[]},`), 100)
+	var servedBy atomic.Int32
+	for _, nd := range nodes {
+		nd := nd
+		nd.RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+			if key == "evm:1/0xblock1" && nd.Self().ID == "pod-2" {
+				servedBy.Add(1)
+				return bigPayload, true, nil
+			}
+			return nil, false, nil
+		}, nil)
+	}
+
+	val, peerID, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "evm:1/0xblock1", &transport.GetOptions{
+		PreferredPeer: "pod-2",
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "pod-2", peerID)
+	require.Equal(t, bigPayload, val)
+	require.Equal(t, int32(1), servedBy.Load())
+
+	// 3. Zero-RTT HRW lease elects exactly 1 owner across the 3-node cluster.
+	owners := 0
+	for _, nd := range nodes {
+		won, err := nd.TryAcquireLease(context.Background(), transport.ScopeRegion, "upstream-rpc-1", 15*time.Second)
+		require.NoError(t, err)
+		if won {
+			owners++
+		}
+	}
+	require.Equal(t, 1, owners)
+}
+
+func TestDirectTransport_SlowPeerBoundedTimeoutAndCircuitBreaker(t *testing.T) {
+	nodes, _ := startDirectCluster(t, 2, func(int) string { return "us-east-1" }, "", 10*time.Millisecond)
+
+	// Pod-1 stalls for 80ms — far above pod-0's 10ms Store.Get budget.
+	nodes[1].RegisterStore("chain/receipts", func(ctx context.Context, _ string) ([]byte, bool, error) {
+		select {
+		case <-time.After(80 * time.Millisecond):
+			return []byte("late"), true, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}, nil)
+
+	// Two timeouts trip pod-1's circuit breaker (threshold=2).
+	for attempt := 0; attempt < 2; attempt++ {
+		start := time.Now()
+		_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "k1", nil)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.False(t, found)
+		require.Less(t, elapsed, 40*time.Millisecond, "must enforce hard Get deadline")
+	}
+
+	// Third call must short-circuit instantaneously via open breaker (< 1ms).
+	require.Equal(t, 1, nodes[0].Breaker().OpenCount(time.Now()))
+	start := time.Now()
+	_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "k1", nil)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Less(t, time.Since(start), 2*time.Millisecond, "breaker open must return immediately")
+}
+
+func TestDirectTransport_RegionVsGlobalScoping(t *testing.T) {
+	nodes, _ := startDirectCluster(t, 3, func(i int) string {
+		if i < 2 {
+			return "us-east-1"
+		}
+		return "eu-central-1"
+	}, "", 25*time.Millisecond)
+
+	// Regional scope on pod-0 sees only pod-1, NOT eu-central-1 pod-2.
+	regPeers := nodes[0].Peers(transport.ScopeRegion)
+	require.Len(t, regPeers, 1)
+	require.Equal(t, "pod-1", regPeers[0].ID)
+
+	// Global scope sees both pod-1 and pod-2 and can pull immutable data cross-region.
+	globPeers := nodes[0].Peers(transport.ScopeGlobal)
+	require.Len(t, globPeers, 2)
+
+	nodes[2].RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+		if key == "immutable-block" {
+			return []byte("eu-data"), true, nil
+		}
+		return nil, false, nil
+	}, nil)
+
+	// Regional pull misses because pod-2 is in another region.
+	_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "immutable-block", nil)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// Global pull succeeds across regions.
+	val, peerID, found, err := nodes[0].Get(context.Background(), transport.ScopeGlobal, "chain/receipts", "immutable-block", nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "pod-2", peerID)
+	require.Equal(t, []byte("eu-data"), val)
+}
+
+func TestDirectTransport_DNSHandshakeEnrichmentAndGossipDedup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Handshake enrichment: DNS-like IP-only discovery (no ID, no Region)
+	// learns peer ID, Region, Zone and filters Self automatically.
+	disc0 := discovery.NewStaticDiscoverer(nil)
+	disc1 := discovery.NewStaticDiscoverer(nil)
+	n0, err := New(Options{
+		Self:              discovery.Peer{ID: "alpha", Region: "us-west-2", Zone: "us-west-2a"},
+		Listen:            "127.0.0.1:0",
+		Discoverer:        disc0,
+		DirectFanoutLimit: 1, // force gossip mode with TTL
+		GossipFanout:      2,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n0.Start(ctx))
+	defer n0.Close()
+
+	n1, err := New(Options{
+		Self:              discovery.Peer{ID: "beta", Region: "us-west-2", Zone: "us-west-2b"},
+		Listen:            "127.0.0.1:0",
+		Discoverer:        disc1,
+		DirectFanoutLimit: 1,
+		GossipFanout:      2,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n1.Start(ctx))
+	defer n1.Close()
+
+	n2, err := New(Options{
+		Self:              discovery.Peer{ID: "gamma", Region: "us-west-2", Zone: "us-west-2c"},
+		Listen:            "127.0.0.1:0",
+		Discoverer:        discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: n1.Self().Addr}}),
+		DirectFanoutLimit: 1,
+		GossipFanout:      2,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n2.Start(ctx))
+	defer n2.Close()
+
+	// Feed IP-only (Addr-only) DNS-style records including Self into n0 and n1.
+	disc0.Update([]discovery.Peer{
+		{Addr: n0.Self().Addr},
+		{Addr: n1.Self().Addr},
+	})
+	disc1.Update([]discovery.Peer{
+		{Addr: n0.Self().Addr},
+		{Addr: n1.Self().Addr},
+		{Addr: n2.Self().Addr},
+	})
+
+	require.Eventually(t, func() bool {
+		ps := n0.Peers(transport.ScopeRegion)
+		return len(ps) == 1 && ps[0].ID == "beta" && ps[0].Zone == "us-west-2b"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		return len(n1.Peers(transport.ScopeRegion)) == 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// 2. Gossip forwarding from n0 -> n1 -> n2 delivers exactly once (deduped).
+	var recv2 atomic.Int32
+	n2.RegisterTopic("gossip/test", func(_ context.Context, msg transport.Message) {
+		if string(msg.Payload) == "hello-gossip" {
+			recv2.Add(1)
+		}
+	})
+
+	// Make n0 see 2 peers? With DirectFanoutLimit=1 and 1 peer (n1), n0 sends direct;
+	// test n1 (2 peers > limit 1) publishing in gossip mode reaching both n0 and n2 once!
+	var recv0 atomic.Int32
+	n0.RegisterTopic("gossip/test", func(_ context.Context, msg transport.Message) {
+		if string(msg.Payload) == "hello-gossip" {
+			recv0.Add(1)
+		}
+	})
+	require.NoError(t, n1.Publish(ctx, transport.ScopeRegion, "gossip/test", "k", []byte("hello-gossip")))
+	require.Eventually(t, func() bool {
+		return recv0.Load() == 1 && recv2.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, int32(1), recv0.Load())
+	require.Equal(t, int32(1), recv2.Load())
+}

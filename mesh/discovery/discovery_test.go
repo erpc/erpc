@@ -1,0 +1,175 @@
+package discovery
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestStaticDiscoverer(t *testing.T) {
+	d := NewStaticDiscoverer([]Peer{
+		{ID: "pod-b", Addr: "10.0.0.2:4090", Region: "us-east-1"},
+		{ID: "pod-a", Addr: "10.0.0.1:4090", Region: "us-east-1"},
+		{ID: "pod-a", Addr: "10.0.0.1:4090", Region: "us-east-1"}, // duplicate
+	})
+	defer d.Close()
+
+	peers := d.Peers()
+	require.Len(t, peers, 2)
+	require.Equal(t, "pod-a", peers[0].ID)
+	require.Equal(t, "pod-b", peers[1].ID)
+
+	ch, unsub := d.Subscribe()
+	defer unsub()
+	select {
+	case snap := <-ch:
+		require.Len(t, snap, 2)
+	case <-time.After(time.Second):
+		t.Fatal("expected initial snapshot")
+	}
+
+	d.Update([]Peer{{ID: "pod-c", Addr: "10.0.0.3:4090", Region: "eu-central-1"}})
+	select {
+	case snap := <-ch:
+		require.Len(t, snap, 1)
+		require.Equal(t, "pod-c", snap[0].ID)
+		require.Equal(t, "eu-central-1", snap[0].Region)
+	case <-time.After(time.Second):
+		t.Fatal("expected updated snapshot")
+	}
+}
+
+type fakeDNSResolver struct {
+	ips  []net.IPAddr
+	srvs []*net.SRV
+}
+
+func (f *fakeDNSResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	return f.ips, nil
+}
+
+func (f *fakeDNSResolver) LookupSRV(_ context.Context, _, _, _ string) (string, []*net.SRV, error) {
+	return "", f.srvs, nil
+}
+
+func TestDNSDiscoverer_AAndSRV(t *testing.T) {
+	ctx := context.Background()
+
+	// A/AAAA lookup
+	dA, err := NewDNSDiscoverer(DNSOptions{
+		Hostname:        "erpc.internal",
+		Port:            4090,
+		RecordType:      "a",
+		Region:          "us-west-2",
+		RefreshInterval: 50 * time.Millisecond,
+		Resolver: &fakeDNSResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("10.0.1.10")},
+				{IP: net.ParseIP("10.0.1.11")},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, dA.Start(ctx))
+	defer dA.Close()
+
+	peers := dA.Peers()
+	require.Len(t, peers, 2)
+	require.Equal(t, "10.0.1.10:4090", peers[0].Addr)
+	require.Equal(t, "us-west-2", peers[0].Region)
+
+	// SRV lookup
+	dSRV, err := NewDNSDiscoverer(DNSOptions{
+		Hostname:        "_mesh._tcp.erpc.internal",
+		RecordType:      "srv",
+		RefreshInterval: 50 * time.Millisecond,
+		Resolver: &fakeDNSResolver{
+			srvs: []*net.SRV{
+				{Target: "pod-1.erpc.internal.", Port: 4091},
+				{Target: "pod-2.erpc.internal.", Port: 4092},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, dSRV.Start(ctx))
+	defer dSRV.Close()
+
+	peers = dSRV.Peers()
+	require.Len(t, peers, 2)
+	require.Equal(t, "pod-1.erpc.internal:4091", peers[0].Addr)
+	require.Equal(t, "pod-2.erpc.internal:4092", peers[1].Addr)
+}
+
+func TestKubernetesDiscoverer_EndpointSlices(t *testing.T) {
+	readyTrue := true
+	readyFalse := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "Bearer test-sa-token", r.Header.Get("Authorization"))
+		require.Equal(t, "/apis/discovery.k8s.io/v1/namespaces/erpc-ns/endpointslices", r.URL.Path)
+		require.Equal(t, "kubernetes.io/service-name=erpc-headless", r.URL.Query().Get("labelSelector"))
+
+		resp := k8sEndpointSliceList{
+			Items: []k8sEndpointSlice{
+				{
+					Ports: []k8sEndpointPort{
+						{Name: "http", Port: 4000},
+						{Name: "mesh", Port: 4090},
+					},
+					Endpoints: []k8sEndpoint{
+						{
+							Addresses:  []string{"10.1.0.10"},
+							Conditions: &k8sEndpointConditions{Ready: &readyTrue},
+							Zone:       "us-east-1a",
+							TargetRef:  &k8sEndpointTargetRef{Name: "erpc-0"},
+						},
+						{
+							Addresses:  []string{"10.1.0.11"},
+							Conditions: &k8sEndpointConditions{Ready: &readyFalse},
+							Zone:       "us-east-1b",
+							TargetRef:  &k8sEndpointTargetRef{Name: "erpc-1"},
+						},
+						{
+							Addresses:  []string{"10.1.0.12"},
+							Conditions: &k8sEndpointConditions{Ready: &readyTrue},
+							Zone:       "us-east-1c",
+							TargetRef:  &k8sEndpointTargetRef{Name: "erpc-2"},
+						},
+					},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	k, err := NewKubernetesDiscoverer(KubernetesOptions{
+		APIServer:       srv.URL,
+		Namespace:       "erpc-ns",
+		Service:         "erpc-headless",
+		PortName:        "mesh",
+		Region:          "us-east-1",
+		Token:           "test-sa-token",
+		HTTPClient:      srv.Client(),
+		RefreshInterval: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, k.Start(context.Background()))
+	defer k.Close()
+
+	peers := k.Peers()
+	require.Len(t, peers, 2)
+	require.Equal(t, "erpc-0", peers[0].ID)
+	require.Equal(t, "10.1.0.10:4090", peers[0].Addr)
+	require.Equal(t, "us-east-1a", peers[0].Zone)
+	require.Equal(t, "erpc-2", peers[1].ID)
+	require.Equal(t, "10.1.0.12:4090", peers[1].Addr)
+	require.Equal(t, "us-east-1c", peers[1].Zone)
+}

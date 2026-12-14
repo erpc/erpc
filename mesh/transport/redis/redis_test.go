@@ -1,0 +1,137 @@
+package redistransport
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/mesh/discovery"
+	"github.com/erpc/erpc/mesh/transport"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeRedisBackend struct {
+	mu     sync.Mutex
+	kv     map[string][]byte
+	subs   map[string][]chan []byte
+	leases map[string]string
+}
+
+func newFakeRedisBackend() *fakeRedisBackend {
+	return &fakeRedisBackend{
+		kv:     make(map[string][]byte),
+		subs:   make(map[string][]chan []byte),
+		leases: make(map[string]string),
+	}
+}
+
+func (f *fakeRedisBackend) Get(_ context.Context, _, part, key string, _ interface{}) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.kv[part+":"+key]
+	if !ok {
+		return nil, common.NewErrRecordNotFound(part, key, "fake")
+	}
+	return bytes.Clone(v), nil
+}
+
+func (f *fakeRedisBackend) Set(_ context.Context, part, key string, value []byte, _ *time.Duration) error {
+	f.mu.Lock()
+	f.kv[part+":"+key] = bytes.Clone(value)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeRedisBackend) PublishRaw(_ context.Context, channel string, payload []byte) error {
+	f.mu.Lock()
+	chs := append([]chan []byte(nil), f.subs[channel]...)
+	f.mu.Unlock()
+	for _, ch := range chs {
+		select {
+		case ch <- bytes.Clone(payload):
+		default:
+		}
+	}
+	return nil
+}
+
+func (f *fakeRedisBackend) SubscribeRaw(_ context.Context, channel string) (<-chan []byte, func(), error) {
+	ch := make(chan []byte, 32)
+	f.mu.Lock()
+	f.subs[channel] = append(f.subs[channel], ch)
+	f.mu.Unlock()
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			f.mu.Lock()
+			list := f.subs[channel]
+			for i, c := range list {
+				if c == ch {
+					f.subs[channel] = append(list[:i], list[i+1:]...)
+					break
+				}
+			}
+			f.mu.Unlock()
+			close(ch)
+		})
+	}, nil
+}
+
+func (f *fakeRedisBackend) TryAcquireHeadLease(_ context.Context, key, owner string, _ time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.leases[key]
+	if !ok || cur == owner {
+		f.leases[key] = owner
+		return true, nil
+	}
+	return false, nil
+}
+
+func TestRedisTransport_TopicStoreAndLease(t *testing.T) {
+	backend := newFakeRedisBackend()
+	ctx := context.Background()
+
+	t1, err := New(Options{Self: discovery.Peer{ID: "pod-1", Region: "us-east-1"}, Backend: backend})
+	require.NoError(t, err)
+	t2, err := New(Options{Self: discovery.Peer{ID: "pod-2", Region: "us-east-1"}, Backend: backend})
+	require.NoError(t, err)
+	require.NoError(t, t1.Start(ctx))
+	require.NoError(t, t2.Start(ctx))
+	defer t1.Close()
+	defer t2.Close()
+
+	got := make(chan string, 1)
+	t2.RegisterTopic("poller/evm/latest", func(_ context.Context, msg transport.Message) {
+		got <- string(msg.Payload)
+	})
+	time.Sleep(20 * time.Millisecond)
+
+	require.NoError(t, t1.Publish(ctx, transport.ScopeRegion, "poller/evm/latest", "k1", []byte(`{"n":42}`)))
+	select {
+	case v := <-got:
+		require.Equal(t, `{"n":42}`, v)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for redis topic push")
+	}
+
+	// Store Put + Get with zstd round-trip
+	big := bytes.Repeat([]byte("receipt-json-entry,"), 80)
+	require.NoError(t, t1.Put(ctx, transport.ScopeRegion, "chain/receipts", "evm:1/0xabc", big, time.Minute))
+	val, peerID, found, err := t2.Get(ctx, transport.ScopeRegion, "chain/receipts", "evm:1/0xabc", nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "redis", peerID)
+	require.Equal(t, big, val)
+
+	// Lease election: pod-1 wins, pod-2 loses.
+	w1, err := t1.TryAcquireLease(ctx, transport.ScopeRegion, "up-1", 15*time.Second)
+	require.NoError(t, err)
+	require.True(t, w1)
+	w2, err := t2.TryAcquireLease(ctx, transport.ScopeRegion, "up-1", 15*time.Second)
+	require.NoError(t, err)
+	require.False(t, w2)
+}

@@ -1128,6 +1128,43 @@ var (
 		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
 	}, []string{"project", "network", "event"})
 
+	MetricMeshPeersActive = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "mesh_peers_active",
+		Help:      "Current number of ready remote peer mesh instances visible in scope (region or global).",
+	}, []string{"scope"})
+
+	MetricMeshTopicMessagesTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_topic_messages_total",
+		Help:      "Total peer mesh topic push messages by topic, direction (sent, received), and outcome (ok, dropped, error).",
+	}, []string{"topic", "direction", "outcome"})
+
+	MetricMeshStoreRequestsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_store_requests_total",
+		Help:      "Total peer mesh pull-on-miss store requests by namespace, direction (client, server), and outcome (hit, miss, verify_failed, error).",
+	}, []string{"namespace", "direction", "outcome"})
+
+	MetricMeshStoreDurationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "mesh_store_duration_seconds",
+		Help:      "Peer mesh pull-on-miss store lookup duration in seconds.",
+		Buckets:   []float64{0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05},
+	}, []string{"namespace", "outcome"})
+
+	MetricTrackerHeldAnswerTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "tracker_held_answer_total",
+		Help:      "Total client read requests answered directly from ChainTracker memory or peer mesh store without upstream RPCs.",
+	}, []string{"project", "network", "method", "source"})
+
+	MetricMeshHealthHintsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_health_hints_total",
+		Help:      "Total peer mesh upstream health hint events by kind (cordon, head_bench, getlogs_range) and outcome (published, applied, ignored_local_fresh, ignored_quorum).",
+	}, []string{"kind", "outcome"})
+
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
 	// served Finalized that fewer voters attested than the quorum asks of
 	// the lane's voters (spec §6.4): the others' finalized tags are given
