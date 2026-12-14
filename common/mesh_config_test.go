@@ -1,6 +1,7 @@
 package common
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -80,6 +81,32 @@ pipelines:
 		hm := &HeadMeshConfig{ObserveOnly: cfg.Pipelines.StatePollers.ObserveOnly}
 		require.True(t, hm.IsObserveOnly())
 		require.False(t, (*HeadMeshConfig)(nil).IsObserveOnly())
+	})
+
+	t.Run("mesh auth token is redacted in JSON and YAML output", func(t *testing.T) {
+		raw := `
+enabled: true
+auth:
+  token: "super-secret-mesh-token-123"
+discovery:
+  driver: static
+  static:
+    peers:
+      - addr: "127.0.0.1:4091"
+`
+		var cfg MeshConfig
+		require.NoError(t, yaml.Unmarshal([]byte(raw), &cfg))
+		require.Equal(t, "super-secret-mesh-token-123", cfg.Auth.Token)
+
+		jBytes, err := json.Marshal(&cfg)
+		require.NoError(t, err)
+		require.NotContains(t, string(jBytes), "super-secret-mesh-token-123")
+		require.Contains(t, string(jBytes), "REDACTED")
+
+		yBytes, err := yaml.Marshal(&cfg)
+		require.NoError(t, err)
+		require.NotContains(t, string(yBytes), "super-secret-mesh-token-123")
+		require.Contains(t, string(yBytes), "REDACTED")
 	})
 
 	t.Run("kubernetes discovery validates service or labelSelector", func(t *testing.T) {

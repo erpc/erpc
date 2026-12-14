@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,10 @@ import (
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	gethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	gethtrie "github.com/ethereum/go-ethereum/trie"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -28,6 +34,131 @@ func testHeaderWithBloom(n uint64, hash, parent, bloomHex string) json.RawMessag
 	))
 }
 
+// buildVerifiedBlockAndReceipts constructs a real RLP-hash-verified Ethereum
+// header and matching JSON-RPC receipt array whose MPT receiptsRoot and
+// logsBloom match cryptographically.
+func buildVerifiedBlockAndReceipts(
+	t *testing.T,
+	number uint64,
+	parentHash gethcommon.Hash,
+	txHash gethcommon.Hash,
+	addr gethcommon.Address,
+	topic0 gethcommon.Hash,
+	logData []byte,
+	withReceipts bool,
+) (headerJSON json.RawMessage, blockHashHex string, receiptsJSON json.RawMessage) {
+	t.Helper()
+
+	var rcpts gethtypes.Receipts
+	var blockBloom gethtypes.Bloom
+	var receiptsRoot gethcommon.Hash
+
+	if withReceipts {
+		rcpt := &gethtypes.Receipt{
+			Type:              gethtypes.DynamicFeeTxType,
+			Status:            gethtypes.ReceiptStatusSuccessful,
+			CumulativeGasUsed: 21000,
+			Logs: []*gethtypes.Log{
+				{
+					Address: addr,
+					Topics:  []gethcommon.Hash{topic0},
+					Data:    logData,
+				},
+			},
+		}
+		rcpt.Bloom = gethtypes.CreateBloom(rcpt)
+		blockBloom = rcpt.Bloom
+		rcpts = gethtypes.Receipts{rcpt}
+		receiptsRoot = gethtypes.DeriveSha(rcpts, gethtrie.NewStackTrie(nil))
+	} else {
+		receiptsRoot = gethtypes.EmptyReceiptsHash
+	}
+
+	txRoot := gethtypes.EmptyTxsHash
+	if withReceipts {
+		txRoot = gethcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	}
+
+	hdr := &gethtypes.Header{
+		ParentHash:  parentHash,
+		UncleHash:   gethtypes.EmptyUncleHash,
+		Coinbase:    gethcommon.Address{},
+		Root:        gethtypes.EmptyRootHash,
+		TxHash:      txRoot,
+		ReceiptHash: receiptsRoot,
+		Bloom:       blockBloom,
+		Difficulty:  big.NewInt(0),
+		Number:      new(big.Int).SetUint64(number),
+		GasLimit:    30_000_000,
+		GasUsed:     21000,
+		Time:        1_700_000_000 + number,
+		Extra:       []byte{},
+		MixDigest:   gethcommon.Hash{},
+		Nonce:       gethtypes.BlockNonce{},
+		BaseFee:     big.NewInt(1_000_000_000),
+	}
+	if !withReceipts {
+		hdr.GasUsed = 0
+	}
+	bHash := hdr.Hash()
+	blockHashHex = strings.ToLower(bHash.Hex())
+
+	hdrMap := map[string]any{
+		"number":           hexutil.EncodeUint64(number),
+		"hash":             blockHashHex,
+		"parentHash":       strings.ToLower(hdr.ParentHash.Hex()),
+		"sha3Uncles":       strings.ToLower(hdr.UncleHash.Hex()),
+		"miner":            strings.ToLower(hdr.Coinbase.Hex()),
+		"stateRoot":        strings.ToLower(hdr.Root.Hex()),
+		"transactionsRoot": strings.ToLower(hdr.TxHash.Hex()),
+		"receiptsRoot":     strings.ToLower(hdr.ReceiptHash.Hex()),
+		"logsBloom":        hexutil.Encode(hdr.Bloom[:]),
+		"difficulty":       hexutil.EncodeBig(hdr.Difficulty),
+		"gasLimit":         hexutil.EncodeUint64(hdr.GasLimit),
+		"gasUsed":          hexutil.EncodeUint64(hdr.GasUsed),
+		"timestamp":        hexutil.EncodeUint64(hdr.Time),
+		"extraData":        hexutil.Encode(hdr.Extra),
+		"mixHash":          strings.ToLower(hdr.MixDigest.Hex()),
+		"nonce":            hexutil.Encode(hdr.Nonce[:]),
+		"baseFeePerGas":    hexutil.EncodeBig(hdr.BaseFee),
+	}
+	var err error
+	headerJSON, err = json.Marshal(hdrMap)
+	require.NoError(t, err)
+
+	if !withReceipts {
+		return headerJSON, blockHashHex, json.RawMessage("[]")
+	}
+
+	rcptObj := map[string]any{
+		"type":              hexutil.EncodeUint64(uint64(rcpts[0].Type)),
+		"status":            hexutil.EncodeUint64(rcpts[0].Status),
+		"cumulativeGasUsed": hexutil.EncodeUint64(rcpts[0].CumulativeGasUsed),
+		"gasUsed":           hexutil.EncodeUint64(21000),
+		"blockHash":         blockHashHex,
+		"blockNumber":       hexutil.EncodeUint64(number),
+		"transactionHash":   strings.ToLower(txHash.Hex()),
+		"transactionIndex":  "0x0",
+		"logsBloom":         hexutil.Encode(rcpts[0].Bloom[:]),
+		"logs": []map[string]any{
+			{
+				"address":          strings.ToLower(addr.Hex()),
+				"topics":           []string{strings.ToLower(topic0.Hex())},
+				"data":             hexutil.Encode(logData),
+				"blockHash":        blockHashHex,
+				"blockNumber":      hexutil.EncodeUint64(number),
+				"transactionHash":  strings.ToLower(txHash.Hex()),
+				"transactionIndex": "0x0",
+				"logIndex":         "0x0",
+				"removed":          false,
+			},
+		},
+	}
+	receiptsJSON, err = json.Marshal([]map[string]any{rcptObj})
+	require.NoError(t, err)
+	return headerJSON, blockHashHex, receiptsJSON
+}
+
 type namedLogOnlyNet struct {
 	logOnlyNetwork
 	proj string
@@ -38,7 +169,7 @@ func (n *namedLogOnlyNet) ProjectId() string { return n.proj }
 func (n *namedLogOnlyNet) Id() string        { return n.id }
 func (n *namedLogOnlyNet) Label() string     { return n.id }
 
-func TestChainTracker_HeldAnswersLocalAndPeerMeshZstd(t *testing.T) {
+func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lg := zerolog.Nop()
@@ -88,40 +219,24 @@ func TestChainTracker_HeldAnswersLocalAndPeerMeshZstd(t *testing.T) {
 	hubA.RegisterTracker("main", "evm:1", tA)
 	hubB.RegisterTracker("main", "evm:1", tB)
 
-	// Both pods pin blocks 100 and 101; block 101 has an all-zero logsBloom (proves 0 logs!).
-	h99 := testHash("aa", 99)
-	h100 := testHash("aa", 100)
-	h101 := testHash("aa", 101)
+	// Build real hash-verified blocks 100 (with tx1 + 1 log) and 101 (empty bloom).
+	parent99 := gethcommon.HexToHash(testHash("aa", 99))
+	tx1Hash := gethcommon.HexToHash(testHash("11", 1))
+	tx1 := strings.ToLower(tx1Hash.Hex())
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0Hash := gethcommon.HexToHash(testHash("22", 7))
+	topic0 := strings.ToLower(topic0Hash.Hex())
 
-	nonZeroBloom := "0x" + "01" + hex.EncodeToString(make([]byte, logfilter.BloomLen-1))
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1Hash, addr1, topic0Hash, []byte{0x01}, true)
+	hdr101, h101, _ := buildVerifiedBlockAndReceipts(t, 101, gethcommon.HexToHash(h100), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, nil, false)
+
 	for _, trk := range []*ChainTracker{tA, tB} {
-		trk.Observe("u1", testHeaderWithBloom(100, h100, h99, nonZeroBloom), true)
-		trk.Observe("u1", testHeaderWithBloom(101, h101, h100, zeroBloomHex()), true)
+		trk.Observe("u1", hdr100, true)
+		trk.Observe("u1", hdr101, true)
 		trk.Sync(ctx)
 	}
 
-	// Only Pod A holds full receipts for block 100 (containing tx1 + 1 log from addr1).
-	tx1 := testHash("11", 1)
-	addr1 := "0x000000000000000000000000000000000000abcd"
-	topic0 := testHash("22", 7)
-	receipts100 := json.RawMessage(fmt.Sprintf(`[{
-		"blockHash": "%s",
-		"blockNumber": "0x64",
-		"transactionHash": "%s",
-		"transactionIndex": "0x0",
-		"logsBloom": "%s",
-		"logs": [{
-			"address": "%s",
-			"topics": ["%s"],
-			"data": "0x01",
-			"blockHash": "%s",
-			"blockNumber": "0x64",
-			"transactionHash": "%s",
-			"transactionIndex": "0x0",
-			"logIndex": "0x0"
-		}]
-	}]`, h100, tx1, nonZeroBloom, addr1, topic0, h100, tx1))
-
+	// Only Pod A holds full receipts for block 100.
 	var b100Hash [32]byte
 	require.True(t, decodeHex32(h100, &b100Hash))
 	parsed100, err := parseReceipts(receipts100, b100Hash, tA.heldHeader(b100Hash), false, true)
@@ -146,14 +261,14 @@ func TestChainTracker_HeldAnswersLocalAndPeerMeshZstd(t *testing.T) {
 	require.False(t, ok)
 
 	// Block 101 has zero logsBloom -> proven empty with 0 receipts fetched!
-	f101 := logfilter.Parse([]any{map[string]any{"blockHash": h101, "address": addr1}})
+	f101 := logfilter.Parse([]any{map[string]any{"blockHash": h101, "address": strings.ToLower(addr1.Hex())}})
 	logs101, src, ok := tB.HeldLogs(ctx, f101, false)
 	require.True(t, ok)
 	require.Equal(t, "bloom_empty", src)
 	require.Equal(t, "[]", string(logs101))
 
-	// 2. Pod B has NO local receipts for block 100 -> pulls from Pod A over direct HTTP/2 mesh!
-	// Wait briefly for Pod A's async availability hint to arrive on Pod B.
+	// 2. Pod B has NO local receipts for block 100 -> pulls from Pod A over direct HTTP/2 mesh
+	// and verifies the full receiptsRoot commitment!
 	time.Sleep(20 * time.Millisecond)
 
 	rawB, srcB, okB := tB.HeldBlockReceipts(ctx, "0x64", true)
@@ -167,11 +282,27 @@ func TestChainTracker_HeldAnswersLocalAndPeerMeshZstd(t *testing.T) {
 	require.True(t, okB2)
 	require.Equal(t, "local", srcB2)
 
+	// 3. One-off HTTP HeldLogs queries MUST NOT memoize filter keys in r.matches.
+	for i := 0; i < 40; i++ {
+		distinctAddr := fmt.Sprintf("0x%040x", i+1)
+		f := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": distinctAddr}})
+		_, _, hit := tB.HeldLogs(ctx, f, false)
+		require.True(t, hit)
+	}
+	heldB100 := tB.heldReceiptsOf(b100Hash)
+	require.NotNil(t, heldB100)
+	memoCount := 0
+	heldB100.matches.Range(func(_, _ any) bool {
+		memoCount++
+		return true
+	})
+	require.Equal(t, 0, memoCount, "HTTP HeldLogs queries must not grow per-block r.matches memo")
+
 	// Pod B answers multi-block range [100..101] combining local receipts (100) + bloom_empty (101)!
 	fRange := logfilter.Parse([]any{map[string]any{
 		"fromBlock": "0x64",
 		"toBlock":   "0x65",
-		"address":   addr1,
+		"address":   strings.ToLower(addr1.Hex()),
 		"topics":    []any{topic0},
 	}})
 	logsRange, _, okRange := tB.HeldLogs(ctx, fRange, true)
@@ -182,9 +313,26 @@ func TestChainTracker_HeldAnswersLocalAndPeerMeshZstd(t *testing.T) {
 	fPartial := logfilter.Parse([]any{map[string]any{"fromBlock": "0x63", "toBlock": "0x65"}})
 	_, _, okPartial := tB.HeldLogs(ctx, fPartial, true)
 	require.False(t, okPartial)
+
+	// 4. Reorg orphan safety: reorg block 100 on Pod A to an alternate canonical branch.
+	// Orphaned block 100 receipts remain held for blockHash readers, but HeldTxReceipt MUST fall through!
+	txAlt := gethcommon.HexToHash(testHash("33", 2))
+	hdr100Alt, h100Alt, _ := buildVerifiedBlockAndReceipts(t, 100, parent99, txAlt, addr1, topic0Hash, []byte{0x99}, true)
+	hdr101Alt, h101Alt, _ := buildVerifiedBlockAndReceipts(t, 101, gethcommon.HexToHash(h100Alt), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, nil, false)
+	hdr102Alt, _, _ := buildVerifiedBlockAndReceipts(t, 102, gethcommon.HexToHash(h101Alt), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, nil, false)
+	tA.Observe("u1", hdr100Alt, true)
+	tA.Observe("u1", hdr101Alt, true)
+	tA.Observe("u1", hdr102Alt, true)
+	tA.Sync(ctx)
+
+	pin100, pinned := tA.View().PinAt(100)
+	require.True(t, pinned)
+	require.NotEqual(t, b100Hash, pin100.Hash, "block 100 must have reorged to alternate hash")
+	_, okOrphanTx := tA.HeldTxReceipt(tx1)
+	require.False(t, okOrphanTx, "HeldTxReceipt must not serve a transaction receipt from an orphaned block")
 }
 
-func TestReceiptMeshHub_RejectsCorruptedPeerReceipts(t *testing.T) {
+func TestReceiptMeshHub_RejectsTamperedReceiptsAndUnverifiedHeaders(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lg := zerolog.Nop()
@@ -211,10 +359,19 @@ func TestReceiptMeshHub_RejectsCorruptedPeerReceipts(t *testing.T) {
 		return len(mGood.Peers(transport.ScopeRegion)) == 1
 	}, time.Second, 5*time.Millisecond)
 
-	// Bad peer serves forged receipts naming the wrong blockHash.
-	wrongHash := testHash("ff", 999)
+	parent99 := gethcommon.HexToHash(testHash("bb", 99))
+	tx1 := gethcommon.HexToHash(testHash("44", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("55", 7))
+
+	// Valid block 100 header has log data = 0x01; malicious peer swaps log data to 0x02
+	// while keeping blockHash, blockNumber, txHash, txIndex, logIndex, AND logsBloom IDENTICAL!
+	hdr100, h100, validReceipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x01}, true)
+	tamperedReceipts100 := json.RawMessage(strings.Replace(string(validReceipts100), `"data":"0x01"`, `"data":"0x02"`, 1))
+	require.NotEqual(t, string(validReceipts100), string(tamperedReceipts100))
+
 	trBad.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
-		return []byte(fmt.Sprintf(`[{"blockHash":"%s","blockNumber":"0x64","logs":[]}]`, wrongHash)), true, nil
+		return tamperedReceipts100, true, nil
 	}, nil)
 
 	hubGood := NewReceiptMeshHub(mGood, transport.ScopeRegion, time.Minute)
@@ -222,15 +379,36 @@ func TestReceiptMeshHub_RejectsCorruptedPeerReceipts(t *testing.T) {
 	tGood := StartChainTrackers(ctx, netGood)
 	hubGood.RegisterTracker("main", "evm:1", tGood)
 
-	h99 := testHash("bb", 99)
-	h100 := testHash("bb", 100)
-	tGood.Observe("u1", testHeaderWithBloom(100, h100, h99, zeroBloomHex()), true)
+	tGood.Observe("u1", hdr100, true)
 	tGood.Sync(ctx)
 
-	// Good peer MUST reject the forged receipts from bad-peer.
+	// 1. Even with matching blockHash and logsBloom, altered log data breaks receiptsRoot -> REJECTED!
 	var b100 [32]byte
 	require.True(t, decodeHex32(h100, &b100))
 	r, _, hit := hubGood.PullReceipts(ctx, "main", "evm:1", b100, tGood.heldHeader(b100), tGood.fetch.bloom, false)
-	require.False(t, hit)
+	require.False(t, hit, "tampered receipt payload with matching blockHash and bloom must be rejected via receiptsRoot")
 	require.Nil(t, r)
+
+	// 2. Unverified (synthetic-hash) local header must fail closed and never accept peer receipts.
+	hFake := testHash("cc", 200)
+	tGood.Observe("u1", testHeaderWithBloom(200, hFake, h100, zeroBloomHex()), true)
+	tGood.Sync(ctx)
+	var b200 [32]byte
+	require.True(t, decodeHex32(hFake, &b200))
+	trBad.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return []byte("[]"), true, nil
+	}, nil)
+	rUnv, _, hitUnv := hubGood.PullReceipts(ctx, "main", "evm:1", b200, tGood.heldHeader(b200), tGood.fetch.bloom, false)
+	require.False(t, hitUnv, "unverified header must not accept peer receipts")
+	require.Nil(t, rUnv)
+
+	// 3. Expired deadline context must never return a hit even when peer serves valid receipts.
+	trBad.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return validReceipts100, true, nil
+	}, nil)
+	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Millisecond))
+	defer cancelExpired()
+	rExp, _, hitExp := hubGood.PullReceipts(expiredCtx, "main", "evm:1", b100, tGood.heldHeader(b100), tGood.fetch.bloom, false)
+	require.False(t, hitExp, "expired context must not accept peer receipts")
+	require.Nil(t, rExp)
 }

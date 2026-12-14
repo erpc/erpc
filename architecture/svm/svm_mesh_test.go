@@ -2,6 +2,7 @@ package svm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/mesh/discovery"
@@ -22,23 +24,48 @@ import (
 
 type countingSvmUpstream struct {
 	fakeUpstreamForPoller
-	slot        atomic.Int64
-	getSlotCnt  atomic.Int32
+	slot          atomic.Int64
+	getSlotCnt    atomic.Int32
+	procCnt       atomic.Int32
+	finCnt        atomic.Int32
+	failFinalized atomic.Bool
+	failShred     atomic.Bool
+	failAll       atomic.Bool
 }
 
 func (u *countingSvmUpstream) Forward(_ context.Context, req *common.NormalizedRequest, _ bool, _ bool) (*common.NormalizedResponse, error) {
+	if u.failAll.Load() {
+		return nil, context.DeadlineExceeded
+	}
 	jrq, err := req.JsonRpcRequest()
 	if err != nil {
 		return nil, err
 	}
 	if strings.EqualFold(jrq.Method, "getSlot") {
 		u.getSlotCnt.Add(1)
+		isFinalized := false
+		if len(jrq.Params) > 0 {
+			if m, ok := jrq.Params[0].(map[string]any); ok && m["commitment"] == "finalized" {
+				isFinalized = true
+			}
+		}
+		if isFinalized {
+			u.finCnt.Add(1)
+			if u.failFinalized.Load() {
+				return nil, errors.New("finalized probe timeout")
+			}
+		} else {
+			u.procCnt.Add(1)
+		}
 		s := u.slot.Load()
 		return common.NewNormalizedResponse().WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(fmt.Sprintf("%d", s)), nil),
 		), nil
 	}
 	if strings.EqualFold(jrq.Method, "getMaxShredInsertSlot") {
+		if u.failShred.Load() {
+			return nil, errors.New("shred probe timeout")
+		}
 		s := u.slot.Load()
 		return common.NewNormalizedResponse().WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(fmt.Sprintf("%d", s)), nil),
@@ -151,21 +178,45 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 		require.Equal(t, before, ups[i].getSlotCnt.Load(), "follower svm-pod-%d must skip getSlot while leader is fresh", i)
 	}
 
-	// ObserveOnly shadow mode emits svm_shadow_follower_skip without skipping local getSlot polls.
+	// Partial leader failure: leader keeps getting processed slots while its finalized probe fails.
+	// Follower must still skip processed ONLY and continue polling finalized locally!
 	followerIdx := (leaderIdx + 1) % n
-	observe := true
-	pollers[followerIdx].slotMeshCfg.ObserveOnly = &observe
-	beforeShadowCalls := ups[followerIdx].getSlotCnt.Load()
-	beforeShadowMetric := testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricHeadMeshEventsTotal, "prj", ups[followerIdx].NetworkId(), "svm_shadow_follower_skip",
-	))
+	ups[leaderIdx].failFinalized.Store(true)
+	ups[leaderIdx].slot.Store(500030)
+	time.Sleep(25 * time.Millisecond)
+	require.NoError(t, pollers[leaderIdx].Poll(ctx))
+	time.Sleep(30 * time.Millisecond)
+
+	pollers[followerIdx].lastExternalLatestAt.Store(0)
+	pollers[followerIdx].lastExternalFinalizedAt.Store(0)
+	beforeProc := ups[followerIdx].procCnt.Load()
+	beforeFin := ups[followerIdx].finCnt.Load()
+	require.NoError(t, pollers[followerIdx].Poll(ctx))
+	require.Equal(t, beforeProc, ups[followerIdx].procCnt.Load(), "follower still skips processed while leader provides processed")
+	require.Greater(t, ups[followerIdx].finCnt.Load(), beforeFin, "follower must poll finalized locally when leader stops providing finalized")
+	ups[leaderIdx].failFinalized.Store(false)
+
+	// Local liveness isolation: even while leader keeps publishing healthy slots, if the follower's
+	// own local upstream path fails, peer slot skips must NOT reset consecutiveDeadPolls or mask
+	// the outage. First prove a single failed local shred probe during a mesh-skipped tick increments
+	// consecutiveDeadPolls (never cleared by meshSkip), then prove a sustained local outage trips healthy=false.
+	for round := int64(1); round <= 2; round++ {
+		ups[leaderIdx].slot.Store(500040 + round)
+		time.Sleep(25 * time.Millisecond)
+		require.NoError(t, pollers[leaderIdx].Poll(ctx))
+	}
+	time.Sleep(25 * time.Millisecond)
+	ups[followerIdx].failAll.Store(true)
+	for k := 0; k < deadPollsBeforeUnhealthy; k++ {
+		time.Sleep(25 * time.Millisecond)
+		require.NoError(t, pollers[followerIdx].Poll(ctx))
+		require.Equal(t, k+1, pollers[followerIdx].consecutiveDeadPolls, "mesh slot skip must not reset consecutiveDeadPolls on local probe failure")
+	}
+	require.False(t, pollers[followerIdx].healthy.Load(), "mesh slot skip must not mask local upstream failure")
+	ups[followerIdx].failAll.Store(false)
 	time.Sleep(25 * time.Millisecond)
 	require.NoError(t, pollers[followerIdx].Poll(ctx))
-	require.Greater(t, ups[followerIdx].getSlotCnt.Load(), beforeShadowCalls, "observeOnly must still run local getSlot poll")
-	require.Equal(t, beforeShadowMetric+1, testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricHeadMeshEventsTotal, "prj", ups[followerIdx].NetworkId(), "svm_shadow_follower_skip",
-	)))
-	pollers[followerIdx].slotMeshCfg.ObserveOnly = nil
+	require.True(t, pollers[followerIdx].healthy.Load())
 
 	// If leader goes silent past DefaultPollInterval (400ms) + FallbackAfter (250ms),
 	// follower automatically falls back to local getSlot polling.
@@ -174,4 +225,79 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 	before := ups[followerIdx].getSlotCnt.Load()
 	require.NoError(t, pollers[followerIdx].Poll(ctx))
 	require.Greater(t, ups[followerIdx].getSlotCnt.Load(), before, "follower must resume local getSlot polling when leader stops")
+}
+
+func TestSvmStatePoller_SlotMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, obs := true, true
+
+	makePoller := func(podID string, observeOnly bool) (*SvmStatePoller, *countingSvmUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(500 * time.Millisecond),
+		}
+		if observeOnly {
+			hmCfg.ObserveOnly = &obs
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey: "svm-obs",
+			HeadMesh:   hmCfg,
+		}, podID, hub.NewConnector(ctx, mem))
+		u := &countingSvmUpstream{}
+		u.slot.Store(600000)
+		p := NewSvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.SetDebounceInterval(20 * time.Millisecond)
+		return p, u
+	}
+
+	pLeader, uLeader := makePoller("svm-leader", false)
+	pShadow, uShadow := makePoller("svm-shadow", true)
+	time.Sleep(30 * time.Millisecond)
+
+	for round := int64(1); round <= 3; round++ {
+		uLeader.slot.Store(600000 + round)
+		require.NoError(t, pLeader.Poll(ctx))
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		pShadow.slotMeshMu.RLock()
+		defer pShadow.slotMeshMu.RUnlock()
+		return pShadow.procLeaderRun >= svmMeshTrustRun && pShadow.finLeaderRun >= svmMeshTrustRun
+	}, time.Second, 10*time.Millisecond)
+
+	// Peer update arrived immediately before due local poll; observeOnly must NOT call Suggest*Slot
+	// and must still execute local getSlot RPCs while emitting svm_shadow_follower_skip.
+	beforeCalls := uShadow.getSlotCnt.Load()
+	beforeShadow := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", uShadow.NetworkId(), "svm_shadow_follower_skip",
+	))
+	require.NoError(t, pShadow.Poll(ctx))
+	require.Greater(t, uShadow.getSlotCnt.Load(), beforeCalls, "observeOnly must still run local getSlot poll right after peer sample")
+	require.Equal(t, beforeShadow+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", uShadow.NetworkId(), "svm_shadow_follower_skip",
+	)))
+}
+
+func TestSvmStatePoller_SvmSlotsEnableFlag(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	mem, err := data.NewMemoryConnector(ctx, &lg, "mem-svm-flag", &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+	require.NoError(t, err)
+	en, off := true, false
+	reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+		ClusterKey: "svm-flag",
+		HeadMesh: &common.HeadMeshConfig{
+			Enabled:  &en,
+			SvmSlots: &off,
+		},
+	}, "pod-svm-off", hub.NewConnector(ctx, mem))
+	p := NewSvmStatePoller("prj", ctx, &lg, &countingSvmUpstream{}, health.NewTracker(&lg, "prj", time.Minute), reg)
+	require.Nil(t, p.sharedSlot, "svmSlots: false must disable SVM slot mesh even when HeadMesh is enabled")
 }

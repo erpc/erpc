@@ -6,6 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,4 +175,41 @@ func TestKubernetesDiscoverer_EndpointSlices(t *testing.T) {
 	require.Equal(t, "erpc-2", peers[1].ID)
 	require.Equal(t, "10.1.0.12:4090", peers[1].Addr)
 	require.Equal(t, "us-east-1c", peers[1].Zone)
+}
+
+func TestKubernetesDiscoverer_TokenRotation(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token-v1\n"), 0o600))
+
+	var lastAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	k, err := NewKubernetesDiscoverer(KubernetesOptions{
+		APIServer:       srv.URL,
+		Namespace:       "erpc-ns",
+		Service:         "erpc-headless",
+		TokenPath:       tokenFile,
+		HTTPClient:      srv.Client(),
+		RefreshInterval: 20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, k.Start(context.Background()))
+	defer k.Close()
+
+	require.Eventually(t, func() bool {
+		v, _ := lastAuth.Load().(string)
+		return v == "Bearer token-v1"
+	}, time.Second, 10*time.Millisecond)
+
+	// Rotate the mounted projected service-account token file and verify refresh picks it up.
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token-v2\n"), 0o600))
+	require.Eventually(t, func() bool {
+		v, _ := lastAuth.Load().(string)
+		return v == "Bearer token-v2"
+	}, time.Second, 10*time.Millisecond)
 }

@@ -129,30 +129,107 @@ func TestEvmStatePoller_FinalizedMeshZeroRedisAndLeaderFailover(t *testing.T) {
 		require.Equal(t, before, ups[i].calls.Load(), "follower pod-%d must skip finalized RPCs while leader is fresh", i)
 	}
 
-	// ObserveOnly shadow mode emits finalized_shadow_follower_skip without skipping local polls.
-	followerIdx := (leaderIdx + 1) % n
-	observe := true
-	pollers[followerIdx].headMeshCfg.ObserveOnly = &observe
-	beforeShadowCalls := ups[followerIdx].calls.Load()
-	beforeShadowMetric := testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricHeadMeshEventsTotal, "prj", pollers[followerIdx].netLabel(), "finalized_shadow_follower_skip",
-	))
-	time.Sleep(25 * time.Millisecond)
-	_, err := pollers[followerIdx].PollFinalizedBlockNumber(ctx)
-	require.NoError(t, err)
-	require.Greater(t, ups[followerIdx].calls.Load(), beforeShadowCalls, "observeOnly must still run local finalized poll")
-	require.Equal(t, beforeShadowMetric+1, testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricHeadMeshEventsTotal, "prj", pollers[followerIdx].netLabel(), "finalized_shadow_follower_skip",
-	)))
-	require.False(t, pollers[followerIdx].HeadMeshCovers(time.Now()), "observeOnly must not report HeadMeshCovers")
-	pollers[followerIdx].headMeshCfg.ObserveOnly = nil
-
 	// Simulate leader stopping: after budget (debounce 20ms + fallbackAfter 300ms), follower falls back locally!
+	followerIdx := (leaderIdx + 1) % n
 	time.Sleep(400 * time.Millisecond)
 	ups[followerIdx].blockNum.Store(1010)
 	beforeFallback := ups[followerIdx].calls.Load()
-	_, err = pollers[followerIdx].PollFinalizedBlockNumber(ctx)
+	_, err := pollers[followerIdx].PollFinalizedBlockNumber(ctx)
 	require.NoError(t, err)
 	require.Greater(t, ups[followerIdx].calls.Load(), beforeFallback, "follower must fall back locally when leader goes stale")
 	_ = data.HeadMeshSchemaVersion
+}
+
+func TestEvmStatePoller_FinalizedMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, obs := true, true
+
+	makePoller := func(podID string, observeOnly bool) (*EvmStatePoller, *meshFakeUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(500 * time.Millisecond),
+		}
+		if observeOnly {
+			hmCfg.ObserveOnly = &obs
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey: "fin-obs",
+			HeadMesh:   hmCfg,
+		}, podID, hub.NewConnector(ctx, mem))
+		u := newMeshFakeUpstream("rpc-fin-obs", "http://rpc-fin-obs.local", 2000)
+		u.cfg.Evm.StatePollerDebounce = common.Duration(15 * time.Millisecond)
+		u.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
+		p := NewEvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.debounceInterval = 15 * time.Millisecond
+		return p, u
+	}
+
+	pLeader, uLeader := makePoller("leader-fin", false)
+	pShadow, uShadow := makePoller("shadow-fin", true)
+	time.Sleep(30 * time.Millisecond)
+
+	// Leader builds finalizedMeshTrustRun consecutive on-time updates; the final update
+	// arrives right before the shadow follower's due local poll.
+	for round := int64(1); round <= 3; round++ {
+		uLeader.blockNum.Store(2000 + round)
+		_, err := pLeader.PollFinalizedBlockNumber(ctx)
+		require.NoError(t, err)
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		pShadow.headMeshMu.RLock()
+		defer pShadow.headMeshMu.RUnlock()
+		return pShadow.sharedFinLeaderRun >= finalizedMeshTrustRun
+	}, time.Second, 10*time.Millisecond)
+
+	// Shadow follower must still execute its local finalized poll even immediately after
+	// receiving a fresh peer finalized update, while emitting finalized_shadow_follower_skip.
+	beforeCalls := uShadow.calls.Load()
+	beforeShadow := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	))
+	_, err := pShadow.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Greater(t, uShadow.calls.Load(), beforeCalls, "observeOnly must still run local finalized poll right after peer update")
+	require.Equal(t, beforeShadow+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	)))
+	require.False(t, pShadow.HeadMeshCovers(time.Now()))
+}
+
+func TestEvmStatePoller_IndependentPipelineEnableFlags(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+
+	en := true
+	off := false
+	makePoller := func(podID string, latest, fin *bool) *EvmStatePoller {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey: "flag-test",
+			HeadMesh: &common.HeadMeshConfig{
+				Enabled:      &en,
+				EvmLatest:    latest,
+				EvmFinalized: fin,
+			},
+		}, podID, hub.NewConnector(ctx, mem))
+		u := newMeshFakeUpstream("rpc1", "http://rpc1.local", 100)
+		return NewEvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+	}
+
+	pOnlyFin := makePoller("p-fin", &off, &en)
+	require.Nil(t, pOnlyFin.sharedHead, "evmLatest: false must not subscribe to latestHead")
+	require.NotNil(t, pOnlyFin.sharedFinalized, "evmFinalized: true must still subscribe to finalizedHead")
+
+	pOnlyLatest := makePoller("p-lat", &en, &off)
+	require.NotNil(t, pOnlyLatest.sharedHead, "evmLatest: true must subscribe to latestHead")
+	require.Nil(t, pOnlyLatest.sharedFinalized, "evmFinalized: false must not subscribe to finalizedHead")
 }

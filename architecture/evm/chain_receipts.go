@@ -660,6 +660,21 @@ func (r *heldReceipts) match(f *logfilter.LogsFilter) []json.RawMessage {
 	return out
 }
 
+// matchNoMemo evaluates f against the block's address/topic0 index without
+// memoizing one-off HTTP filter keys in r.matches.
+func (r *heldReceipts) matchNoMemo(f *logfilter.LogsFilter) []json.RawMessage {
+	x := r.index()
+	if x == nil {
+		return nil
+	}
+	pos := x.positions(f)
+	out := make([]json.RawMessage, len(pos))
+	for i, p := range pos {
+		out[i] = x.logs[p]
+	}
+	return out
+}
+
 func (x *logsIndex) positions(f *logfilter.LogsFilter) []int32 {
 	var cand []int32
 	switch addrs, t0 := f.Addresses(), f.Topic0(); {

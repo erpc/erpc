@@ -1,15 +1,21 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/telemetry"
+	gethcommon "github.com/ethereum/go-ethereum/common"
+	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	gethtrie "github.com/ethereum/go-ethereum/trie"
 )
 
 const (
@@ -157,9 +163,10 @@ func (h *ReceiptMeshHub) NotifyHeld(ctx context.Context, projectId, networkId st
 }
 
 // PullReceipts attempts a bounded-latency pull-on-miss for block hash from a
-// peer in the mesh, then runs full local verification against localHeader and
-// gate before returning. Invalid or bloom-mismatching peer payloads are always
-// rejected.
+// peer in the mesh, then cryptographically authenticates the receipt batch
+// against localHeader's receiptsRoot, logsBloom, and block metadata before
+// accepting it. Payloads that fail verification, use unsupported receipt types,
+// or complete after ctx expires are always rejected so callers fall through.
 func (h *ReceiptMeshHub) PullReceipts(
 	ctx context.Context,
 	projectId, networkId string,
@@ -168,7 +175,7 @@ func (h *ReceiptMeshHub) PullReceipts(
 	gate *bloomGate,
 	wantIndex bool,
 ) (*heldReceipts, string, bool) {
-	if h == nil || localHeader == nil {
+	if h == nil || localHeader == nil || ctx.Err() != nil {
 		return nil, "", false
 	}
 	key := receiptStoreKey(projectId, networkId, hexHash(hash))
@@ -176,17 +183,177 @@ func (h *ReceiptMeshHub) PullReceipts(
 	raw, peerID, found := h.store.Get(ctx, key, &transport.GetOptions{
 		PreferredPeer: preferred,
 	})
-	if !found || len(raw) == 0 {
+	if !found || len(raw) == 0 || ctx.Err() != nil {
 		return nil, "", false
+	}
+
+	if gate != nil && gate.prof().foreignRoots {
+		return nil, peerID, false
+	}
+	if err := verifyPeerReceipts(ctx, raw, hash, localHeader); err != nil {
+		telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
+		return nil, peerID, false
+	}
+	if ctx.Err() != nil {
+		return nil, peerID, false
 	}
 
 	empty := gate != nil && gate.empty(localHeader)
 	r, err := parseReceipts(raw, hash, localHeader, empty, wantIndex)
-	if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) {
+	if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) || ctx.Err() != nil {
 		telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
 		return nil, peerID, false
 	}
 	return r, peerID, true
+}
+
+var errPeerReceiptsUnauthenticated = errors.New("peer receipts failed commitment verification")
+
+// verifyPeerReceipts cryptographically authenticates raw JSON-RPC receipts
+// against a hash-verified local block header by recomputing each receipt's
+// logsBloom, checking RPC block/tx/log metadata consistency, and deriving the
+// Ethereum MPT receiptsRoot via types.DeriveSha. Unverified headers, foreign
+// root formats, and receipt types that cannot reproduce receiptsRoot fail
+// closed so callers fall through safely to upstream.
+func verifyPeerReceipts(ctx context.Context, raw json.RawMessage, expectedHash [32]byte, localHeader *chainHeader) error {
+	if localHeader == nil {
+		return errPeerReceiptsUnauthenticated
+	}
+	hdr := localHeader.verifiedCopy.Load()
+	if hdr == nil && localHeader.hashRecomputes() {
+		hdr = localHeader.verifiedCopy.Load()
+	}
+	if hdr == nil || !localHeader.verified.Load() || hdr.hash != expectedHash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
+		return errPeerReceiptsUnauthenticated
+	}
+	var wantRootBytes [32]byte
+	if !decodeHex32(hdr.parsed.ReceiptsRoot, &wantRootBytes) {
+		return errPeerReceiptsUnauthenticated
+	}
+	wantRoot := gethcommon.BytesToHash(wantRootBytes[:])
+
+	var raws []json.RawMessage
+	if err := common.SonicCfg.Unmarshal(raw, &raws); err != nil {
+		return err
+	}
+
+	if len(raws) == 0 {
+		if wantRoot != gethtypes.EmptyReceiptsHash {
+			return errPeerReceiptsUnauthenticated
+		}
+		if len(hdr.parsed.RawTransactions) > 0 {
+			return errPeerReceiptsUnauthenticated
+		}
+		for _, b := range hdr.bloom {
+			if b != 0 {
+				return errPeerReceiptsUnauthenticated
+			}
+		}
+		return ctx.Err()
+	}
+
+	// If the local header already includes string transaction hashes, enforce
+	// exact transaction count and per-index hash equality.
+	var headerTxHashes []string
+	if len(hdr.parsed.RawTransactions) > 0 {
+		allStrings := true
+		headerTxHashes = make([]string, 0, len(hdr.parsed.RawTransactions))
+		for _, tx := range hdr.parsed.RawTransactions {
+			s, ok := tx.(string)
+			if !ok || s == "" {
+				allStrings = false
+				break
+			}
+			headerTxHashes = append(headerTxHashes, s)
+		}
+		if !allStrings {
+			headerTxHashes = nil
+		} else if len(headerTxHashes) != len(raws) {
+			return errPeerReceiptsUnauthenticated
+		}
+	}
+
+	receipts := make(gethtypes.Receipts, len(raws))
+	var combinedBloom gethtypes.Bloom
+	var expectedLogIdx int64
+
+	for i, item := range raws {
+		if i&15 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var meta struct {
+			BlockHash        string `json:"blockHash"`
+			BlockNumber      string `json:"blockNumber"`
+			TransactionHash  string `json:"transactionHash"`
+			TransactionIndex string `json:"transactionIndex"`
+			Logs             []struct {
+				BlockHash        string `json:"blockHash"`
+				BlockNumber      string `json:"blockNumber"`
+				TransactionHash  string `json:"transactionHash"`
+				TransactionIndex string `json:"transactionIndex"`
+				LogIndex         string `json:"logIndex"`
+			} `json:"logs"`
+		}
+		if err := common.SonicCfg.Unmarshal(item, &meta); err != nil {
+			return err
+		}
+		if !strings.EqualFold(meta.BlockHash, hdr.hashHex) || meta.TransactionHash == "" {
+			return errPeerReceiptsUnauthenticated
+		}
+		bn, err := common.HexToInt64(meta.BlockNumber)
+		if err != nil || bn < 0 || uint64(bn) != hdr.number {
+			return errPeerReceiptsUnauthenticated
+		}
+		txIdx, err := common.HexToInt64(meta.TransactionIndex)
+		if err != nil || txIdx != int64(i) {
+			return errPeerReceiptsUnauthenticated
+		}
+		if headerTxHashes != nil && !strings.EqualFold(meta.TransactionHash, headerTxHashes[i]) {
+			return errPeerReceiptsUnauthenticated
+		}
+		for _, lg := range meta.Logs {
+			if !strings.EqualFold(lg.BlockHash, hdr.hashHex) || !strings.EqualFold(lg.TransactionHash, meta.TransactionHash) {
+				return errPeerReceiptsUnauthenticated
+			}
+			lbn, err := common.HexToInt64(lg.BlockNumber)
+			if err != nil || lbn < 0 || uint64(lbn) != hdr.number {
+				return errPeerReceiptsUnauthenticated
+			}
+			ltxIdx, err := common.HexToInt64(lg.TransactionIndex)
+			if err != nil || ltxIdx != int64(i) {
+				return errPeerReceiptsUnauthenticated
+			}
+			li, err := common.HexToInt64(lg.LogIndex)
+			if err != nil || li != expectedLogIdx {
+				return errPeerReceiptsUnauthenticated
+			}
+			expectedLogIdx++
+		}
+
+		var rcpt gethtypes.Receipt
+		if err := rcpt.UnmarshalJSON(item); err != nil {
+			return err
+		}
+		// Recompute per-receipt logsBloom from the actual logs so a peer cannot
+		// spoof a matching bloom alongside modified logs.
+		if rcpt.Bloom != gethtypes.CreateBloom(&rcpt) {
+			return errPeerReceiptsUnauthenticated
+		}
+		for bIdx := range combinedBloom {
+			combinedBloom[bIdx] |= rcpt.Bloom[bIdx]
+		}
+		receipts[i] = &rcpt
+	}
+
+	if len(hdr.bloom) == len(combinedBloom) && !bytes.Equal(combinedBloom[:], hdr.bloom) {
+		return errPeerReceiptsUnauthenticated
+	}
+
+	gotRoot := gethtypes.DeriveSha(receipts, gethtrie.NewStackTrie(nil))
+	if gotRoot != wantRoot {
+		return errPeerReceiptsUnauthenticated
+	}
+	return ctx.Err()
 }
 
 func (h *ReceiptMeshHub) noteAvail(key, peerID string) {
