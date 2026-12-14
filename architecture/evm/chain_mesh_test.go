@@ -225,6 +225,8 @@ func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 	netB := &namedLogOnlyNet{proj: "main", id: "evm:1"}
 	tA := StartChainTrackers(ctx, netA)
 	tB := StartChainTrackers(ctx, netB)
+	tA.SetServeHeldAnswers(true)
+	tB.SetServeHeldAnswers(true)
 	hubA.RegisterTracker("main", "evm:1", tA)
 	hubB.RegisterTracker("main", "evm:1", tB)
 
@@ -810,4 +812,95 @@ func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T)
 	waiterNet.mu.Unlock()
 	_, okCanon := waiterTracker.resolveReceipts(ctx, h100, 100)
 	require.False(t, okCanon, "resolveReceipts must return unavailable for log-only peer records")
+}
+
+type budgetLogOnlyNet struct {
+	namedLogOnlyNet
+	cfg *common.NetworkConfig
+}
+
+func (n *budgetLogOnlyNet) Config() *common.NetworkConfig { return n.cfg }
+
+func TestChainTracker_HeldLogsRespectsMaxResponseBytesAndSkipsTxIndexWhenDisabled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	parent99 := gethcommon.HexToHash(testHash("c1", 99))
+	tx1 := gethcommon.HexToHash(testHash("c2", 1))
+	tx2 := gethcommon.HexToHash(testHash("c2", 2))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("c3", 7))
+
+	hdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x01, 0x02, 0x03, 0x04}, true)
+	hdr101, h101, rcpts101 := buildVerifiedBlockAndReceipts(t, 101, gethcommon.HexToHash(h100), tx2, addr1, topic0, []byte{0x05, 0x06, 0x07, 0x08}, true)
+
+	// Measure one single block's log array size, then set GetLogsMaxResponseBytes so each
+	// individual block fits comfortably while the 2-block merged range exceeds the budget!
+	var b100, b101 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+	require.True(t, decodeHex32(h101, &b101))
+
+	// First verify default tracker (SetServeHeldAnswers not enabled) does NOT populate txIndex.
+	netDisabled := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	tDisabled := StartChainTrackers(ctx, netDisabled)
+	tDisabled.Observe("u1", hdr100, true)
+	tDisabled.Sync(ctx)
+	pDisabled, err := parseReceipts(rcpts100, b100, tDisabled.heldHeader(b100), false, true)
+	require.NoError(t, err)
+	tDisabled.mb.put(trackerMsg{kind: msgCall, fn: func() { tDisabled.holdReceipts(pDisabled, "u1") }})
+	tDisabled.Sync(ctx)
+	txIdxEntries := 0
+	tDisabled.txIndex.Range(func(_, _ any) bool {
+		txIdxEntries++
+		return true
+	})
+	require.Equal(t, 0, txIdxEntries, "txIndex must stay empty when held answers are disabled")
+
+	// Measure single-block log response size on tDisabled.
+	f100 := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": strings.ToLower(addr1.Hex())}})
+	oneBlockLogs, _, okOne := tDisabled.HeldLogs(ctx, f100, false)
+	require.True(t, okOne)
+	singleBlockBytes := int64(len(oneBlockLogs))
+	require.Greater(t, singleBlockBytes, int64(10))
+
+	// Configure GetLogsMaxResponseBytes = singleBlockBytes + 16:
+	// each single block fits, but the 2-block merged array (~2x singleBlockBytes) exceeds the cap!
+	netCap := &budgetLogOnlyNet{
+		namedLogOnlyNet: namedLogOnlyNet{proj: "main", id: "evm:1"},
+		cfg: &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm: &common.EvmNetworkConfig{
+				ChainId:                 1,
+				GetLogsMaxResponseBytes: singleBlockBytes + 16,
+			},
+		},
+	}
+	tCap := StartChainTrackers(ctx, netCap)
+	tCap.SetServeHeldAnswers(true)
+	tCap.Observe("u1", hdr100, true)
+	tCap.Observe("u1", hdr101, true)
+	tCap.Sync(ctx)
+
+	p100, err := parseReceipts(rcpts100, b100, tCap.heldHeader(b100), false, true)
+	require.NoError(t, err)
+	p101, err := parseReceipts(rcpts101, b101, tCap.heldHeader(b101), false, true)
+	require.NoError(t, err)
+	tCap.mb.put(trackerMsg{kind: msgCall, fn: func() {
+		tCap.holdReceipts(p100, "u1")
+		tCap.holdReceipts(p101, "u1")
+	}})
+	tCap.Sync(ctx)
+
+	// Single block fits within GetLogsMaxResponseBytes -> serves from tracker.
+	_, _, okSingle := tCap.HeldLogs(ctx, f100, false)
+	require.True(t, okSingle, "single held block within GetLogsMaxResponseBytes must hit")
+
+	// Merged 2-block range exceeds GetLogsMaxResponseBytes -> must decline so normal path enforces 413!
+	fBoth := logfilter.Parse([]any{map[string]any{
+		"fromBlock": "0x64",
+		"toBlock":   "0x65",
+		"address":   strings.ToLower(addr1.Hex()),
+	}})
+	_, _, okMerged := tCap.HeldLogs(ctx, fBoth, false)
+	require.False(t, okMerged, "merged held range exceeding GetLogsMaxResponseBytes must fall through")
 }

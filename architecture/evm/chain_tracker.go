@@ -76,10 +76,11 @@ type ChainTracker struct {
 
 	// held and receipts are read by any goroutine; only the tracker's
 	// goroutine writes them.
-	held       sync.Map // lowercase hash -> *chainHeader
-	receipts   sync.Map // lowercase block hash -> *heldReceipts
-	txIndex    sync.Map // lowercase tx hash -> lowercase block hash
-	receiptHub atomic.Pointer[ReceiptMeshHub]
+	held            sync.Map // lowercase hash -> *chainHeader
+	receipts        sync.Map // lowercase block hash -> *heldReceipts
+	txIndex         sync.Map // lowercase tx hash -> lowercase block hash
+	indexTxReceipts atomic.Bool
+	receiptHub      atomic.Pointer[ReceiptMeshHub]
 	// anchors are the finalized narrow anchors, read by any goroutine.
 	// Integrity records them on the request path under anchorMu, never
 	// through the mailbox, so a burst of them never grows it (spec §3);
