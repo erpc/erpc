@@ -823,12 +823,14 @@ func (t *ChainTracker) holdReceipts(r *heldReceipts, upstreamId string) {
 	}
 	if !r.fromLogs && len(r.raw) > 0 && upstreamId != "" {
 		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
-			rawCopy := bytes.Clone(r.raw)
+			// r.raw is immutable after holdReceipts; pass directly to avoid a
+			// synchronous block-sized allocation/copy on the tracker goroutine.
+			raw := r.raw
 			hash := r.hash
 			projID := t.projectId()
 			netID := t.network.Id()
 			t.fetch.bg.Go(func() {
-				hub.NotifyHeld(t.ctx, projID, netID, hash, rawCopy)
+				hub.NotifyHeld(t.ctx, projID, netID, hash, raw)
 			})
 		}
 	}

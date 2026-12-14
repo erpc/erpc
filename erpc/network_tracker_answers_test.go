@@ -300,6 +300,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(tx1.Hex()))
 	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(topic0.Hex()))
+	require.Contains(t, string(jrr100.GetResultBytes()), `"blockTimestamp":"`+hexutil.EncodeUint64(1_700_000_100)+`"`, "peer-reconstructed logs must preserve verified header blockTimestamp")
 
 	// Verbatim eth_getBlockReceipts on Pod B (without locally fetched receipts) falls through to upstream
 	// rather than serving unauthenticated RPC-only receipt fields from a peer.
@@ -320,6 +321,17 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	_, srcLbl := respLogs.SourceLabels()
 	require.Equal(t, common.SourceTracker, srcLbl)
 	require.Equal(t, int32(0), upstreamLogCalls.Load(), "zero-bloom eth_getLogs must not hit upstream")
+
+	// 2b. Contradictory eth_getLogs filter combining blockHash with fromBlock/toBlock must fall through
+	// even when the blockHash is held in ChainTracker!
+	beforeContra := upstreamLogCalls.Load()
+	reqContra := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101)))
+	respContra, err := nwB.Forward(cancelB, reqContra)
+	require.NoError(t, err)
+	require.NotNil(t, respContra)
+	_, contraSrc := respContra.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, contraSrc, "contradictory blockHash + fromBlock/toBlock filter must fall through")
+	require.Greater(t, upstreamLogCalls.Load(), beforeContra)
 
 	// 3. Mixed-directive overlap: concurrent normal request + SkipCacheRead request for identical payload
 	// must NEVER share the leader's <tracker> hit with the SkipCacheRead follower!
