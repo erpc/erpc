@@ -14,11 +14,14 @@ import (
 )
 
 const (
-	healthHintsTopicName  = "health/hints"
-	meshHintReasonPrefix  = "mesh-hint:"
-	defaultHealthPubInt   = time.Second
-	defaultHealthCordonTTL = 30 * time.Second
-	defaultHealthQuorum   = 2
+	healthHintsTopicName     = "health/hints"
+	meshHintReasonPrefix     = "mesh-hint:"
+	defaultHealthPubInt      = time.Second
+	defaultHealthCordonTTL   = 30 * time.Second
+	defaultHealthRangeTTL    = 5 * time.Minute
+	defaultHealthQuorum      = 2
+	healthPublishQueueSize   = 256
+	healthPublishOpTimeout   = 200 * time.Millisecond
 )
 
 type healthHintBatch struct {
@@ -28,18 +31,20 @@ type healthHintBatch struct {
 }
 
 type cordonHintItem struct {
-	UpstreamId string             `json:"u"`
-	Method     string             `json:"m"`
-	Class      common.CordonClass `json:"k"`
-	Reason     string             `json:"rs,omitempty"`
-	SetAtMs    int64              `json:"t"`
-	Active     bool               `json:"a"`
+	UpstreamId   string             `json:"u"`
+	Method       string             `json:"m"`
+	Class        common.CordonClass `json:"k"`
+	Reason       string             `json:"rs,omitempty"`
+	SetAtMs      int64              `json:"t"`
+	ObservedAtMs int64              `json:"o,omitempty"`
+	Active       bool               `json:"a"`
 }
 
 type rangeLimitHintItem struct {
-	NetworkId  string `json:"n"`
-	UpstreamId string `json:"u"`
-	MaxBlocks  int64  `json:"b"`
+	NetworkId   string `json:"n"`
+	UpstreamId  string `json:"u"`
+	MaxBlocks   int64  `json:"b"`
+	RemainingMs int64  `json:"rm,omitempty"`
 }
 
 type cordonVoteKey struct {
@@ -61,8 +66,13 @@ type appliedHintCordon struct {
 // punishment cordons, deterministic eth_getLogs max range caps) across regional
 // peers with zero client hot-path latency.
 //
+// Publishing runs asynchronously over a bounded non-blocking queue so even
+// brokered transports (e.g. Redis) never add I/O latency to request or cordon
+// hooks.
+//
 // Anti-poisoning invariants:
-//   - Local fresh success always overrides peer cordon hints.
+//   - Only CordonClassAvailability and CordonClassPunishment are accepted on the wire.
+//   - Local fresh success always overrides peer cordon hints (compared against SetAtMs).
 //   - Cold instances (zero recent local traffic to an upstream) warm up on 1 peer hint.
 //   - Warm instances require minPeerQuorum distinct agreeing peers before applying a hint.
 //   - Peer-hint cordons carry "mesh-hint:" reasons, are never re-published (no loops),
@@ -71,8 +81,10 @@ type HealthMeshHub struct {
 	ctx             context.Context
 	mesh            *mesh.Mesh
 	topic           *mesh.Topic[healthHintBatch]
+	pubCh           chan healthHintBatch
 	publishInterval time.Duration
 	cordonTtl       time.Duration
+	rangeLimitTtl   time.Duration
 	minPeerQuorum   int
 	observeOnly     bool
 
@@ -89,8 +101,12 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 	if m == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pubInt := defaultHealthPubInt
 	cordonTtl := defaultHealthCordonTTL
+	rangeTtl := defaultHealthRangeTTL
 	quorum := defaultHealthQuorum
 	if cfg != nil {
 		if cfg.PublishInterval.Duration() > 0 {
@@ -98,6 +114,9 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 		}
 		if cfg.CordonTtl.Duration() > 0 {
 			cordonTtl = cfg.CordonTtl.Duration()
+		}
+		if cfg.RangeLimitTtl.Duration() > 0 {
+			rangeTtl = cfg.RangeLimitTtl.Duration()
 		}
 		if cfg.MinPeerQuorum > 0 {
 			quorum = cfg.MinPeerQuorum
@@ -107,8 +126,10 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 		ctx:             ctx,
 		mesh:            m,
 		topic:           mesh.NewTopic[healthHintBatch](m, healthHintsTopicName, transport.ScopeRegion),
+		pubCh:           make(chan healthHintBatch, healthPublishQueueSize),
 		publishInterval: pubInt,
 		cordonTtl:       cordonTtl,
+		rangeLimitTtl:   rangeTtl,
 		minPeerQuorum:   quorum,
 		observeOnly:     cfg.IsObserveOnly(),
 		projects:        make(map[string]*PreparedProject),
@@ -124,8 +145,35 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 	return hub
 }
 
+func isAllowedMeshCordonClass(class common.CordonClass) bool {
+	return class == common.CordonClassAvailability || class == common.CordonClassPunishment
+}
+
+func (h *HealthMeshHub) enqueuePublish(batch healthHintBatch) {
+	if h == nil || batch.ProjectId == "" {
+		return
+	}
+	select {
+	case h.pubCh <- batch:
+	default:
+		// Best-effort drop when queue is saturated; never block request/cordon path.
+	}
+}
+
 func (h *HealthMeshHub) startLoop() {
 	h.startOnce.Do(func() {
+		go func() {
+			for {
+				select {
+				case <-h.ctx.Done():
+					return
+				case batch := <-h.pubCh:
+					pctx, cancel := context.WithTimeout(h.ctx, healthPublishOpTimeout)
+					_ = h.topic.Publish(pctx, batch.ProjectId, batch)
+					cancel()
+				}
+			}
+		}()
 		go func() {
 			ticker := time.NewTicker(h.publishInterval)
 			defer ticker.Stop()
@@ -156,22 +204,24 @@ func (h *HealthMeshHub) RegisterProject(pp *PreparedProject) {
 			if up == nil {
 				return
 			}
-			// Never broadcast operator overrides or re-broadcast mesh hints (loop prevention).
-			if class == common.CordonClassOperator || strings.HasPrefix(reason, meshHintReasonPrefix) {
+			// Never broadcast operator/unknown classes or re-broadcast mesh hints (loop prevention).
+			if !isAllowedMeshCordonClass(class) || strings.HasPrefix(reason, meshHintReasonPrefix) {
 				return
 			}
+			nowMs := time.Now().UnixMilli()
 			batch := healthHintBatch{
 				ProjectId: projID,
 				Cordons: []cordonHintItem{{
-					UpstreamId: up.Id(),
-					Method:     method,
-					Class:      class,
-					Reason:     reason,
-					SetAtMs:    setAtMs,
-					Active:     cordoned,
+					UpstreamId:   up.Id(),
+					Method:       method,
+					Class:        class,
+					Reason:       reason,
+					SetAtMs:      setAtMs,
+					ObservedAtMs: nowMs,
+					Active:       cordoned,
 				}},
 			}
-			_ = h.topic.Publish(h.ctx, projID, batch)
+			h.enqueuePublish(batch)
 			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "published").Inc()
 		})
 	}
@@ -186,62 +236,96 @@ func (h *HealthMeshHub) RegisterNetwork(n *Network) {
 	h.mu.Unlock()
 }
 
-// PublishRangeLimit broadcasts a deterministic learned eth_getLogs max range cap
-// so cold peers skip wasted oversized probes immediately.
-func (h *HealthMeshHub) PublishRangeLimit(projectId, networkId, upstreamId string, maxBlocks int64) {
+// PublishRangeLimit asynchronously broadcasts a deterministic locally learned
+// eth_getLogs max range cap so peers skip wasted oversized probes immediately.
+func (h *HealthMeshHub) PublishRangeLimit(projectId, networkId, upstreamId string, maxBlocks int64, remaining time.Duration) {
 	if h == nil || projectId == "" || networkId == "" || upstreamId == "" || maxBlocks <= 0 {
 		return
+	}
+	var remMs int64
+	if remaining > 0 {
+		remMs = remaining.Milliseconds()
 	}
 	batch := healthHintBatch{
 		ProjectId: projectId,
 		Ranges: []rangeLimitHintItem{{
-			NetworkId:  networkId,
-			UpstreamId: upstreamId,
-			MaxBlocks:  maxBlocks,
+			NetworkId:   networkId,
+			UpstreamId:  upstreamId,
+			MaxBlocks:   maxBlocks,
+			RemainingMs: remMs,
 		}},
 	}
-	_ = h.topic.Publish(h.ctx, projectId, batch)
+	h.enqueuePublish(batch)
 	telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published").Inc()
 }
 
 func (h *HealthMeshHub) publishPeriodicSnapshots() {
+	now := time.Now()
+	nowMs := now.UnixMilli()
+
 	h.mu.RLock()
 	projs := make([]*PreparedProject, 0, len(h.projects))
 	for _, pp := range h.projects {
 		projs = append(projs, pp)
 	}
+	netsByProj := make(map[string][]*Network)
+	for _, nw := range h.networks {
+		if nw != nil {
+			netsByProj[nw.projectId] = append(netsByProj[nw.projectId], nw)
+		}
+	}
 	h.mu.RUnlock()
 
 	for _, pp := range projs {
-		if pp.networksRegistry == nil || pp.networksRegistry.metricsTracker == nil {
-			continue
-		}
-		active := pp.networksRegistry.metricsTracker.ActiveNonOperatorCordons()
-		if len(active) == 0 {
-			continue
-		}
-		items := make([]cordonHintItem, 0, len(active))
-		for _, a := range active {
-			// Only publish locally proven cordons (never re-broadcast peer hints).
-			if strings.HasPrefix(a.Reason, meshHintReasonPrefix) {
-				continue
-			}
-			items = append(items, cordonHintItem{
-				UpstreamId: a.UpstreamId,
-				Method:     a.Method,
-				Class:      a.Class,
-				Reason:     a.Reason,
-				SetAtMs:    a.SetAtMs,
-				Active:     true,
-			})
-			if len(items) >= 32 {
-				break // keep periodic batch comfortably under 4 KiB push limit
+		projID := pp.Config.Id
+		var cordonItems []cordonHintItem
+		if pp.networksRegistry != nil && pp.networksRegistry.metricsTracker != nil {
+			active := pp.networksRegistry.metricsTracker.ActiveNonOperatorCordons()
+			for _, a := range active {
+				// Only publish locally proven availability/punishment cordons (never echo peer hints).
+				if !isAllowedMeshCordonClass(a.Class) || strings.HasPrefix(a.Reason, meshHintReasonPrefix) {
+					continue
+				}
+				cordonItems = append(cordonItems, cordonHintItem{
+					UpstreamId:   a.UpstreamId,
+					Method:       a.Method,
+					Class:        a.Class,
+					Reason:       a.Reason,
+					SetAtMs:      a.SetAtMs,
+					ObservedAtMs: nowMs,
+					Active:       true,
+				})
+				if len(cordonItems) >= 32 {
+					break
+				}
 			}
 		}
-		if len(items) > 0 {
-			_ = h.topic.Publish(h.ctx, pp.Config.Id, healthHintBatch{
-				ProjectId: pp.Config.Id,
-				Cordons:   items,
+
+		// Also replay unexpired locally learned eth_getLogs range caps (never echoing remote caps)
+		// so late-joining cold peers warm up without wasted oversized range probes.
+		var rangeItems []rangeLimitHintItem
+		for _, nw := range netsByProj[projID] {
+			for _, lim := range nw.localGetLogsRangeLimits(now) {
+				rangeItems = append(rangeItems, rangeLimitHintItem{
+					NetworkId:   nw.networkId,
+					UpstreamId:  lim.upstreamId,
+					MaxBlocks:   lim.maxBlocks,
+					RemainingMs: lim.remaining.Milliseconds(),
+				})
+				if len(rangeItems) >= 64 {
+					break
+				}
+			}
+			if len(rangeItems) >= 64 {
+				break
+			}
+		}
+
+		if len(cordonItems) > 0 || len(rangeItems) > 0 {
+			h.enqueuePublish(healthHintBatch{
+				ProjectId: projID,
+				Cordons:   cordonItems,
+				Ranges:    rangeItems,
 			})
 		}
 	}
@@ -254,7 +338,8 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 	now := time.Now()
 	nowMs := now.UnixMilli()
 
-	// 1. Apply deterministic eth_getLogs range limits immediately.
+	// 1. Apply deterministic eth_getLogs range limits using the configured remote TTL
+	// (capped by the sender's remaining local lifetime when provided).
 	for _, r := range batch.Ranges {
 		if r.NetworkId == "" || r.UpstreamId == "" || r.MaxBlocks <= 0 {
 			continue
@@ -263,10 +348,19 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 		nw := h.networks[batch.ProjectId+"/"+r.NetworkId]
 		h.mu.RUnlock()
 		if nw != nil {
+			ttl := h.rangeLimitTtl
+			if r.RemainingMs > 0 {
+				if rem := time.Duration(r.RemainingMs) * time.Millisecond; rem < ttl {
+					ttl = rem
+				}
+			}
+			if ttl <= 0 {
+				continue
+			}
 			if h.observeOnly {
 				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply").Inc()
 			} else {
-				nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks)
+				nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks, ttl)
 				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "applied").Inc()
 			}
 		}
@@ -285,7 +379,8 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 	tracker := pp.networksRegistry.metricsTracker
 
 	for _, c := range batch.Cordons {
-		if c.UpstreamId == "" || c.Method == "" || c.Class == common.CordonClassOperator {
+		// Strictly reject operator or unknown/unrecognized cordon classes at the mesh boundary.
+		if c.UpstreamId == "" || c.Method == "" || !isAllowedMeshCordonClass(c.Class) {
 			continue
 		}
 		up := findUpstreamByID(pp, c.UpstreamId)
@@ -305,12 +400,18 @@ func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 			continue
 		}
 
-		// Ignore hints older than cordonTtl.
-		if c.SetAtMs > 0 && nowMs-c.SetAtMs > h.cordonTtl.Milliseconds() {
+		// Check snapshot observation freshness (ObservedAtMs when present, else SetAtMs)
+		// so long-running active cordons remain learnable by late-joining cold peers.
+		freshAtMs := c.ObservedAtMs
+		if freshAtMs <= 0 {
+			freshAtMs = c.SetAtMs
+		}
+		if freshAtMs > 0 && nowMs-freshAtMs > h.cordonTtl.Milliseconds() {
 			continue
 		}
 
 		// Rule 1: Local fresh proof of health ALWAYS wins over a peer hint.
+		// Compare against the cordon transition time (SetAtMs), not snapshot refresh time.
 		lastOkMs := tracker.LastLocalSuccessMs(c.UpstreamId)
 		if lastOkMs > 0 && (c.SetAtMs == 0 || lastOkMs >= c.SetAtMs) {
 			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "ignored_local_fresh").Inc()

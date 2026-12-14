@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	redistransport "github.com/erpc/erpc/mesh/transport/redis"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
@@ -201,4 +203,171 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 	require.Equal(t, int64(0), nws[1].LearnedGetLogsMaxRange("rpc-good"), "observeOnly must not mutate local range cap")
 	require.Equal(t, beforeCordonShadow+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "shadow_would_apply")))
 	require.Equal(t, beforeRangeShadow+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply")))
+	hubs[1].observeOnly = false
+
+	// 6. Unknown cordon class (e.g. CordonClass(99) or operator) MUST be rejected at the mesh boundary.
+	hubs[1].handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{
+			{
+				UpstreamId:   upBad0.Id(),
+				Method:       "*",
+				Class:        common.CordonClass("future-unknown"),
+				Reason:       "unknown-future-class",
+				SetAtMs:      time.Now().UnixMilli(),
+				ObservedAtMs: time.Now().UnixMilli(),
+				Active:       true,
+			},
+			{
+				UpstreamId:   upBad0.Id(),
+				Method:       "*",
+				Class:        common.CordonClassOperator,
+				Reason:       "operator-override",
+				SetAtMs:      time.Now().UnixMilli(),
+				ObservedAtMs: time.Now().UnixMilli(),
+				Active:       true,
+			},
+		},
+	})
+	require.False(t, tr1.IsCordoned(upBad1, "*"), "unknown or operator cordon class must leave cordon mask unchanged")
+
+	// 7. Long-running active cordon (SetAtMs older than cordonTtl, fresh ObservedAtMs) warms up a cold peer.
+	// Wait past a short 120ms cordonTtl after boot so eCold has no recent local success, then send a
+	// snapshot whose SetAtMs is 160ms old (> cordonTtl, but after boot) and ObservedAtMs is now.
+	cfgCold := &common.Config{
+		Projects: []*common.ProjectConfig{{
+			Id: "main",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 1},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{Id: "rpc-bad", Endpoint: upsSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 1, StatePollerInterval: common.Duration(time.Hour)}},
+			},
+		}},
+	}
+	require.NoError(t, cfgCold.SetDefaults(nil))
+	eCold, err := NewERPC(ctx, &lg, nil, nil, nil, cfgCold)
+	require.NoError(t, err)
+	eCold.Bootstrap(ctx)
+	ppCold, err := eCold.GetProject("main")
+	require.NoError(t, err)
+	var upBadCold common.Upstream
+	require.Eventually(t, func() bool {
+		upBadCold = findUpstreamByID(ppCold, "rpc-bad")
+		return upBadCold != nil
+	}, 2*time.Second, 15*time.Millisecond)
+	trCold := ppCold.networksRegistry.metricsTracker
+	time.Sleep(220 * time.Millisecond)
+
+	hubCold := NewHealthMeshHub(ctx, meshes[1], &common.MeshHealthHintsPipelineConfig{
+		PublishInterval: common.Duration(time.Hour),
+		CordonTtl:       common.Duration(120 * time.Millisecond),
+		MinPeerQuorum:   2,
+	})
+	hubCold.RegisterProject(ppCold)
+	hubCold.handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upBadCold.Id(),
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "long-running-outage",
+			SetAtMs:      time.Now().Add(-160 * time.Millisecond).UnixMilli(),
+			ObservedAtMs: time.Now().UnixMilli(),
+			Active:       true,
+		}},
+	})
+	require.True(t, trCold.IsCordoned(upBadCold, "*"), "cold peer must learn long-running cordon via fresh ObservedAtMs")
+
+	// 8. Remote RangeLimitTtl is honored independently of local getLogsRangeLimitTTL,
+	// and periodic snapshots warm up a late-joining peer with unexpired locally learned caps.
+	hubs[1].rangeLimitTtl = 120 * time.Millisecond
+	nws[1].NoteGetLogsRangeLimit("rpc-warm", 750) // locally learned -> 10m TTL
+	hubs[1].handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Ranges: []rangeLimitHintItem{{
+			NetworkId:  "evm:1",
+			UpstreamId: "rpc-good",
+			MaxBlocks:  300, // remote hint -> 120ms rangeLimitTtl
+		}},
+	})
+	require.Equal(t, int64(300), nws[1].LearnedGetLogsMaxRange("rpc-good"))
+	require.Equal(t, int64(750), nws[1].LearnedGetLogsMaxRange("rpc-warm"))
+	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, int64(0), nws[1].LearnedGetLogsMaxRange("rpc-good"), "remote cap must expire after rangeLimitTtl")
+	require.Equal(t, int64(750), nws[1].LearnedGetLogsMaxRange("rpc-warm"), "local cap must keep its local TTL")
+
+	// Late-joining peer: Pod 2 starts seeing snapshots AFTER Pod 0 learned rpc-good=400 locally.
+	// Reset Pod 2's cap to 0, learn locally on Pod 0, then wait for Pod 0's periodic snapshot to warm Pod 2!
+	nws[0].NoteGetLogsRangeLimit("rpc-good", 400)
+	// Clear Pod 2 after initial publish so ONLY periodic snapshot can deliver it:
+	time.Sleep(25 * time.Millisecond)
+	nws[2].getLogsMaxRange.mu.Lock()
+	delete(nws[2].getLogsMaxRange.limits, "rpc-good")
+	nws[2].getLogsMaxRange.mu.Unlock()
+	require.Equal(t, int64(0), nws[2].LearnedGetLogsMaxRange("rpc-good"))
+
+	require.Eventually(t, func() bool {
+		return nws[2].LearnedGetLogsMaxRange("rpc-good") == 400
+	}, time.Second, 20*time.Millisecond, "periodic snapshot must warm late-joining peer with locally learned range caps")
+}
+
+type slowRedisBackend struct {
+	publishDelay time.Duration
+}
+
+func (s *slowRedisBackend) Get(_ context.Context, _, _, _ string, _ interface{}) ([]byte, error) {
+	return nil, common.NewErrRecordNotFound("p", "r", "slow-redis")
+}
+func (s *slowRedisBackend) Set(_ context.Context, _, _ string, _ []byte, _ *time.Duration) error {
+	return nil
+}
+func (s *slowRedisBackend) PublishRaw(ctx context.Context, _ string, _ []byte) error {
+	select {
+	case <-time.After(s.publishDelay):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (s *slowRedisBackend) SubscribeRaw(_ context.Context, _ string) (<-chan []byte, func(), error) {
+	ch := make(chan []byte)
+	var once sync.Once
+	return ch, func() { once.Do(func() { close(ch) }) }, nil
+}
+func (s *slowRedisBackend) TryAcquireHeadLease(_ context.Context, _, _ string, _ time.Duration) (bool, error) {
+	return false, nil
+}
+
+func TestHealthMeshHub_RedisPublishNeverBlocksRequestOrCordonPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	tr, err := redistransport.New(redistransport.Options{
+		Self:    discovery.Peer{ID: "redis-pod", Region: "us-east-1"},
+		Backend: &slowRedisBackend{publishDelay: 150 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	m, err := mesh.New(mesh.Options{Transport: tr, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, m.Start(ctx))
+	defer m.Close()
+
+	hub := NewHealthMeshHub(ctx, m, &common.MeshHealthHintsPipelineConfig{
+		PublishInterval: common.Duration(time.Hour),
+	})
+	nw := &Network{
+		appCtx:    ctx,
+		projectId: "main",
+		networkId: "evm:1",
+		cfg:       &common.NetworkConfig{Architecture: common.ArchitectureEvm},
+		healthHub: hub,
+	}
+
+	// NoteGetLogsRangeLimit must enqueue asynchronously without waiting on the 150ms Redis PUBLISH!
+	start := time.Now()
+	nw.NoteGetLogsRangeLimit("rpc-slow", 250)
+	require.Less(t, time.Since(start), 25*time.Millisecond, "request-path range limit note must not block on Redis publish")
 }
