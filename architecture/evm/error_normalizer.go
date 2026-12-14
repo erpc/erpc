@@ -846,6 +846,26 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			return execErr
 		}
 
+		// -38026 (ClientLimitExceededError, e.g. "Client adjustable limit reached"):
+		// eth_simulateV1's standard error when a request exceeds a node-configured
+		// limit such as --rpc.gascap. Fail over to another upstream without asking
+		// the refusing upstream again, preserving -38026 if every upstream refuses.
+		if code == -38026 {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					code,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if re, ok := execErr.(common.RetryableError); ok {
+				return re.WithRetryableTowardNetwork(true)
+			}
+			return execErr
+		}
+
 		//----------------------------------------------------------------
 		// "Not found" or "disabled" errors (missing data or unsupported)
 		//----------------------------------------------------------------

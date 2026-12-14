@@ -136,9 +136,15 @@ func (e *EvmStatePoller) callGasLeft(ctx context.Context, gas int64) (int64, err
 	return left, nil
 }
 
-// CallGas is the gas field of req's first param, the call object of an
-// eth_call; 0 when it names none.
+// CallGas is the largest gas limit named by an eth_call or eth_simulateV1
+// request; 0 when the method is another or names none. For eth_call it reads
+// params[0].gas; for eth_simulateV1 it reads every blockStateCalls[].calls[].gas
+// and blockStateCalls[].blockOverrides.gasLimit.
 func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
+	method, _ := req.Method()
+	if method != "eth_call" && method != "eth_simulateV1" {
+		return 0
+	}
 	jrq, err := req.JsonRpcRequest(ctx)
 	if err != nil || jrq == nil {
 		return 0
@@ -148,11 +154,106 @@ func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	if len(jrq.Params) == 0 {
 		return 0
 	}
-	call, ok := jrq.Params[0].(map[string]interface{})
+	first, ok := jrq.Params[0].(map[string]interface{})
 	if !ok {
 		return 0
 	}
-	s, ok := call["gas"].(string)
+	if method == "eth_call" {
+		return mapHexGas(first, "gas")
+	}
+	blocks, ok := first["blockStateCalls"].([]interface{})
+	if !ok {
+		return 0
+	}
+	var maxGas uint64
+	for _, b := range blocks {
+		bm, ok := b.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if bo, ok := bm["blockOverrides"].(map[string]interface{}); ok {
+			if g := mapHexGas(bo, "gasLimit"); g > maxGas {
+				maxGas = g
+			}
+		}
+		if calls, ok := bm["calls"].([]interface{}); ok {
+			for _, c := range calls {
+				if cm, ok := c.(map[string]interface{}); ok {
+					if g := mapHexGas(cm, "gas"); g > maxGas {
+						maxGas = g
+					}
+				}
+			}
+		}
+	}
+	return maxGas
+}
+
+// CapCallGas lowers any gas limit in jrq above cap to cap: params[0].gas for
+// eth_call, and every blockStateCalls[].blockOverrides.gasLimit and
+// blockStateCalls[].calls[].gas for eth_simulateV1. It clones only the
+// containers along each modified path (replaceParamAtPath): the client's
+// parsed params may be shared.
+func CapCallGas(jrq *common.JsonRpcRequest, cap uint64) {
+	if jrq == nil || cap == 0 {
+		return
+	}
+	jrq.Lock()
+	defer jrq.Unlock()
+	if len(jrq.Params) == 0 {
+		return
+	}
+	first, ok := jrq.Params[0].(map[string]interface{})
+	if !ok {
+		return
+	}
+	hexCap := fmt.Sprintf("0x%x", cap)
+	params := jrq.Params
+	changed := false
+	switch jrq.Method {
+	case "eth_call":
+		if mapHexGas(first, "gas") > cap {
+			if np, ok := replaceParamAtPath(params, []interface{}{0, "gas"}, hexCap); ok {
+				params = np
+				changed = true
+			}
+		}
+	case "eth_simulateV1":
+		blocks, ok := first["blockStateCalls"].([]interface{})
+		if !ok {
+			return
+		}
+		for i, b := range blocks {
+			bm, ok := b.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if bo, ok := bm["blockOverrides"].(map[string]interface{}); ok && mapHexGas(bo, "gasLimit") > cap {
+				if np, ok := replaceParamAtPath(params, []interface{}{0, "blockStateCalls", i, "blockOverrides", "gasLimit"}, hexCap); ok {
+					params = np
+					changed = true
+				}
+			}
+			if calls, ok := bm["calls"].([]interface{}); ok {
+				for j, c := range calls {
+					if cm, ok := c.(map[string]interface{}); ok && mapHexGas(cm, "gas") > cap {
+						if np, ok := replaceParamAtPath(params, []interface{}{0, "blockStateCalls", i, "calls", j, "gas"}, hexCap); ok {
+							params = np
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if changed {
+		jrq.Params = params
+		jrq.InvalidateCacheHash()
+	}
+}
+
+func mapHexGas(m map[string]interface{}, key string) uint64 {
+	s, ok := m[key].(string)
 	if !ok {
 		return 0
 	}
@@ -161,16 +262,4 @@ func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 		return 0
 	}
 	return gas
-}
-
-// SetCallGas sets the gas field of jrq's first param, the call object of an
-// eth_call that names its gas, to gas. It replaces the params slice and the
-// call object with copies (replaceParamAtPath): the client's may be shared.
-func SetCallGas(jrq *common.JsonRpcRequest, gas uint64) {
-	jrq.Lock()
-	defer jrq.Unlock()
-	if np, ok := replaceParamAtPath(jrq.Params, []interface{}{0, "gas"}, fmt.Sprintf("0x%x", gas)); ok {
-		jrq.Params = np
-		jrq.InvalidateCacheHash()
-	}
 }

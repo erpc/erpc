@@ -10,20 +10,17 @@ import (
 	"github.com/erpc/erpc/telemetry"
 )
 
-// lowerCallGas lowers the gas an eth_call names to the network's cap
-// (callGasCap), as a node lowers it to its own cap. It runs before the
-// multiplexer and the cache, so both key the lowered call.
+// lowerCallGas lowers any gas limit an eth_call or eth_simulateV1 names above
+// the network's cap (callGasCap), as a node lowers it to its own cap. It runs
+// before the multiplexer and the cache, so both key the lowered call.
 func (n *Network) lowerCallGas(ctx context.Context, req *common.NormalizedRequest) {
-	if method, _ := req.Method(); method != "eth_call" {
-		return
-	}
 	gas := evm.CallGas(ctx, req)
 	if gas == 0 {
 		return
 	}
 	if c := n.callGasCap(ctx); c > 0 && gas > c {
 		if jrq, err := req.JsonRpcRequest(ctx); err == nil {
-			evm.SetCallGas(jrq, c)
+			evm.CapCallGas(jrq, c)
 		}
 	}
 }
@@ -97,17 +94,14 @@ func upstreamCallGasCap(u common.Upstream) (gasCap uint64, measuring bool) {
 	return 0, false
 }
 
-// gasFit is the gas an eth_call names, which orders upstreams by their
-// eth_call gas cap (upstreamCallGasCap): a node lowers a larger gas to its
-// cap, and the out-of-gas revert that follows is an answer, not retried.
-// Only a network cap above an upstream's leaves the upstream short of a
-// call's gas (callGasCap). 0, for any other request, orders nothing.
+// gasFit is the gas an eth_call or eth_simulateV1 names, which orders
+// upstreams by their call gas cap (upstreamCallGasCap): a node lowers a larger
+// gas to its cap, and the out-of-gas revert that follows is an answer, not
+// retried. Only a network cap above an upstream's leaves the upstream short of
+// a call's gas (callGasCap). 0, for any other request, orders nothing.
 type gasFit uint64
 
 func callGasFit(ctx context.Context, req *common.NormalizedRequest) gasFit {
-	if method, _ := req.Method(); method != "eth_call" {
-		return 0
-	}
 	return gasFit(evm.CallGas(ctx, req))
 }
 
