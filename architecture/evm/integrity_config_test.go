@@ -108,11 +108,11 @@ func TestParseBehavior(t *testing.T) {
 		want integrity.Behavior
 		ok   bool
 	}{
-		"hardReject":    {integrity.BehaviorError, true},
+		"hardReject": {integrity.BehaviorError, true},
 		"recordOnly": {integrity.BehaviorRecord, true},
-		"off":       {integrity.BehaviorIgnore, true},
-		"":          {integrity.BehaviorError, false},
-		"nonsense":  {integrity.BehaviorError, false},
+		"off":        {integrity.BehaviorIgnore, true},
+		"":           {integrity.BehaviorError, false},
+		"nonsense":   {integrity.BehaviorError, false},
 	}
 	for in, exp := range cases {
 		got, ok := parseBehavior(in)
@@ -182,5 +182,64 @@ func TestCompileIntegrity_ChainProfiles(t *testing.T) {
 				assert.True(t, found, "profiled id %q must exist in some level", id)
 			}
 		}
+	})
+}
+
+func TestNullTxLookupMinConfirmations(t *testing.T) {
+	t.Run("nil network or nil integrity returns 0", func(t *testing.T) {
+		assert.Equal(t, 0, NullTxLookupMinConfirmations(nil, nil))
+		assert.Equal(t, 0, NullTxLookupMinConfirmations(newCovIntegNet("evm:1", &common.NetworkConfig{}, nil), nil))
+	})
+
+	t.Run("validated base config returns cached int without re-parsing", func(t *testing.T) {
+		cfg := &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.NullTxLookup: {Params: map[string]string{"minConfirmations": "2"}},
+				},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		// Clearing Params proves the hot path reads the validated cached integer.
+		cfg.Checks[integrity.NullTxLookup].Params = nil
+		net := newCovIntegNet("evm:1", &common.NetworkConfig{Integrity: cfg}, nil)
+		assert.Equal(t, 2, NullTxLookupMinConfirmations(net, nil))
+	})
+
+	t.Run("profile overrides respect headerMode", func(t *testing.T) {
+		cfg := &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.NullTxLookup: {Params: map[string]string{"minConfirmations": "2"}},
+				},
+			},
+			HeaderMode: common.IntegrityHeaderModeProfiles,
+			Profiles: map[string]*common.IntegritySettings{
+				"fast": {
+					Checks: map[string]*common.IntegrityCheckConfig{
+						integrity.NullTxLookup: {Params: map[string]string{"minConfirmations": "1"}},
+					},
+				},
+				"strict": {
+					Level: "authoritative",
+				},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		net := newCovIntegNet("evm:1", &common.NetworkConfig{Integrity: cfg}, nil)
+
+		reqFast := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x1"]}`))
+		reqFast.SetDirectives(&common.RequestDirectives{IntegritySelector: "fast"})
+		assert.Equal(t, 1, NullTxLookupMinConfirmations(net, reqFast))
+
+		reqStrict := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x1"]}`))
+		reqStrict.SetDirectives(&common.RequestDirectives{IntegritySelector: "strict"})
+		assert.Equal(t, 2, NullTxLookupMinConfirmations(net, reqStrict))
+
+		// Off mode ignores the selector and uses base.
+		cfgOff := cfg.Copy()
+		cfgOff.HeaderMode = common.IntegrityHeaderModeOff
+		netOff := newCovIntegNet("evm:1", &common.NetworkConfig{Integrity: cfgOff}, nil)
+		assert.Equal(t, 2, NullTxLookupMinConfirmations(netOff, reqFast))
 	})
 }

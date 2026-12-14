@@ -1,6 +1,11 @@
 package common
 
-import "time"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Integrity header-control modes (IntegrityConfig.HeaderMode).
 const (
@@ -182,6 +187,58 @@ type IntegrityCheckConfig struct {
 	Params map[string]string `yaml:"params,omitempty" json:"params,omitempty"`
 	// OnFailure overrides this check's failure mode: recordOnly | hardReject.
 	OnFailure string `yaml:"onFailure,omitempty" json:"onFailure,omitempty"`
+
+	// parsedMinConfirmations caches the validated non-negative integer value of
+	// Params["minConfirmations"] for the nullTxLookup check so hot-path reads
+	// avoid per-request strconv.Atoi.
+	parsedMinConfirmations int
+	hasParsedMinConf       bool
+}
+
+func (c *IntegrityCheckConfig) parseNullTxMinConfirmations() (int, bool, error) {
+	if c == nil || len(c.Params) == 0 {
+		return 0, false, nil
+	}
+	raw, ok := c.Params["minConfirmations"]
+	if !ok {
+		return 0, false, nil
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return 0, true, fmt.Errorf("integrity.checks.nullTxLookup.params.minConfirmations '%s' is invalid, must be a non-negative integer (>= 0)", raw)
+	}
+	return v, true, nil
+}
+
+func (c *IntegrityCheckConfig) validateNullTxLookupParams() error {
+	if c == nil {
+		return nil
+	}
+	v, _, err := c.parseNullTxMinConfirmations()
+	if err != nil {
+		return err
+	}
+	c.parsedMinConfirmations = v
+	c.hasParsedMinConf = true
+	return nil
+}
+
+// NullTxMinConfirmations returns the parsed non-negative minConfirmations
+// quorum for the nullTxLookup check (0 means wait for every routed upstream).
+// Uses the value cached during Validate on the hot path; falls back to parsing
+// Params only for unvalidated structs constructed directly in tests.
+func (c *IntegrityCheckConfig) NullTxMinConfirmations() int {
+	if c == nil {
+		return 0
+	}
+	if c.hasParsedMinConf {
+		return c.parsedMinConfirmations
+	}
+	v, ok, err := c.parseNullTxMinConfirmations()
+	if err != nil || !ok || v <= 0 {
+		return 0
+	}
+	return v
 }
 
 // IntegrityBudgetConfig caps the authoritative tier's canonical fetches.
@@ -310,7 +367,11 @@ func (c *IntegrityCheckConfig) Copy() *IntegrityCheckConfig {
 	if c == nil {
 		return nil
 	}
-	copied := &IntegrityCheckConfig{OnFailure: c.OnFailure}
+	copied := &IntegrityCheckConfig{
+		OnFailure:              c.OnFailure,
+		parsedMinConfirmations: c.parsedMinConfirmations,
+		hasParsedMinConf:       c.hasParsedMinConf,
+	}
 	if c.Enabled != nil {
 		e := *c.Enabled
 		copied.Enabled = &e

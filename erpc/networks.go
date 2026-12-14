@@ -1968,15 +1968,20 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 	confirmed := 1
 	for range ups {
 		a := <-answers
-		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
-			span.SetAttributes(attribute.String("outcome", "found"))
-			return a.r
-		}
-		if a.err == nil && a.r != nil {
-			confirmed++
-			if minConfirmations > 0 && confirmed >= minConfirmations {
-				span.SetAttributes(attribute.String("outcome", "null_quorum"))
-				return nil
+		if a.err == nil && a.r != nil && !a.r.IsObjectNull(ctx) {
+			presence := a.r.ResultPresence(ctx)
+			if presence == common.ResultPresent {
+				span.SetAttributes(attribute.String("outcome", "found"))
+				return a.r
+			}
+			if presence == common.ResultAbsent {
+				if jrr, jerr := a.r.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error == nil {
+					confirmed++
+					if minConfirmations > 0 && confirmed >= minConfirmations {
+						span.SetAttributes(attribute.String("outcome", "null_quorum"))
+						return nil
+					}
+				}
 			}
 		}
 	}

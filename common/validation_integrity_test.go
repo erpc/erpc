@@ -92,4 +92,60 @@ func TestIntegrityConfigValidate(t *testing.T) {
 		}}
 		require.Error(t, c.Validate())
 	})
+
+	t.Run("nullTxLookup minConfirmations validates and caches parsed int", func(t *testing.T) {
+		RegisterIntegrityCheckID("nullTxLookup")
+		for _, tc := range []struct {
+			raw  string
+			want int
+		}{
+			{"0", 0},
+			{"1", 1},
+			{"2", 2},
+			{" 3 ", 3},
+		} {
+			oc := &IntegrityCheckConfig{Params: map[string]string{"minConfirmations": tc.raw}}
+			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{"nullTxLookup": oc},
+			}}
+			require.NoError(t, c.Validate(), "raw=%q", tc.raw)
+			// Verify Copy preserves the pre-parsed value and hot-path read does not re-parse Params.
+			cp := oc.Copy()
+			oc.Params = nil
+			cp.Params = nil
+			assert.Equal(t, tc.want, oc.NullTxMinConfirmations(), "raw=%q", tc.raw)
+			assert.Equal(t, tc.want, cp.NullTxMinConfirmations(), "copied raw=%q", tc.raw)
+		}
+	})
+
+	t.Run("nullTxLookup invalid minConfirmations rejected", func(t *testing.T) {
+		RegisterIntegrityCheckID("nullTxLookup")
+		for _, bad := range []string{"-1", "two", "2.0", "", "   "} {
+			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"nullTxLookup": {Params: map[string]string{"minConfirmations": bad}},
+				},
+			}}
+			err := c.Validate()
+			require.Error(t, err, "bad=%q", bad)
+			assert.Contains(t, err.Error(), "minConfirmations", "bad=%q", bad)
+		}
+	})
+
+	t.Run("nullTxLookup invalid minConfirmations inside profile rejected", func(t *testing.T) {
+		RegisterIntegrityCheckID("nullTxLookup")
+		c := &IntegrityConfig{
+			Profiles: map[string]*IntegritySettings{
+				"fast": {
+					Checks: map[string]*IntegrityCheckConfig{
+						"nullTxLookup": {Params: map[string]string{"minConfirmations": "-2"}},
+					},
+				},
+			},
+		}
+		err := c.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "profiles.fast")
+		assert.Contains(t, err.Error(), "minConfirmations")
+	})
 }

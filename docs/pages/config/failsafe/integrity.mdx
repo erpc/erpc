@@ -216,7 +216,8 @@ One knob picks a preset over the check catalog. Each level is a superset of the 
   checks:
     receiptVsBlock: { enabled: false }          # drop one authoritative check
     bloomMatch:     { onFailure: recordOnly }    # record instead of reject
-    txHashUniqueness: { params: { strict: "true" } }  # the one check with a param
+    txHashUniqueness: { params: { strict: "true" } }        # also reject empty tx hashes
+    nullTxLookup:     { params: { minConfirmations: "2" } } # settle null after N clean confirmations (default "0" = all)
 
   # Cost cap on the canonical force-fetches the authoritative tier issues.
   budget:
@@ -230,6 +231,7 @@ One knob picks a preset over the check catalog. Each level is a superset of the 
     receiptVsBlock: { enabled: false },
     bloomMatch: { onFailure: "recordOnly" },
     txHashUniqueness: { params: { strict: "true" } },
+    nullTxLookup: { params: { minConfirmations: "2" } },
   },
   budget: { maxPerSecond: 50, maxConcurrent: 8 },
 }`}
@@ -272,7 +274,7 @@ Methods column: **block** = `eth_getBlockByNumber`/`eth_getBlockByHash`; **recei
 | `getLogsFilterSanity` | intrinsic | `eth_getLogs` | a returned log doesn't match the request's own filter/range |
 | `getLogsCompleteness` ※ | corroborated | `eth_getLogs` | logs missing/extra/altered vs the cached canonical receipts for that block |
 | `getLogsEmptyGate` | corroborated | `eth_getLogs` | an empty answer for blocks near the head that the held headers don't prove empty is served only once one other upstream that holds the block agrees, or that upstream's logs are served (the logs gate). Off, the answer is served as it came and the gate sends nothing: no probe, no header lookup, no bloom-trust receipts |
-| `nullTxLookup` | **enabled by default** | receipt, txByHash, SVM getTx | a null from every routed upstream is the answer: no hedge or empty retry asks again, and after the first null the upstreams left are asked at once. An upstream that failed transiently or is still in flight keeps the race. Automatically suspended when `retryPending` is enabled; set `enabled: false` to opt out |
+| `nullTxLookup` | **enabled by default** | receipt, txByHash, SVM getTx | a null from every routed upstream (or `params.minConfirmations` distinct clean null confirmations when set `> 0`) is the answer: no hedge or empty retry asks again, and after the first null the upstreams left are asked at once. `minConfirmations: "0"` (default) waits for every routed upstream; `"1"` lets the first clean null win without sweeping other peers; `N >= 2` returns null and cancels remaining slower peers once `N` distinct upstreams cleanly confirm null (or all selectable upstreams if fewer than `N` exist). Transient errors and in-flight peers do not count toward the quorum. **Tradeoff:** when `minConfirmations > 0`, a slower upstream that holds the transaction is cancelled once `N` peers report null. Automatically suspended when `retryPending` is enabled; set `enabled: false` to opt out |
 | `txPinConsistency` ※ | corroborated | txByHash | a mined tx's claimed block coordinates ≠ the committed pin |
 | `parentHashLinkage` ※ | corroborated | `eth_getBlockByNumber` | block N's `parentHash` ≠ the hash observed for N-1 |
 | `hashStability` ※ | corroborated | `eth_getBlockByNumber` | a block number's hash changed from what was observed |
@@ -429,6 +431,7 @@ fields, and the non-functional `upstreams[].integrity` block no longer exist —
 |---|---|---|---|
 | `level` | enum | unset → `off` | `off`/`intrinsic`/`corroborated`/`authoritative`. The one field most users set. <SourceLink file="architecture/evm/integrity/levels.go" /> |
 | `checks.<id>` | object | per-level | Override a check by its catalog id: `{ enabled, params, onFailure }`. `enabled:false` removes it; `enabled:true` adds it above the level. <SourceLink file="common/config_integrity.go" /> |
+| `checks.nullTxLookup.params.minConfirmations` | string (non-negative int) | `"0"` | Confirmation quorum for `nullTxLookup`. `"0"` (default) waits for every routed upstream; `"1"` returns on the first clean null with zero peer sweep; `N >= 2` returns null and cancels slower in-flight peers once `N` distinct upstreams cleanly confirm null (or all selectable upstreams when fewer than `N` exist). Transient errors (timeouts, 429, 5xx) and object-null responses never count toward the quorum. **Tradeoff:** a slower upstream that holds the transaction is cancelled once `N` peers answer null. Non-integers and negative values fail config validation at load. <SourceLink file="common/config_integrity.go" /> <SourceLink file="architecture/evm/integrity_config.go" /> |
 | `invalidBehavior.finalized` | enum | `reject` | `reject`/`soft-flag`/`off` for reorg-sensitive checks on finalized data. |
 | `invalidBehavior.unfinalized` | enum | `soft-flag` | …on unfinalized data. `off` skips the check (and its force-fetch). |
 | `observeOnly` | bool | `false` | Run every check but never reject: suppressed rejections are served and reported as `would_reject`. **Absolute** — outranks `checks.<id>.onFailure`, `invalidBehavior`, and any check added by a later release. The safe way to enable a new network; see [Rolling out safely](#rolling-out-safely-observeonly). <SourceLink file="architecture/evm/integrity/engine.go" /> |
@@ -628,6 +631,7 @@ integrity:
    ```
    **Diagnostic rule of thumb:** if `erpc_integrity_violation_total{check="…Recompute"}` rejects across *every* upstream of one chain, it's the check, not the data — disable that check for that chain (and consider opening an issue so it can be added to this list).
 7. **Continuity does not run on `eth_getBlockByHash`** (see [Why continuity is by-number only](#why-continuity-is-by-number-only)) — and a by-hash response never moves the pin. Earlier builds checked by-hash lookups too, which produced a large stream of rejects (mostly ending as `integrity_failed` client errors) whenever one upstream kept serving settled orphaned blocks to clients unwinding reorgs: the pin correctly said "not canonical", but since the request named the orphan hash, no upstream could satisfy the pinned fork.
+8. **`nullTxLookup` confirmation quorum tradeoff (`params.minConfirmations`).** With the default `"0"`, `nullTxLookup` sweeps every remaining routed upstream in parallel and waits for all of them so a slower archive peer holding an older transaction can still answer it. Setting `checks.nullTxLookup.params.minConfirmations` to `"1"` lets the first clean `null` win immediately without sweeping peers; setting `N >= 2` settles `null` and cancels slower in-flight peers as soon as `N` distinct upstreams cleanly confirm `null` (or all selectable upstreams when fewer than `N` exist). Transient errors (timeouts, 429, 5xx) and object-null responses do not count toward `N`, so recovery hedges remain armed when peers fail. **Tradeoff:** once `N` faster peers confirm `null`, any slower peer that holds the transaction is cancelled in flight. Non-integers and negative values are rejected during config validation. Source: <SourceLink file="erpc/networks.go" />, <SourceLink file="erpc/network_executor.go" />, <SourceLink file="architecture/evm/integrity_config.go" />
 
 ### Source code entry points
 

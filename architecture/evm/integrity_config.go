@@ -1,7 +1,6 @@
 package evm
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -124,10 +123,8 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 				selector = dirs.IntegritySelector
 			}
 		}
-		if s := resolveRequestSettings(n.Config().Integrity, selector); s != nil {
-			if oc := s.Checks[integrity.NullTxLookup]; oc != nil && oc.Enabled != nil && !*oc.Enabled {
-				return false
-			}
+		if oc := resolveCheckOverride(n.Config().Integrity, selector, integrity.NullTxLookup); oc != nil && oc.Enabled != nil && !*oc.Enabled {
+			return false
 		}
 	}
 	return true
@@ -148,23 +145,35 @@ func NullTxLookupMinConfirmations(n common.Network, req *common.NormalizedReques
 			selector = dirs.IntegritySelector
 		}
 	}
-	s := resolveRequestSettings(n.Config().Integrity, selector)
-	if s == nil {
-		return 0
+	return resolveCheckOverride(n.Config().Integrity, selector, integrity.NullTxLookup).NullTxMinConfirmations()
+}
+
+// resolveCheckOverride looks up the effective per-check override for id given
+// cfg and a request's header selector without deep-copying IntegritySettings.
+func resolveCheckOverride(cfg *common.IntegrityConfig, selector, id string) *common.IntegrityCheckConfig {
+	if cfg == nil {
+		return nil
 	}
-	oc := s.Checks[integrity.NullTxLookup]
-	if oc == nil || len(oc.Params) == 0 {
-		return 0
+	selector = strings.TrimSpace(selector)
+	if selector != "" {
+		switch strings.ToLower(strings.TrimSpace(cfg.HeaderMode)) {
+		case common.IntegrityHeaderModeProfiles:
+			if p := cfg.Profiles[selector]; p != nil {
+				if oc, ok := p.Checks[id]; ok {
+					return oc
+				}
+			}
+		case common.IntegrityHeaderModeFull:
+			if !isIntegrityLevel(selector) {
+				if p := cfg.Profiles[selector]; p != nil {
+					if oc, ok := p.Checks[id]; ok {
+						return oc
+					}
+				}
+			}
+		}
 	}
-	raw, ok := oc.Params["minConfirmations"]
-	if !ok {
-		return 0
-	}
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || v <= 0 {
-		return 0
-	}
-	return v
+	return cfg.Checks[id]
 }
 
 // trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity

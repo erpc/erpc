@@ -2382,6 +2382,11 @@ func (s *IntegritySettings) validate() error {
 		if oc != nil && oc.OnFailure != "" && !isIntegrityBehavior(oc.OnFailure) {
 			return fmt.Errorf("integrity.checks.%s.onFailure '%s' is invalid (an unknown value silently keeps the default), must be one of: recordOnly | hardReject | off", id, oc.OnFailure)
 		}
+		if oc != nil && id == "nullTxLookup" {
+			if err := oc.validateNullTxLookupParams(); err != nil {
+				return err
+			}
+		}
 	}
 	if ib := s.InvalidBehavior; ib != nil {
 		if ib.Finalized != "" && !isIntegrityBehavior(ib.Finalized) {

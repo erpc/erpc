@@ -8,7 +8,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,47 +139,117 @@ func TestNullTxLookup_AnsweredOnceEveryVendorSaysNull(t *testing.T) {
 func TestNullTxLookup_MinConfirmationsCancelsSlowTail(t *testing.T) {
 	const (
 		bt         = 400 * time.Millisecond
-		hedgeDelay = time.Second
+		hedgeDelay = 1200 * time.Millisecond
 		fast       = 15 * time.Millisecond
-		slow       = 400 * time.Millisecond
+		slow       = 600 * time.Millisecond
 	)
-	vendors := map[string]chainsim.Faults{
-		"http-a": {SlowTxReceipts: fast},
-		"http-b": {SlowTxReceipts: fast},
-		"http-c": {SlowTxReceipts: slow},
-		"http-d": {SlowTxReceipts: slow},
+	fixedOrder := &common.SelectionPolicyConfig{
+		EvalFunc: `(upstreams, ctx) => upstreams.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))`,
 	}
 	unknown := "0x" + fmt.Sprintf("%064x", 0xbeef)
-	quorum := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
-		Checks: map[string]*common.IntegrityCheckConfig{
-			integrity.NullTxLookup: {
-				Params: map[string]string{"minConfirmations": "2"},
+
+	t.Run("minConfirmations=2 settles on fast quorum and cancels slow peers without waiting for hedge", func(t *testing.T) {
+		vendors := map[string]chainsim.Faults{
+			"http-a": {SlowTxReceipts: fast},
+			"http-b": {SlowTxReceipts: fast},
+			"http-c": {},
+			"http-d": {},
+		}
+		quorum := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{
+				integrity.NullTxLookup: {
+					Params: map[string]string{"minConfirmations": "2"},
+				},
 			},
-		},
-	}}
+		}}
+		var proxyC, proxyD *slowTxProxy
+		node := newNullNodeWithOptions(t, bt, hedgeDelay, quorum, vendors, nullNodeOptions{
+			selectionPolicy: fixedOrder,
+			wrapEndpoint: func(id, targetURL string) string {
+				switch id {
+				case "http-c":
+					proxyC = newSlowTxProxy(t, targetURL, slow)
+					return proxyC.srv.URL
+				case "http-d":
+					proxyD = newSlowTxProxy(t, targetURL, slow)
+					return proxyD.srv.URL
+				default:
+					return targetURL
+				}
+			},
+		})
+		require.NotNil(t, proxyC)
+		require.NotNil(t, proxyD)
 
-	node := newNullNode(t, bt, hedgeDelay, quorum, vendors)
-	vendor := func(id string) *chainsim.Vendor {
-		return node.vendors[slices.IndexFunc(node.vendors, func(v *chainsim.Vendor) bool { return v.ID == id })]
-	}
-
-	t.Run("returns null once minConfirmations upstreams confirm without waiting for slow peers or hedge", func(t *testing.T) {
-		// Run once to let fast upstreams win score ordering, then measure deterministically
-		// across 3 consecutive lookups: once fast peers rank ahead of slow peers, every null
-		// settles on the 2-upstream fast quorum in ~2*fast (< slow), cancelling slow peers.
-		_, _ = node.lookup("eth_getTransactionReceipt", unknown)
-		var fastest time.Duration
-		for i := range 3 {
+		for range 3 {
+			before := node.calls("eth_getTransactionReceipt")
 			res, took := node.lookup("eth_getTransactionReceipt", unknown)
+			after := node.calls("eth_getTransactionReceipt")
 			assert.Equal(t, "null", string(res))
-			if i == 0 || took < fastest {
-				fastest = took
+			assert.Less(t, took, slow/2, "settled on the 2-upstream fast quorum without waiting for slow peers or hedge")
+			// Fast peers http-a and http-b each answer once (no hedge, no empty retry).
+			assert.EqualValues(t, 1, after[0]-before[0], "http-a asked once")
+			assert.EqualValues(t, 1, after[1]-before[1], "http-b asked once")
+		}
+		// Slow peers must never complete a delayed receipt call; any call that arrived must be cancelled.
+		require.Eventually(t, func() bool {
+			return proxyC.cancelled.Load() == proxyC.received.Load() &&
+				proxyD.cancelled.Load() == proxyD.received.Load()
+		}, time.Second, 5*time.Millisecond, "in-flight slow receipt calls are cancelled when quorum settles")
+		assert.Zero(t, proxyC.completed.Load(), "http-c must not complete a slow receipt call")
+		assert.Zero(t, proxyD.completed.Load(), "http-d must not complete a slow receipt call")
+	})
+
+	t.Run("minConfirmations=1 lets first clean null win without sweeping other upstreams", func(t *testing.T) {
+		vendors := map[string]chainsim.Faults{
+			"http-a": {SlowTxReceipts: fast},
+			"http-b": {SlowTxReceipts: slow},
+			"http-c": {SlowTxReceipts: slow},
+			"http-d": {SlowTxReceipts: slow},
+		}
+		quorumOne := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{
+				integrity.NullTxLookup: {
+					Params: map[string]string{"minConfirmations": "1"},
+				},
+			},
+		}}
+		node := newNullNodeWithOptions(t, bt, hedgeDelay, quorumOne, vendors, nullNodeOptions{
+			selectionPolicy: fixedOrder,
+		})
+		for _, method := range []string{"eth_getTransactionReceipt", "eth_getTransactionByHash"} {
+			before := node.calls(method)
+			res, took := node.lookup(method, unknown)
+			after := node.calls(method)
+			assert.Equal(t, "null", string(res))
+			assert.Less(t, took, slow/2, "%s settled on first clean null", method)
+			assert.EqualValues(t, 1, after[0]-before[0], "%s asked first upstream once", method)
+			for i := 1; i < len(node.vendors); i++ {
+				assert.EqualValues(t, 0, after[i]-before[i], "%s skipped peer %s", method, node.vendors[i].ID)
 			}
 		}
-		assert.Less(t, fastest, slow, "settled on the fast quorum without waiting for slow peers or hedge")
 	})
 
 	t.Run("transient errors do not count toward minConfirmations so recovery hedge still finds receipt", func(t *testing.T) {
+		vendors := map[string]chainsim.Faults{
+			"http-a": {SlowTxReceipts: fast},
+			"http-b": {SlowTxReceipts: fast},
+			"http-c": {SlowTxReceipts: fast},
+			"http-d": {SlowTxReceipts: fast},
+		}
+		quorum := &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{
+				integrity.NullTxLookup: {
+					Params: map[string]string{"minConfirmations": "2"},
+				},
+			},
+		}}
+		node := newNullNodeWithOptions(t, bt, hedgeDelay, quorum, vendors, nullNodeOptions{
+			selectionPolicy: fixedOrder,
+		})
+		vendor := func(id string) *chainsim.Vendor {
+			return node.vendors[slices.IndexFunc(node.vendors, func(v *chainsim.Vendor) bool { return v.ID == id })]
+		}
 		var b *chainsim.Block
 		for n := node.chain.Tip().Number - 10; ; n-- {
 			if c := node.chain.CanonAt(n); c != nil && c.TxCount() > 0 {
@@ -191,7 +263,7 @@ func TestNullTxLookup_MinConfirmationsCancelsSlowTail(t *testing.T) {
 		vendor("http-a").Update(func(f *chainsim.Faults) { f.Pruned = 5 })
 		vendor("http-b").Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true })
 		vendor("http-c").Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true })
-		holder.Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true; f.SlowTxReceipts = fast })
+		holder.Update(func(f *chainsim.Faults) { f.Pruned = 0; f.TxReceiptsDown = true })
 		t.Cleanup(func() {
 			for _, v := range node.vendors {
 				v.Update(func(f *chainsim.Faults) { f.Pruned, f.TxReceiptsDown = 0, false })
@@ -208,6 +280,180 @@ func TestNullTxLookup_MinConfirmationsCancelsSlowTail(t *testing.T) {
 	})
 }
 
+func TestNullTxLookup_NullSweepIgnoresObjectNull(t *testing.T) {
+	ctx := context.Background()
+	lg := zerolog.Nop()
+	nw := &Network{
+		logger: &lg,
+		cfg:    &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 1}},
+	}
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x0000000000000000000000000000000000000000000000000000000000000001"]}`))
+
+	upObjNull := common.NewFakeUpstream("u-objnull")
+	upSlow := common.NewFakeUpstream("u-slow")
+	upCleanNull := common.NewFakeUpstream("u-clean")
+
+	t.Run("object-null response does not satisfy minConfirmations so slow holder still wins", func(t *testing.T) {
+		jrr := &common.JsonRpcResponse{}
+		require.NoError(t, jrr.SetID(0))
+		objNullResp := common.NewNormalizedResponse().
+			WithRequest(req).
+			WithJsonRpcResponse(jrr)
+		require.True(t, objNullResp.IsObjectNull(ctx))
+
+		queue := []common.Upstream{upObjNull, upSlow}
+		idx := 0
+		next := func() (common.Upstream, error) {
+			if idx >= len(queue) {
+				return nil, common.NewErrNoUpstreamsLeftToSelect(req, "done")
+			}
+			u := queue[idx]
+			idx++
+			return u, nil
+		}
+		foundResp := common.NewNormalizedResponse().
+			WithRequest(req).
+			WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{"transactionHash":"0x1"}`), nil))
+		send := func(c context.Context, u common.Upstream) (*common.NormalizedResponse, error) {
+			if u.Id() == "u-objnull" {
+				return objNullResp, nil
+			}
+			select {
+			case <-c.Done():
+				return nil, c.Err()
+			case <-time.After(40 * time.Millisecond):
+				return foundResp, nil
+			}
+		}
+		got := nw.nullSweep(ctx, req, "eth_getTransactionReceipt", next, map[string]struct{}{}, send, 2)
+		require.Same(t, foundResp, got, "object-null must not short-circuit the sweep before the real holder responds")
+	})
+
+	t.Run("json-rpc error response without transport err does not satisfy minConfirmations", func(t *testing.T) {
+		queue := []common.Upstream{upObjNull, upSlow}
+		idx := 0
+		next := func() (common.Upstream, error) {
+			if idx >= len(queue) {
+				return nil, common.NewErrNoUpstreamsLeftToSelect(req, "done")
+			}
+			u := queue[idx]
+			idx++
+			return u, nil
+		}
+		foundResp := common.NewNormalizedResponse().
+			WithRequest(req).
+			WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`{"transactionHash":"0x1"}`), nil))
+		send := func(c context.Context, u common.Upstream) (*common.NormalizedResponse, error) {
+			if u.Id() == "u-objnull" {
+				// Empty body response resolves to a JsonRpcResponse with parse error.
+				return common.NewNormalizedResponse().WithRequest(req), nil
+			}
+			select {
+			case <-c.Done():
+				return nil, c.Err()
+			case <-time.After(40 * time.Millisecond):
+				return foundResp, nil
+			}
+		}
+		got := nw.nullSweep(ctx, req, "eth_getTransactionReceipt", next, map[string]struct{}{}, send, 2)
+		require.Same(t, foundResp, got, "json-rpc error response must not count toward null quorum")
+	})
+
+	t.Run("clean ResultAbsent satisfies minConfirmations and cancels slow peer", func(t *testing.T) {
+		queue := []common.Upstream{upCleanNull, upSlow}
+		idx := 0
+		next := func() (common.Upstream, error) {
+			if idx >= len(queue) {
+				return nil, common.NewErrNoUpstreamsLeftToSelect(req, "done")
+			}
+			u := queue[idx]
+			idx++
+			return u, nil
+		}
+		slowCancelled := make(chan struct{}, 1)
+		send := func(c context.Context, u common.Upstream) (*common.NormalizedResponse, error) {
+			if u.Id() == "u-clean" {
+				return common.NewNormalizedResponse().
+					WithRequest(req).
+					WithJsonRpcResponse(common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil)), nil
+			}
+			<-c.Done()
+			slowCancelled <- struct{}{}
+			return nil, c.Err()
+		}
+		got := nw.nullSweep(ctx, req, "eth_getTransactionReceipt", next, map[string]struct{}{}, send, 2)
+		assert.Nil(t, got)
+		select {
+		case <-slowCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("expected slow peer context to be cancelled once clean null quorum was met")
+		}
+	})
+}
+
+type slowTxProxy struct {
+	srv       *httptest.Server
+	delayNs   atomic.Int64
+	received  atomic.Int64
+	cancelled atomic.Int64
+	completed atomic.Int64
+}
+
+func newSlowTxProxy(t *testing.T, targetURL string, initialDelay time.Duration) *slowTxProxy {
+	t.Helper()
+	p := &slowTxProxy{}
+	p.delayNs.Store(int64(initialDelay))
+	client := &http.Client{Timeout: 5 * time.Second}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		isTxLookup := bytes.Contains(body, []byte("eth_getTransactionReceipt")) || bytes.Contains(body, []byte("eth_getTransactionByHash"))
+		if isTxLookup {
+			p.received.Add(1)
+			if d := time.Duration(p.delayNs.Load()); d > 0 {
+				timer := time.NewTimer(d)
+				select {
+				case <-r.Context().Done():
+					timer.Stop()
+					p.cancelled.Add(1)
+					return
+				case <-timer.C:
+				}
+			}
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			if isTxLookup && r.Context().Err() != nil {
+				p.cancelled.Add(1)
+			}
+			return
+		}
+		defer resp.Body.Close()
+		if isTxLookup {
+			p.completed.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+type nullNodeOptions struct {
+	selectionPolicy *common.SelectionPolicyConfig
+	wrapEndpoint    func(id, targetURL string) string
+}
+
 // nullNode is one eRPC instance on a running simulated chain whose HTTP
 // vendors have the given faults, the given integrity, a hedge of delay and
 // the default empty retry on transaction lookups, and retry-empty on for
@@ -220,6 +466,10 @@ type nullNode struct {
 }
 
 func newNullNode(t *testing.T, bt, hedgeDelay time.Duration, integ *common.IntegrityConfig, faults map[string]chainsim.Faults) *nullNode {
+	return newNullNodeWithOptions(t, bt, hedgeDelay, integ, faults, nullNodeOptions{})
+}
+
+func newNullNodeWithOptions(t *testing.T, bt, hedgeDelay time.Duration, integ *common.IntegrityConfig, faults map[string]chainsim.Faults, opts nullNodeOptions) *nullNode {
 	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: bt, Seed: 13, History: 20})
 	t.Cleanup(chain.Close)
 	n := &nullNode{t: t, chain: chain}
@@ -229,11 +479,16 @@ func newNullNode(t *testing.T, bt, hedgeDelay time.Duration, integ *common.Integ
 		require.NoError(t, err)
 		v.SetFaults(faults[id])
 		n.vendors = append(n.vendors, v)
-		ups = append(ups, sourceUpstream(v.ID, v.URL(), common.SubscriptionSourceAlways))
+		endpoint := v.URL()
+		if opts.wrapEndpoint != nil {
+			endpoint = opts.wrapEndpoint(v.ID, endpoint)
+		}
+		ups = append(ups, sourceUpstream(v.ID, endpoint, common.SubscriptionSourceAlways))
 	}
 	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
 		nw.DirectiveDefaults = &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}
 		nw.Integrity = integ
+		nw.SelectionPolicy = opts.selectionPolicy
 		nw.Failsafe = []*common.FailsafeConfig{{
 			MatchMethod: "eth_getTransactionReceipt|eth_getTransactionByHash",
 			Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(hedgeDelay), MaxCount: 1},

@@ -321,7 +321,8 @@ may return a hash that only a few nodes have ingested yet. Null from one node is
 **3. Conservative tx-lookup failsafe — no hedge fan-out.**
 A null `eth_getTransactionByHash` / `eth_getTransactionReceipt` means the tx is not
 indexed yet. Where [integrity](/config/failsafe/integrity) enables `nullTxLookup`, eRPC answers
-null once every upstream answered null: no hedge waits, and no empty retry asks again. The retry below
+null once every routed upstream (or `integrity.checks.nullTxLookup.params.minConfirmations`
+distinct upstreams when set `> 0`) cleanly confirms null: no hedge waits, and no empty retry asks again. The retry below
 covers upstream errors; the EMA block-time delay drives it once it warms up, so
 `emptyResultDelay` is only a cold-start fallback. No hedge: parallel-blasting a not-found
 tx just multiplies load:
