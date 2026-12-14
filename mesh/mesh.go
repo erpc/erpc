@@ -22,8 +22,9 @@ type Mesh struct {
 	followerOnly bool
 	metrics      MetricsHooks
 
-	mu     sync.RWMutex
-	closed bool
+	mu             sync.RWMutex
+	closed         bool
+	peerChangeCbs  []func()
 }
 
 // MetricsHooks lets callers (e.g., telemetry wiring) observe mesh counters and
@@ -70,16 +71,35 @@ func (m *Mesh) refreshPeersActiveGauge() {
 	m.metrics.OnPeersActive(string(transport.ScopeGlobal), len(m.tr.Peers(transport.ScopeGlobal)))
 }
 
+// OnPeersChanged registers a callback invoked whenever the transport's active
+// peer membership changes (in addition to the built-in active-peers gauge).
+func (m *Mesh) OnPeersChanged(fn func()) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.peerChangeCbs = append(m.peerChangeCbs, fn)
+	m.mu.Unlock()
+}
+
+func (m *Mesh) handlePeersChanged() {
+	m.refreshPeersActiveGauge()
+	m.mu.RLock()
+	cbs := append([]func(){}, m.peerChangeCbs...)
+	m.mu.RUnlock()
+	for _, cb := range cbs {
+		cb()
+	}
+}
+
 func (m *Mesh) Start(ctx context.Context) error {
-	if m.metrics.OnPeersActive != nil {
-		if notifier, ok := m.tr.(peerChangeNotifier); ok {
-			notifier.SetOnPeersChanged(m.refreshPeersActiveGauge)
-		}
+	if notifier, ok := m.tr.(peerChangeNotifier); ok {
+		notifier.SetOnPeersChanged(m.handlePeersChanged)
 	}
 	if err := m.tr.Start(ctx); err != nil {
 		return err
 	}
-	m.refreshPeersActiveGauge()
+	m.handlePeersChanged()
 	return nil
 }
 

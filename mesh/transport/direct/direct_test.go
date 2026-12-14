@@ -636,4 +636,24 @@ func TestDirectTransport_StaggeredStartupHandshakeRetryAndPeersCallback(t *testi
 			len(psB) == 1 && psB[0].ID == "stagger-a"
 	}, 2*time.Second, 20*time.Millisecond)
 	require.GreaterOrEqual(t, peerChanges.Load(), int32(1))
+
+	// Replace occupant at stable addrB WITHOUT removing addrB from pod-a's static discovery:
+	// new pod has a different instanceId AND FollowerOnly=true.
+	require.NoError(t, nB.Close())
+	nB2, err := New(Options{
+		Self:       discovery.Peer{ID: "stagger-b-v2", Region: "us-east-1", FollowerOnly: true},
+		Listen:     addrB,
+		Discoverer: discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: nA.Self().Addr}}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, nB2.Start(ctx))
+	defer nB2.Close()
+
+	// Next push from pod-a observes the new X-Mesh-Peer-Id / X-Mesh-Follower-Only headers
+	// (or reconnect failure) and revalidates /mesh/v1/info automatically.
+	require.NoError(t, nA.Publish(ctx, transport.ScopeRegion, "head/revalidate", "k", []byte("ping")))
+	require.Eventually(t, func() bool {
+		psA := nA.Peers(transport.ScopeRegion)
+		return len(psA) == 1 && psA[0].ID == "stagger-b-v2" && psA[0].FollowerOnly
+	}, 2*time.Second, 20*time.Millisecond, "stable address occupant replacement must update peer ID and FollowerOnly without discovery update")
 }
