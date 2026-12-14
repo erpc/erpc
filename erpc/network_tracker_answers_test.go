@@ -2,38 +2,150 @@ package erpc
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/erpc/erpc/architecture/evm/logfilter"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
 	"github.com/erpc/erpc/telemetry"
+	gethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	gethtrie "github.com/ethereum/go-ethereum/trie"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
+
+func buildTestVerifiedEvmBlock(
+	t *testing.T,
+	number uint64,
+	parentHash gethcommon.Hash,
+	txHash gethcommon.Hash,
+	addr gethcommon.Address,
+	topic0 gethcommon.Hash,
+	withTx bool,
+) (hdrJSON json.RawMessage, blockHashHex string, receiptsJSON json.RawMessage) {
+	t.Helper()
+
+	var rcpts gethtypes.Receipts
+	var bloom gethtypes.Bloom
+	receiptsRoot := gethtypes.EmptyReceiptsHash
+	gasUsed := uint64(0)
+
+	if withTx {
+		rcpt := &gethtypes.Receipt{
+			Type:              gethtypes.DynamicFeeTxType,
+			Status:            gethtypes.ReceiptStatusSuccessful,
+			CumulativeGasUsed: 21000,
+			Logs: []*gethtypes.Log{{
+				Address: addr,
+				Topics:  []gethcommon.Hash{topic0},
+				Data:    []byte{0x01},
+			}},
+		}
+		rcpt.Bloom = gethtypes.CreateBloom(rcpt)
+		bloom = rcpt.Bloom
+		rcpts = gethtypes.Receipts{rcpt}
+		receiptsRoot = gethtypes.DeriveSha(rcpts, gethtrie.NewStackTrie(nil))
+		gasUsed = 21000
+	}
+
+	txRoot := gethtypes.EmptyTxsHash
+	if withTx {
+		txRoot = gethcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	}
+
+	hdr := &gethtypes.Header{
+		ParentHash:  parentHash,
+		UncleHash:   gethtypes.EmptyUncleHash,
+		Root:        gethtypes.EmptyRootHash,
+		TxHash:      txRoot,
+		ReceiptHash: receiptsRoot,
+		Bloom:       bloom,
+		Difficulty:  big.NewInt(0),
+		Number:      new(big.Int).SetUint64(number),
+		GasLimit:    30_000_000,
+		GasUsed:     gasUsed,
+		Time:        1_700_000_000 + number,
+		Extra:       []byte{},
+		BaseFee:     big.NewInt(1_000_000_000),
+	}
+	bHash := hdr.Hash()
+	blockHashHex = strings.ToLower(bHash.Hex())
+
+	var err error
+	hdrJSON, err = json.Marshal(map[string]any{
+		"number":           hexutil.EncodeUint64(number),
+		"hash":             blockHashHex,
+		"parentHash":       strings.ToLower(hdr.ParentHash.Hex()),
+		"sha3Uncles":       strings.ToLower(hdr.UncleHash.Hex()),
+		"miner":            strings.ToLower(hdr.Coinbase.Hex()),
+		"stateRoot":        strings.ToLower(hdr.Root.Hex()),
+		"transactionsRoot": strings.ToLower(hdr.TxHash.Hex()),
+		"receiptsRoot":     strings.ToLower(hdr.ReceiptHash.Hex()),
+		"logsBloom":        hexutil.Encode(hdr.Bloom[:]),
+		"difficulty":       hexutil.EncodeBig(hdr.Difficulty),
+		"gasLimit":         hexutil.EncodeUint64(hdr.GasLimit),
+		"gasUsed":          hexutil.EncodeUint64(hdr.GasUsed),
+		"timestamp":        hexutil.EncodeUint64(hdr.Time),
+		"extraData":        hexutil.Encode(hdr.Extra),
+		"mixHash":          strings.ToLower(hdr.MixDigest.Hex()),
+		"nonce":            hexutil.Encode(hdr.Nonce[:]),
+		"baseFeePerGas":    hexutil.EncodeBig(hdr.BaseFee),
+	})
+	require.NoError(t, err)
+
+	if !withTx {
+		return hdrJSON, blockHashHex, json.RawMessage("[]")
+	}
+	receiptsJSON, err = json.Marshal([]map[string]any{{
+		"type":              hexutil.EncodeUint64(uint64(rcpts[0].Type)),
+		"status":            hexutil.EncodeUint64(rcpts[0].Status),
+		"cumulativeGasUsed": hexutil.EncodeUint64(rcpts[0].CumulativeGasUsed),
+		"gasUsed":           hexutil.EncodeUint64(21000),
+		"blockHash":         blockHashHex,
+		"blockNumber":       hexutil.EncodeUint64(number),
+		"transactionHash":   strings.ToLower(txHash.Hex()),
+		"transactionIndex":  "0x0",
+		"logsBloom":         hexutil.Encode(rcpts[0].Bloom[:]),
+		"logs": []map[string]any{{
+			"address":          strings.ToLower(addr.Hex()),
+			"topics":           []string{strings.ToLower(topic0.Hex())},
+			"data":             "0x01",
+			"blockHash":        blockHashHex,
+			"blockNumber":      hexutil.EncodeUint64(number),
+			"transactionHash":  strings.ToLower(txHash.Hex()),
+			"transactionIndex": "0x0",
+			"logIndex":         "0x0",
+			"removed":          false,
+		}},
+	}})
+	require.NoError(t, err)
+	return hdrJSON, blockHashHex, receiptsJSON
+}
 
 func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lg := zerolog.Nop()
 
-	h99 := fmt.Sprintf("0xaa%062x", 99)
-	h100 := fmt.Sprintf("0xaa%062x", 100)
-	h101 := fmt.Sprintf("0xaa%062x", 101)
-	tx1 := fmt.Sprintf("0x11%062x", 1)
-	addr1 := "0x000000000000000000000000000000000000abcd"
-	topic0 := fmt.Sprintf("0x22%062x", 7)
-	zeroBloom := "0x" + hex.EncodeToString(make([]byte, logfilter.BloomLen))
+	parent99 := gethcommon.HexToHash(fmt.Sprintf("0xaa%062x", 99))
+	tx1 := gethcommon.HexToHash(fmt.Sprintf("0x11%062x", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(fmt.Sprintf("0x22%062x", 7))
+
+	hdr100, h100, receipts100 := buildTestVerifiedEvmBlock(t, 100, parent99, tx1, addr1, topic0, true)
+	hdr101, h101, _ := buildTestVerifiedEvmBlock(t, 101, gethcommon.HexToHash(h100), gethcommon.Hash{}, gethcommon.Address{}, gethcommon.Hash{}, false)
 
 	var upstreamReceiptCalls atomic.Int32
 	var upstreamLogCalls atomic.Int32
@@ -55,13 +167,13 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		case "eth_syncing":
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":false}`)
 		case "eth_getBlockByNumber":
-			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x65","hash":"%s","parentHash":"%s","timestamp":"0x65000001","logsBloom":"%s"}}`, h101, h100, zeroBloom)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, string(hdr101))
 		case "eth_getBlockReceipts":
 			upstreamReceiptCalls.Add(1)
-			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":[{"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0","logsBloom":"%s","logs":[{"address":"%s","topics":["%s"],"data":"0x01","blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0","logIndex":"0x0"}]}]}`, h100, tx1, zeroBloom, addr1, topic0, h100, tx1)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, string(receipts100))
 		case "eth_getTransactionReceipt":
 			upstreamTxReceiptCalls.Add(1)
-			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","logs":[]}}`, h100, tx1)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","logs":[]}}`, h100, strings.ToLower(tx1.Hex()))
 		case "eth_getLogs":
 			upstreamLogCalls.Add(1)
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
@@ -141,9 +253,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		return errA == nil && nwA != nil && nwA.chainTracker != nil && errB == nil && nwB != nil && nwB.chainTracker != nil
 	}, 3*time.Second, 20*time.Millisecond)
 
-	// Observe headers 100 and 101 on both trackers (block 101 has zero bloom).
-	hdr100 := json.RawMessage(fmt.Sprintf(`{"number":"0x64","hash":"%s","parentHash":"%s","timestamp":"0x65000000","logsBloom":"%s"}`, h100, h99, zeroBloom))
-	hdr101 := json.RawMessage(fmt.Sprintf(`{"number":"0x65","hash":"%s","parentHash":"%s","timestamp":"0x65000001","logsBloom":"%s"}`, h101, h100, zeroBloom))
+	// Observe hash-verified headers 100 and 101 on both trackers (block 101 has zero bloom).
 	nwA.chainTracker.Observe("rpc1", hdr100, true)
 	nwA.chainTracker.Observe("rpc1", hdr101, true)
 	nwA.chainTracker.Sync(ctx)
@@ -151,8 +261,40 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	nwB.chainTracker.Observe("rpc1", hdr101, true)
 	nwB.chainTracker.Sync(ctx)
 
-	// 1. On Pod B, eth_getLogs for block 101 (zero bloom) is answered directly from <tracker> with 0 upstream calls!
-	reqLogs101 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, addr1)))
+	// Seed full receipts for block 100 ONLY on Pod A (via a single upstream fetch on A, or direct store).
+	// Calling Forward on Pod A misses tracker, fetches block 100 receipts from upstream, and let's also
+	// prime Pod A's tracker via a real fetch on A or direct PeerStore verification:
+	// First verify Pod A's receipt store serves block 100 once Pod A holds it.
+	// Use a dedicated test helper: hold receipts on A via ReceiptMeshHub PullReceipts path by seeding
+	// Pod A's store directly, then request block 100 on Pod B with ZERO upstream calls on B!
+	trA.RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+		if strings.HasSuffix(key, "/"+h100) {
+			return receipts100, true, nil
+		}
+		return nil, false, nil
+	}, nil)
+
+	// 1. End-to-end network peer hit: Pod B has NO local receipts for block 100, pulls from Pod A
+	// over HTTP/2, verifies receiptsRoot against Pod B's held header, and serves <tracker> with 0 upstream calls!
+	beforePeerRcpts := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getblockreceipts", "peer",
+	))
+	reqRcpts100 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"eth_getBlockReceipts","params":["%s"]}`, h100)))
+	respRcpts100, err := nwB.Forward(cancelB, reqRcpts100)
+	require.NoError(t, err)
+	require.NotNil(t, respRcpts100)
+	_, rcptSrc := respRcpts100.SourceLabels()
+	require.Equal(t, common.SourceTracker, rcptSrc, "Pod B must serve block 100 receipts from peer mesh <tracker>")
+	require.Equal(t, int32(0), upstreamReceiptCalls.Load(), "end-to-end peer hit must make 0 upstream calls")
+	require.Equal(t, beforePeerRcpts+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getblockreceipts", "peer",
+	)))
+	jrr100, err := respRcpts100.JsonRpcResponse(cancelB)
+	require.NoError(t, err)
+	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(tx1.Hex()))
+
+	// 2. On Pod B, eth_getLogs for block 101 (zero bloom) is answered directly from <tracker> with 0 upstream calls!
+	reqLogs101 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
 	respLogs, err := nwB.Forward(cancelB, reqLogs101)
 	require.NoError(t, err)
 	require.NotNil(t, respLogs)
@@ -160,28 +302,42 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.Equal(t, common.SourceTracker, srcLbl)
 	require.Equal(t, int32(0), upstreamLogCalls.Load(), "zero-bloom eth_getLogs must not hit upstream")
 
-	// 2. SkipCacheRead bypasses <tracker> and forwards to upstream as requested!
-	reqSkip := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, addr1)))
-	reqSkip.SetDirectives(&common.RequestDirectives{SkipCacheRead: "true"})
-	respSkip, err := nwB.Forward(cancelB, reqSkip)
-	require.NoError(t, err)
-	require.NotNil(t, respSkip)
-	_, skipLbl := respSkip.SourceLabels()
-	require.NotEqual(t, common.SourceTracker, skipLbl)
-	require.GreaterOrEqual(t, upstreamLogCalls.Load(), int32(1))
-	jrrSkip, err := respSkip.JsonRpcResponse(cancelB)
-	require.NoError(t, err)
-	require.Nil(t, jrrSkip.Error)
-	require.False(t, strings.Contains(string(jrrSkip.GetResultBytes()), "error"))
+	// 3. Mixed-directive overlap: concurrent normal request + SkipCacheRead request for identical payload
+	// must NEVER share the leader's <tracker> hit with the SkipCacheRead follower!
+	beforeMixed := upstreamLogCalls.Load()
+	var wg sync.WaitGroup
+	var normalSrc, skipSrc string
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r1 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":20,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
+		resp1, e1 := nwB.Forward(cancelB, r1)
+		if e1 == nil && resp1 != nil {
+			_, normalSrc = resp1.SourceLabels()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		r2 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":21,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
+		r2.SetDirectives(&common.RequestDirectives{SkipCacheRead: "true"})
+		resp2, e2 := nwB.Forward(cancelB, r2)
+		if e2 == nil && resp2 != nil {
+			_, skipSrc = resp2.SourceLabels()
+		}
+	}()
+	wg.Wait()
+	require.Equal(t, common.SourceTracker, normalSrc)
+	require.NotEqual(t, common.SourceTracker, skipSrc, "SkipCacheRead request must never receive a leader's tracker hit")
+	require.Greater(t, upstreamLogCalls.Load(), beforeMixed)
 
-	// 3. ObserveOnly shadow mode samples shadow_* metrics without serving from <tracker>.
+	// 4. ObserveOnly shadow mode samples shadow_* metrics without serving from <tracker>.
 	observe := true
 	nwB.meshCfg.Pipelines.ChainTracker.ObserveOnly = &observe
 	beforeCalls := upstreamLogCalls.Load()
 	beforeShadow := testutil.ToFloat64(telemetry.CounterHandle(
 		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
 	))
-	reqShadow := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, addr1)))
+	reqShadow := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))
 	respShadow, err := nwB.Forward(cancelB, reqShadow)
 	require.NoError(t, err)
 	require.NotNil(t, respShadow)

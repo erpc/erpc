@@ -153,6 +153,15 @@ func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
 		return nil, false
 	}
 	r := rv.(*heldReceipts)
+	if r == nil || r.fromLogs || r.number < 0 {
+		return nil, false
+	}
+	// Never serve a transaction receipt from an orphaned/reorged-out block:
+	// require the receipt's block to still be pinned on the canonical view.
+	pin, pinned := t.View().PinAt(uint64(r.number))
+	if !pinned || pin.Hash != r.hash {
+		return nil, false
+	}
 	return r.txReceipt(norm)
 }
 
@@ -180,7 +189,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			}
 		}
 		if r := t.heldReceiptsOf(hash); r != nil {
-			return encodeRawArray(r.match(f)), "local", true
+			return encodeRawArray(r.matchNoMemo(f)), "local", true
 		}
 		if allowPeer && h != nil {
 			if hub := t.receiptHub.Load(); hub != nil {
@@ -189,7 +198,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 				cancel()
 				if hit && r != nil {
 					t.storePeerReceipts(r)
-					return encodeRawArray(r.match(f)), "peer", true
+					return encodeRawArray(r.matchNoMemo(f)), "peer", true
 				}
 			}
 		}
@@ -234,7 +243,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			}
 		}
 		if r := t.heldReceiptsOf(c.Hash); r != nil {
-			matched = append(matched, r.match(f)...)
+			matched = append(matched, r.matchNoMemo(f)...)
 			usedLocal = true
 			continue
 		}
@@ -249,7 +258,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			r, _, hit := hub.PullReceipts(peerCtx, t.projectId(), t.network.Id(), c.Hash, h, gate, true)
 			if hit && r != nil {
 				t.storePeerReceipts(r)
-				matched = append(matched, r.match(f)...)
+				matched = append(matched, r.matchNoMemo(f)...)
 				usedPeer = true
 				continue
 			}
