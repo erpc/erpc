@@ -122,6 +122,11 @@ func buildVerifiedBlockAndReceipts(
 		"nonce":            hexutil.Encode(hdr.Nonce[:]),
 		"baseFeePerGas":    hexutil.EncodeBig(hdr.BaseFee),
 	}
+	if withReceipts {
+		hdrMap["transactions"] = []string{strings.ToLower(txHash.Hex())}
+	} else {
+		hdrMap["transactions"] = []string{}
+	}
 	var err error
 	headerJSON, err = json.Marshal(hdrMap)
 	require.NoError(t, err)
@@ -246,11 +251,16 @@ func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 	}})
 	tA.Sync(ctx)
 
-	// 1. Pod A answers locally for eth_getBlockReceipts, eth_getTransactionReceipt, and eth_getLogs.
+	// 1. Pod A answers locally for eth_getBlockReceipts (including requireCanonical), eth_getTransactionReceipt, and eth_getLogs.
 	raw, src, ok := tA.HeldBlockReceipts(ctx, "0x64", false)
 	require.True(t, ok)
 	require.Equal(t, "local", src)
 	require.Contains(t, string(raw), tx1)
+
+	rawCan, srcCan, okCan := tA.HeldBlockReceipts(ctx, h100, true)
+	require.True(t, okCan)
+	require.Equal(t, "local", srcCan)
+	require.Contains(t, string(rawCan), tx1)
 
 	txRaw, ok := tA.HeldTxReceipt(tx1)
 	require.True(t, ok)
@@ -268,19 +278,28 @@ func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 	require.Equal(t, "[]", string(logs101))
 
 	// 2. Pod B has NO local receipts for block 100 -> pulls from Pod A over direct HTTP/2 mesh
-	// and verifies the full receiptsRoot commitment!
+	// for eth_getLogs, cryptographically verifies receiptsRoot + RawTransactions, and reconstructs
+	// canonical log-only records (fromLogs=true).
 	time.Sleep(20 * time.Millisecond)
 
-	rawB, srcB, okB := tB.HeldBlockReceipts(ctx, "0x64", true)
+	// Verbatim eth_getBlockReceipts on Pod B MUST NOT serve unauthenticated peer RPC receipt fields.
+	_, _, okBlockRcptPeer := tB.HeldBlockReceipts(ctx, "0x64", false)
+	require.False(t, okBlockRcptPeer, "peer receipts must not serve unauthenticated verbatim eth_getBlockReceipts fields")
+
+	// eth_getLogs on Pod B pulls from Pod A, verifies receiptsRoot + RawTransactions, and answers from "peer"!
+	f100 := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": strings.ToLower(addr1.Hex()), "topics": []any{topic0}}})
+	logsB100, srcB, okB := tB.HeldLogs(ctx, f100, true)
 	require.True(t, okB)
 	require.Equal(t, "peer", srcB)
-	require.Contains(t, string(rawB), tx1)
+	require.Contains(t, string(logsB100), tx1)
+	require.Contains(t, string(logsB100), topic0)
 
-	// Pod B stored the verified peer receipts asynchronously -> subsequent read hits "local"!
+	// Pod B stored the verified peer logs asynchronously -> subsequent read hits "local"!
 	tB.Sync(ctx)
-	_, srcB2, okB2 := tB.HeldBlockReceipts(ctx, h100, false)
+	logsB100Local, srcB2, okB2 := tB.HeldLogs(ctx, f100, false)
 	require.True(t, okB2)
 	require.Equal(t, "local", srcB2)
+	require.Contains(t, string(logsB100Local), topic0)
 
 	// 3. One-off HTTP HeldLogs queries MUST NOT memoize filter keys in r.matches.
 	for i := 0; i < 40; i++ {
@@ -330,6 +349,13 @@ func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 	require.NotEqual(t, b100Hash, pin100.Hash, "block 100 must have reorged to alternate hash")
 	_, okOrphanTx := tA.HeldTxReceipt(tx1)
 	require.False(t, okOrphanTx, "HeldTxReceipt must not serve a transaction receipt from an orphaned block")
+
+	// Object-form eth_getBlockReceipts with requireCanonical: true MUST miss after reorg,
+	// while requireCanonical: false by explicit blockHash still serves retained orphan receipts.
+	_, _, okOrphanCanon := tA.HeldBlockReceipts(ctx, h100, true)
+	require.False(t, okOrphanCanon, "requireCanonical: true must not serve receipts from an orphaned block")
+	_, _, okOrphanHash := tA.HeldBlockReceipts(ctx, h100, false)
+	require.True(t, okOrphanHash, "non-canonical blockHash lookup may still serve retained orphan receipts")
 }
 
 func TestReceiptMeshHub_RejectsTamperedReceiptsAndUnverifiedHeaders(t *testing.T) {
@@ -402,13 +428,21 @@ func TestReceiptMeshHub_RejectsTamperedReceiptsAndUnverifiedHeaders(t *testing.T
 	require.False(t, hitUnv, "unverified header must not accept peer receipts")
 	require.Nil(t, rUnv)
 
-	// 3. Expired deadline context must never return a hit even when peer serves valid receipts.
-	trBad.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
-		return validReceipts100, true, nil
+	// 3. Wall-clock deadline enforcement: a slow peer stalling past ctx's 10ms deadline must
+	// abort cleanly within the wall-clock cap and never return a late hit.
+	trBad.RegisterStore(chainReceiptsNamespace, func(sctx context.Context, _ string) ([]byte, bool, error) {
+		select {
+		case <-time.After(80 * time.Millisecond):
+			return validReceipts100, true, nil
+		case <-sctx.Done():
+			return nil, false, sctx.Err()
+		}
 	}, nil)
-	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Millisecond))
-	defer cancelExpired()
-	rExp, _, hitExp := hubGood.PullReceipts(expiredCtx, "main", "evm:1", b100, tGood.heldHeader(b100), tGood.fetch.bloom, false)
-	require.False(t, hitExp, "expired context must not accept peer receipts")
+	tightCtx, cancelTight := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancelTight()
+	startTight := time.Now()
+	rExp, _, hitExp := hubGood.PullReceipts(tightCtx, "main", "evm:1", b100, tGood.heldHeader(b100), tGood.fetch.bloom, false)
+	require.False(t, hitExp, "timed-out pull must not return a hit")
 	require.Nil(t, rExp)
+	require.Less(t, time.Since(startTight), 35*time.Millisecond, "PullReceipts must honor wall-clock deadline")
 }

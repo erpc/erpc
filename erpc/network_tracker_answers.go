@@ -103,9 +103,9 @@ func (n *Network) tryTrackerHeldAnswer(
 
 	switch m {
 	case "eth_getblockreceipts":
-		ref := extractBlockReceiptsRef(params[0])
+		ref, requireCanonical := extractBlockReceiptsRef(params[0])
 		if ref != "" {
-			raw, source, hit = t.HeldBlockReceipts(ctx, ref, allowPeer)
+			raw, source, hit = t.HeldBlockReceipts(ctx, ref, requireCanonical)
 		}
 	case "eth_gettransactionreceipt":
 		if txHash, ok := params[0].(string); ok && txHash != "" {
@@ -152,17 +152,18 @@ func (n *Network) tryTrackerHeldAnswer(
 	return resp, true
 }
 
-func extractBlockReceiptsRef(p any) string {
+func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 	switch v := p.(type) {
 	case string:
-		return strings.TrimSpace(v)
+		return strings.TrimSpace(v), false
 	case map[string]any:
+		rc, _ := v["requireCanonical"].(bool)
 		if bh, ok := v["blockHash"].(string); ok && bh != "" {
-			return strings.TrimSpace(bh)
+			return strings.TrimSpace(bh), rc
 		}
 		if bn, ok := v["blockNumber"].(string); ok && bn != "" {
-			return strings.TrimSpace(bn)
+			return strings.TrimSpace(bn), rc
 		}
 	}
-	return ""
+	return "", false
 }
