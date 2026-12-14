@@ -129,6 +129,9 @@ func (e *EvmStatePoller) emitHeadMeshEvent(event string) {
 }
 
 func (e *EvmStatePoller) latestSharedHeader() common.EvmHeader {
+	if e.headMeshCfg.IsObserveOnly() {
+		return nil
+	}
 	e.headMeshMu.RLock()
 	sh := e.sharedHeadHeader
 	e.headMeshMu.RUnlock()
@@ -174,7 +177,9 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		e.headMeshMu.Unlock()
 		return
 	}
-	e.sharedHeadHeader = sh
+	if !e.headMeshCfg.IsObserveOnly() {
+		e.sharedHeadHeader = sh
+	}
 	e.sharedHeadAt = sentAt
 	e.sharedHeadRecvAt = recvAt
 	e.headMeshMu.Unlock()

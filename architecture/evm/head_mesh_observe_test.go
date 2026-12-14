@@ -51,10 +51,17 @@ func TestHeadMesh_ObserveOnlyKeepsLocalPollAndDoesNotMutateHead(t *testing.T) {
 		return pShadow.sharedLeaderRun >= headMeshTrustRun
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// 1. ObserveOnly must NOT apply shared peer heads to live intake or report HeadMeshCovers.
+	// 1. ObserveOnly must NOT apply shared peer heads to live intake, replay on BindIntake, or report HeadMeshCovers.
 	_, hadObs := inShadow.last()
 	require.False(t, hadObs, "observeOnly must not feed shared peer heads into live intake")
 	require.False(t, pShadow.HeadMeshCovers(time.Now()), "observeOnly must never report HeadMeshCovers")
+	require.Nil(t, pShadow.latestSharedHeader(), "observeOnly must never expose cached peer header to BindIntake replay")
+
+	// Binding a fresh intake after peer heads arrived must not replay them as live votes.
+	lateIntake := &recordingIntake{}
+	pShadow.BindIntake(lateIntake)
+	_, replayed := lateIntake.last()
+	require.False(t, replayed, "BindIntake must not replay shadow-mode peer heads as live votes")
 
 	// 2. Ask on the shadow follower must still execute a local upstream poll while incrementing shadow_follower_skip.
 	beforeCalls := upShadow.calls.Load()

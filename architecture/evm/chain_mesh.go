@@ -146,21 +146,26 @@ func (h *ReceiptMeshHub) serveLocalReceipts(_ context.Context, key string) ([]by
 
 // NotifyHeld announces that this instance holds full verified receipts for hash.
 // On direct transport this emits a tiny (< 128B) async availability hint so
-// peers know which instance already holds the block. On Redis transport it also
-// best-effort writes the zstd-compressed receipts to Redis so peers can pull.
+// peers know which instance already holds the block (its local getter already
+// serves the bytes). On brokered transports (e.g. Redis, zero direct peers) it
+// writes the zstd-compressed receipts to the shared store FIRST and publishes
+// the availability hint ONLY after Put succeeds, so waiting non-owners wake up
+// to a ready value instead of racing Put and falling back upstream.
 func (h *ReceiptMeshHub) NotifyHeld(ctx context.Context, projectId, networkId string, hash [32]byte, raw json.RawMessage) {
 	if h == nil || len(raw) == 0 {
 		return
 	}
 	key := receiptStoreKey(projectId, networkId, hexHash(hash))
 	selfID := h.mesh.Self().ID
-	_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
 
-	// If running over a brokered transport (no direct peers, e.g., Redis),
-	// best-effort write the value into the shared store asynchronously.
 	if len(h.mesh.Peers(transport.ScopeGlobal)) == 0 {
-		_ = h.store.Put(ctx, key, raw, h.ttl)
+		if err := h.store.Put(ctx, key, raw, h.ttl); err != nil {
+			return
+		}
+		_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
+		return
 	}
+	_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
 }
 
 // PullReceipts attempts a wall-clock-bounded pull-on-miss for block hash from a
@@ -281,9 +286,12 @@ func verifyAndBuildPeerLogs(
 		return parseLogs([]byte("[]"), expectedHash, hdr, true, true, true, wantIndex)
 	}
 
-	// Unconditionally require the local header to list exact string tx hashes
-	// so every reconstructed log's transactionHash is authenticated against
-	// the locally held block header.
+	// Require the locally fetched block header to supply string tx hashes
+	// matching len(raws). Trust note: header hash verification proves
+	// transactionsRoot and receiptsRoot (which cryptographically authenticates
+	// every log's address, topics, data, order, and receipt bloom), while
+	// RawTransactions is locally sourced from the receiving instance's own
+	// upstream eth_getBlockByNumber(..., false) fetch rather than from peers.
 	if len(hdr.parsed.RawTransactions) != len(raws) {
 		return nil, errPeerReceiptsUnauthenticated
 	}
@@ -333,6 +341,13 @@ func verifyAndBuildPeerLogs(
 		var rcpt gethtypes.Receipt
 		if err := rcpt.UnmarshalJSON(item); err != nil {
 			return nil, err
+		}
+		// Reject malformed/null log entries before invoking geth's CreateBloom
+		// (which dereferences every *types.Log pointer in rcpt.Logs).
+		for _, lg := range rcpt.Logs {
+			if lg == nil {
+				return nil, errPeerReceiptsUnauthenticated
+			}
 		}
 		if rcpt.CumulativeGasUsed < prevCumGas {
 			return nil, errPeerReceiptsUnauthenticated

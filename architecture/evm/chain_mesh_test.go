@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm/logfilter"
+	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	redistransport "github.com/erpc/erpc/mesh/transport/redis"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -445,4 +448,119 @@ func TestReceiptMeshHub_RejectsTamperedReceiptsAndUnverifiedHeaders(t *testing.T
 	require.False(t, hitExp, "timed-out pull must not return a hit")
 	require.Nil(t, rExp)
 	require.Less(t, time.Since(startTight), 35*time.Millisecond, "PullReceipts must honor wall-clock deadline")
+
+	// 4. Malformed null log entry (`"logs":[null]`) must fail closed without panicking in CreateBloom.
+	nullLogReceipts := json.RawMessage(fmt.Sprintf(`[{
+		"type":"0x2","status":"0x1","cumulativeGasUsed":"0x5208","gasUsed":"0x5208",
+		"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0",
+		"logsBloom":"%s","logs":[null]
+	}]`, h100, strings.ToLower(tx1.Hex()), zeroBloomHex()))
+	trBad.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return nullLogReceipts, true, nil
+	}, nil)
+	rNullLog, _, hitNullLog := hubGood.PullReceipts(ctx, "main", "evm:1", b100, tGood.heldHeader(b100), tGood.fetch.bloom, false)
+	require.False(t, hitNullLog, "receipt with null log pointer must be rejected without panicking")
+	require.Nil(t, rNullLog)
+}
+
+type orderedRedisBackend struct {
+	mu       sync.Mutex
+	setDelay time.Duration
+	kv       map[string][]byte
+	subs     map[string][]chan []byte
+}
+
+func (b *orderedRedisBackend) Get(_ context.Context, _, part, key string, _ interface{}) ([]byte, error) {
+	b.mu.Lock()
+	v, ok := b.kv[part+":"+key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, common.NewErrRecordNotFound(part, key, "ordered-redis")
+	}
+	return append([]byte(nil), v...), nil
+}
+func (b *orderedRedisBackend) Set(_ context.Context, part, key string, val []byte, _ *time.Duration) error {
+	if b.setDelay > 0 {
+		time.Sleep(b.setDelay)
+	}
+	b.mu.Lock()
+	b.kv[part+":"+key] = append([]byte(nil), val...)
+	b.mu.Unlock()
+	return nil
+}
+func (b *orderedRedisBackend) PublishRaw(_ context.Context, ch string, payload []byte) error {
+	b.mu.Lock()
+	subs := append([]chan []byte(nil), b.subs[ch]...)
+	b.mu.Unlock()
+	for _, sub := range subs {
+		select {
+		case sub <- append([]byte(nil), payload...):
+		default:
+		}
+	}
+	return nil
+}
+func (b *orderedRedisBackend) SubscribeRaw(_ context.Context, ch string) (<-chan []byte, func(), error) {
+	c := make(chan []byte, 16)
+	b.mu.Lock()
+	b.subs[ch] = append(b.subs[ch], c)
+	b.mu.Unlock()
+	var once sync.Once
+	return c, func() { once.Do(func() { close(c) }) }, nil
+}
+func (b *orderedRedisBackend) TryAcquireHeadLease(_ context.Context, _, _ string, _ time.Duration) (bool, error) {
+	return true, nil
+}
+
+func TestReceiptMeshHub_RedisNotifyPublishesAvailOnlyAfterStorePut(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	backend := &orderedRedisBackend{
+		setDelay: 30 * time.Millisecond,
+		kv:       make(map[string][]byte),
+		subs:     make(map[string][]chan []byte),
+	}
+	trOwner, err := redistransport.New(redistransport.Options{Self: discovery.Peer{ID: "redis-owner", Region: "us-east-1"}, Backend: backend})
+	require.NoError(t, err)
+	trWaiter, err := redistransport.New(redistransport.Options{Self: discovery.Peer{ID: "redis-waiter", Region: "us-east-1"}, Backend: backend})
+	require.NoError(t, err)
+	mOwner, err := mesh.New(mesh.Options{Transport: trOwner, Logger: &lg})
+	require.NoError(t, err)
+	mWaiter, err := mesh.New(mesh.Options{Transport: trWaiter, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mOwner.Start(ctx))
+	require.NoError(t, mWaiter.Start(ctx))
+	defer mOwner.Close()
+	defer mWaiter.Close()
+
+	hubOwner := NewReceiptMeshHub(mOwner, transport.ScopeRegion, time.Minute)
+	hubWaiter := NewReceiptMeshHub(mWaiter, transport.ScopeRegion, time.Minute)
+	time.Sleep(25 * time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("dd", 99))
+	tx1 := gethcommon.HexToHash(testHash("66", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("77", 7))
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x05}, true)
+
+	netW := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	tW := StartChainTrackers(ctx, netW)
+	tW.Observe("u1", hdr100, true)
+	tW.Sync(ctx)
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+
+	// Owner calls NotifyHeld asynchronously (30ms delayed Put); waiter wakes on avail and pulls immediately!
+	go hubOwner.NotifyHeld(ctx, "main", "evm:1", b100, receipts100)
+
+	wctx, wcancel := context.WithTimeout(ctx, time.Second)
+	defer wcancel()
+	_, woke := hubWaiter.WaitForAvail(wctx, "main", "evm:1", b100)
+	require.True(t, woke)
+
+	r, _, hit := hubWaiter.PullReceipts(ctx, "main", "evm:1", b100, tW.heldHeader(b100), tW.fetch.bloom, true)
+	require.True(t, hit, "waiter waking on Redis avail must find receipts already stored by Put")
+	require.NotNil(t, r)
 }
