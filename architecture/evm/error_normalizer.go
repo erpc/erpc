@@ -243,6 +243,28 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			)
 		}
 
+		// -38026 (ClientLimitExceededError, e.g. "Client adjustable limit reached"
+		// or "simulation gas limit exceeded"): eth_simulateV1's standard error when
+		// a request exceeds a node-configured limit such as --rpc.gascap. Match the
+		// exact code before broad message heuristics (like "limit exceeded" -> -32005)
+		// while preserving HTTP 402/429 transport handling. Fail over once per
+		// upstream without voting in consensus, preserving -38026 if all refuse.
+		if code == -38026 && r.StatusCode != 402 && r.StatusCode != 429 {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					code,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if re, ok := execErr.(common.RetryableError); ok {
+				return re.WithRetryableTowardNetwork(true)
+			}
+			return execErr
+		}
+
 		if r.StatusCode == 402 ||
 			strings.Contains(msg, "reached the free tier") ||
 			strings.Contains(msg, "Monthly capacity limit") ||
@@ -835,26 +857,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
 					common.JsonRpcErrorCallException,
-					err.Message,
-					nil,
-					details,
-				),
-			)
-			if re, ok := execErr.(common.RetryableError); ok {
-				return re.WithRetryableTowardNetwork(true)
-			}
-			return execErr
-		}
-
-		// -38026 (ClientLimitExceededError, e.g. "Client adjustable limit reached"):
-		// eth_simulateV1's standard error when a request exceeds a node-configured
-		// limit such as --rpc.gascap. Fail over to another upstream without asking
-		// the refusing upstream again, preserving -38026 if every upstream refuses.
-		if code == -38026 {
-			execErr := common.NewErrEndpointExecutionException(
-				common.NewErrJsonRpcExceptionInternal(
-					int(code),
-					code,
 					err.Message,
 					nil,
 					details,

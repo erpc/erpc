@@ -10,32 +10,37 @@ import (
 	"github.com/erpc/erpc/telemetry"
 )
 
-// lowerCallGas lowers any call gas limit an eth_call or eth_simulateV1 names
-// above the network's cap (callGasCap), as a node lowers it to its own cap. It
-// runs before the multiplexer and the cache, so both key the lowered call.
+// lowerCallGas lowers the gas an eth_call names to the network's cap
+// (callGasCap), as a node lowers it to its own cap. It runs before the
+// multiplexer and the cache, so both key the lowered call. eth_simulateV1 is
+// forwarded verbatim: rewriting calls[].gas can turn a block-invalid call
+// (-38015) into a valid one, and rewriting blockOverrides.gasLimit alters the
+// simulated header and GASLIMIT opcode.
 func (n *Network) lowerCallGas(ctx context.Context, req *common.NormalizedRequest) {
+	if method, _ := req.Method(); method != "eth_call" {
+		return
+	}
 	gas := evm.CallGas(ctx, req)
 	if gas == 0 {
 		return
 	}
-	method, _ := req.Method()
-	if c := n.callGasCap(ctx, method); c > 0 && gas > c {
+	if c := n.callGasCap(ctx); c > 0 && gas > c {
 		if jrq, err := req.JsonRpcRequest(ctx); err == nil {
-			evm.CapCallGas(jrq, c)
+			evm.SetCallGas(jrq, c)
 		}
 	}
 }
 
-// callGasCap is the most gas one call of method may use on the network:
+// callGasCap is the most gas one eth_call may use on the network:
 // evm.callGasCap when set, else the highest cap that evm.callGasCapQuorum
-// of the upstreams serving method give (upstreamCallGasCap), among those
+// of the upstreams serving eth_call give (upstreamCallGasCap), among those
 // the request's use-upstream selector matches; 0 while none is known or any
 // is still measuring, as the caps known then are a part of the ballot and
 // may name a cap below the network's. The largest cap alone would be a
 // promise one node keeps, broken whenever it is down; the lowest would let
-// one small node refuse every big call. The cap of an eth_call with no
+// one small node refuse every big call. The cap of a request with no
 // selector is the network's gauge.
-func (n *Network) callGasCap(ctx context.Context, method string) uint64 {
+func (n *Network) callGasCap(ctx context.Context) uint64 {
 	var c uint64
 	sel := ""
 	if n.cfg.Evm != nil && n.cfg.Evm.CallGasCap > 0 {
@@ -51,10 +56,10 @@ func (n *Network) callGasCap(ctx context.Context, method string) uint64 {
 					continue
 				}
 			}
-			if !servesMethod(u, method) {
+			if !servesMethod(u, "eth_call") {
 				continue
 			}
-			// Every eligible upstream is read, so one call starts every probe.
+			// Every upstream is read, so one call starts every probe.
 			uc, m := upstreamCallGasCap(u)
 			measuring = measuring || m
 			if uc > 0 {
@@ -70,7 +75,7 @@ func (n *Network) callGasCap(ctx context.Context, method string) uint64 {
 			c = caps[len(caps)-q.Of(len(caps))]
 		}
 	}
-	if sel == "" && method == "eth_call" && n.callGasCapShown.Swap(c) != c {
+	if sel == "" && n.callGasCapShown.Swap(c) != c {
 		if c == 0 {
 			telemetry.MetricNetworkCallGasCap.DeleteLabelValues(n.projectId, n.Label())
 		} else {
@@ -97,9 +102,11 @@ func upstreamCallGasCap(u common.Upstream) (gasCap uint64, measuring bool) {
 
 // gasFit is the gas an eth_call or eth_simulateV1 names, which orders
 // upstreams by their call gas cap (upstreamCallGasCap): a node lowers a larger
-// gas to its cap, and the out-of-gas revert that follows is an answer, not
-// retried. Only a network cap above an upstream's leaves the upstream short of
-// a call's gas (callGasCap). 0, for any other request, orders nothing.
+// gas to its cap (returning an out-of-gas answer that is not retried) or
+// rejects with -38026. For eth_call, only a network cap above an upstream's
+// leaves the upstream short of a call's gas (callGasCap); eth_simulateV1 is
+// forwarded verbatim, so its routing hint is not bounded by callGasCap. 0, for
+// any other request, orders nothing.
 type gasFit uint64
 
 func callGasFit(ctx context.Context, req *common.NormalizedRequest) gasFit {
@@ -149,8 +156,8 @@ func (g gasFit) waits(req *common.NormalizedRequest, u common.Upstream) bool {
 	return false
 }
 
-// gasShortLast moves the upstreams short of an eth_call's gas (gasFit) to
-// the end of ups; ups itself when none is.
+// gasShortLast moves the upstreams short of an eth_call or eth_simulateV1's
+// gas (gasFit) to the end of ups; ups itself when none is.
 func gasShortLast(ctx context.Context, req *common.NormalizedRequest, ups []common.Upstream) []common.Upstream {
 	g := callGasFit(ctx, req)
 	if !slices.ContainsFunc(ups, g.short) {

@@ -198,86 +198,16 @@ func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	return sumCallGas
 }
 
-// CapCallGas lowers any call gas limit in jrq above cap to cap: params[0].gas
-// for eth_call, and each blockStateCalls[].calls[].gas for eth_simulateV1.
-// blockOverrides.gasLimit is preserved verbatim because it sets the simulated
-// block header and GASLIMIT opcode rather than an individual call budget. Each
-// modified slice or map is cloned at most once so shared caller params are
-// never mutated in place.
-func CapCallGas(jrq *common.JsonRpcRequest, cap uint64) {
-	if jrq == nil || cap == 0 {
-		return
-	}
+// SetCallGas sets the gas field of jrq's first param, the call object of an
+// eth_call that names its gas, to gas. It replaces the params slice and the
+// call object with copies (replaceParamAtPath): the client's may be shared.
+func SetCallGas(jrq *common.JsonRpcRequest, gas uint64) {
 	jrq.Lock()
 	defer jrq.Unlock()
-	if len(jrq.Params) == 0 {
-		return
+	if np, ok := replaceParamAtPath(jrq.Params, []interface{}{0, "gas"}, fmt.Sprintf("0x%x", gas)); ok {
+		jrq.Params = np
+		jrq.InvalidateCacheHash()
 	}
-	first, ok := jrq.Params[0].(map[string]interface{})
-	if !ok {
-		return
-	}
-	hexCap := fmt.Sprintf("0x%x", cap)
-	switch jrq.Method {
-	case "eth_call":
-		if mapHexGas(first, "gas") > cap {
-			if np, ok := replaceParamAtPath(jrq.Params, []interface{}{0, "gas"}, hexCap); ok {
-				jrq.Params = np
-				jrq.InvalidateCacheHash()
-			}
-		}
-	case "eth_simulateV1":
-		blocks, ok := first["blockStateCalls"].([]interface{})
-		if !ok {
-			return
-		}
-		var newBlocks []interface{}
-		for i, b := range blocks {
-			bm, ok := b.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			calls, ok := bm["calls"].([]interface{})
-			if !ok {
-				continue
-			}
-			var newCalls []interface{}
-			for j, c := range calls {
-				cm, ok := c.(map[string]interface{})
-				if !ok || mapHexGas(cm, "gas") <= cap {
-					continue
-				}
-				if newCalls == nil {
-					newCalls = make([]interface{}, len(calls))
-					copy(newCalls, calls)
-				}
-				newCalls[j] = cloneMapWith(cm, "gas", hexCap)
-			}
-			if newCalls != nil {
-				if newBlocks == nil {
-					newBlocks = make([]interface{}, len(blocks))
-					copy(newBlocks, blocks)
-				}
-				newBlocks[i] = cloneMapWith(bm, "calls", newCalls)
-			}
-		}
-		if newBlocks != nil {
-			newParams := make([]interface{}, len(jrq.Params))
-			copy(newParams, jrq.Params)
-			newParams[0] = cloneMapWith(first, "blockStateCalls", newBlocks)
-			jrq.Params = newParams
-			jrq.InvalidateCacheHash()
-		}
-	}
-}
-
-func cloneMapWith(m map[string]interface{}, key string, val interface{}) map[string]interface{} {
-	out := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	out[key] = val
-	return out
 }
 
 func mapHexGas(m map[string]interface{}, key string) uint64 {
