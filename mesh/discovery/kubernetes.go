@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	// #nosec G101 -- well-known Kubernetes projected service-account token path, not a secret
 	defaultK8sTokenPath     = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	defaultK8sCAPath        = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	defaultK8sNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -38,6 +39,7 @@ type KubernetesOptions struct {
 	RefreshInterval time.Duration
 	RequestTimeout  time.Duration
 	Token           string       // Optional bearer token override (defaults to SA token file)
+	TokenPath       string       // Optional projected SA token file path override (defaults to mounted SA token)
 	HTTPClient      *http.Client // Optional custom HTTP client (for tests or custom TLS)
 	Logger          *zerolog.Logger
 }
@@ -45,10 +47,14 @@ type KubernetesOptions struct {
 // KubernetesDiscoverer polls Kubernetes discovery.k8s.io/v1 EndpointSlices
 // over HTTPS using the pod's mounted service account credentials.
 type KubernetesDiscoverer struct {
-	opts   KubernetesOptions
-	client *http.Client
-	token  string
-	hub    subscriberHub
+	opts          KubernetesOptions
+	client        *http.Client
+	explicitToken string
+	tokenPath     string
+	hub           subscriberHub
+
+	tokenMu     sync.Mutex
+	cachedToken string
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -90,10 +96,16 @@ func NewKubernetesDiscoverer(opts KubernetesOptions) (*KubernetesDiscoverer, err
 		opts.RequestTimeout = 3 * time.Second
 	}
 
-	token := strings.TrimSpace(opts.Token)
-	if token == "" {
-		if b, err := os.ReadFile(defaultK8sTokenPath); err == nil {
-			token = strings.TrimSpace(string(b))
+	explicitToken := strings.TrimSpace(opts.Token)
+	tokenPath := strings.TrimSpace(opts.TokenPath)
+	if explicitToken == "" && tokenPath == "" {
+		tokenPath = defaultK8sTokenPath
+	}
+	var cachedToken string
+	if explicitToken == "" && tokenPath != "" {
+		// #nosec G304 -- configured Kubernetes serviceaccount token file path
+		if b, err := os.ReadFile(tokenPath); err == nil {
+			cachedToken = strings.TrimSpace(string(b))
 		}
 	}
 
@@ -115,10 +127,38 @@ func NewKubernetesDiscoverer(opts KubernetesOptions) (*KubernetesDiscoverer, err
 	}
 
 	return &KubernetesDiscoverer{
-		opts:   opts,
-		client: client,
-		token:  token,
+		opts:          opts,
+		client:        client,
+		explicitToken: explicitToken,
+		tokenPath:     tokenPath,
+		cachedToken:   cachedToken,
 	}, nil
+}
+
+// currentToken returns the explicit token override if configured, or reloads
+// the mounted Kubernetes projected service-account token file so rotation works
+// transparently on long-running pods.
+func (k *KubernetesDiscoverer) currentToken() string {
+	if k.explicitToken != "" {
+		return k.explicitToken
+	}
+	if k.tokenPath == "" {
+		return ""
+	}
+	// #nosec G304 -- configured Kubernetes serviceaccount token file path
+	if b, err := os.ReadFile(k.tokenPath); err == nil {
+		tok := strings.TrimSpace(string(b))
+		if tok != "" {
+			k.tokenMu.Lock()
+			k.cachedToken = tok
+			k.tokenMu.Unlock()
+			return tok
+		}
+	}
+	k.tokenMu.Lock()
+	tok := k.cachedToken
+	k.tokenMu.Unlock()
+	return tok
 }
 
 func (k *KubernetesDiscoverer) Start(ctx context.Context) error {
@@ -197,8 +237,8 @@ func (k *KubernetesDiscoverer) refresh(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	if k.token != "" {
-		req.Header.Set("Authorization", "Bearer "+k.token)
+	if tok := k.currentToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
 	resp, err := k.client.Do(req)

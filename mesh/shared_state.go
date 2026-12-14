@@ -3,6 +3,7 @@ package mesh
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -153,12 +154,38 @@ func kvKey(partitionKey, rangeKey string) string {
 
 func (a *ConnectorAdapter) Get(ctx context.Context, _, partitionKey, rangeKey string, _ interface{}) ([]byte, error) {
 	k := kvKey(partitionKey, rangeKey)
-	if val, ok, _ := a.localGet(ctx, k); ok {
-		return val, nil
+	// Read authoritative state from the HRW owner (or shared broker when no
+	// direct peers exist) so counter reconciliation does not rely on a stale
+	// peer-local copy. Fall back to local cache if the remote store misses.
+	peers := a.mesh.Peers(a.scope)
+	isLocalOwner := false
+	var preferredPeer string
+	if len(peers) > 0 {
+		if owner, ok := a.mesh.Transport().Owner(a.scope, sharedKVNamespace+"/"+k); ok {
+			if owner.ID == a.mesh.Self().ID {
+				isLocalOwner = true
+			} else {
+				preferredPeer = owner.ID
+			}
+		}
 	}
-	if val, _, ok := a.kvStore.Get(ctx, k, nil); ok {
+	if isLocalOwner {
+		if val, ok, _ := a.localGet(ctx, k); ok {
+			return val, nil
+		}
+	}
+	var opts *transport.GetOptions
+	if preferredPeer != "" {
+		opts = &transport.GetOptions{PreferredPeer: preferredPeer}
+	}
+	if val, _, ok := a.kvStore.Get(ctx, k, opts); ok {
 		_ = a.localPut(ctx, k, val, 2*time.Minute)
 		return val, nil
+	}
+	if !isLocalOwner {
+		if val, ok, _ := a.localGet(ctx, k); ok {
+			return val, nil
+		}
 	}
 	return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, a.Id())
 }
@@ -192,10 +219,13 @@ func (noopMeshLock) Unlock(_ context.Context) error { return nil }
 func (noopMeshLock) IsNil() bool                    { return false }
 
 func (a *ConnectorAdapter) Lock(ctx context.Context, key string, ttl, _ time.Duration) (data.DistributedLock, error) {
-	// Best-effort non-blocking advisory lock: in direct P2P mode counter updates
-	// reconcile monotonically via timestamps and pub/sub, so returning a valid
-	// lock avoids blocking the caller while preserving HRW lease semantics.
-	_, _ = a.lockLease.TryAcquire(ctx, key, ttl)
+	acquired, err := a.lockLease.TryAcquire(ctx, key, ttl)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, errors.New("lock already taken")
+	}
 	return noopMeshLock{}, nil
 }
 

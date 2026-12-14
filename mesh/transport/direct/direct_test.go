@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -295,4 +297,135 @@ func TestDirectTransport_DNSHandshakeEnrichmentAndGossipDedup(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, int32(1), recv0.Load())
 	require.Equal(t, int32(1), recv2.Load())
+}
+
+func TestDirectTransport_ZstdBombRejectedBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	disc := discovery.NewStaticDiscoverer(nil)
+	node, err := New(Options{
+		Self:          discovery.Peer{ID: "bomb-target", Region: "us-east-1"},
+		Listen:        "127.0.0.1:0",
+		Discoverer:    disc,
+		MaxPushBytes:  1024,
+		MaxStoreBytes: 4096,
+	})
+	require.NoError(t, err)
+	require.NoError(t, node.Start(ctx))
+	defer node.Close()
+
+	var putCalled atomic.Int32
+	node.RegisterStore("kv", nil, func(_ context.Context, _ string, _ []byte, _ time.Duration) error {
+		putCalled.Add(1)
+		return nil
+	})
+	var topicCalled atomic.Int32
+	node.RegisterTopic("t", func(_ context.Context, _ transport.Message) {
+		topicCalled.Add(1)
+	})
+
+	enc, err := zstd.NewWriter(nil, zstd.WithWindowSize(256<<10))
+	require.NoError(t, err)
+	defer enc.Close()
+
+	// Compress a 512 KiB zero bomb -> tiny on the wire (< 100 bytes), far above MaxStoreBytes (4096).
+	bomb := bytes.Repeat([]byte("A"), 512<<10)
+	wireBomb := enc.EncodeAll(bomb, nil)
+	require.Less(t, len(wireBomb), 1024)
+
+	// 1. PUT bomb to /mesh/v1/kv must return 413 and never invoke store putter.
+	kvReq, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+node.Self().Addr+"/mesh/v1/kv?ns=kv&k=k1", bytes.NewReader(wireBomb))
+	require.NoError(t, err)
+	kvReq.Header.Set("Content-Encoding", "zstd")
+	kvResp, err := http.DefaultClient.Do(kvReq)
+	require.NoError(t, err)
+	_ = kvResp.Body.Close()
+	require.Equal(t, http.StatusRequestEntityTooLarge, kvResp.StatusCode)
+	require.Equal(t, int32(0), putCalled.Load())
+
+	// 2. POST bomb to /mesh/v1/push must return 413 and never invoke topic handler.
+	pushReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+node.Self().Addr+"/mesh/v1/push", bytes.NewReader(wireBomb))
+	require.NoError(t, err)
+	pushReq.Header.Set("Content-Encoding", "zstd")
+	pushResp, err := http.DefaultClient.Do(pushReq)
+	require.NoError(t, err)
+	_ = pushResp.Body.Close()
+	require.Equal(t, http.StatusRequestEntityTooLarge, pushResp.StatusCode)
+	require.Equal(t, int32(0), topicCalled.Load())
+}
+
+func TestDirectTransport_PushOnlyHalfOpenBreakerRecovery(t *testing.T) {
+	ctx := context.Background()
+	disc0 := discovery.NewStaticDiscoverer(nil)
+	disc1 := discovery.NewStaticDiscoverer(nil)
+
+	n0, err := New(Options{
+		Self:                    discovery.Peer{ID: "sender", Region: "us-east-1"},
+		Listen:                  "127.0.0.1:0",
+		Discoverer:              disc0,
+		CircuitBreakerThreshold: 1,
+		CircuitBreakerCooldown:  60 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n0.Start(ctx))
+	defer n0.Close()
+
+	n1, err := New(Options{
+		Self:       discovery.Peer{ID: "receiver", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: disc1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n1.Start(ctx))
+	defer n1.Close()
+
+	disc0.Update([]discovery.Peer{n0.Self(), n1.Self()})
+	require.Eventually(t, func() bool {
+		return len(n0.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	// Trip breaker for receiver on n0, then wait for cooldown to expire.
+	n0.Breaker().RecordFailure("receiver", time.Now())
+	require.True(t, n0.Breaker().IsOpen("receiver", time.Now()))
+	time.Sleep(80 * time.Millisecond)
+
+	// Publish ONLY a topic push (zero GETs): half-open probe must be claimed only
+	// by the worker so the recovered receiver receives the message and closes the breaker.
+	got := make(chan string, 1)
+	n1.RegisterTopic("recover/topic", func(_ context.Context, msg transport.Message) {
+		got <- string(msg.Payload)
+	})
+	require.NoError(t, n0.Publish(ctx, transport.ScopeRegion, "recover/topic", "k1", []byte("recovered")))
+
+	select {
+	case v := <-got:
+		require.Equal(t, "recovered", v)
+	case <-time.After(time.Second):
+		t.Fatal("push-only half-open probe failed to deliver after breaker cooldown")
+	}
+	require.Equal(t, 0, n0.Breaker().OpenCount(time.Now()))
+}
+
+func TestDirectTransport_SingleDeadlineAcrossPrimaryAndFallback(t *testing.T) {
+	nodes, _ := startDirectCluster(t, 3, func(int) string { return "us-east-1" }, "", 20*time.Millisecond)
+
+	// Both pod-1 and pod-2 stall for 100ms — far above pod-0's 20ms total lookup budget.
+	for _, nd := range nodes[1:] {
+		nd.RegisterStore("slow/ns", func(ctx context.Context, _ string) ([]byte, bool, error) {
+			select {
+			case <-time.After(100 * time.Millisecond):
+				return []byte("late"), true, nil
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}, nil)
+	}
+
+	start := time.Now()
+	_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "slow/ns", "k1", &transport.GetOptions{
+		Timeout: 20 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Less(t, elapsed, 38*time.Millisecond, "primary + fallback must share one 20ms lookup deadline, not spend 2x")
 }
