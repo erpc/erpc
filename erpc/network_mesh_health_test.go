@@ -471,6 +471,18 @@ func TestHealthMeshHub_IndependentLocalAndRemoteRangeCaps(t *testing.T) {
 	time.Sleep(160 * time.Millisecond)
 	require.Equal(t, int64(500), nw.LearnedGetLogsMaxRange("rpc-a"), "expiring remote cap must not erase still-valid local cap")
 	require.Equal(t, int64(0), nw.LearnedGetLogsMaxRange("rpc-b"), "remote-only cap must expire after rangeLimitTtl")
+
+	// Unknown peer-only upstream ID must be ignored and never insert a dead entry into limits.
+	hub.handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Ranges: []rangeLimitHintItem{
+			{NetworkId: "evm:1", UpstreamId: "peer-only-unknown-upstream", MaxBlocks: 50},
+		},
+	})
+	nw.getLogsMaxRange.mu.RLock()
+	_, insertedUnknown := nw.getLogsMaxRange.limits["peer-only-unknown-upstream"]
+	nw.getLogsMaxRange.mu.RUnlock()
+	require.False(t, insertedUnknown, "unknown peer-only upstream ID must not create an entry in range memory")
 }
 
 func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *testing.T) {
@@ -531,6 +543,55 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 		return !tr.IsCordoned(upA, "*")
 	}, 800*time.Millisecond, 25*time.Millisecond, "hint cordon must expire on cordonTtl even when publishInterval is 1h")
 	require.True(t, tr.IsCordoned(upB, "*"), "hint expiry sweep must never clear a local cordon")
+
+	// Two peers reporting different hint reasons for the same class must retire the
+	// earlier reason gauge on update, clear the final gauge on expiry, and NEVER
+	// publish echo cordons/retractions from the receiver.
+	beforePubCount := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "published"))
+	t0 := time.Now()
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "reason-alpha",
+			SetAtMs:      t0.UnixMilli(),
+			ObservedAtMs: t0.UnixMilli(),
+			Active:       true,
+		}},
+	}, t0, func(string) int64 { return 0 })
+	hub.handleBatchAt("pod-2", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "reason-beta",
+			SetAtMs:      t0.UnixMilli(),
+			ObservedAtMs: t0.UnixMilli(),
+			Active:       true,
+		}},
+	}, t0, func(string) int64 { return 0 })
+	require.Equal(t, float64(0), testutil.ToFloat64(telemetry.MetricUpstreamCordoned.WithLabelValues("main", upA.VendorName(), upA.NetworkLabel(), upA.Id(), "*", "mesh-hint:reason-alpha")), "earlier hint reason gauge must be retired when replaced")
+	require.Equal(t, float64(1), testutil.ToFloat64(telemetry.MetricUpstreamCordoned.WithLabelValues("main", upA.VendorName(), upA.NetworkLabel(), upA.Id(), "*", "mesh-hint:reason-beta")))
+
+	// Retract one peer, then let the second peer's vote expire: both gauges must be 0 and
+	// zero cordon publications may have been echoed by the receiver.
+	hub.handleBatch("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId: upA.Id(),
+			Method:     "*",
+			Class:      common.CordonClassAvailability,
+			Active:     false,
+		}},
+	})
+	require.Eventually(t, func() bool {
+		return !tr.IsCordoned(upA, "*")
+	}, 800*time.Millisecond, 25*time.Millisecond)
+	require.Equal(t, float64(0), testutil.ToFloat64(telemetry.MetricUpstreamCordoned.WithLabelValues("main", upA.VendorName(), upA.NetworkLabel(), upA.Id(), "*", "mesh-hint:reason-beta")), "final hint reason gauge must be cleared on expiry")
+	require.Equal(t, beforePubCount, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "published")), "receiver apply, retraction, and expiry must never echo cordon publications")
 }
 
 type slowRedisBackend struct {

@@ -122,12 +122,14 @@ func (t *Tracker) CordonClassIfNotLocallyOwned(
 	}
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
 	tm.cordonMu.Lock()
+	var prevReason string
 	if tm.CordonMask.Load()&bit != 0 {
 		existing, _ := tm.cordonReasons[idx].Load().(string)
 		if existing != "" && !strings.HasPrefix(existing, hintPrefix) {
 			tm.cordonMu.Unlock()
 			return false, 0
 		}
+		prevReason = existing
 	}
 	prev := tm.CordonMask.Or(bit)
 	tm.storeCordonReason(class, reason)
@@ -140,6 +142,9 @@ func (t *Tracker) CordonClassIfNotLocallyOwned(
 		telemetry.MetricUpstreamCordonEventTotal.WithLabelValues(
 			t.projectId, upstream.NetworkId(), upstream.Id(), "cordon",
 		).Inc()
+	}
+	if prevReason != "" && prevReason != reason {
+		t.getCordonedGauge(upstream, method, prevReason).Set(0)
 	}
 	t.getCordonedGauge(upstream, method, reason).Set(1)
 	tm.cordonMu.Unlock()

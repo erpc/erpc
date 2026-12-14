@@ -365,7 +365,8 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 	nowMs := now.UnixMilli()
 
 	// 1. Apply deterministic eth_getLogs range limits using the configured remote TTL
-	// (capped by the sender's remaining local lifetime when provided).
+	// (capped by the sender's remaining local lifetime when provided). Ignore
+	// unknown peer-only upstream IDs so dead keys never accumulate in range memory.
 	for _, r := range batch.Ranges {
 		if r.NetworkId == "" || r.UpstreamId == "" || r.MaxBlocks <= 0 {
 			continue
@@ -373,22 +374,23 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 		h.mu.RLock()
 		nw := h.networks[batch.ProjectId+"/"+r.NetworkId]
 		h.mu.RUnlock()
-		if nw != nil {
-			ttl := h.rangeLimitTtl
-			if r.RemainingMs > 0 {
-				if rem := time.Duration(r.RemainingMs) * time.Millisecond; rem < ttl {
-					ttl = rem
-				}
+		if nw == nil || !networkHasUpstream(nw, r.UpstreamId) {
+			continue
+		}
+		ttl := h.rangeLimitTtl
+		if r.RemainingMs > 0 {
+			if rem := time.Duration(r.RemainingMs) * time.Millisecond; rem < ttl {
+				ttl = rem
 			}
-			if ttl <= 0 {
-				continue
-			}
-			if h.observeOnly {
-				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply").Inc()
-			} else {
-				nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks, ttl)
-				telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "applied").Inc()
-			}
+		}
+		if ttl <= 0 {
+			continue
+		}
+		if h.observeOnly {
+			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "shadow_would_apply").Inc()
+		} else {
+			nw.applyRemoteGetLogsRangeLimit(r.UpstreamId, r.MaxBlocks, ttl)
+			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "applied").Inc()
 		}
 	}
 
@@ -547,7 +549,7 @@ func (h *HealthMeshHub) retractVote(vk cordonVoteKey, sender string, tracker *he
 	h.mu.Unlock()
 
 	if shouldUncordon {
-		tracker.UncordonClassIfHintOwned(up, vk.method, "mesh-hint-retracted", meshHintReasonPrefix, vk.class, maxGen)
+		tracker.UncordonClassIfHintOwned(up, vk.method, meshHintReasonPrefix+"retracted", meshHintReasonPrefix, vk.class, maxGen)
 	}
 }
 
@@ -577,8 +579,20 @@ func (h *HealthMeshHub) sweepExpiredHints() {
 	for _, app := range expired {
 		// Atomically clear under cordonMu ONLY if this exact mesh-hint generation
 		// still owns the class (never clears a concurrent local cordon).
-		app.tracker.UncordonClassIfHintOwned(app.upstream, app.method, "mesh-hint-expired", meshHintReasonPrefix, app.class, app.gen)
+		app.tracker.UncordonClassIfHintOwned(app.upstream, app.method, meshHintReasonPrefix+"expired", meshHintReasonPrefix, app.class, app.gen)
 	}
+}
+
+func networkHasUpstream(nw *Network, upstreamId string) bool {
+	if nw == nil || nw.upstreamsRegistry == nil || upstreamId == "" {
+		return false
+	}
+	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(nw.appCtx, nw.networkId) {
+		if u != nil && u.Id() == upstreamId {
+			return true
+		}
+	}
+	return false
 }
 
 func findUpstreamByID(pp *PreparedProject, upstreamId string) common.Upstream {
