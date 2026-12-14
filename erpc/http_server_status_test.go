@@ -294,3 +294,104 @@ func TestDetermineResponseStatusCode_SvmRequestErrorsAre200(t *testing.T) {
 		})
 	}
 }
+
+func missingDataCause(message string) error {
+	return common.NewErrEndpointMissingData(
+		common.NewErrJsonRpcExceptionInternal(
+			-32001,
+			common.JsonRpcErrorMissingData,
+			message,
+			nil,
+			nil,
+		),
+		nil,
+	)
+}
+
+func retryableCapacityCause(message string) error {
+	return common.NewErrEndpointCapacityExceeded(
+		common.NewErrJsonRpcExceptionInternal(
+			-32005,
+			common.JsonRpcErrorCapacityExceeded,
+			message,
+			nil,
+			nil,
+		),
+	)
+}
+
+func newGetLogsByBlockHashRequest(t *testing.T) *common.NormalizedRequest {
+	t.Helper()
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}]}`,
+	))
+	req.SetNetwork(&Network{networkId: "evm:8453"})
+	return req
+}
+
+func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable429(t *testing.T) {
+	t.Run("dominant missing data with one retryable 429 sibling answers HTTP 200 and -32014", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a-limited": retryableCapacityCause("rate limited"),
+			"up-b-archive": missingDataCause("block not found: hash 0x0000"),
+			"up-c-archive": missingDataCause("block 0x0000 not found"),
+		}
+		for i := range 20 {
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+			resp, ok := body.(*HttpJsonRpcErrorResponse)
+			require.True(t, ok)
+			errObj := resp.Error.(map[string]interface{})
+			require.EqualValuesf(t, common.JsonRpcErrorMissingData, errObj["code"], "iteration %d", i)
+			require.Containsf(t, errObj["message"], "block not found", "iteration %d", i)
+			require.Equalf(t, http.StatusOK, determineResponseStatusCode(resp),
+				"iteration %d: retryable 429 sibling must not turn dominant missing-data into HTTP 429", i)
+		}
+	})
+
+	t.Run("dominant missing data with one server-side sibling answers HTTP 200 and -32014", func(t *testing.T) {
+		// Wrap every cause in ErrUpstreamRequest (matching production networks.go)
+		// and place the minority server-side upstream alphabetically FIRST to prove
+		// TranslateToJsonRpcException peels ErrUpstreamRequest when tallying dominance.
+		wrap := func(id string, err error) error {
+			return common.NewErrUpstreamRequest(err, common.NewFakeUpstream(id), "evm:8453", "eth_getLogs", time.Millisecond, 1, 0, 0)
+		}
+		causes := map[string]error{
+			"up-a-server":  wrap("up-a-server", serverSideCause("request limit reached")),
+			"up-b-archive": wrap("up-b-archive", missingDataCause("block not found: hash 0x0000")),
+			"up-c-archive": wrap("up-c-archive", missingDataCause("block 0x0000 not found")),
+		}
+		for i := range 20 {
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+			resp, ok := body.(*HttpJsonRpcErrorResponse)
+			require.True(t, ok)
+			errObj := resp.Error.(map[string]interface{})
+			require.EqualValuesf(t, common.JsonRpcErrorMissingData, errObj["code"], "iteration %d", i)
+			require.Containsf(t, errObj["message"], "block not found", "iteration %d", i)
+			require.Equalf(t, http.StatusOK, determineResponseStatusCode(resp), "iteration %d", i)
+		}
+	})
+
+	t.Run("non-retryable 429 still survives alongside missing data", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a": missingDataCause("block not found"),
+			"up-b": missingDataCause("block not found"),
+			"up-c": opStackSenderRateLimitCause(t),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newSendRawTxRequest(t), bundle, bundle, nil)
+		require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(body))
+	})
+
+	t.Run("dominant missing data with one retryable 401 sibling answers HTTP 200", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a": missingDataCause("block not found"),
+			"up-b": missingDataCause("block not found"),
+			"up-c": unauthorizedCause(),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+		require.Equal(t, http.StatusOK, determineResponseStatusCode(body))
+	})
+}

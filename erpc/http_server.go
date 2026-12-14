@@ -1888,6 +1888,42 @@ func determineResponseStatusCode(res interface{}, architectureHint ...common.Net
 	return http.StatusOK
 }
 
+// statusCauseForBundle chooses the error tree that determineResponseStatusCode inspects.
+// When TranslateToJsonRpcException collapses an exhausted bundle to a generic
+// infrastructure failure (5xx, timeout, transport error), keeping the unpruned bundle
+// preserves a transport status sibling (429 capacity, 401 unauthorized) dropped by the
+// keep-one prune. When the prune elects a specific application verdict (missing data,
+// execution revert, client error, too large, unsupported), a retryable 429 or 401 on
+// one upstream must not override that verdict with HTTP 429/401; only non-retryable
+// transport limits (such as a sequencer-wide sender rate limit) survive.
+func statusCauseForBundle(unpruned, pruned error) error {
+	ex := common.FindUpstreamsExhausted(unpruned)
+	if ex == nil {
+		return unpruned
+	}
+	if !common.HasErrorCode(
+		pruned,
+		common.ErrCodeEndpointMissingData,
+		common.ErrCodeEndpointExecutionException,
+		common.ErrCodeEndpointClientSideException,
+		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointUnsupported,
+	) {
+		return unpruned
+	}
+	for _, cause := range ex.Errors() {
+		if !common.IsRetryableTowardNetwork(cause) &&
+			common.HasErrorCode(
+				cause,
+				common.ErrCodeEndpointCapacityExceeded,
+				common.ErrCodeEndpointUnauthorized,
+			) {
+			return cause
+		}
+	}
+	return pruned
+}
+
 type HttpJsonRpcErrorResponse struct {
 	Jsonrpc string      `json:"jsonrpc"`
 	Id      interface{} `json:"id"`
@@ -2080,8 +2116,9 @@ func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, in
 	// is marked WithRetryableTowardNetwork(false) to stop futile sequencer failover
 	// — orderCauses then sorts it last and the strict-greater scan drops it. Losing
 	// that 429 makes clients resubmit the transaction instead of backing off.
-	causeForStatus := err
+	unprunedErr := err
 	err = common.TranslateToJsonRpcException(err)
+	causeForStatus := statusCauseForBundle(unprunedErr, err)
 	var jsonrpcVersion string = "2.0"
 	var reqId interface{} = nil
 	var method string = ""
