@@ -90,17 +90,21 @@ func (t *ChainTracker) storePeerReceipts(r *heldReceipts) {
 }
 
 // HeldBlockReceipts answers eth_getBlockReceipts for a concrete block number
-// (hex string) or 32-byte block hash from held tracker memory, empty-block
-// proof, or (when allowPeer is true) a bounded <=5ms verified peer mesh pull.
-// Returns (raw, source, true) on hit where source is "local", "bloom_empty", or "peer".
-func (t *ChainTracker) HeldBlockReceipts(ctx context.Context, ref string, allowPeer bool) (json.RawMessage, string, bool) {
+// (hex string) or 32-byte block hash from locally held full upstream receipts
+// or an empty-block proof. When requireCanonical is true on a hash lookup, the
+// block must currently be pinned on the canonical view (never an orphan).
+// Peer-pulled receipts are log-authenticated only (fromLogs=true) and never
+// serve verbatim RPC receipt fields (such as effectiveGasPrice or from/to).
+func (t *ChainTracker) HeldBlockReceipts(_ context.Context, ref string, requireCanonical bool) (json.RawMessage, string, bool) {
 	if t == nil || ref == "" {
 		return nil, "", false
 	}
 	var hash [32]byte
 	var ok bool
+	byHash := false
 	if len(ref) == 66 && (strings.HasPrefix(ref, "0x") || strings.HasPrefix(ref, "0X")) {
 		ok = decodeHex32(ref, &hash)
+		byHash = ok
 	} else if bn, err := common.HexToInt64(ref); err == nil && bn >= 0 {
 		if c, pinned := t.View().PinAt(uint64(bn)); pinned {
 			hash, ok = c.Hash, true
@@ -110,26 +114,25 @@ func (t *ChainTracker) HeldBlockReceipts(ctx context.Context, ref string, allowP
 		return nil, "", false
 	}
 
+	h := t.heldHeader(hash)
+	if byHash && requireCanonical {
+		if h == nil {
+			return nil, "", false
+		}
+		pin, pinned := t.View().PinAt(h.number)
+		if !pinned || pin.Hash != hash {
+			return nil, "", false
+		}
+	}
+
 	if r := t.heldReceiptsOf(hash); r != nil && !r.fromLogs && len(r.raw) > 0 {
 		return r.raw, "local", true
 	}
 
-	h := t.heldHeader(hash)
 	if h != nil && t.fetch != nil && t.fetch.bloom != nil && t.fetch.bloom.emptySkips(h) {
 		return json.RawMessage("[]"), "bloom_empty", true
 	}
 
-	if allowPeer && h != nil {
-		if hub := t.receiptHub.Load(); hub != nil {
-			pctx, cancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
-			r, _, hit := hub.PullReceipts(pctx, t.projectId(), t.network.Id(), hash, h, t.fetch.bloom, false)
-			cancel()
-			if hit && r != nil && !r.fromLogs && len(r.raw) > 0 {
-				t.storePeerReceipts(r)
-				return r.raw, "peer", true
-			}
-		}
-	}
 	return nil, "", false
 }
 

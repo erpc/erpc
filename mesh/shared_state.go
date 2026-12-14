@@ -263,19 +263,13 @@ func (a *ConnectorAdapter) PublishCounterInt64(ctx context.Context, key string, 
 
 func (a *ConnectorAdapter) dispatchCounter(key string, st data.CounterInt64State) {
 	a.subMu.RLock()
-	subs := a.counterSubs[key]
-	chs := make([]chan data.CounterInt64State, 0, len(subs))
-	for _, ch := range subs {
-		chs = append(chs, ch)
-	}
-	a.subMu.RUnlock()
-
-	for _, ch := range chs {
+	for _, ch := range a.counterSubs[key] {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
+	a.subMu.RUnlock()
 }
 
 func (a *ConnectorAdapter) WatchSharedHead(_ context.Context, key string) (<-chan data.SharedHeadState, func(), error) {
@@ -339,17 +333,11 @@ func (a *ConnectorAdapter) dispatchHead(key string, st data.SharedHeadState) {
 	a.headCacheMu.Unlock()
 
 	a.subMu.RLock()
-	subs := a.headSubs[key]
-	chs := make([]chan data.SharedHeadState, 0, len(subs))
-	for _, ch := range subs {
-		chs = append(chs, ch)
-	}
-	a.subMu.RUnlock()
-
-	for _, ch := range chs {
+	for _, ch := range a.headSubs[key] {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
+	a.subMu.RUnlock()
 }
