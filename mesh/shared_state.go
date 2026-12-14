@@ -58,12 +58,17 @@ type ConnectorAdapter struct {
 
 	headCacheMu sync.RWMutex
 	latestHeads map[string]data.SharedHeadState
+
+	peerAdmitMu  sync.Mutex
+	seenPeerIDs  map[string]struct{}
+	peerAdmitCbs []func()
 }
 
 var (
 	_ data.Connector             = (*ConnectorAdapter)(nil)
 	_ data.HeadMeshConnector     = (*ConnectorAdapter)(nil)
 	_ data.CounterOwnerPersister = (*ConnectorAdapter)(nil)
+	_ data.PeerAdmissionNotifier = (*ConnectorAdapter)(nil)
 )
 
 // NewConnectorAdapter creates a data.Connector + data.HeadMeshConnector backed
@@ -81,10 +86,16 @@ func NewConnectorAdapter(m *Mesh, scope transport.Scope) *ConnectorAdapter {
 		lockLease:   NewLease(m, sharedKVNamespace, scope),
 		headLease:   NewLease(m, headLeaseNamespace, scope),
 		kv:           make(map[string]kvRecord),
-		counterSubs:  make(map[string]map[uint64]chan data.CounterInt64State),
-		headSubs:     make(map[string]map[uint64]chan data.SharedHeadState),
-		latestHeads:  make(map[string]data.SharedHeadState),
+		counterSubs: make(map[string]map[uint64]chan data.CounterInt64State),
+		headSubs:    make(map[string]map[uint64]chan data.SharedHeadState),
+		latestHeads: make(map[string]data.SharedHeadState),
+		seenPeerIDs: make(map[string]struct{}),
 	}
+
+	for _, p := range m.Peers(scope) {
+		a.seenPeerIDs[p.ID] = struct{}{}
+	}
+	m.OnPeersChanged(a.onPeersChanged)
 
 	a.counterTopic.Subscribe(func(_ string, _ string, env counterEnvelope) {
 		a.dispatchCounter(env.Key, env.State)
@@ -220,6 +231,39 @@ type noopMeshLock struct{}
 func (noopMeshLock) Unlock(_ context.Context) error { return nil }
 func (noopMeshLock) IsNil() bool                    { return false }
 
+// OnPeerAdmitted implements data.PeerAdmissionNotifier so registries that
+// initialized counters before the first peer handshake completed can re-fetch
+// existing snapshots once peers join.
+func (a *ConnectorAdapter) OnPeerAdmitted(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.peerAdmitMu.Lock()
+	a.peerAdmitCbs = append(a.peerAdmitCbs, fn)
+	a.peerAdmitMu.Unlock()
+}
+
+func (a *ConnectorAdapter) onPeersChanged() {
+	peers := a.mesh.Peers(a.scope)
+	a.peerAdmitMu.Lock()
+	admittedNew := false
+	for _, p := range peers {
+		if _, seen := a.seenPeerIDs[p.ID]; !seen {
+			a.seenPeerIDs[p.ID] = struct{}{}
+			admittedNew = true
+		}
+	}
+	var cbs []func()
+	if admittedNew {
+		cbs = append(cbs, a.peerAdmitCbs...)
+	}
+	a.peerAdmitMu.Unlock()
+
+	for _, cb := range cbs {
+		cb()
+	}
+}
+
 // IsCounterOwner implements data.CounterOwnerPersister. Returns true on direct
 // P2P clusters when this instance is the single HRW KV owner for key.
 func (a *ConnectorAdapter) IsCounterOwner(key string) bool {
@@ -231,7 +275,18 @@ func (a *ConnectorAdapter) IsCounterOwner(key string) bool {
 }
 
 func (a *ConnectorAdapter) Lock(ctx context.Context, key string, ttl, _ time.Duration) (data.DistributedLock, error) {
-	acquired, err := a.lockLease.TryAcquire(ctx, kvKey(key, "value"), ttl)
+	k := kvKey(key, "value")
+	var acquired bool
+	var err error
+	if len(a.mesh.Peers(a.scope)) == 0 {
+		// On brokered transports (e.g. Redis) with no direct peer ring, allow
+		// even follower-only pods to take the short counter-reconciliation lock
+		// so one-shot admin updates persist to Redis while followerOnly still
+		// prevents them from leading state pollers.
+		acquired, err = a.mesh.Transport().TryAcquireLease(ctx, a.scope, sharedKVNamespace+"/"+k, ttl)
+	} else {
+		acquired, err = a.lockLease.TryAcquire(ctx, k, ttl)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -270,62 +325,21 @@ func (a *ConnectorAdapter) WatchCounterInt64(_ context.Context, key string) (<-c
 }
 
 func (a *ConnectorAdapter) PublishCounterInt64(ctx context.Context, key string, value data.CounterInt64State) error {
-	// For unsubscribed keys (e.g. direct adapter usage or lazily created counters
-	// not yet registered on this owner), reconcile KV locally too because Publish
-	// does not echo back to self. Subscribed counters reconcile via processNewState
-	// and storeRemoteState so rollback guards are preserved.
-	a.subMu.RLock()
-	hasSubs := len(a.counterSubs[key]) > 0
-	a.subMu.RUnlock()
-	if !hasSubs {
-		a.reconcileOwnerCounterKV(key, value)
-	}
 	return a.counterTopic.Publish(ctx, key, counterEnvelope{Key: key, State: value})
 }
 
 func (a *ConnectorAdapter) dispatchCounter(key string, st data.CounterInt64State) {
+	// Deliver broadcasts only to live counter subscribers, which validate st
+	// through counter.processNewState before persisting via CounterOwnerPersister.
+	// Unsubscribed owners never blindly persist unvalidated broadcasts into KV.
 	a.subMu.RLock()
-	subs := a.counterSubs[key]
-	hasSubs := len(subs) > 0
-	for _, ch := range subs {
+	for _, ch := range a.counterSubs[key] {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
 	a.subMu.RUnlock()
-
-	// Only reconcile raw broadcasts directly into KV when no live counter
-	// subscriber owns key on this pod; live subscribers validate st through
-	// counter.processNewState before persisting via CounterOwnerPersister.
-	if !hasSubs {
-		a.reconcileOwnerCounterKV(key, st)
-	}
-}
-
-func (a *ConnectorAdapter) reconcileOwnerCounterKV(key string, st data.CounterInt64State) {
-	if st.UpdatedAt <= 0 {
-		return
-	}
-	k := kvKey(key, "value")
-	owner, ok := a.mesh.Transport().Owner(a.scope, sharedKVNamespace+"/"+k)
-	if !ok || owner.ID != a.mesh.Self().ID {
-		return
-	}
-	payload, err := common.SonicCfg.Marshal(st)
-	if err != nil {
-		return
-	}
-	a.kvMu.Lock()
-	if cur, exists := a.kv[k]; exists && (cur.expiresAt.IsZero() || time.Now().Before(cur.expiresAt)) {
-		var existing data.CounterInt64State
-		if common.SonicCfg.Unmarshal(cur.val, &existing) == nil && existing.UpdatedAt >= st.UpdatedAt {
-			a.kvMu.Unlock()
-			return
-		}
-	}
-	a.kv[k] = kvRecord{val: payload}
-	a.kvMu.Unlock()
 }
 
 func (a *ConnectorAdapter) WatchSharedHead(_ context.Context, key string) (<-chan data.SharedHeadState, func(), error) {
