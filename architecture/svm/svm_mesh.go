@@ -29,7 +29,7 @@ func (e *SvmStatePoller) initSlotMesh(sharedState data.SharedStateRegistry) {
 		return
 	}
 	hmCfg := hmr.HeadMeshConfig()
-	if !hmCfg.IsEnabled() {
+	if !hmCfg.IsSvmSlotsEnabled() {
 		return
 	}
 	shv := hmr.GetSharedHead("svmSlot/" + common.UniqueUpstreamKey(e.upstream))
@@ -80,15 +80,43 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 	budget := max(debounce, DefaultPollInterval) + e.slotMeshFallbackAfter()
 
 	e.slotMeshMu.Lock()
-	if st.Leader && sentAt.After(e.slotLeaderAt) {
-		if st.UpdatedBy != "" && st.UpdatedBy == e.slotLeaderBy && sentAt.Sub(e.slotLeaderAt) < budget {
-			e.slotLeaderRun++
-		} else {
-			e.slotLeaderRun = 1
+	if st.Leader {
+		if p.Processed > 0 {
+			if sentAt.After(e.procLeaderAt) {
+				if st.UpdatedBy != "" && st.UpdatedBy == e.procLeaderBy && sentAt.Sub(e.procLeaderAt) < budget {
+					e.procLeaderRun++
+				} else {
+					e.procLeaderRun = 1
+				}
+				e.procLeaderBy, e.procLeaderAt = st.UpdatedBy, sentAt
+			}
+		} else if !sentAt.Before(e.procLeaderAt) {
+			// Leader stopped delivering processed slots: clear processed coverage immediately.
+			e.procLeaderRun = 0
 		}
-		e.slotLeaderBy, e.slotLeaderAt = st.UpdatedBy, sentAt
+
+		if p.Finalized > 0 {
+			if sentAt.After(e.finLeaderAt) {
+				if st.UpdatedBy != "" && st.UpdatedBy == e.finLeaderBy && sentAt.Sub(e.finLeaderAt) < budget {
+					e.finLeaderRun++
+				} else {
+					e.finLeaderRun = 1
+				}
+				e.finLeaderBy, e.finLeaderAt = st.UpdatedBy, sentAt
+			}
+		} else if !sentAt.Before(e.finLeaderAt) {
+			// Leader stopped delivering finalized slots: clear finalized coverage immediately.
+			e.finLeaderRun = 0
+		}
 	}
 	e.slotMeshMu.Unlock()
+
+	telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_received").Inc()
+	if e.slotMeshCfg.IsObserveOnly() {
+		// In observeOnly shadow mode, never call Suggest*Slot or update shared
+		// counters so peer samples cannot satisfy local traffic-skip gates.
+		return
+	}
 
 	if p.Processed > 0 {
 		e.SuggestLatestSlot(p.Processed)
@@ -100,15 +128,16 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 		e.firstAvailableSlotShared.TryUpdate(e.appCtx, p.FirstAvailable, sentAt)
 		e.firstAvailableSlotKnown.Store(true)
 	}
-	telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_received").Inc()
 }
 
 // trySvmSlotMesh coordinates single-leader getSlot polling across mesh peers.
-// Returns (skipSlots, isLeader). Followers skip getSlot(processed/finalized)
-// only once the leader has published svmMeshTrustRun on-time updates in a row.
-func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Duration) (skip bool, isLeader bool) {
+// Returns (skipProcessed, skipFinalized, isLeader). Each commitment earns trust
+// independently so a partial leader failure on one commitment never suppresses
+// the follower's local probe for that commitment. Local unhealthy endpoints
+// never skip local probes via mesh so they verify their own upstream path.
+func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Duration) (skipProcessed bool, skipFinalized bool, isLeader bool) {
 	if e.sharedSlot == nil {
-		return false, false
+		return false, false, false
 	}
 	now := time.Now()
 	ttl := e.slotMeshLeaseTtl(debounce)
@@ -119,7 +148,7 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 		cancel()
 		if err != nil {
 			telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_lease_error_fallback").Inc()
-			return false, false
+			return false, false, false
 		}
 		var until time.Time
 		if acquired {
@@ -129,25 +158,37 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 		e.slotLeaseUntil = until
 		e.slotMeshMu.Unlock()
 		if acquired {
-			return false, true
+			return false, false, true
 		}
+	}
+
+	// Never skip local slot probes when this instance has observed local probe
+	// failures or marked the endpoint unhealthy: verify local liveness directly.
+	if !e.healthy.Load() || e.consecutiveDeadPolls > 0 {
+		return false, false, false
 	}
 
 	budget := max(debounce, DefaultPollInterval) + e.slotMeshFallbackAfter()
 	e.slotMeshMu.RLock()
-	leaderAt, run, leaseUntil := e.slotLeaderAt, e.slotLeaderRun, e.slotLeaseUntil
+	procAt, procRun := e.procLeaderAt, e.procLeaderRun
+	finAt, finRun := e.finLeaderAt, e.finLeaderRun
+	leaseUntil := e.slotLeaseUntil
 	e.slotMeshMu.RUnlock()
 
-	if !now.Before(leaseUntil) && run >= svmMeshTrustRun && now.Sub(leaderAt) < budget {
-		if e.slotMeshCfg.IsObserveOnly() {
-			telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_shadow_follower_skip").Inc()
-			return false, false
+	if !now.Before(leaseUntil) {
+		procFresh := procRun >= svmMeshTrustRun && now.Sub(procAt) < budget
+		finFresh := finRun >= svmMeshTrustRun && now.Sub(finAt) < budget
+		if procFresh || finFresh {
+			if e.slotMeshCfg.IsObserveOnly() {
+				telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_shadow_follower_skip").Inc()
+				return false, false, false
+			}
+			telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_follower_skip").Inc()
+			return procFresh, finFresh, false
 		}
-		telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_follower_skip").Inc()
-		return true, false
 	}
 	telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_stale_fallback").Inc()
-	return false, false
+	return false, false, false
 }
 
 func (e *SvmStatePoller) publishSharedSlot(isLeader bool, processed, finalized int64) {

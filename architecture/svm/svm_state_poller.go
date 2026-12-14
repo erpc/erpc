@@ -170,9 +170,12 @@ type SvmStatePoller struct {
 	sharedSlot     data.SharedHeadVariable
 	slotMeshCfg    *common.HeadMeshConfig
 	slotMeshMu     sync.RWMutex
-	slotLeaderBy   string
-	slotLeaderAt   time.Time
-	slotLeaderRun  int
+	procLeaderBy   string
+	procLeaderAt   time.Time
+	procLeaderRun  int
+	finLeaderBy    string
+	finLeaderAt    time.Time
+	finLeaderRun   int
 	slotLeaseUntil time.Time
 }
 
@@ -397,11 +400,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		}
 	}
 
-	skipSlots := false
-	meshSkip, meshLeader := e.trySvmSlotMesh(ctx, d)
-	if meshSkip {
-		skipSlots = true
-	} else if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
+	trafficSkip := false
+	meshSkipProc, meshSkipFin, meshLeader := e.trySvmSlotMesh(ctx, d)
+	if !meshSkipProc && !meshSkipFin && d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
 		nowMs := time.Now().UnixMilli()
 		window := d.Milliseconds()
 		latestAt := e.lastExternalLatestAt.Load()
@@ -409,12 +410,12 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		if window > 0 &&
 			latestAt > 0 && nowMs-latestAt < window &&
 			finalizedAt > 0 && nowMs-finalizedAt < window {
-			skipSlots = true
+			trafficSkip = true
 		}
 	}
-	if skipSlots && !meshSkip {
+	if trafficSkip {
 		e.slotPollSkips++
-	} else if !skipSlots {
+	} else if !meshSkipProc || !meshSkipFin {
 		e.slotPollSkips = 0
 	}
 
@@ -423,37 +424,35 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// Probe outcomes for the liveness verdict: each fan-out goroutine writes
 	// only its own outcome and all are read after wg.Wait() — no atomics
 	// needed, wg.Wait() is the happens-before barrier.
-	var outLatest, outFinalized, outShred probeOutcome
+	outLatest := probeNoSignal
+	outFinalized := probeNoSignal
+	outShred := probeNoSignal
 
 	// Shared variable for shred → filled by the shred goroutine, read after Wait.
 	// Only the shred goroutine writes, so no atomics needed.
 	var shredSlot int64
 	var polledLatest, polledFinalized int64
 
-	if !skipSlots {
-		// skipProcessedSlotProbe:true (Alpenglow mode): the finalized
-		// probe feeds the latest view too, saving one call per poll.
-		// A skipped probe is probeNoSignal — never dispatched — so its
-		// zero-value probeDead cannot invent a dead streak when the
-		// remaining probes are themselves no-signal.
-		skipProcessed := e.skipProcessed.Load()
-		if !skipProcessed {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				defer e.recoverPanic("fetchSlot.processed")
-				slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
-				outLatest = outcome
-				if slot > 0 {
-					polledLatest = slot
-					e.suggestLatestSlot(slot)
-				}
-			}()
-		} else {
-			outLatest = probeNoSignal
-			wg.Add(1)
-		}
+	skipProcessedCfg := e.skipProcessed.Load()
+	runProcessed := !trafficSkip && !meshSkipProc && !skipProcessedCfg
+	runFinalized := !trafficSkip && !meshSkipFin
 
+	if runProcessed {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer e.recoverPanic("fetchSlot.processed")
+			slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
+			outLatest = outcome
+			if slot > 0 {
+				polledLatest = slot
+				e.suggestLatestSlot(slot)
+			}
+		}()
+	}
+
+	if runFinalized {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer e.recoverPanic("fetchSlot.finalized")
@@ -462,7 +461,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			if slot > 0 {
 				polledFinalized = slot
 				e.suggestFinalizedSlot(slot)
-				if skipProcessed {
+				if skipProcessedCfg {
 					// The root trails the processed tip by ~1 slot, so the
 					// finalized sample is also a valid latest-view
 					// observation (same rule the traffic harvest applies).
@@ -486,17 +485,17 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 	wg.Wait()
 
-	if !skipSlots && (polledLatest > 0 || polledFinalized > 0) {
+	if (runProcessed || runFinalized) && (polledLatest > 0 || polledFinalized > 0) {
 		e.publishSharedSlot(meshLeader, polledLatest, polledFinalized)
 	}
 
-	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
-	// probeNoSignal on every probe carries no evidence — the counter and the
-	// last verdict stand.
+	// Liveness verdict from the LOCAL probe outcomes only (never a peer mesh skip):
+	// trafficSkip proves local clients just received fresh answers; remote mesh skips
+	// leave local liveness to the remaining local probes (e.g. getMaxShredInsertSlot).
 	anyAnswered := outLatest == probeAnswered || outFinalized == probeAnswered || outShred == probeAnswered
 	anyDead := outLatest == probeDead || outFinalized == probeDead || outShred == probeDead
 	switch {
-	case skipSlots || anyAnswered:
+	case trafficSkip || anyAnswered:
 		e.consecutiveDeadPolls = 0
 		e.healthy.Store(true)
 	case anyDead:

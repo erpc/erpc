@@ -31,17 +31,18 @@ func (e *EvmStatePoller) initHeadMesh(sharedState data.SharedStateRegistry) {
 	if !hmCfg.IsEnabled() {
 		return
 	}
-	shv := hmr.GetSharedHead("latestHead/" + common.UniqueUpstreamKey(e.upstream))
-	if shv == nil {
-		return
-	}
-	e.sharedHead = shv
 	e.headMeshCfg = hmCfg
-	shv.OnHeader(e.onSharedHead)
-
-	if sfv := hmr.GetSharedHead("finalizedHead/" + common.UniqueUpstreamKey(e.upstream)); sfv != nil {
-		e.sharedFinalized = sfv
-		sfv.OnHeader(e.onSharedFinalized)
+	if hmCfg.IsEvmLatestEnabled() {
+		if shv := hmr.GetSharedHead("latestHead/" + common.UniqueUpstreamKey(e.upstream)); shv != nil {
+			e.sharedHead = shv
+			shv.OnHeader(e.onSharedHead)
+		}
+	}
+	if hmCfg.IsEvmFinalizedEnabled() {
+		if sfv := hmr.GetSharedHead("finalizedHead/" + common.UniqueUpstreamKey(e.upstream)); sfv != nil {
+			e.sharedFinalized = sfv
+			sfv.OnHeader(e.onSharedFinalized)
+		}
 	}
 }
 
@@ -336,6 +337,9 @@ func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("finalized_received")
+	if e.headMeshCfg.IsObserveOnly() {
+		return
+	}
 
 	if e.finalizedBlockShared != nil {
 		e.bg.Go(func() {

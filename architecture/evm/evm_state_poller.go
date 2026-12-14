@@ -200,7 +200,8 @@ type EvmStatePoller struct {
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
 
 	// Finalized head mesh state (guarded by headMeshMu).
-	sharedFinAt           time.Time
+	sharedFinAt              time.Time
+	lastLocalFinalizedPollMs atomic.Int64
 	sharedFinLeaderBy     string
 	sharedFinLeaderAt     time.Time
 	sharedFinLeaderRun    int
@@ -2246,6 +2247,21 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	debounce := e.finalizedDebounce()
 	if e.tryFinalizedMeshSkip(ctx, debounce) {
 		return e.finalizedBlockShared.GetValue(), nil
+	}
+	if e.headMeshCfg.IsObserveOnly() {
+		// In observeOnly shadow mode, debounce strictly against this instance's
+		// own finalized poll timestamp so peer counter updates over sharedState
+		// cannot suppress the local upstream finalized RPC.
+		lastMs := e.lastLocalFinalizedPollMs.Load()
+		if lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
+			return e.finalizedBlockShared.GetValue(), nil
+		}
+		e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
+		val, err := e.fetchFinalized(ctx)
+		if err == nil && val > 0 {
+			e.finalizedBlockShared.TryUpdate(ctx, val, time.Now())
+		}
+		return e.finalizedBlockShared.GetValue(), err
 	}
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
 }

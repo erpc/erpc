@@ -357,6 +357,10 @@ type HeadMeshConfig struct {
 	// ObserveOnly enables shadow sampling: pods receive, validate, and count
 	// peer updates (shadow_follower_skip) without skipping local upstream polls.
 	ObserveOnly *bool `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
+	// Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+	EvmLatest    *bool `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
+	EvmFinalized *bool `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
+	SvmSlots     *bool `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
 }
 
 func (h *HeadMeshConfig) IsEnabled() bool {
@@ -369,6 +373,18 @@ func (h *HeadMeshConfig) IsFollowerOnly() bool {
 
 func (h *HeadMeshConfig) IsObserveOnly() bool {
 	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
+}
+
+func (h *HeadMeshConfig) IsEvmLatestEnabled() bool {
+	return h.IsEnabled() && (h.EvmLatest == nil || *h.EvmLatest)
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedEnabled() bool {
+	return h.IsEnabled() && (h.EvmFinalized == nil || *h.EvmFinalized)
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsEnabled() bool {
+	return h.IsEnabled() && (h.SvmSlots == nil || *h.SvmSlots)
 }
 
 // CachingStrategy controls write-side admission when combined with a response
