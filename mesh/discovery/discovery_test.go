@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,6 +47,39 @@ func TestStaticDiscoverer(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected updated snapshot")
 	}
+
+	// Concurrent Update + Subscribe must never deadlock on the 1-slot initial snapshot channel.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if i%2 == 0 {
+					d.Update([]Peer{{ID: "pod-a", Addr: "10.0.0.1:4090"}})
+				} else {
+					d.Update([]Peer{{ID: "pod-b", Addr: "10.0.0.2:4090"}})
+				}
+			}
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		subCh, unsubFn := d.Subscribe()
+		select {
+		case <-subCh:
+		case <-time.After(time.Second):
+			close(stop)
+			wg.Wait()
+			t.Fatal("Subscribe did not seed snapshot")
+		}
+		unsubFn()
+	}
+	close(stop)
+	wg.Wait()
 }
 
 type fakeDNSResolver struct {

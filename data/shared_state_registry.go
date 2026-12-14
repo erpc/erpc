@@ -35,6 +35,15 @@ import (
 // unaffected.
 const CounterValueSchemaVersion = "v2"
 
+// CounterOwnerPersister is optionally implemented by connectors with a single
+// elected KV owner per counter key (e.g. direct P2P mesh). When a remote
+// broadcast is accepted by counter.processNewState on that owner, the owner
+// persists the accepted state into KV so late-joining replicas bootstrap the
+// exact counter state without extra broadcasts or bypassing rollback guards.
+type CounterOwnerPersister interface {
+	IsCounterOwner(key string) bool
+}
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
 	GetLockTtl() time.Duration
@@ -277,7 +286,11 @@ func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
 					Int64("updatedAt", newValue.UpdatedAt).
 					Str("updatedBy", newValue.UpdatedBy).
 					Msg("received new value from shared state sync")
-				counter.processNewState(UpdateSourceRemoteSync, newValue)
+				if counter.processNewState(UpdateSourceRemoteSync, newValue) {
+					if owner, ok := r.connector.(CounterOwnerPersister); ok && owner.IsCounterOwner(counter.key) {
+						_, _ = counter.storeRemoteState(counter.localState())
+					}
+				}
 			}
 		}
 	}()

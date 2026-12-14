@@ -10,6 +10,7 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh/discovery"
 	"github.com/erpc/erpc/mesh/transport"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,4 +145,24 @@ func TestRedisTransport_TopicStoreAndLease(t *testing.T) {
 	gotTTL := backend.lastTTL[t1.kvPartition(transport.ScopeRegion, "shared/kv")+":cordon/op|value"]
 	backend.mu.Unlock()
 	require.Nil(t, gotTTL, "Put with ttl==0 must pass nil TTL to backend so operator cordons never expire")
+
+	// Small (< 512 bytes) already-zstd-compressed value and raw bytes sharing the zstd magic
+	// prefix must round-trip verbatim without accidental double-decompression or miss.
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer enc.Close()
+	smallZstd := enc.EncodeAll([]byte("hello-small-zstd-payload"), nil)
+	require.Less(t, len(smallZstd), 512)
+	require.NoError(t, t1.Put(ctx, transport.ScopeRegion, "blobs", "small-zstd", smallZstd, time.Minute))
+	gotSmallZstd, _, found, err := t2.Get(ctx, transport.ScopeRegion, "blobs", "small-zstd", nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, smallZstd, gotSmallZstd, "already-compressed payload below 512B must round-trip verbatim")
+
+	fakeMagic := []byte{0x28, 0xb5, 0x2f, 0xfd, 'n', 'o', 't', '-', 'z', 's', 't', 'd'}
+	require.NoError(t, t1.Put(ctx, transport.ScopeRegion, "blobs", "fake-magic", fakeMagic, time.Minute))
+	gotFakeMagic, _, found, err := t2.Get(ctx, transport.ScopeRegion, "blobs", "fake-magic", nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, fakeMagic, gotFakeMagic, "raw payload starting with zstd magic bytes must round-trip verbatim")
 }

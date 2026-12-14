@@ -105,7 +105,7 @@ func NewFromConfig(ctx context.Context, logger *zerolog.Logger, cfg *common.Mesh
 		if cerr != nil {
 			return nil, fmt.Errorf("mesh redis connector: %w", cerr)
 		}
-		backend, ok := conn.(redistransport.Backend)
+		backend, ok := resolveRedisBackend(conn)
 		if !ok {
 			return nil, fmt.Errorf("mesh redis transport requires a redis connector")
 		}
@@ -218,4 +218,60 @@ func resolveInstanceID(configured string) string {
 		}
 	}
 	return "erpc-node"
+}
+
+type connectorUnwrapper interface {
+	Unwrap() data.Connector
+}
+
+// redisMeshBackend preserves a FailsafeConnector wrapper for Get/Set policies
+// while delegating Redis-only pub/sub and lease operations to the underlying
+// Redis backend.
+type redisMeshBackend struct {
+	kv  data.Connector
+	raw redistransport.Backend
+}
+
+func (b *redisMeshBackend) Get(ctx context.Context, index, partitionKey, rangeKey string, metadata interface{}) ([]byte, error) {
+	return b.kv.Get(ctx, index, partitionKey, rangeKey, metadata)
+}
+
+func (b *redisMeshBackend) Set(ctx context.Context, partitionKey, rangeKey string, value []byte, ttl *time.Duration) error {
+	return b.kv.Set(ctx, partitionKey, rangeKey, value, ttl)
+}
+
+func (b *redisMeshBackend) PublishRaw(ctx context.Context, channel string, payload []byte) error {
+	return b.raw.PublishRaw(ctx, channel, payload)
+}
+
+func (b *redisMeshBackend) SubscribeRaw(ctx context.Context, channel string) (<-chan []byte, func(), error) {
+	return b.raw.SubscribeRaw(ctx, channel)
+}
+
+func (b *redisMeshBackend) TryAcquireHeadLease(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	return b.raw.TryAcquireHeadLease(ctx, key, owner, ttl)
+}
+
+func resolveRedisBackend(conn data.Connector) (redistransport.Backend, bool) {
+	if conn == nil {
+		return nil, false
+	}
+	if b, ok := conn.(redistransport.Backend); ok {
+		return b, true
+	}
+	cur := conn
+	for {
+		u, ok := cur.(connectorUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		inner := u.Unwrap()
+		if inner == nil || inner == cur {
+			return nil, false
+		}
+		if b, ok := inner.(redistransport.Backend); ok {
+			return &redisMeshBackend{kv: conn, raw: b}, true
+		}
+		cur = inner
+	}
 }
