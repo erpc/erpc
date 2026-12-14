@@ -536,7 +536,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	resp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1"]}`,
 		`"0x64"`, "")
-	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, resp.Request(), method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 
 	shadowCmpAwait(t, "shadowcmp-skip-control", method, beforeControl, shadowCmpOutcome{identical: 1})
 	assert.Equal(t, 1, controlHits.count(), "control shadow is sent the request once")
@@ -553,15 +553,31 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	beforeBroadcast := shadowCmpOutcomes("shadowcmp-skip-txbroadcast", send)
 	beforeControlSend := shadowCmpOutcomes("shadowcmp-skip-control", send)
 
+	// An explicit UseUpstream selector excluding the broadcast shadow must make zero shadow sends.
+	pinnedResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	pinnedResp.Request().SetDirectives(&common.RequestDirectives{UseUpstream: "primary-only"})
+	assert.Empty(t, f.prj.shadowTargets(f.network, pinnedResp.Request(), send, f.network.ShadowUpstreams()), "pinned send excluding broadcast shadow picks no shadow targets")
+	assert.Equal(t, 0, broadcastHits.count(), "pinned send must not dispatch to excluded broadcast shadow")
+
+	// Unpinned send reaches the broadcast shadow once and skips non-broadcast shadows.
 	sendResp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
 		txHash, "")
-	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, send, f.network.ShadowUpstreams()), sendResp.Request(), sendResp, nil, common.DataFinalityStateUnknown)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, sendResp.Request(), send, f.network.ShadowUpstreams()), sendResp.Request(), sendResp, nil, common.DataFinalityStateUnknown)
 
 	shadowCmpAwait(t, "shadowcmp-skip-txbroadcast", send, beforeBroadcast, shadowCmpOutcome{identical: 1})
 	assert.Equal(t, 1, broadcastHits.count(), "the broadcast shadow is sent the transaction once")
 	assert.Equal(t, 0, controlSendHits.count(), "a shadow without txBroadcasts is never sent a transaction")
 	assert.Equal(t, beforeControlSend, shadowCmpOutcomes("shadowcmp-skip-control", send), "the control shadow records no broadcast outcome")
+
+	// An explicit UseUpstream selector matching the broadcast shadow still dispatches.
+	matchingResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	matchingResp.Request().SetDirectives(&common.RequestDirectives{UseUpstream: "shadowcmp-skip-txbroadcast"})
+	assert.Len(t, f.prj.shadowTargets(f.network, matchingResp.Request(), send, f.network.ShadowUpstreams()), 1, "pinned send matching broadcast shadow keeps that target")
 }
 
 // shadowCmpWriter is a result writer whose Size fails or panics.

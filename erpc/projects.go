@@ -439,7 +439,7 @@ func (p *PreparedProject) dispatchShadow(
 	err error,
 	finality common.DataFinalityState,
 ) {
-	shadows := p.shadowTargets(network, method, network.ShadowUpstreams())
+	shadows := p.shadowTargets(network, nq, method, network.ShadowUpstreams())
 	if len(shadows) == 0 {
 		return
 	}

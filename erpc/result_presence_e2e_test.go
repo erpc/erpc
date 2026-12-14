@@ -3431,7 +3431,7 @@ func TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError(t *testin
 		{"eth_getFilterChanges", `{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["0x1"]}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			assert.Empty(t, prj.shadowTargets(nw, tc.method, nw.ShadowUpstreams()),
+			assert.Empty(t, prj.shadowTargets(nw, nil, tc.method, nw.ShadowUpstreams()),
 				"%s is stateful and must never be targeted for shadow mirroring", tc.method)
 
 			req := common.NewNormalizedRequest([]byte(tc.body))
