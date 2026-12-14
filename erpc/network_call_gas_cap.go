@@ -12,10 +12,10 @@ import (
 
 // lowerCallGas lowers the gas an eth_call names to the network's cap
 // (callGasCap), as a node lowers it to its own cap. It runs before the
-// multiplexer and the cache, so both key the lowered call. eth_simulateV1 is
-// forwarded verbatim: rewriting calls[].gas can turn a block-invalid call
-// (-38015) into a valid one, and rewriting blockOverrides.gasLimit alters the
-// simulated header and GASLIMIT opcode.
+// multiplexer and the cache, so both key the lowered call. eth_simulateV1 gas
+// fields (calls[].gas and blockOverrides.gasLimit) are left intact so neither
+// simulated block headers nor block-gas validation (-38015) are altered;
+// ordinary block-selector normalization still applies.
 func (n *Network) lowerCallGas(ctx context.Context, req *common.NormalizedRequest) {
 	if method, _ := req.Method(); method != "eth_call" {
 		return
@@ -104,9 +104,10 @@ func upstreamCallGasCap(u common.Upstream) (gasCap uint64, measuring bool) {
 // upstreams by their call gas cap (upstreamCallGasCap): a node lowers a larger
 // gas to its cap (returning an out-of-gas answer that is not retried) or
 // rejects with -38026. For eth_call, only a network cap above an upstream's
-// leaves the upstream short of a call's gas (callGasCap); eth_simulateV1 is
-// forwarded verbatim, so its routing hint is not bounded by callGasCap. 0, for
-// any other request, orders nothing.
+// leaves the upstream short of a call's gas (callGasCap). For eth_simulateV1,
+// gas fields are not lowered (so the hint is not bounded by callGasCap) and
+// omitted allowances are unknown (yielding 0), so ordering is best-effort. 0,
+// for any other request, orders nothing.
 type gasFit uint64
 
 func callGasFit(ctx context.Context, req *common.NormalizedRequest) gasFit {

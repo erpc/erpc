@@ -270,13 +270,16 @@ func TestNetwork_SimulateV1_EmptyInputIsNotRetried(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load(), "one attempt, then the call fails")
 }
 
-// eth_simulateV1 uses the same per-upstream gas caps as eth_call for routing
-// and hedge waiting (using the larger of aggregate explicit calls[].gas and
-// blockOverrides.gasLimit as a routing hint) while forwarding all simulation
-// parameters verbatim so neither simulated block headers nor block-gas
-// validation (-38015) are altered. A node's -38026 ClientLimitExceededError
-// fails over once per upstream (even when its message contains generic "limit
-// exceeded" wording) and preserves -38026 when every upstream refuses.
+// eth_simulateV1 uses the same per-upstream gas caps as eth_call for
+// best-effort routing and hedge waiting (using the larger of aggregate
+// explicit calls[].gas and blockOverrides.gasLimit as a routing hint, with
+// omitted call gas treated as unknown) while leaving calls[].gas and
+// blockOverrides.gasLimit unlowered so neither simulated block headers nor
+// block-gas validation (-38015) are altered. Missing-block recovery orders by
+// the hint without excluding a lower-cap block holder. A node's -38026
+// ClientLimitExceededError fails over once per upstream (even when its message
+// contains generic "limit exceeded" wording) and preserves -38026 when every
+// upstream refuses.
 func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 	t.Run("RoutesByCapPreservesParamsVerbatimAndHandlesMultiCallBatch", func(t *testing.T) {
 		util.ResetGock()
@@ -552,5 +555,78 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 				assert.Equal(t, int32(1), rpc2Calls.Load(), "rpc2 asked once")
 			})
 		}
+	})
+
+	t.Run("NearHeadMissFallsBackToLowerCapBlockHolder", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var highCalls, lowCalls atomic.Int32
+		for id, body := range map[string]string{
+			"sim1": `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`,
+			"sim2": `{"jsonrpc":"2.0","id":1,"result":[{"hash":"0xsim2"}]}`,
+		} {
+			id, body := id, body
+			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+				req.Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						reqBody := util.SafeReadBody(r)
+						if r.URL.Host != id+".localhost" || !strings.Contains(reqBody, `"eth_simulateV1"`) || !strings.Contains(reqBody, `"0x65"`) {
+							return false
+						}
+						if id == "sim1" {
+							highCalls.Add(1)
+						} else {
+							lowCalls.Add(1)
+						}
+						return true
+					}).
+					Reply(200).
+					Map(func(res *http.Response) *http.Response {
+						res.Header.Set("Content-Type", "application/json")
+						res.Body = io.NopCloser(strings.NewReader(body))
+						res.ContentLength = int64(len(body))
+						return res
+					})
+			})
+		}
+
+		// sim1 (600M cap) lacks near-head block 0x65; sim2 (50M cap) holds it.
+		// sim3/sim4 ignore eth_simulateV1 and vote 0x65 with sim2 so 0x65 is
+		// pinned (Held) while sim1 has not imported it yet. The 100M header
+		// override routes to sim1 first; when sim1 misses 0x65, bandNext must
+		// not exclude sim2 so the 30M call succeeds on the 50M holder.
+		net, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+			{id: "sim1", chainID: 123, latestBlock: 100},
+			{id: "sim2", chainID: 123, latestBlock: 100},
+			{id: "sim3", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_simulateV1"}},
+			{id: "sim4", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_simulateV1"}},
+		})
+		ups[0].Config().Evm.CallGasCap = 600_000_000
+		ups[1].Config().Evm.CallGasCap = 50_000_000
+		for _, u := range ups {
+			voteHead(t, net, u, 100)
+		}
+		for _, i := range []int{1, 2, 3} {
+			voteHead(t, net, ups[i], 0x65)
+		}
+
+		// blockOverrides.gasLimit = 100M (0x5f5e100), calls[0].gas = 30M (0x1c9c380), block = 0x65.
+		simReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"blockOverrides":{"gasLimit":"0x5f5e100"},"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1c9c380"}]}]},"0x65"]}`))
+		simReq.SetNetwork(net)
+		require.True(t, net.EvmPinned("", 0x65), "0x65 is pinned on the network")
+
+		resp, err := net.Forward(ctx, simReq)
+		require.NoError(t, err, "near-head miss on 600M upstream must fall back to 50M block holder")
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0xsim2"`)
+		assert.Equal(t, int32(1), highCalls.Load(), "600M upstream is tried first by the 100M hint")
+		assert.Equal(t, int32(1), lowCalls.Load(), "50M holder is not excluded from missing-block recovery")
 	})
 }

@@ -140,9 +140,11 @@ func (e *EvmStatePoller) callGasLeft(ctx context.Context, gas int64) (int64, err
 // CallGas is the gas demand named by an eth_call or eth_simulateV1 request;
 // 0 when the method is another or names none. For eth_call it reads
 // params[0].gas. For eth_simulateV1 it returns the larger of the saturating
-// sum of explicit blockStateCalls[].calls[].gas (a conservative routing hint
-// for simulators that share one gas pool across calls) and the largest
-// blockStateCalls[].blockOverrides.gasLimit.
+// sum of explicit blockStateCalls[].calls[].gas and the largest
+// blockStateCalls[].blockOverrides.gasLimit. Omitted simulation call allowances
+// are unknown (yielding 0 when no explicit gas or header override is present),
+// so for eth_simulateV1 this value is a best-effort routing hint rather than a
+// bound on execution gas or a guarantee against provider clamps.
 func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	method, _ := req.Method()
 	if method != "eth_call" && method != "eth_simulateV1" {
