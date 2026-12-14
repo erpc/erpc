@@ -29,6 +29,9 @@ type SharedHeadState struct {
 	SentAt    int64           `json:"s"` // unix nanoseconds when leader sent the upstream poll
 	RecvAt    int64           `json:"r"` // unix nanoseconds when leader received the response
 	UpdatedBy string          `json:"b,omitempty"`
+	// Leader is set when the publisher held the upstream's lease: only such
+	// heads build a follower's trust in the leader.
+	Leader bool `json:"l,omitempty"`
 }
 
 func parseSharedHeadState(raw []byte) (SharedHeadState, bool) {
@@ -172,12 +175,18 @@ func (v *sharedHeadVariable) processRemote(st SharedHeadState) {
 		v.mu.Unlock()
 		return
 	}
-	if v.hasLatest && st.SentAt <= v.latest.SentAt {
+	// An older head still reaches the callbacks when it is the leader's: a
+	// fallback fetch sent after it may have landed first, and followers
+	// count the leader's heads toward trust.
+	newer := !v.hasLatest || st.SentAt > v.latest.SentAt
+	if !newer && !st.Leader {
 		v.mu.Unlock()
 		return
 	}
-	v.latest = st
-	v.hasLatest = true
+	if newer {
+		v.latest = st
+		v.hasLatest = true
+	}
 	cbs := make([]func(SharedHeadState), len(v.callbacks))
 	copy(cbs, v.callbacks)
 	v.mu.Unlock()
@@ -256,14 +265,14 @@ func (v *sharedHeadVariable) Close() {
 // InMemoryHeadMeshHub simulates a shared regional Redis instance for head
 // pub/sub and atomic leader leases across multiple in-process eRPC replicas.
 type InMemoryHeadMeshHub struct {
-	mu           sync.Mutex
-	leases       map[string]inMemoryHeadLease
-	heads        map[string]SharedHeadState
-	subs         map[string][]*headSubscriberChannel
-	leaseErr     error
-	publishErr   error
-	dropPubSub   bool
-	nowFn        func() time.Time
+	mu         sync.Mutex
+	leases     map[string]inMemoryHeadLease
+	heads      map[string]SharedHeadState
+	subs       map[string][]*headSubscriberChannel
+	leaseErr   error
+	publishErr error
+	dropPubSub bool
+	nowFn      func() time.Time
 }
 
 type inMemoryHeadLease struct {
@@ -321,10 +330,7 @@ type inMemoryHeadMeshConnector struct {
 }
 
 func (c *inMemoryHeadMeshConnector) WatchSharedHead(ctx context.Context, key string) (<-chan SharedHeadState, func(), error) {
-	sc := &headSubscriberChannel{
-		ch:   make(chan SharedHeadState, 1),
-		done: make(chan struct{}),
-	}
+	sc := newHeadSubscriberChannel()
 	c.hub.mu.Lock()
 	c.hub.subs[key] = append(c.hub.subs[key], sc)
 	initial, hasInitial := c.hub.heads[key]
