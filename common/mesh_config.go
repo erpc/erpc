@@ -102,6 +102,7 @@ type MeshPipelinesConfig struct {
 
 type MeshChainTrackerPipelineConfig struct {
 	Enabled          *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ObserveOnly      *bool    `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
 	ServeHeldAnswers *bool    `yaml:"serveHeldAnswers,omitempty" json:"serveHeldAnswers,omitempty"`
 	Scope            string   `yaml:"scope,omitempty" json:"scope,omitempty"` // "region" | "global"
 	ReceiptsTtl      Duration `yaml:"receiptsTtl,omitempty" json:"receiptsTtl,omitempty" tstype:"Duration"`
@@ -111,12 +112,17 @@ func (c *MeshChainTrackerPipelineConfig) IsEnabled() bool {
 	return c == nil || c.Enabled == nil || *c.Enabled
 }
 
+func (c *MeshChainTrackerPipelineConfig) IsObserveOnly() bool {
+	return c != nil && c.ObserveOnly != nil && *c.ObserveOnly
+}
+
 func (c *MeshChainTrackerPipelineConfig) ServesHeldAnswers() bool {
 	return c == nil || c.ServeHeldAnswers == nil || *c.ServeHeldAnswers
 }
 
 type MeshStatePollersPipelineConfig struct {
 	Enabled          *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ObserveOnly      *bool    `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
 	EvmLatest        *bool    `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
 	EvmFinalized     *bool    `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
 	SvmSlots         *bool    `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
@@ -127,6 +133,10 @@ type MeshStatePollersPipelineConfig struct {
 
 func (c *MeshStatePollersPipelineConfig) IsEnabled() bool {
 	return c == nil || c.Enabled == nil || *c.Enabled
+}
+
+func (c *MeshStatePollersPipelineConfig) IsObserveOnly() bool {
+	return c != nil && c.ObserveOnly != nil && *c.ObserveOnly
 }
 
 func (c *MeshStatePollersPipelineConfig) EvmLatestEnabled() bool {
@@ -147,6 +157,7 @@ func (c *MeshStatePollersPipelineConfig) DemandHeartbeatsEnabled() bool {
 
 type MeshHealthHintsPipelineConfig struct {
 	Enabled         *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ObserveOnly     *bool    `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
 	PublishInterval Duration `yaml:"publishInterval,omitempty" json:"publishInterval,omitempty" tstype:"Duration"`
 	CordonTtl       Duration `yaml:"cordonTtl,omitempty" json:"cordonTtl,omitempty" tstype:"Duration"`
 	RangeLimitTtl   Duration `yaml:"rangeLimitTtl,omitempty" json:"rangeLimitTtl,omitempty" tstype:"Duration"`
@@ -155,6 +166,10 @@ type MeshHealthHintsPipelineConfig struct {
 
 func (c *MeshHealthHintsPipelineConfig) IsEnabled() bool {
 	return c == nil || c.Enabled == nil || *c.Enabled
+}
+
+func (c *MeshHealthHintsPipelineConfig) IsObserveOnly() bool {
+	return c != nil && c.ObserveOnly != nil && *c.ObserveOnly
 }
 
 func (m *MeshConfig) SetDefaults(clusterKey string) error {
@@ -187,7 +202,7 @@ func (m *MeshConfig) SetDefaults(clusterKey string) error {
 			d.PushTimeout = Duration(200 * time.Millisecond)
 		}
 		if d.MaxPushBytes <= 0 {
-			d.MaxPushBytes = 4096
+			d.MaxPushBytes = 65536
 		}
 		if d.MaxStoreBytes <= 0 {
 			d.MaxStoreBytes = 16 << 20

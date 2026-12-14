@@ -74,6 +74,7 @@ func NewERPC(
 		if cfg.Mesh.Pipelines != nil && cfg.Mesh.Pipelines.StatePollers != nil {
 			ssCfg.HeadMesh.LeaseTtl = cfg.Mesh.Pipelines.StatePollers.LeaseTtl
 			ssCfg.HeadMesh.FallbackAfter = cfg.Mesh.Pipelines.StatePollers.FallbackAfter
+			ssCfg.HeadMesh.ObserveOnly = cfg.Mesh.Pipelines.StatePollers.ObserveOnly
 		}
 		sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
 	}

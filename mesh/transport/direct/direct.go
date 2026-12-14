@@ -32,7 +32,7 @@ const (
 	defaultRequestTimeout     = 5 * time.Millisecond
 	defaultCrossRegionTimeout = 25 * time.Millisecond
 	defaultPushTimeout        = 200 * time.Millisecond
-	defaultMaxPushBytes       = 4096
+	defaultMaxPushBytes       = 65536
 	defaultMaxStoreBytes      = 16 << 20 // 16 MiB
 	defaultDirectFanoutLimit  = 20
 	defaultGossipFanout       = 6
@@ -682,12 +682,21 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 				continue
 			}
 			pctx, cancel := context.WithTimeout(ctx, d.opts.PushTimeout)
-			req, err := http.NewRequestWithContext(pctx, http.MethodPost, targetURL, bytes.NewReader(wire))
+			body := wire
+			compressed := false
+			if len(wire) >= zstdCompressThreshold {
+				body = d.zenc.EncodeAll(wire, nil)
+				compressed = true
+			}
+			req, err := http.NewRequestWithContext(pctx, http.MethodPost, targetURL, bytes.NewReader(body))
 			if err != nil {
 				cancel()
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
+			if compressed {
+				req.Header.Set("Content-Encoding", "zstd")
+			}
 			if d.opts.AuthToken != "" {
 				req.Header.Set("Authorization", "Bearer "+d.opts.AuthToken)
 			}
@@ -748,6 +757,14 @@ func (d *DirectTransport) handlePush(w http.ResponseWriter, r *http.Request) {
 	if int64(len(body)) > maxEnvelope {
 		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "zstd") {
+		decoded, derr := d.zdec.DecodeAll(body, nil)
+		if derr != nil || int64(len(decoded)) > maxEnvelope {
+			http.Error(w, "invalid zstd push body", http.StatusBadRequest)
+			return
+		}
+		body = decoded
 	}
 	var msg transport.Message
 	if err := json.Unmarshal(body, &msg); err != nil {

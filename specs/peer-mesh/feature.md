@@ -208,7 +208,7 @@ mesh:
       requestTimeout: "5ms"          # Hard regional Store.Get budget
       crossRegionTimeout: "25ms"     # Hard cross-region Store.Get budget (global scope only)
       pushTimeout: "200ms"           # Async push timeout
-      maxPushBytes: 4096             # Max uncompressed bytes per Topic message
+      maxPushBytes: 65536            # Max uncompressed bytes per Topic message (zstd >= 512B)
       maxStoreBytes: 16777216        # Max payload bytes per Store value (16 MiB)
       directFanoutLimit: 20          # <= 20 direct fan-out; > 20 gossip fanout-k
       gossipFanout: 6
@@ -223,11 +223,13 @@ mesh:
   pipelines:
     chainTracker:
       enabled: true                  # Default true when mesh is enabled
+      observeOnly: false             # Shadow mode: sample shadow_* metrics without serving from tracker
       serveHeldAnswers: true         # Answer tip receipts/logs from local/peer tracker memory
       scope: "region"                # "region" | "global" (global allows cross-region immutable blockHash pulls)
       receiptsTtl: "2m"
     statePollers:
       enabled: true                  # Default true when mesh is enabled
+      observeOnly: false             # Shadow mode: sample shadow_follower_skip metrics without skipping local polls
       evmLatest: true
       evmFinalized: true
       svmSlots: true
@@ -236,6 +238,7 @@ mesh:
       fallbackAfter: "2s"
     healthHints:
       enabled: true                  # Default true when mesh is enabled
+      observeOnly: false             # Shadow mode: evaluate peer hints and emit shadow_would_apply without cordoning
       publishInterval: "1s"
       cordonTtl: "30s"
       rangeLimitTtl: "5m"

@@ -354,6 +354,9 @@ type HeadMeshConfig struct {
 	// pods only consume peer-published headers, falling back to local polling when
 	// no fresh shared header arrives within FallbackAfter.
 	FollowerOnly *bool `yaml:"followerOnly,omitempty" json:"followerOnly,omitempty"`
+	// ObserveOnly enables shadow sampling: pods receive, validate, and count
+	// peer updates (shadow_follower_skip) without skipping local upstream polls.
+	ObserveOnly *bool `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
 }
 
 func (h *HeadMeshConfig) IsEnabled() bool {
@@ -362,6 +365,10 @@ func (h *HeadMeshConfig) IsEnabled() bool {
 
 func (h *HeadMeshConfig) IsFollowerOnly() bool {
 	return h != nil && h.FollowerOnly != nil && *h.FollowerOnly
+}
+
+func (h *HeadMeshConfig) IsObserveOnly() bool {
+	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
 }
 
 // CachingStrategy controls write-side admission when combined with a response

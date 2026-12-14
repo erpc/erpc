@@ -41,12 +41,45 @@ transport:
 		require.Equal(t, 25*time.Millisecond, cfg.Transport.Direct.CrossRegionTimeout.Duration())
 		require.Equal(t, 20, cfg.Transport.Direct.DirectFanoutLimit)
 		require.Equal(t, 6, cfg.Transport.Direct.GossipFanout)
+		require.Equal(t, 65536, cfg.Transport.Direct.MaxPushBytes)
 		require.True(t, cfg.Pipelines.ChainTracker.IsEnabled())
+		require.False(t, cfg.Pipelines.ChainTracker.IsObserveOnly())
 		require.True(t, cfg.Pipelines.ChainTracker.ServesHeldAnswers())
 		require.True(t, cfg.Pipelines.StatePollers.EvmFinalizedEnabled())
+		require.False(t, cfg.Pipelines.StatePollers.IsObserveOnly())
 		require.True(t, cfg.Pipelines.StatePollers.SvmSlotsEnabled())
 		require.True(t, cfg.Pipelines.HealthHints.IsEnabled())
+		require.False(t, cfg.Pipelines.HealthHints.IsObserveOnly())
 		require.Equal(t, 2, cfg.Pipelines.HealthHints.MinPeerQuorum)
+	})
+
+	t.Run("pipeline observeOnly shadow mode parses cleanly", func(t *testing.T) {
+		raw := `
+enabled: true
+discovery:
+  driver: static
+  static:
+    peers:
+      - addr: "127.0.0.1:4091"
+pipelines:
+  chainTracker:
+    observeOnly: true
+  statePollers:
+    observeOnly: true
+  healthHints:
+    observeOnly: true
+`
+		var cfg MeshConfig
+		require.NoError(t, yaml.Unmarshal([]byte(raw), &cfg))
+		require.NoError(t, cfg.SetDefaults("shadow-cluster"))
+		require.NoError(t, cfg.Validate())
+		require.True(t, cfg.Pipelines.ChainTracker.IsObserveOnly())
+		require.True(t, cfg.Pipelines.StatePollers.IsObserveOnly())
+		require.True(t, cfg.Pipelines.HealthHints.IsObserveOnly())
+
+		hm := &HeadMeshConfig{ObserveOnly: cfg.Pipelines.StatePollers.ObserveOnly}
+		require.True(t, hm.IsObserveOnly())
+		require.False(t, (*HeadMeshConfig)(nil).IsObserveOnly())
 	})
 
 	t.Run("kubernetes discovery validates service or labelSelector", func(t *testing.T) {

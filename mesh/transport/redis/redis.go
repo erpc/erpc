@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultKeyPrefix     = "erpc:mesh:v1"
-	defaultMaxPushBytes  = 4096
+	defaultMaxPushBytes  = 65536
 	defaultMaxStoreBytes = 16 << 20
 	zstdMagic0           = 0x28
 	zstdMagic1           = 0xb5

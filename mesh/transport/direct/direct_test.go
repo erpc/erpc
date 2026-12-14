@@ -93,6 +93,21 @@ func TestDirectTransport_PubSubStoreZstdAndZeroRTTLease(t *testing.T) {
 	require.Equal(t, `{"n":100}`, got["pod-2"])
 	mu.Unlock()
 
+	// 1b. Large topic push (> 512B, e.g. 12KiB block header) round-trips over zstd.
+	largeHeader := bytes.Repeat([]byte(`"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",`), 180)
+	require.NoError(t, nodes[0].Publish(context.Background(), transport.ScopeRegion, "poller/evm/latest", "eth:1", largeHeader))
+	for i := 0; i < 2; i++ {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for zstd-compressed topic push")
+		}
+	}
+	mu.Lock()
+	require.Equal(t, string(largeHeader), got["pod-1"])
+	require.Equal(t, string(largeHeader), got["pod-2"])
+	mu.Unlock()
+
 	// 2. Store.Get with zstd compression (> 512B payload) routed to owning peer.
 	bigPayload := bytes.Repeat([]byte(`{"transactionHash":"0xdeadbeef","logs":[]},`), 100)
 	var servedBy atomic.Int32
