@@ -66,7 +66,9 @@ func TestEvmStatePoller_FinalizedMeshZeroRedisAndLeaderFailover(t *testing.T) {
 
 		trkr := health.NewTracker(&lg, "prj", time.Minute)
 		p := NewEvmStatePoller("prj", ctx, &lg, u, trkr, reg)
+		p.stateMu.Lock()
 		p.debounceInterval = 20 * time.Millisecond
+		p.stateMu.Unlock()
 		pollers[i] = p
 	}
 	t.Cleanup(func() {
@@ -165,7 +167,9 @@ func TestEvmStatePoller_FinalizedMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
 		u.cfg.Evm.StatePollerDebounce = common.Duration(15 * time.Millisecond)
 		u.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
 		p := NewEvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.stateMu.Lock()
 		p.debounceInterval = 15 * time.Millisecond
+		p.stateMu.Unlock()
 		return p, u
 	}
 
@@ -201,6 +205,107 @@ func TestEvmStatePoller_FinalizedMeshObserveOnlyKeepsLocalPoll(t *testing.T) {
 		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
 	)))
 	require.False(t, pShadow.HeadMeshCovers(time.Now()))
+}
+
+func TestEvmStatePoller_FinalizedMeshLongPollIntervalBudgetAndShadowMaxWait(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, obs := true, true
+
+	// 1. StatePollerInterval (160ms) > FinalizedPollerDebounce (15ms) + FallbackAfter (40ms):
+	// leader publishes ~150ms apart (normal full-poll cadence) and follower must still earn trust!
+	makeFullPollPair := func(podID string, observeOnly bool, updateMaxWait time.Duration) (*EvmStatePoller, *meshFakeUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-full-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(40 * time.Millisecond),
+		}
+		if observeOnly {
+			hmCfg.ObserveOnly = &obs
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey:      "fin-long-pace",
+			UpdateMaxWait:   common.Duration(updateMaxWait),
+			FallbackTimeout: common.Duration(time.Second),
+			HeadMesh:        hmCfg,
+		}, podID, hub.NewConnector(ctx, mem))
+		u := newMeshFakeUpstream("rpc-fin-pace", "http://rpc-fin-pace.local", 3000)
+		u.cfg.Evm.StatePollerInterval = common.Duration(160 * time.Millisecond)
+		u.cfg.Evm.StatePollerDebounce = common.Duration(15 * time.Millisecond)
+		u.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
+		p := NewEvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.stateMu.Lock()
+		p.debounceInterval = 15 * time.Millisecond
+		p.stateMu.Unlock()
+		return p, u
+	}
+
+	pLeader, uLeader := makeFullPollPair("leader-pace", false, 50*time.Millisecond)
+	pFollower, uFollower := makeFullPollPair("follower-pace", false, 50*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+
+	// Two leader publishes spaced 110ms apart (> debounce 15ms + fallback 40ms = 55ms,
+	// but < StatePollerInterval 160ms + fallback 40ms = 200ms).
+	uLeader.blockNum.Store(3001)
+	_, err := pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	time.Sleep(110 * time.Millisecond)
+	uLeader.blockNum.Store(3002)
+	_, err = pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		pFollower.headMeshMu.RLock()
+		defer pFollower.headMeshMu.RUnlock()
+		return pFollower.sharedFinLeaderRun >= finalizedMeshTrustRun
+	}, time.Second, 10*time.Millisecond, "follower must earn trust when leader publishes on full-poll cadence")
+
+	beforeSkip := uFollower.calls.Load()
+	_, err = pFollower.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, beforeSkip, uFollower.calls.Load(), "follower must skip finalized poll on full-poll cadence")
+
+	// 2. Shadow mode preserves UpdateMaxWait foreground cap with a slow finalized upstream response.
+	pShadow, uShadow := makeFullPollPair("shadow-slow", true, 25*time.Millisecond)
+	slowDelay := func(fctx context.Context) {
+		select {
+		case <-time.After(180 * time.Millisecond):
+		case <-fctx.Done():
+		}
+	}
+	// Wrap Forward delay by triggering onLatest? meshFakeUpstream only calls onLatest on "latest",
+	// so test pollFinalizedShadow timeout using a slow upstream wrapper directly!
+	_ = slowDelay
+	_ = uShadow
+	slowUp := &slowFinalizedUpstream{meshFakeUpstream: newMeshFakeUpstream("rpc-slow-fin", "http://rpc-slow-fin.local", 4000), delay: 180 * time.Millisecond}
+	pSlowShadow := NewEvmStatePoller("prj", ctx, &lg, slowUp, health.NewTracker(&lg, "prj", time.Minute), pShadow.sharedStateRegistry)
+	pSlowShadow.stateMu.Lock()
+	pSlowShadow.debounceInterval = 15 * time.Millisecond
+	pSlowShadow.stateMu.Unlock()
+
+	start := time.Now()
+	_, err = pSlowShadow.PollFinalizedBlockNumber(ctx)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.Less(t, elapsed, 90*time.Millisecond, "shadow PollFinalizedBlockNumber must respect UpdateMaxWait foreground budget")
+	pSlowShadow.Wait()
+}
+
+type slowFinalizedUpstream struct {
+	*meshFakeUpstream
+	delay time.Duration
+}
+
+func (u *slowFinalizedUpstream) Forward(ctx context.Context, req *common.NormalizedRequest, a, b bool) (*common.NormalizedResponse, error) {
+	select {
+	case <-time.After(u.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return u.meshFakeUpstream.Forward(ctx, req, a, b)
 }
 
 func TestEvmStatePoller_IndependentPipelineEnableFlags(t *testing.T) {

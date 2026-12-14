@@ -196,10 +196,9 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 	require.Greater(t, ups[followerIdx].finCnt.Load(), beforeFin, "follower must poll finalized locally when leader stops providing finalized")
 	ups[leaderIdx].failFinalized.Store(false)
 
-	// Local liveness isolation: even while leader keeps publishing healthy slots, if the follower's
-	// own local upstream path fails, peer slot skips must NOT reset consecutiveDeadPolls or mask
-	// the outage. First prove a single failed local shred probe during a mesh-skipped tick increments
-	// consecutiveDeadPolls (never cleared by meshSkip), then prove a sustained local outage trips healthy=false.
+	// Local liveness isolation: even while leader keeps publishing fresh healthy slots BEFORE
+	// EACH failing tick on the follower, peer observations must NOT stamp local traffic timestamps
+	// or reset consecutiveDeadPolls when the follower's local upstream path fails!
 	for round := int64(1); round <= 2; round++ {
 		ups[leaderIdx].slot.Store(500040 + round)
 		time.Sleep(25 * time.Millisecond)
@@ -208,9 +207,14 @@ func TestSvmStatePoller_SlotMeshZeroRedisAndLeaderFailover(t *testing.T) {
 	time.Sleep(25 * time.Millisecond)
 	ups[followerIdx].failAll.Store(true)
 	for k := 0; k < deadPollsBeforeUnhealthy; k++ {
+		// Leader keeps publishing a brand-new slot right before every failing follower tick.
+		ups[leaderIdx].slot.Store(500050 + int64(k))
 		time.Sleep(25 * time.Millisecond)
+		require.NoError(t, pollers[leaderIdx].Poll(ctx))
+		time.Sleep(20 * time.Millisecond)
+
 		require.NoError(t, pollers[followerIdx].Poll(ctx))
-		require.Equal(t, k+1, pollers[followerIdx].consecutiveDeadPolls, "mesh slot skip must not reset consecutiveDeadPolls on local probe failure")
+		require.Equal(t, k+1, pollers[followerIdx].consecutiveDeadPolls, "fresh peer slot messages must not reset consecutiveDeadPolls on local probe failure")
 	}
 	require.False(t, pollers[followerIdx].healthy.Load(), "mesh slot skip must not mask local upstream failure")
 	ups[followerIdx].failAll.Store(false)

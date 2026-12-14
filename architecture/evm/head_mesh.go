@@ -129,6 +129,9 @@ func (e *EvmStatePoller) emitHeadMeshEvent(event string) {
 }
 
 func (e *EvmStatePoller) latestSharedHeader() common.EvmHeader {
+	if e.headMeshCfg.IsObserveOnly() {
+		return nil
+	}
 	e.headMeshMu.RLock()
 	sh := e.sharedHeadHeader
 	e.headMeshMu.RUnlock()
@@ -174,7 +177,9 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		e.headMeshMu.Unlock()
 		return
 	}
-	e.sharedHeadHeader = sh
+	if !e.headMeshCfg.IsObserveOnly() {
+		e.sharedHeadHeader = sh
+	}
 	e.sharedHeadAt = sentAt
 	e.sharedHeadRecvAt = recvAt
 	e.headMeshMu.Unlock()
@@ -302,6 +307,23 @@ func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duratio
 // holder must publish before followers skip their own finalized polls.
 const finalizedMeshTrustRun = 2
 
+// finalizedMeshBudget computes how far apart a healthy finalized leader's
+// publications may land: at least one full-poll interval (and debounce rounded
+// up to full-poll ticks when debounce exceeds pollInt) plus FallbackAfter.
+func (e *EvmStatePoller) finalizedMeshBudget(debounce time.Duration) time.Duration {
+	pollInt := e.pollCadence()
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
+		pollInt = max(pollInt, cfg.Evm.StatePollerInterval.Duration())
+	}
+	pace := max(debounce, pollInt)
+	if pollInt > 0 && debounce > pollInt {
+		if rem := debounce % pollInt; rem > 0 {
+			pace = debounce + (pollInt - rem)
+		}
+	}
+	return pace + e.headMeshFallbackAfter()
+}
+
 func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
 	if e.appCtx.Err() != nil || e.ChainIdCordoned() {
 		return
@@ -319,7 +341,7 @@ func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
 		return
 	}
 
-	budget := e.finalizedDebounce() + e.headMeshFallbackAfter()
+	budget := e.finalizedMeshBudget(e.finalizedDebounce())
 	e.headMeshMu.Lock()
 	if st.Leader && sentAt.After(e.sharedFinLeaderAt) {
 		if st.UpdatedBy != "" && st.UpdatedBy == e.sharedFinLeaderBy && sentAt.Sub(e.sharedFinLeaderAt) < budget {
@@ -416,7 +438,7 @@ func (e *EvmStatePoller) tryFinalizedMeshSkip(ctx context.Context, debounce time
 		}
 	}
 
-	budget := debounce + e.headMeshFallbackAfter()
+	budget := e.finalizedMeshBudget(debounce)
 	e.headMeshMu.RLock()
 	leaderAt, run, leaseUntil := e.sharedFinLeaderAt, e.sharedFinLeaderRun, e.finMeshLeaseUntil
 	e.headMeshMu.RUnlock()

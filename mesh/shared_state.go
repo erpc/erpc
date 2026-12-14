@@ -262,20 +262,44 @@ func (a *ConnectorAdapter) PublishCounterInt64(ctx context.Context, key string, 
 }
 
 func (a *ConnectorAdapter) dispatchCounter(key string, st data.CounterInt64State) {
-	a.subMu.RLock()
-	subs := a.counterSubs[key]
-	chs := make([]chan data.CounterInt64State, 0, len(subs))
-	for _, ch := range subs {
-		chs = append(chs, ch)
-	}
-	a.subMu.RUnlock()
+	// Keep the single elected HRW KV owner's authoritative snapshot up to date
+	// when a non-owner broadcasts a one-shot counter update (e.g. CordonAdmin)
+	// and skips Lock, so late-joining replicas still read the latest state.
+	a.reconcileOwnerCounterKV(key, st)
 
-	for _, ch := range chs {
+	a.subMu.RLock()
+	for _, ch := range a.counterSubs[key] {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
+	a.subMu.RUnlock()
+}
+
+func (a *ConnectorAdapter) reconcileOwnerCounterKV(key string, st data.CounterInt64State) {
+	if st.UpdatedAt <= 0 {
+		return
+	}
+	k := kvKey(key, "value")
+	owner, ok := a.mesh.Transport().Owner(a.scope, sharedKVNamespace+"/"+k)
+	if !ok || owner.ID != a.mesh.Self().ID {
+		return
+	}
+	payload, err := common.SonicCfg.Marshal(st)
+	if err != nil {
+		return
+	}
+	a.kvMu.Lock()
+	if cur, exists := a.kv[k]; exists && (cur.expiresAt.IsZero() || time.Now().Before(cur.expiresAt)) {
+		var existing data.CounterInt64State
+		if common.SonicCfg.Unmarshal(cur.val, &existing) == nil && existing.UpdatedAt >= st.UpdatedAt {
+			a.kvMu.Unlock()
+			return
+		}
+	}
+	a.kv[k] = kvRecord{val: payload}
+	a.kvMu.Unlock()
 }
 
 func (a *ConnectorAdapter) WatchSharedHead(_ context.Context, key string) (<-chan data.SharedHeadState, func(), error) {
@@ -339,17 +363,11 @@ func (a *ConnectorAdapter) dispatchHead(key string, st data.SharedHeadState) {
 	a.headCacheMu.Unlock()
 
 	a.subMu.RLock()
-	subs := a.headSubs[key]
-	chs := make([]chan data.SharedHeadState, 0, len(subs))
-	for _, ch := range subs {
-		chs = append(chs, ch)
-	}
-	a.subMu.RUnlock()
-
-	for _, ch := range chs {
+	for _, ch := range a.headSubs[key] {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
+	a.subMu.RUnlock()
 }

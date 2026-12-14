@@ -109,6 +109,11 @@ func (n *Network) demandPublishThrottle() time.Duration {
 			if capped := cd / 3; capped < throttle {
 				throttle = capped
 			}
+			// Never let the floor exceed the configured cooldown window.
+			if throttle < time.Millisecond {
+				throttle = time.Millisecond
+			}
+			return throttle
 		}
 	}
 	if throttle < minDemandPubThrottle {

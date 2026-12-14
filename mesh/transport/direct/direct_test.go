@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -428,4 +429,211 @@ func TestDirectTransport_SingleDeadlineAcrossPrimaryAndFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	require.Less(t, elapsed, 38*time.Millisecond, "primary + fallback must share one 20ms lookup deadline, not spend 2x")
+}
+
+func TestDirectTransport_CustomInstanceIDOverridesDiscoveredPodName(t *testing.T) {
+	ctx := context.Background()
+	disc0 := discovery.NewStaticDiscoverer(nil)
+	disc1 := discovery.NewStaticDiscoverer(nil)
+
+	n0, err := New(Options{
+		Self:       discovery.Peer{ID: "custom-alpha", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: disc0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n0.Start(ctx))
+	defer n0.Close()
+
+	n1, err := New(Options{
+		Self:       discovery.Peer{ID: "custom-beta", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: disc1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, n1.Start(ctx))
+	defer n1.Close()
+
+	// Simulate Kubernetes EndpointSlices where discovered IDs are pod names ("k8s-pod-0"/"k8s-pod-1")
+	// and Region is already populated, differing from each node's configured mesh.instanceId.
+	k8sSnap := []discovery.Peer{
+		{ID: "k8s-pod-0", Addr: n0.Self().Addr, Region: "us-east-1"},
+		{ID: "k8s-pod-1", Addr: n1.Self().Addr, Region: "us-east-1"},
+	}
+	disc0.Update(k8sSnap)
+	disc1.Update(k8sSnap)
+
+	require.Eventually(t, func() bool {
+		p0 := n0.Peers(transport.ScopeRegion)
+		p1 := n1.Peers(transport.ScopeRegion)
+		return len(p0) == 1 && p0[0].ID == "custom-beta" && len(p1) == 1 && p1[0].ID == "custom-alpha"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Both pods must hash identical advertised IDs and agree on exactly 1 owner for every key.
+	for i := 0; i < 25; i++ {
+		k := fmt.Sprintf("upstream-key-%d", i)
+		o0, ok0 := n0.Owner(transport.ScopeRegion, k)
+		o1, ok1 := n1.Owner(transport.ScopeRegion, k)
+		require.True(t, ok0 && ok1)
+		require.Equal(t, o0.ID, o1.ID, "pods must elect identical owner for key %s", k)
+	}
+}
+
+func TestDirectTransport_FollowerOnlyExcludedFromLeaseElection(t *testing.T) {
+	ctx := context.Background()
+	discs := make([]*discovery.StaticDiscoverer, 3)
+	nodes := make([]*DirectTransport, 3)
+	for i := 0; i < 3; i++ {
+		discs[i] = discovery.NewStaticDiscoverer(nil)
+		tr, err := New(Options{
+			Self: discovery.Peer{
+				ID:           fmt.Sprintf("pod-%d", i),
+				Region:       "us-east-1",
+				FollowerOnly: i == 2,
+			},
+			Listen:     "127.0.0.1:0",
+			Discoverer: discs[i],
+		})
+		require.NoError(t, err)
+		require.NoError(t, tr.Start(ctx))
+		defer tr.Close()
+		nodes[i] = tr
+	}
+
+	all := []discovery.Peer{nodes[0].Self(), nodes[1].Self(), nodes[2].Self()}
+	for i := 0; i < 3; i++ {
+		discs[i].Update(all)
+	}
+	for i := 0; i < 3; i++ {
+		nd := nodes[i]
+		require.Eventually(t, func() bool {
+			return len(nd.Peers(transport.ScopeRegion)) == 2
+		}, 2*time.Second, 10*time.Millisecond)
+	}
+
+	// Across 50 keys, EVERY key must elect exactly 1 active leader from {pod-0, pod-1}
+	// and NEVER leave 0 leaders when a key hashes to follower-only pod-2.
+	for i := 0; i < 50; i++ {
+		k := fmt.Sprintf("lease-key-%d", i)
+		leaders := 0
+		for idx, nd := range nodes {
+			won, err := nd.TryAcquireLease(ctx, transport.ScopeRegion, k, time.Second)
+			require.NoError(t, err)
+			if won {
+				require.NotEqual(t, 2, idx, "follower-only pod must never win a lease")
+				leaders++
+			}
+		}
+		require.Equal(t, 1, leaders, "every key must elect exactly 1 non-follower leader (key=%s)", k)
+	}
+
+	// Follower-only pod-2 still receives topic broadcasts.
+	got := make(chan string, 1)
+	nodes[2].RegisterTopic("head/test", func(_ context.Context, msg transport.Message) {
+		got <- string(msg.Payload)
+	})
+	require.NoError(t, nodes[0].Publish(ctx, transport.ScopeRegion, "head/test", "k", []byte("hdr")))
+	select {
+	case v := <-got:
+		require.Equal(t, "hdr", v)
+	case <-time.After(time.Second):
+		t.Fatal("follower-only pod must still receive published heads")
+	}
+}
+
+func TestDirectTransport_GlobalGetReservesAttemptForRemoteWriteOwner(t *testing.T) {
+	// 3 peers in us-east-1 (pod-0 reader, pod-1 & pod-2 local peers) + 1 remote peer in eu-central-1 (pod-3).
+	nodes, _ := startDirectCluster(t, 4, func(i int) string {
+		if i < 3 {
+			return "us-east-1"
+		}
+		return "eu-central-1"
+	}, "", 25*time.Millisecond)
+
+	// Find a key whose global HRW owner across all 4 nodes is the remote eu-central-1 node (pod-3).
+	var remoteKey string
+	for i := 0; i < 200; i++ {
+		candidate := fmt.Sprintf("global-key-%d", i)
+		owner, ok := nodes[0].Owner(transport.ScopeGlobal, "global/ns/"+candidate)
+		if ok && owner.ID == "pod-3" {
+			remoteKey = candidate
+			break
+		}
+	}
+	require.NotEmpty(t, remoteKey, "expected a key owned by remote pod-3")
+
+	var mu sync.Mutex
+	remoteStore := make(map[string][]byte)
+	nodes[3].RegisterStore("global/ns",
+		func(_ context.Context, k string) ([]byte, bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			v, ok := remoteStore[k]
+			return v, ok, nil
+		},
+		func(_ context.Context, k string, v []byte, _ time.Duration) error {
+			mu.Lock()
+			remoteStore[k] = append([]byte(nil), v...)
+			mu.Unlock()
+			return nil
+		},
+	)
+
+	// Put from pod-0 stores on remote global HRW owner pod-3.
+	require.NoError(t, nodes[0].Put(context.Background(), transport.ScopeGlobal, "global/ns", remoteKey, []byte("remote-value"), time.Minute))
+
+	// Global Get from pod-0 WITHOUT PreferredPeer must find "remote-value" on pod-3
+	// even though 2 local peers (pod-1, pod-2) exist and miss!
+	val, peerID, found, err := nodes[0].Get(context.Background(), transport.ScopeGlobal, "global/ns", remoteKey, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "pod-3", peerID)
+	require.Equal(t, []byte("remote-value"), val)
+}
+
+func TestDirectTransport_StaggeredStartupHandshakeRetryAndPeersCallback(t *testing.T) {
+	ctx := context.Background()
+
+	// Pick an unused local TCP port for pod-b, then close the reservation listener
+	// so pod-b is offline when pod-a starts.
+	resLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addrB := resLn.Addr().String()
+	require.NoError(t, resLn.Close())
+
+	// Start pod-a with static discovery naming pod-b BEFORE pod-b is listening (never call Update again!).
+	var peerChanges atomic.Int32
+	nA, err := New(Options{
+		Self:       discovery.Peer{ID: "stagger-a", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: addrB}}),
+	})
+	require.NoError(t, err)
+	nA.SetOnPeersChanged(func() { peerChanges.Add(1) })
+	require.NoError(t, nA.Start(ctx))
+	defer nA.Close()
+
+	// Pod-a's initial /mesh/v1/info probe fails because pod-b is still offline.
+	time.Sleep(80 * time.Millisecond)
+	require.Empty(t, nA.Peers(transport.ScopeRegion))
+
+	// Now bring pod-b online on addrB without calling Update on pod-a's static discoverer.
+	nB, err := New(Options{
+		Self:       discovery.Peer{ID: "stagger-b", Region: "us-east-1"},
+		Listen:     addrB,
+		Discoverer: discovery.NewStaticDiscoverer([]discovery.Peer{{Addr: nA.Self().Addr}}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, nB.Start(ctx))
+	defer nB.Close()
+
+	// Pod-a's bounded-backoff handshake retry must automatically discover & admit stagger-b
+	// and fire OnPeersChanged so both pods converge on identical membership.
+	require.Eventually(t, func() bool {
+		psA := nA.Peers(transport.ScopeRegion)
+		psB := nB.Peers(transport.ScopeRegion)
+		return len(psA) == 1 && psA[0].ID == "stagger-b" &&
+			len(psB) == 1 && psB[0].ID == "stagger-a"
+	}, 2*time.Second, 20*time.Millisecond)
+	require.GreaterOrEqual(t, peerChanges.Load(), int32(1))
 }

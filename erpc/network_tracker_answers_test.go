@@ -84,7 +84,7 @@ func buildTestVerifiedEvmBlock(
 	blockHashHex = strings.ToLower(bHash.Hex())
 
 	var err error
-	hdrJSON, err = json.Marshal(map[string]any{
+	hdrMap := map[string]any{
 		"number":           hexutil.EncodeUint64(number),
 		"hash":             blockHashHex,
 		"parentHash":       strings.ToLower(hdr.ParentHash.Hex()),
@@ -102,7 +102,13 @@ func buildTestVerifiedEvmBlock(
 		"mixHash":          strings.ToLower(hdr.MixDigest.Hex()),
 		"nonce":            hexutil.Encode(hdr.Nonce[:]),
 		"baseFeePerGas":    hexutil.EncodeBig(hdr.BaseFee),
-	})
+	}
+	if withTx {
+		hdrMap["transactions"] = []string{strings.ToLower(txHash.Hex())}
+	} else {
+		hdrMap["transactions"] = []string{}
+	}
+	hdrJSON, err = json.Marshal(hdrMap)
 	require.NoError(t, err)
 
 	if !withTx {
@@ -275,23 +281,36 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	}, nil)
 
 	// 1. End-to-end network peer hit: Pod B has NO local receipts for block 100, pulls from Pod A
-	// over HTTP/2, verifies receiptsRoot against Pod B's held header, and serves <tracker> with 0 upstream calls!
-	beforePeerRcpts := testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getblockreceipts", "peer",
+	// over HTTP/2, cryptographically verifies receiptsRoot + RawTransactions against Pod B's held header,
+	// and serves authenticated eth_getLogs from <tracker> with 0 upstream calls!
+	beforePeerLogs := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "peer",
 	))
-	reqRcpts100 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"eth_getBlockReceipts","params":["%s"]}`, h100)))
+	reqLogs100 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s","topics":["%s"]}]}`, h100, strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()))))
+	respLogs100, err := nwB.Forward(cancelB, reqLogs100)
+	require.NoError(t, err)
+	require.NotNil(t, respLogs100)
+	_, logSrc100 := respLogs100.SourceLabels()
+	require.Equal(t, common.SourceTracker, logSrc100, "Pod B must serve block 100 authenticated logs from peer mesh <tracker>")
+	require.Equal(t, int32(0), upstreamLogCalls.Load(), "end-to-end peer hit must make 0 upstream calls")
+	require.Equal(t, beforePeerLogs+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "peer",
+	)))
+	jrr100, err := respLogs100.JsonRpcResponse(cancelB)
+	require.NoError(t, err)
+	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(tx1.Hex()))
+	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(topic0.Hex()))
+
+	// Verbatim eth_getBlockReceipts on Pod B (without locally fetched receipts) falls through to upstream
+	// rather than serving unauthenticated RPC-only receipt fields from a peer.
+	beforeRcptUps := upstreamReceiptCalls.Load()
+	reqRcpts100 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","requireCanonical":true}]}`, h100)))
 	respRcpts100, err := nwB.Forward(cancelB, reqRcpts100)
 	require.NoError(t, err)
 	require.NotNil(t, respRcpts100)
 	_, rcptSrc := respRcpts100.SourceLabels()
-	require.Equal(t, common.SourceTracker, rcptSrc, "Pod B must serve block 100 receipts from peer mesh <tracker>")
-	require.Equal(t, int32(0), upstreamReceiptCalls.Load(), "end-to-end peer hit must make 0 upstream calls")
-	require.Equal(t, beforePeerRcpts+1, testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getblockreceipts", "peer",
-	)))
-	jrr100, err := respRcpts100.JsonRpcResponse(cancelB)
-	require.NoError(t, err)
-	require.Contains(t, string(jrr100.GetResultBytes()), strings.ToLower(tx1.Hex()))
+	require.NotEqual(t, common.SourceTracker, rcptSrc)
+	require.Greater(t, upstreamReceiptCalls.Load(), beforeRcptUps)
 
 	// 2. On Pod B, eth_getLogs for block 101 (zero bloom) is answered directly from <tracker> with 0 upstream calls!
 	reqLogs101 := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, strings.ToLower(addr1.Hex()))))

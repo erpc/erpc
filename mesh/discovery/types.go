@@ -9,12 +9,13 @@ import (
 
 // Peer describes a single eRPC instance participating in the peer mesh.
 type Peer struct {
-	ID     string            `json:"id"`
-	Addr   string            `json:"addr"`
-	Region string            `json:"region,omitempty"`
-	Zone   string            `json:"zone,omitempty"`
-	Meta   map[string]string `json:"meta,omitempty"`
-	Ready  bool              `json:"ready"`
+	ID           string            `json:"id"`
+	Addr         string            `json:"addr"`
+	Region       string            `json:"region,omitempty"`
+	Zone         string            `json:"zone,omitempty"`
+	FollowerOnly bool              `json:"followerOnly,omitempty"`
+	Meta         map[string]string `json:"meta,omitempty"`
+	Ready        bool              `json:"ready"`
 }
 
 // Clone returns a shallow copy with an independent Meta map.
@@ -83,6 +84,7 @@ func PeersEqual(a, b []Peer) bool {
 			a[i].Addr != b[i].Addr ||
 			a[i].Region != b[i].Region ||
 			a[i].Zone != b[i].Zone ||
+			a[i].FollowerOnly != b[i].FollowerOnly ||
 			a[i].Ready != b[i].Ready ||
 			!maps.Equal(a[i].Meta, b[i].Meta) {
 			return false

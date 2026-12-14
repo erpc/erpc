@@ -98,11 +98,13 @@ type DirectTransport struct {
 	wg         sync.WaitGroup
 	unsubDisc  func()
 
-	peersMu    sync.RWMutex
-	rawPeers   []discovery.Peer            // last snapshot from Discoverer
-	enriched   map[string]discovery.Peer   // addr -> enriched Peer from /mesh/v1/info
-	peers      []discovery.Peer            // merged remote peers (excluding Self)
-	pushWrks   map[string]*peerPushWorker  // addr -> async push worker
+	peersMu        sync.RWMutex
+	rawPeers       []discovery.Peer            // last snapshot from Discoverer
+	enriched       map[string]discovery.Peer   // addr -> enriched Peer from /mesh/v1/info
+	probing        map[string]struct{}         // addr -> active /mesh/v1/info retry loop
+	peers          []discovery.Peer            // merged remote peers (excluding Self)
+	pushWrks       map[string]*peerPushWorker  // addr -> async push worker
+	onPeersChanged func()
 
 	handlersMu sync.RWMutex
 	topics     map[string][]transport.TopicHandler
@@ -208,6 +210,7 @@ func New(opts Options) (*DirectTransport, error) {
 		scheme:   scheme,
 		self:     self,
 		enriched: make(map[string]discovery.Peer),
+		probing:  make(map[string]struct{}),
 		pushWrks: make(map[string]*peerPushWorker),
 		topics:   make(map[string][]transport.TopicHandler),
 		stores:   make(map[string]storeEntry),
@@ -410,11 +413,32 @@ func (d *DirectTransport) Owner(scope transport.Scope, key string) (discovery.Pe
 }
 
 func (d *DirectTransport) TryAcquireLease(_ context.Context, scope transport.Scope, key string, _ time.Duration) (bool, error) {
-	owner, ok := d.Owner(scope, key)
+	self := d.Self()
+	if self.FollowerOnly {
+		return false, nil
+	}
+	d.peersMu.RLock()
+	cur := d.peers
+	d.peersMu.RUnlock()
+	now := time.Now()
+	candidates := transport.FilterPeersByScope(self, cur, scope, true)
+	eligible := candidates[:0]
+	for _, p := range candidates {
+		if p.FollowerOnly {
+			continue
+		}
+		if p.ID == self.ID || !d.breaker.IsOpen(p.ID, now) {
+			eligible = append(eligible, p)
+		}
+	}
+	if len(eligible) == 0 {
+		return true, nil
+	}
+	owner, ok := transport.OwnerHRW(eligible, key)
 	if !ok {
 		return true, nil
 	}
-	return owner.ID == d.Self().ID, nil
+	return owner.ID == self.ID, nil
 }
 
 func (d *DirectTransport) Publish(_ context.Context, scope transport.Scope, topic, key string, payload []byte) error {
@@ -562,19 +586,38 @@ func (d *DirectTransport) rankGetCandidates(self discovery.Peer, scope transport
 	}
 
 	if scope == transport.ScopeGlobal {
-		var localReg, remoteReg []discovery.Peer
+		var localReg, remoteReg, allUnadded []discovery.Peer
 		for _, p := range peers {
 			if _, ok := added[p.ID]; ok {
 				continue
 			}
+			allUnadded = append(allUnadded, p)
 			if transport.LocalityRank(self, p) < 2 {
 				localReg = append(localReg, p)
 			} else {
 				remoteReg = append(remoteReg, p)
 			}
 		}
-		out = append(out, transport.RankHRW(localReg, hrwKey)...)
-		out = append(out, transport.RankHRW(remoteReg, hrwKey)...)
+		rankedLocal := transport.RankHRW(localReg, hrwKey)
+		rankedRemote := transport.RankHRW(remoteReg, hrwKey)
+		// Put writes to the global HRW owner across all peers. When a global
+		// lookup has no PreferredPeer and >= 1 local peer, try 1 fast regional
+		// peer first and reserve the 2nd attempt for the global HRW write owner
+		// whenever that owner lives in a remote region.
+		if len(out) == 0 && len(rankedLocal) >= 1 && len(rankedRemote) >= 1 {
+			if globalOwner, ok := transport.OwnerHRW(allUnadded, hrwKey); ok && transport.LocalityRank(self, globalOwner) == 2 {
+				out = append(out, rankedLocal[0], globalOwner)
+				out = append(out, rankedLocal[1:]...)
+				for _, p := range rankedRemote {
+					if p.ID != globalOwner.ID {
+						out = append(out, p)
+					}
+				}
+				return out
+			}
+		}
+		out = append(out, rankedLocal...)
+		out = append(out, rankedRemote...)
 		return out
 	}
 
@@ -927,6 +970,23 @@ func (d *DirectTransport) handleKV(w http.ResponseWriter, r *http.Request) {
 
 // Peer snapshot merge & handshake enrichment
 
+// SetOnPeersChanged registers a callback invoked whenever the admitted peer
+// membership changes (e.g. after /mesh/v1/info admission or peer departure).
+func (d *DirectTransport) SetOnPeersChanged(fn func()) {
+	d.peersMu.Lock()
+	d.onPeersChanged = fn
+	d.peersMu.Unlock()
+}
+
+func (d *DirectTransport) notifyPeersChanged() {
+	d.peersMu.RLock()
+	fn := d.onPeersChanged
+	d.peersMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 	self := d.Self()
 	var probeAddrs []discovery.Peer
@@ -940,6 +1000,9 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 			continue
 		}
 		activeAddrs[p.Addr] = struct{}{}
+		if p.Addr == self.Addr {
+			continue
+		}
 		if enr, ok := d.enriched[p.Addr]; ok {
 			p.ID = enr.ID
 			if enr.Region != "" {
@@ -948,22 +1011,34 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 			if enr.Zone != "" {
 				p.Zone = enr.Zone
 			}
-		} else if p.ID == p.Addr || p.Region == "" {
+			p.FollowerOnly = enr.FollowerOnly
+			if self.ID != "" && p.ID == self.ID {
+				continue
+			}
+			merged = append(merged, p)
+		} else if _, inFlight := d.probing[p.Addr]; !inFlight {
+			// Resolve each peer's advertised instanceId, region, zone, and
+			// followerOnly flag via /mesh/v1/info before admitting it into
+			// elections so all pods hash identical candidate identities even
+			// when Kubernetes pod names differ from mesh.instanceId.
+			d.probing[p.Addr] = struct{}{}
 			probeAddrs = append(probeAddrs, p)
 		}
-		if p.Addr == self.Addr || (self.ID != "" && p.ID == self.ID) {
-			continue
-		}
-		merged = append(merged, p)
 	}
-	d.peers = discovery.NormalizePeers(merged)
+	nextPeers := discovery.NormalizePeers(merged)
+	changed := !discovery.PeersEqual(d.peers, nextPeers)
+	d.peers = nextPeers
 
-	// Clean up push workers for departed peers.
+	// Clean up push workers and enriched metadata for departed peers.
 	var stale []*peerPushWorker
 	for addr, w := range d.pushWrks {
 		if _, ok := activeAddrs[addr]; !ok {
 			stale = append(stale, w)
 			delete(d.pushWrks, addr)
+		}
+	}
+	for addr := range d.enriched {
+		if _, ok := activeAddrs[addr]; !ok {
 			delete(d.enriched, addr)
 		}
 	}
@@ -972,8 +1047,12 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 	for _, w := range stale {
 		w.cancel()
 	}
+	if changed {
+		d.notifyPeersChanged()
+	}
 
-	// Best-effort handshake probe to learn true peer ID/region/zone (critical for DNS A records).
+	// Best-effort handshake probe (with bounded backoff retry for staggered
+	// startups where peers come online after initial discovery).
 	for _, p := range probeAddrs {
 		if p.Addr == self.Addr {
 			continue
@@ -987,60 +1066,121 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 	}
 }
 
-func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
-	if d.closed.Load() || d.runCtx.Err() != nil {
-		return
+func (d *DirectTransport) isRawPeer(addr string) bool {
+	d.peersMu.RLock()
+	defer d.peersMu.RUnlock()
+	for _, rp := range d.rawPeers {
+		if rp.Addr == addr {
+			return true
+		}
 	}
+	return false
+}
+
+func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
+	defer func() {
+		d.peersMu.Lock()
+		delete(d.probing, p.Addr)
+		d.peersMu.Unlock()
+	}()
+
+	backoff := 50 * time.Millisecond
+	const maxBackoff = 5 * time.Second
+
+	for {
+		if d.closed.Load() || d.runCtx.Err() != nil || !d.isRawPeer(p.Addr) {
+			return
+		}
+		if info, ok := d.fetchPeerInfoOnce(p.Addr); ok {
+			info.Addr = p.Addr
+			info.Ready = true
+
+			self := d.Self()
+			d.peersMu.Lock()
+			if !d.hasRawPeerLocked(p.Addr) {
+				d.peersMu.Unlock()
+				return
+			}
+			d.enriched[p.Addr] = info
+			merged := make([]discovery.Peer, 0, len(d.rawPeers))
+			for _, rp := range d.rawPeers {
+				if rp.Addr == "" || rp.Addr == self.Addr {
+					continue
+				}
+				enr, ok := d.enriched[rp.Addr]
+				if !ok {
+					continue
+				}
+				rp.ID = enr.ID
+				if enr.Region != "" {
+					rp.Region = enr.Region
+				}
+				if enr.Zone != "" {
+					rp.Zone = enr.Zone
+				}
+				rp.FollowerOnly = enr.FollowerOnly
+				if self.ID != "" && rp.ID == self.ID {
+					continue
+				}
+				merged = append(merged, rp)
+			}
+			nextPeers := discovery.NormalizePeers(merged)
+			changed := !discovery.PeersEqual(d.peers, nextPeers)
+			d.peers = nextPeers
+			d.peersMu.Unlock()
+
+			if changed {
+				d.notifyPeersChanged()
+			}
+			return
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-d.runCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if backoff < maxBackoff {
+			backoff = min(backoff*2, maxBackoff)
+		}
+	}
+}
+
+func (d *DirectTransport) hasRawPeerLocked(addr string) bool {
+	for _, rp := range d.rawPeers {
+		if rp.Addr == addr {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *DirectTransport) fetchPeerInfoOnce(addr string) (discovery.Peer, bool) {
 	pctx, cancel := context.WithTimeout(d.runCtx, 500*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, fmt.Sprintf("%s://%s/mesh/v1/info", d.scheme, p.Addr), nil)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, fmt.Sprintf("%s://%s/mesh/v1/info", d.scheme, addr), nil)
 	if err != nil {
-		return
+		return discovery.Peer{}, false
 	}
 	if d.opts.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+d.opts.AuthToken)
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return
+		return discovery.Peer{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return discovery.Peer{}, false
 	}
 	var info discovery.Peer
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info); err != nil || info.ID == "" {
-		return
+		return discovery.Peer{}, false
 	}
-	info.Addr = p.Addr
-	info.Ready = true
-
-	d.peersMu.Lock()
-	d.enriched[p.Addr] = info
-	raw := append([]discovery.Peer(nil), d.rawPeers...)
-	d.peersMu.Unlock()
-
-	// Re-merge with enriched metadata (filtering self if DNS returned our own IP).
-	self := d.Self()
-	merged := make([]discovery.Peer, 0, len(raw))
-	d.peersMu.Lock()
-	for _, rp := range raw {
-		if enr, ok := d.enriched[rp.Addr]; ok {
-			rp.ID = enr.ID
-			if enr.Region != "" {
-				rp.Region = enr.Region
-			}
-			if enr.Zone != "" {
-				rp.Zone = enr.Zone
-			}
-		}
-		if rp.Addr == self.Addr || (self.ID != "" && rp.ID == self.ID) {
-			continue
-		}
-		merged = append(merged, rp)
-	}
-	d.peers = discovery.NormalizePeers(merged)
-	d.peersMu.Unlock()
+	return info, true
 }
 
 func (d *DirectTransport) markSeen(id string) bool {

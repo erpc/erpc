@@ -14,6 +14,7 @@ import (
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/telemetry"
 	gethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
 	gethtrie "github.com/ethereum/go-ethereum/trie"
 )
@@ -145,28 +146,36 @@ func (h *ReceiptMeshHub) serveLocalReceipts(_ context.Context, key string) ([]by
 
 // NotifyHeld announces that this instance holds full verified receipts for hash.
 // On direct transport this emits a tiny (< 128B) async availability hint so
-// peers know which instance already holds the block. On Redis transport it also
-// best-effort writes the zstd-compressed receipts to Redis so peers can pull.
+// peers know which instance already holds the block (its local getter already
+// serves the bytes). On brokered transports (e.g. Redis, zero direct peers) it
+// writes the zstd-compressed receipts to the shared store FIRST and publishes
+// the availability hint ONLY after Put succeeds, so waiting non-owners wake up
+// to a ready value instead of racing Put and falling back upstream.
 func (h *ReceiptMeshHub) NotifyHeld(ctx context.Context, projectId, networkId string, hash [32]byte, raw json.RawMessage) {
 	if h == nil || len(raw) == 0 {
 		return
 	}
 	key := receiptStoreKey(projectId, networkId, hexHash(hash))
 	selfID := h.mesh.Self().ID
-	_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
 
-	// If running over a brokered transport (no direct peers, e.g., Redis),
-	// best-effort write the value into the shared store asynchronously.
 	if len(h.mesh.Peers(transport.ScopeGlobal)) == 0 {
-		_ = h.store.Put(ctx, key, raw, h.ttl)
+		if err := h.store.Put(ctx, key, raw, h.ttl); err != nil {
+			return
+		}
+		_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
+		return
 	}
+	_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
 }
 
-// PullReceipts attempts a bounded-latency pull-on-miss for block hash from a
-// peer in the mesh, then cryptographically authenticates the receipt batch
-// against localHeader's receiptsRoot, logsBloom, and block metadata before
-// accepting it. Payloads that fail verification, use unsupported receipt types,
-// or complete after ctx expires are always rejected so callers fall through.
+// PullReceipts attempts a wall-clock-bounded pull-on-miss for block hash from a
+// peer in the mesh, cryptographically authenticates the receipts against the
+// receiving instance's own hash-verified header (receiptsRoot via DeriveSha +
+// RawTransactions tx hashes + logsBloom), and reconstructs canonical log-only
+// records (fromLogs=true) from ONLY authenticated fields. Unauthenticated
+// RPC-only receipt fields (e.g. effectiveGasPrice, from, to) are never copied
+// or served from peer pulls. Both transport I/O and synchronous verification
+// are bounded by ctx's wall-clock deadline.
 func (h *ReceiptMeshHub) PullReceipts(
 	ctx context.Context,
 	projectId, networkId string,
@@ -178,166 +187,183 @@ func (h *ReceiptMeshHub) PullReceipts(
 	if h == nil || localHeader == nil || ctx.Err() != nil {
 		return nil, "", false
 	}
-	key := receiptStoreKey(projectId, networkId, hexHash(hash))
-	preferred := h.lookupAvail(key)
-	raw, peerID, found := h.store.Get(ctx, key, &transport.GetOptions{
-		PreferredPeer: preferred,
-	})
-	if !found || len(raw) == 0 || ctx.Err() != nil {
+	if gate != nil && gate.prof().foreignRoots {
 		return nil, "", false
 	}
 
-	if gate != nil && gate.prof().foreignRoots {
-		return nil, peerID, false
+	type pullResult struct {
+		r      *heldReceipts
+		peerID string
+		hit    bool
 	}
-	if err := verifyPeerReceipts(ctx, raw, hash, localHeader); err != nil {
-		telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
-		return nil, peerID, false
-	}
-	if ctx.Err() != nil {
-		return nil, peerID, false
-	}
+	resCh := make(chan pullResult, 1)
+	go func() {
+		key := receiptStoreKey(projectId, networkId, hexHash(hash))
+		preferred := h.lookupAvail(key)
+		raw, peerID, found := h.store.Get(ctx, key, &transport.GetOptions{
+			PreferredPeer: preferred,
+		})
+		if !found || len(raw) == 0 || ctx.Err() != nil {
+			resCh <- pullResult{}
+			return
+		}
+		r, err := verifyAndBuildPeerLogs(ctx, raw, hash, localHeader, wantIndex)
+		if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) || ctx.Err() != nil {
+			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
+			resCh <- pullResult{peerID: peerID}
+			return
+		}
+		resCh <- pullResult{r: r, peerID: peerID, hit: true}
+	}()
 
-	empty := gate != nil && gate.empty(localHeader)
-	r, err := parseReceipts(raw, hash, localHeader, empty, wantIndex)
-	if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) || ctx.Err() != nil {
-		telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
-		return nil, peerID, false
+	select {
+	case res := <-resCh:
+		return res.r, res.peerID, res.hit
+	case <-ctx.Done():
+		return nil, "", false
 	}
-	return r, peerID, true
 }
 
 var errPeerReceiptsUnauthenticated = errors.New("peer receipts failed commitment verification")
 
-// verifyPeerReceipts cryptographically authenticates raw JSON-RPC receipts
-// against a hash-verified local block header by recomputing each receipt's
-// logsBloom, checking RPC block/tx/log metadata consistency, and deriving the
-// Ethereum MPT receiptsRoot via types.DeriveSha. Unverified headers, foreign
-// root formats, and receipt types that cannot reproduce receiptsRoot fail
-// closed so callers fall through safely to upstream.
-func verifyPeerReceipts(ctx context.Context, raw json.RawMessage, expectedHash [32]byte, localHeader *chainHeader) error {
+type verifiedPeerLogJSON struct {
+	Address          string   `json:"address"`
+	Topics           []string `json:"topics"`
+	Data             string   `json:"data"`
+	BlockHash        string   `json:"blockHash"`
+	BlockNumber      string   `json:"blockNumber"`
+	TransactionHash  string   `json:"transactionHash"`
+	TransactionIndex string   `json:"transactionIndex"`
+	LogIndex         string   `json:"logIndex"`
+	Removed          bool     `json:"removed"`
+}
+
+// verifyAndBuildPeerLogs cryptographically authenticates raw JSON-RPC receipts
+// against a hash-verified local block header and reconstructs a fromLogs=true
+// *heldReceipts containing ONLY fields proven by VerifyBlockHash + receiptsRoot
+// + local header transaction hashes. Any unverified header, missing tx hashes,
+// mismatched bloom/receiptsRoot, or custom unencodable receipt type fails closed.
+func verifyAndBuildPeerLogs(
+	ctx context.Context,
+	raw json.RawMessage,
+	expectedHash [32]byte,
+	localHeader *chainHeader,
+	wantIndex bool,
+) (*heldReceipts, error) {
 	if localHeader == nil {
-		return errPeerReceiptsUnauthenticated
+		return nil, errPeerReceiptsUnauthenticated
 	}
 	hdr := localHeader.verifiedCopy.Load()
 	if hdr == nil && localHeader.hashRecomputes() {
 		hdr = localHeader.verifiedCopy.Load()
 	}
 	if hdr == nil || !localHeader.verified.Load() || hdr.hash != expectedHash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
-		return errPeerReceiptsUnauthenticated
+		return nil, errPeerReceiptsUnauthenticated
 	}
 	var wantRootBytes [32]byte
 	if !decodeHex32(hdr.parsed.ReceiptsRoot, &wantRootBytes) {
-		return errPeerReceiptsUnauthenticated
+		return nil, errPeerReceiptsUnauthenticated
 	}
 	wantRoot := gethcommon.BytesToHash(wantRootBytes[:])
 
 	var raws []json.RawMessage
 	if err := common.SonicCfg.Unmarshal(raw, &raws); err != nil {
-		return err
+		return nil, err
 	}
 
 	if len(raws) == 0 {
-		if wantRoot != gethtypes.EmptyReceiptsHash {
-			return errPeerReceiptsUnauthenticated
-		}
-		if len(hdr.parsed.RawTransactions) > 0 {
-			return errPeerReceiptsUnauthenticated
+		if wantRoot != gethtypes.EmptyReceiptsHash || len(hdr.parsed.RawTransactions) > 0 {
+			return nil, errPeerReceiptsUnauthenticated
 		}
 		for _, b := range hdr.bloom {
 			if b != 0 {
-				return errPeerReceiptsUnauthenticated
+				return nil, errPeerReceiptsUnauthenticated
 			}
 		}
-		return ctx.Err()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return parseLogs([]byte("[]"), expectedHash, hdr, true, true, true, wantIndex)
 	}
 
-	// If the local header already includes string transaction hashes, enforce
-	// exact transaction count and per-index hash equality.
-	var headerTxHashes []string
-	if len(hdr.parsed.RawTransactions) > 0 {
-		allStrings := true
-		headerTxHashes = make([]string, 0, len(hdr.parsed.RawTransactions))
-		for _, tx := range hdr.parsed.RawTransactions {
-			s, ok := tx.(string)
-			if !ok || s == "" {
-				allStrings = false
-				break
-			}
-			headerTxHashes = append(headerTxHashes, s)
+	// Require the locally fetched block header to supply string tx hashes
+	// matching len(raws). Trust note: header hash verification proves
+	// transactionsRoot and receiptsRoot (which cryptographically authenticates
+	// every log's address, topics, data, order, and receipt bloom), while
+	// RawTransactions is locally sourced from the receiving instance's own
+	// upstream eth_getBlockByNumber(..., false) fetch rather than from peers.
+	if len(hdr.parsed.RawTransactions) != len(raws) {
+		return nil, errPeerReceiptsUnauthenticated
+	}
+	headerTxHashes := make([]string, len(raws))
+	for i, tx := range hdr.parsed.RawTransactions {
+		s, ok := tx.(string)
+		if !ok || len(s) != 66 {
+			return nil, errPeerReceiptsUnauthenticated
 		}
-		if !allStrings {
-			headerTxHashes = nil
-		} else if len(headerTxHashes) != len(raws) {
-			return errPeerReceiptsUnauthenticated
+		var txBytes [32]byte
+		if !decodeHex32(s, &txBytes) {
+			return nil, errPeerReceiptsUnauthenticated
 		}
+		headerTxHashes[i] = strings.ToLower(s)
 	}
 
 	receipts := make(gethtypes.Receipts, len(raws))
 	var combinedBloom gethtypes.Bloom
-	var expectedLogIdx int64
+	var prevCumGas uint64
 
 	for i, item := range raws {
 		if i&15 == 0 && ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		var meta struct {
 			BlockHash        string `json:"blockHash"`
 			BlockNumber      string `json:"blockNumber"`
 			TransactionHash  string `json:"transactionHash"`
 			TransactionIndex string `json:"transactionIndex"`
-			Logs             []struct {
-				BlockHash        string `json:"blockHash"`
-				BlockNumber      string `json:"blockNumber"`
-				TransactionHash  string `json:"transactionHash"`
-				TransactionIndex string `json:"transactionIndex"`
-				LogIndex         string `json:"logIndex"`
-			} `json:"logs"`
+			GasUsed          string `json:"gasUsed"`
 		}
 		if err := common.SonicCfg.Unmarshal(item, &meta); err != nil {
-			return err
+			return nil, err
 		}
-		if !strings.EqualFold(meta.BlockHash, hdr.hashHex) || meta.TransactionHash == "" {
-			return errPeerReceiptsUnauthenticated
+		if !strings.EqualFold(meta.BlockHash, hdr.hashHex) || !strings.EqualFold(meta.TransactionHash, headerTxHashes[i]) {
+			return nil, errPeerReceiptsUnauthenticated
 		}
 		bn, err := common.HexToInt64(meta.BlockNumber)
 		if err != nil || bn < 0 || uint64(bn) != hdr.number {
-			return errPeerReceiptsUnauthenticated
+			return nil, errPeerReceiptsUnauthenticated
 		}
 		txIdx, err := common.HexToInt64(meta.TransactionIndex)
 		if err != nil || txIdx != int64(i) {
-			return errPeerReceiptsUnauthenticated
-		}
-		if headerTxHashes != nil && !strings.EqualFold(meta.TransactionHash, headerTxHashes[i]) {
-			return errPeerReceiptsUnauthenticated
-		}
-		for _, lg := range meta.Logs {
-			if !strings.EqualFold(lg.BlockHash, hdr.hashHex) || !strings.EqualFold(lg.TransactionHash, meta.TransactionHash) {
-				return errPeerReceiptsUnauthenticated
-			}
-			lbn, err := common.HexToInt64(lg.BlockNumber)
-			if err != nil || lbn < 0 || uint64(lbn) != hdr.number {
-				return errPeerReceiptsUnauthenticated
-			}
-			ltxIdx, err := common.HexToInt64(lg.TransactionIndex)
-			if err != nil || ltxIdx != int64(i) {
-				return errPeerReceiptsUnauthenticated
-			}
-			li, err := common.HexToInt64(lg.LogIndex)
-			if err != nil || li != expectedLogIdx {
-				return errPeerReceiptsUnauthenticated
-			}
-			expectedLogIdx++
+			return nil, errPeerReceiptsUnauthenticated
 		}
 
 		var rcpt gethtypes.Receipt
 		if err := rcpt.UnmarshalJSON(item); err != nil {
-			return err
+			return nil, err
 		}
+		// Reject malformed/null log entries before invoking geth's CreateBloom
+		// (which dereferences every *types.Log pointer in rcpt.Logs).
+		for _, lg := range rcpt.Logs {
+			if lg == nil {
+				return nil, errPeerReceiptsUnauthenticated
+			}
+		}
+		if rcpt.CumulativeGasUsed < prevCumGas {
+			return nil, errPeerReceiptsUnauthenticated
+		}
+		if meta.GasUsed != "" {
+			gu, gerr := common.HexToInt64(meta.GasUsed)
+			if gerr != nil || gu < 0 || uint64(gu) != rcpt.CumulativeGasUsed-prevCumGas {
+				return nil, errPeerReceiptsUnauthenticated
+			}
+		}
+		prevCumGas = rcpt.CumulativeGasUsed
+
 		// Recompute per-receipt logsBloom from the actual logs so a peer cannot
 		// spoof a matching bloom alongside modified logs.
 		if rcpt.Bloom != gethtypes.CreateBloom(&rcpt) {
-			return errPeerReceiptsUnauthenticated
+			return nil, errPeerReceiptsUnauthenticated
 		}
 		for bIdx := range combinedBloom {
 			combinedBloom[bIdx] |= rcpt.Bloom[bIdx]
@@ -346,14 +372,59 @@ func verifyPeerReceipts(ctx context.Context, raw json.RawMessage, expectedHash [
 	}
 
 	if len(hdr.bloom) == len(combinedBloom) && !bytes.Equal(combinedBloom[:], hdr.bloom) {
-		return errPeerReceiptsUnauthenticated
+		return nil, errPeerReceiptsUnauthenticated
 	}
 
 	gotRoot := gethtypes.DeriveSha(receipts, gethtrie.NewStackTrie(nil))
 	if gotRoot != wantRoot {
-		return errPeerReceiptsUnauthenticated
+		return nil, errPeerReceiptsUnauthenticated
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	// Reconstruct canonical log JSON exclusively from cryptographically verified
+	// receipt logs + authenticated header/tx fields (zero unverified peer bytes).
+	blockNumHex := hexutil.EncodeUint64(hdr.number)
+	var logList []verifiedPeerLogJSON
+	var logIdx uint64
+	for i, rcpt := range receipts {
+		txIdxHex := hexutil.EncodeUint64(uint64(i))
+		txHashHex := headerTxHashes[i]
+		for _, lg := range rcpt.Logs {
+			topics := make([]string, len(lg.Topics))
+			for ti, tp := range lg.Topics {
+				topics[ti] = strings.ToLower(tp.Hex())
+			}
+			dataHex := "0x"
+			if len(lg.Data) > 0 {
+				dataHex = hexutil.Encode(lg.Data)
+			}
+			logList = append(logList, verifiedPeerLogJSON{
+				Address:          strings.ToLower(lg.Address.Hex()),
+				Topics:           topics,
+				Data:             dataHex,
+				BlockHash:        hdr.hashHex,
+				BlockNumber:      blockNumHex,
+				TransactionHash:  txHashHex,
+				TransactionIndex: txIdxHex,
+				LogIndex:         hexutil.EncodeUint64(logIdx),
+				Removed:          false,
+			})
+			logIdx++
+		}
+	}
+	if logList == nil {
+		logList = []verifiedPeerLogJSON{}
+	}
+	canonicalLogs, err := common.SonicCfg.Marshal(logList)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return parseLogs(canonicalLogs, expectedHash, hdr, len(logList) == 0, true, true, wantIndex)
 }
 
 func (h *ReceiptMeshHub) noteAvail(key, peerID string) {
@@ -380,17 +451,24 @@ func (h *ReceiptMeshHub) noteAvail(key, peerID string) {
 	}
 }
 
-// IsReceiptOwner reports whether this instance is the deterministic HRW owner
-// for fetching block hash's background receipts (0 RTT). Non-owners briefly
-// wait for the owner's availability hint before launching duplicate vendor RPCs.
-func (h *ReceiptMeshHub) IsReceiptOwner(projectId, networkId string, hash [32]byte) bool {
+// IsReceiptOwner reports whether this instance owns fetching block hash's
+// background receipts. Direct P2P uses zero-RTT HRW ranking; brokered transports
+// without direct peer lists (e.g. Redis) use a short-lived transport lease so
+// cold misses also deduplicate across instances.
+func (h *ReceiptMeshHub) IsReceiptOwner(ctx context.Context, projectId, networkId string, hash [32]byte) bool {
 	if h == nil || h.mesh == nil {
 		return true
 	}
-	if len(h.mesh.Peers(h.scope)) == 0 {
-		return true
-	}
 	key := receiptStoreKey(projectId, networkId, hexHash(hash))
+	if len(h.mesh.Peers(h.scope)) == 0 {
+		lctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		won, err := h.mesh.Transport().TryAcquireLease(lctx, h.scope, chainReceiptsNamespace+"/"+key, 5*time.Second)
+		cancel()
+		if err != nil {
+			return true
+		}
+		return won
+	}
 	owner, ok := h.mesh.Transport().Owner(h.scope, chainReceiptsNamespace+"/"+key)
 	if !ok {
 		return true

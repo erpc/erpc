@@ -58,14 +58,28 @@ func New(opts Options) (*Mesh, error) {
 	}, nil
 }
 
+type peerChangeNotifier interface {
+	SetOnPeersChanged(fn func())
+}
+
+func (m *Mesh) refreshPeersActiveGauge() {
+	if m.metrics.OnPeersActive == nil {
+		return
+	}
+	m.metrics.OnPeersActive(string(transport.ScopeRegion), len(m.tr.Peers(transport.ScopeRegion)))
+	m.metrics.OnPeersActive(string(transport.ScopeGlobal), len(m.tr.Peers(transport.ScopeGlobal)))
+}
+
 func (m *Mesh) Start(ctx context.Context) error {
+	if m.metrics.OnPeersActive != nil {
+		if notifier, ok := m.tr.(peerChangeNotifier); ok {
+			notifier.SetOnPeersChanged(m.refreshPeersActiveGauge)
+		}
+	}
 	if err := m.tr.Start(ctx); err != nil {
 		return err
 	}
-	if m.metrics.OnPeersActive != nil {
-		m.metrics.OnPeersActive(string(transport.ScopeRegion), len(m.tr.Peers(transport.ScopeRegion)))
-		m.metrics.OnPeersActive(string(transport.ScopeGlobal), len(m.tr.Peers(transport.ScopeGlobal)))
-	}
+	m.refreshPeersActiveGauge()
 	return nil
 }
 

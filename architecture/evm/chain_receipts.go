@@ -991,7 +991,7 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 					return r, hit && r != nil
 				}
 				r, hit := tryPull()
-				if !hit && !hub.IsReceiptOwner(projID, netID, hdr.hash) && ctx.Err() == nil {
+				if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
 					wctx, wcancel := context.WithTimeout(ctx, stagger)
 					_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
 					wcancel()
