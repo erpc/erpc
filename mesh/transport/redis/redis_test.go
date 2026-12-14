@@ -14,17 +14,19 @@ import (
 )
 
 type fakeRedisBackend struct {
-	mu     sync.Mutex
-	kv     map[string][]byte
-	subs   map[string][]chan []byte
-	leases map[string]string
+	mu      sync.Mutex
+	kv      map[string][]byte
+	lastTTL map[string]*time.Duration
+	subs    map[string][]chan []byte
+	leases  map[string]string
 }
 
 func newFakeRedisBackend() *fakeRedisBackend {
 	return &fakeRedisBackend{
-		kv:     make(map[string][]byte),
-		subs:   make(map[string][]chan []byte),
-		leases: make(map[string]string),
+		kv:      make(map[string][]byte),
+		lastTTL: make(map[string]*time.Duration),
+		subs:    make(map[string][]chan []byte),
+		leases:  make(map[string]string),
 	}
 }
 
@@ -38,9 +40,10 @@ func (f *fakeRedisBackend) Get(_ context.Context, _, part, key string, _ interfa
 	return bytes.Clone(v), nil
 }
 
-func (f *fakeRedisBackend) Set(_ context.Context, part, key string, value []byte, _ *time.Duration) error {
+func (f *fakeRedisBackend) Set(_ context.Context, part, key string, value []byte, ttl *time.Duration) error {
 	f.mu.Lock()
 	f.kv[part+":"+key] = bytes.Clone(value)
+	f.lastTTL[part+":"+key] = ttl
 	f.mu.Unlock()
 	return nil
 }
@@ -134,4 +137,11 @@ func TestRedisTransport_TopicStoreAndLease(t *testing.T) {
 	w2, err := t2.TryAcquireLease(ctx, transport.ScopeRegion, "up-1", 15*time.Second)
 	require.NoError(t, err)
 	require.False(t, w2)
+
+	// Zero TTL preserves non-expiring snapshots (e.g. operator cordon counters) by passing nil TTL.
+	require.NoError(t, t1.Put(ctx, transport.ScopeRegion, "shared/kv", "cordon/op|value", []byte("1"), 0))
+	backend.mu.Lock()
+	gotTTL := backend.lastTTL[t1.kvPartition(transport.ScopeRegion, "shared/kv")+":cordon/op|value"]
+	backend.mu.Unlock()
+	require.Nil(t, gotTTL, "Put with ttl==0 must pass nil TTL to backend so operator cordons never expire")
 }

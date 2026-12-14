@@ -154,6 +154,23 @@ func TestMesh_ZeroRedisSharedStateAndHeadMeshOverDirectHTTP2(t *testing.T) {
 	gotVal, err := adapters[0].Get(ctx, data.ConnectorMainIndex, "cnt/k1", "value", nil)
 	require.NoError(t, err)
 	require.Equal(t, []byte("v2"), gotVal)
+
+	// 4. Non-owner one-shot counter broadcast (e.g. operator cordon) reconciles on the
+	// elected HRW KV owner so a third joining replica reading via Get observes it.
+	const oneShotKey = "cordon/admin/up-x"
+	nonOwnerIdx := 0
+	for i := 0; i < n; i++ {
+		if _, lerr := adapters[i].Lock(ctx, oneShotKey, 10*time.Second, time.Second); lerr != nil {
+			nonOwnerIdx = i
+			break
+		}
+	}
+	oneShotState := data.CounterInt64State{Value: 1, UpdatedAt: time.Now().UnixMilli(), UpdatedBy: fmt.Sprintf("pod-%d", nonOwnerIdx)}
+	require.NoError(t, adapters[nonOwnerIdx].PublishCounterInt64(ctx, oneShotKey, oneShotState))
+	require.Eventually(t, func() bool {
+		raw, gerr := adapters[(nonOwnerIdx+1)%n].Get(ctx, data.ConnectorMainIndex, oneShotKey, "value", nil)
+		return gerr == nil && len(raw) > 0
+	}, time.Second, 15*time.Millisecond, "HRW owner must reconcile non-owner broadcast into authoritative KV for late joiners")
 }
 
 func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {

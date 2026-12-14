@@ -348,10 +348,12 @@ func (r *RedisTransport) Put(ctx context.Context, scope transport.Scope, namespa
 	if len(val) >= 512 {
 		body = r.zenc.EncodeAll(val, nil)
 	}
-	if ttl <= 0 {
-		ttl = 2 * time.Minute
+	var ttlPtr *time.Duration
+	if ttl > 0 {
+		t := ttl
+		ttlPtr = &t
 	}
-	return r.opts.Backend.Set(ctx, r.kvPartition(scope, namespace), key, body, &ttl)
+	return r.opts.Backend.Set(ctx, r.kvPartition(scope, namespace), key, body, ttlPtr)
 }
 
 func (r *RedisTransport) Owner(_ transport.Scope, _ string) (discovery.Peer, bool) {
