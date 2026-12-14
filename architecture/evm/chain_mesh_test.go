@@ -790,4 +790,24 @@ func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T)
 		return nonOwnerTracker.heldReceiptsOf(b101) != nil
 	}, 2*time.Second, 15*time.Millisecond, "waiter must fall back to upstream fetch when no owner avail hint arrives")
 	require.Equal(t, beforeFallback+1, nonOwnerNet.fetches.Load(), "waiter fallback must fetch upstream once")
+
+	// 3. Canonical-receipt integrity resolver boundary: on the non-owner tracker that
+	// completed block 100 via peer logs (fromLogs=true), resolveReceipts via refetchedReceipts
+	// MUST return unavailable rather than handing a log-only batch to receiptVsBlock!
+	waiterTracker := tB
+	waiterNet := netB
+	if hubB.IsReceiptOwner(ctx, "main", "evm:1", b100) {
+		waiterTracker = tA
+		waiterNet = netA
+	}
+	heldPeer := waiterTracker.heldReceiptsOf(b100)
+	require.NotNil(t, heldPeer)
+	require.True(t, heldPeer.fromLogs, "waiter must hold log-only peer record for block 100")
+	// Force direct canonical sweep on waiterNet to fail (non-exhausted) so resolveReceipts falls
+	// through to refetchedReceipts, which sees the log-only job result and must return ok=false.
+	waiterNet.mu.Lock()
+	delete(waiterNet.receipts, h100)
+	waiterNet.mu.Unlock()
+	_, okCanon := waiterTracker.resolveReceipts(ctx, h100, 100)
+	require.False(t, okCanon, "resolveReceipts must return unavailable for log-only peer records")
 }

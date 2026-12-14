@@ -29,8 +29,12 @@ func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHu
 }
 
 func (n *Network) servesTrackerHeldAnswers() bool {
-	if n.meshCfg != nil && n.meshCfg.Pipelines != nil && n.meshCfg.Pipelines.ChainTracker != nil {
-		return n.meshCfg.Pipelines.ChainTracker.ServesHeldAnswers()
+	if n.meshCfg == nil || !n.meshCfg.IsEnabled() {
+		return false
+	}
+	if n.meshCfg.Pipelines != nil && n.meshCfg.Pipelines.ChainTracker != nil {
+		ct := n.meshCfg.Pipelines.ChainTracker
+		return ct.IsEnabled() && ct.ServesHeldAnswers()
 	}
 	return true
 }
@@ -166,11 +170,29 @@ func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 		return strings.TrimSpace(v), false
 	case map[string]any:
 		rc, _ := v["requireCanonical"].(bool)
-		if bh, ok := v["blockHash"].(string); ok && bh != "" {
-			return strings.TrimSpace(bh), rc
+		bhVal, hasHash := v["blockHash"]
+		bnVal, hasNum := v["blockNumber"]
+		hasHash = hasHash && bhVal != nil
+		hasNum = hasNum && bnVal != nil
+		if hasHash && hasNum {
+			// Contradictory object carrying both blockHash and blockNumber: fall through.
+			return "", false
 		}
-		if bn, ok := v["blockNumber"].(string); ok && bn != "" {
-			return strings.TrimSpace(bn), rc
+		if hasHash {
+			bh, ok := bhVal.(string)
+			bh = strings.TrimSpace(bh)
+			if !ok || len(bh) != 66 || (!strings.HasPrefix(bh, "0x") && !strings.HasPrefix(bh, "0X")) {
+				return "", false
+			}
+			return bh, rc
+		}
+		if hasNum {
+			bn, ok := bnVal.(string)
+			bn = strings.TrimSpace(bn)
+			if !ok || bn == "" || len(bn) == 66 {
+				return "", false
+			}
+			return bn, rc
 		}
 	}
 	return "", false
