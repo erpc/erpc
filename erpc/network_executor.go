@@ -686,22 +686,25 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 			if common.IsPermanentlyMissingData(err) {
 				return ""
 			}
+			// Respect RetryEmpty=false universally (including consensus slots)
+			// so tip-polling MissingData (-32004) does not waste retry rounds
+			// or wrap in ErrFailsafeRetryExceeded when RetryEmpty is disabled.
+			if req != nil {
+				if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
+					return ""
+				}
+			}
 			// On non-consensus sweeps every upstream was already tried once:
 			// skip delayed re-sweeps when finalized (except SVM -32014 indexing-
-			// in-progress) or RetryEmpty=false.
-			// In a consensus slot (oneUpstreamOnly), allow rotating to another
-			// upstream on transient MissingData regardless of RetryEmpty.
+			// in-progress). In a consensus slot (oneUpstreamOnly) with
+			// RetryEmpty=true, allow rotating to another upstream on transient
+			// MissingData even when finalized.
 			if !e.runsConsensus(req) {
 				indexingInProgress := req != nil && req.Network() != nil &&
 					req.Network().Architecture() == common.ArchitectureSvm &&
 					svm.IsBlockStatusNotAvailableYet(err)
 				if isFinalized && !indexingInProgress {
 					return ""
-				}
-				if req != nil {
-					if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
-						return ""
-					}
 				}
 			}
 			if e.dataUnavailableCapReached(attempt) {

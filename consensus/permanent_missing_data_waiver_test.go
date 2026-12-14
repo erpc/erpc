@@ -474,3 +474,254 @@ func TestPermanentMissingDataPromotion_NonEmptyPreferredOverPermanentMissingData
 	assert.Nil(t, winner.Error, "expected NonEmpty data to win over permanent MissingData, got: %v", winner.Error)
 	require.NotNil(t, winner.Result)
 }
+
+// Moving-tip 2-vs-2 tie: 1 internal + 1 external agree on the finalized block
+// (already satisfying every requiredParticipants quota without needing a waiver)
+// while the other internal + external lag behind and return transient -32004.
+// promoteAbstentionWinner must promote the quota-satisfying NonEmpty group once
+// the round completes, while still disputing against permanent MissingData (-32009).
+func TestPromoteAbstentionWinner_QuotaSatisfiedNonEmptyBeatsTransientMissingDataTie(t *testing.T) {
+	cfg := &config{
+		maxParticipants:         4,
+		agreementThreshold:      2,
+		preferNonEmpty:          true,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+		requiredParticipants:    waivedInternalExternalReqs(2),
+	}
+
+	int1 := taggedUpstream("internal-purple", "type:internal")
+	int2 := taggedUpstream("internal-red", "type:internal")
+	ext1 := taggedUpstream("quicknode", "type:external")
+	ext2 := taggedUpstream("alchemy", "type:external")
+
+	t.Run("transient_missing_data_tie_promotes_quota_satisfying_non_empty", func(t *testing.T) {
+		before := waiverCounterValue(t, "type:internal", waiverReasonMissingData)
+
+		for run := 0; run < 10; run++ {
+			analysis := analyze(cfg, []*execResult{
+				resultFrom(t, ext1, "0xfinalizedblock", 0),
+				resultFrom(t, int1, "0xfinalizedblock", 1),
+				errorFrom(int2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 2),
+				errorFrom(ext2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 3),
+			})
+			require.False(t, analysis.hasRemaining())
+
+			winner := winnerOf(cfg, analysis)
+			require.Nil(t, winner.Error, "quota-satisfying NonEmpty must win over tied transient -32004, got: %v", winner.Error)
+			require.NotNil(t, winner.Result)
+		}
+
+		// No quota was waived because internal-purple already satisfied type:internal.
+		assert.Equal(t, before, waiverCounterValue(t, "type:internal", waiverReasonMissingData))
+	})
+
+	t.Run("permanent_missing_data_tie_still_disputes", func(t *testing.T) {
+		analysis := analyze(cfg, []*execResult{
+			resultFrom(t, ext1, "0xfinalizedblock", 0),
+			resultFrom(t, int1, "0xfinalizedblock", 1),
+			errorFrom(int2, solanaMissingDataErr(-32009, "Slot was skipped", true), 2),
+			errorFrom(ext2, solanaMissingDataErr(-32009, "Slot was skipped", true), 3),
+		})
+		require.False(t, analysis.hasRemaining())
+
+		winner := winnerOf(cfg, analysis)
+		require.NotNil(t, winner.Error, "NonEmpty vs permanent skipped-slot tie must dispute")
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "got: %v", winner.Error)
+	})
+
+	t.Run("transient_missing_data_outnumbers_quota_satisfying_non_empty", func(t *testing.T) {
+		cfg5 := &config{
+			maxParticipants:         5,
+			agreementThreshold:      2,
+			preferNonEmpty:          true,
+			disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+			lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			requiredParticipants:    waivedInternalExternalReqs(3),
+		}
+		int3 := taggedUpstream("internal-blue", "type:internal")
+
+		before := waiverCounterValue(t, "type:internal", waiverReasonMissingData)
+
+		// 3 transient -32004 vs 2 agreeing NonEmpty (1 internal + 1 external).
+		// NonEmpty already satisfies both quotas without waiving; round is complete.
+		analysis := analyze(cfg5, []*execResult{
+			resultFrom(t, ext1, "0xfinalizedblock", 0),
+			resultFrom(t, int1, "0xfinalizedblock", 1),
+			errorFrom(int2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 2),
+			errorFrom(int3, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 3),
+			errorFrom(ext2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 4),
+		})
+		require.False(t, analysis.hasRemaining())
+
+		winner := winnerOf(cfg5, analysis)
+		require.Nil(t, winner.Error, "quota-satisfying NonEmpty must win over outnumbering transient -32004, got: %v", winner.Error)
+		require.NotNil(t, winner.Result)
+		assert.Equal(t, before, waiverCounterValue(t, "type:internal", waiverReasonMissingData))
+	})
+
+	t.Run("mid_round_with_remaining_participants_does_not_promote", func(t *testing.T) {
+		cfg5 := &config{
+			maxParticipants:         5,
+			agreementThreshold:      2,
+			preferNonEmpty:          true,
+			disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+			lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			requiredParticipants:    waivedInternalExternalReqs(3),
+		}
+		lg := zerolog.Nop()
+		e := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg5}}
+
+		// 2 NonEmpty vs 2 transient -32004, with 5th participant still in flight.
+		analysis := analyze(cfg5, []*execResult{
+			resultFrom(t, ext1, "0xfinalizedblock", 0),
+			resultFrom(t, int1, "0xfinalizedblock", 1),
+			errorFrom(int2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 2),
+			errorFrom(ext2, solanaMissingDataErr(-32004, "Block not available for slot 481463953", false), 3),
+		})
+		require.True(t, analysis.hasRemaining())
+
+		winner := e.determineWinner(context.Background(), &lg, analysis)
+		require.NotNil(t, winner.Error, "mid-round tie must defer until remaining participants finish")
+		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "got: %v", winner.Error)
+		_, sc := e.shouldShortCircuit(winner, analysis)
+		assert.False(t, sc, "must not short-circuit while 5th participant is still in flight")
+	})
+}
+
+func consensusUpstreamErrorCount(t *testing.T, labels metricsLabels, upstreamId, respType, errCode string) float64 {
+	t.Helper()
+	var m dto.Metric
+	err := telemetry.MetricConsensusUpstreamErrors.WithLabelValues(
+		labels.projectId,
+		labels.networkId,
+		upstreamId,
+		labels.category,
+		labels.finalityStr,
+		respType,
+		errCode,
+		labels.userId,
+		labels.agentName,
+	).Write(&m)
+	require.NoError(t, err)
+	return m.GetCounter().GetValue()
+}
+
+// Verify trackAndPunishMisbehavingUpstreams resolves error winners via
+// analysis.groupOf(winner) rather than falling back to the largest-count group.
+// In 3-pruned-internals (-32001) vs 2-archive-externals (-32009), the promoted
+// winner is missingdata:permanent (count 2): the 2 archive externals must be
+// treated as agreeing (0 upstream error increments), the 3 pruned internals as
+// disagreeing consensus errors (not misbehavior), and nobody punished.
+func TestPermanentMissingDataPromotion_MisbehaviorTracksPromotedWinnerGroup(t *testing.T) {
+	t.Run("promoted_permanent_missing_data_resolves_winner_group", func(t *testing.T) {
+		cfg := &config{
+			maxParticipants:         5,
+			agreementThreshold:      2,
+			preferNonEmpty:          true,
+			disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+			lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			requiredParticipants:    waivedInternalExternalReqs(3),
+		}
+		int1 := taggedUpstream("misbeh-int-1", "type:internal")
+		int2 := taggedUpstream("misbeh-int-2", "type:internal")
+		int3 := taggedUpstream("misbeh-int-3", "type:internal")
+		ext1 := taggedUpstream("misbeh-ext-1", "type:external")
+		ext2 := taggedUpstream("misbeh-ext-2", "type:external")
+
+		labels := metricsLabels{
+			projectId:   "proj-perm-md-misbeh",
+			networkId:   "svm:mainnet",
+			method:      "getBlock",
+			category:    "getBlock",
+			finalityStr: "finalized",
+			finality:    common.DataFinalityStateFinalized,
+			userId:      "u",
+			agentName:   "ag",
+		}
+
+		e := newPunishingExecutor(t, cfg, nil, zerolog.Disabled)
+		lg := zerolog.Nop()
+		analysis := analyze(cfg, []*execResult{
+			errorFrom(int1, solanaMissingDataErr(-32001, "pruned", false), 0),
+			errorFrom(int2, solanaMissingDataErr(-32001, "pruned", false), 1),
+			errorFrom(int3, solanaMissingDataErr(-32001, "pruned", false), 2),
+			errorFrom(ext1, solanaMissingDataErr(-32009, "skipped", true), 3),
+			errorFrom(ext2, solanaMissingDataErr(-32009, "skipped", true), 4),
+		})
+		winner := e.determineWinner(context.Background(), &lg, analysis)
+		require.True(t, common.IsPermanentlyMissingData(winner.Error))
+		require.NotNil(t, analysis.groupOf(winner))
+		require.Equal(t, "missingdata:permanent", analysis.groupOf(winner).Hash)
+
+		beforeExt1 := consensusUpstreamErrorCount(t, labels, ext1.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+		beforeExt2 := consensusUpstreamErrorCount(t, labels, ext2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+		beforeInt1 := consensusUpstreamErrorCount(t, labels, int1.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+		beforeInt2 := consensusUpstreamErrorCount(t, labels, int2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+		beforeInt3 := consensusUpstreamErrorCount(t, labels, int3.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+
+		e.trackAndPunishMisbehavingUpstreams(&lg, nil, labels, winner, analysis)
+
+		// Winning archive externals must NOT be charged as disagreeing errors.
+		assert.Equal(t, beforeExt1, consensusUpstreamErrorCount(t, labels, ext1.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		assert.Equal(t, beforeExt2, consensusUpstreamErrorCount(t, labels, ext2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		// Pruned internals disagree with the promoted permanent group and are tracked as upstream errors (not misbehavior).
+		assert.Equal(t, beforeInt1+1, consensusUpstreamErrorCount(t, labels, int1.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		assert.Equal(t, beforeInt2+1, consensusUpstreamErrorCount(t, labels, int2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		assert.Equal(t, beforeInt3+1, consensusUpstreamErrorCount(t, labels, int3.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+
+		for _, u := range []common.Upstream{int1, int2, int3, ext1, ext2} {
+			assert.Equal(t, 0, misbehaviorCount(u), "consensus errors must not record data misbehavior for %s", u.Id())
+		}
+	})
+
+	t.Run("promoted_non_empty_over_transient_missing_data_does_not_punish_lagging_peers", func(t *testing.T) {
+		cfg := &config{
+			maxParticipants:         4,
+			agreementThreshold:      2,
+			preferNonEmpty:          true,
+			disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+			lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+			requiredParticipants:    waivedInternalExternalReqs(2),
+		}
+		int1 := taggedUpstream("tip-int-1", "type:internal")
+		int2 := taggedUpstream("tip-int-2", "type:internal")
+		ext1 := taggedUpstream("tip-ext-1", "type:external")
+		ext2 := taggedUpstream("tip-ext-2", "type:external")
+
+		labels := metricsLabels{
+			projectId:   "proj-tip-tie-misbeh",
+			networkId:   "svm:mainnet",
+			method:      "getBlock",
+			category:    "getBlock",
+			finalityStr: "finalized",
+			finality:    common.DataFinalityStateFinalized,
+			userId:      "u",
+			agentName:   "ag",
+		}
+
+		e := newPunishingExecutor(t, cfg, nil, zerolog.Disabled)
+		lg := zerolog.Nop()
+		analysis := analyze(cfg, []*execResult{
+			resultFrom(t, ext1, "0xfinalizedblock", 0),
+			resultFrom(t, int1, "0xfinalizedblock", 1),
+			errorFrom(int2, solanaMissingDataErr(-32004, "Block not available", false), 2),
+			errorFrom(ext2, solanaMissingDataErr(-32004, "Block not available", false), 3),
+		})
+		winner := e.determineWinner(context.Background(), &lg, analysis)
+		require.Nil(t, winner.Error)
+		require.NotNil(t, winner.Result)
+
+		beforeInt2 := consensusUpstreamErrorCount(t, labels, int2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+		beforeExt2 := consensusUpstreamErrorCount(t, labels, ext2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData")
+
+		e.trackAndPunishMisbehavingUpstreams(&lg, nil, labels, winner, analysis)
+
+		// Lagging -32004 peers are tracked as consensus upstream errors, never as data misbehavior.
+		assert.Equal(t, beforeInt2+1, consensusUpstreamErrorCount(t, labels, int2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		assert.Equal(t, beforeExt2+1, consensusUpstreamErrorCount(t, labels, ext2.Id(), ResponseTypeConsensusError.String(), "ErrEndpointMissingData"))
+		for _, u := range []common.Upstream{int1, int2, ext1, ext2} {
+			assert.Equal(t, 0, misbehaviorCount(u), "lagging transient MissingData must not record misbehavior for %s", u.Id())
+		}
+	})
+}

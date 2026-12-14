@@ -1563,6 +1563,27 @@ func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logg
 	}
 	reasons := e.waivedQuotas(ctx, analysis, cand)
 	if len(reasons) == 0 {
+		// When waiveAgreementOnMissingData is opted in, rules.go synthesizes
+		// ErrConsensusDispute on a NonEmpty-vs-MissingData tie so this path
+		// can decide it. If the lone NonEmpty candidate ALREADY strictly
+		// satisfies every requiredParticipants quota (no waiver needed — e.g.
+		// moving-tip lag where 1 internal + 1 external have the finalized
+		// block while 1 internal + 1 external return transient -32004),
+		// promote it once the round is complete and every competing
+		// at-threshold group is transient MissingData (never permanent
+		// MissingData, Empty, or execution revert).
+		if anyMissingDataWaiverOptIn(e.config.requiredParticipants) &&
+			!analysis.hasRemaining() &&
+			competingAtThresholdGroupsAreTransientMissingData(analysis, cand, e.config.agreementThreshold) {
+			agreeing := e.agreeingResults(analysis, cand)
+			if resultsSatisfyAgreementQuotas(agreeing, e.config.requiredParticipants) {
+				lg.Debug().
+					Str("hash", cand.Hash).
+					Int("count", cand.Count).
+					Msg("promoted lone quota-satisfying non-empty group over tied transient missing-data abstention")
+				return &slotResult{Result: cand.LargestResult}
+			}
+		}
 		e.logEmptyWaiverUnproven(ctx, lg, analysis, cand)
 		return nil
 	}
@@ -1652,6 +1673,34 @@ func groupIsPermanentMissingData(g *responseGroup) bool {
 	}
 	for _, r := range g.Results {
 		if r == nil || r.Err == nil || !common.IsPermanentlyMissingData(r.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+func groupIsTransientMissingData(g *responseGroup) bool {
+	if g == nil || len(g.Results) == 0 {
+		return false
+	}
+	for _, r := range g.Results {
+		if r == nil || r.Err == nil || !common.HasErrorCode(r.Err, common.ErrCodeEndpointMissingData) || common.IsPermanentlyMissingData(r.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+func competingAtThresholdGroupsAreTransientMissingData(
+	analysis *consensusAnalysis,
+	cand *responseGroup,
+	threshold int,
+) bool {
+	for _, g := range analysis.groups {
+		if g == nil || g == cand || g.Count < threshold {
+			continue
+		}
+		if g.ResponseType != ResponseTypeConsensusError || !groupIsTransientMissingData(g) {
 			return false
 		}
 	}
