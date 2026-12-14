@@ -123,6 +123,9 @@ func (p *PreparedProject) executeShadowRequests(
 	}
 
 	method, _ := origReq.Method()
+	if common.IsTxBroadcastMethod(method) && (resp == nil || primaryErr != nil) {
+		return
+	}
 
 	var (
 		originalSize       int
@@ -146,6 +149,9 @@ func (p *PreparedProject) executeShadowRequests(
 			primaryPresence = resp.ResultPresence(ctx).String()
 		}
 		resp.RUnlock()
+		if common.IsTxBroadcastMethod(method) && primaryEnvelopeErr {
+			return
+		}
 		if primaryFinality == common.DataFinalityStateUnknown {
 			if pf := resp.Finality(ctx); pf != common.DataFinalityStateUnknown {
 				primaryFinality = pf

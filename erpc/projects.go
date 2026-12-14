@@ -453,6 +453,9 @@ func (p *PreparedProject) dispatchShadow(
 			}
 			return
 		}
+		if common.IsTxBroadcastMethod(method) && jrr.Error != nil {
+			return
+		}
 		jrc, cerr := jrr.Clone()
 		if cerr != nil {
 			lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
@@ -466,6 +469,9 @@ func (p *PreparedProject) dispatchShadow(
 		cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
 		cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
 		go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, finality)
+		return
+	}
+	if common.IsTxBroadcastMethod(method) {
 		return
 	}
 	if shouldMirrorPrimaryError(nq, err) {

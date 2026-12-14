@@ -561,6 +561,14 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	assert.Empty(t, f.prj.shadowTargets(f.network, pinnedResp.Request(), send, f.network.ShadowUpstreams()), "pinned send excluding broadcast shadow picks no shadow targets")
 	assert.Equal(t, 0, broadcastHits.count(), "pinned send must not dispatch to excluded broadcast shadow")
 
+	// Failed primary sends (JSON-RPC error or primary transport error) must not be forwarded to broadcast shadows.
+	errSendResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		"", `{"code":-32000,"message":"insufficient funds"}`)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, errSendResp.Request(), send, f.network.ShadowUpstreams()), errSendResp.Request(), errSendResp, nil, common.DataFinalityStateUnknown)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, errSendResp.Request(), send, f.network.ShadowUpstreams()), errSendResp.Request(), nil, errors.New("primary unavailable"), common.DataFinalityStateUnknown)
+	assert.Equal(t, 0, broadcastHits.count(), "failed primary sends must not dispatch to broadcast shadows")
+
 	// Unpinned send reaches the broadcast shadow once and skips non-broadcast shadows.
 	sendResp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
