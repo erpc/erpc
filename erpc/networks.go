@@ -2761,7 +2761,7 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// does the list stay as is, so the request fails with the descriptive
 	// per-upstream "method ignored" error.
 	if eligible, dropped := common.FilterMethodEligible(upsList, method); dropped > 0 {
-		if len(eligible) == 0 {
+		if len(eligible) == 0 && !n.isStatefulMethod(method) {
 			eligible = n.capableLeftOut(ctx, method)
 			if len(eligible) > 0 {
 				upstreamSpan.SetAttributes(attribute.Int("upstreams.capable_left_out", len(eligible)))
@@ -4082,6 +4082,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
 				if n.cfg.Architecture == common.ArchitectureEvm {
 					fallbacks = evm.FilterFreshTagState(execSpanCtx, n, effectiveReq, fallbacks)
+				}
+				if n.Architecture() == common.ArchitectureSvm && svm.IsHistoryMethod(method) {
+					fallbacks = svm.OrderByHistoryDepth(fallbacks, func(a, b common.Upstream) bool {
+						return !n.cfg.Failover.Enabled() || isFallbackTier(a) == isFallbackTier(b)
+					})
 				}
 				fallbacks = gasShortLast(execSpanCtx, effectiveReq, fallbacks)
 				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)

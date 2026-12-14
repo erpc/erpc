@@ -878,7 +878,7 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 	excludeFallbacksOnly := func(cfg *common.NetworkConfig) {
 		cfg.SelectionPolicy = &common.SelectionPolicyConfig{
 			EvalInterval: 0,
-			EvalFunc:     `(ups, _ctx) => ups.filter(u => !(u.config.tags || []).includes('tier:fallback'))`,
+			EvalFunc:     `(ups, _ctx) => ups.filter(u => !u.id.startsWith('fallback-'))`,
 		}
 	}
 
@@ -887,7 +887,7 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		var fallbackCalls atomic.Int32
+		var primary1Calls, fallbackCalls atomic.Int32
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8",
 			fallbackLatest: "0x3e8",
@@ -908,7 +908,11 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 					Post("").
 					Persist().
 					Filter(func(r *http.Request) bool {
-						return r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_newFilter")
+						if r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_newFilter") {
+							primary1Calls.Add(1)
+							return true
+						}
+						return false
 					}).
 					Reply(429).
 					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}`))
@@ -929,6 +933,8 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 				}
 			},
 		})
+		require.Len(t, network.policyEngine.GetOrdered(network.networkId, "*", "*"), 2,
+			"precondition: only primaries are in the policy order")
 		counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_newFilter", "capacity")
 		before := promUtil.ToFloat64(counter)
 
@@ -939,6 +945,8 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 			resp.Release()
 		}
 		require.Error(t, err, "stateful method must not expand to excluded upstreams after 429")
+		assert.EqualValues(t, 1, primary1Calls.Load(), "sole routed primary-1 must have been tried and returned 429")
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded), "got %v", err)
 		assert.EqualValues(t, 0, fallbackCalls.Load(), "excluded upstreams must receive no stateful filter creation")
 		assert.Equal(t, before, promUtil.ToFloat64(counter))
 	})
@@ -1142,5 +1150,217 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 		}
 		require.Error(t, err2, "when every left-out fallback is stale, capacity escape must not serve stale state")
 		assert.EqualValues(t, 0, staleBalanceCalls.Load())
+	})
+
+	t.Run("stateful creation does not rescue to excluded node under asymmetric method filters", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var primary1PollCalls, fallback1CreateCalls, fallback1PollCalls atomic.Int32
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			configure: func(cfgs []*common.UpstreamConfig) {
+				for _, cfg := range cfgs {
+					switch cfg.Id {
+					case "primary-1":
+						// Serves polling (eth_getFilterChanges) but ignores creation (eth_newFilter).
+						cfg.IgnoreMethods = []string{"eth_newFilter"}
+					case "primary-2":
+						cfg.IgnoreMethods = []string{"eth_newFilter", "eth_getFilterChanges"}
+					case "fallback-2":
+						cfg.IgnoreMethods = []string{"eth_newFilter", "eth_getFilterChanges"}
+					}
+				}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				excludeFallbacksOnly(cfg)
+				cfg.Methods = &common.MethodsConfig{}
+				require.NoError(t, cfg.Methods.SetDefaults())
+			},
+			mocks: func() {
+				gock.New("http://rpc1.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_getFilterChanges") {
+							primary1PollCalls.Add(1)
+							return true
+						}
+						return false
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":2,"result":[]}`))
+				gock.New("http://rpc3.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						if r.URL.Host == "rpc3.localhost" && strings.Contains(body, "eth_newFilter") {
+							fallback1CreateCalls.Add(1)
+							return true
+						}
+						return false
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xfilterB"}`))
+				gock.New("http://rpc3.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						if r.URL.Host == "rpc3.localhost" && strings.Contains(body, "eth_getFilterChanges") {
+							fallback1PollCalls.Add(1)
+							return true
+						}
+						return false
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":2,"result":[]}`))
+			},
+		})
+		counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_newFilter", "no_capable_in_order")
+		before := promUtil.ToFloat64(counter)
+
+		createReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{}]}`))
+		createReq.SetNetwork(network)
+		resp, err := network.Forward(ctx, createReq)
+		if resp != nil {
+			resp.Release()
+		}
+		require.Error(t, err, "stateful filter creation must fail rather than rescuing to excluded fallback-1")
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeNotImplemented), "got %v", err)
+		assert.EqualValues(t, 0, fallback1CreateCalls.Load(), "excluded fallback-1 must not receive eth_newFilter")
+		assert.Equal(t, before, promUtil.ToFloat64(counter))
+
+		// Subsequent polling still targets primary-1 (the policy-selected node).
+		pollReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["0x1"]}`))
+		pollReq.SetNetwork(network)
+		pollResp, pollErr := network.Forward(ctx, pollReq)
+		require.NoError(t, pollErr)
+		require.NotNil(t, pollResp)
+		pollResp.Release()
+		assert.EqualValues(t, 1, primary1PollCalls.Load())
+		assert.EqualValues(t, 0, fallback1PollCalls.Load())
+	})
+
+	t.Run("capacity escape preserves Solana history-depth order", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// sol-routed (floor 900) is routed and returns 429.
+		// sol-shallow (floor 800) precedes sol-archival (floor 10) in registry order;
+		// OrderByHistoryDepth must try sol-archival first on capacity escape.
+		util.SetupMocksForSvmStatePollerWithFirstAvailable("sol-routed.localhost", 1000, 1000, 1000, 900)
+		util.SetupMocksForSvmStatePollerWithFirstAvailable("sol-shallow.localhost", 1000, 1000, 1000, 800)
+		util.SetupMocksForSvmStatePollerWithFirstAvailable("sol-archival.localhost", 1000, 1000, 1000, 10)
+
+		var shallowCalls atomic.Int32
+		gock.New("http://sol-routed.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return r.URL.Host == "sol-routed.localhost" && strings.Contains(util.SafeReadBody(r), "getSignaturesForAddress")
+			}).
+			Reply(429).
+			BodyString("Too Many Requests")
+		gock.New("http://sol-shallow.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host == "sol-shallow.localhost" && strings.Contains(util.SafeReadBody(r), "getSignaturesForAddress") {
+					shallowCalls.Add(1)
+					return true
+				}
+				return false
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []map[string]interface{}{{"signature": "sigShallow", "slot": 850}},
+			})
+		gock.New("http://sol-archival.localhost").
+			Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return r.URL.Host == "sol-archival.localhost" && strings.Contains(util.SafeReadBody(r), "getSignaturesForAddress")
+			}).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  []map[string]interface{}{{"signature": "sigArchival", "slot": 50}},
+			})
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: common.DriverMemory,
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+		require.NoError(t, err)
+
+		slotAvail := &common.SvmBlockAvailabilityConfig{
+			Lower: &common.SvmAvailabilityBoundConfig{FirstAvailableSlotPlus: i64(0)},
+		}
+		reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
+			Id: "svm_capable_escape_depth",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureSvm,
+				Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+				SelectionPolicy: &common.SelectionPolicyConfig{
+					EvalInterval: 0,
+					EvalFunc:     `(ups, _ctx) => ups.filter(u => u.id === 'sol-routed')`,
+				},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{Id: "sol-routed", Type: common.UpstreamTypeSvm, Endpoint: "http://sol-routed.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta", BlockAvailability: slotAvail}},
+				{Id: "sol-shallow", Type: common.UpstreamTypeSvm, Endpoint: "http://sol-shallow.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta", BlockAvailability: slotAvail}},
+				{Id: "sol-archival", Type: common.UpstreamTypeSvm, Endpoint: "http://sol-archival.localhost", Svm: &common.SvmUpstreamConfig{Cluster: "mainnet-beta", BlockAvailability: slotAvail}},
+			},
+		}}, ssr, nil, nil, rlr, thirdparty.NewVendorsRegistry(), nil, nil)
+		require.NoError(t, err)
+		reg.Bootstrap(ctx)
+
+		prj, err := reg.GetProject("svm_capable_escape_depth")
+		require.NoError(t, err)
+		nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
+		require.NoError(t, err)
+
+		// Wait until both escape upstreams' ledger floors are measured.
+		require.Eventually(t, func() bool {
+			var shallowFloor, archivalFloor int64
+			var shallowOK, archivalOK bool
+			for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId) {
+				sp := u.SvmStatePoller()
+				if sp == nil {
+					continue
+				}
+				switch u.Id() {
+				case "sol-shallow":
+					shallowFloor, shallowOK = sp.FirstAvailableSlot()
+				case "sol-archival":
+					archivalFloor, archivalOK = sp.FirstAvailableSlot()
+				}
+			}
+			return shallowOK && archivalOK && shallowFloor == 800 && archivalFloor == 10
+		}, 5*time.Second, 20*time.Millisecond)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getSignaturesForAddress","params":["addr",{"limit":5}]}`))
+		req.SetNetwork(nw)
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, string(jrr.GetResultBytes()), "sigArchival")
+		assert.EqualValues(t, 0, shallowCalls.Load(), "OrderByHistoryDepth must try archival escape before shallow escape")
 	})
 }
