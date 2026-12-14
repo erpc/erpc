@@ -44,16 +44,17 @@ func (n *Network) allowsPeerReceiptsPull() bool {
 		(n.meshCfg == nil || n.meshCfg.Pipelines == nil || n.meshCfg.Pipelines.ChainTracker.IsEnabled())
 }
 
-// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts,
-// eth_getTransactionReceipt, or tip-window eth_getLogs directly from
-// ChainTracker held memory (or a bounded <=5ms verified peer mesh pull) before
-// hitting external caches or upstreams.
+// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts and
+// eth_getTransactionReceipt from locally held ChainTracker memory, and
+// tip-window eth_getLogs from local memory or a bounded <=5ms verified peer
+// mesh pull before hitting external caches or upstreams.
 //
 // Guards:
 //   - Skips if SkipCacheRead directive is set (caller asked for fresh upstream).
 //   - Skips internal tracker/prober requests (UpstreamPolicies != Configured).
 //   - Skips requests governed by a consensus failsafe policy.
-//   - Uses the request's use-upstream selector lane tracker when pinned.
+//   - For a non-empty use-upstream selector, uses a tracker ONLY when a
+//     dedicated partition lane exists for that selection; otherwise falls through.
 func (n *Network) tryTrackerHeldAnswer(
 	ctx context.Context,
 	lg *zerolog.Logger,
@@ -77,9 +78,14 @@ func (n *Network) tryTrackerHeldAnswer(
 
 	sel := ""
 	if d := req.Directives(); d != nil {
-		sel = d.UseUpstream
+		sel = strings.TrimSpace(d.UseUpstream)
 	}
-	t := n.laneTracker(sel)
+	var t *evm.ChainTracker
+	if sel == "" {
+		t = n.chainTracker
+	} else if l := n.laneFor(sel); l != nil && l.key != "" {
+		t = n.trackerOf(l)
+	}
 	if t == nil {
 		return nil, false
 	}
