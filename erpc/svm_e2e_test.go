@@ -1328,6 +1328,8 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "11500", string(jrr.GetResultBytes()),
 			"stale idle backups must not pin the majority median when the busy upstream returns live slot 11500")
+		assert.Equal(t, int64(10_000), net.SvmHighestFinalizedSlot(ctx),
+			"strict all-voter majority (IsSlotProvenRooted) must stay at 10000 while only one upstream advanced")
 
 		// No backward regression: once idle1 and idle2 advance to 12000 and age
 		// out, a lagging busy response (11500) must still be upgraded to 12000.
@@ -1346,6 +1348,57 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "12000", string(jrr2.GetResultBytes()),
 			"a lone lagging upstream must not pull getSlot(finalized) backwards below the prior majority 12000")
+	})
+
+	t.Run("MultiUpstream_FreshPoolStillCapsRogueUpstream", func(t *testing.T) {
+		const (
+			rogueHost   = "svm-fresh-rogue.localhost"
+			honestHost1 = "svm-fresh-honest1.localhost"
+			honestHost2 = "svm-fresh-honest2.localhost"
+		)
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		// All three upstreams are freshly polled at 10000; then the rogue upstream
+		// returns an inflated 999999 while honestHost1 and honestHost2 remain fresh.
+		setupLongDebounceHost(rogueHost, 10_060, 10_000, 10_060, 999_999)
+		setupLongDebounceHost(honestHost1, 10_060, 10_000, 10_060, 10_000)
+		setupLongDebounceHost(honestHost2, 10_060, 10_000, 10_060, 10_000)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		net, upsReg := setupTestSvmNetworkFromConfig(t, ctx, &common.NetworkConfig{
+			Architecture: common.ArchitectureSvm,
+			Svm: &common.SvmNetworkConfig{
+				Cluster:             "mainnet-beta",
+				Commitment:          "finalized",
+				StatePollerDebounce: common.Duration(400 * time.Millisecond),
+			},
+		}, []*common.UpstreamConfig{
+			svmUpstreamConfig("rogue", rogueHost),
+			svmUpstreamConfig("honest1", honestHost1),
+			svmUpstreamConfig("honest2", honestHost2),
+		})
+
+		require.Eventually(t, func() bool {
+			for _, u := range upsReg.GetNetworkUpstreams(ctx, util.SvmNetworkId("", "mainnet-beta")) {
+				sp := u.SvmStatePoller()
+				if sp == nil || sp.IsObjectNull() || sp.FinalizedSlot() != 10_000 {
+					return false
+				}
+			}
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`))
+		req.SetDirectives(&common.RequestDirectives{UseUpstream: "rogue"})
+		slotResp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err)
+		jrr, err := slotResp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, "10000", string(jrr.GetResultBytes()),
+			"in a freshly polled pool, a lone rogue upstream must still be capped by the fresh majority")
 	})
 }
 

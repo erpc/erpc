@@ -400,6 +400,7 @@ func (finalizedNetwork) Logger() *zerolog.Logger                               {
 func (finalizedNetwork) GetMethodMetrics(string) common.TrackedMetrics         { return nil }
 func (finalizedNetwork) SvmHighestLatestSlot(context.Context) int64            { return 0 }
 func (finalizedNetwork) SvmHighestFinalizedSlot(context.Context) int64         { return 0 }
+func (finalizedNetwork) SvmAdvertisedFinalizedSlot(context.Context) int64      { return 0 }
 func (finalizedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64      { return 0 }
 func (finalizedNetwork) SvmHighestLatestSlotMax(context.Context) int64         { return 0 }
 func (finalizedNetwork) SvmHighestIndexedSlot(context.Context) int64           { return 0 }

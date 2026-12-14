@@ -2390,44 +2390,51 @@ func (n *Network) svmTipFreshnessWindow() time.Duration {
 	return w
 }
 
-// svmServedTip returns max(freshMajority, allMajority): when active upstreams
-// have observations within svmTipFreshnessWindow while idle backups hold stale
-// snapshots from a long debounce, the fresh voters advance the tip instead of
-// letting the stale majority pin it; keeping allMajority as a floor ensures a
-// lone lagging upstream cannot pull the tip backwards after a quiet spell.
-func (n *Network) svmServedTip(ctx context.Context, useFinalized bool) int64 {
-	all, fresh := n.gatherSvmTipInputs(ctx, useFinalized)
-	allTip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
-	if len(fresh) == 0 {
-		return allTip
-	}
-	freshTip := common.PickServedTip(fresh, common.ServedTipQuorumMajority).Tip
-	if freshTip > allTip {
-		return freshTip
-	}
-	return allTip
-}
-
-// SvmHighestLatestSlot returns the majority-vote latest slot across SVM
-// upstreams. Uses common.PickServedTip with a strict-majority quorum so a single
-// fast/rogue upstream cannot inflate the served tip.
+// SvmHighestLatestSlot returns the strict all-voter majority latest slot
+// across SVM upstreams. Used by CorroboratedHead and the processed getSlot
+// floor, where a quorum of voters is required.
 func (n *Network) SvmHighestLatestSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestLatestSlot")
 	defer span.End()
-	tip := n.svmServedTip(ctx, false)
+	all, _ := n.gatherSvmTipInputs(ctx, false)
+	tip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
 	span.SetAttributes(attribute.Int64("highest_latest_slot", tip))
 	return tip
 }
 
-// SvmHighestFinalizedSlot is the finalized-slot counterpart: the MAJORITY tip.
-// Used by the slot-lag consensus filter as the reference "pool leader" value
-// and by networkPostForward_getSlot to advertise a head to clients. Rejection
-// gates want SvmHighestFinalizedSlotMax instead.
+// SvmHighestFinalizedSlot returns the strict all-voter majority finalized slot
+// across SVM upstreams. Used by IsSlotProvenRooted (retry permanence) where
+// failing closed on stale backups is safer than trusting a lone fresh voter.
 func (n *Network) SvmHighestFinalizedSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestFinalizedSlot")
 	defer span.End()
-	tip := n.svmServedTip(ctx, true)
+	all, _ := n.gatherSvmTipInputs(ctx, true)
+	tip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
 	span.SetAttributes(attribute.Int64("highest_finalized_slot", tip))
+	return tip
+}
+
+// SvmAdvertisedFinalizedSlot returns max(freshMajority, allMajority) for
+// getSlot(finalized) advertising: when active upstreams hold observations
+// within svmTipFreshnessWindow while idle backups hold stale snapshots from a
+// long statePollerDebounce, the fresh voters advance getSlot(finalized)
+// instead of letting the stale majority freeze it. Keeping allMajority as a
+// floor ensures a lone lagging upstream cannot pull the tip backwards after a
+// quiet spell. In a freshly polled pool every active peer votes in fresh, so a
+// lone rogue upstream is still capped; under a long debounce where only one
+// upstream serves traffic, that sole fresh voter drives getSlot(finalized).
+func (n *Network) SvmAdvertisedFinalizedSlot(ctx context.Context) int64 {
+	_, span := common.StartDetailSpan(ctx, "Network.SvmAdvertisedFinalizedSlot")
+	defer span.End()
+	all, fresh := n.gatherSvmTipInputs(ctx, true)
+	allTip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
+	tip := allTip
+	if len(fresh) > 0 {
+		if freshTip := common.PickServedTip(fresh, common.ServedTipQuorumMajority).Tip; freshTip > tip {
+			tip = freshTip
+		}
+	}
+	span.SetAttributes(attribute.Int64("advertised_finalized_slot", tip))
 	return tip
 }
 

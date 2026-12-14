@@ -1324,18 +1324,21 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	// shred observation exists (cold poller or getMaxShredInsertSlot unsupported)
 	// fall back to finalizedTip - 32.
 	//
-	// finalizedTip here is the MAJORITY tip (SvmHighestFinalizedSlot), not the
-	// pool max the getBlock guard bounds by: advertising a head is where a lone
-	// rogue upstream must not inflate what we promise. The asymmetry is safe in
-	// one direction only, and this is that direction — every slot we advertise
-	// is at or below the guard's served bound.
+	// finalizedTip here is SvmAdvertisedFinalizedSlot: max(freshMajority,
+	// allMajority). In a freshly polled pool every active upstream votes in
+	// fresh, so a lone rogue upstream cannot inflate what we advertise; under a
+	// long statePollerDebounce where idle backups age out, the active upstream(s)
+	// serving traffic can still advance getSlot(finalized) without weakening the
+	// strict all-voter majority that SvmHighestFinalizedSlot keeps for
+	// IsSlotProvenRooted. Every advertised slot stays at or below the getBlock
+	// guard's pool-max bound.
 	const finalizedIndexingLagFallback = 32
 
 	commitment := effectiveCommitment(ctx, network, nq)
 	var highestSlot int64
 	switch commitment {
 	case "finalized":
-		finalizedTip := svmNet.SvmHighestFinalizedSlot(reqCtx)
+		finalizedTip := svmNet.SvmAdvertisedFinalizedSlot(reqCtx)
 		if finalizedTip > 0 {
 			if lag, known := svmNet.SvmFinalizedIndexingLag(reqCtx); known {
 				highestSlot = finalizedTip - lag

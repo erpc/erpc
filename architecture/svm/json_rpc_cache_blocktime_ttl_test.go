@@ -37,9 +37,10 @@ func (n *blockTimeNetwork) Logger() *zerolog.Logger {
 	l := log.Logger
 	return &l
 }
-func (n *blockTimeNetwork) GetMethodMetrics(string) common.TrackedMetrics { return nil }
-func (n *blockTimeNetwork) SvmHighestLatestSlot(context.Context) int64    { return 0 }
-func (n *blockTimeNetwork) SvmHighestFinalizedSlot(context.Context) int64 { return 0 }
+func (n *blockTimeNetwork) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
+func (n *blockTimeNetwork) SvmHighestLatestSlot(context.Context) int64       { return 0 }
+func (n *blockTimeNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return 0 }
+func (n *blockTimeNetwork) SvmAdvertisedFinalizedSlot(context.Context) int64 { return 0 }
 func (n *blockTimeNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 {
 	return 0
 }
@@ -239,11 +240,10 @@ func (realtimeNetworkNoBlockTime) Logger() *zerolog.Logger {
 	l := log.Logger
 	return &l
 }
-func (realtimeNetworkNoBlockTime) GetMethodMetrics(string) common.TrackedMetrics { return nil }
-func (realtimeNetworkNoBlockTime) SvmHighestLatestSlot(context.Context) int64    { return 0 }
-func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlot(context.Context) int64 {
-	return 0
-}
+func (realtimeNetworkNoBlockTime) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
+func (realtimeNetworkNoBlockTime) SvmHighestLatestSlot(context.Context) int64       { return 0 }
+func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlot(context.Context) int64    { return 0 }
+func (realtimeNetworkNoBlockTime) SvmAdvertisedFinalizedSlot(context.Context) int64 { return 0 }
 func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlotMax(context.Context) int64 { return 0 }
 func (realtimeNetworkNoBlockTime) SvmHighestLatestSlotMax(context.Context) int64    { return 0 }
 func (realtimeNetworkNoBlockTime) SvmHighestIndexedSlot(context.Context) int64      { return 0 }
