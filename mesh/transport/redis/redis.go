@@ -21,10 +21,8 @@ const (
 	defaultKeyPrefix     = "erpc:mesh:v1"
 	defaultMaxPushBytes  = 65536
 	defaultMaxStoreBytes = 16 << 20
-	zstdMagic0           = 0x28
-	zstdMagic1           = 0xb5
-	zstdMagic2           = 0x2f
-	zstdMagic3           = 0xfd
+	redisEncodingRaw     = byte(0x00)
+	redisEncodingZstd    = byte(0x01)
 )
 
 // Backend is the minimal Redis surface required by the Redis mesh transport.
@@ -324,17 +322,22 @@ func (r *RedisTransport) Get(ctx context.Context, scope transport.Scope, namespa
 	if len(raw) == 0 {
 		return nil, "", false, nil
 	}
-	if isZstdFrame(raw) {
-		dec, derr := transport.DecodeZstdBounded(raw, int64(r.opts.MaxStoreBytes))
+	switch raw[0] {
+	case redisEncodingRaw:
+		val := raw[1:]
+		if len(val) > r.opts.MaxStoreBytes {
+			return nil, "", false, nil
+		}
+		return val, "redis", true, nil
+	case redisEncodingZstd:
+		dec, derr := transport.DecodeZstdBounded(raw[1:], int64(r.opts.MaxStoreBytes))
 		if derr != nil {
 			return nil, "", false, nil
 		}
 		return dec, "redis", true, nil
-	}
-	if len(raw) > r.opts.MaxStoreBytes {
+	default:
 		return nil, "", false, nil
 	}
-	return raw, "redis", true, nil
 }
 
 func (r *RedisTransport) Put(ctx context.Context, scope transport.Scope, namespace, key string, val []byte, ttl time.Duration) error {
@@ -344,9 +347,16 @@ func (r *RedisTransport) Put(ctx context.Context, scope transport.Scope, namespa
 	if len(val) > r.opts.MaxStoreBytes {
 		return fmt.Errorf("mesh store payload %d exceeds limit %d", len(val), r.opts.MaxStoreBytes)
 	}
-	body := val
+	var body []byte
 	if len(val) >= 512 {
-		body = r.zenc.EncodeAll(val, nil)
+		comp := r.zenc.EncodeAll(val, nil)
+		body = make([]byte, 1+len(comp))
+		body[0] = redisEncodingZstd
+		copy(body[1:], comp)
+	} else {
+		body = make([]byte, 1+len(val))
+		body[0] = redisEncodingRaw
+		copy(body[1:], val)
 	}
 	var ttlPtr *time.Duration
 	if ttl > 0 {
@@ -371,8 +381,4 @@ func (r *RedisTransport) TryAcquireLease(ctx context.Context, scope transport.Sc
 		leaseKey = fmt.Sprintf("%s:lease:%s:%s:%s", r.opts.KeyPrefix, scope, r.opts.Self.Region, key)
 	}
 	return r.opts.Backend.TryAcquireHeadLease(ctx, leaseKey, r.opts.Self.ID, ttl)
-}
-
-func isZstdFrame(b []byte) bool {
-	return len(b) >= 4 && b[0] == zstdMagic0 && b[1] == zstdMagic1 && b[2] == zstdMagic2 && b[3] == zstdMagic3
 }

@@ -17,7 +17,6 @@ const (
 	sharedCounterTopicName = "shared/counter"
 	sharedHeadTopicName    = "poller/evm/latest"
 	sharedKVNamespace      = "shared/kv"
-	sharedLeaseNamespace   = "shared/lease"
 	headLeaseNamespace     = "poller/evm/latest"
 )
 
@@ -62,8 +61,9 @@ type ConnectorAdapter struct {
 }
 
 var (
-	_ data.Connector         = (*ConnectorAdapter)(nil)
-	_ data.HeadMeshConnector = (*ConnectorAdapter)(nil)
+	_ data.Connector             = (*ConnectorAdapter)(nil)
+	_ data.HeadMeshConnector     = (*ConnectorAdapter)(nil)
+	_ data.CounterOwnerPersister = (*ConnectorAdapter)(nil)
 )
 
 // NewConnectorAdapter creates a data.Connector + data.HeadMeshConnector backed
@@ -76,8 +76,10 @@ func NewConnectorAdapter(m *Mesh, scope transport.Scope) *ConnectorAdapter {
 		counterTopic: NewTopic[counterEnvelope](m, sharedCounterTopicName, scope),
 		headTopic:    NewTopic[headEnvelope](m, sharedHeadTopicName, scope),
 		kvStore:      NewStore(m, sharedKVNamespace, scope),
-		lockLease:    NewLease(m, sharedLeaseNamespace, scope),
-		headLease:    NewLease(m, headLeaseNamespace, scope),
+		// Share the KV namespace so the elected lock owner and KV owner for any
+		// counter key are always the exact same instance on direct transport.
+		lockLease:   NewLease(m, sharedKVNamespace, scope),
+		headLease:   NewLease(m, headLeaseNamespace, scope),
 		kv:           make(map[string]kvRecord),
 		counterSubs:  make(map[string]map[uint64]chan data.CounterInt64State),
 		headSubs:     make(map[string]map[uint64]chan data.SharedHeadState),
@@ -218,8 +220,18 @@ type noopMeshLock struct{}
 func (noopMeshLock) Unlock(_ context.Context) error { return nil }
 func (noopMeshLock) IsNil() bool                    { return false }
 
+// IsCounterOwner implements data.CounterOwnerPersister. Returns true on direct
+// P2P clusters when this instance is the single HRW KV owner for key.
+func (a *ConnectorAdapter) IsCounterOwner(key string) bool {
+	if len(a.mesh.Peers(a.scope)) == 0 {
+		return false
+	}
+	owner, ok := a.mesh.Transport().Owner(a.scope, sharedKVNamespace+"/"+kvKey(key, "value"))
+	return ok && owner.ID == a.mesh.Self().ID
+}
+
 func (a *ConnectorAdapter) Lock(ctx context.Context, key string, ttl, _ time.Duration) (data.DistributedLock, error) {
-	acquired, err := a.lockLease.TryAcquire(ctx, key, ttl)
+	acquired, err := a.lockLease.TryAcquire(ctx, kvKey(key, "value"), ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -258,23 +270,37 @@ func (a *ConnectorAdapter) WatchCounterInt64(_ context.Context, key string) (<-c
 }
 
 func (a *ConnectorAdapter) PublishCounterInt64(ctx context.Context, key string, value data.CounterInt64State) error {
+	// For unsubscribed keys (e.g. direct adapter usage or lazily created counters
+	// not yet registered on this owner), reconcile KV locally too because Publish
+	// does not echo back to self. Subscribed counters reconcile via processNewState
+	// and storeRemoteState so rollback guards are preserved.
+	a.subMu.RLock()
+	hasSubs := len(a.counterSubs[key]) > 0
+	a.subMu.RUnlock()
+	if !hasSubs {
+		a.reconcileOwnerCounterKV(key, value)
+	}
 	return a.counterTopic.Publish(ctx, key, counterEnvelope{Key: key, State: value})
 }
 
 func (a *ConnectorAdapter) dispatchCounter(key string, st data.CounterInt64State) {
-	// Keep the single elected HRW KV owner's authoritative snapshot up to date
-	// when a non-owner broadcasts a one-shot counter update (e.g. CordonAdmin)
-	// and skips Lock, so late-joining replicas still read the latest state.
-	a.reconcileOwnerCounterKV(key, st)
-
 	a.subMu.RLock()
-	for _, ch := range a.counterSubs[key] {
+	subs := a.counterSubs[key]
+	hasSubs := len(subs) > 0
+	for _, ch := range subs {
 		select {
 		case ch <- st:
 		default:
 		}
 	}
 	a.subMu.RUnlock()
+
+	// Only reconcile raw broadcasts directly into KV when no live counter
+	// subscriber owns key on this pod; live subscribers validate st through
+	// counter.processNewState before persisting via CounterOwnerPersister.
+	if !hasSubs {
+		a.reconcileOwnerCounterKV(key, st)
+	}
 }
 
 func (a *ConnectorAdapter) reconcileOwnerCounterKV(key string, st data.CounterInt64State) {

@@ -134,6 +134,11 @@ func NewTopic[T any](m *Mesh, name string, scope transport.Scope) *Topic[T] {
 	}
 }
 
+// Publish encodes val and hands it to the transport for asynchronous delivery.
+// On topic metrics, direction="sent",outcome="ok" records local publish
+// acceptance (enqueueing on direct transport or broker publish on Redis),
+// whereas peer-side direction="received",outcome="ok" and erpc_mesh_peers_active
+// provide end-to-end peer handshake and delivery evidence.
 func (t *Topic[T]) Publish(ctx context.Context, key string, val T) error {
 	payload, err := json.Marshal(val)
 	if err != nil {
