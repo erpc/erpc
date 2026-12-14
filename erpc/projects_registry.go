@@ -115,12 +115,12 @@ func NewProjectsRegistry(
 // AttachPeerMesh binds the peer mesh and initializes shared mesh hubs across
 // every prepared project and its networks registry.
 func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) {
-	if r == nil || m == nil {
+	if r == nil || (m == nil && cfg == nil) {
 		return
 	}
 	r.peerMesh = m
 	r.meshCfg = cfg
-	if cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.ChainTracker.IsEnabled() {
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.ChainTracker.IsEnabled()) {
 		scope := transport.ScopeRegion
 		var ttl time.Duration
 		if cfg != nil && cfg.Pipelines != nil && cfg.Pipelines.ChainTracker != nil {

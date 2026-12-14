@@ -16,6 +16,8 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -171,4 +173,23 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, jrrSkip.Error)
 	require.False(t, strings.Contains(string(jrrSkip.GetResultBytes()), "error"))
+
+	// 3. ObserveOnly shadow mode samples shadow_* metrics without serving from <tracker>.
+	observe := true
+	nwB.meshCfg.Pipelines.ChainTracker.ObserveOnly = &observe
+	beforeCalls := upstreamLogCalls.Load()
+	beforeShadow := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
+	))
+	reqShadow := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s"}]}`, h101, addr1)))
+	respShadow, err := nwB.Forward(cancelB, reqShadow)
+	require.NoError(t, err)
+	require.NotNil(t, respShadow)
+	_, shadowLbl := respShadow.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, shadowLbl)
+	require.Greater(t, upstreamLogCalls.Load(), beforeCalls, "observeOnly must still forward to upstream")
+	afterShadow := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
+	))
+	require.Equal(t, beforeShadow+1, afterShadow, "observeOnly must increment shadow_* counter")
 }

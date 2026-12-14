@@ -35,6 +35,10 @@ func (n *Network) servesTrackerHeldAnswers() bool {
 	return true
 }
 
+func (n *Network) isTrackerHeldAnswersObserveOnly() bool {
+	return n.meshCfg != nil && n.meshCfg.Pipelines != nil && n.meshCfg.Pipelines.ChainTracker.IsObserveOnly()
+}
+
 func (n *Network) allowsPeerReceiptsPull() bool {
 	return n.receiptHub != nil &&
 		(n.meshCfg == nil || n.meshCfg.Pipelines == nil || n.meshCfg.Pipelines.ChainTracker.IsEnabled())
@@ -116,6 +120,13 @@ func (n *Network) tryTrackerHeldAnswer(
 	}
 
 	if !hit || len(raw) == 0 {
+		return nil, false
+	}
+
+	if n.isTrackerHeldAnswersObserveOnly() {
+		shadowSource := "shadow_" + source
+		telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, shadowSource).Inc()
+		lg.Debug().Str("method", m).Str("source", shadowSource).Msg("shadow hit in chain tracker memory (observeOnly)")
 		return nil, false
 	}
 

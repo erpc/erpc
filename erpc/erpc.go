@@ -120,7 +120,7 @@ func NewERPC(
 		return nil, err
 	}
 
-	if peerMesh != nil {
+	if peerMesh != nil || (cfg != nil && cfg.Mesh != nil) {
 		projectRegistry.AttachPeerMesh(peerMesh, cfg.Mesh)
 	}
 

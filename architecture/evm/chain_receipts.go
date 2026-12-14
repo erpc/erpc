@@ -954,7 +954,9 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 	attempt := j.attempt
 	// Before hitting external vendors on a job's first attempt, try pulling
 	// verified receipts from a mesh peer (hard <=5ms cap, full local parse +
-	// bloom verification). On peer hit, skip the vendor RPC completely.
+	// bloom verification). Non-owners wait briefly (up to min(blockTime/2, 400ms))
+	// for the single HRW owner's instant avail hint so N instances issue 1
+	// background eth_getBlockReceipts RPC instead of N.
 	if attempt == 1 && !j.logs && !j.fresh {
 		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
 			hdr := j.h
@@ -962,11 +964,27 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 			netID := t.network.Id()
 			gate := t.fetch.bloom
 			wantIdx := hdr != nil && t.needsOf(hdr, t.wantsSnapshot())
+			stagger := min(t.BlockTime()/2, 400*time.Millisecond)
+			if stagger < 50*time.Millisecond {
+				stagger = 50 * time.Millisecond
+			}
 			t.fetch.bg.Go(func() {
-				pctx, pcancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
-				r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
-				pcancel()
-				if hit && r != nil {
+				tryPull := func() (*heldReceipts, bool) {
+					pctx, pcancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
+					r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+					pcancel()
+					return r, hit && r != nil
+				}
+				r, hit := tryPull()
+				if !hit && !hub.IsReceiptOwner(projID, netID, hdr.hash) && ctx.Err() == nil {
+					wctx, wcancel := context.WithTimeout(ctx, stagger)
+					_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+					wcancel()
+					if woke && ctx.Err() == nil {
+						r, hit = tryPull()
+					}
+				}
+				if hit {
 					t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 						if t.jobs[hdr.hash] == j && j.attempt == attempt {
 							t.noteReceiptsFetch(true)

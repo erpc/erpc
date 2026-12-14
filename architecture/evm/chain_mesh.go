@@ -32,6 +32,7 @@ type receiptAvailHint struct {
 // held header before it is accepted or served.
 type ReceiptMeshHub struct {
 	mesh       *mesh.Mesh
+	scope      transport.Scope
 	store      *mesh.Store
 	availTopic *mesh.Topic[receiptAvailHint]
 	ttl        time.Duration
@@ -40,9 +41,10 @@ type ReceiptMeshHub struct {
 	trackers map[string]*ChainTracker // "<projectId>/<networkId>" -> network-wide tracker
 
 	availMu   sync.Mutex
-	availMap  map[string]string // fullKey -> peerID
+	availMap  map[string]string        // fullKey -> peerID
 	availRing []string
 	availPos  int
+	waiters   map[string][]chan string // fullKey -> channels woken immediately when avail arrives
 }
 
 func NewReceiptMeshHub(m *mesh.Mesh, scope transport.Scope, ttl time.Duration) *ReceiptMeshHub {
@@ -55,12 +57,14 @@ func NewReceiptMeshHub(m *mesh.Mesh, scope transport.Scope, ttl time.Duration) *
 	scope = transport.NormalizeScope(scope)
 	hub := &ReceiptMeshHub{
 		mesh:       m,
+		scope:      scope,
 		store:      mesh.NewStore(m, chainReceiptsNamespace, scope),
 		availTopic: mesh.NewTopic[receiptAvailHint](m, chainReceiptsAvailTopic, scope),
 		ttl:        ttl,
 		trackers:   make(map[string]*ChainTracker),
 		availMap:   make(map[string]string, receiptAvailRingCap),
 		availRing:  make([]string, receiptAvailRingCap),
+		waiters:    make(map[string][]chan string),
 	}
 
 	hub.store.RegisterLocal(hub.serveLocalReceipts, nil)
@@ -187,7 +191,6 @@ func (h *ReceiptMeshHub) PullReceipts(
 
 func (h *ReceiptMeshHub) noteAvail(key, peerID string) {
 	h.availMu.Lock()
-	defer h.availMu.Unlock()
 	if _, exists := h.availMap[key]; !exists {
 		if old := h.availRing[h.availPos]; old != "" {
 			delete(h.availMap, old)
@@ -196,6 +199,72 @@ func (h *ReceiptMeshHub) noteAvail(key, peerID string) {
 		h.availPos = (h.availPos + 1) % len(h.availRing)
 	}
 	h.availMap[key] = peerID
+	waiters := h.waiters[key]
+	if len(waiters) > 0 {
+		delete(h.waiters, key)
+	}
+	h.availMu.Unlock()
+
+	for _, ch := range waiters {
+		select {
+		case ch <- peerID:
+		default:
+		}
+	}
+}
+
+// IsReceiptOwner reports whether this instance is the deterministic HRW owner
+// for fetching block hash's background receipts (0 RTT). Non-owners briefly
+// wait for the owner's availability hint before launching duplicate vendor RPCs.
+func (h *ReceiptMeshHub) IsReceiptOwner(projectId, networkId string, hash [32]byte) bool {
+	if h == nil || h.mesh == nil {
+		return true
+	}
+	if len(h.mesh.Peers(h.scope)) == 0 {
+		return true
+	}
+	key := receiptStoreKey(projectId, networkId, hexHash(hash))
+	owner, ok := h.mesh.Transport().Owner(h.scope, chainReceiptsNamespace+"/"+key)
+	if !ok {
+		return true
+	}
+	return owner.ID == h.mesh.Self().ID
+}
+
+// WaitForAvail blocks until an availability hint arrives for block hash or ctx
+// expires. Wakes in <1ms the instant the owning peer finishes its fetch.
+func (h *ReceiptMeshHub) WaitForAvail(ctx context.Context, projectId, networkId string, hash [32]byte) (string, bool) {
+	if h == nil {
+		return "", false
+	}
+	key := receiptStoreKey(projectId, networkId, hexHash(hash))
+	h.availMu.Lock()
+	if peerID, ok := h.availMap[key]; ok && peerID != "" {
+		h.availMu.Unlock()
+		return peerID, true
+	}
+	ch := make(chan string, 1)
+	h.waiters[key] = append(h.waiters[key], ch)
+	h.availMu.Unlock()
+
+	select {
+	case peerID := <-ch:
+		return peerID, peerID != ""
+	case <-ctx.Done():
+		h.availMu.Lock()
+		ws := h.waiters[key]
+		for i, c := range ws {
+			if c == ch {
+				h.waiters[key] = append(ws[:i], ws[i+1:]...)
+				break
+			}
+		}
+		if len(h.waiters[key]) == 0 {
+			delete(h.waiters, key)
+		}
+		h.availMu.Unlock()
+		return "", false
+	}
 }
 
 func (h *ReceiptMeshHub) lookupAvail(key string) string {
