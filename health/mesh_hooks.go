@@ -1,9 +1,12 @@
 package health
 
 import (
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 )
 
 func (t *Tracker) recordLocalSuccessMs(upstreamId string, nowMs int64) {
@@ -98,6 +101,93 @@ func (t *Tracker) CordonClassReason(upstream common.Upstream, method string, cla
 		return r
 	}
 	return ""
+}
+
+// CordonClassIfNotLocallyOwned atomically installs a peer-hint cordon for
+// (upstream, method, class) under tm.cordonMu ONLY when that class is not
+// already held by a locally proven cordon (reason without hintPrefix). Returns
+// whether the hint was applied and its per-class generation.
+func (t *Tracker) CordonClassIfNotLocallyOwned(
+	upstream common.Upstream,
+	method, reason, hintPrefix string,
+	class common.CordonClass,
+) (bool, uint64) {
+	if t == nil || upstream == nil {
+		return false, 0
+	}
+	bit, known := cordonClassBits[class]
+	idx, ok := cordonClassIndex(class)
+	if !known || !ok {
+		return false, 0
+	}
+	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
+	tm.cordonMu.Lock()
+	if tm.CordonMask.Load()&bit != 0 {
+		existing, _ := tm.cordonReasons[idx].Load().(string)
+		if existing != "" && !strings.HasPrefix(existing, hintPrefix) {
+			tm.cordonMu.Unlock()
+			return false, 0
+		}
+	}
+	prev := tm.CordonMask.Or(bit)
+	tm.storeCordonReason(class, reason)
+	tm.LastCordonedReason.Store(reason)
+	nowMs := time.Now().UnixMilli()
+	gen := tm.cordonGen[idx].Add(1)
+	tm.cordonSetAtMs[idx].Store(nowMs)
+	if prev == 0 {
+		tm.CordonedAtMs.Store(nowMs)
+		telemetry.MetricUpstreamCordonEventTotal.WithLabelValues(
+			t.projectId, upstream.NetworkId(), upstream.Id(), "cordon",
+		).Inc()
+	}
+	t.getCordonedGauge(upstream, method, reason).Set(1)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs)
+	return true, gen
+}
+
+// UncordonClassIfHintOwned atomically clears (upstream, method, class) under
+// tm.cordonMu ONLY if the class is still owned by a hint with hintPrefix (and,
+// when maxGen > 0, tm.cordonGen[idx] <= maxGen). Prevents a concurrent local
+// cordon or a newer hint refresh from being cleared by stale expiry/retraction.
+func (t *Tracker) UncordonClassIfHintOwned(
+	upstream common.Upstream,
+	method, reason, hintPrefix string,
+	class common.CordonClass,
+	maxGen uint64,
+) bool {
+	if t == nil || upstream == nil {
+		return false
+	}
+	bit, known := cordonClassBits[class]
+	idx, ok := cordonClassIndex(class)
+	if !known || !ok {
+		return false
+	}
+	v, exists := t.upsMetrics.Load(upstreamKey{upstream, method, common.DataFinalityStateAll})
+	if !exists {
+		return false
+	}
+	tm := v.(*TrackedMetrics)
+	tm.cordonMu.Lock()
+	if tm.CordonMask.Load()&bit == 0 {
+		tm.cordonMu.Unlock()
+		return false
+	}
+	existing, _ := tm.cordonReasons[idx].Load().(string)
+	if !strings.HasPrefix(existing, hintPrefix) {
+		tm.cordonMu.Unlock()
+		return false
+	}
+	if maxGen > 0 && tm.cordonGen[idx].Load() > maxGen {
+		tm.cordonMu.Unlock()
+		return false
+	}
+	t.uncordonLocked(upstream, method, reason, class, tm)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli())
+	return true
 }
 
 // ActiveNonOperatorCordons returns a snapshot of active availability and
