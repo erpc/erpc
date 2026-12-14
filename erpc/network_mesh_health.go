@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/common"
@@ -32,17 +33,20 @@ type healthHintBatch struct {
 
 type cordonHintItem struct {
 	UpstreamId   string             `json:"u"`
+	UpstreamKey  string             `json:"uk,omitempty"`
 	Method       string             `json:"m"`
 	Class        common.CordonClass `json:"k"`
 	Reason       string             `json:"rs,omitempty"`
 	SetAtMs      int64              `json:"t"`
 	ObservedAtMs int64              `json:"o,omitempty"`
+	Version      uint64             `json:"v,omitempty"`
 	Active       bool               `json:"a"`
 }
 
 type rangeLimitHintItem struct {
 	NetworkId   string `json:"n"`
 	UpstreamId  string `json:"u"`
+	UpstreamKey string `json:"uk,omitempty"`
 	MaxBlocks   int64  `json:"b"`
 	RemainingMs int64  `json:"rm,omitempty"`
 }
@@ -59,6 +63,12 @@ type cordonVote struct {
 	setAtMs   int64
 }
 
+type peerTransitionState struct {
+	version   uint64
+	active    bool
+	expiresAt time.Time
+}
+
 type appliedHintCordon struct {
 	tracker   *health.Tracker
 	upstream  common.Upstream
@@ -66,6 +76,11 @@ type appliedHintCordon struct {
 	class     common.CordonClass
 	gen       uint64
 	expiresAt time.Time
+}
+
+type pendingHintClear struct {
+	app    appliedHintCordon
+	reason string
 }
 
 // HealthMeshHub shares compact async upstream health signals (availability &
@@ -78,7 +93,12 @@ type appliedHintCordon struct {
 //
 // Anti-poisoning invariants:
 //   - Only CordonClassAvailability and CordonClassPunishment are accepted on the wire.
-//   - Local fresh success always overrides peer cordon hints (compared against SetAtMs).
+//   - Hints carry and verify common.UniqueUpstreamKey (config hash without exposing secrets)
+//     so peers using the same upstreamId for different endpoints never cross-contaminate.
+//   - Per-sender monotonic transition versions prevent delayed active snapshots or delayed
+//     retractions from reordering concurrent direct deliveries.
+//   - Local fresh success always overrides peer cordon hints (compared against SetAtMs) and
+//     immediately re-evaluates/clears already-applied mesh hints when quorum no longer holds.
 //   - Cold instances (zero recent local traffic to an upstream) warm up on 1 peer hint.
 //   - Warm instances require minPeerQuorum distinct agreeing peers before applying a hint.
 //   - Peer-hint cordons carry "mesh-hint:" reasons, are never re-published (no loops),
@@ -94,10 +114,13 @@ type HealthMeshHub struct {
 	minPeerQuorum   int
 	observeOnly     bool
 
+	appliedCount atomic.Int64
+
 	mu          sync.RWMutex
 	projects    map[string]*PreparedProject
 	networks    map[string]*Network
-	votes       map[cordonVoteKey]map[string]cordonVote // key -> sender -> vote
+	votes       map[cordonVoteKey]map[string]cordonVote          // key -> sender -> vote
+	peerSeq     map[cordonVoteKey]map[string]peerTransitionState // key -> sender -> bounded ordering state
 	appliedHint map[cordonVoteKey]appliedHintCordon
 
 	startOnce sync.Once
@@ -141,6 +164,7 @@ func NewHealthMeshHub(ctx context.Context, m *mesh.Mesh, cfg *common.MeshHealthH
 		projects:        make(map[string]*PreparedProject),
 		networks:        make(map[string]*Network),
 		votes:           make(map[cordonVoteKey]map[string]cordonVote),
+		peerSeq:         make(map[cordonVoteKey]map[string]peerTransitionState),
 		appliedHint:     make(map[cordonVoteKey]appliedHintCordon),
 	}
 
@@ -163,6 +187,12 @@ func (h *HealthMeshHub) enqueuePublish(batch healthHintBatch) {
 	case h.pubCh <- batch:
 	default:
 		// Best-effort drop when queue is saturated; never block request/cordon path.
+		if len(batch.Cordons) > 0 {
+			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "dropped_queue_full").Add(float64(len(batch.Cordons)))
+		}
+		if len(batch.Ranges) > 0 {
+			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "dropped_queue_full").Add(float64(len(batch.Ranges)))
+		}
 	}
 }
 
@@ -175,8 +205,18 @@ func (h *HealthMeshHub) startLoop() {
 					return
 				case batch := <-h.pubCh:
 					pctx, cancel := context.WithTimeout(h.ctx, healthPublishOpTimeout)
-					_ = h.topic.Publish(pctx, batch.ProjectId, batch)
+					err := h.topic.Publish(pctx, batch.ProjectId, batch)
 					cancel()
+					outcome := "published"
+					if err != nil {
+						outcome = "publish_error"
+					}
+					if len(batch.Cordons) > 0 {
+						telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", outcome).Add(float64(len(batch.Cordons)))
+					}
+					if len(batch.Ranges) > 0 {
+						telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", outcome).Add(float64(len(batch.Ranges)))
+					}
 				}
 			}
 		}()
@@ -223,7 +263,8 @@ func (h *HealthMeshHub) RegisterProject(pp *PreparedProject) {
 	h.mu.Unlock()
 
 	if pp.networksRegistry != nil && pp.networksRegistry.metricsTracker != nil {
-		pp.networksRegistry.metricsTracker.OnCordonChange(func(up common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64) {
+		tr := pp.networksRegistry.metricsTracker
+		tr.OnCordonChange(func(up common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64, seq uint64) {
 			if up == nil {
 				return
 			}
@@ -231,21 +272,29 @@ func (h *HealthMeshHub) RegisterProject(pp *PreparedProject) {
 			if !isAllowedMeshCordonClass(class) || strings.HasPrefix(reason, meshHintReasonPrefix) {
 				return
 			}
+			uk := safeUpstreamKey(up)
+			if uk == "" {
+				return
+			}
 			nowMs := time.Now().UnixMilli()
 			batch := healthHintBatch{
 				ProjectId: projID,
 				Cordons: []cordonHintItem{{
 					UpstreamId:   up.Id(),
+					UpstreamKey:  uk,
 					Method:       method,
 					Class:        class,
 					Reason:       reason,
 					SetAtMs:      setAtMs,
 					ObservedAtMs: nowMs,
+					Version:      seq,
 					Active:       cordoned,
 				}},
 			}
 			h.enqueuePublish(batch)
-			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "published").Inc()
+		})
+		tr.OnLocalSuccess(func(upstreamId string, nowMs int64) {
+			h.onLocalSuccess(projID, upstreamId, nowMs)
 		})
 	}
 }
@@ -261,8 +310,17 @@ func (h *HealthMeshHub) RegisterNetwork(n *Network) {
 
 // PublishRangeLimit asynchronously broadcasts a deterministic locally learned
 // eth_getLogs max range cap so peers skip wasted oversized probes immediately.
-func (h *HealthMeshHub) PublishRangeLimit(projectId, networkId, upstreamId string, maxBlocks int64, remaining time.Duration) {
+func (h *HealthMeshHub) PublishRangeLimit(projectId, networkId, upstreamId, upstreamKey string, maxBlocks int64, remaining time.Duration) {
 	if h == nil || projectId == "" || networkId == "" || upstreamId == "" || maxBlocks <= 0 {
+		return
+	}
+	if upstreamKey == "" {
+		h.mu.RLock()
+		nw := h.networks[projectId+"/"+networkId]
+		h.mu.RUnlock()
+		upstreamKey = safeUpstreamKey(findNetworkUpstream(nw, upstreamId))
+	}
+	if upstreamKey == "" {
 		return
 	}
 	var remMs int64
@@ -274,12 +332,12 @@ func (h *HealthMeshHub) PublishRangeLimit(projectId, networkId, upstreamId strin
 		Ranges: []rangeLimitHintItem{{
 			NetworkId:   networkId,
 			UpstreamId:  upstreamId,
+			UpstreamKey: upstreamKey,
 			MaxBlocks:   maxBlocks,
 			RemainingMs: remMs,
 		}},
 	}
 	h.enqueuePublish(batch)
-	telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published").Inc()
 }
 
 func (h *HealthMeshHub) publishPeriodicSnapshots() {
@@ -306,16 +364,18 @@ func (h *HealthMeshHub) publishPeriodicSnapshots() {
 			active := pp.networksRegistry.metricsTracker.ActiveNonOperatorCordons()
 			for _, a := range active {
 				// Only publish locally proven availability/punishment cordons (never echo peer hints).
-				if !isAllowedMeshCordonClass(a.Class) || strings.HasPrefix(a.Reason, meshHintReasonPrefix) {
+				if !isAllowedMeshCordonClass(a.Class) || strings.HasPrefix(a.Reason, meshHintReasonPrefix) || a.UpstreamKey == "" {
 					continue
 				}
 				cordonItems = append(cordonItems, cordonHintItem{
 					UpstreamId:   a.UpstreamId,
+					UpstreamKey:  a.UpstreamKey,
 					Method:       a.Method,
 					Class:        a.Class,
 					Reason:       a.Reason,
 					SetAtMs:      a.SetAtMs,
 					ObservedAtMs: nowMs,
+					Version:      a.Seq,
 					Active:       true,
 				})
 				if len(cordonItems) >= 32 {
@@ -329,9 +389,14 @@ func (h *HealthMeshHub) publishPeriodicSnapshots() {
 		var rangeItems []rangeLimitHintItem
 		for _, nw := range netsByProj[projID] {
 			for _, lim := range nw.localGetLogsRangeLimits(now) {
+				uk := safeUpstreamKey(findNetworkUpstream(nw, lim.upstreamId))
+				if uk == "" {
+					continue
+				}
 				rangeItems = append(rangeItems, rangeLimitHintItem{
 					NetworkId:   nw.networkId,
 					UpstreamId:  lim.upstreamId,
+					UpstreamKey: uk,
 					MaxBlocks:   lim.maxBlocks,
 					RemainingMs: lim.remaining.Milliseconds(),
 				})
@@ -354,6 +419,78 @@ func (h *HealthMeshHub) publishPeriodicSnapshots() {
 	}
 }
 
+func (h *HealthMeshHub) requiredQuorum(nowMs, lastOkMs int64) int {
+	if lastOkMs == 0 || nowMs-lastOkMs > h.cordonTtl.Milliseconds() {
+		return 1
+	}
+	return h.minPeerQuorum
+}
+
+func (h *HealthMeshHub) countValidVotesLocked(vk cordonVoteKey, now time.Time, lastOkMs int64) int {
+	voters := h.votes[vk]
+	if len(voters) == 0 {
+		return 0
+	}
+	valid := 0
+	for p, v := range voters {
+		if now.After(v.expiresAt) {
+			delete(voters, p)
+			continue
+		}
+		if lastOkMs > 0 && (v.setAtMs == 0 || lastOkMs >= v.setAtMs) {
+			continue
+		}
+		valid++
+	}
+	if len(voters) == 0 {
+		delete(h.votes, vk)
+	}
+	return valid
+}
+
+func (h *HealthMeshHub) popAppliedIfInvalidLocked(vk cordonVoteKey, now time.Time, lastOkMs int64, reason string) *pendingHintClear {
+	app, ok := h.appliedHint[vk]
+	if !ok {
+		return nil
+	}
+	if now.After(app.expiresAt) {
+		delete(h.appliedHint, vk)
+		h.appliedCount.Store(int64(len(h.appliedHint)))
+		return &pendingHintClear{app: app, reason: meshHintReasonPrefix + "expired"}
+	}
+	if h.countValidVotesLocked(vk, now, lastOkMs) < h.requiredQuorum(now.UnixMilli(), lastOkMs) {
+		delete(h.appliedHint, vk)
+		h.appliedCount.Store(int64(len(h.appliedHint)))
+		return &pendingHintClear{app: app, reason: reason}
+	}
+	return nil
+}
+
+func (h *HealthMeshHub) onLocalSuccess(projectId, upstreamId string, nowMs int64) {
+	if h == nil || h.appliedCount.Load() == 0 {
+		return
+	}
+	now := time.UnixMilli(nowMs)
+	var toClear []pendingHintClear
+
+	h.mu.Lock()
+	for vk := range h.appliedHint {
+		if vk.projectId != projectId || vk.upstreamId != upstreamId {
+			continue
+		}
+		if cleared := h.popAppliedIfInvalidLocked(vk, now, nowMs, meshHintReasonPrefix+"local-success"); cleared != nil {
+			toClear = append(toClear, *cleared)
+		}
+	}
+	h.mu.Unlock()
+
+	if !h.observeOnly {
+		for _, cl := range toClear {
+			cl.app.tracker.UncordonClassIfHintOwned(cl.app.upstream, cl.app.method, cl.reason, meshHintReasonPrefix, cl.app.class, cl.app.gen)
+		}
+	}
+}
+
 func (h *HealthMeshHub) handleBatch(sender string, batch healthHintBatch) {
 	h.handleBatchAt(sender, batch, time.Now(), nil)
 }
@@ -365,16 +502,18 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 	nowMs := now.UnixMilli()
 
 	// 1. Apply deterministic eth_getLogs range limits using the configured remote TTL
-	// (capped by the sender's remaining local lifetime when provided). Ignore
-	// unknown peer-only upstream IDs so dead keys never accumulate in range memory.
+	// (capped by the sender's remaining local lifetime when provided). Require an
+	// exact common.UniqueUpstreamKey match so same-ID/different-endpoint peers never
+	// cross-contaminate and unknown peer-only upstream IDs never enter range memory.
 	for _, r := range batch.Ranges {
-		if r.NetworkId == "" || r.UpstreamId == "" || r.MaxBlocks <= 0 {
+		if r.NetworkId == "" || r.UpstreamId == "" || r.UpstreamKey == "" || r.MaxBlocks <= 0 {
 			continue
 		}
 		h.mu.RLock()
 		nw := h.networks[batch.ProjectId+"/"+r.NetworkId]
 		h.mu.RUnlock()
-		if nw == nil || !networkHasUpstream(nw, r.UpstreamId) {
+		up := findNetworkUpstream(nw, r.UpstreamId)
+		if up == nil || safeUpstreamKey(up) != r.UpstreamKey {
 			continue
 		}
 		ttl := h.rangeLimitTtl
@@ -407,12 +546,12 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 	tracker := pp.networksRegistry.metricsTracker
 
 	for _, c := range batch.Cordons {
-		// Strictly reject operator or unknown/unrecognized cordon classes at the mesh boundary.
-		if c.UpstreamId == "" || c.Method == "" || !isAllowedMeshCordonClass(c.Class) {
+		// Strictly reject operator/unknown classes and verify exact upstream config identity.
+		if c.UpstreamId == "" || c.UpstreamKey == "" || c.Method == "" || !isAllowedMeshCordonClass(c.Class) {
 			continue
 		}
 		up := findUpstreamByID(pp, c.UpstreamId)
-		if up == nil {
+		if up == nil || safeUpstreamKey(up) != c.UpstreamKey {
 			continue
 		}
 		vk := cordonVoteKey{
@@ -422,9 +561,16 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 			class:      c.Class,
 		}
 
-		// Explicit uncordon hint from sender: retract sender's vote.
+		var lastOkMs int64
+		if lastOkOverride != nil {
+			lastOkMs = lastOkOverride(c.UpstreamId)
+		} else {
+			lastOkMs = tracker.LastLocalSuccessMs(c.UpstreamId)
+		}
+
+		// Explicit uncordon hint from sender: retract sender's vote (respecting per-sender version order).
 		if !c.Active {
-			h.retractVote(vk, sender, tracker, up)
+			h.retractVote(vk, sender, c.Version, tracker, up, now, lastOkMs)
 			continue
 		}
 
@@ -438,32 +584,75 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 			continue
 		}
 
-		// Rule 1: Local fresh proof of health ALWAYS wins over a peer hint.
-		// Compare against the cordon transition time (SetAtMs), not snapshot refresh time.
-		var lastOkMs int64
-		if lastOkOverride != nil {
-			lastOkMs = lastOkOverride(c.UpstreamId)
-		} else {
-			lastOkMs = tracker.LastLocalSuccessMs(c.UpstreamId)
+		expiresAt := now.Add(h.cordonTtl)
+		localFresh := lastOkMs > 0 && (c.SetAtMs == 0 || lastOkMs >= c.SetAtMs)
+
+		// Atomically check per-sender version order, handle local-fresh override
+		// (including clearing an already-applied hint whose quorum no longer holds),
+		// and record/count post-success peer votes under h.mu.
+		staleOrder := false
+		var cleared *pendingHintClear
+		voteCount := 0
+
+		h.mu.Lock()
+		if c.Version > 0 {
+			senders := h.peerSeq[vk]
+			if senders != nil {
+				if prev, ok := senders[sender]; ok && now.Before(prev.expiresAt) {
+					if c.Version < prev.version || (c.Version == prev.version && !prev.active) {
+						staleOrder = true
+					}
+				}
+			}
+			if !staleOrder {
+				if senders == nil {
+					senders = make(map[string]peerTransitionState)
+					h.peerSeq[vk] = senders
+				}
+				senders[sender] = peerTransitionState{
+					version:   c.Version,
+					active:    true,
+					expiresAt: expiresAt,
+				}
+			}
 		}
-		if lastOkMs > 0 && (c.SetAtMs == 0 || lastOkMs >= c.SetAtMs) {
+		if !staleOrder {
+			if localFresh {
+				cleared = h.popAppliedIfInvalidLocked(vk, now, lastOkMs, meshHintReasonPrefix+"local-success")
+			} else {
+				m := h.votes[vk]
+				if m == nil {
+					m = make(map[string]cordonVote)
+					h.votes[vk] = m
+				}
+				prev := m[sender]
+				effectiveSetAt := c.SetAtMs
+				if effectiveSetAt == 0 && prev.setAtMs > 0 {
+					effectiveSetAt = prev.setAtMs
+				}
+				m[sender] = cordonVote{expiresAt: expiresAt, setAtMs: effectiveSetAt}
+				voteCount = h.countValidVotesLocked(vk, now, lastOkMs)
+			}
+		}
+		h.mu.Unlock()
+
+		if staleOrder {
+			continue
+		}
+
+		// Rule 1: Local fresh proof of health ALWAYS wins over a peer hint — and
+		// clears any previously applied mesh-hint cordon if quorum no longer holds.
+		if localFresh {
+			if cleared != nil && !h.observeOnly {
+				cleared.app.tracker.UncordonClassIfHintOwned(cleared.app.upstream, cleared.app.method, cleared.reason, meshHintReasonPrefix, cleared.app.class, cleared.app.gen)
+			}
 			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "ignored_local_fresh").Inc()
 			continue
 		}
 
-		// Record sender's vote (including transition timestamp SetAtMs) and count
-		// ONLY active distinct peer votes that postdate the receiver's latest local
-		// success so votes contradicted by local success never contribute to quorum.
-		expiresAt := now.Add(h.cordonTtl)
-		voteCount := h.recordVote(vk, sender, c.SetAtMs, expiresAt, now, lastOkMs)
-
 		// Rule 2: Cold instance (no recent local success within cordonTtl) warms up
 		// immediately on 1 peer hint; warm instance requires minPeerQuorum distinct peers.
-		isCold := lastOkMs == 0 || nowMs-lastOkMs > h.cordonTtl.Milliseconds()
-		required := h.minPeerQuorum
-		if isCold {
-			required = 1
-		}
+		required := h.requiredQuorum(nowMs, lastOkMs)
 		if voteCount < required {
 			telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "ignored_quorum").Inc()
 			continue
@@ -485,8 +674,18 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 		if !applied {
 			continue
 		}
+
+		// Re-check quorum under h.mu so a concurrent retraction or local success
+		// arriving while CordonClassIfNotLocallyOwned ran cannot leave a stale hint.
+		curLastOkMs := lastOkMs
+		if lastOkOverride == nil {
+			curLastOkMs = tracker.LastLocalSuccessMs(c.UpstreamId)
+		}
+		superseded := false
 		h.mu.Lock()
-		if cur, ok := h.appliedHint[vk]; !ok || gen >= cur.gen {
+		if h.countValidVotesLocked(vk, now, curLastOkMs) < h.requiredQuorum(nowMs, curLastOkMs) {
+			superseded = true
+		} else if cur, ok := h.appliedHint[vk]; !ok || gen >= cur.gen {
 			h.appliedHint[vk] = appliedHintCordon{
 				tracker:   tracker,
 				upstream:  up,
@@ -495,67 +694,56 @@ func (h *HealthMeshHub) handleBatchAt(sender string, batch healthHintBatch, now 
 				gen:       gen,
 				expiresAt: expiresAt,
 			}
+			h.appliedCount.Store(int64(len(h.appliedHint)))
 		}
 		h.mu.Unlock()
+
+		if superseded {
+			tracker.UncordonClassIfHintOwned(up, c.Method, meshHintReasonPrefix+"superseded", meshHintReasonPrefix, c.Class, gen)
+			continue
+		}
 		telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "cordon", "applied").Inc()
 	}
 }
 
-func (h *HealthMeshHub) recordVote(vk cordonVoteKey, sender string, setAtMs int64, expiresAt, now time.Time, lastOkMs int64) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	m := h.votes[vk]
-	if m == nil {
-		m = make(map[string]cordonVote)
-		h.votes[vk] = m
-	}
-	prev := m[sender]
-	effectiveSetAt := setAtMs
-	if effectiveSetAt == 0 && prev.setAtMs > 0 {
-		effectiveSetAt = prev.setAtMs
-	}
-	m[sender] = cordonVote{expiresAt: expiresAt, setAtMs: effectiveSetAt}
+func (h *HealthMeshHub) retractVote(vk cordonVoteKey, sender string, version uint64, tracker *health.Tracker, up common.Upstream, now time.Time, lastOkMs int64) {
+	var cleared *pendingHintClear
 
-	valid := 0
-	for p, v := range m {
-		if now.After(v.expiresAt) {
-			delete(m, p)
-			continue
-		}
-		// Exclude votes contradicted by a local success at or after their transition time.
-		if lastOkMs > 0 && (v.setAtMs == 0 || lastOkMs >= v.setAtMs) {
-			continue
-		}
-		valid++
-	}
-	return valid
-}
-
-func (h *HealthMeshHub) retractVote(vk cordonVoteKey, sender string, tracker *health.Tracker, up common.Upstream) {
 	h.mu.Lock()
-	var maxGen uint64
-	shouldUncordon := false
+	if version > 0 {
+		senders := h.peerSeq[vk]
+		if senders != nil {
+			if prev, ok := senders[sender]; ok && now.Before(prev.expiresAt) && version < prev.version {
+				h.mu.Unlock()
+				return
+			}
+		} else {
+			senders = make(map[string]peerTransitionState)
+			h.peerSeq[vk] = senders
+		}
+		senders[sender] = peerTransitionState{
+			version:   version,
+			active:    false,
+			expiresAt: now.Add(h.cordonTtl),
+		}
+	}
 	if m := h.votes[vk]; m != nil {
 		delete(m, sender)
 		if len(m) == 0 {
 			delete(h.votes, vk)
-			if app, ok := h.appliedHint[vk]; ok {
-				maxGen = app.gen
-				delete(h.appliedHint, vk)
-				shouldUncordon = !h.observeOnly
-			}
 		}
 	}
+	cleared = h.popAppliedIfInvalidLocked(vk, now, lastOkMs, meshHintReasonPrefix+"retracted")
 	h.mu.Unlock()
 
-	if shouldUncordon {
-		tracker.UncordonClassIfHintOwned(up, vk.method, meshHintReasonPrefix+"retracted", meshHintReasonPrefix, vk.class, maxGen)
+	if cleared != nil && !h.observeOnly {
+		tracker.UncordonClassIfHintOwned(up, vk.method, cleared.reason, meshHintReasonPrefix, vk.class, cleared.app.gen)
 	}
 }
 
 func (h *HealthMeshHub) sweepExpiredHints() {
 	now := time.Now()
-	var expired []appliedHintCordon
+	var toClear []pendingHintClear
 
 	h.mu.Lock()
 	for vk, voters := range h.votes {
@@ -568,31 +756,54 @@ func (h *HealthMeshHub) sweepExpiredHints() {
 			delete(h.votes, vk)
 		}
 	}
+	for vk, senders := range h.peerSeq {
+		for p, st := range senders {
+			if now.After(st.expiresAt) {
+				delete(senders, p)
+			}
+		}
+		if len(senders) == 0 {
+			delete(h.peerSeq, vk)
+		}
+	}
 	for vk, app := range h.appliedHint {
-		if now.After(app.expiresAt) {
-			expired = append(expired, app)
-			delete(h.appliedHint, vk)
+		lastOkMs := app.tracker.LastLocalSuccessMs(vk.upstreamId)
+		reason := meshHintReasonPrefix + "expired"
+		if lastOkMs > 0 {
+			reason = meshHintReasonPrefix + "local-success"
+		}
+		if cleared := h.popAppliedIfInvalidLocked(vk, now, lastOkMs, reason); cleared != nil {
+			toClear = append(toClear, *cleared)
 		}
 	}
 	h.mu.Unlock()
 
-	for _, app := range expired {
-		// Atomically clear under cordonMu ONLY if this exact mesh-hint generation
-		// still owns the class (never clears a concurrent local cordon).
-		app.tracker.UncordonClassIfHintOwned(app.upstream, app.method, meshHintReasonPrefix+"expired", meshHintReasonPrefix, app.class, app.gen)
+	if !h.observeOnly {
+		for _, cl := range toClear {
+			// Atomically clear under cordonMu ONLY if this exact mesh-hint generation
+			// still owns the class (never clears a concurrent local cordon).
+			cl.app.tracker.UncordonClassIfHintOwned(cl.app.upstream, cl.app.method, cl.reason, meshHintReasonPrefix, cl.app.class, cl.app.gen)
+		}
 	}
 }
 
-func networkHasUpstream(nw *Network, upstreamId string) bool {
+func safeUpstreamKey(up common.Upstream) string {
+	if up == nil || up.Config() == nil {
+		return ""
+	}
+	return common.UniqueUpstreamKey(up)
+}
+
+func findNetworkUpstream(nw *Network, upstreamId string) common.Upstream {
 	if nw == nil || nw.upstreamsRegistry == nil || upstreamId == "" {
-		return false
+		return nil
 	}
 	for _, u := range nw.upstreamsRegistry.GetNetworkUpstreams(nw.appCtx, nw.networkId) {
 		if u != nil && u.Id() == upstreamId {
-			return true
+			return u
 		}
 	}
-	return false
+	return nil
 }
 
 func findUpstreamByID(pp *PreparedProject, upstreamId string) common.Upstream {

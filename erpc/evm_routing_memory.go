@@ -482,7 +482,9 @@ func (n *Network) NoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
 				Msg("eth_getLogs range memory: learned per-upstream max block range")
 		}
 		if n.healthHub != nil {
-			n.healthHub.PublishRangeLimit(n.projectId, n.networkId, upstreamId, applied, getLogsRangeLimitTTL)
+			if up := findNetworkUpstream(n, upstreamId); up != nil {
+				n.healthHub.PublishRangeLimit(n.projectId, n.networkId, upstreamId, safeUpstreamKey(up), applied, getLogsRangeLimitTTL)
+			}
 		}
 	}
 }

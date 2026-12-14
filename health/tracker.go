@@ -230,6 +230,10 @@ type TrackedMetrics struct {
 	// snapshots these gens so a delayed same-pod clear cannot remove a class
 	// cordoned after the recovery was issued.
 	cordonGen [3]atomic.Uint64
+	// cordonSeq is a per-class monotonic transition sequence bumped under
+	// cordonMu on BOTH Cordon and Uncordon so peer-mesh receivers can order
+	// concurrent active snapshots against retractions from the same sender.
+	cordonSeq [3]atomic.Uint64
 	// cordonSetAtMs is unix-millis when each class bit was last set. Fleet
 	// recovery epochs compare against this so a delayed peer OnValue cannot
 	// clear a class cordoned after the admin recovery was published.
@@ -477,18 +481,31 @@ type Tracker struct {
 	// punishment cordon transitions (invoked outside tm.cordonMu).
 	cordonHooksMu sync.RWMutex
 	cordonHooks   []CordonHook
+
+	// localSuccessHooks receive lock-free notifications when a local request
+	// succeeds on an upstream (stored via copy-on-write atomic pointer so the
+	// hot path avoids locking).
+	localSuccessMu    sync.Mutex
+	localSuccessHooks atomic.Pointer[[]LocalSuccessHook]
 }
 
 // CordonHook observes local cordon/uncordon state transitions.
-type CordonHook func(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64)
+// seq is the per-(upstream, method, class) monotonic transition counter bumped
+// under tm.cordonMu on every Cordon and Uncordon.
+type CordonHook func(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64, seq uint64)
+
+// LocalSuccessHook observes local request successes recorded on an upstream.
+type LocalSuccessHook func(upstreamId string, nowMs int64)
 
 // ActiveCordonSnapshot captures one active local cordon for periodic mesh broadcast.
 type ActiveCordonSnapshot struct {
-	UpstreamId string
-	Method     string
-	Class      common.CordonClass
-	Reason     string
-	SetAtMs    int64
+	UpstreamId  string
+	UpstreamKey string
+	Method      string
+	Class       common.CordonClass
+	Reason      string
+	SetAtMs     int64
+	Seq         uint64
 }
 
 // urdoKey uniquely identifies a MetricUpstreamRequestDuration time series.
@@ -1195,6 +1212,7 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 	}
 	nowMs := time.Now().UnixMilli()
 	tm.cordonGen[idx].Add(1)
+	seq := tm.cordonSeq[idx].Add(1)
 	tm.cordonSetAtMs[idx].Store(nowMs)
 	if prev == 0 {
 		tm.CordonedAtMs.Store(nowMs)
@@ -1205,7 +1223,7 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 
 	t.getCordonedGauge(upstream, method, reason).Set(1)
 	tm.cordonMu.Unlock()
-	t.fireCordonHooks(upstream, method, class, true, reason, nowMs)
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs, seq)
 }
 
 // CordonGens returns the current per-class cordon generations for the
@@ -1229,9 +1247,13 @@ func (t *Tracker) CordonGens(upstream common.Upstream, method string) [3]uint64 
 // lifted — not for a newer punishment that survived the snapshot.
 func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, reason string, maxGens [3]uint64) []common.CordonClass {
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
-	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
+	type clearedEvent struct {
+		class common.CordonClass
+		seq   uint64
+	}
+	var events []clearedEvent
 	var cleared []common.CordonClass
+	tm.cordonMu.Lock()
 	for _, class := range []common.CordonClass{
 		common.CordonClassOperator,
 		common.CordonClassPunishment,
@@ -1247,8 +1269,16 @@ func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, re
 		if tm.CordonMask.Load()&cordonBit(class) == 0 {
 			continue
 		}
-		t.uncordonLocked(upstream, method, reason, class, tm)
+		seq := t.uncordonLocked(upstream, method, reason, class, tm)
 		cleared = append(cleared, class)
+		events = append(events, clearedEvent{class: class, seq: seq})
+	}
+	tm.cordonMu.Unlock()
+	if len(events) > 0 {
+		nowMs := time.Now().UnixMilli()
+		for _, ev := range events {
+			t.fireCordonHooks(upstream, method, ev.class, false, reason, nowMs, ev.seq)
+		}
 	}
 	return cleared
 }
@@ -1274,13 +1304,14 @@ func (t *Tracker) UncordonClass(upstream common.Upstream, method string, reason 
 		return
 	}
 	tm.cordonMu.Lock()
-	t.uncordonLocked(upstream, method, reason, class, tm)
+	seq := t.uncordonLocked(upstream, method, reason, class, tm)
 	tm.cordonMu.Unlock()
-	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli())
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli(), seq)
 }
 
 // uncordonLocked clears one class bit. Caller must hold tm.cordonMu.
-func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) {
+// Returns the bumped per-class transition sequence.
+func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) uint64 {
 	// Clear only this class's bit and leave the others (feature §4.5). And
 	// returns the mask BEFORE the clear; the entry returns to "not cordoned"
 	// only when this clear empties the mask (prev held the bit and nothing
@@ -1292,7 +1323,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// fail OPEN. Unknown/future-class uncordons are therefore a no-op.
 	bit, known := cordonClassBits[class]
 	if !known {
-		return
+		return 0
 	}
 	prev := tm.CordonMask.And(^bit)
 	nowEmpty := prev != 0 && prev&^bit == 0
@@ -1300,12 +1331,14 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// on a partial uncordon where other class bits remain. Using the stored
 	// cordon reason (not the uncordon reason arg) keeps the label set correct.
 	clearedReason := ""
+	var seq uint64
 	if idx, ok := cordonClassIndex(class); ok {
 		if r, ok := tm.cordonReasons[idx].Load().(string); ok {
 			clearedReason = r
 		}
 		tm.cordonReasons[idx].Store("")
 		tm.cordonSetAtMs[idx].Store(0)
+		seq = tm.cordonSeq[idx].Add(1)
 	}
 	if clearedReason != "" {
 		t.getCordonedGauge(upstream, method, clearedReason).Set(0)
@@ -1330,6 +1363,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 		// cleared.
 		tm.LastCordonedReason.Store(tm.reasonForMask(prev &^ bit))
 	}
+	return seq
 }
 
 // cordonMaskFor returns the union of the wildcard ("*") and exact-method

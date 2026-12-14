@@ -13,32 +13,57 @@ func (t *Tracker) recordLocalSuccessMs(upstreamId string, nowMs int64) {
 	if upstreamId == "" || nowMs <= 0 {
 		return
 	}
+	effectiveMs := nowMs
 	if v, ok := t.lastSuccessMs.Load(upstreamId); ok {
 		a := v.(*atomic.Int64)
 		for {
 			cur := a.Load()
 			if nowMs <= cur {
-				return
+				effectiveMs = cur
+				break
 			}
 			if a.CompareAndSwap(cur, nowMs) {
-				return
+				break
+			}
+		}
+	} else {
+		a := &atomic.Int64{}
+		a.Store(nowMs)
+		if actual, loaded := t.lastSuccessMs.LoadOrStore(upstreamId, a); loaded {
+			aa := actual.(*atomic.Int64)
+			for {
+				cur := aa.Load()
+				if nowMs <= cur {
+					effectiveMs = cur
+					break
+				}
+				if aa.CompareAndSwap(cur, nowMs) {
+					break
+				}
 			}
 		}
 	}
-	a := &atomic.Int64{}
-	a.Store(nowMs)
-	if actual, loaded := t.lastSuccessMs.LoadOrStore(upstreamId, a); loaded {
-		aa := actual.(*atomic.Int64)
-		for {
-			cur := aa.Load()
-			if nowMs <= cur {
-				return
-			}
-			if aa.CompareAndSwap(cur, nowMs) {
-				return
-			}
+	if hooks := t.localSuccessHooks.Load(); hooks != nil {
+		for _, fn := range *hooks {
+			fn(upstreamId, effectiveMs)
 		}
 	}
+}
+
+// OnLocalSuccess registers a listener invoked whenever a local request succeeds
+// on an upstream. Listeners must be fast and non-blocking.
+func (t *Tracker) OnLocalSuccess(fn LocalSuccessHook) {
+	if t == nil || fn == nil {
+		return
+	}
+	t.localSuccessMu.Lock()
+	var next []LocalSuccessHook
+	if cur := t.localSuccessHooks.Load(); cur != nil {
+		next = append(next, (*cur)...)
+	}
+	next = append(next, fn)
+	t.localSuccessHooks.Store(&next)
+	t.localSuccessMu.Unlock()
 }
 
 // LastLocalSuccessMs returns the unix-millis timestamp of the most recent local
@@ -65,7 +90,7 @@ func (t *Tracker) OnCordonChange(fn CordonHook) {
 	t.cordonHooksMu.Unlock()
 }
 
-func (t *Tracker) fireCordonHooks(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64) {
+func (t *Tracker) fireCordonHooks(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64, seq uint64) {
 	t.cordonHooksMu.RLock()
 	if len(t.cordonHooks) == 0 {
 		t.cordonHooksMu.RUnlock()
@@ -75,7 +100,7 @@ func (t *Tracker) fireCordonHooks(upstream common.Upstream, method string, class
 	t.cordonHooksMu.RUnlock()
 
 	for _, fn := range hooks {
-		fn(upstream, method, class, cordoned, reason, setAtMs)
+		fn(upstream, method, class, cordoned, reason, setAtMs, seq)
 	}
 }
 
@@ -136,6 +161,7 @@ func (t *Tracker) CordonClassIfNotLocallyOwned(
 	tm.LastCordonedReason.Store(reason)
 	nowMs := time.Now().UnixMilli()
 	gen := tm.cordonGen[idx].Add(1)
+	seq := tm.cordonSeq[idx].Add(1)
 	tm.cordonSetAtMs[idx].Store(nowMs)
 	if prev == 0 {
 		tm.CordonedAtMs.Store(nowMs)
@@ -148,7 +174,7 @@ func (t *Tracker) CordonClassIfNotLocallyOwned(
 	}
 	t.getCordonedGauge(upstream, method, reason).Set(1)
 	tm.cordonMu.Unlock()
-	t.fireCordonHooks(upstream, method, class, true, reason, nowMs)
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs, seq)
 	return true, gen
 }
 
@@ -189,9 +215,9 @@ func (t *Tracker) UncordonClassIfHintOwned(
 		tm.cordonMu.Unlock()
 		return false
 	}
-	t.uncordonLocked(upstream, method, reason, class, tm)
+	seq := t.uncordonLocked(upstream, method, reason, class, tm)
 	tm.cordonMu.Unlock()
-	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli())
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli(), seq)
 	return true
 }
 
@@ -206,14 +232,16 @@ func (t *Tracker) ActiveNonOperatorCordons() []ActiveCordonSnapshot {
 	classes := []common.CordonClass{common.CordonClassAvailability, common.CordonClassPunishment}
 	t.upsMetrics.Range(func(k, v any) bool {
 		uk, ok := k.(upstreamKey)
-		if !ok || uk.ups == nil || uk.finality != common.DataFinalityStateAll {
+		if !ok || uk.ups == nil || uk.ups.Config() == nil || uk.finality != common.DataFinalityStateAll {
 			return true
 		}
 		tm := v.(*TrackedMetrics)
-		mask := tm.CordonMask.Load()
-		if mask == 0 {
+		if tm.CordonMask.Load() == 0 {
 			return true
 		}
+		upsKey := common.UniqueUpstreamKey(uk.ups)
+		tm.cordonMu.Lock()
+		mask := tm.CordonMask.Load()
 		for _, cl := range classes {
 			if mask&cordonBit(cl) == 0 {
 				continue
@@ -224,14 +252,18 @@ func (t *Tracker) ActiveNonOperatorCordons() []ActiveCordonSnapshot {
 			}
 			reason, _ := tm.cordonReasons[idx].Load().(string)
 			setAt := tm.cordonSetAtMs[idx].Load()
+			seq := tm.cordonSeq[idx].Load()
 			out = append(out, ActiveCordonSnapshot{
-				UpstreamId: uk.ups.Id(),
-				Method:     uk.method,
-				Class:      cl,
-				Reason:     reason,
-				SetAtMs:    setAt,
+				UpstreamId:  uk.ups.Id(),
+				UpstreamKey: upsKey,
+				Method:      uk.method,
+				Class:       cl,
+				Reason:      reason,
+				SetAtMs:     setAt,
+				Seq:         seq,
 			})
 		}
+		tm.cordonMu.Unlock()
 		return true
 	})
 	return out

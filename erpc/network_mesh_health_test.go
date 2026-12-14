@@ -2,10 +2,12 @@ package erpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,12 +148,13 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 	hubs[1].handleBatch("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
-			UpstreamId: upGood0.Id(),
-			Method:     "*",
-			Class:      common.CordonClassAvailability,
-			Reason:     "partitioned-peer-false-alarm",
-			SetAtMs:    staleTs,
-			Active:     true,
+			UpstreamId:  upGood0.Id(),
+			UpstreamKey: common.UniqueUpstreamKey(upGood0),
+			Method:      "*",
+			Class:       common.CordonClassAvailability,
+			Reason:      "partitioned-peer-false-alarm",
+			SetAtMs:     staleTs,
+			Active:      true,
 		}},
 	})
 	require.False(t, tr1.IsCordoned(upGood1, "*"), "local fresh success must override peer cordon hint")
@@ -185,6 +188,7 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 		Cordons: []cordonHintItem{
 			{
 				UpstreamId:   upBad0.Id(),
+				UpstreamKey:  common.UniqueUpstreamKey(upBad0),
 				Method:       "*",
 				Class:        common.CordonClass("future-unknown"),
 				Reason:       "unknown-future-class",
@@ -194,6 +198,7 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 			},
 			{
 				UpstreamId:   upBad0.Id(),
+				UpstreamKey:  common.UniqueUpstreamKey(upBad0),
 				Method:       "*",
 				Class:        common.CordonClassOperator,
 				Reason:       "operator-override",
@@ -242,6 +247,7 @@ func TestHealthMeshHub_ColdWarmupAntiPoisoningAndExpiry(t *testing.T) {
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upBadCold.Id(),
+			UpstreamKey:  common.UniqueUpstreamKey(upBadCold),
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "long-running-outage",
@@ -342,12 +348,14 @@ func TestHealthMeshHub_ObserveOnlyShadowDoesNotMutate(t *testing.T) {
 	hub.handleBatchAt("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Ranges: []rangeLimitHintItem{{
-			NetworkId:  "evm:1",
-			UpstreamId: "rpc-a",
-			MaxBlocks:  250,
+			NetworkId:   "evm:1",
+			UpstreamId:  "rpc-a",
+			UpstreamKey: common.UniqueUpstreamKey(upA),
+			MaxBlocks:   250,
 		}},
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  common.UniqueUpstreamKey(upA),
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "shadow-test",
@@ -391,10 +399,12 @@ func TestHealthMeshHub_LocalSuccessInvalidatesPriorWarmVote(t *testing.T) {
 	t4 := base.Add(7 * time.Second).UnixMilli()
 
 	// Peer A votes while warm (SetAtMs = T1 > T0): 1 vote < quorum=2.
+	upAKey := common.UniqueUpstreamKey(upA)
 	hub.handleBatchAt("peer-A", healthHintBatch{
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "peer-a-outage",
@@ -413,6 +423,7 @@ func TestHealthMeshHub_LocalSuccessInvalidatesPriorWarmVote(t *testing.T) {
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "peer-b-outage",
@@ -428,6 +439,7 @@ func TestHealthMeshHub_LocalSuccessInvalidatesPriorWarmVote(t *testing.T) {
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "peer-c-outage",
@@ -443,7 +455,7 @@ func TestHealthMeshHub_IndependentLocalAndRemoteRangeCaps(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	hub, _, nw, _, _ := newIsolatedHealthTestNode(t, ctx, "range-pod", &common.MeshHealthHintsPipelineConfig{
+	hub, _, nw, upA, upB := newIsolatedHealthTestNode(t, ctx, "range-pod", &common.MeshHealthHintsPipelineConfig{
 		PublishInterval: common.Duration(time.Hour),
 		RangeLimitTtl:   common.Duration(120 * time.Millisecond),
 	})
@@ -454,8 +466,8 @@ func TestHealthMeshHub_IndependentLocalAndRemoteRangeCaps(t *testing.T) {
 	hub.handleBatch("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Ranges: []rangeLimitHintItem{
-			{NetworkId: "evm:1", UpstreamId: "rpc-a", MaxBlocks: 100},
-			{NetworkId: "evm:1", UpstreamId: "rpc-b", MaxBlocks: 300},
+			{NetworkId: "evm:1", UpstreamId: "rpc-a", UpstreamKey: common.UniqueUpstreamKey(upA), MaxBlocks: 100},
+			{NetworkId: "evm:1", UpstreamId: "rpc-b", UpstreamKey: common.UniqueUpstreamKey(upB), MaxBlocks: 300},
 		},
 	})
 
@@ -476,7 +488,7 @@ func TestHealthMeshHub_IndependentLocalAndRemoteRangeCaps(t *testing.T) {
 	hub.handleBatch("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Ranges: []rangeLimitHintItem{
-			{NetworkId: "evm:1", UpstreamId: "peer-only-unknown-upstream", MaxBlocks: 50},
+			{NetworkId: "evm:1", UpstreamId: "peer-only-unknown-upstream", UpstreamKey: "peer-only-unknown-upstream/deadbeef", MaxBlocks: 50},
 		},
 	})
 	nw.getLogsMaxRange.mu.RLock()
@@ -496,6 +508,8 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 		MinPeerQuorum:   2,
 	})
 	tr := pp.networksRegistry.metricsTracker
+	upAKey := common.UniqueUpstreamKey(upA)
+	upBKey := common.UniqueUpstreamKey(upB)
 
 	nowMs := time.Now().UnixMilli()
 	hub.handleBatch("pod-0", healthHintBatch{
@@ -503,6 +517,7 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 		Cordons: []cordonHintItem{
 			{
 				UpstreamId:   upA.Id(),
+				UpstreamKey:  upAKey,
 				Method:       "*",
 				Class:        common.CordonClassAvailability,
 				Reason:       "silent-sender-cordon",
@@ -512,6 +527,7 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 			},
 			{
 				UpstreamId:   upB.Id(),
+				UpstreamKey:  upBKey,
 				Method:       "*",
 				Class:        common.CordonClassAvailability,
 				Reason:       "peer-hint-before-local",
@@ -529,10 +545,11 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 	hub.handleBatch("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
-			UpstreamId: upB.Id(),
-			Method:     "*",
-			Class:      common.CordonClassAvailability,
-			Active:     false,
+			UpstreamId:  upB.Id(),
+			UpstreamKey: upBKey,
+			Method:      "*",
+			Class:       common.CordonClassAvailability,
+			Active:      false,
 		}},
 	})
 	require.True(t, tr.IsCordoned(upB, "*"), "hint retraction must never clear a local cordon")
@@ -553,6 +570,7 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "reason-alpha",
@@ -565,6 +583,7 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
 			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
 			Method:       "*",
 			Class:        common.CordonClassAvailability,
 			Reason:       "reason-beta",
@@ -581,10 +600,11 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 	hub.handleBatch("pod-0", healthHintBatch{
 		ProjectId: "main",
 		Cordons: []cordonHintItem{{
-			UpstreamId: upA.Id(),
-			Method:     "*",
-			Class:      common.CordonClassAvailability,
-			Active:     false,
+			UpstreamId:  upA.Id(),
+			UpstreamKey: upAKey,
+			Method:      "*",
+			Class:       common.CordonClassAvailability,
+			Active:      false,
 		}},
 	})
 	require.Eventually(t, func() bool {
@@ -596,6 +616,9 @@ func TestHealthMeshHub_ExpiryIndependentOfPublishIntervalAndAtomicOwnership(t *t
 
 type slowRedisBackend struct {
 	publishDelay time.Duration
+	publishErr   error
+	publishCalls atomic.Int64
+	blockCh      chan struct{}
 }
 
 func (s *slowRedisBackend) Get(_ context.Context, _, _, _ string, _ interface{}) ([]byte, error) {
@@ -605,12 +628,22 @@ func (s *slowRedisBackend) Set(_ context.Context, _, _ string, _ []byte, _ *time
 	return nil
 }
 func (s *slowRedisBackend) PublishRaw(ctx context.Context, _ string, _ []byte) error {
-	select {
-	case <-time.After(s.publishDelay):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	s.publishCalls.Add(1)
+	if s.blockCh != nil {
+		select {
+		case <-s.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	if s.publishDelay > 0 {
+		select {
+		case <-time.After(s.publishDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.publishErr
 }
 func (s *slowRedisBackend) SubscribeRaw(_ context.Context, _ string) (<-chan []byte, func(), error) {
 	ch := make(chan []byte)
@@ -626,29 +659,429 @@ func TestHealthMeshHub_RedisPublishNeverBlocksRequestOrCordonPath(t *testing.T) 
 	defer cancel()
 	lg := zerolog.Nop()
 
-	tr, err := redistransport.New(redistransport.Options{
-		Self:    discovery.Peer{ID: "redis-pod", Region: "us-east-1"},
-		Backend: &slowRedisBackend{publishDelay: 150 * time.Millisecond},
+	// 1. Failing slow Redis backend: PublishRangeLimit must never block AND must count
+	// publish_error (never published) when the transport returns an error.
+	errBackend := &slowRedisBackend{
+		publishDelay: 40 * time.Millisecond,
+		publishErr:   errors.New("redis publish failed"),
+	}
+	trErr, err := redistransport.New(redistransport.Options{
+		Self:    discovery.Peer{ID: "redis-pod-err", Region: "us-east-1"},
+		Backend: errBackend,
 	})
 	require.NoError(t, err)
-	m, err := mesh.New(mesh.Options{Transport: tr, Logger: &lg})
+	mErr, err := mesh.New(mesh.Options{Transport: trErr, Logger: &lg})
 	require.NoError(t, err)
-	require.NoError(t, m.Start(ctx))
-	defer m.Close()
+	require.NoError(t, mErr.Start(ctx))
+	defer mErr.Close()
 
-	hub := NewHealthMeshHub(ctx, m, &common.MeshHealthHintsPipelineConfig{
+	hubErr := NewHealthMeshHub(ctx, mErr, &common.MeshHealthHintsPipelineConfig{
 		PublishInterval: common.Duration(time.Hour),
 	})
-	nw := &Network{
-		appCtx:    ctx,
-		projectId: "main",
-		networkId: "evm:1",
-		cfg:       &common.NetworkConfig{Architecture: common.ArchitectureEvm},
-		healthHub: hub,
+
+	beforePub := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published"))
+	beforeErr := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "publish_error"))
+
+	start := time.Now()
+	hubErr.PublishRangeLimit("main", "evm:1", "rpc-slow", "rpc-slow/hash", 250, time.Minute)
+	require.Less(t, time.Since(start), 20*time.Millisecond, "request-path range limit publish must not block on slow Redis")
+	require.Equal(t, beforePub, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published")), "published must not increment before transport completes")
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "publish_error")) == beforeErr+1
+	}, time.Second, 10*time.Millisecond, "transport failure must increment publish_error")
+	require.Equal(t, beforePub, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published")), "failed publish must never increment published")
+
+	// 2. Saturated publish queue: drops must not block and must increment dropped_queue_full (not published).
+	gate := make(chan struct{})
+	fullBackend := &slowRedisBackend{blockCh: gate}
+	trFull, err := redistransport.New(redistransport.Options{
+		Self:    discovery.Peer{ID: "redis-pod-full", Region: "us-east-1"},
+		Backend: fullBackend,
+	})
+	require.NoError(t, err)
+	mFull, err := mesh.New(mesh.Options{Transport: trFull, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mFull.Start(ctx))
+	defer mFull.Close()
+
+	hubFull := NewHealthMeshHub(ctx, mFull, &common.MeshHealthHintsPipelineConfig{
+		PublishInterval: common.Duration(time.Hour),
+	})
+
+	beforeDrop := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "dropped_queue_full"))
+	beforePub2 := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published"))
+
+	// Send first item so the worker blocks inside PublishRaw on gate, then overflow pubCh.
+	hubFull.PublishRangeLimit("main", "evm:1", "rpc-slow", "rpc-slow/hash", 250, time.Minute)
+	require.Eventually(t, func() bool { return fullBackend.publishCalls.Load() >= 1 }, time.Second, 5*time.Millisecond)
+	fillStart := time.Now()
+	for i := 0; i < healthPublishQueueSize+5; i++ {
+		hubFull.PublishRangeLimit("main", "evm:1", "rpc-slow", "rpc-slow/hash", 250, time.Minute)
+	}
+	require.Less(t, time.Since(fillStart), 50*time.Millisecond, "overflowing queue must never block caller")
+	require.GreaterOrEqual(t, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "dropped_queue_full")), beforeDrop+5, "overflow items must be counted as dropped_queue_full")
+	require.Equal(t, beforePub2, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published")), "blocked/dropped publishes must not increment published")
+
+	// Unblock gate and verify successful publishes increment published after completion.
+	close(gate)
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshHealthHintsTotal, "getlogs_range", "published")) > beforePub2
+	}, 2*time.Second, 15*time.Millisecond, "successful publishes must increment published after transport succeeds")
+}
+
+func TestHealthMeshHub_RejectsSameIDDifferentEndpoint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	upsSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+	}))
+	defer upsSrv1.Close()
+
+	upsSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+	}))
+	defer upsSrv2.Close()
+
+	// Both peers share the same project ("main") and upstream ID ("rpc-same-id"),
+	// but point it to DIFFERENT endpoints (upsSrv1 vs upsSrv2). They also share
+	// "rpc-shared" pointing to the same upsSrv1 to prove live mesh delivery works.
+	type node struct {
+		m    *mesh.Mesh
+		disc *discovery.StaticDiscoverer
+		e    *ERPC
+		pp   *PreparedProject
+		nw   *Network
+		hub  *HealthMeshHub
+	}
+	nodes := make([]node, 2)
+	endpoints := []string{upsSrv1.URL, upsSrv2.URL}
+	for i := 0; i < 2; i++ {
+		disc := discovery.NewStaticDiscoverer(nil)
+		tr, err := direct.New(direct.Options{
+			Self:       discovery.Peer{ID: fmt.Sprintf("ep-pod-%d", i), Region: "us-east-1"},
+			Listen:     "127.0.0.1:0",
+			Discoverer: disc,
+		})
+		require.NoError(t, err)
+		m, err := mesh.New(mesh.Options{Transport: tr, Logger: &lg})
+		require.NoError(t, err)
+		require.NoError(t, m.Start(ctx))
+		t.Cleanup(func() { _ = m.Close() })
+
+		cfg := &common.Config{
+			Projects: []*common.ProjectConfig{{
+				Id: "main",
+				Networks: []*common.NetworkConfig{{
+					Architecture: common.ArchitectureEvm,
+					Evm:          &common.EvmNetworkConfig{ChainId: 1},
+				}},
+				Upstreams: []*common.UpstreamConfig{
+					{Id: "rpc-same-id", Endpoint: endpoints[i], Evm: &common.EvmUpstreamConfig{ChainId: 1, StatePollerInterval: common.Duration(time.Hour)}},
+					{Id: "rpc-shared", Endpoint: upsSrv1.URL, Evm: &common.EvmUpstreamConfig{ChainId: 1, StatePollerInterval: common.Duration(time.Hour)}},
+				},
+			}},
+		}
+		require.NoError(t, cfg.SetDefaults(nil))
+		e, err := NewERPC(ctx, &lg, nil, nil, nil, cfg)
+		require.NoError(t, err)
+		e.Bootstrap(ctx)
+
+		pp, err := e.GetProject("main")
+		require.NoError(t, err)
+		hub := NewHealthMeshHub(ctx, m, &common.MeshHealthHintsPipelineConfig{
+			PublishInterval: common.Duration(80 * time.Millisecond),
+			CordonTtl:       common.Duration(30 * time.Second),
+			MinPeerQuorum:   1,
+		})
+		hub.RegisterProject(pp)
+
+		var nw *Network
+		require.Eventually(t, func() bool {
+			var gerr error
+			nw, gerr = e.GetNetwork(ctx, "main", "evm:1")
+			return gerr == nil && nw != nil && len(pp.upstreamsRegistry.GetAllUpstreams()) == 2
+		}, 3*time.Second, 15*time.Millisecond)
+		nw.healthHub = hub
+		hub.RegisterNetwork(nw)
+
+		nodes[i] = node{m: m, disc: disc, e: e, pp: pp, nw: nw, hub: hub}
 	}
 
-	// NoteGetLogsRangeLimit must enqueue asynchronously without waiting on the 150ms Redis PUBLISH!
-	start := time.Now()
-	nw.NoteGetLogsRangeLimit("rpc-slow", 250)
-	require.Less(t, time.Since(start), 25*time.Millisecond, "request-path range limit note must not block on Redis publish")
+	peers := []discovery.Peer{nodes[0].m.Self(), nodes[1].m.Self()}
+	nodes[0].disc.Update(peers)
+	nodes[1].disc.Update(peers)
+	for i := 0; i < 2; i++ {
+		m := nodes[i].m
+		require.Eventually(t, func() bool { return len(m.Peers(transport.ScopeRegion)) == 1 }, time.Second, 5*time.Millisecond)
+	}
+
+	upDiff0 := findUpstreamByID(nodes[0].pp, "rpc-same-id")
+	upDiff1 := findUpstreamByID(nodes[1].pp, "rpc-same-id")
+	upShared0 := findUpstreamByID(nodes[0].pp, "rpc-shared")
+	upShared1 := findUpstreamByID(nodes[1].pp, "rpc-shared")
+	require.NotEqual(t, common.UniqueUpstreamKey(upDiff0), common.UniqueUpstreamKey(upDiff1))
+	require.Equal(t, common.UniqueUpstreamKey(upShared0), common.UniqueUpstreamKey(upShared1))
+
+	// Ensure cordon SetAtMs strictly postdates any bootstrap probe on Pod 1.
+	time.Sleep(10 * time.Millisecond)
+
+	// Pod 0 cordons BOTH rpc-same-id (different endpoint) and rpc-shared (identical endpoint)
+	// and learns getLogs caps on BOTH.
+	nodes[0].pp.networksRegistry.metricsTracker.CordonClass(upDiff0, "*", "ep1-down", common.CordonClassAvailability)
+	nodes[0].nw.NoteGetLogsRangeLimit("rpc-same-id", 150)
+	nodes[0].pp.networksRegistry.metricsTracker.CordonClass(upShared0, "*", "shared-down", common.CordonClassAvailability)
+	nodes[0].nw.NoteGetLogsRangeLimit("rpc-shared", 350)
+
+	// Wait until rpc-shared propagates (proving live mesh delivery + periodic snapshot completed).
+	require.Eventually(t, func() bool {
+		return nodes[1].pp.networksRegistry.metricsTracker.IsCordoned(upShared1, "*") &&
+			nodes[1].nw.LearnedGetLogsMaxRange("rpc-shared") == 350
+	}, 2*time.Second, 15*time.Millisecond, "identical-config upstream must still propagate hints")
+
+	// Pod 1's rpc-same-id MUST remain completely unaffected (neither cordoned nor range-capped).
+	require.False(t, nodes[1].pp.networksRegistry.metricsTracker.IsCordoned(upDiff1, "*"), "cordon hint from different endpoint with same upstreamId must be rejected")
+	require.Equal(t, int64(0), nodes[1].nw.LearnedGetLogsMaxRange("rpc-same-id"), "range cap hint from different endpoint with same upstreamId must be rejected")
+
+	// Hints missing UpstreamKey entirely must also be rejected.
+	nowMs := time.Now().UnixMilli()
+	nodes[1].hub.handleBatch("ep-pod-0", healthHintBatch{
+		ProjectId: "main",
+		Ranges:    []rangeLimitHintItem{{NetworkId: "evm:1", UpstreamId: "rpc-same-id", MaxBlocks: 50}},
+		Cordons: []cordonHintItem{{
+			UpstreamId:   "rpc-same-id",
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "unkeyed-hint",
+			SetAtMs:      nowMs,
+			ObservedAtMs: nowMs,
+			Active:       true,
+		}},
+	})
+	require.False(t, nodes[1].pp.networksRegistry.metricsTracker.IsCordoned(upDiff1, "*"))
+	require.Equal(t, int64(0), nodes[1].nw.LearnedGetLogsMaxRange("rpc-same-id"))
+}
+
+func TestHealthMeshHub_LocalSuccessClearsAppliedMeshCordon(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hub, pp, _, upA, upB := newIsolatedHealthTestNode(t, ctx, "local-ok-pod", &common.MeshHealthHintsPipelineConfig{
+		PublishInterval: common.Duration(time.Hour),
+		CordonTtl:       common.Duration(time.Minute),
+		MinPeerQuorum:   2,
+	})
+	tr := pp.networksRegistry.metricsTracker
+	upAKey := common.UniqueUpstreamKey(upA)
+	upBKey := common.UniqueUpstreamKey(upB)
+
+	// 1. Warm receiver reaches quorum=2 on upA via two peer cordon hints postdating bootstrap.
+	time.Sleep(10 * time.Millisecond)
+	cordonAt := time.Now()
+	for _, peer := range []string{"pod-0", "pod-2"} {
+		hub.handleBatchAt(peer, healthHintBatch{
+			ProjectId: "main",
+			Cordons: []cordonHintItem{{
+				UpstreamId:   upA.Id(),
+				UpstreamKey:  upAKey,
+				Method:       "*",
+				Class:        common.CordonClassAvailability,
+				Reason:       "peer-outage",
+				SetAtMs:      cordonAt.UnixMilli(),
+				ObservedAtMs: cordonAt.UnixMilli(),
+				Version:      1,
+				Active:       true,
+			}},
+		}, cordonAt, nil)
+	}
+	require.True(t, tr.IsCordoned(upA, "*"), "receiver must apply mesh-hint cordon once quorum is met")
+
+	// An already-in-flight local request on upA succeeds AFTER the hint was applied.
+	// The mesh-hint cordon must clear immediately without waiting for TTL or sender retraction.
+	time.Sleep(5 * time.Millisecond)
+	tr.RecordUpstreamDuration(upA, "eth_call", 5*time.Millisecond, true, "", common.DataFinalityStateUnfinalized, "")
+	require.False(t, tr.IsCordoned(upA, "*"), "local success after application must immediately clear mesh-hint cordon")
+
+	// 2. Ownership guard: if upB was subsequently cordoned locally, local success must NOT clear the local cordon.
+	for _, peer := range []string{"pod-0", "pod-2"} {
+		hub.handleBatchAt(peer, healthHintBatch{
+			ProjectId: "main",
+			Cordons: []cordonHintItem{{
+				UpstreamId:   upB.Id(),
+				UpstreamKey:  upBKey,
+				Method:       "*",
+				Class:        common.CordonClassAvailability,
+				Reason:       "peer-outage-b",
+				SetAtMs:      cordonAt.UnixMilli(),
+				ObservedAtMs: cordonAt.UnixMilli(),
+				Version:      1,
+				Active:       true,
+			}},
+		}, cordonAt, nil)
+	}
+	require.True(t, tr.IsCordoned(upB, "*"))
+	tr.CordonClass(upB, "*", "local-detector-proof", common.CordonClassAvailability)
+	time.Sleep(5 * time.Millisecond)
+	tr.RecordUpstreamDuration(upB, "eth_call", 5*time.Millisecond, true, "", common.DataFinalityStateUnfinalized, "")
+	require.True(t, tr.IsCordoned(upB, "*"), "local success re-evaluation must never clear a locally-owned cordon")
+	require.Equal(t, "local-detector-proof", tr.CordonClassReason(upB, "*", common.CordonClassAvailability))
+
+	// 3. Deterministic override path: handleBatchAt re-evaluates and clears an already-applied hint
+	// when a newer local success invalidates its votes even if no OnLocalSuccess hook ran.
+	base := time.Now().Add(time.Second)
+	curLastOkMs := int64(0)
+	lastOkFn := func(string) int64 { return curLastOkMs }
+	hub.handleBatchAt("pod-3", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "peer-3-outage",
+			SetAtMs:      base.UnixMilli(),
+			ObservedAtMs: base.UnixMilli(),
+			Version:      1,
+			Active:       true,
+		}},
+	}, base, lastOkFn)
+	require.True(t, tr.IsCordoned(upA, "*"))
+
+	curLastOkMs = base.Add(10 * time.Millisecond).UnixMilli()
+	hub.handleBatchAt("pod-3", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "peer-3-outage",
+			SetAtMs:      base.UnixMilli(),
+			ObservedAtMs: base.Add(20 * time.Millisecond).UnixMilli(),
+			Version:      1,
+			Active:       true,
+		}},
+	}, base.Add(20*time.Millisecond), lastOkFn)
+	require.False(t, tr.IsCordoned(upA, "*"), "local-fresh branch must clear already-applied mesh hint when quorum no longer holds")
+}
+
+func TestHealthMeshHub_PerSenderVersionOrdering(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hub, pp, _, upA, _ := newIsolatedHealthTestNode(t, ctx, "order-pod", &common.MeshHealthHintsPipelineConfig{
+		PublishInterval: common.Duration(time.Hour),
+		CordonTtl:       common.Duration(120 * time.Millisecond),
+		MinPeerQuorum:   2,
+	})
+	tr := pp.networksRegistry.metricsTracker
+	upAKey := common.UniqueUpstreamKey(upA)
+	coldFn := func(string) int64 { return 0 }
+	now := time.Now()
+
+	// Order 1: Newer retraction (v=2) arrives BEFORE delayed older active snapshot (v=1).
+	// Both messages are fresh within CordonTtl; delayed v=1 MUST NOT reinstall the cordon.
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			SetAtMs:      now.UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      2,
+			Active:       false,
+		}},
+	}, now, coldFn)
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "delayed-v1-snapshot",
+			SetAtMs:      now.Add(-10 * time.Millisecond).UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      1,
+			Active:       true,
+		}},
+	}, now, coldFn)
+	require.False(t, tr.IsCordoned(upA, "*"), "delayed older active snapshot must not override newer retraction")
+
+	// Newer re-cordon (v=3) from the same sender MUST apply normally.
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "v3-recordon",
+			SetAtMs:      now.UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      3,
+			Active:       true,
+		}},
+	}, now, coldFn)
+	require.True(t, tr.IsCordoned(upA, "*"), "strictly newer active transition must apply")
+
+	// Order 2: Newer active transition (v=5) arrives BEFORE delayed older retraction (v=4).
+	// Delayed v=4 retraction MUST NOT clear the newer v=5 vote/cordon.
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			Reason:       "v5-active",
+			SetAtMs:      now.UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      5,
+			Active:       true,
+		}},
+	}, now, coldFn)
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			SetAtMs:      now.Add(-5 * time.Millisecond).UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      4,
+			Active:       false,
+		}},
+	}, now, coldFn)
+	require.True(t, tr.IsCordoned(upA, "*"), "delayed older retraction must not delete newer active vote")
+
+	// Newer retraction (v=6) DOES clear the v=5 cordon.
+	hub.handleBatchAt("pod-0", healthHintBatch{
+		ProjectId: "main",
+		Cordons: []cordonHintItem{{
+			UpstreamId:   upA.Id(),
+			UpstreamKey:  upAKey,
+			Method:       "*",
+			Class:        common.CordonClassAvailability,
+			SetAtMs:      now.UnixMilli(),
+			ObservedAtMs: now.UnixMilli(),
+			Version:      6,
+			Active:       false,
+		}},
+	}, now, coldFn)
+	require.False(t, tr.IsCordoned(upA, "*"), "newer retraction must clear active vote")
+
+	// Bounded marker lifetime: peerSeq entry must be swept after CordonTtl elapses.
+	require.Eventually(t, func() bool {
+		hub.mu.RLock()
+		defer hub.mu.RUnlock()
+		return len(hub.peerSeq) == 0
+	}, 800*time.Millisecond, 25*time.Millisecond, "bounded per-sender ordering markers must be swept after CordonTtl")
 }
