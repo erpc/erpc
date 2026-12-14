@@ -1151,3 +1151,95 @@ func TestNetworkIntake_LaneAgeThatStandsSetsNoWake(t *testing.T) {
 	assert.True(t, hv.Next.IsZero(), "lane ages stand: no wake, got one in %s", time.Until(hv.Next))
 	assert.NotZero(t, n.EvmHashVoters("", w).Next, "the network-wide ages run: a wake")
 }
+
+// When a network has no poll demand, HTTP pollers pause while always-on
+// WebSocket subscription sources keep pushing newHeads. Those pushes advance
+// the corroborated network head, but must neither accumulate false BlockHeadLag
+// on paused HTTP pollers, bench them, nor let selection policies exclude them
+// and break the first client read (e.g. eth_getBalance) that wakes the network.
+func TestNetworkPollDemand_AlwaysPushNeverExcludesOrBenchesPausedHttpPoller(t *testing.T) {
+	setupGock()
+	t.Cleanup(util.ResetGock)
+
+	chain := newMockChain(1000, false)
+	aVendor, aURL := newMockWsVendor(t, chain, nil)
+	bVendor, bURL := newMockWsVendor(t, chain, nil)
+	httpVendor, srv := newMockHttpVendor(t, chain)
+
+	aCfg := sourceUpstream("a-ws", aURL, common.SubscriptionSourceAlways)
+	aCfg.IgnoreMethods = []string{"eth_getBalance"}
+	bCfg := sourceUpstream("b-ws", bURL, common.SubscriptionSourceAlways)
+	bCfg.IgnoreMethods = []string{"eth_getBalance"}
+	httpCfg := sourceUpstream("z-http", srv.URL, "")
+	httpCfg.Evm.StatePollerInterval = common.Duration(120 * time.Millisecond)
+	httpCfg.Evm.StatePollerDebounce = common.Duration(50 * time.Millisecond)
+
+	cfg := sourcesConfig(func(nw *common.NetworkConfig) {
+		nw.PollDemandCooldown = common.Duration(80 * time.Millisecond)
+		nw.SelectionPolicy = &common.SelectionPolicyConfig{
+			EvalInterval: common.Duration(100 * time.Millisecond),
+		}
+	}, aCfg, bCfg, httpCfg)
+
+	network, byId, addr := sourcesNetwork(t, cfg)
+	zHttp := byId["z-http"]
+	require.Eventually(t, func() bool {
+		return httpVendor.latestPolls.Load() > 0 && aVendor.subscribes.Load() > 0 && bVendor.subscribes.Load() > 0
+	}, 5*time.Second, 10*time.Millisecond, "HTTP boot poll and both WS subscriptions must start")
+	require.False(t, network.PollDemandActive(), "network starts quiet without client demand")
+
+	// Wait past one HTTP poll interval so z-http's pollLoop observes quiet and pauses.
+	time.Sleep(250 * time.Millisecond)
+	pausedPolls := httpVendor.latestPolls.Load()
+
+	// Advance the chain by 30 blocks via the always-on WS push sources while quiet.
+	for range 30 {
+		chain.advance()
+		time.Sleep(5 * time.Millisecond)
+	}
+	eventuallyPinned(t, network, 1030, "always-on WS sources pin 1030 during quiet spell")
+
+	// Let the real selection policy EvalInterval (100ms) run while quiet.
+	time.Sleep(200 * time.Millisecond)
+	_, excluded := policy.LatestDecisionOutputForTest(network.policyEngine, network.networkId, "*")
+	lag := network.metricsTracker.GetUpstreamMethodMetrics(zHttp, "*", common.DataFinalityStateAll).BlockHeadLag.Load()
+
+	assert.Equal(t, pausedPolls, httpVendor.latestPolls.Load(), "paused HTTP poller must not poll during quiet spell")
+	assert.Zero(t, lag, "paused HTTP poller must not accumulate BlockHeadLag while quiet")
+	assert.False(t, network.metricsTracker.IsHeadBenched(zHttp), "paused HTTP poller must not be benched while quiet")
+	assert.NotContains(t, excluded, "z-http", "selection policy must not exclude paused HTTP poller while quiet")
+
+	// First client request after the quiet spell (eth_getBalance, ignored by WS
+	// sources) wakes the network and must immediately succeed through z-http.
+	httpResp, err := http.Post(
+		fmt.Sprintf("http://%s/test_ws/evm/123", addr),
+		"application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`),
+	)
+	require.NoError(t, err)
+	defer httpResp.Body.Close()
+	body, err := io.ReadAll(httpResp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, httpResp.StatusCode, "first client eth_getBalance after quiet spell must succeed: %s", string(body))
+	assert.Contains(t, string(body), `"result":"0x1"`, "balance read must be answered by z-http: %s", string(body))
+
+	// Wake must resume z-http polling and catch its head up to the live tip.
+	require.Eventually(t, func() bool {
+		return zHttp.EvmStatePoller().LatestBlock() >= 1030
+	}, 3*time.Second, 20*time.Millisecond, "woken HTTP poller must catch up to the chain tip")
+
+	// Once active, a genuinely lagging HTTP upstream must still accrue lag and
+	// get excluded by the selection policy.
+	httpVendor.lag.Store(30)
+	for range 35 {
+		network.ClientRequested()
+		chain.advance()
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		network.ClientRequested()
+		_, ex := policy.LatestDecisionOutputForTest(network.policyEngine, network.networkId, "*")
+		l := network.metricsTracker.GetUpstreamMethodMetrics(zHttp, "*", common.DataFinalityStateAll).BlockHeadLag.Load()
+		return l >= 25 && slices.Contains(ex, "z-http")
+	}, 3*time.Second, 50*time.Millisecond, "active network must still detect and exclude a genuinely lagging HTTP upstream")
+}

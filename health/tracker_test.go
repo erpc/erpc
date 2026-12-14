@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2101,6 +2102,141 @@ func TestGetUpstreamMetrics_DistinctUpstreamsSameID_Buckets(t *testing.T) {
 	got = tracker.GetUpstreamMetrics(uB)
 	require.NotNil(t, got["eth_call"])
 	assert.Equal(t, int64(13), got["eth_call"].RequestsTotal.Load())
+}
+
+// TestTracker_PollPausedPreservesLagAndPreventsBenching verifies that upstreams
+// whose head pollers are parked for lack of poll demand (spec §6.8):
+//   - do not accrue false latest or finalized lag or get benched while active
+//     push peers keep advancing the network head;
+//   - keep any real lag that existed before the pause instead of erasing it;
+//   - receive one fresh poll period of credit on ResumeHeads so wake polls can
+//     land before pushes count as lag, while still detecting stuck or silent
+//     upstreams immediately once awake.
+func TestTracker_PollPausedPreservesLagAndPreventsBenching(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test", 60*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tracker.Bootstrap(ctx)
+
+	now := time.Unix(1_700_000_000, 0)
+	tracker.SetClockForTest(func() time.Time { return now })
+
+	makeUps := func(id string, pollInterval time.Duration) common.Upstream {
+		u := common.NewFakeUpstream(id)
+		u.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:             123,
+			StatePollerInterval: common.Duration(pollInterval),
+		}
+		return u
+	}
+
+	wsA := makeUps("ws-a", 10*time.Second)
+	wsB := makeUps("ws-b", 10*time.Second)
+	httpOk := makeUps("http-ok", 10*time.Second)
+	httpLag := makeUps("http-lag", 10*time.Second)
+	httpDead := makeUps("http-dead", 10*time.Second)
+
+	var paused atomic.Bool
+	tracker.SetPollPaused(httpOk, paused.Load)
+	tracker.SetPollPaused(httpLag, paused.Load)
+	tracker.SetPollPaused(httpDead, paused.Load)
+
+	lagOf := func(u common.Upstream) int64 {
+		return tracker.GetUpstreamMethodMetrics(u, "*", common.DataFinalityStateAll).BlockHeadLag.Load()
+	}
+	finLagOf := func(u common.Upstream) int64 {
+		return tracker.GetUpstreamMethodMetrics(u, "*", common.DataFinalityStateAll).FinalizationLag.Load()
+	}
+
+	// All upstreams report initially at block 1000 (finalized 900); http-lag is
+	// genuinely 50 blocks behind.
+	ts := now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1000, ts)
+	tracker.SetLatestBlockNumber(wsB, 1000, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1000, ts)
+	tracker.SetLatestBlockNumber(httpDead, 1000, ts)
+	tracker.SetLatestBlockNumber(httpLag, 950, ts-50)
+	for _, u := range []common.Upstream{wsA, wsB, httpOk, httpDead} {
+		tracker.SetFinalizedBlockNumber(u, 900)
+	}
+	tracker.SetFinalizedBlockNumber(httpLag, 850)
+
+	// Advance 20s while active: http-dead stops reporting so its 10s credit
+	// expires and accrues real lag before the quiet spell starts.
+	now = now.Add(5 * time.Second)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1005, ts)
+	tracker.SetLatestBlockNumber(wsB, 1005, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1005, ts)
+	tracker.SetLatestBlockNumber(httpLag, 955, ts-50)
+
+	now = now.Add(10 * time.Second) // 15s since http-dead reported (>10s pollPeriod)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1015, ts)
+	tracker.SetLatestBlockNumber(wsB, 1015, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1015, ts)
+	tracker.SetLatestBlockNumber(httpLag, 965, ts-50)
+	require.Equal(t, int64(0), lagOf(httpOk))
+	require.Equal(t, int64(50), lagOf(httpLag))
+	require.Equal(t, int64(10), lagOf(httpDead), "http-dead accrued 10 blocks of pre-pause lag after credit froze at 1005")
+
+	// Quiet spell starts: HTTP pollers pause while WS peers keep pushing for 1 hour (500 blocks).
+	paused.Store(true)
+	tracker.PauseHead(httpOk)
+	tracker.PauseHead(httpLag)
+	tracker.PauseHead(httpDead)
+
+	for i := int64(1); i <= 50; i++ {
+		now = now.Add(time.Minute)
+		ts = now.Unix()
+		h := 1015 + i*10
+		tracker.SetLatestBlockNumber(wsA, h, ts)
+		tracker.SetLatestBlockNumber(wsB, h, ts)
+		tracker.SetFinalizedBlockNumber(wsA, 900+i*10)
+		tracker.SetFinalizedBlockNumber(wsB, 900+i*10)
+	}
+
+	assert.Equal(t, int64(0), lagOf(httpOk), "healthy paused upstream stays at 0 lag during quiet spell")
+	assert.Equal(t, int64(0), finLagOf(httpOk), "healthy paused upstream stays at 0 finalization lag during quiet spell")
+	assert.Equal(t, int64(50), lagOf(httpLag), "pre-pause lagging upstream keeps its exact 50-block lag")
+	assert.Equal(t, int64(10), lagOf(httpDead), "pre-pause dead upstream keeps its 10-block pre-pause lag without erasing or inflating it")
+	assert.False(t, tracker.IsHeadBenched(httpOk), "paused upstream must not be benched during quiet spell")
+	assert.False(t, tracker.IsHeadBenched(httpLag), "paused upstream must not be benched during quiet spell")
+	assert.False(t, tracker.IsHeadBenched(httpDead), "paused upstream must not be benched during quiet spell")
+
+	// Wake: ResumeHeads restarts one fresh poll period of credit for paused upstreams.
+	paused.Store(false)
+	tracker.ResumeHeads("evm:123")
+	// Racing PauseHead after wake must be a no-op because paused is now false.
+	tracker.PauseHead(httpOk)
+
+	// Push 3s after wake (within 10s pollPeriod, before wake polls finish): credit holds.
+	now = now.Add(3 * time.Second)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1518, ts)
+	tracker.SetLatestBlockNumber(wsB, 1518, ts)
+	assert.Equal(t, int64(0), lagOf(httpOk), "wake grace covers pushes arriving before wake poll finishes")
+	assert.Equal(t, int64(50), lagOf(httpLag))
+	assert.Equal(t, int64(10), lagOf(httpDead))
+
+	// http-ok reports caught up; http-lag reports stuck at 965 -> real lag jumps immediately.
+	tracker.SetLatestBlockNumber(httpOk, 1518, ts)
+	tracker.SetLatestBlockNumber(httpLag, 965, ts-553)
+	assert.Equal(t, int64(0), lagOf(httpOk))
+	assert.Equal(t, int64(553), lagOf(httpLag), "stuck wake poll immediately reports full real lag")
+
+	// http-dead stays silent past the 10s wake grace and 30s stall window -> lag resumes growing and it gets benched.
+	for i := int64(1); i <= 6; i++ {
+		now = now.Add(8 * time.Second)
+		ts = now.Unix()
+		h := 1518 + i*5
+		tracker.SetLatestBlockNumber(wsA, h, ts)
+		tracker.SetLatestBlockNumber(wsB, h, ts)
+		tracker.SetLatestBlockNumber(httpOk, h, ts)
+	}
+	assert.Greater(t, lagOf(httpDead), int64(10), "silent upstream accrues lag again once wake grace expires")
+	assert.True(t, tracker.IsHeadBenched(httpDead), "silent upstream is benched after stall window once awake")
+	assert.False(t, tracker.IsHeadBenched(httpOk))
 }
 
 // BenchmarkGetUpstreamMetrics_IndexScaling proves the optimization:

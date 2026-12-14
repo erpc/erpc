@@ -94,6 +94,10 @@ type EvmStatePoller struct {
 	// at a tick with demand. Nil until the upstream joins a network, when
 	// they poll at every tick.
 	demand atomic.Pointer[common.PollDemand]
+	// pausedEpoch is d.WokeAt()+1 while pollLoop is parked waiting for demand,
+	// 0 otherwise. Comparing against d.Active() and d.WokeAt() clears the paused
+	// view immediately when a wake runs, before pollLoop unblocks.
+	pausedEpoch atomic.Int64
 	// bg runs every goroutine of the poller: its loop, Ask fetches,
 	// verifications and probes. Wait waits for them once appCtx ended.
 	bg util.Goroutines
@@ -276,6 +280,7 @@ func NewEvmStatePoller(
 	})
 	if tracker != nil {
 		tracker.SetFetchCadence(up, e.BackedOffCadence)
+		tracker.SetPollPaused(up, e.PollingPaused)
 	}
 	e.initHeadMesh(sharedState)
 
@@ -352,30 +357,68 @@ func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
 	e.demand.Store(d)
 }
 
+// PollingPaused reports whether this poller's head poll loop is currently
+// parked waiting for network poll demand (spec §6.8). Checking both d.Active()
+// and d.WokeAt() clears the paused view as soon as a wake begins, even before
+// the poller goroutine resumes.
+func (e *EvmStatePoller) PollingPaused() bool {
+	ep := e.pausedEpoch.Load()
+	if ep == 0 {
+		return false
+	}
+	d := e.demand.Load()
+	return d != nil && !d.Active() && d.WokeAt()+1 == ep
+}
+
 // demandTick waits for the next tick of ticker that polls (spec §6.8 poll
 // demand): one with demand, or the wake that pays an owed one, after which
-// the next tick is a full interval later. False once appCtx ended.
-func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration) bool {
+// the next tick is a full interval later. False once appCtx ended. When
+// trackPause is true (the head poll loop), it records the quiet-spell pause so
+// the health tracker does not accrue false lag or bench the upstream against
+// peers that still push heads while the network is quiet.
+func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration, trackPause bool) bool {
 	// woken is set while a tick is owed: the wake that pays it closes it.
 	var woken <-chan struct{}
 	for {
 		select {
 		case <-e.appCtx.Done():
+			if trackPause {
+				e.pausedEpoch.Store(0)
+			}
 			return false
 		case <-ticker.C:
 			// The network binds demand after the loop starts (the
 			// upstream bootstraps before it joins): read it at the tick.
 			d := e.demand.Load()
-			if d == nil || d.Tick(time.Now()) {
+			if d == nil {
+				return true
+			}
+			// Read WokeAt before Tick so any concurrent wake advances WokeAt
+			// past wokeAt before ResumeHeads runs, ensuring PollingPaused
+			// returns false immediately.
+			wokeAt := d.WokeAt()
+			if d.Tick(time.Now()) {
+				if trackPause {
+					e.pausedEpoch.Store(0)
+				}
 				return true
 			}
 			// Woken before Active: a wake latches active before it closes
 			// Woken, so a wake that Active misses closes woken.
 			woken = d.Woken()
 			if !d.Active() {
+				if trackPause {
+					ep := wokeAt + 1
+					if e.pausedEpoch.Swap(ep) != ep && e.tracker != nil {
+						e.tracker.PauseHead(e.upstream)
+					}
+				}
 				continue
 			}
 		case <-woken:
+		}
+		if trackPause {
+			e.pausedEpoch.Store(0)
 		}
 		ticker.Reset(interval)
 		return true
@@ -388,7 +431,7 @@ func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration)
 func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for e.demandTick(ticker, interval) {
+	for e.demandTick(ticker, interval, true) {
 		e.pollPass(interval)
 	}
 	e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
@@ -2575,7 +2618,7 @@ func (e *EvmStatePoller) initializeEarliestBlockDetectionAndStartScheduler(ctx c
 func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.EvmAvailabilityProbeType, rate time.Duration) {
 	ticker := time.NewTicker(rate)
 	defer ticker.Stop()
-	for e.demandTick(ticker, rate) {
+	for e.demandTick(ticker, rate, false) {
 		// A search gets half a period. Without a deadline here it gets only
 		// sharedState.fallbackTimeout (3s by default), and a node with slow
 		// probes cannot finish ~30 of them in that time.

@@ -128,9 +128,14 @@ type NetworkMetadata struct {
 	ageGauges [2]prometheus.Gauge
 	ageLabel  string
 	// cadence reads the upstream's backed-off fetch cadence
-	// (SetFetchCadence); nil until its state poller exists. On upstream
-	// entries only; guarded by the network entry's headMu.
-	cadence func() time.Duration
+	// (SetFetchCadence); nil until its state poller exists. pollPaused reports
+	// whether the upstream's head poller is currently parked for lack of poll
+	// demand (SetPollPaused); headPaused records that it paused during the
+	// current quiet spell so ResumeHeads restarts its credit window on wake.
+	// On upstream entries only; guarded by the network entry's headMu.
+	cadence    func() time.Duration
+	pollPaused func() bool
+	headPaused bool
 
 	// Dynamic block time via EMA on on-chain block timestamps: on the network
 	// entry from the corroborated head, on an upstream entry from that
@@ -1895,6 +1900,22 @@ func (t *Tracker) SetFetchCadence(ups common.Upstream, cadence func() time.Durat
 	ntwMeta.headMu.Unlock()
 }
 
+// SetPollPaused registers a lock-free reader reporting whether ups's head
+// poller is currently parked for lack of network poll demand (spec §6.8).
+// Mirrors SetFetchCadence so health never reads poller internals directly.
+func (t *Tracker) SetPollPaused(ups common.Upstream, paused func() bool) {
+	net := ups.NetworkId()
+	ntwMeta := t.getMetadata(metadataKey{nil, net})
+	meta := t.getMetadata(metadataKey{ups, net})
+	ntwMeta.headMu.Lock()
+	meta.pollPaused = paused
+	ntwMeta.headMu.Unlock()
+}
+
+func (m *NetworkMetadata) isPollPaused() bool {
+	return m.pollPaused != nil && m.pollPaused()
+}
+
 // pollPeriod is how often an upstream's head is fetched: the longer of the
 // poll interval and the poll debounce, because a poll inside the debounce
 // reuses the stored head (see EvmStatePoller.resolveDebounce); an unset
@@ -1964,6 +1985,43 @@ func (r *headReport) presumed(head, network int64, now time.Time, period time.Du
 	return head + r.credit
 }
 
+// pause snapshots the credit earned up to now so lag stays fixed at its
+// pre-pause value while the upstream's poller is parked by poll demand, without
+// erasing lag that accrued before the pause.
+func (r *headReport) pause(head, network int64, now time.Time, period time.Duration) {
+	if r.at.IsZero() || head <= 0 || network <= 0 {
+		return
+	}
+	if now.Sub(r.at) <= period {
+		r.credit = max(0, network-r.network)
+	}
+	r.network = network - r.credit
+}
+
+// presumedQuiet is presumed while the upstream's poller is parked by poll
+// demand: network advances during the quiet spell add credit 1-for-1 so lag
+// stays at its pre-pause value instead of growing against active push sources.
+func (r *headReport) presumedQuiet(head, network int64) int64 {
+	if r.at.IsZero() || head <= 0 {
+		return head
+	}
+	r.credit = max(0, network-r.network)
+	return head + r.credit
+}
+
+// resume restarts the poll-period credit window at now when poll demand wakes a
+// paused upstream, carrying forward the credit accrued during the quiet spell
+// until the wake poll reports or expires.
+func (r *headReport) resume(network int64, now time.Time) {
+	if r.at.IsZero() {
+		return
+	}
+	if network > 0 {
+		r.credit = max(r.credit, network-r.network)
+	}
+	r.at = now
+}
+
 // evaluateHeadBench runs the head bench state machine over every reporter of
 // the network after `changed` (if non-nil) stored a new latest head. A
 // reporter is "behind" while its number age runs (numberBehind: the lag
@@ -2002,6 +2060,10 @@ func (t *Tracker) evaluateHeadBench(ntwMeta *NetworkMetadata, changed *NetworkMe
 			frozenFrom = u.meta.headChangedAt.Add(u.stallAfter).UnixNano()
 		}
 		u.meta.frozenFrom.Store(frozenFrom)
+		if u.meta.isPollPaused() && !u.meta.headBenched.Load() {
+			u.meta.headBehindSince = time.Time{}
+			continue
+		}
 		head := u.meta.evmLatestBlockNumber.Load()
 		behind := head > 0 && (numberBehind(u, changed, ref, now, blockTime) || headIsBehind(u, reporters, now, blockTime))
 		switch {
@@ -2509,16 +2571,69 @@ func (t *Tracker) SetLatestBlockNumber(upstream common.Upstream, blockNumber int
 	t.setLatestBlockNumber(upstream, blockNumber, blockTimestamp, false)
 }
 
+// PauseHead snapshots upstream's lag state when its state poller parks for lack
+// of network poll demand (spec §6.8). Guarded by isPollPaused under headMu so a
+// concurrent ResumeHeads wake cannot be overwritten by a racing pause call.
+func (t *Tracker) PauseHead(upstream common.Upstream) {
+	net := upstream.NetworkId()
+	ntwMeta := t.getMetadata(metadataKey{nil, net})
+	upsMeta := t.getMetadata(metadataKey{upstream, net})
+	ntwMeta.headMu.Lock()
+	defer ntwMeta.headMu.Unlock()
+	if !upsMeta.isPollPaused() {
+		return
+	}
+	t.snapshotPausedHeadLocked(upstream, upsMeta, ntwMeta, t.now())
+}
+
+// snapshotPausedHeadLocked captures upstream's pre-pause latest and finalized
+// credit once per quiet spell so lag stays fixed at its pre-pause value while
+// paused without erasing lag that accrued before the pause. Caller holds
+// ntwMeta.headMu.
+func (t *Tracker) snapshotPausedHeadLocked(ups common.Upstream, upsMeta, ntwMeta *NetworkMetadata, now time.Time) {
+	if upsMeta.headPaused {
+		return
+	}
+	blockTime := time.Duration(ntwMeta.evmBlockTime.Load())
+	upsMeta.headPaused = true
+	upsMeta.headReport.pause(
+		upsMeta.evmLatestBlockNumber.Load(),
+		ntwMeta.evmLatestBlockNumber.Load(),
+		now,
+		pollPeriod(ups, blockTime),
+	)
+	upsMeta.finalizedReport.pause(
+		upsMeta.evmFinalizedBlockNumber.Load(),
+		ntwMeta.evmFinalizedBlockNumber.Load(),
+		now,
+		finalizedPollPeriod(ups, blockTime),
+	)
+	if !upsMeta.headBehindSince.IsZero() {
+		upsMeta.headBehindSince = time.Time{}
+		t.reportAges(ups, upsMeta, now)
+	}
+}
+
 // ResumeHeads ends networkId's behind streaks when its heads resume after a
 // quiet spell, in which nothing polled them (spec §6.8 poll demand): a
 // streak that began before the spell is no evidence its upstream stalled,
-// and would bench it the moment a peer's first report lands.
+// and would bench it the moment a peer's first report lands. Paused reporters
+// also receive one fresh poll period of lag credit so wake polls can complete
+// before pushes from always-on sources count as lag.
 func (t *Tracker) ResumeHeads(networkId string) {
 	ntwMeta := t.getMetadata(metadataKey{nil, networkId})
 	ntwMeta.headMu.Lock()
 	defer ntwMeta.headMu.Unlock()
+	now := t.now()
+	ntwBn := ntwMeta.evmLatestBlockNumber.Load()
+	ntwFin := ntwMeta.evmFinalizedBlockNumber.Load()
 	for _, u := range ntwMeta.reporters {
 		u.meta.headBehindSince = time.Time{}
+		if u.meta.headPaused {
+			u.meta.headPaused = false
+			u.meta.headReport.resume(ntwBn, now)
+			u.meta.finalizedReport.resume(ntwFin, now)
+		}
 	}
 }
 
@@ -2682,6 +2797,10 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	lagHead := func(ups common.Upstream, meta *NetworkMetadata) int64 {
 		h := meta.evmLatestBlockNumber.Load()
 		if !meta.headBenched.Load() {
+			if meta.isPollPaused() {
+				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
+				return meta.headReport.presumedQuiet(h, ntwBn)
+			}
 			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
@@ -3026,6 +3145,10 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 			f := meta.evmFinalizedBlockNumber.Load()
 			if meta.headBenched.Load() {
 				return f
+			}
+			if meta.isPollPaused() {
+				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
+				return meta.finalizedReport.presumedQuiet(f, ntwVal)
 			}
 			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, blockTime))
 		},
