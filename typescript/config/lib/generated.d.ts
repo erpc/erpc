@@ -1134,6 +1134,16 @@ export interface ShadowUpstreamConfig {
      * about correctness. Default false: the shadow is sent the primary's params as they are.
      */
     pinBlockTag?: boolean;
+    /**
+     * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
+     * Solana sendTransaction) the client made, as it does any mirrored request: once the primary
+     * returned an answer, or failed after it reached an upstream (timeout, server error), with the
+     * shadow's answer never reaching the client. It suits a destination whose acceptance proves
+     * nothing, such as a block builder that acknowledges transactions it can never include:
+     * joined to the network, it would answer first and hide every real rejection.
+     * Default false: broadcasts are never mirrored.
+     */
+    txBroadcasts?: boolean;
 }
 /**
  * Deprecated: UpstreamIntegrityConfig is a non-functional legacy stub (never
@@ -1246,6 +1256,16 @@ export interface EvmUpstreamConfig {
      */
     skipSyncingCheck?: boolean;
     /**
+     * SkipStatePoller stops every request eRPC sends this upstream on its
+     * own (latest/finalized/eth_syncing polls, earliest-block probes, block
+     * clock head asks, selection-policy shadow probes), e.g. a fallback that
+     * bills every request or a send-only endpoint. The upstream then has no
+     * known block and casts no head vote; block-availability treats it as
+     * unknown, so it stays selectable. Heads pushed by a WebSocket
+     * subscription are still accepted.
+     */
+    skipStatePoller?: boolean;
+    /**
      * HeadLagToleranceBlocks lets the block-availability gate send requests pinned up to N blocks
      * ABOVE this upstream's observed head instead of rerouting them as stale. Useful for upstreams
      * that follow the chain tightly but become able to serve a new block a moment after it is
@@ -1321,7 +1341,7 @@ export interface EvmMulticall3Config {
 }
 /**
  * EvmQueryShimConfig lets an upstream serve the sub-requests (eth_getBlockByNumber,
- * eth_getBlockReceipts, eth_getLogs, trace_block / debug_traceBlockByNumber) the
+ * eth_getBlockReceipts, eth_getLogs, debug_traceBlockByNumber) the
  * eth_query* executor issues when no native QueryService upstream answers. The
  * sub-requests go through the network like any request; the budget bounds the
  * work of one MIP-16 page.
@@ -1427,14 +1447,13 @@ export interface RetryPolicyConfig {
     backoffFactor?: number;
     jitter?: Duration;
     /**
-     * EmptyResultAccept lists methods for which an empty/null result is considered valid
-     * and should NOT be retried (e.g. eth_getLogs, eth_call where empty is a legitimate response).
+     * EmptyResultAccept lists methods for which an absent (`null`) or unverified
+     * empty-set (`[]`) result should be accepted immediately without sweeping or
+     * retrying. Valid scalar zeros ("0x0", "0x", 0, false), range-query empty
+     * sets ("[]"), and verified empty blocks are already accepted automatically
+     * via ResultPresence classification and do not need to be listed here.
      */
     emptyResultAccept?: string[];
-    /**
-     * @deprecated: use EmptyResultAccept instead.
-     */
-    emptyResultIgnore?: string[];
     /**
      * EmptyResultMaxAttempts limits total attempts when retries are triggered due to empty responses.
      */
@@ -2075,6 +2094,14 @@ export interface SvmUpstreamConfig {
      * earliestBlockPlus. Unknown floor = unbounded.
      */
     blockAvailability?: SvmBlockAvailabilityConfig;
+    /**
+     * SkipStatePoller turns off background polling (getSlot, getHealth,
+     * getMaxShredInsertSlot, the first-available-slot probe) for this
+     * upstream, e.g. a fallback that bills every request. The upstream then
+     * has no known slot, which the slot filters treat as unknown, so it stays
+     * selectable. Genesis-hash validation (checkGenesisHash) still runs.
+     */
+    skipStatePoller?: boolean;
 }
 /**
  * SvmBlockAvailabilityConfig is the per-upstream declared slot window.
@@ -2177,14 +2204,6 @@ export interface EvmNetworkConfig {
      */
     maxRetryableBlockDistance?: number;
     /**
-     * MarkEmptyAsErrorMethods lists methods for which an empty/null result from an upstream
-     * should be treated as a "missing data" error, triggering retry on other upstreams.
-     * This is useful for point-lookups (blocks, transactions, receipts, traces) where an
-     * empty result likely means the upstream hasn't indexed that data yet.
-     * Default includes common point-lookup methods like eth_getBlockByNumber, eth_getTransactionByHash, etc.
-     */
-    markEmptyAsErrorMethods?: string[];
-    /**
      * LocalAnswers turns off eRPC's own answer for a method on this network:
      * `{net_peerCount: false}` routes net_peerCount to the upstreams. Every
      * method in LocalAnswerMethods is answered by eRPC unless set false here.
@@ -2228,10 +2247,10 @@ export interface EvmNetworkConfig {
     idempotentTransactionBroadcast?: boolean;
     /**
      * EmptyResultConfidence sets how confirmed a concrete numeric block must be for an
-     * empty/null point-lookup result to be treated as retryable missing-data, versus a
-     * truthful "not yet produced/confirmed" empty returned without retrying. Applies to
-     * MarkEmptyAsErrorMethods when the RetryEmpty directive is on; tags and block-hash
-     * lookups never qualify, and it fails open when the head is unknown.
+     * absent/unverified-empty point-lookup result to be treated as retryable missing-data,
+     * versus a truthful "not yet produced/confirmed" empty returned without retrying.
+     * Applies when the RetryEmpty directive is on; tags and block-hash lookups never
+     * qualify, and it fails open when the head is unknown.
      *   - blockHead (default): retry empties for blocks at/below the latest head; a
      *     block above the head isn't produced yet → return the empty truthfully.
      *   - finalizedBlock: stricter — only retry empties for blocks at/below the
@@ -2910,6 +2929,17 @@ export interface IntegrityConfig {
     profiles?: {
         [key: string]: IntegritySettings | undefined;
     };
+    /**
+     * TrustUnverifiedEmptyBlockHeaders opts an opaque-header chain (where no
+     * header format has reproduced any block hash, e.g. Flow EVM) into
+     * accepting empty block-collection arrays (eth_getBlockReceipts,
+     * debug_traceBlockByNumber, arbtrace_block) on pinned
+     * transactionsRoot == EmptyTrieRoot and gasUsed == 0 alone. Lives on
+     * IntegrityConfig (not IntegritySettings) so per-request profiles cannot
+     * mix strict and lenient callers across multiplexing and cache; ignored
+     * once any header on the network verifies. Default false.
+     */
+    trustUnverifiedEmptyBlockHeaders?: boolean;
 }
 /**
  * IntegrityCheckConfig overrides a single check by its catalog id.
@@ -3328,6 +3358,31 @@ export declare const MissFinal: MissVerdict;
 export type SvmNetwork = Network;
 export type QuantileTracker = any;
 export type TrackedMetrics = any;
+/**
+ * ResultPresence classifies the semantic presence of a JSON-RPC result value
+ * (HTTP 200 / non-error response) given the RPC method that produced it.
+ * Replacing the old syntax-only IsBytesEmptyish heuristic (which treated
+ * valid scalar zeros like "0x0" and "0x" identically to null), ResultPresence
+ * distinguishes three fundamentally different outcomes:
+ *   - ResultPresent: a complete, authoritative answer — including valid scalar
+ *     zeros ("0x0", "0x00...0", "0x", 0, false, ""), non-empty objects/arrays,
+ *     and any unlisted/unknown method (safe by default).
+ *   - ResultEmptySet: an empty JSON array ("[]") returned by a collection
+ *     method (range queries or block-scoped receipt/trace collections).
+ *   - ResultAbsent: JSON null, empty result bytes, or an empty JSON object
+ *     ("{}") on a point-object lookup — meaning the upstream has no data for
+ *     the requested entity.
+ */
+export type ResultPresence = number;
+export declare const ResultPresent: ResultPresence;
+export declare const ResultEmptySet: ResultPresence;
+export declare const ResultAbsent: ResultPresence;
+/**
+ * ShadowPresenceError is the presence label emitted on shadow comparison
+ * telemetry when either the primary or shadow request returned an error
+ * instead of a JSON-RPC result.
+ */
+export declare const ShadowPresenceError = "error";
 /**
  * ServedTipPick is the picker's output.
  */

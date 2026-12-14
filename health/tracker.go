@@ -1931,16 +1931,37 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 	return max(period, debounce)
 }
 
+// HeadReportGrace is the bounded jitter margin (20% of period, capped at 2s)
+// shared between headReport lag credit and poll-demand wake stagger so normal
+// HTTP RTT, wake stagger, and Head Mesh failover (default fallbackAfter=2s)
+// do not trigger false lag exclusions on fast chains.
+func HeadReportGrace(period time.Duration) time.Duration {
+	if period <= 0 {
+		return 0
+	}
+	return min(2*time.Second, period/5)
+}
+
+// headReportCreditPeriod is how long headReport.presumed keeps crediting
+// network progress between latest reports: one pollPeriod plus HeadReportGrace,
+// so a stopped poller still accrues lag quickly rather than waiting for headBench.
+func headReportCreditPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	return period + HeadReportGrace(period)
+}
+
 // finalizedPollPeriod is how often an upstream's finalized block is fetched:
 // at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
 // poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
-// statePollerInterval. Because the periodic ticker runs independently of when
-// the last attempt completed (or of an off-phase demand refresh), the first
-// tick after an attempt may arrive before the effective periodic debounce
-// elapses and skip; effective + interval is the tight upper bound until the
-// next eligible periodic tick.
+// statePollerInterval, plus HeadReportGrace(pollPeriod) for RTT, wake stagger,
+// and Head Mesh follower offset. Because a periodic pass runs independently of
+// when the last finalized attempt completed (or of an off-phase demand
+// refresh), the first pass after an attempt may arrive before the effective
+// periodic debounce elapses and skip; effective + interval + grace bounds the
+// wait until the next eligible pass.
 func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
-	period := pollPeriod(ups, blockTime)
+	base := pollPeriod(ups, blockTime)
+	period := base
 	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
 		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
 			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
@@ -1951,7 +1972,7 @@ func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Dura
 			}
 		}
 	}
-	return period
+	return period + HeadReportGrace(base)
 }
 
 // headReport is an upstream's last head report on one axis: when it came and
@@ -2600,7 +2621,7 @@ func (t *Tracker) snapshotPausedHeadLocked(ups common.Upstream, upsMeta, ntwMeta
 		upsMeta.evmLatestBlockNumber.Load(),
 		ntwMeta.evmLatestBlockNumber.Load(),
 		now,
-		pollPeriod(ups, blockTime),
+		headReportCreditPeriod(ups, blockTime),
 	)
 	upsMeta.finalizedReport.pause(
 		upsMeta.evmFinalizedBlockNumber.Load(),
@@ -2801,7 +2822,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
 				return meta.headReport.presumedQuiet(h, ntwBn)
 			}
-			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
+			return meta.headReport.presumed(h, ntwBn, now, headReportCreditPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
 			return min(h, meta.headBenchRef)
