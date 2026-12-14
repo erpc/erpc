@@ -4058,7 +4058,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					for _, fb := range n.upstreamsRegistry.GetFallbackEscapeUpstreams(execSpanCtx, n.networkId, method, effectiveReq.Finality(execSpanCtx)) {
 						pool = append(pool, fb)
 					}
-				} else if common.HasErrorCode(lastErr, common.ErrCodeEndpointCapacityExceeded) {
+				} else if !n.isStatefulMethod(method) && common.HasErrorCode(lastErr, common.ErrCodeEndpointCapacityExceeded) {
 					pool = n.capableLeftOut(execSpanCtx, method)
 					capacity = true
 				}
@@ -4080,6 +4080,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
+				if n.cfg.Architecture == common.ArchitectureEvm {
+					fallbacks = evm.FilterFreshTagState(execSpanCtx, n, effectiveReq, fallbacks)
+				}
+				fallbacks = gasShortLast(execSpanCtx, effectiveReq, fallbacks)
 				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
 				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
 					fallbacks = filteredFallbacks
@@ -5254,16 +5258,18 @@ func (n *Network) cleanupMultiplexer(mlx *Multiplexer) {
 	mlx.mu.Unlock()
 }
 
+func (n *Network) isStatefulMethod(method string) bool {
+	if n.cfg == nil {
+		return false
+	}
+	mc := n.cfg.Methods.FindMethodConfig(method)
+	return mc != nil && mc.Stateful
+}
+
 func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method string, upsList []common.Upstream) error {
 	// Check stateful methods policy
 	// Methods.Definitions is guaranteed to be populated by SetDefaults() with all necessary stateful methods
-	isStateful := false
-	if n.cfg != nil {
-		if mc := n.cfg.Methods.FindMethodConfig(method); mc != nil {
-			isStateful = mc.Stateful
-		}
-	}
-	if isStateful {
+	if n.isStatefulMethod(method) {
 		targeted := upsList
 		if dr := req.Directives(); dr != nil && dr.UseUpstream != "" {
 			targeted = nil

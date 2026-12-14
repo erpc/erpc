@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
@@ -181,6 +182,9 @@ func buildFailoverNetwork(
 	network, err := NewNetwork(ctx, &log.Logger, "main", networkConfig, rlr, upr, mt, policyEngine)
 	stopAtEnd(t, network)
 	require.NoError(t, err)
+	if opts.startTracker {
+		network.chainTracker = evm.StartChainTrackers(ctx, network)
+	}
 
 	upr.Bootstrap(ctx)
 	time.Sleep(200 * time.Millisecond)
@@ -216,6 +220,9 @@ type failoverFixtureOpts struct {
 	configure func(cfgs []*common.UpstreamConfig)
 	// network adjusts the network config before the network is built.
 	network func(cfg *common.NetworkConfig)
+	// startTracker attaches the EVM ChainTracker before Bootstrap (as
+	// NetworksRegistry does in production) so EvmHead.Latest is populated.
+	startTracker bool
 }
 
 func setupFailoverFixture(
@@ -864,5 +871,276 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 		assert.Contains(t, []string{"0x3333", "0x4444"}, served(t, network, ctx),
 			"a capacity refusal is retried once on the upstreams the policy left out")
 		assert.Equal(t, before+1, promUtil.ToFloat64(counter))
+	})
+
+	// Exclude fallback-tier upstreams without probeExcluded shadow-mirroring so
+	// request-count assertions measure routing alone.
+	excludeFallbacksOnly := func(cfg *common.NetworkConfig) {
+		cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+			EvalInterval: 0,
+			EvalFunc:     `(ups, _ctx) => ups.filter(u => !(u.config.tags || []).includes('tier:fallback'))`,
+		}
+	}
+
+	t.Run("stateful method does not expand after 429", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var fallbackCalls atomic.Int32
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			configure: func(cfgs []*common.UpstreamConfig) {
+				for _, cfg := range cfgs {
+					if cfg.Id == "primary-2" {
+						cfg.IgnoreMethods = []string{"eth_newFilter"}
+					}
+				}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				excludeFallbacksOnly(cfg)
+				cfg.Methods = &common.MethodsConfig{}
+				require.NoError(t, cfg.Methods.SetDefaults())
+			},
+			mocks: func() {
+				gock.New("http://rpc1.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						return r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_newFilter")
+					}).
+					Reply(429).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}`))
+				for _, host := range []string{"rpc3.localhost", "rpc4.localhost"} {
+					h := host
+					gock.New("http://" + h).
+						Post("").
+						Persist().
+						Filter(func(r *http.Request) bool {
+							if r.URL.Host == h && strings.Contains(util.SafeReadBody(r), "eth_newFilter") {
+								fallbackCalls.Add(1)
+								return true
+							}
+							return false
+						}).
+						Reply(200).
+						JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xfilter1"}`))
+				}
+			},
+		})
+		counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_newFilter", "capacity")
+		before := promUtil.ToFloat64(counter)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		if resp != nil {
+			resp.Release()
+		}
+		require.Error(t, err, "stateful method must not expand to excluded upstreams after 429")
+		assert.EqualValues(t, 0, fallbackCalls.Load(), "excluded upstreams must receive no stateful filter creation")
+		assert.Equal(t, before, promUtil.ToFloat64(counter))
+	})
+
+	t.Run("capacity escape preserves gas-fit order", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const callTo = "0x000000000000000000000000000000000000dead"
+		var lowCapCalls atomic.Int32
+		network, upsList, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			configure:      ignoreEthCall("primary-2"),
+			network:        excludeFallbacksOnly,
+			mocks: func() {
+				// Gas-cap probes for fallback-1 (50M cap) and fallback-2 (600M cap).
+				for host, gasCap := range map[string]int64{"rpc3.localhost": 50_000_000, "rpc4.localhost": 600_000_000} {
+					h := host
+					for gas, left := range map[string]int64{`"gas":"0x989680"`: 10_000_000 - 2, `"gas":"0x10000000000"`: gasCap - 2} {
+						g := gas
+						l := left
+						gock.New("http://" + h).
+							Post("").
+							Persist().
+							Filter(func(r *http.Request) bool {
+								body := util.SafeReadBody(r)
+								return r.URL.Host == h && strings.Contains(body, `"eth_call"`) && !strings.Contains(body, callTo) && strings.Contains(body, g)
+							}).
+							Reply(200).
+							JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": fmt.Sprintf("0x%064x", l)})
+					}
+				}
+				// Routed primary-1 rate-limits the client eth_call.
+				gock.New("http://rpc1.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						return r.URL.Host == "rpc1.localhost" && strings.Contains(body, `"eth_call"`) && strings.Contains(body, callTo)
+					}).
+					Reply(429).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}`))
+				// fallback-1 (first in registry, 50M cap) would return a terminal out-of-gas revert.
+				gock.New("http://rpc3.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						if r.URL.Host == "rpc3.localhost" && strings.Contains(body, `"eth_call"`) && strings.Contains(body, callTo) {
+							lowCapCalls.Add(1)
+							return true
+						}
+						return false
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted: out of gas"}}`))
+				// fallback-2 (second in registry, 600M cap) succeeds.
+				gock.New("http://rpc4.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						return r.URL.Host == "rpc4.localhost" && strings.Contains(body, `"eth_call"`) && strings.Contains(body, callTo)
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x4444"}`))
+			},
+		})
+
+		// Trigger and wait for both fallbacks' gas-cap measurements.
+		var fb1, fb2 *upstream.Upstream
+		for _, u := range upsList {
+			switch u.Id() {
+			case "fallback-1":
+				fb1 = u
+			case "fallback-2":
+				fb2 = u
+			}
+		}
+		require.NotNil(t, fb1)
+		require.NotNil(t, fb2)
+		require.Eventually(t, func() bool {
+			c1, m1 := fb1.EvmStatePoller().CallGasCap()
+			c2, m2 := fb2.EvmStatePoller().CallGasCap()
+			return c1 == 50_000_000 && !m1 && c2 == 600_000_000 && !m2
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Request 100M gas (0x5f5e100): exceeds fallback-1's 50M cap, fits fallback-2's 600M cap.
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"%s","data":"0x","gas":"0x5f5e100"},"0x3e8"]}`,
+			callTo,
+		)))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, "0x4444", strings.Trim(jrr.GetResultString(), `"`))
+		assert.EqualValues(t, 0, lowCapCalls.Load(), "gasShortLast must try the 600M fallback before the 50M fallback")
+	})
+
+	t.Run("capacity escape skips stale latest-tag provider", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var staleBalanceCalls atomic.Int32
+		network, upsList, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8", // 1000
+			fallbackLatest: "0x3e8", // 1000
+			startTracker:   true,
+			configure: func(cfgs []*common.UpstreamConfig) {
+				for _, cfg := range cfgs {
+					if cfg.Id == "primary-2" {
+						cfg.IgnoreMethods = []string{"eth_getBalance"}
+					}
+				}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				excludeFallbacksOnly(cfg)
+				cfg.Methods = &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
+					"eth_getBalance": {TranslateLatestTag: util.BoolPtr(false)},
+				}}
+				require.NoError(t, cfg.Methods.SetDefaults())
+			},
+			mocks: func() {
+				// Routed primary-1 rate-limits eth_getBalance.
+				gock.New("http://rpc1.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						return r.URL.Host == "rpc1.localhost" && strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+					}).
+					Reply(429).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limit exceeded"}}`))
+				// Stale fallback-1 would return a stale balance if contacted.
+				gock.New("http://rpc3.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host == "rpc3.localhost" && strings.Contains(util.SafeReadBody(r), "eth_getBalance") {
+							staleBalanceCalls.Add(1)
+							return true
+						}
+						return false
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}`))
+				// Fresh fallback-2 returns the current balance.
+				gock.New("http://rpc4.localhost").
+					Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						return r.URL.Host == "rpc4.localhost" && strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x4444"}`))
+			},
+		})
+		// Populate ChainTracker's verified head so EvmHead.Latest == 0x3e8 (1000).
+		for _, u := range upsList {
+			voteHead(t, network, u, 0x3e8)
+		}
+		require.EqualValues(t, 0x3e8, servedHead(network, ctx).Latest,
+			"precondition: EvmHead.Latest must be populated for tag-state gating")
+
+		// Case 1: fallback-1 is stale (0x300), fallback-2 is fresh (0x3e8).
+		cleanup1 := evm.SeedTagStateForTest(network, map[string]int64{
+			"primary-1":  0x3e8,
+			"fallback-1": 0x300,
+			"fallback-2": 0x3e8,
+		})
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, "0x4444", strings.Trim(jrr.GetResultString(), `"`))
+		assert.EqualValues(t, 0, staleBalanceCalls.Load(), "capacity escape must skip known-stale latest-tag fallback")
+		resp.Release()
+		cleanup1()
+
+		// Case 2: both left-out fallbacks are stale (0x300) — neither is admitted.
+		cleanup2 := evm.SeedTagStateForTest(network, map[string]int64{
+			"primary-1":  0x3e8,
+			"fallback-1": 0x300,
+			"fallback-2": 0x300,
+		})
+		defer cleanup2()
+		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`))
+		req2.SetNetwork(network)
+		resp2, err2 := network.Forward(ctx, req2)
+		if resp2 != nil {
+			resp2.Release()
+		}
+		require.Error(t, err2, "when every left-out fallback is stale, capacity escape must not serve stale state")
+		assert.EqualValues(t, 0, staleBalanceCalls.Load())
 	})
 }

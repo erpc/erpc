@@ -9,14 +9,16 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/internal/policy"
+	policystdlib "github.com/erpc/erpc/internal/policy/stdlib"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
 // fakeUpstream is a minimal `common.Upstream` for engine smoke tests.
 type fakeUpstream struct {
-	id   string
-	tier string
+	id           string
+	tier         string
+	ignoreMethod string
 }
 
 func (f *fakeUpstream) Id() string           { return f.id }
@@ -41,7 +43,12 @@ func (f *fakeUpstream) Forward(ctx context.Context, nq *common.NormalizedRequest
 func (f *fakeUpstream) Cordon(method, reason string)                   {}
 func (f *fakeUpstream) Uncordon(method, reason string)                 {}
 func (f *fakeUpstream) IgnoreMethod(method string)                     {}
-func (f *fakeUpstream) ShouldHandleMethod(method string) (bool, error) { return true, nil }
+func (f *fakeUpstream) ShouldHandleMethod(method string) (bool, error) {
+	if f.ignoreMethod != "" && method == f.ignoreMethod {
+		return false, nil
+	}
+	return true, nil
+}
 
 // TestEngine_IdentityPolicy_PassesThrough runs the simplest possible eval —
 // `(upstreams, ctx) => upstreams` — and verifies the engine returns the
@@ -198,4 +205,50 @@ func TestEngine_SweepIdleSlots(t *testing.T) {
 	// touch it — the wildcard cache should still hold both upstreams.
 	require.Equal(t, 2, wildcardCacheLen,
 		"wildcard cache should still hold both upstreams after the sweep (got %d)", wildcardCacheLen)
+}
+
+// TestEngine_PerMethodSlotFiltersNonServingUpstreams verifies independently of
+// Forward that a network-method slot excludes method-ignoring upstreams before
+// running selection rules, so whenEmpty sees an empty pool and restores the
+// serving upstream instead of leaving only the ignoring upstream.
+func TestEngine_PerMethodSlotFiltersNonServingUpstreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logger := zerolog.Nop()
+	tracker := health.NewTracker(&logger, "test", time.Minute)
+	const method = "debug_traceBlockByNumber"
+
+	ignorer := &fakeUpstream{id: "rpc-ignorer", ignoreMethod: method}
+	tracer := &fakeUpstream{id: "rpc-tracer"}
+
+	// Give the serving upstream a 100% error rate on the method so excludeIf
+	// drops it, while the ignoring upstream has zero samples and zero errors.
+	for range 5 {
+		tracker.RecordUpstreamRequest(tracer, method, common.DataFinalityStateUnknown)
+		tracker.RecordUpstreamFailure(tracer, method, common.DataFinalityStateUnknown, fmt.Errorf("upstream failed"))
+	}
+
+	cfg := &common.SelectionPolicyConfig{
+		EvalInterval:         common.Duration(0),
+		EvalTimeout:          common.Duration(500 * time.Millisecond),
+		EvalScope:            common.EvalScopeNetworkMethod,
+		EvalFunc:             `(upstreams, _ctx) => upstreams.excludeIf(u => u.metrics.errorRate > 0.5).whenEmpty(() => upstreams)`,
+		DisableTickerForTest: true,
+	}
+	require.NoError(t, cfg.SetDefaults())
+
+	engine := policy.NewEngine(ctx, &logger, "p1", tracker, policystdlib.Install, nil)
+	defer engine.Stop()
+
+	ups := []common.Upstream{ignorer, tracer}
+	require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+	// Touch the method slot so it is created, then tick it directly.
+	_ = engine.GetOrdered("evm:1", method, "*")
+	policy.TickForTest(engine, "evm:1", method)
+
+	ordered := engine.GetOrdered("evm:1", method, "*")
+	require.Len(t, ordered, 1, "method slot must contain only the serving upstream restored by whenEmpty")
+	require.Equal(t, "rpc-tracer", ordered[0].Id())
 }
