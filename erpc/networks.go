@@ -5580,13 +5580,13 @@ func (n *Network) partitionUpstreamsByLatestBlock(ups []common.Upstream, bn, cre
 	return append(front, back...)
 }
 
-// splitHolders splits ups, in order, into the upstreams that may hold
-// block bn (mayHold) and the rest, keeping unproved live-head-guarded
+// splitHolders splits ups, in order, into the upstreams that have hold proof
+// for block bn (hasHoldProof) and the rest, keeping unproved live-head-guarded
 // upstreams (upper.latestBlockMinus: 0) after unbounded unproved upstreams.
 func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds func(common.Upstream) bool) (front, back []common.Upstream) {
 	front = make([]common.Upstream, 0, len(ups))
 	for _, u := range ups {
-		if n.mayHold(u, bn, credit, holds) {
+		if n.hasHoldProof(u, bn, credit, holds) {
 			front = append(front, u)
 		} else {
 			back = append(back, u)
@@ -5594,6 +5594,22 @@ func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds fu
 	}
 	back = stablePartition(back, isHeadUpperBound)
 	return front, back
+}
+
+// hasHoldProof reports whether u qualifies for the proved-holder tier for block
+// bn. For unbounded upstreams this matches mayHold (an unknown head stays in
+// the front tier); for live head-guarded upstreams (upper.latestBlockMinus: 0),
+// an unknown head (<= 0) is not positive proof, so the upstream stays eligible
+// but sorts behind proved holders and unbounded peers.
+func (n *Network) hasHoldProof(u common.Upstream, bn, credit int64, holds func(common.Upstream) bool) bool {
+	if !isHeadUpperBound(u) {
+		return n.mayHold(u, bn, credit, holds)
+	}
+	if n.forkedBelow(u, bn) {
+		return false
+	}
+	head := n.reachedHead(u, credit)
+	return (head > 0 && common.EvmHeadReaches(u, head, bn)) || (holds != nil && holds(u))
 }
 
 // mayHold reports whether u may hold block bn, the one predicate routing

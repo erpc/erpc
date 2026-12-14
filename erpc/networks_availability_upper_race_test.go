@@ -1060,4 +1060,83 @@ func TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenG
 		require.GreaterOrEqual(t, *calls["unbounded-stale"], int64(1), "unbounded upstream must be tried first")
 		require.Equal(t, int64(1), *calls["guarded-stale"], "unproved guarded upstream must serve as fallback")
 	})
+
+	t.Run("ZeroHeadGuardedRanksBehindProvedAndUnbounded", func(t *testing.T) {
+		ctx := context.Background()
+		n := pathsBareNetwork(nil)
+		guardedUnknown := pathsFakeUpstream("guarded-unknown", 0, 0, func(u *common.FakeUpstream) {
+			u.Config().Evm = &common.EvmUpstreamConfig{
+				BlockAvailability: &common.EvmBlockAvailabilityConfig{
+					Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				},
+			}
+		})
+		unboundedStale := pathsFakeUpstream("unbounded-stale", 100, 90)
+		provedHolder := pathsFakeUpstream("proved-holder", 105, 90)
+
+		ups := []common.Upstream{guardedUnknown, unboundedStale, provedHolder}
+		front, back := n.splitHolders(ups, 102, 105, nil)
+		ordered := append(front, back...)
+		require.Equal(t, []string{"proved-holder", "unbounded-stale", "guarded-unknown"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id()},
+			"unknown-head guarded upstream must rank behind proved and unbounded peers")
+
+		// bandOrder must keep the exact same 3-tier preference for zero-head guarded peers.
+		req := balanceReqAt(n, "0x66", 102)
+		bandOrdered := n.bandOrder(req, []common.Upstream{guardedUnknown, unboundedStale, provedHolder}, 102, 105, 0)
+		require.Equal(t, []string{"proved-holder", "unbounded-stale", "guarded-unknown"},
+			[]string{bandOrdered[0].Id(), bandOrdered[1].Id(), bandOrdered[2].Id()})
+		_ = ctx
+	})
+
+	t.Run("AwaitHolderRanksUnboundedWithHoldWaitAheadOfUnprovedGuarded", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const staleTip = int64(0x1e8480)
+		network, _ := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+			{id: "guarded-unmeasured", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x01"}`},
+			{id: "unbounded-known", staleTip: staleTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x02"}`},
+			{id: "observer", staleTip: staleTip + 1, upperZero: true, ignoreMethods: []string{"eth_call"}},
+		})
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
+		var guardedU, unboundedU, observerU *upstream.Upstream
+		for _, u := range ups {
+			switch u.Id() {
+			case "guarded-unmeasured":
+				guardedU = u
+			case "unbounded-known":
+				unboundedU = u
+			case "observer":
+				observerU = u
+			}
+		}
+		require.NotNil(t, guardedU)
+		require.NotNil(t, unboundedU)
+		require.NotNil(t, observerU)
+
+		// Pin staleTip+1 in the lane tracker and give unbounded-known a short
+		// HoldKnown sample while guarded-unmeasured has no hold sample at all.
+		voteHead(t, network, observerU, staleTip)
+		voteHead(t, network, observerU, staleTip+1)
+		voteHead(t, network, unboundedU, staleTip)
+		time.Sleep(15 * time.Millisecond)
+		voteHead(t, network, unboundedU, staleTip+1)
+
+		// Now test awaitHolder on staleTip+2 pinned by observerU: unbounded-known
+		// has a HoldKnown estimate (~15ms) while guarded-unmeasured has none.
+		voteHead(t, network, observerU, staleTip+2)
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+2)))
+		req.SetNetwork(network)
+
+		ordered := network.awaitHolder(ctx, req, []common.Upstream{guardedU, unboundedU}, staleTip+2, false)
+		require.Len(t, ordered, 2)
+		require.Equal(t, "unbounded-known", ordered[0].Id(),
+			"unbounded peer with HoldKnown wait must rank ahead of unproved guarded peer in awaitHolder")
+		require.Equal(t, "guarded-unmeasured", ordered[1].Id())
+	})
 }
