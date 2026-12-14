@@ -553,14 +553,20 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			wantCode: common.ErrCodeEndpointExecutionException,
 		},
 		{
-			name: "network-retryable provider limit (-38026) does not count as a consensus vote",
+			name: "provider limit (-38026) does not count as a consensus vote",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, lowParticipantsBehavior: lowAcceptMost},
 			results: func(t *testing.T) []*execResult {
 				limitErr := func() error {
 					err := common.NewErrEndpointExecutionException(
 						common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
 					)
-					return err.(common.RetryableError).WithRetryableTowardNetwork(true)
+					if se, ok := err.(common.StandardError); ok {
+						if base := se.Base(); base != nil {
+							base.WithRetryableTowardNetwork(true)
+							base.WithRetryableTowardUpstream(false)
+						}
+					}
+					return err
 				}
 				return []*execResult{
 					errorFrom(a, limitErr(), 0),
@@ -569,6 +575,46 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 				}
 			},
 			wantValue: `"0xa"`,
+		},
+		{
+			name: "network-retryable broadcast revert still agrees in consensus under returnError",
+			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError},
+			results: func(t *testing.T) []*execResult {
+				broadcastRevert := func() error {
+					err := revertedErr()
+					return err.(common.RetryableError).WithRetryableTowardNetwork(true)
+				}
+				insufficientFunds := common.NewErrEndpointExecutionException(
+					common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorNumber(-32000), "insufficient funds", nil, nil),
+				)
+				return []*execResult{
+					errorFrom(a, broadcastRevert(), 0),
+					errorFrom(b, broadcastRevert(), 1),
+					errorFrom(c, insufficientFunds, 2),
+				}
+			},
+			wantCode: common.ErrCodeEndpointExecutionException,
+		},
+		{
+			name: "provider limit (-38026) and timeout do not corroborate each other as identical infrastructure errors",
+			cfg:  &config{maxParticipants: 2, agreementThreshold: 2, lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError},
+			results: func(t *testing.T) []*execResult {
+				limitErr := common.NewErrEndpointExecutionException(
+					common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
+				)
+				if se, ok := limitErr.(common.StandardError); ok {
+					if base := se.Base(); base != nil {
+						base.WithRetryableTowardNetwork(true)
+						base.WithRetryableTowardUpstream(false)
+					}
+				}
+				timeoutErr := common.NewErrEndpointRequestTimeout(0, errors.New("deadline exceeded"))
+				return []*execResult{
+					errorFrom(a, limitErr, 0),
+					errorFrom(b, timeoutErr, 1),
+				}
+			},
+			wantCode: common.ErrCodeConsensusLowParticipants,
 		},
 		{
 			name: "split below threshold without dispute preference disputes",
