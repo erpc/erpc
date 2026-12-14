@@ -457,6 +457,33 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 
 	t.Run("ClientAdjustableLimitFailsOverOncePerUpstreamAndPreservesCode", func(t *testing.T) {
 		const simReq = `{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"blockOverrides":{"gasLimit":"0x3b9aca00"},"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1dcd6500"}]}]},"latest"]}`
+		newScopedRetryNetwork := func(t *testing.T, ctx context.Context) *Network {
+			upCfg := func(id string) *common.UpstreamConfig {
+				return &common.UpstreamConfig{
+					Type:     common.UpstreamTypeEvm,
+					Id:       id,
+					Endpoint: "http://" + id + ".localhost",
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+					Failsafe: []*common.FailsafeConfig{{
+						Retry: &common.RetryPolicyConfig{
+							MaxAttempts: 3,
+							Delay:       common.Duration(10 * time.Millisecond),
+						},
+					}},
+				}
+			}
+			return setupSendRawTxNetwork(t, ctx, []*common.UpstreamConfig{upCfg("rpc1"), upCfg("rpc2")}, &common.NetworkConfig{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts: 6,
+						Delay:       common.Duration(10 * time.Millisecond),
+					},
+				}},
+			})
+		}
+
 		for _, tc := range []struct {
 			name    string
 			message string
@@ -472,17 +499,15 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 				}
 
 				// Fail over from whichever upstream the policy orders first (refusing
-				// with -38026) to the second upstream without retrying the first.
+				// with -38026) to the second upstream without retrying the first in
+				// either upstream-scope or network-scope retry loops.
 				util.ResetGock()
 				t.Cleanup(util.ResetGock)
 				util.SetupMocksForEvmStatePoller()
 
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				network := setupSendRawTxTestNetworkWithRetry(t, ctx, &common.RetryPolicyConfig{
-					MaxAttempts: 6,
-					Delay:       common.Duration(10 * time.Millisecond),
-				})
+				network := newScopedRetryNetwork(t, ctx)
 				ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
 				require.Len(t, ups, 2)
 				firstHost := ups[0].Id() + ".localhost"
@@ -513,11 +538,12 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 				jrr, err := resp.JsonRpcResponse()
 				require.NoError(t, err)
 				assert.Contains(t, string(jrr.GetResultBytes()), `"0xok"`)
-				assert.Equal(t, int32(1), firstCalls.Load(), "refusing upstream must not be asked again")
+				assert.Equal(t, int32(1), firstCalls.Load(), "refusing upstream must not be retried at upstream or network scope")
 				assert.Equal(t, int32(1), secondCalls.Load())
 
-				// When every upstream returns -38026, each is asked once and -38026 is preserved
-				// as an execution exception (not collapsed into -32005 capacity exceeded).
+				// When every upstream returns -38026, each is asked once across both
+				// retry scopes and -38026 is preserved as an execution exception
+				// (not collapsed into -32005 capacity exceeded).
 				util.ResetGock()
 				util.SetupMocksForEvmStatePoller()
 				var rpc1Calls, rpc2Calls atomic.Int32
@@ -539,10 +565,7 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 
 				ctx2, cancel2 := context.WithCancel(context.Background())
 				defer cancel2()
-				network2 := setupSendRawTxTestNetworkWithRetry(t, ctx2, &common.RetryPolicyConfig{
-					MaxAttempts: 6,
-					Delay:       common.Duration(10 * time.Millisecond),
-				})
+				network2 := newScopedRetryNetwork(t, ctx2)
 				_, err = network2.Forward(ctx2, common.NewNormalizedRequest([]byte(simReq)))
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.message)
@@ -551,8 +574,8 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 				var jre *common.ErrJsonRpcExceptionInternal
 				require.ErrorAs(t, err, &jre)
 				assert.Equal(t, common.JsonRpcErrorNumber(-38026), jre.NormalizedCode(), "preserve -38026 wire code")
-				assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 asked once")
-				assert.Equal(t, int32(1), rpc2Calls.Load(), "rpc2 asked once")
+				assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 asked once across upstream and network retry scopes")
+				assert.Equal(t, int32(1), rpc2Calls.Load(), "rpc2 asked once across upstream and network retry scopes")
 			})
 		}
 	})
@@ -565,10 +588,11 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		var highCalls, lowCalls atomic.Int32
+		calls := map[string]*atomic.Int32{"sim1": {}, "sim2": {}, "sim3": {}}
 		for id, body := range map[string]string{
 			"sim1": `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`,
-			"sim2": `{"jsonrpc":"2.0","id":1,"result":[{"hash":"0xsim2"}]}`,
+			"sim2": `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`,
+			"sim3": `{"jsonrpc":"2.0","id":1,"result":[{"hash":"0xsim3"}]}`,
 		} {
 			id, body := id, body
 			gockWhole("http://"+id+".localhost", func(req *gock.Request) {
@@ -579,11 +603,7 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 						if r.URL.Host != id+".localhost" || !strings.Contains(reqBody, `"eth_simulateV1"`) || !strings.Contains(reqBody, `"0x65"`) {
 							return false
 						}
-						if id == "sim1" {
-							highCalls.Add(1)
-						} else {
-							lowCalls.Add(1)
-						}
+						calls[id].Add(1)
 						return true
 					}).
 					Reply(200).
@@ -596,23 +616,25 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 			})
 		}
 
-		// sim1 (600M cap) lacks near-head block 0x65; sim2 (50M cap) holds it.
-		// sim3/sim4 ignore eth_simulateV1 and vote 0x65 with sim2 so 0x65 is
-		// pinned (Held) while sim1 has not imported it yet. The 100M header
-		// override routes to sim1 first; when sim1 misses 0x65, bandNext must
-		// not exclude sim2 so the 30M call succeeds on the 50M holder.
+		// Two 600M upstreams (sim1, sim2) lack pinned near-head block 0x65 while
+		// sim3 (50M cap) holds it. On a held block, the first miss (sim1) retries
+		// via headFirst (sim2), and the second miss (sim2) enters bandNext.
+		// Because bandNext keeps skipShort eth_call-only, sim3 is not excluded
+		// and answers the 30M call despite the 100M header override hint.
 		net, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
 			{id: "sim1", chainID: 123, latestBlock: 100},
 			{id: "sim2", chainID: 123, latestBlock: 100},
-			{id: "sim3", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_simulateV1"}},
+			{id: "sim3", chainID: 123, latestBlock: 100},
 			{id: "sim4", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_simulateV1"}},
+			{id: "sim5", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_simulateV1"}},
 		})
 		ups[0].Config().Evm.CallGasCap = 600_000_000
-		ups[1].Config().Evm.CallGasCap = 50_000_000
+		ups[1].Config().Evm.CallGasCap = 600_000_000
+		ups[2].Config().Evm.CallGasCap = 50_000_000
 		for _, u := range ups {
 			voteHead(t, net, u, 100)
 		}
-		for _, i := range []int{1, 2, 3} {
+		for _, i := range []int{2, 3, 4} {
 			voteHead(t, net, ups[i], 0x65)
 		}
 
@@ -622,11 +644,12 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 		require.True(t, net.EvmPinned("", 0x65), "0x65 is pinned on the network")
 
 		resp, err := net.Forward(ctx, simReq)
-		require.NoError(t, err, "near-head miss on 600M upstream must fall back to 50M block holder")
+		require.NoError(t, err, "held-block bandNext sweep must fall back to 50M block holder after both 600M upstreams miss")
 		jrr, err := resp.JsonRpcResponse(ctx)
 		require.NoError(t, err)
-		assert.Contains(t, string(jrr.GetResultBytes()), `"0xsim2"`)
-		assert.Equal(t, int32(1), highCalls.Load(), "600M upstream is tried first by the 100M hint")
-		assert.Equal(t, int32(1), lowCalls.Load(), "50M holder is not excluded from missing-block recovery")
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0xsim3"`)
+		assert.Equal(t, int32(1), calls["sim1"].Load(), "first 600M upstream tried first")
+		assert.Equal(t, int32(1), calls["sim2"].Load(), "second 600M upstream tried via headFirst")
+		assert.Equal(t, int32(1), calls["sim3"].Load(), "50M holder reached by bandNext recovery sweep")
 	})
 }

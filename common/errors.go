@@ -217,6 +217,20 @@ func (e *BaseError) WithRetryableTowardNetwork(r bool) RetryableError {
 	return e
 }
 
+// WithRetryableTowardUpstream marks whether err may be retried against the
+// same upstream. Fixed per-node refusals (such as -38026 ClientLimitExceededError)
+// set false so network failover moves immediately to another upstream without
+// re-entering the refusing upstream's own retry loop.
+func (e *BaseError) WithRetryableTowardUpstream(r bool) *BaseError {
+	if e != nil {
+		if e.Details == nil {
+			e.Details = map[string]interface{}{}
+		}
+		e.Details["retryableTowardUpstream"] = r
+	}
+	return e
+}
+
 // WithPermanentMissingData marks a MissingData verdict as permanent — the data
 // is skipped/absent, not merely not-yet-indexed — so a time-delayed re-fetch
 // cannot change it. Distinct from retryableTowardNetwork (which governs whether
@@ -2805,6 +2819,31 @@ func IsRetryableExecutionException(err error) bool {
 	return ok && retryable
 }
 
+// IsExplicitlyNonRetryableTowardUpstream reports whether err explicitly opted
+// out of same-upstream retries via WithRetryableTowardUpstream(false).
+func IsExplicitlyNonRetryableTowardUpstream(err error) bool {
+	if err == nil {
+		return false
+	}
+	for cur := err; cur != nil; {
+		cse, ok := cur.(StandardError)
+		if !ok {
+			break
+		}
+		if base := cse.Base(); base != nil && base.Details != nil {
+			if rt, ok := base.Details["retryableTowardUpstream"].(bool); ok {
+				return !rt
+			}
+		}
+		next := cse.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
 // isUpstreamMethodVerdict reports whether err's single-cause chain says the
 // upstream does not serve the method (-32601 or ignoreMethods). Alone it
 // stays retryable toward the network, so a sweep moves on to an upstream
@@ -2908,6 +2947,9 @@ func HasRetryableBlockUnavailable(err error) bool {
 }
 
 func IsRetryableTowardsUpstream(err error) bool {
+	if IsExplicitlyNonRetryableTowardUpstream(err) {
+		return false
+	}
 	// Check if this is an exhausted upstreams error with retryable underlying errors
 	if HasErrorCode(err, ErrCodeUpstreamsExhausted) {
 		if exher, ok := err.(*ErrUpstreamsExhausted); ok {

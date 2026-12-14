@@ -247,8 +247,9 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// or "simulation gas limit exceeded"): eth_simulateV1's standard error when
 		// a request exceeds a node-configured limit such as --rpc.gascap. Match the
 		// exact code before broad message heuristics (like "limit exceeded" -> -32005)
-		// while preserving HTTP 402/429 transport handling. Fail over once per
-		// upstream without voting in consensus, preserving -38026 if all refuse.
+		// while preserving HTTP 402/429 transport handling. Fail over immediately
+		// across upstreams without retrying the refusing upstream or voting in
+		// consensus; on non-consensus forwarding, -38026 is preserved if all refuse.
 		if code == -38026 && r.StatusCode != 402 && r.StatusCode != 429 {
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
@@ -259,8 +260,11 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
-			if re, ok := execErr.(common.RetryableError); ok {
-				return re.WithRetryableTowardNetwork(true)
+			if se, ok := execErr.(common.StandardError); ok {
+				if base := se.Base(); base != nil {
+					base.WithRetryableTowardNetwork(true)
+					base.WithRetryableTowardUpstream(false)
+				}
 			}
 			return execErr
 		}
