@@ -141,6 +141,13 @@ func (rp *RequestProcessor) ProcessQueryStream(
 		common.SetTraceSpanError(span, err)
 		return err
 	}
+	if network.cfg != nil {
+		if err := network.acquireRateLimitPermit(ctx, nq); err != nil {
+			lg.Debug().Err(err).Msgf("query stream network rate limited")
+			common.SetTraceSpanError(span, err)
+			return err
+		}
+	}
 
 	executor := NewEvmQueryExecutor(network, &lg)
 	executor.parent = nq

@@ -495,10 +495,10 @@ func queryUnavailable(format string, args ...interface{}) error {
 
 // queryTransient reports whether err is a slow or rate-limited read: a
 // native upstream's deadline, BDS TIMEOUT_ERROR or RATE_LIMITED, or an erpc
-// rate limit or capacity refusal of a shim sub-request. A retry reads the
-// same range, so it must not carry MIP-16 -32005 (gRPC RESOURCE_EXHAUSTED):
-// that code makes a client stop paging, and is for a budget that fromBlock
-// alone exceeds.
+// rate limit or capacity refusal (on the query request itself or on a shim
+// sub-request). A retry reads the same range, so it must not carry MIP-16
+// -32005 (gRPC RESOURCE_EXHAUSTED): that code makes a client stop paging, and
+// is for a budget that fromBlock alone exceeds.
 func queryTransient(err error) bool {
 	var baseErr *bdscommon.BaseError
 	if !errors.As(err, &baseErr) {
@@ -660,7 +660,7 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 	defer span.End()
 
 	if err := n.acquireRateLimitPermit(ctx, req); err != nil {
-		return nil, err
+		return nil, queryJsonRpcError(err)
 	}
 	jrq, err := req.JsonRpcRequest(ctx)
 	if err != nil {

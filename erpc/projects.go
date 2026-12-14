@@ -151,6 +151,9 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	evm.ClientRequested(network)
 	if err := p.AcquireRateLimitPermit(ctx, nq); err != nil {
 		common.SetTraceSpanError(span, err)
+		if m, _ := nq.Method(); canonicalQueryMethod(m) != "" {
+			return nil, queryJsonRpcError(err)
+		}
 		return nil, err
 	}
 	// The safe-block source picks the request's lane, so it routes before
