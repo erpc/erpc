@@ -28,6 +28,16 @@ func (t *ChainTracker) SetReceiptMeshHub(hub *ReceiptMeshHub) {
 	t.receiptHub.Store(hub)
 }
 
+// SetServeHeldAnswers enables or disables maintaining the per-transaction
+// receipt index on t. Disabled by default so deployments without mesh held
+// answers incur zero extra receipt decoding or map allocations on holdReceipts.
+func (t *ChainTracker) SetServeHeldAnswers(enabled bool) {
+	if t == nil {
+		return
+	}
+	t.indexTxReceipts.Store(enabled)
+}
+
 // txReceipt extracts the verbatim JSON of a single transaction receipt from
 // full heldReceipts, building a lazy map once on first lookup for that block.
 func (r *heldReceipts) txReceipt(txHashLower string) (json.RawMessage, bool) {
@@ -178,6 +188,12 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		return nil, "", false
 	}
 	gate := t.fetch.bloom
+	var maxResponseBytes int64
+	if t.network != nil {
+		if cfg := t.network.Config(); cfg != nil && cfg.Evm != nil {
+			maxResponseBytes = cfg.Evm.GetLogsMaxResponseBytes
+		}
+	}
 
 	// Case 1: Single block by blockHash.
 	if f.BlockHash != "" {
@@ -192,7 +208,11 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			}
 		}
 		if r := t.heldReceiptsOf(hash); r != nil {
-			return encodeRawArray(r.matchNoMemo(f)), "local", true
+			items := r.matchNoMemo(f)
+			if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
+				return nil, "", false
+			}
+			return encodeRawArray(items), "local", true
 		}
 		if allowPeer && h != nil {
 			if hub := t.receiptHub.Load(); hub != nil {
@@ -201,7 +221,11 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 				cancel()
 				if hit && r != nil {
 					t.storePeerReceipts(r)
-					return encodeRawArray(r.matchNoMemo(f)), "peer", true
+					items := r.matchNoMemo(f)
+					if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
+						return nil, "", false
+					}
+					return encodeRawArray(items), "peer", true
 				}
 			}
 		}
@@ -219,10 +243,26 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 
 	v := t.View()
 	var matched []json.RawMessage
+	var matchedBytes int64 = 2 // '[' and ']'
 	usedLocal := false
 	usedPeer := false
 	usedBloomEmpty := false
 	peerPulls := 0
+
+	appendMatched := func(items []json.RawMessage) bool {
+		for _, it := range items {
+			add := int64(len(it))
+			if len(matched) > 0 {
+				add++ // comma
+			}
+			if maxResponseBytes > 0 && matchedBytes+add > maxResponseBytes {
+				return false
+			}
+			matchedBytes += add
+			matched = append(matched, it)
+		}
+		return true
+	}
 
 	var peerCtx context.Context
 	var peerCancel context.CancelFunc
@@ -246,7 +286,9 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			}
 		}
 		if r := t.heldReceiptsOf(c.Hash); r != nil {
-			matched = append(matched, r.matchNoMemo(f)...)
+			if !appendMatched(r.matchNoMemo(f)) {
+				return nil, "", false
+			}
 			usedLocal = true
 			continue
 		}
@@ -261,7 +303,9 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			r, _, hit := hub.PullReceipts(peerCtx, t.projectId(), t.network.Id(), c.Hash, h, gate, true)
 			if hit && r != nil {
 				t.storePeerReceipts(r)
-				matched = append(matched, r.matchNoMemo(f)...)
+				if !appendMatched(r.matchNoMemo(f)) {
+					return nil, "", false
+				}
 				usedPeer = true
 				continue
 			}
@@ -278,6 +322,17 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		source = "bloom_empty"
 	}
 	return encodeRawArray(matched), source, true
+}
+
+func rawArrayEncodedBytes(items []json.RawMessage) int64 {
+	if len(items) == 0 {
+		return 2
+	}
+	total := int64(2 + len(items) - 1)
+	for _, it := range items {
+		total += int64(len(it))
+	}
+	return total
 }
 
 func encodeRawArray(items []json.RawMessage) json.RawMessage {

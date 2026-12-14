@@ -791,7 +791,7 @@ func (t *ChainTracker) holdReceipts(r *heldReceipts, upstreamId string) {
 	}
 	key := hexHash(r.hash)
 	var txHashes []string
-	if !r.fromLogs && len(r.raw) > 0 {
+	if t.indexTxReceipts.Load() && !r.fromLogs && len(r.raw) > 0 {
 		txHashes = extractReceiptTxHashes(r.raw)
 		for _, txH := range txHashes {
 			t.txIndex.Store(txH, key)
