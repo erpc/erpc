@@ -202,6 +202,9 @@ type EvmStatePoller struct {
 	// Finalized head mesh state (guarded by headMeshMu).
 	sharedFinAt              time.Time
 	lastLocalFinalizedPollMs atomic.Int64
+	shadowFinalizedMu        sync.Mutex
+	shadowFinalizedDone      chan struct{}
+	shadowFinalizedErr       error
 	sharedFinLeaderBy     string
 	sharedFinLeaderAt     time.Time
 	sharedFinLeaderRun    int
@@ -2249,21 +2252,73 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 		return e.finalizedBlockShared.GetValue(), nil
 	}
 	if e.headMeshCfg.IsObserveOnly() {
-		// In observeOnly shadow mode, debounce strictly against this instance's
-		// own finalized poll timestamp so peer counter updates over sharedState
-		// cannot suppress the local upstream finalized RPC.
-		lastMs := e.lastLocalFinalizedPollMs.Load()
-		if lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
-			return e.finalizedBlockShared.GetValue(), nil
-		}
-		e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
-		val, err := e.fetchFinalized(ctx)
-		if err == nil && val > 0 {
-			e.finalizedBlockShared.TryUpdate(ctx, val, time.Now())
-		}
-		return e.finalizedBlockShared.GetValue(), err
+		return e.pollFinalizedShadow(ctx, debounce)
 	}
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
+}
+
+// pollFinalizedShadow runs a local-only finalized freshness check in observeOnly
+// shadow mode while preserving in-flight coalescing and the UpdateMaxWait
+// foreground caller latency budget (mirroring TryUpdateIfStale).
+func (e *EvmStatePoller) pollFinalizedShadow(ctx context.Context, debounce time.Duration) (int64, error) {
+	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
+		return e.finalizedBlockShared.GetValue(), nil
+	}
+
+	e.shadowFinalizedMu.Lock()
+	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
+		e.shadowFinalizedMu.Unlock()
+		return e.finalizedBlockShared.GetValue(), nil
+	}
+	done := e.shadowFinalizedDone
+	if done == nil {
+		done = make(chan struct{})
+		e.shadowFinalizedDone = done
+		e.shadowFinalizedErr = nil
+		e.bg.Go(func() {
+			fetchTimeout := 15 * time.Second
+			if e.sharedStateRegistry != nil {
+				if fb := e.sharedStateRegistry.GetFallbackTimeout(); fb > 0 && fb < fetchTimeout {
+					fetchTimeout = fb
+				}
+			}
+			fctx, cancel := context.WithTimeout(e.appCtx, fetchTimeout)
+			val, err := e.fetchFinalized(fctx)
+			cancel()
+			e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
+			if err == nil && val > 0 {
+				e.finalizedBlockShared.TryUpdate(e.appCtx, val, time.Now())
+			}
+			e.shadowFinalizedMu.Lock()
+			e.shadowFinalizedErr = err
+			e.shadowFinalizedDone = nil
+			e.shadowFinalizedMu.Unlock()
+			close(done)
+		})
+	}
+	e.shadowFinalizedMu.Unlock()
+
+	maxWait := 50 * time.Millisecond
+	if e.sharedStateRegistry != nil {
+		if w := e.sharedStateRegistry.GetUpdateMaxWait(); w > 0 {
+			maxWait = w
+		}
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		e.shadowFinalizedMu.Lock()
+		err := e.shadowFinalizedErr
+		e.shadowFinalizedMu.Unlock()
+		return e.finalizedBlockShared.GetValue(), err
+	case <-timer.C:
+		// Foreground budget reached: return current value while background refresh finishes.
+		return e.finalizedBlockShared.GetValue(), nil
+	case <-ctx.Done():
+		return e.finalizedBlockShared.GetValue(), ctx.Err()
+	}
 }
 
 // finalizedPollerDebounce returns the upstream's configured minimum spacing
@@ -2284,8 +2339,9 @@ func (e *EvmStatePoller) finalizedPollerDebounce() time.Duration {
 func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	e.stateMu.RLock()
 	cfg := e.cfg
+	deb := e.resolveDebounce(cfg)
 	e.stateMu.RUnlock()
-	d := max(e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg)), e.finalizedPollerDebounce())
+	d := max(e.resolveFinalizedDebounce(cfg, deb), e.finalizedPollerDebounce())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0

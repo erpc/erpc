@@ -118,11 +118,14 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 		return
 	}
 
+	// Use private suggest*Slot helpers so peer slot observations update the
+	// local slot numbers without stamping lastExternal*At (which are reserved
+	// for local client traffic proof of endpoint liveness).
 	if p.Processed > 0 {
-		e.SuggestLatestSlot(p.Processed)
+		e.suggestLatestSlot(p.Processed)
 	}
 	if p.Finalized > 0 {
-		e.SuggestFinalizedSlot(p.Finalized)
+		e.suggestFinalizedSlot(p.Finalized)
 	}
 	if p.FirstAvailableKnown && !e.firstAvailableSlotKnown.Load() {
 		e.firstAvailableSlotShared.TryUpdate(e.appCtx, p.FirstAvailable, sentAt)

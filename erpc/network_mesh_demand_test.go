@@ -93,6 +93,11 @@ func TestDemandMeshHub_WarmsPeerAndSustainsShortCooldownAcrossWindows(t *testing
 		nwActiveB.pollDemand.Tick(time.Now())
 		require.True(t, nwActiveB.PollDemandActive(), "sustained traffic on Pod A must keep Pod B active across cooldown windows")
 	}
+
+	// 3. Very short cooldown (10ms) must scale the throttle floor below cooldown (<= 3ms), never 25ms.
+	nwTiny := &Network{pollDemand: common.NewPollDemand(10*time.Millisecond, nil)}
+	require.Less(t, nwTiny.demandPublishThrottle(), 10*time.Millisecond)
+	require.Equal(t, 10*time.Millisecond/3, nwTiny.demandPublishThrottle())
 }
 
 func TestNewERPC_StatePollersIndependentEnableFlags(t *testing.T) {
