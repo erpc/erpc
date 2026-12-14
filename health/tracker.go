@@ -467,6 +467,28 @@ type Tracker struct {
 
 	// now is the clock of the head bench state machine.
 	now func() time.Time
+
+	// lastSuccessMs stores per-upstreamId *atomic.Int64 unix-millis of the most
+	// recent local successful request so peer mesh health hints can never
+	// override fresh local proof of health.
+	lastSuccessMs sync.Map
+
+	// cordonHooks receive edge-triggered notifications on availability and
+	// punishment cordon transitions (invoked outside tm.cordonMu).
+	cordonHooksMu sync.RWMutex
+	cordonHooks   []CordonHook
+}
+
+// CordonHook observes local cordon/uncordon state transitions.
+type CordonHook func(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64)
+
+// ActiveCordonSnapshot captures one active local cordon for periodic mesh broadcast.
+type ActiveCordonSnapshot struct {
+	UpstreamId string
+	Method     string
+	Class      common.CordonClass
+	Reason     string
+	SetAtMs    int64
 }
 
 // urdoKey uniquely identifies a MetricUpstreamRequestDuration time series.
@@ -1157,7 +1179,6 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 	// lookup sees the same cordon flags.
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
 	// Set only this class's bit. Or returns the mask BEFORE the set, so
 	// prev==0 is the empty→non-empty transition. A repeated cordon of the
 	// same class (or another class while already cordoned) is idempotent for
@@ -1172,16 +1193,19 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 		// is not cleared by UncordonClassesAtMostGens as if it predated it.
 		idx, _ = cordonClassIndex(common.CordonClassOperator)
 	}
+	nowMs := time.Now().UnixMilli()
 	tm.cordonGen[idx].Add(1)
-	tm.cordonSetAtMs[idx].Store(time.Now().UnixMilli())
+	tm.cordonSetAtMs[idx].Store(nowMs)
 	if prev == 0 {
-		tm.CordonedAtMs.Store(time.Now().UnixMilli())
+		tm.CordonedAtMs.Store(nowMs)
 		telemetry.MetricUpstreamCordonEventTotal.WithLabelValues(
 			t.projectId, upstream.NetworkId(), upstream.Id(), "cordon",
 		).Inc()
 	}
 
 	t.getCordonedGauge(upstream, method, reason).Set(1)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs)
 }
 
 // CordonGens returns the current per-class cordon generations for the
@@ -1250,8 +1274,9 @@ func (t *Tracker) UncordonClass(upstream common.Upstream, method string, reason 
 		return
 	}
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
 	t.uncordonLocked(upstream, method, reason, class, tm)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli())
 }
 
 // uncordonLocked clears one class bit. Caller must hold tm.cordonMu.
@@ -1406,6 +1431,9 @@ func (t *Tracker) RecordUpstreamDuration(up common.Upstream, method string, d ti
 		// throttling) stay out so an upstream that's failing fast
 		// doesn't get crowned "fastest in the pool".
 		nowMs := time.Now().UnixMilli()
+		if up != nil {
+			t.recordLocalSuccessMs(up.Id(), nowMs)
+		}
 		for _, k := range t.getUpsKeys(up, method, finality) {
 			tm := t.getUpsMetrics(k)
 			tm.ResponseQuantiles.Add(sec)

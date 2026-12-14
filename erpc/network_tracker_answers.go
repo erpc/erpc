@@ -16,7 +16,7 @@ import (
 
 // AttachPeerMesh binds the optional peer mesh, config, and shared hubs
 // onto this network and its chain tracker.
-func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub) {
+func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub, healthHub *HealthMeshHub) {
 	if n == nil {
 		return
 	}
@@ -24,11 +24,15 @@ func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHu
 	n.meshCfg = cfg
 	n.receiptHub = receiptHub
 	n.demandHub = demandHub
+	n.healthHub = healthHub
 	if n.chainTracker != nil && receiptHub != nil {
 		receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
 	}
 	if demandHub != nil {
 		demandHub.RegisterNetwork(n)
+	}
+	if healthHub != nil {
+		healthHub.RegisterNetwork(n)
 	}
 }
 

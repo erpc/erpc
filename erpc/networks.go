@@ -176,6 +176,7 @@ type Network struct {
 	meshCfg         *common.MeshConfig
 	receiptHub      *evm.ReceiptMeshHub
 	demandHub       *DemandMeshHub
+	healthHub       *HealthMeshHub
 	lastDemandPubMs atomic.Int64
 }
 

@@ -417,12 +417,26 @@ func (n *Network) NoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
 	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
-	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated && n.logger != nil {
-		n.logger.Debug().
-			Str("network", n.Label()).
-			Str("upstream", upstreamId).
-			Int64("maxBlocks", applied).
-			Dur("ttl", getLogsRangeLimitTTL).
-			Msg("eth_getLogs range memory: learned per-upstream max block range")
+	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated {
+		if n.logger != nil {
+			n.logger.Debug().
+				Str("network", n.Label()).
+				Str("upstream", upstreamId).
+				Int64("maxBlocks", applied).
+				Dur("ttl", getLogsRangeLimitTTL).
+				Msg("eth_getLogs range memory: learned per-upstream max block range")
+		}
+		if n.healthHub != nil {
+			n.healthHub.PublishRangeLimit(n.projectId, n.networkId, upstreamId, applied)
+		}
 	}
+}
+
+// applyRemoteGetLogsRangeLimit records a deterministic range limit shared by a
+// mesh peer without re-publishing.
+func (n *Network) applyRemoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now())
 }

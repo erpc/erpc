@@ -36,6 +36,7 @@ type NetworksRegistry struct {
 	meshCfg              *common.MeshConfig
 	receiptHub           *evm.ReceiptMeshHub
 	demandHub            *DemandMeshHub
+	healthHub            *HealthMeshHub
 	preparedNetworks     sync.Map // map[string]*Network
 	aliasToNetworkId     map[string]aliasEntry
 	aliasMu              *sync.RWMutex
@@ -107,7 +108,7 @@ func NewNetworksRegistry(
 
 // AttachPeerMesh binds the peer mesh and hubs onto all existing and
 // future networks in this registry.
-func (nr *NetworksRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub) {
+func (nr *NetworksRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub, healthHub *HealthMeshHub) {
 	if nr == nil {
 		return
 	}
@@ -115,8 +116,9 @@ func (nr *NetworksRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig,
 	nr.meshCfg = cfg
 	nr.receiptHub = receiptHub
 	nr.demandHub = demandHub
+	nr.healthHub = healthHub
 	for _, n := range nr.GetNetworks() {
-		n.AttachPeerMesh(m, cfg, receiptHub, demandHub)
+		n.AttachPeerMesh(m, cfg, receiptHub, demandHub, healthHub)
 	}
 }
 
@@ -436,8 +438,8 @@ func (nr *NetworksRegistry) prepareNetwork(nwCfg *common.NetworkConfig) (*Networ
 			network.cacheDal = nr.svmJsonRpcCache.WithProjectId(nr.project.Config.Id)
 		}
 	}
-	if nr.peerMesh != nil || nr.receiptHub != nil || nr.demandHub != nil || nr.meshCfg != nil {
-		network.AttachPeerMesh(nr.peerMesh, nr.meshCfg, nr.receiptHub, nr.demandHub)
+	if nr.peerMesh != nil || nr.receiptHub != nil || nr.demandHub != nil || nr.healthHub != nil || nr.meshCfg != nil {
+		network.AttachPeerMesh(nr.peerMesh, nr.meshCfg, nr.receiptHub, nr.demandHub, nr.healthHub)
 	}
 	// Register alias for lazy-created networks to support alias-based routing
 	if nwCfg.Alias != "" {
