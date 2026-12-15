@@ -1125,14 +1125,40 @@ var (
 	MetricHeadMeshEventsTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_mesh_events_total",
-		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
+		Help:      "Total regional head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback, and shadow_* comparison/skip counters).",
 	}, []string{"project", "network", "event"})
+
+	MetricHeadMeshPropagationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "head_mesh_propagation_seconds",
+		Help:      "End-to-end head mesh propagation delay from publisher poll send to peer arrival, labeled by mode (active or shadow).",
+		Buckets:   []float64{0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0},
+	}, []string{"project", "network", "mode"})
 
 	MetricMeshPeersActive = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
 		Name:      "mesh_peers_active",
 		Help:      "Current number of ready remote peer mesh instances visible in scope (region or global).",
 	}, []string{"scope"})
+
+	MetricMeshPeerEventsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_peer_events_total",
+		Help:      "Total peer mesh lifecycle and circuit-breaker events (admitted, removed, reprobed, breaker_open, breaker_closed).",
+	}, []string{"event"})
+
+	MetricMeshTransportRequestsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_transport_requests_total",
+		Help:      "Total peer mesh direct transport operations by op (push, handshake, store_get, store_put) and outcome (ok, error, timeout, dropped_queue_full, breaker_open).",
+	}, []string{"op", "outcome"})
+
+	MetricMeshTransportDurationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "mesh_transport_duration_seconds",
+		Help:      "Peer mesh direct transport operation latency in seconds by op and outcome.",
+		Buckets:   []float64{0.00025, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25},
+	}, []string{"op", "outcome"})
 
 	MetricMeshTopicMessagesTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",

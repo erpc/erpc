@@ -657,3 +657,94 @@ func TestDirectTransport_StaggeredStartupHandshakeRetryAndPeersCallback(t *testi
 		return len(psA) == 1 && psA[0].ID == "stagger-b-v2" && psA[0].FollowerOnly
 	}, 2*time.Second, 20*time.Millisecond, "stable address occupant replacement must update peer ID and FollowerOnly without discovery update")
 }
+
+func TestDirectTransport_TelemetryCallbacks(t *testing.T) {
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	opCounts := make(map[string]int)
+	opDurations := make(map[string]time.Duration)
+	peerEvents := make(map[string]int)
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+
+	nA, err := New(Options{
+		Self:                    discovery.Peer{ID: "tel-a", Region: "eu-central-1"},
+		Listen:                  "127.0.0.1:0",
+		Discoverer:              discA,
+		CircuitBreakerThreshold: 2,
+		CircuitBreakerCooldown:  200 * time.Millisecond,
+		OnTransportOp: func(op, outcome string, dur time.Duration) {
+			mu.Lock()
+			opCounts[op+":"+outcome]++
+			opDurations[op+":"+outcome] += dur
+			mu.Unlock()
+		},
+		OnPeerEvent: func(event string) {
+			mu.Lock()
+			peerEvents[event]++
+			mu.Unlock()
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, nA.Start(ctx))
+	defer nA.Close()
+
+	nB, err := New(Options{
+		Self:       discovery.Peer{ID: "tel-b", Region: "eu-central-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: discB,
+	})
+	require.NoError(t, err)
+	require.NoError(t, nB.Start(ctx))
+
+	nB.RegisterStore("tel/ns",
+		func(_ context.Context, k string) ([]byte, bool, error) { return []byte("v-" + k), true, nil },
+		func(_ context.Context, _ string, _ []byte, _ time.Duration) error { return nil },
+	)
+
+	peers := []discovery.Peer{nA.Self(), nB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+
+	require.Eventually(t, func() bool {
+		return len(nA.Peers(transport.ScopeRegion)) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Push + Store Get -> record handshake:ok, push:ok, store_get:ok with positive RTT and peer admitted.
+	require.NoError(t, nA.Publish(ctx, transport.ScopeRegion, "tel/topic", "k1", []byte("payload")))
+	_, _, found, err := nA.Get(ctx, transport.ScopeRegion, "tel/ns", "k1", &transport.GetOptions{PreferredPeer: "tel-b"})
+	require.NoError(t, err)
+	require.True(t, found)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return opCounts["handshake:ok"] >= 1 &&
+			opCounts["push:ok"] >= 1 &&
+			opCounts["store_get:ok"] >= 1 &&
+			opDurations["push:ok"] > 0 &&
+			peerEvents["admitted"] >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Kill pod B and send pushes to trip the breaker -> must emit push:error + breaker_open + reprobed.
+	require.NoError(t, nB.Close())
+	for i := 0; i < 4; i++ {
+		_ = nA.Publish(ctx, transport.ScopeRegion, "tel/topic", fmt.Sprintf("dead-%d", i), []byte("payload"))
+		time.Sleep(15 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return opCounts["push:error"] >= 2 && peerEvents["breaker_open"] >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Remove pod B from discovery -> must emit peer removed event.
+	discA.Update([]discovery.Peer{nA.Self()})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return peerEvents["removed"] >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+}

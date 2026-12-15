@@ -205,10 +205,21 @@ type EvmStatePoller struct {
 	shadowFinalizedMu        sync.Mutex
 	shadowFinalizedDone      chan struct{}
 	shadowFinalizedErr       error
-	sharedFinLeaderBy     string
-	sharedFinLeaderAt     time.Time
-	sharedFinLeaderRun    int
-	finMeshLeaseUntil     time.Time
+	sharedFinLeaderBy        string
+	sharedFinLeaderAt        time.Time
+	sharedFinLeaderRun       int
+	finMeshLeaseUntil        time.Time
+
+	// Optional observe-only shadow Head Mesh running side-by-side with an
+	// active primary SharedStateRegistry (guarded by headMeshMu). Never mutates
+	// local head state or skips live upstream fetches.
+	shadowHead       data.SharedHeadVariable
+	shadowHeadCfg    *common.HeadMeshConfig
+	shadowHeadAt     time.Time
+	shadowLeaderBy   string
+	shadowLeaderAt   time.Time
+	shadowLeaderRun  int
+	shadowLeaseUntil time.Time
 
 	stateMu sync.RWMutex
 
