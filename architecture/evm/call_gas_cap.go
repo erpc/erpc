@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -136,9 +137,19 @@ func (e *EvmStatePoller) callGasLeft(ctx context.Context, gas int64) (int64, err
 	return left, nil
 }
 
-// CallGas is the gas field of req's first param, the call object of an
-// eth_call; 0 when it names none.
+// CallGas is the gas demand named by an eth_call or eth_simulateV1 request;
+// 0 when the method is another or names none. For eth_call it reads
+// params[0].gas. For eth_simulateV1 it returns the larger of the saturating
+// sum of explicit blockStateCalls[].calls[].gas and the largest
+// blockStateCalls[].blockOverrides.gasLimit. Omitted simulation call allowances
+// are unknown (yielding 0 when no explicit gas or header override is present),
+// so for eth_simulateV1 this value is a best-effort routing hint rather than a
+// bound on execution gas or a guarantee against provider clamps.
 func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
+	method, _ := req.Method()
+	if method != "eth_call" && method != "eth_simulateV1" {
+		return 0
+	}
 	jrq, err := req.JsonRpcRequest(ctx)
 	if err != nil || jrq == nil {
 		return 0
@@ -148,19 +159,45 @@ func CallGas(ctx context.Context, req *common.NormalizedRequest) uint64 {
 	if len(jrq.Params) == 0 {
 		return 0
 	}
-	call, ok := jrq.Params[0].(map[string]interface{})
+	first, ok := jrq.Params[0].(map[string]interface{})
 	if !ok {
 		return 0
 	}
-	s, ok := call["gas"].(string)
+	if method == "eth_call" {
+		return mapHexGas(first, "gas")
+	}
+	blocks, ok := first["blockStateCalls"].([]interface{})
 	if !ok {
 		return 0
 	}
-	gas, err := common.HexToUint64(s)
-	if err != nil {
-		return 0
+	var sumCallGas, maxBlockGas uint64
+	for _, b := range blocks {
+		bm, ok := b.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if bo, ok := bm["blockOverrides"].(map[string]interface{}); ok {
+			if g := mapHexGas(bo, "gasLimit"); g > maxBlockGas {
+				maxBlockGas = g
+			}
+		}
+		if calls, ok := bm["calls"].([]interface{}); ok {
+			for _, c := range calls {
+				if cm, ok := c.(map[string]interface{}); ok {
+					g := mapHexGas(cm, "gas")
+					if sumCallGas > math.MaxUint64-g {
+						sumCallGas = math.MaxUint64
+					} else {
+						sumCallGas += g
+					}
+				}
+			}
+		}
 	}
-	return gas
+	if maxBlockGas > sumCallGas {
+		return maxBlockGas
+	}
+	return sumCallGas
 }
 
 // SetCallGas sets the gas field of jrq's first param, the call object of an
@@ -173,4 +210,16 @@ func SetCallGas(jrq *common.JsonRpcRequest, gas uint64) {
 		jrq.Params = np
 		jrq.InvalidateCacheHash()
 	}
+}
+
+func mapHexGas(m map[string]interface{}, key string) uint64 {
+	s, ok := m[key].(string)
+	if !ok {
+		return 0
+	}
+	gas, err := common.HexToUint64(s)
+	if err != nil {
+		return 0
+	}
+	return gas
 }
