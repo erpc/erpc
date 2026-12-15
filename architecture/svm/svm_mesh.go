@@ -112,7 +112,7 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 	e.slotMeshMu.Unlock()
 
 	telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_received").Inc()
-	if e.slotMeshCfg.IsObserveOnly() {
+	if e.slotMeshCfg.IsSvmSlotsObserveOnly() {
 		// In observeOnly shadow mode, never call Suggest*Slot or update shared
 		// counters so peer samples cannot satisfy local traffic-skip gates.
 		return
@@ -183,7 +183,7 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 		procFresh := procRun >= svmMeshTrustRun && now.Sub(procAt) < budget
 		finFresh := finRun >= svmMeshTrustRun && now.Sub(finAt) < budget
 		if procFresh || finFresh {
-			if e.slotMeshCfg.IsObserveOnly() {
+			if e.slotMeshCfg.IsSvmSlotsObserveOnly() {
 				telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, e.projectId, e.upstream.NetworkId(), "svm_shadow_follower_skip").Inc()
 				return false, false, false
 			}

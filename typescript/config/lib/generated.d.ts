@@ -573,6 +573,11 @@ export interface HeadMeshConfig {
     evmLatest?: boolean;
     evmFinalized?: boolean;
     svmSlots?: boolean;
+    /**
+     * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+     */
+    evmFinalizedObserveOnly?: boolean;
+    svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -1148,11 +1153,12 @@ export interface ShadowUpstreamConfig {
     pinBlockTag?: boolean;
     /**
      * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
-     * Solana sendTransaction) the client made, as it does any mirrored request: once the primary
-     * returned an answer, or failed after it reached an upstream (timeout, server error), with the
-     * shadow's answer never reaching the client. It suits a destination whose acceptance proves
-     * nothing, such as a block builder that acknowledges transactions it can never include:
-     * joined to the network, it would answer first and hide every real rejection.
+     * Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+     * successful result (no primary error and no JSON-RPC error) and the shadow matches any
+     * explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+     * client. It suits a destination whose acceptance proves nothing, such as a block builder
+     * that acknowledges transactions it can never include: joined to the network, it would answer
+     * first and hide every real rejection.
      * Default false: broadcasts are never mirrored.
      */
     txBroadcasts?: boolean;
@@ -3300,7 +3306,9 @@ export interface MeshStatePollersPipelineConfig {
     observeOnly?: boolean;
     evmLatest?: boolean;
     evmFinalized?: boolean;
+    evmFinalizedObserveOnly?: boolean;
     svmSlots?: boolean;
+    svmSlotsObserveOnly?: boolean;
     demandHeartbeats?: boolean;
     leaseTtl?: Duration;
     fallbackAfter?: Duration;

@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -522,4 +523,99 @@ func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShad
 	require.True(t, pRewind.finalizedBlockShared.Rewind(4900))
 	pRewind.Wait()
 	require.Equal(t, int64(4900), pRewind.FinalizedBlock(), "stale pre-rollback shadow response must be rejected by start-time timestamp")
+}
+
+func TestEvmStatePoller_FinalizedObserveOnlyOverrideAndDelayedPreDropTrackerGuard(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, off := true, false
+
+	// 1. Active evmLatest (observeOnly: false) + shadow evmFinalizedObserveOnly: true:
+	// finalized shadow receives leader headers, emits finalized_shadow_follower_skip,
+	// never mutates finalizedBlockShared or tracker, and still runs local finalized RPCs.
+	makePoller := func(podID string, finShadow bool) (*EvmStatePoller, *meshFakeUpstream, *health.Tracker) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-fin-override-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		hm := &common.HeadMeshConfig{
+			Enabled:       &en,
+			ObserveOnly:   &off,
+			EvmLatest:     &en,
+			EvmFinalized:  &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(400 * time.Millisecond),
+		}
+		if finShadow {
+			hm.EvmFinalizedObserveOnly = &en
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey:    "fin-override",
+			UpdateMaxWait: common.Duration(50 * time.Millisecond),
+			HeadMesh:      hm,
+		}, podID, hub.NewConnector(ctx, mem))
+		u := newMeshFakeUpstream("rpc-fin-ovr", "http://rpc-fin-ovr.local", 6000)
+		u.cfg.Evm.StatePollerDebounce = common.Duration(15 * time.Millisecond)
+		u.cfg.Evm.FinalizedPollerDebounce = common.Duration(15 * time.Millisecond)
+		tr := health.NewTracker(&lg, "prj", time.Minute)
+		p := NewEvmStatePoller("prj", ctx, &lg, u, tr, reg)
+		p.stateMu.Lock()
+		p.debounceInterval = 15 * time.Millisecond
+		p.stateMu.Unlock()
+		return p, u, tr
+	}
+
+	pLeader, uLeader, _ := makePoller("leader", false)
+	pShadow, uShadow, trShadow := makePoller("shadow-follower", true)
+	time.Sleep(30 * time.Millisecond)
+
+	for round := int64(1); round <= 3; round++ {
+		uLeader.blockNum.Store(6000 + round)
+		_, err := pLeader.PollFinalizedBlockNumber(ctx)
+		require.NoError(t, err)
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		pShadow.headMeshMu.RLock()
+		defer pShadow.headMeshMu.RUnlock()
+		return pShadow.sharedFinLeaderRun >= finalizedMeshTrustRun
+	}, time.Second, 10*time.Millisecond)
+
+	// Shadow follower must not mutate finalized counter or tracker on peer receipt.
+	require.Equal(t, int64(0), pShadow.FinalizedBlock())
+	require.Equal(t, int64(0), trShadow.GetNetworkFinalizedBlock(uShadow.NetworkId()))
+	require.False(t, pShadow.tryFinalizedMeshFresh(15*time.Millisecond), "evmFinalizedObserveOnly must never fast-skip finalized polls")
+
+	beforeCalls := uShadow.calls.Load()
+	beforeShadowSkip := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	))
+	_, err := pShadow.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	pShadow.Wait()
+	require.Greater(t, uShadow.calls.Load(), beforeCalls, "evmFinalizedObserveOnly must still execute local finalized poll")
+	require.Equal(t, beforeShadowSkip+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	)))
+
+	// 2. Active finalized mode: delayed pre-rollback peer sample rejected by takenBeforeDrop
+	// must NOT advance the health tracker to the rejected higher height either.
+	pActive, uActive, trActive := makePoller("active-rewind", false)
+	preDrop := time.Now().Add(-500 * time.Millisecond)
+	pActive.finalizedBlockShared.TryUpdate(ctx, 6950, time.Now())
+	require.True(t, pActive.finalizedBlockShared.Rewind(6900))
+	require.Equal(t, int64(6950), trActive.GetNetworkFinalizedBlock(uActive.NetworkId()))
+
+	raw7000 := []byte(`{"number":"0x1b58","hash":"0x0000000000000000000000000000000000000000000000000000000000007000","parentHash":"0x0000000000000000000000000000000000000000000000000000000000006fff","timestamp":"0x65f00000","logsBloom":"0x` + strings.Repeat("00", 256) + `"}`)
+	pActive.onSharedFinalized(data.SharedHeadState{
+		Number:    7000,
+		Hash:      "0x0000000000000000000000000000000000000000000000000000000000007000",
+		RawHeader: raw7000,
+		SentAt:    preDrop.UnixNano(),
+		UpdatedBy: "leader",
+		Leader:    true,
+	})
+	pActive.Wait()
+	require.Equal(t, int64(6900), pActive.FinalizedBlock(), "delayed pre-drop sample must not override rewound counter")
+	require.Equal(t, int64(6950), trActive.GetNetworkFinalizedBlock(uActive.NetworkId()), "delayed pre-drop sample must not advance tracker finalized height to 7000")
 }

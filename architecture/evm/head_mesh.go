@@ -519,7 +519,7 @@ func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
 	e.headMeshMu.Unlock()
 
 	e.emitHeadMeshEvent("finalized_received")
-	if e.headMeshCfg.IsObserveOnly() {
+	if e.headMeshCfg.IsEvmFinalizedObserveOnly() {
 		return
 	}
 
@@ -527,8 +527,7 @@ func (e *EvmStatePoller) onSharedFinalized(st data.SharedHeadState) {
 		e.bg.Go(func() {
 			e.finalizedBlockShared.TryUpdate(e.appCtx, st.Number, sentAt)
 		})
-	}
-	if e.tracker != nil {
+	} else if e.tracker != nil {
 		e.tracker.SetFinalizedBlockNumber(e.upstream, st.Number)
 	}
 	if bound := e.pollSrc.Load(); bound != nil {
@@ -569,7 +568,7 @@ func (e *EvmStatePoller) publishSharedFinalized(sh SourceHeader, sent, recv time
 // tryFinalizedMeshFresh performs a pure in-memory check (zero lease/network
 // I/O) for active followers with a trusted fresh leader.
 func (e *EvmStatePoller) tryFinalizedMeshFresh(debounce time.Duration) bool {
-	if e.sharedFinalized == nil || e.headMeshCfg.IsObserveOnly() {
+	if e.sharedFinalized == nil || e.headMeshCfg.IsEvmFinalizedObserveOnly() {
 		return false
 	}
 	now := time.Now()
@@ -621,7 +620,7 @@ func (e *EvmStatePoller) tryFinalizedMeshSkip(ctx context.Context, debounce time
 	leaderAt, run, leaseUntil := e.sharedFinLeaderAt, e.sharedFinLeaderRun, e.finMeshLeaseUntil
 	e.headMeshMu.RUnlock()
 	if !now.Before(leaseUntil) && run >= finalizedMeshTrustRun && now.Sub(leaderAt) < budget {
-		if e.headMeshCfg.IsObserveOnly() {
+		if e.headMeshCfg.IsEvmFinalizedObserveOnly() {
 			e.emitHeadMeshEvent("finalized_shadow_follower_skip")
 			return false
 		}

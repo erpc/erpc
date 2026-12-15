@@ -614,6 +614,11 @@ export interface HeadMeshConfig {
   evmLatest?: boolean;
   evmFinalized?: boolean;
   svmSlots?: boolean;
+  /**
+   * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+   */
+  evmFinalizedObserveOnly?: boolean;
+  svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -3330,7 +3335,9 @@ export interface MeshStatePollersPipelineConfig {
   observeOnly?: boolean;
   evmLatest?: boolean;
   evmFinalized?: boolean;
+  evmFinalizedObserveOnly?: boolean;
   svmSlots?: boolean;
+  svmSlotsObserveOnly?: boolean;
   demandHeartbeats?: boolean;
   leaseTtl?: Duration;
   fallbackAfter?: Duration;

@@ -202,10 +202,13 @@ func TestNewERPC_StatePollersIndependentEnableFlags(t *testing.T) {
 			Discovery:  &common.MeshDiscoveryConfig{Driver: "static"},
 			Pipelines: &common.MeshPipelinesConfig{
 				StatePollers: &common.MeshStatePollersPipelineConfig{
-					Enabled:      &en,
-					EvmLatest:    &off,
-					EvmFinalized: &en,
-					SvmSlots:     &off,
+					Enabled:                 &en,
+					ObserveOnly:             &off,
+					EvmLatest:               &off,
+					EvmFinalized:            &en,
+					EvmFinalizedObserveOnly: &en,
+					SvmSlots:                &off,
+					SvmSlotsObserveOnly:     &en,
 				},
 			},
 		},
@@ -220,6 +223,9 @@ func TestNewERPC_StatePollersIndependentEnableFlags(t *testing.T) {
 	require.True(t, ok)
 	hmCfg := hmr.HeadMeshConfig()
 	require.True(t, hmCfg.IsEnabled(), "HeadMesh must stay enabled when any poller pipeline is enabled")
+	require.False(t, hmCfg.IsObserveOnly())
+	require.True(t, hmCfg.IsEvmFinalizedObserveOnly())
+	require.True(t, hmCfg.IsSvmSlotsObserveOnly())
 	require.False(t, hmCfg.IsEvmLatestEnabled())
 	require.True(t, hmCfg.IsEvmFinalizedEnabled())
 	require.False(t, hmCfg.IsSvmSlotsEnabled())
