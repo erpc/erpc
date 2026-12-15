@@ -243,6 +243,32 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			)
 		}
 
+		// -38026 (ClientLimitExceededError, e.g. "Client adjustable limit reached"
+		// or "simulation gas limit exceeded"): eth_simulateV1's standard error when
+		// a request exceeds a node-configured limit such as --rpc.gascap. Match the
+		// exact code before broad message heuristics (like "limit exceeded" -> -32005)
+		// while preserving HTTP 402/429 transport handling. Fail over immediately
+		// across upstreams without retrying the refusing upstream or voting in
+		// consensus; on non-consensus forwarding, -38026 is preserved if all refuse.
+		if code == -38026 && r.StatusCode != 402 && r.StatusCode != 429 {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					code,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if se, ok := execErr.(common.StandardError); ok {
+				if base := se.Base(); base != nil {
+					base.WithRetryableTowardNetwork(true)
+					base.WithRetryableTowardUpstream(false)
+				}
+			}
+			return execErr
+		}
+
 		if r.StatusCode == 402 ||
 			strings.Contains(msg, "reached the free tier") ||
 			strings.Contains(msg, "Monthly capacity limit") ||
@@ -886,8 +912,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					upstream,
 				)
 			} else {
-				// by default, we retry this type of client-side exception, as the root cause
-				// might be an unsupported method or missing data, that another upstream might support.
+				// The root cause is usually data this upstream lacks or a method it
+				// does not serve ("entity not found" on debug_traceBlockByNumber
+				// from a node that has not traced the block): another upstream
+				// may answer. Ask each upstream once (a client-side error is
+				// never re-asked of the same upstream) rather than stopping once
+				// two upstreams agree, which two nodes missing the same block do.
 				return common.NewErrEndpointClientSideException(
 					common.NewErrJsonRpcExceptionInternal(
 						int(code),
@@ -896,7 +926,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 						nil,
 						details,
 					),
-				)
+				).WithRetryableTowardNetwork(true)
 			}
 		}
 
