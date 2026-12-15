@@ -484,6 +484,11 @@ export interface PolicyEvalUpstreamArray extends ReadonlyArray<PolicyEvalUpstrea
     sortByMisbehavior(): PolicyEvalUpstreamArray;
     sortByHeadLag(): PolicyEvalUpstreamArray;
     sortByFinalizationLag(): PolicyEvalUpstreamArray;
+    /**
+     * Stable partition that moves upstreams matching `predicate` to the end of
+     * the array while preserving relative order inside both groups.
+     */
+    demoteIf(predicate: PolicyEvalPredicate | ((u: PolicyEvalUpstream, upstreams: readonly PolicyEvalUpstream[]) => boolean)): PolicyEvalUpstreamArray;
     shuffle(seed?: number): PolicyEvalUpstreamArray;
     rotateBy(n: number): PolicyEvalUpstreamArray;
     stickyPrimary(opts?: StickyPrimaryOptions): PolicyEvalUpstreamArray;

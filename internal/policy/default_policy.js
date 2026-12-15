@@ -1,12 +1,11 @@
-(upstreams, ctx) =>
-  upstreams
-    .removeCordoned()
-    // Errors / throttle: drop upstreams that are clearly broken, gated
-    // on samplesAbove(10) so a single failed call can't evict a fresh-
-    // pod upstream. Thresholds are loose — failsafe (retry/hedge/
-    // consensus) already absorbs occasional failures.
+(upstreams, ctx) => {
+  const uncordoned = upstreams.removeCordoned();
+  return uncordoned
+    // Errors: drop upstreams that are clearly broken, gated on
+    // samplesAbove(10) so a single failed call can't evict a fresh-pod
+    // upstream. Thresholds are loose — failsafe (retry/hedge/consensus)
+    // already absorbs occasional failures.
     .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-    .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     // Latency: only exclude when the upstream is BOTH absolutely slow
     // AND consistently slower than peers across most of what it
     // serves. Two-stage check:
@@ -44,9 +43,10 @@
     // from probe responses, so probing a lagging upstream re-admits it
     // no sooner and only bills its vendor.
     .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-    // Outage safety net: if everyone failed the health excludes, fall
-    // back to the raw set rather than failing closed.
-    .whenEmpty(() => upstreams)
+    // Outage safety net: if every uncordoned upstream failed the health
+    // excludes, fall back to the uncordoned set rather than failing closed
+    // or reviving cordoned upstreams.
+    .whenEmpty(() => uncordoned)
     // Tier split: prefer non-fallback; fall back to tier:fallback if no
     // primary survives.
     .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
@@ -55,12 +55,17 @@
     // Hold the primary stable across ticks unless a meaningfully better
     // option exists for ≥30s.
     .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
+    // Throttle: move heavily rate-limited synced peers to the tail instead
+    // of excluding them, so normal traffic avoids them while per-request
+    // failover can still retry on them if the primary returns HTTP 429.
+    .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     // Shadow-mirror sampled real traffic to upstreams excluded for
-    // errors, throttling or latency, in the background, so they
+    // errors or latency, in the background, so they
     // accumulate fresh tracker samples without touching real user
     // traffic. sampleRate=0.1 bounds the per-excluded-upstream probe
     // RPS on high-RPS networks; minSamples=10 ensures even low-traffic
     // networks probe enough to clear the chain's `samplesAbove(N)` gates
     // on re-admission. maxConcurrent=4 is the absolute concurrent cap
     // per upstream. Per-upstream opt-out via `routing.probe: off`.
-    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })
+    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+}

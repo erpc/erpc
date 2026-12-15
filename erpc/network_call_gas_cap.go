@@ -56,7 +56,7 @@ func (n *Network) callGasCap(ctx context.Context) uint64 {
 					continue
 				}
 			}
-			if !servesMethod(u, "eth_call") {
+			if !common.ServesMethod(u, "eth_call") {
 				continue
 			}
 			// Every upstream is read, so one call starts every probe.
