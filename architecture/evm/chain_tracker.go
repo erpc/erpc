@@ -4258,14 +4258,37 @@ func (t *ChainTracker) headerByNumber(ctx context.Context, number int64, blockRe
 }
 
 // receiptsByHash returns a block's receipts for a client check, fetching
-// them on a miss; the read is the demand that prefetches receipts at pin
-// time. number is the block's number when the caller knows it, else -1.
+// them on a miss; reads within the tracker's reorg window are the demand
+// that prefetches receipts at pin time. Historical reads outside the
+// window (classFill) cannot benefit from tip prefetching and do not arm
+// it. number is the block's number when the caller knows it, else -1.
 func (t *ChainTracker) receiptsByHash(ctx context.Context, blockHash string, number int64) ([]integrity.Receipt, bool) {
-	t.receiptsReadAt.Store(time.Now().UnixNano())
 	if r, ok := t.CachedReceipts(blockHash); ok {
+		t.receiptsReadAt.Store(time.Now().UnixNano())
 		return r, true
 	}
+	if t.demandsTipReceipts(blockHash, number) {
+		t.receiptsReadAt.Store(time.Now().UnixNano())
+	}
 	return t.resolveReceipts(ctx, blockHash, number)
+}
+
+// demandsTipReceipts reports whether a receipts lookup targets a block
+// within the tracker's reorg window, where pin-time prefetching can serve
+// subsequent client checks. Unknown hashes not held by the tracker
+// (number < 0 with no held header) and heights older than head - window
+// resolve as classFill and do not arm tip prefetching.
+func (t *ChainTracker) demandsTipReceipts(blockHash string, number int64) bool {
+	var hash [32]byte
+	if decodeHex32(blockHash, &hash) {
+		if h := t.heldHeader(hash); h != nil {
+			number = int64(h.number)
+		}
+	}
+	if number < 0 {
+		return false
+	}
+	return t.fetchClassAt(number, classTipReceipts) == classTipReceipts
 }
 
 // fetchClassAt is near for a height within the window below the head, or
