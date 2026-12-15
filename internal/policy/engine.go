@@ -425,6 +425,29 @@ func (e *Engine) GetOrderedInLane(networkID, method, finality string, laneUpstre
 	return e.getOrdered(networkID, method, finality, laneUpstreamIDs)
 }
 
+// ReserveInLane returns the cached policy-ranked reserve upstreams for
+// `(networkID, method, finality, laneUpstreamIDs)` — non-cordoned upstreams
+// left out of the slot's routed order, sorted non-fallback before
+// `tier:fallback` and by health score (tie-break by ID).
+//
+// Resolution mirrors `GetOrderedInLane`: narrow slot first when it has
+// ticked, wildcard fallback on cold-start. Callers MUST treat the returned
+// slice as read-only.
+func (e *Engine) ReserveInLane(networkID, method, finality string, laneUpstreamIDs []string) []ReserveEntry {
+	slot, wildcard := e.lookupSlotWithFallback(networkID, method, finality, laneUpstreamIDs)
+	nowMs := time.Now().UnixMilli()
+	for _, s := range []*Slot{slot, wildcard} {
+		if s == nil {
+			continue
+		}
+		if s.reserveCache.Load() != nil {
+			s.lastAccessedAtMs.Store(nowMs)
+			return s.reserveFor(method)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) getOrdered(networkID, method, finality string, laneIDs []string) (ordered, held []common.Upstream) {
 	slot, wildcard := e.lookupSlotWithFallback(networkID, method, finality, laneIDs)
 	// Refresh both slots' idle timestamps — a request hitting THIS

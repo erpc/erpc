@@ -2719,18 +2719,21 @@ func (n *Network) RunsConsensus(ctx context.Context, req *common.NormalizedReque
 func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequest, method string) []common.Upstream {
 	_, upstreamSpan := common.StartDetailSpan(ctx, "PolicyEngine.GetOrdered")
 	var upsList, held []common.Upstream
+	var reqFinality common.DataFinalityState
+	var finality string
+	var laneIDs []string
 	if n.policyEngine != nil {
 		// Pass the request's actual finality so per-finality slots
 		// (when EvalPerFinality is on) resolve to the bucket-specific
 		// ordering. Networks not configured per-finality see "*" and
 		// resolve to the wildcard slot regardless.
-		finality := req.Finality(ctx).String()
+		reqFinality = req.Finality(ctx)
+		finality = reqFinality.String()
 		// When the boundary axis (EvalPerBoundary) is on, scope selection to
 		// the request's block-availability lane — the set of upstreams whose
 		// configured bounds can serve this block. laneIDs stays nil when the
 		// axis is off or the request has no resolvable block number, in which
 		// case GetOrderedInLane behaves exactly like GetOrdered.
-		var laneIDs []string
 		if n.policyEngine.PerBoundaryEnabled(n.networkId) {
 			laneIDs = n.eligibleUpstreamIDsForBoundary(ctx, method, req)
 			if common.IsTracingDetailed() && len(laneIDs) > 0 {
@@ -2757,21 +2760,49 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// emit instant "method ignored" skips; under consensus fan-out those
 	// skips become phantom participants.
 	//
-	// Selection-policy rules (excludeIf, blockMethods, ...) under a scope
-	// without a method axis judge the whole network, blind to method
+	// Selection-policy rules (excludeIf, preferTag, blockMethods, ...) under a
+	// scope without a method axis judge the whole network, blind to method
 	// support, so they can leave a method with no upstream that serves it
-	// (per-method slots pool only serving upstreams: policy.methodPool).
-	// They rank; they never remove a method's last capable upstreams: the
-	// method then takes the capable ones the policy left out
-	// (capableLeftOut). Only when no registered upstream serves the method
-	// does the list stay as is, so the request fails with the descriptive
-	// per-upstream "method ignored" error.
+	// (per-method slots pool only serving upstreams: policy.methodPool). When
+	// filtering drops every routed upstream for a non-stateful method, rescue
+	// from the slot's policy-ranked reserve (non-fallback before tier:fallback,
+	// health-score ordered, cordoned excluded). Lag-excluded reserve upstreams
+	// are admitted ONLY for Finalized historical reads — never for Realtime,
+	// Unfinalized, or Unknown ("latest") reads. When nothing qualifies, keep
+	// the original list so the request fails with the descriptive per-upstream
+	// "method ignored" error.
 	if eligible, dropped := common.FilterMethodEligible(upsList, method); dropped > 0 {
-		if len(eligible) == 0 && !n.isStatefulMethod(method) {
-			eligible = n.capableLeftOut(ctx, method)
+		if len(eligible) == 0 && !n.isStatefulMethod(method) && n.policyEngine != nil {
+			// Lag-excluded reserve upstreams are admitted only for finalized
+			// historical reads. When every routed upstream ignores `method`,
+			// the method-scoped tipScope has zero eligible voters so
+			// req.EvmHead().Finalized reads 0 and req.Finality returns Unknown;
+			// fall back to the network-wide finalized height (matching
+			// heldOrder) for explicit numbered blocks at or below it.
+			allowLag := reqFinality == common.DataFinalityStateFinalized
+			if !allowLag && reqFinality == common.DataFinalityStateUnknown && n.cfg.Architecture == common.ArchitectureEvm {
+				if fin := n.servedTipAll.published().Finalized; fin > 0 {
+					if bn, ok := common.EvmRequestedBlockNumber(ctx, req); ok && bn > 0 && bn <= fin {
+						allowLag = true
+					}
+				}
+			}
+			reserve := n.policyEngine.ReserveInLane(n.networkId, method, finality, laneIDs)
+			for _, entry := range reserve {
+				if entry.LagExcluded && !allowLag {
+					continue
+				}
+				if !common.ServesMethod(entry.Upstream, method) {
+					continue
+				}
+				if n.isMethodCordoned(entry.Upstream, method) {
+					continue
+				}
+				eligible = append(eligible, entry.Upstream)
+			}
 			if len(eligible) > 0 {
 				upstreamSpan.SetAttributes(attribute.Int("upstreams.capable_left_out", len(eligible)))
-				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method, "no_capable_in_order").Inc()
+				telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(n.projectId, n.Label(), method).Inc()
 			}
 		}
 		if len(eligible) > 0 {
@@ -3158,41 +3189,28 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	if tagReads {
 		namedBlock = n.requestHead(ctx, req).Latest
 	}
-	upsList = n.preferUpstreams(ctx, req, method, upsList, namedBlock, tagReads)
+	upsList = n.prepareCandidates(ctx, &lg, req, method, upsList, namedBlock, tagReads)
 
-	// SVM history reads go deepest known floor first within each tier, so the
-	// first answer is the most complete one the pool holds.
-	if n.Architecture() == common.ArchitectureSvm && svm.IsHistoryMethod(method) {
-		upsList = svm.OrderByHistoryDepth(upsList, func(a, b common.Upstream) bool {
-			return isFallbackTier(a) == isFallbackTier(b)
-		})
-	}
-
-	// Architecture-specific pruning of the upstream list. Currently only SVM
-	// uses this hook; both filters are gated on ArchitectureSvm so EVM networks
-	// never enter this block.
+	// Consensus slot-lag prefilter (SVM only) — excludes upstreams whose
+	// FinalizedSlot trails the pool by more than MaxFinalizedSlotLag, only when
+	// a consensus policy is active AND the request reads at
+	// commitment=finalized. For non-consensus paths the existing score-based
+	// retry already handles stale upstreams. The reference slot is the
+	// single-liar-safe clamped leader (see ReferenceFinalizedSlot), not the raw
+	// pool max — a lone upstream reporting an inflated finalized slot must not
+	// shrink the pool to itself.
+	//
+	// The gate is IsFinalizedCommitment, NOT req.Finality()==Finalized:
+	// a moving-head read at commitment=finalized (getBalance and friends)
+	// is classified Realtime because the rooted head advances every ~400ms,
+	// yet it still evaluates against the upstream's ROOTED slot — which is
+	// exactly what this filter compares.
+	//
+	// An explicit 0 disables the filter; nil never reaches here (SetDefaults
+	// is the only place that fills it in).
 	if n.cfg.Architecture == common.ArchitectureSvm && n.cfg.Svm != nil {
-		// (1) Consensus slot-lag prefilter — excludes upstreams whose
-		// FinalizedSlot trails the pool by more than MaxFinalizedSlotLag, but
-		// only when a consensus policy is active AND the request actually reads
-		// at commitment=finalized. For non-consensus paths the existing
-		// score-based retry already handles stale upstreams. The reference slot
-		// is the single-liar-safe clamped leader (see ReferenceFinalizedSlot),
-		// not the raw pool max — a lone upstream reporting an inflated finalized
-		// slot must not shrink the pool to itself.
-		//
-		// The gate is IsFinalizedCommitment, NOT req.Finality()==Finalized:
-		// a moving-head read at commitment=finalized (getBalance and friends)
-		// is classified Realtime because the rooted head advances every ~400ms,
-		// yet it still evaluates against the upstream's ROOTED slot — which is
-		// exactly what this filter compares. The two propositions used to
-		// coincide; they no longer do.
-		//
-		// An explicit 0 disables the filter; nil never reaches here (SetDefaults
-		// is the only place that fills it in).
 		if lag := n.cfg.Svm.MaxFinalizedSlotLag; lag != nil && *lag > 0 {
-			fe := n.getFailsafeExecutor(ctx, req)
-			if fe != nil && fe.consensus != nil && svm.IsFinalizedCommitment(ctx, n, req) {
+			if failsafeExecutor.consensus != nil && svm.IsFinalizedCommitment(ctx, n, req) {
 				before := len(upsList)
 				reference := svm.ReferenceFinalizedSlot(upsList, *lag)
 				upsList = svm.FilterByFinalizedSlotLag(upsList, *lag, reference)
@@ -3206,33 +3224,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				}
 			}
 		}
-		// (2) minContextSlot ordering — an upstream whose tracked slot (at the
-		// request's commitment) is more than a poll behind the caller's
-		// minContextSlot goes last, never out: the tracked slot trails the node
-		// by up to a poll, and the upstreams ahead may not serve the method.
-		// Applies to any SVM request carrying the param, with or without
-		// consensus.
-		if mcs := svm.MinContextSlotOf(ctx, req); mcs > 0 {
-			// Same commitment-vs-finality distinction as (1): pick the slot
-			// counter the upstream will actually evaluate minContextSlot
-			// against.
-			finalized := svm.IsFinalizedCommitment(ctx, n, req)
-			var moved int
-			upsList, moved = svm.OrderByMinContextSlot(n, upsList, mcs, finalized)
-			if moved > 0 {
-				lg.Debug().
-					Int("behind", moved).
-					Int("upstreams", len(upsList)).
-					Int64("minContextSlot", mcs).
-					Msg("svm: upstreams behind minContextSlot ordered last")
-			}
-		}
 	}
-
-	// Drop upstreams backed off for "pending" on this method when at least
-	// one alternative remains, so both failover and consensus avoid wasting
-	// attempts on stateless readers without a transaction pool.
-	upsList = n.filterPendingSupported(ctx, req, method, upsList)
 
 	// Set upstreams on the request. Candidates are the post-selection list;
 	// the registry snapshot is kept separately so the consensus-policy
@@ -4054,32 +4046,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				return nil, cause
 			}
 
-			// Escape: once the routed upstreams are exhausted without a usable
-			// result, sweep an untried pool once per request. With failover
-			// configured the pool is the fallback tier; otherwise, when the
-			// last refusal was a capacity limit (HTTP 429), it is the upstreams
-			// that serve the method and that the selection policy left out
-			// (capableLeftOut), so one provider's limit does not reach the
-			// client while another can answer. Errors non-retryable toward
-			// the network do not escalate, consensus keeps its fixed
-			// participant set, and a tag-filtered speculative hedge leg only
-			// escalates when the full eligible escape pool survives skipTags
-			// filtering (so it can never consume the request-wide
-			// MarkEscalatedToFallbacks() CAS while excluding a tagged fallback
-			// the primary leg still needs).
+			// Fallback escape: once the routed upstreams are exhausted without
+			// a usable result, sweep the untried fallback tier once per
+			// request. Errors non-retryable toward the network do not
+			// escalate, consensus keeps its fixed participant set, and a
+			// tag-filtered speculative hedge leg only escalates when the full
+			// eligible escape pool survives skipTags filtering (so it can never
+			// consume the request-wide MarkEscalatedToFallbacks() CAS while
+			// excluding a tagged fallback the primary leg still needs).
 			if (bestResp == nil || (!failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
-				!failsafeExecutor.runsConsensus(effectiveReq) {
-				var pool []common.Upstream
-				capacity := false
-				if n.cfg.Failover.Enabled() {
-					for _, fb := range n.upstreamsRegistry.GetFallbackEscapeUpstreams(execSpanCtx, n.networkId, method, effectiveReq.Finality(execSpanCtx)) {
-						pool = append(pool, fb)
-					}
-				} else if !n.isStatefulMethod(method) && common.HasErrorCode(lastErr, common.ErrCodeEndpointCapacityExceeded) {
-					pool = n.capableLeftOut(execSpanCtx, method)
-					capacity = true
-				}
+				n.cfg.Failover.Enabled() && !failsafeExecutor.runsConsensus(effectiveReq) {
 				// A use-upstream pin narrows the escape exactly as it narrows
 				// NextUpstream.
 				var selector string
@@ -4087,7 +4064,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					selector = d.UseUpstream
 				}
 				var fallbacks []common.Upstream
-				for _, fb := range pool {
+				for _, fb := range n.upstreamsRegistry.GetFallbackEscapeUpstreams(execSpanCtx, n.networkId, method, effectiveReq.Finality(execSpanCtx)) {
 					if selector != "" {
 						if matches, _ := common.UpstreamMatchesSelector(selector, fb); !matches {
 							continue
@@ -4097,16 +4074,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						fallbacks = append(fallbacks, fb)
 					}
 				}
-				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
-				if n.cfg.Architecture == common.ArchitectureEvm {
-					fallbacks = evm.FilterFreshTagState(execSpanCtx, n, effectiveReq, fallbacks)
-				}
-				if n.Architecture() == common.ArchitectureSvm && svm.IsHistoryMethod(method) {
-					fallbacks = svm.OrderByHistoryDepth(fallbacks, func(a, b common.Upstream) bool {
-						return !n.cfg.Failover.Enabled() || isFallbackTier(a) == isFallbackTier(b)
-					})
-				}
-				fallbacks = gasShortLast(execSpanCtx, effectiveReq, fallbacks)
+				fallbacks = n.prepareCandidates(execSpanCtx, &lg, effectiveReq, method, fallbacks, namedBlock, tag)
 				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
 				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
 					fallbacks = filteredFallbacks
@@ -4126,16 +4094,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						return nil, common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "no more fallback upstreams left")
 					}
 
-					if capacity {
-						telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues(
-							n.projectId, n.Label(), method, "capacity",
-						).Inc()
-					} else {
-						telemetry.MetricNetworkFallbackEscapeTotal.WithLabelValues(
-							n.projectId, n.Label(), method,
-						).Inc()
-					}
-					lg.Debug().Int("fallbacks", maxLoopIterations).Bool("capacity", capacity).Msg("escalating to fallback upstreams")
+					telemetry.MetricNetworkFallbackEscapeTotal.WithLabelValues(
+						n.projectId, n.Label(), method,
+					).Inc()
+					lg.Debug().Int("fallbacks", maxLoopIterations).Msg("escalating to fallback upstreams")
 
 					continue escalationLoop
 				}
@@ -5324,25 +5286,70 @@ func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method strin
 	return nil
 }
 
-// capableLeftOut returns the network's upstreams, in registry order, that
-// serve method and that no cordon for method removes. selectionOrder takes
-// them when the selection policy's order holds no upstream that serves
-// method; the escape sweeps the untried ones after a capacity refusal. An
-// open circuit breaker is left to Forward: Breaker.State still reads Open
-// after HalfOpenAfter has elapsed, when the next call would be admitted as
-// the half-open trial.
-func (n *Network) capableLeftOut(ctx context.Context, method string) []common.Upstream {
-	var out []common.Upstream
-	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-		if !common.ServesMethod(u, method) {
-			continue
-		}
-		if _, cordoned := u.CordonedReason(method); cordoned {
-			continue
-		}
-		out = append(out, u)
+// prepareCandidates applies the request-time candidate ordering and filtering
+// pipeline shared by normal Forward dispatch and failover.onDefaultsExhausted
+// escape: EVM holder/tip/tier/fork/gas ordering, SVM history-depth and
+// minContextSlot ordering, and EVM pending-tag filtering. Safe for concurrent
+// hedge legs (all request reads are atomic/locked; input slice is never mutated
+// in place).
+func (n *Network) prepareCandidates(
+	ctx context.Context,
+	lg *zerolog.Logger,
+	req *common.NormalizedRequest,
+	method string,
+	upsList []common.Upstream,
+	namedBlock int64,
+	tagReads bool,
+) []common.Upstream {
+	if len(upsList) == 0 {
+		return upsList
 	}
-	return out
+	upsList = n.preferUpstreams(ctx, req, method, upsList, namedBlock, tagReads)
+
+	// SVM history reads go deepest known floor first within each tier, so the
+	// first answer is the most complete one the pool holds.
+	if n.Architecture() == common.ArchitectureSvm && svm.IsHistoryMethod(method) {
+		upsList = svm.OrderByHistoryDepth(upsList, func(a, b common.Upstream) bool {
+			return isFallbackTier(a) == isFallbackTier(b)
+		})
+	}
+
+	// SVM minContextSlot ordering — an upstream whose tracked slot (at the
+	// request's commitment) is more than a poll behind the caller's
+	// minContextSlot goes last, never out: the tracked slot trails the node
+	// by up to a poll, and the upstreams ahead may not serve the method.
+	// Applies to any SVM request carrying the param, with or without consensus.
+	if n.cfg.Architecture == common.ArchitectureSvm && n.cfg.Svm != nil {
+		if mcs := svm.MinContextSlotOf(ctx, req); mcs > 0 {
+			finalized := svm.IsFinalizedCommitment(ctx, n, req)
+			var moved int
+			upsList, moved = svm.OrderByMinContextSlot(n, upsList, mcs, finalized)
+			if moved > 0 && lg != nil {
+				lg.Debug().
+					Int("behind", moved).
+					Int("upstreams", len(upsList)).
+					Int64("minContextSlot", mcs).
+					Msg("svm: upstreams behind minContextSlot ordered last")
+			}
+		}
+	}
+
+	// Drop upstreams backed off for "pending" on this method when at least
+	// one alternative remains, so both failover and consensus avoid wasting
+	// attempts on stateless readers without a transaction pool.
+	return n.filterPendingSupported(ctx, req, method, upsList)
+}
+
+func (n *Network) isMethodCordoned(u common.Upstream, method string) bool {
+	if n.metricsTracker != nil {
+		_, cordoned := n.metricsTracker.CordonedReason(u, method)
+		return cordoned
+	}
+	if c, ok := u.(interface{ CordonedReason(string) (string, bool) }); ok {
+		_, cordoned := c.CordonedReason(method)
+		return cordoned
+	}
+	return false
 }
 
 // evmTargetBlock is the block a request targets: the response's, or the

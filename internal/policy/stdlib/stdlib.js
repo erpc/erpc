@@ -182,17 +182,41 @@
   // excluded only by untracked means (raw filters, take, …) carry no
   // verdicts and default to probing — preserving prior behavior.
   // `routing.probe: 'off'` remains the per-upstream hard veto on top.
-  function _recordProbeVerdict(id, eligible) {
+  const LAG_SLUGS = new Set([
+    'block_head_lag_above',
+    'block_head_lag_seconds_above',
+    'finalization_lag_above',
+    'finalization_lag_seconds_above',
+  ]);
+  function _predicateHasLagLeaf(pred, u) {
+    if (!pred) return false;
+    let leaves;
+    if (typeof pred.policyLeaves === 'function') leaves = pred.policyLeaves(u);
+    else if (pred.policySlug) leaves = [pred.policySlug];
+    if (!leaves) return false;
+    for (let i = 0; i < leaves.length; i++) {
+      if (LAG_SLUGS.has(leaves[i])) return true;
+    }
+    return false;
+  }
+  function _recordProbeVerdict(id, eligible, lag) {
     const v = globalThis.__policyProbeVerdicts;
     if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false });
+    const cur = v[id] || (v[id] = { e: false, b: false, l: false });
     if (eligible) cur.e = true; else cur.b = true;
+    if (lag) cur.l = true;
+  }
+  function _recordLagVerdict(id) {
+    const v = globalThis.__policyProbeVerdicts;
+    if (!v) return;
+    const cur = v[id] || (v[id] = { e: false, b: false, l: false });
+    cur.l = true;
   }
   // Judge upstreams NOT in the current chain (already dropped by earlier
   // steps) so later exclude steps still contribute verdicts for them. A
   // throwing judge is treated as "would not drop" — same defensive
   // posture as the rest of the eval.
-  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible) {
+  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible, isLagFn) {
     const all = globalThis.__policyAllUpstreams;
     if (!all || all.length === chain.length) return;
     const present = new Set(chain.map(u => u.id));
@@ -200,7 +224,13 @@
       if (present.has(u.id)) continue;
       let drop = false;
       try { drop = !!wouldDrop(u); } catch (_e) { drop = false; }
-      if (drop) _recordProbeVerdict(u.id, eligible);
+      if (drop) {
+        let lag = false;
+        if (isLagFn) {
+          try { lag = !!isLagFn(u); } catch (_e) { lag = false; }
+        }
+        _recordProbeVerdict(u.id, eligible, lag);
+      }
     }
   }
 
@@ -391,7 +421,21 @@
   define('removeByLag', function (opts) {
     const bh = (opts && opts.blockHead != null) ? opts.blockHead : Infinity;
     const fz = (opts && opts.finalization != null) ? opts.finalization : Infinity;
-    return this.filter(u => u.metrics.blockHeadLag < bh && u.metrics.finalizationLag < fz);
+    const wouldDrop = (u) => !(u.metrics.blockHeadLag < bh && u.metrics.finalizationLag < fz);
+    const all = globalThis.__policyAllUpstreams;
+    if (all && all.length > this.length) {
+      const present = new Set(this.map(u => u.id));
+      for (const u of all) {
+        if (!present.has(u.id) && wouldDrop(u)) _recordLagVerdict(u.id);
+      }
+    }
+    return this.filter(u => {
+      if (wouldDrop(u)) {
+        _recordLagVerdict(u.id);
+        return false;
+      }
+      return true;
+    });
   });
   define('removeByMinRequests', function (min) {
     return this.filter(u => u.metrics.requestsTotal >= min);
@@ -490,7 +534,8 @@
       if (typeof reasonOverrideOrOpts.reason === 'string') reasonOverride = reasonOverrideOrOpts.reason;
       if (reasonOverrideOrOpts.probe === false) probe = false;
     }
-    _sweepAbsentForVerdicts(this, predicate, probe);
+    const isLag = (u) => _predicateHasLagLeaf(predicate, u);
+    _sweepAbsentForVerdicts(this, predicate, probe, isLag);
     // Per-upstream leaf-slug attribution for metrics. The Go-side metric
     // emitter reads `__policyLeafReasons[id]` after the eval and emits
     // one `selection_exclusion_total{reason=<slug>}` increment per leaf.
@@ -499,7 +544,7 @@
     const leafLog = globalThis.__policyLeafReasons;
     return this.filter(u => {
       if (predicate(u)) {
-        _recordProbeVerdict(u.id, probe);
+        _recordProbeVerdict(u.id, probe, isLag(u));
         if (leafLog) {
           let leaves;
           if (typeof reasonOverride === 'string') {

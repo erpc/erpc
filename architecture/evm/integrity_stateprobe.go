@@ -710,34 +710,6 @@ func (p *stateProber) probeLatest(ctx context.Context, u common.Upstream) {
 	p.count(u, "latest", "match")
 }
 
-// tagStateGate resolves the active stateProber, JSON-RPC method, and Latest
-// tip when r is subject to the tag-state freshness gate (spec §6.11).
-func tagStateGate(ctx context.Context, n common.Network, r *common.NormalizedRequest) (*stateProber, string, int64, bool) {
-	if r.UpstreamPolicies() != common.UpstreamPoliciesConfigured {
-		return nil, "", 0, false
-	}
-	p := stateProberFor(n)
-	if p == nil {
-		return nil, "", 0, false
-	}
-	jrq, err := r.JsonRpcRequest(ctx)
-	if err != nil || jrq == nil {
-		return nil, "", 0, false
-	}
-	jrq.RLock()
-	method := jrq.Method
-	_, tag := latestStateSelector(method, jrq.Params)
-	jrq.RUnlock()
-	if !tag {
-		return nil, "", 0, false
-	}
-	latest := common.EvmHeadOf(n, ctx, r).Latest
-	if latest <= 0 {
-		return nil, "", 0, false
-	}
-	return p, method, latest, true
-}
-
 // DecideTagState makes r's tag-state decision (spec §6.11), once, before its
 // first attempt, from its routed upstreams: each one that r's "latest"
 // reaches as the tag and whose tag-state head is stale against r's Latest
@@ -748,8 +720,26 @@ func tagStateGate(ctx context.Context, n common.Network, r *common.NormalizedReq
 // family 3, numbered ones, those while Head is unknown and eRPC's own
 // (probes, tracker fetches) are not gated.
 func DecideTagState(ctx context.Context, n common.Network, r *common.NormalizedRequest) error {
-	p, method, latest, ok := tagStateGate(ctx, n, r)
-	if !ok {
+	if r.UpstreamPolicies() != common.UpstreamPoliciesConfigured {
+		return nil
+	}
+	p := stateProberFor(n)
+	if p == nil {
+		return nil
+	}
+	jrq, err := r.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return nil
+	}
+	jrq.RLock()
+	method := jrq.Method
+	_, tag := latestStateSelector(method, jrq.Params)
+	jrq.RUnlock()
+	if !tag {
+		return nil
+	}
+	latest := common.EvmHeadOf(n, ctx, r).Latest
+	if latest <= 0 {
 		return nil
 	}
 	var sel string
@@ -799,30 +789,6 @@ func DecideTagState(ctx context.Context, n common.Network, r *common.NormalizedR
 	}
 	r.TakeTagStateSkips(skips)
 	return nil
-}
-
-// FilterFreshTagState drops upstreams from ups whose tag-state head is stale
-// against r's Latest, without mutating r's saved TagStateSkips map (which
-// sibling hedge legs may read concurrently). Each dropped upstream is queued
-// for re-probing via tagSkipped, matching TagStateSkip.
-func FilterFreshTagState(ctx context.Context, n common.Network, r *common.NormalizedRequest, ups []common.Upstream) []common.Upstream {
-	if len(ups) == 0 {
-		return ups
-	}
-	p, _, latest, ok := tagStateGate(ctx, n, r)
-	if !ok {
-		return ups
-	}
-	now := time.Now()
-	fresh := make([]common.Upstream, 0, len(ups))
-	for _, u := range ups {
-		if p.tagHead(u.Id(), latest, now).state == tagStale {
-			p.tagSkipped(u.Id())
-			continue
-		}
-		fresh = append(fresh, u)
-	}
-	return fresh
 }
 
 // TagStateSkip reports whether r's tag-state decision skips u, and asks a

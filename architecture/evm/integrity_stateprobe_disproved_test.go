@@ -14,7 +14,6 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -314,58 +313,4 @@ func TestStateProber_StaleLatestTag(t *testing.T) {
 			assert.EqualValues(t, head, u.EvmStateProvenBlock(), id)
 		}
 	})
-}
-
-func TestFilterFreshTagState_EscapeCandidates(t *testing.T) {
-	const head = int64(1000)
-	stale := common.NewFakeUpstream("stale")
-	fresh := common.NewFakeUpstream("fresh")
-	routed := common.NewFakeUpstream("routed")
-
-	n := &mockNetwork{}
-	n.On("Id").Return("evm:1").Maybe()
-	n.On("ProjectId").Return("p1").Maybe()
-	n.On("Label").Return("mainnet").Maybe()
-	n.On("Config").Return(&common.NetworkConfig{
-		Architecture: common.ArchitectureEvm,
-		Methods: &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
-			"eth_getBalance": {TranslateLatestTag: util.BoolPtr(false)},
-		}},
-	}).Maybe()
-	n.On("HeadLatest", mock.Anything).Return(head).Maybe()
-
-	p := &stateProber{
-		network:   n,
-		lastProbe: map[string]time.Time{},
-		work:      make(chan int64, 1),
-		tagWake:   make(chan struct{}, 1),
-	}
-	now := time.Now()
-	p.recordTagSample("stale", head-100, now)
-	p.recordTagSample("fresh", head, now)
-	p.recordTagSample("routed", head, now)
-	stateProbers.Store(n, p)
-	t.Cleanup(func() { stateProbers.CompareAndDelete(n, p) })
-
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`))
-	req.SetUpstreams([]common.Upstream{routed})
-	require.NoError(t, DecideTagState(t.Context(), n, req))
-	savedBefore := req.TagStateSkips()
-	require.NotNil(t, savedBefore)
-	require.Empty(t, savedBefore)
-
-	// Stale escape candidate is filtered out, re-probe is requested, fresh survives,
-	// and the request's saved TagStateSkips map is not mutated for sibling hedges.
-	got := FilterFreshTagState(t.Context(), n, req, []common.Upstream{stale, fresh})
-	require.Len(t, got, 1)
-	assert.Equal(t, "fresh", got[0].Id())
-	assert.Empty(t, req.TagStateSkips(), "FilterFreshTagState must not mutate r.TagStateSkips()")
-
-	p.tagMu.Lock()
-	asked := p.tagAsked["stale"]
-	p.tagMu.Unlock()
-	assert.True(t, asked, "dropped stale candidate must be queued for re-probing")
-
-	// When every escape candidate is stale, none is admitted.
-	assert.Empty(t, FilterFreshTagState(t.Context(), n, req, []common.Upstream{stale}))
 }

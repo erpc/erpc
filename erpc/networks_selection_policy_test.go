@@ -552,14 +552,10 @@ func TestNetworkPolicy_LaggingUpstream_Excluded(t *testing.T) {
 }
 
 // TestNetworkPolicy_ThrottledUpstream_Excluded — vendor is
-// rate-limiting us (429s consistently). The policy should reroute
-// before quota burns. Hardened default's
-// `excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))` covers this.
-//
-// Also defends against the rate-limit cascade pattern: lag on one
-// vendor shifts traffic to another, which then rate-limits because
-// it isn't sized for full pool traffic. Filtering by throttle rate
-// prevents the throttled vendor from being selected at all.
+// rate-limiting us (429s consistently). The default policy demotes
+// synced-but-throttled upstreams (`all(samplesAbove(10), throttleRateAbove(0.4))`)
+// to the tail behind unthrottled primaries so normal traffic stays off the
+// throttled vendor while failover can still use it if the primary 429s.
 func TestNetworkPolicy_ThrottledUpstream_Excluded(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -585,6 +581,11 @@ func TestNetworkPolicy_ThrottledUpstream_Excluded(t *testing.T) {
 
 	policy.TickForTest(network.policyEngine, network.networkId, "*")
 
+	ordered := network.policyEngine.GetOrdered(network.networkId, "*", "*")
+	require.Len(t, ordered, 2)
+	assert.Equal(t, "open", ordered[0].Id(), "unthrottled primary must rank first")
+	assert.Equal(t, "quota", ordered[1].Id(), "throttled-but-synced peer must be demoted to the tail")
+
 	mockClean(t, upstreamHostFromID("open"), "eth_getBalance", "0xopen")
 	mockClean(t, upstreamHostFromID("quota"), "eth_getBalance", "0xquota")
 
@@ -595,7 +596,7 @@ func TestNetworkPolicy_ThrottledUpstream_Excluded(t *testing.T) {
 
 	assert.GreaterOrEqual(t, gockHits(upstreamHostFromID("open")), 1, "open must serve")
 	assert.Equal(t, 0, gockHits(upstreamHostFromID("quota")),
-		"quota (throttledRate=0.5) must be excluded by excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))")
+		"quota (throttledRate=0.5) must stay behind open when open succeeds")
 }
 
 // TestNetworkPolicy_MixedDegraded_OnlyHealthyServed reproduces a real

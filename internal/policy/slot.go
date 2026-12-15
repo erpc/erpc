@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -46,6 +47,13 @@ type Slot struct {
 	// network's Prober via `Engine.GetExcluded` to know which
 	// upstreams are shadow-probe candidates for incoming requests.
 	excludedCache atomic.Pointer[[]common.Upstream]
+
+	// reserveCache holds the non-cordoned excluded upstreams from the most
+	// recent tick, deterministically ranked (non-fallback before
+	// tier:fallback, higher PREFER_FASTEST health score first, ID tie-break)
+	// and tagged with lag/tier metadata. Read via `Engine.ReserveInLane`
+	// when selection-time method filtering leaves no routed upstream.
+	reserveCache atomic.Pointer[[]ReserveEntry]
 
 	// methodBlocks holds the most recent tick's `blockMethods` result,
 	// indexed by method for the request path. Same atomic contract as
@@ -121,6 +129,15 @@ type Slot struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
+}
+
+// ReserveEntry is a non-cordoned upstream excluded by the slot's most recent
+// tick, ranked for method-eligibility rescue when the routed order holds no
+// upstream that serves the requested method.
+type ReserveEntry struct {
+	Upstream     common.Upstream
+	LagExcluded  bool
+	FallbackTier bool
 }
 
 // ranking is one tick's output for the request path, swapped as one value so
@@ -379,6 +396,8 @@ func (s *Slot) tickOnce() {
 	s.cache.Store(&ranking{tip: ordered, held: held, heldBlocks: heldBlocks})
 	excludedUps := materializeExcluded(ups, excluded)
 	s.excludedCache.Store(&excludedUps)
+	reserve := materializeReserve(ups, excluded, metrics, evalRes.ProbeVerdicts, evalCtx.Network, evalCtx.Method, evalCtx.Finality)
+	s.reserveCache.Store(&reserve)
 	s.methodBlocks.Store(newMethodBlockIndex(ups, evalRes.MethodBlocks))
 	if len(decision.Diff.Added) > 0 || len(decision.Diff.Removed) > 0 {
 		s.engine.eligibleChanged(s.networkID)
@@ -1036,6 +1055,210 @@ func materializeExcluded(ups []common.Upstream, excluded []ExcludedUpstream) []c
 		}
 	}
 	return out
+}
+
+// materializeReserve builds the slot's ranked reserve slice from non-cordoned
+// excluded upstreams. Non-fallback upstreams always precede tier:fallback;
+// within each tier entries are ranked by PREFER_FASTEST health quality
+// (descending score, ascending ID tie-break) rather than bootstrap/registry
+// order.
+func materializeReserve(
+	ups []common.Upstream,
+	excluded []ExcludedUpstream,
+	metrics map[string]UpstreamMetrics,
+	verdicts map[string]ProbeVerdict,
+	network, method, finality string,
+) []ReserveEntry {
+	if len(excluded) == 0 {
+		return nil
+	}
+	index := make(map[string]common.Upstream, len(ups))
+	for _, u := range ups {
+		index[u.Id()] = u
+	}
+	type scored struct {
+		entry ReserveEntry
+		score float64
+	}
+	items := make([]scored, 0, len(excluded))
+	for _, ex := range excluded {
+		if ex.Step == "removeCordoned" {
+			continue
+		}
+		u, ok := index[ex.ID]
+		if !ok {
+			continue
+		}
+		m := metrics[ex.ID]
+		if m.CordonedReason != "" {
+			continue
+		}
+		items = append(items, scored{
+			entry: ReserveEntry{
+				Upstream:     u,
+				LagExcluded:  isLagExclusion(ex) || verdicts[ex.ID].Lag,
+				FallbackTier: isFallbackTier(u),
+			},
+			score: reserveScore(u, m, network, method, finality),
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	slices.SortFunc(items, func(a, b scored) int {
+		if a.entry.FallbackTier != b.entry.FallbackTier {
+			if !a.entry.FallbackTier {
+				return -1
+			}
+			return 1
+		}
+		if a.score != b.score {
+			return cmp.Compare(b.score, a.score)
+		}
+		return cmp.Compare(a.entry.Upstream.Id(), b.entry.Upstream.Id())
+	})
+	out := make([]ReserveEntry, len(items))
+	for i, it := range items {
+		out[i] = it.entry
+	}
+	return out
+}
+
+// reserveFor returns the slot's cached reserve plus any tip upstreams blocked
+// specifically for `method` by `blockMethods` (placed ahead of network-wide
+// excluded entries within their tier, preserving tip order). Returns the
+// cached slice as-is (zero allocs) when no method blocks apply.
+func (s *Slot) reserveFor(method string) []ReserveEntry {
+	var base []ReserveEntry
+	if p := s.reserveCache.Load(); p != nil {
+		base = *p
+	}
+	idx := s.methodBlocks.Load()
+	if idx == nil || len(idx.blocked[method]) == 0 {
+		return base
+	}
+	r := s.cache.Load()
+	if r == nil || len(r.tip) == 0 {
+		return base
+	}
+	blockedSet := idx.blocked[method]
+	var blockedPrimary, blockedFallback []ReserveEntry
+	for _, u := range r.tip {
+		if _, ok := blockedSet[u.Id()]; !ok {
+			continue
+		}
+		if s.engine.tracker != nil {
+			if _, cordoned := s.engine.tracker.CordonedReason(u, method); cordoned {
+				continue
+			}
+		}
+		entry := ReserveEntry{
+			Upstream:     u,
+			LagExcluded:  false,
+			FallbackTier: isFallbackTier(u),
+		}
+		if entry.FallbackTier {
+			blockedFallback = append(blockedFallback, entry)
+		} else {
+			blockedPrimary = append(blockedPrimary, entry)
+		}
+	}
+	if len(blockedPrimary) == 0 && len(blockedFallback) == 0 {
+		return base
+	}
+	fbSplit := len(base)
+	for i, e := range base {
+		if e.FallbackTier {
+			fbSplit = i
+			break
+		}
+	}
+	out := make([]ReserveEntry, 0, len(blockedPrimary)+len(blockedFallback)+len(base))
+	out = append(out, blockedPrimary...)
+	out = append(out, base[:fbSplit]...)
+	out = append(out, blockedFallback...)
+	out = append(out, base[fbSplit:]...)
+	return out
+}
+
+// isLagExclusion reports whether `ex` was directly attributed to a lag step
+// or lag predicate leaf.
+func isLagExclusion(ex ExcludedUpstream) bool {
+	if ex.Step == "removeByLag" {
+		return true
+	}
+	for _, slug := range ex.LeafReasons {
+		switch slug {
+		case "block_head_lag_above",
+			"block_head_lag_seconds_above",
+			"finalization_lag_above",
+			"finalization_lag_seconds_above":
+			return true
+		}
+	}
+	return false
+}
+
+func isFallbackTier(u common.Upstream) bool {
+	return u.Config() != nil && u.Config().HasTag(common.TagTierFallback)
+}
+
+// reserveScore mirrors stdlib.js's PREFER_FASTEST `sortByScore` formula
+// (`overall / (1 + penalty)`, higher is healthier) merged with any matching
+// per-upstream `routing.scoreMultipliers`.
+func reserveScore(u common.Upstream, m UpstreamMetrics, network, method, finality string) float64 {
+	errW := 4.0
+	latW := 15.0
+	thrW := 4.0
+	headLagW := 1.0
+	finLagW := 0.0
+	misbW := 2.0
+	overall := 1.0
+
+	if cfg := u.Config(); cfg != nil && cfg.Routing != nil {
+		if mul := resolveScoreMultipliers(cfg.Routing, network, method, finality); len(mul) > 0 {
+			if v, ok := mul["overall"]; ok {
+				overall = v
+			}
+			if v, ok := mul["errorRate"]; ok {
+				errW = v
+			}
+			if v, ok := mul["respLatency"]; ok {
+				latW = v
+			}
+			if v, ok := mul["throttledRate"]; ok {
+				thrW = v
+			}
+			if v, ok := mul["blockHeadLag"]; ok {
+				headLagW = v
+			}
+			if v, ok := mul["finalizationLag"]; ok {
+				finLagW = v
+			}
+			if v, ok := mul["misbehaviors"]; ok {
+				misbW = v
+			}
+		}
+	}
+
+	lagUnits := func(blocks int64, seconds float64) float64 {
+		b := float64(blocks)
+		if seconds > 0 && seconds < b {
+			return seconds
+		}
+		return b
+	}
+
+	penalty := m.ErrorRate*errW +
+		m.P70ResponseSeconds*latW +
+		m.ThrottledRate*thrW +
+		lagUnits(m.BlockHeadLag, m.BlockHeadLagSeconds)*headLagW +
+		lagUnits(m.FinalizationLag, m.FinalizationLagSeconds)*finLagW +
+		m.MisbehaviorRate*misbW
+	if penalty < 0 {
+		penalty = 0
+	}
+	return overall / (1.0 + penalty)
 }
 
 func diffAgainst(prev, current []string) DecisionDiff {

@@ -150,13 +150,13 @@ The escape:
 
 The validation report warns when `onDefaultsExhausted` is enabled but no upstream is tagged `tier:fallback`.
 
-Without `onDefaultsExhausted`, a non-stateful request still never fails only because the selection policy left out every upstream able to serve it:
+Without `onDefaultsExhausted`, a non-stateful request still never fails only because the selection policy's routed order holds no upstream able to serve its method:
 
-- when the policy's order holds no upstream that serves the method (`ignoreMethods` / `allowMethods`), the request goes to the upstreams that serve it, even those the policy excluded;
-- when the routed upstreams end on a capacity refusal (HTTP 429), the request is retried once on the untried upstreams that serve the method;
-- stateful methods (`methods.definitions.*.stateful`, such as `eth_newFilter`) stay out of both so node-local handles remain pinned to the routed upstream;
-- cordoned upstreams stay out of both; an open circuit breaker is applied when the request is sent;
-- both are counted in `erpc_selection_capable_fallback_total{project,network,category,reason}`, `reason` being `no_capable_in_order` or `capacity`.
+- when the policy order holds no upstream that serves the method (`ignoreMethods` / `allowMethods`), selection-time rescue pulls capable, non-cordoned upstreams from the slot's policy-ranked reserve (non-fallback before `tier:fallback`, ordered by health score);
+- lag-excluded reserve upstreams are admitted only for `finalized` historical reads — never for `realtime`, `unfinalized`, or `unknown` (`"latest"`) reads;
+- stateful methods (`methods.definitions.*.stateful`, such as `eth_newFilter`) are never rescued so node-local handles remain pinned to the routed upstream;
+- cordoned upstreams stay out of the reserve; an open circuit breaker is applied when the request is sent;
+- rescues are counted in `erpc_selection_capable_fallback_total{project,network,category}`.
 
 ## Agent reference
 

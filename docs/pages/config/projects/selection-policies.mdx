@@ -37,8 +37,8 @@ the starting point for your own tweaks:
 
 <ConfigTabs
   path="projects[].networks[].selectionPolicy"
-  focusYaml="7,10,15-16,46,48,51,54,56,59,64"
-  focusTs="7,9,14-15,20,22,24,26,28,30,32"
+  focusYaml="7,10,14,41,44,47,53,61-63,76"
+  focusTs="7,9,13,18,21,24,27,32-34,43"
   yaml={`projects:
   - id: main
     networks:
@@ -46,97 +46,102 @@ the starting point for your own tweaks:
         evm: { chainId: 1 }
         selectionPolicy:
           evalFunc: |
-            (upstreams, ctx) =>
-              upstreams
+            (upstreams, ctx) => {
+              const base = upstreams
                 .removeCordoned()
-                // Errors / throttle: drop upstreams that are clearly broken, gated
-                // on samplesAbove(10) so a single failed call can't evict a fresh-
-                // pod upstream. Thresholds are loose — failsafe (retry/hedge/
-                // consensus) already absorbs occasional failures.
+                // Errors: drop upstreams that are clearly broken, gated on
+                // samplesAbove(10) so a single failed call can't evict a fresh-pod
+                // upstream. Thresholds are loose — failsafe (retry/hedge/consensus)
+                // already absorbs occasional failures.
                 .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-                .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 // Latency: only exclude when the upstream is BOTH absolutely slow
                 // AND consistently slower than peers across most of what it
-                // serves. Two-stage check:
-                //
-                //   1. \`latencyAbove(3000)\` — absolute-latency floor. Drops the
-                //      deviation predicate entirely for upstreams below 3s p70.
-                //      Sub-3s upstreams stay in rotation regardless of how they
-                //      compare to a faster peer; \`sortByScore(PREFER_FASTEST)\` puts
-                //      them later in the ordered list and hedge catches the slack
-                //      on the request path. The 3s threshold is the "user-visible
-                //      pain" boundary — anything below is recoverable via hedge,
-                //      anything above starts hitting tail-latency SLOs.
-                //
-                //   2. \`latencyDeviationAbove(3, majority)\` — only AFTER passing
-                //      the absolute floor, also check the upstream is consistently
-                //      slower than peers. \`mode: 'majority'\` (more than half of the
-                //      per-method comparisons exceed 3×) keeps the predicate robust
-                //      against per-tick spikes on a single rare method that
-                //      would otherwise push a geomean over the threshold. The
-                //      lower multiplier (3 vs the older 10) is intentional — once
-                //      we've established the upstream is absolutely slow, a 3×
-                //      ratio is a strong "consistently behind peers" signal.
-                //
-                // Outer \`latencyAbove(10_000)\` is the catastrophic safety net
-                // (>10s absolute, unconditional exclusion regardless of peers or
-                // sample count).
-                //
-                // Outer \`samplesAbove(20)\` gates on aggregate counts so the
-                // predicate doesn't even run on cold-start pods.
+                // serves, or catastrophically slow (>10s absolute).
                 .excludeIf(any(all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: 'majority' })), latencyAbove(10_000)))
                 // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
                 // probed: the state poller refreshes lag, probes cannot.
                 .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
                 // Outage safety net: if everyone failed the health excludes, fall
                 // back to the raw set rather than failing closed.
-                .whenEmpty(() => upstreams)
-                // Tier split: prefer non-fallback; fall back to tier:fallback if no
-                // primary survives.
-                .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
-                // Rank survivors by p70 latency.
-                .sortByScore(PREFER_FASTEST)
-                // Hold the primary stable across ticks unless a meaningfully better
-                // option exists for ≥30s.
-                .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
-                // Shadow-mirror sampled real traffic to upstreams excluded for
-                // errors, throttling or latency, in the background, so they
-                // accumulate fresh tracker samples without touching real user
-                // traffic. Per-upstream opt-out via \`routing.probe: off\`.
-                .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })`}
+                .whenEmpty(() => upstreams);
+
+              // Throttling: demote synced-but-throttled upstreams to the tail behind
+              // unthrottled healthy primaries rather than hard-excluding them.
+              const [throttled, fresh] = base.partition(all(samplesAbove(10), throttleRateAbove(0.4)));
+
+              let ranked;
+              if (fresh.length > 0) {
+                // Tier split on unthrottled survivors: prefer non-fallback; fall back to
+                // tier:fallback when every non-fallback upstream is throttled or excluded.
+                const tier = fresh
+                  .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+                  .sortByScore(PREFER_FASTEST)
+                  .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+                const demoted = throttled.length > 0
+                  ? (tier.some(u => !(u.tags || []).includes('tier:fallback'))
+                      ? throttled.byTag('!tier:fallback')
+                      : throttled)
+                  : [];
+                ranked = demoted.length > 0
+                  ? tier.union(demoted.sortByScore(PREFER_FASTEST))
+                  : tier;
+              } else {
+                ranked = throttled
+                  .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+                  .sortByScore(PREFER_FASTEST)
+                  .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+              }
+
+              // Shadow-mirror sampled real traffic to upstreams excluded for errors
+              // or latency in the background. Per-upstream opt-out via \`routing.probe: off\`.
+              return ranked
+                .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+            }`}
   ts={`projects: [{
   id: "main",
   networks: [{
     architecture: "evm",
     evm: { chainId: 1 },
     selectionPolicy: {
-      evalFunc: (upstreams, ctx) =>
-        upstreams
+      evalFunc: (upstreams, ctx) => {
+        const base = upstreams
           .removeCordoned()
-          // Errors / throttle: drop upstreams that are clearly broken, gated
-          // on samplesAbove(10) so a single failed call can't evict a fresh-
-          // pod upstream. Thresholds are loose — failsafe (retry/hedge/
-          // consensus) already absorbs occasional failures.
+          // Errors: drop upstreams that are clearly broken, gated on samplesAbove(10).
           .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-          .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
           // Latency: two-stage check — absolute floor (3s p70) AND consistently
           // slower than peers (3× majority), with a catastrophic >10s safety net.
-          // samplesAbove(20) gates cold-start pods. (Full rationale: see the
-          // shipped default_policy.js.)
           .excludeIf(any(all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: "majority" })), latencyAbove(10_000)))
-          // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
-          // probed: the state poller refreshes lag, probes cannot.
+          // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not probed.
           .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
           // Outage safety net: fall back to the raw set rather than failing closed.
-          .whenEmpty(() => upstreams)
-          // Tier split: prefer non-fallback; use tier:fallback when no primary survives.
-          .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
-          // Rank survivors by p70 latency.
-          .sortByScore(PREFER_FASTEST)
-          // Hold the primary stable unless a meaningfully better option exists ≥30s.
-          .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: "30s" })
-          // Background-probe excluded upstreams with sampled real traffic.
-          .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: "60s", maxConcurrent: 4, timeout: "10s" }),
+          .whenEmpty(() => upstreams);
+
+        // Throttling: demote synced-but-throttled upstreams behind unthrottled primaries.
+        const [throttled, fresh] = base.partition(all(samplesAbove(10), throttleRateAbove(0.4)));
+
+        let ranked;
+        if (fresh.length > 0) {
+          const tier = fresh
+            .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
+            .sortByScore(PREFER_FASTEST)
+            .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: "30s" });
+          const demoted = throttled.length > 0
+            ? (tier.some(u => !(u.tags || []).includes("tier:fallback"))
+                ? throttled.byTag("!tier:fallback")
+                : throttled)
+            : [];
+          ranked = demoted.length > 0 ? tier.union(demoted.sortByScore(PREFER_FASTEST)) : tier;
+        } else {
+          ranked = throttled
+            .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
+            .sortByScore(PREFER_FASTEST)
+            .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: "30s" });
+        }
+
+        // Background-probe excluded upstreams with sampled real traffic.
+        return ranked
+          .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: "60s", maxConcurrent: 4, timeout: "10s" });
+      },
     },
   }],
 }]`}
@@ -230,24 +235,46 @@ The default `evalScope: "network"` creates one slot per network. Setting `evalSc
 **The default policy chain.** Omitting `evalFunc` applies the production-hardened default embedded at compile time:
 
 ```js
-(upstreams, ctx) =>
-  upstreams
+(upstreams, ctx) => {
+  const base = upstreams
     .removeCordoned()
     .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-    .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     .excludeIf(any(
         all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: 'majority' })),
         latencyAbove(10_000)
     ))
     .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-    .whenEmpty(() => upstreams)
-    .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
-    .sortByScore(PREFER_FASTEST)
-    .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
-    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })
+    .whenEmpty(() => upstreams);
+
+  const [throttled, fresh] = base.partition(all(samplesAbove(10), throttleRateAbove(0.4)));
+
+  let ranked;
+  if (fresh.length > 0) {
+    const tier = fresh
+      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+      .sortByScore(PREFER_FASTEST)
+      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+    const demoted = throttled.length > 0
+      ? (tier.some(u => !(u.tags || []).includes('tier:fallback'))
+          ? throttled.byTag('!tier:fallback')
+          : throttled)
+      : [];
+    ranked = demoted.length > 0
+      ? tier.union(demoted.sortByScore(PREFER_FASTEST))
+      : tier;
+  } else {
+    ranked = throttled
+      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+      .sortByScore(PREFER_FASTEST)
+      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+  }
+
+  return ranked
+    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+}
 ```
 
-Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. The `whenEmpty` safety net prevents fail-closed behavior during a widespread outage. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors, throttling or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
+Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. Throttled-but-synced upstreams (`throttleRateAbove(0.4)` with `samplesAbove(10)`) are **demoted** to the tail behind unthrottled healthy primaries rather than hard-excluded — keeping them in the ranked order so normal failover absorbs 429 bursts without routing realtime reads to lagging peers or leaking into `tier:fallback`, while keeping `stickyPrimary` scoped to the unthrottled set. The `whenEmpty` safety net prevents fail-closed behavior during a widespread outage. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
 
 **Probe eligibility (which excluded upstreams get shadow traffic).** Not every exclusion benefits from probing, so exclude-family steps record a per-upstream probe verdict: `excludeIf(...)` defaults to probe-**eligible** (the predicate reads traffic metrics that freeze without traffic — probes are how the upstream proves recovery), while `excludeTag(...)` and `removeCordoned()` default to probe-**blocking** (static/admin exclusions don't reverse via traffic data, so probing them only burns quota). Each accepts an override: `excludeTag('tier:reserve', { probe: true })`, `excludeIf(blockNumberLagAbove(16), { probe: false })` — the default policy uses the latter for its lag rule, because the state poller refreshes lag regardless of traffic and probes cannot. Verdicts combine order-insensitively across the whole chain: every exclude step judges every upstream it *would* drop (including upstreams already dropped by earlier steps), and an excluded upstream is probed iff at least one probe-eligible step excludes it **and** no probe-blocking step does — so an upstream that is both erroring and tag-excluded is not probed, regardless of step order. Upstreams excluded only by untracked means (raw `filter`, `take`, …) default to probing. `routing.probe: 'off'` remains the per-upstream hard veto on top. The resolved verdict is visible per upstream in the decision output (`ProbeEligible`).
 
@@ -281,7 +308,7 @@ Per-upstream `routing.scoreMultipliers` on the upstream config merge with the ch
 - **Health filters** (higher-level wrappers): `removeCordoned()`, `removeByErrorRate(threshold)`, `removeByThrottling(threshold)`, `removeByMisbehavior(threshold)`, `removeByLag(blocks)`, `removeByLatency(ms)`, `keepHealthy()`, `removeByMinRequests(n)`.
 - **Tier selection**: `preferTag(pat, opts?)`, `preferVendor(name, opts?)`.
 - **Diversity**: `spreadAcrossTags(prefix)` — interleaves the sorted list so adjacent positions come from different tag-partitions (e.g. `"region:"`).
-- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty. With a method axis in `evalScope`, the pool holds only the upstreams that serve the method, so `whenEmpty` fires when every one of them is excluded. Under any scope, a non-stateful request whose order holds no upstream that serves the method goes to the ones that do (see [Failover](/config/projects/networks#failover)).
+- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty. With a method axis in `evalScope`, the pool holds only the upstreams that serve the method, so `whenEmpty` fires when every one of them is excluded. Under any scope, when the routed order holds no upstream that serves a non-stateful method, selection rescues capable non-cordoned upstreams from the slot's policy-ranked reserve (lag-excluded entries admitted only for `finalized` reads; see [Failover](/config/projects/networks#failover)).
 - **Conditional/finality branching**: `when(mask, fn)`, `byFinality(handlers)`, `if(cond, fn)`, `unless(cond, fn)`, `fallbackTo(fn)`, `ensureMin(n, fn)`.
 
 **`hasMatchingTag` semantics** (used by `byTag`, `excludeTag`, `preferTag`, `includeIf` string targets — [`internal/policy/stdlib/stdlib.js:L267-293`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js#L267-L293)):
@@ -749,7 +776,7 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 
 2. **`blockHeadLagSeconds` / `finalizationLagSeconds` are `0` until block-time EMA warms.** The EMA requires ≥3 `(blockNumber, blockTimestamp)` pairs with differing timestamps. Predicates like `blockSecondsLagAbove(30)` silently no-op until then. Use `blockNumberLagAbove(16)` as the primary guard. [`internal/policy/eval.go:L89-96`](https://github.com/erpc/erpc/blob/main/internal/policy/eval.go#L89-L96)
 
-3. **`whenEmpty(() => upstreams)` prevents fail-closed.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the full unfiltered set. The network sends traffic to degraded upstreams rather than returning `ErrUpstreamsExhausted`. [`internal/policy/default_policy.js:L46`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js#L46)
+3. **`whenEmpty(() => upstreams)` prevents fail-closed.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the full unfiltered set. The network sends traffic to degraded upstreams rather than returning `ErrUpstreamsExhausted`. [`internal/policy/default_policy.js:L42`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js#L42)
 
 4. **No time-based re-admission.** An excluded upstream stays excluded until its tracker metrics actually improve. `probeExcluded` accelerates re-admission by feeding fresh samples; arbitrary time passage does not. [`erpc/networks_selection_policy_test.go:TestNetworkPolicy_NoTimeBasedReadmit_OnlyMetricsHeal`](https://github.com/erpc/erpc/blob/main/erpc/networks_selection_policy_test.go)
 

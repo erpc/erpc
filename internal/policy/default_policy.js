@@ -1,12 +1,11 @@
-(upstreams, ctx) =>
-  upstreams
+(upstreams, ctx) => {
+  const base = upstreams
     .removeCordoned()
-    // Errors / throttle: drop upstreams that are clearly broken, gated
-    // on samplesAbove(10) so a single failed call can't evict a fresh-
-    // pod upstream. Thresholds are loose — failsafe (retry/hedge/
-    // consensus) already absorbs occasional failures.
+    // Errors: drop upstreams that are clearly broken, gated on
+    // samplesAbove(10) so a single failed call can't evict a fresh-pod
+    // upstream. Thresholds are loose — failsafe (retry/hedge/consensus)
+    // already absorbs occasional failures.
     .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-    .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     // Latency: only exclude when the upstream is BOTH absolutely slow
     // AND consistently slower than peers across most of what it
     // serves. Two-stage check:
@@ -25,16 +24,11 @@
     //      slower than peers. `mode: 'majority'` (more than half of the
     //      per-method comparisons exceed 3×) keeps the predicate robust
     //      against per-tick spikes on a single rare method that
-    //      would otherwise push a geomean over the threshold. The
-    //      lower multiplier (3 vs the older 10) is intentional — once
-    //      we've established the upstream is absolutely slow, a 3×
-    //      ratio is a strong "consistently behind peers" signal.
+    //      would otherwise push a geomean over the threshold.
     //
     // Outer `latencyAbove(10_000)` is the catastrophic safety net
     // (>10s absolute, unconditional exclusion regardless of peers or
-    // sample count). Lower than the previous 30s — at this PR the
-    // operator-stated intent is "3-4s+ is broken", so 10s is well
-    // past any reasonable user tolerance.
+    // sample count).
     //
     // Outer `samplesAbove(20)` gates on aggregate counts so the
     // predicate doesn't even run on cold-start pods.
@@ -46,21 +40,49 @@
     .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
     // Outage safety net: if everyone failed the health excludes, fall
     // back to the raw set rather than failing closed.
-    .whenEmpty(() => upstreams)
-    // Tier split: prefer non-fallback; fall back to tier:fallback if no
-    // primary survives.
-    .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
-    // Rank survivors by p70 latency.
-    .sortByScore(PREFER_FASTEST)
-    // Hold the primary stable across ticks unless a meaningfully better
-    // option exists for ≥30s.
-    .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
-    // Shadow-mirror sampled real traffic to upstreams excluded for
-    // errors, throttling or latency, in the background, so they
-    // accumulate fresh tracker samples without touching real user
-    // traffic. sampleRate=0.1 bounds the per-excluded-upstream probe
-    // RPS on high-RPS networks; minSamples=10 ensures even low-traffic
-    // networks probe enough to clear the chain's `samplesAbove(N)` gates
-    // on re-admission. maxConcurrent=4 is the absolute concurrent cap
-    // per upstream. Per-upstream opt-out via `routing.probe: off`.
-    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })
+    .whenEmpty(() => upstreams);
+
+  // Throttling: demote synced-but-throttled upstreams to the tail behind
+  // unthrottled healthy primaries rather than hard-excluding them. Keeping
+  // them in the ranked order lets normal failover absorb 429 bursts without
+  // routing realtime reads to lagging peers or leaking into tier:fallback.
+  const [throttled, fresh] = base.partition(all(samplesAbove(10), throttleRateAbove(0.4)));
+
+  let ranked;
+  if (fresh.length > 0) {
+    // Tier split on unthrottled survivors: prefer non-fallback; fall back to
+    // tier:fallback when every non-fallback upstream is throttled or excluded.
+    // stickyPrimary stays scoped to the unthrottled set so a throttled
+    // upstream cannot hold primary stickiness.
+    const tier = fresh
+      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+      .sortByScore(PREFER_FASTEST)
+      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+    const demoted = throttled.length > 0
+      ? (tier.some(u => !(u.tags || []).includes('tier:fallback'))
+          ? throttled.byTag('!tier:fallback')
+          : throttled)
+      : [];
+    ranked = demoted.length > 0
+      ? tier.union(demoted.sortByScore(PREFER_FASTEST))
+      : tier;
+  } else {
+    // Every surviving upstream is throttled: apply tier split and rank them
+    // directly so primaries still precede tier:fallback and stay sticky.
+    ranked = throttled
+      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+      .sortByScore(PREFER_FASTEST)
+      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
+  }
+
+  // Shadow-mirror sampled real traffic to upstreams excluded for errors
+  // or latency, in the background, so they accumulate fresh tracker
+  // samples without touching real user traffic. sampleRate=0.1 bounds
+  // the per-excluded-upstream probe RPS on high-RPS networks;
+  // minSamples=10 ensures even low-traffic networks probe enough to
+  // clear the chain's `samplesAbove(N)` gates on re-admission.
+  // maxConcurrent=4 is the absolute concurrent cap per upstream.
+  // Per-upstream opt-out via `routing.probe: off`.
+  return ranked
+    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+}
