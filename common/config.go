@@ -361,6 +361,9 @@ type HeadMeshConfig struct {
 	EvmLatest    *bool `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
 	EvmFinalized *bool `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
 	SvmSlots     *bool `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
+	// Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+	EvmFinalizedObserveOnly *bool `yaml:"evmFinalizedObserveOnly,omitempty" json:"evmFinalizedObserveOnly,omitempty"`
+	SvmSlotsObserveOnly     *bool `yaml:"svmSlotsObserveOnly,omitempty" json:"svmSlotsObserveOnly,omitempty"`
 }
 
 func (h *HeadMeshConfig) IsEnabled() bool {
@@ -373,6 +376,20 @@ func (h *HeadMeshConfig) IsFollowerOnly() bool {
 
 func (h *HeadMeshConfig) IsObserveOnly() bool {
 	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedObserveOnly() bool {
+	if h != nil && h.EvmFinalizedObserveOnly != nil {
+		return *h.EvmFinalizedObserveOnly
+	}
+	return h.IsObserveOnly()
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsObserveOnly() bool {
+	if h != nil && h.SvmSlotsObserveOnly != nil {
+		return *h.SvmSlotsObserveOnly
+	}
+	return h.IsObserveOnly()
 }
 
 func (h *HeadMeshConfig) IsEvmLatestEnabled() bool {

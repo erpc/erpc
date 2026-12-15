@@ -2260,7 +2260,7 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 
 	debounce := e.finalizedDebounce()
 	if e.sharedFinalized != nil {
-		if e.headMeshCfg.IsObserveOnly() {
+		if e.headMeshCfg.IsEvmFinalizedObserveOnly() {
 			return e.pollFinalizedShadow(ctx, debounce)
 		}
 		if e.tryFinalizedMeshFresh(debounce) {

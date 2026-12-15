@@ -85,6 +85,8 @@ func NewERPC(
 			ssCfg.HeadMesh.LeaseTtl = sp.LeaseTtl
 			ssCfg.HeadMesh.FallbackAfter = sp.FallbackAfter
 			ssCfg.HeadMesh.ObserveOnly = sp.ObserveOnly
+			ssCfg.HeadMesh.EvmFinalizedObserveOnly = sp.EvmFinalizedObserveOnly
+			ssCfg.HeadMesh.SvmSlotsObserveOnly = sp.SvmSlotsObserveOnly
 		}
 		if sharedState == nil {
 			sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)

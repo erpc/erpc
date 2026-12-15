@@ -408,3 +408,63 @@ func TestSvmStatePoller_TrafficSkipLeaderPublishesAndShredLagFollowerRecoversLoc
 	require.Equal(t, int64(799000), pFollower.LatestSlot(), "delayed pre-drop peer processed slot must not override local rewind")
 	require.Equal(t, int64(798900), pFollower.FinalizedSlot(), "delayed pre-drop peer finalized slot must not override local rewind")
 }
+
+func TestSvmStatePoller_SvmSlotsObserveOnlyOverride(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	en, off := true, false
+
+	makePoller := func(podID string, svmShadow bool) (*SvmStatePoller, *countingSvmUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-svm-ovr-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		hm := &common.HeadMeshConfig{
+			Enabled:       &en,
+			ObserveOnly:   &off,
+			SvmSlots:      &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(400 * time.Millisecond),
+		}
+		if svmShadow {
+			hm.SvmSlotsObserveOnly = &en
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey: "svm-ovr",
+			HeadMesh:   hm,
+		}, podID, hub.NewConnector(ctx, mem))
+		u := &countingSvmUpstream{}
+		u.slot.Store(900000)
+		p := NewSvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.SetDebounceInterval(20 * time.Millisecond)
+		return p, u
+	}
+
+	pLeader, uLeader := makePoller("leader", false)
+	pShadow, uShadow := makePoller("shadow", true)
+	time.Sleep(25 * time.Millisecond)
+
+	for round := int64(1); round <= 3; round++ {
+		uLeader.slot.Store(900000 + round)
+		require.NoError(t, pLeader.Poll(ctx))
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		pShadow.slotMeshMu.RLock()
+		defer pShadow.slotMeshMu.RUnlock()
+		return pShadow.procLeaderRun >= svmMeshTrustRun && pShadow.finLeaderRun >= svmMeshTrustRun
+	}, time.Second, 10*time.Millisecond)
+
+	require.Equal(t, int64(0), pShadow.LatestSlot(), "svmSlotsObserveOnly must not mutate local latest slot")
+	require.Equal(t, int64(0), pShadow.FinalizedSlot(), "svmSlotsObserveOnly must not mutate local finalized slot")
+
+	beforeCalls := uShadow.getSlotCnt.Load()
+	beforeSkip := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", uShadow.NetworkId(), "svm_shadow_follower_skip",
+	))
+	require.NoError(t, pShadow.Poll(ctx))
+	require.Greater(t, uShadow.getSlotCnt.Load(), beforeCalls, "svmSlotsObserveOnly must still run local getSlot poll")
+	require.Equal(t, beforeSkip+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", uShadow.NetworkId(), "svm_shadow_follower_skip",
+	)))
+}
