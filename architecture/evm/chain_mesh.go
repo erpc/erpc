@@ -24,6 +24,7 @@ const (
 	chainReceiptsNamespace  = "chain/receipts"
 	chainReceiptsAvailTopic = "chain/receipts/avail"
 	receiptAvailRingCap     = 2048
+	receiptShadowProbeLimit = 16
 )
 
 type receiptAvailHint struct {
@@ -45,6 +46,8 @@ type ReceiptMeshHub struct {
 	availTopic *mesh.Topic[receiptAvailHint]
 	ttl          time.Duration
 	pullBudgetNs atomic.Int64
+	observeOnly  atomic.Bool
+	shadowSem    chan struct{}
 
 	mu       sync.RWMutex
 	trackers map[string]*ChainTracker // "<projectId>/<networkId>" -> network-wide tracker
@@ -74,6 +77,7 @@ func NewReceiptMeshHub(m *mesh.Mesh, scope transport.Scope, ttl time.Duration) *
 		availMap:   make(map[string]string, receiptAvailRingCap),
 		availRing:  make([]string, receiptAvailRingCap),
 		waiters:    make(map[string][]chan string),
+		shadowSem:  make(chan struct{}, receiptShadowProbeLimit),
 	}
 
 	hub.store.RegisterLocal(hub.serveLocalReceipts, nil)
@@ -105,6 +109,52 @@ func (h *ReceiptMeshHub) pullBudget() time.Duration {
 		}
 	}
 	return peerHeldAnswerBudget
+}
+
+// PullBudget returns the bounded wall-clock timeout for peer receipt pulls.
+func (h *ReceiptMeshHub) PullBudget() time.Duration {
+	return h.pullBudget()
+}
+
+// SetObserveOnly toggles shadow/observe-only mode on the receipt hub. When
+// enabled, ChainTracker background receipt jobs never stagger or skip upstream
+// fetches and client shadow probes run read-only without mutating local state.
+func (h *ReceiptMeshHub) SetObserveOnly(v bool) {
+	if h == nil {
+		return
+	}
+	h.observeOnly.Store(v)
+}
+
+// IsObserveOnly reports whether the receipt hub is running in shadow mode.
+func (h *ReceiptMeshHub) IsObserveOnly() bool {
+	return h != nil && h.observeOnly.Load()
+}
+
+// TryAcquireShadowSlot reserves a bounded concurrency slot for an async shadow
+// peer probe. Returns false immediately when saturated so shadow telemetry can
+// never accumulate unbounded goroutines under request bursts.
+func (h *ReceiptMeshHub) TryAcquireShadowSlot() bool {
+	if h == nil || h.shadowSem == nil {
+		return false
+	}
+	select {
+	case h.shadowSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// ReleaseShadowSlot releases a slot acquired via TryAcquireShadowSlot.
+func (h *ReceiptMeshHub) ReleaseShadowSlot() {
+	if h == nil || h.shadowSem == nil {
+		return
+	}
+	select {
+	case <-h.shadowSem:
+	default:
+	}
 }
 
 func trackerScopeKey(projectId, networkId string) string {
