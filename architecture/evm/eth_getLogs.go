@@ -404,11 +404,16 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 		return false, nil, nil
 	}
 	var subRequests []ethGetLogsSubRequest
+	useNetBulkhead := true
 	if head, ok := cacheLogsHead(ctx, nrq); ok && fromBlock <= head && head < toBlock {
 		subRequests = []ethGetLogsSubRequest{
 			{fromBlock: fromBlock, toBlock: head, address: address, topics: topics},
 			{fromBlock: head + 1, toBlock: toBlock, address: address, topics: topics},
 		}
+		// Piece 1 reads the cache and piece 2 may fan out inside
+		// upstreamPreForward_eth_getLogs; let the inner fan-out acquire the
+		// per-network split bulkhead instead of consuming or bypassing it here.
+		useNetBulkhead = false
 	} else if threshold := minGetLogsSplitThreshold(ups); threshold > 0 && toBlock-fromBlock+1 > threshold && common.RunsConsensus(n, ctx, nrq) {
 		subRequests = getLogsRangePieces(fromBlock, toBlock, threshold, address, topics)
 	} else {
@@ -418,7 +423,7 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 	if dirs := nrq.Directives(); dirs != nil {
 		skipCache = dirs.SkipCacheRead
 	}
-	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, "")
+	merged, fromCache, err := executeGetLogsSubRequestsWithBulkhead(ctx, n, nrq, subRequests, skipCache, "", useNetBulkhead)
 	if err != nil {
 		return true, nil, err
 	}
@@ -566,11 +571,11 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	}
 	subRequests := getLogsRangePieces(fromBlock, toBlock, threshold, address, topics)
 	span.SetAttributes(attribute.Int("split.pieces", len(subRequests)))
-	skipCache := ""
-	if dirs := nrq.Directives(); dirs != nil {
-		skipCache = dirs.SkipCacheRead
-	}
-	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, up.Id())
+	// The parent range already checked cache before upstream selection (and
+	// networkPreForward_eth_getLogs already served any prefix below the cache
+	// head). Skip redundant cache reads on upstream-pinned split pieces so large
+	// splits do not multiply cache misses by the number of pieces.
+	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, "true", up.Id())
 	if err != nil {
 		return true, nil, err
 	}
@@ -871,6 +876,10 @@ func extractBlockRange(filter map[string]interface{}) (fromBlock, toBlock int64,
 // them in order. A non-empty pin is the id of the one upstream every piece
 // goes to.
 func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.NormalizedRequest, subRequests []ethGetLogsSubRequest, skipCacheRead string, pin string) (*common.JsonRpcResponse, bool, error) {
+	return executeGetLogsSubRequestsWithBulkhead(ctx, n, r, subRequests, skipCacheRead, pin, true)
+}
+
+func executeGetLogsSubRequestsWithBulkhead(ctx context.Context, n common.Network, r *common.NormalizedRequest, subRequests []ethGetLogsSubRequest, skipCacheRead string, pin string, useNetBulkhead bool) (*common.JsonRpcResponse, bool, error) {
 	logger := n.Logger().With().Str("method", "eth_getLogs").Interface("id", r.ID()).Logger()
 
 	wg := sync.WaitGroup{}
@@ -886,6 +895,10 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 		concurrency = cfg.Evm.GetLogsSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
+	var netSem chan struct{}
+	if useNetBulkhead {
+		netSem = getNetworkSplitSemaphore(n, "eth_getLogs", concurrency)
+	}
 
 	// Bound the MERGED response, not the pieces. Splitting exists to get past an
 	// upstream's per-request limits, so past this point nothing else bounds what one
@@ -904,15 +917,17 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 	defer cancelSubRequests()
 
 	for idx, sr := range subRequests {
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(subCtx, semaphore, netSem)
+		if slotErr != nil {
+			mu.Lock()
+			errs = append(errs, slotErr)
+			mu.Unlock()
+			break
+		}
 		wg.Add(1)
-		// Acquire semaphore token (blocks if at capacity)
-		semaphore <- struct{}{}
-		go func(req ethGetLogsSubRequest, i int) {
+		go func(req ethGetLogsSubRequest, i int, runCtx context.Context, release func()) {
 			defer wg.Done()
-			defer func() {
-				// Release semaphore token when done
-				<-semaphore
-			}()
+			defer release()
 
 			srq, err := BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
 			logger.Debug().
@@ -945,7 +960,7 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
 			sbnrq.CopyHttpContextFrom(r)
 
-			rs, re := n.Forward(subCtx, sbnrq)
+			rs, re := n.Forward(runCtx, sbnrq)
 			if re != nil {
 				mu.Lock()
 				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
@@ -1052,7 +1067,7 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			fromCacheSr[i] = rs.FromCache()
 			mu.Unlock()
 			rs.Release()
-		}(sr, idx)
+		}(sr, idx, slotCtx, releaseSlot)
 	}
 	wg.Wait()
 
