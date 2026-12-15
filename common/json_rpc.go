@@ -10,12 +10,12 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/bytedance/sonic"
 	"github.com/bytedance/sonic/ast"
@@ -58,10 +58,20 @@ type JsonRpcResponse struct {
 	resultMu     sync.RWMutex
 	cachedNode   *ast.Node
 
-	// canonicalHashWithIgnored caches hashes computed with ignored fields
-	// Key is the pointer to the first element of the ignoreFields slice (if non-empty)
-	// This works because consensus policy reuses the same slice for the same ignore patterns
+	// canonicalHashWithIgnored caches non-ignored canonical hashes by normalization mode.
 	canonicalHashWithIgnored sync.Map
+
+	// ignoredHashCache stores canonical hashes computed with non-empty ignoreFields
+	// using value-exact (normalizeQty, fields) entries so cache hits allocate zero
+	// heap memory without relying on slice backing-array pointer identity.
+	ignoredHashCache atomic.Pointer[[]ignoredHashCacheEntry]
+	ignoredHashMu    sync.Mutex
+}
+
+type ignoredHashCacheEntry struct {
+	normalizeQty bool
+	fields       []string
+	hash         string
 }
 
 func (r *JsonRpcResponse) SetResult(result []byte) {
@@ -136,6 +146,7 @@ func (r *JsonRpcResponse) Free() {
 		r.canonicalHashWithIgnored.Delete(key)
 		return true
 	})
+	r.ignoredHashCache.Store(nil)
 }
 
 func NewJsonRpcResponse(id interface{}, result interface{}, rpcError *ErrJsonRpcExceptionExternal) (*JsonRpcResponse, error) {
@@ -1042,16 +1053,13 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string,
 		return r.CanonicalHashForMethod(method, ctx...)
 	}
 
-	// Use the slice's underlying array pointer as cache key
-	// This is safe because consensus policy reuses the same slice for the same ignore patterns
-	var cacheKey unsafe.Pointer
-	if len(ignoreFields) > 0 {
-		cacheKey = unsafe.Pointer(&ignoreFields[0]) // #nosec G103
-	}
-
-	// Check cache first
-	if cached, ok := r.canonicalHashWithIgnored.Load(cacheKey); ok {
-		return cached.(string), nil
+	normalizeQty := IsQuantityResultMethod(method)
+	if entries := r.ignoredHashCache.Load(); entries != nil {
+		for _, entry := range *entries {
+			if entry.normalizeQty == normalizeQty && slices.Equal(entry.fields, ignoreFields) {
+				return entry.hash, nil
+			}
+		}
 	}
 
 	// Compute hash with ignored fields
@@ -1072,13 +1080,35 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string,
 	obj = removeFieldsByPaths(obj, ignoreFields)
 
 	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, IsQuantityResultMethod(method)); err != nil {
+	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
 		return "", err
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
 
-	// Store in cache
-	r.canonicalHashWithIgnored.Store(cacheKey, hash)
+	// Store a cloned copy of ignoreFields so caller slice reuse/mutation cannot poison cache hits.
+	r.ignoredHashMu.Lock()
+	var cur []ignoredHashCacheEntry
+	if p := r.ignoredHashCache.Load(); p != nil {
+		cur = *p
+	}
+	alreadyCached := false
+	for _, entry := range cur {
+		if entry.normalizeQty == normalizeQty && slices.Equal(entry.fields, ignoreFields) {
+			alreadyCached = true
+			break
+		}
+	}
+	if !alreadyCached {
+		next := make([]ignoredHashCacheEntry, len(cur)+1)
+		copy(next, cur)
+		next[len(cur)] = ignoredHashCacheEntry{
+			normalizeQty: normalizeQty,
+			fields:       slices.Clone(ignoreFields),
+			hash:         hash,
+		}
+		r.ignoredHashCache.Store(&next)
+	}
+	r.ignoredHashMu.Unlock()
 
 	return hash, nil
 }
@@ -1494,25 +1524,22 @@ func removeFieldsRecursive(obj interface{}, pathTree map[string]interface{}) int
 	switch v := obj.(type) {
 	case map[string]interface{}:
 		result := make(map[string]interface{})
+		wildcardSubtree, _ := pathTree["*"].(map[string]interface{})
 		for key, value := range v {
 			// Check if this key should be removed or has nested removals
 			if pathNode, exists := pathTree[key]; exists {
 				if pathNode == true {
 					// This field should be removed entirely
 					continue
-				} else if nestedTree, ok := pathNode.(map[string]interface{}); ok {
-					// Apply nested removals
-					result[key] = removeFieldsRecursive(value, nestedTree)
 				}
-			} else if wildcardTree, exists := pathTree["*"]; exists {
-				// Handle wildcard for arrays
-				if nestedTree, ok := wildcardTree.(map[string]interface{}); ok {
-					result[key] = removeFieldsRecursive(value, nestedTree)
+				if nestedTree, ok := pathNode.(map[string]interface{}); ok {
+					value = removeFieldsRecursive(value, nestedTree)
 				}
-			} else {
-				// Keep the field as-is
-				result[key] = value
 			}
+			if wildcardSubtree != nil {
+				value = removeFieldsRecursive(value, wildcardSubtree)
+			}
+			result[key] = value
 		}
 		return result
 

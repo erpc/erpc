@@ -264,3 +264,48 @@ func TestRemoveFieldsByPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalHashWithIgnoredFields_WildcardAlongsideKeyAndCacheSafety(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wildcard rule still applies to object keys that also carry specific nested paths", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"meta":{"receipt":{"meta":false},"logs":{"meta":"drop","keep":"0x1"}}}`
+		rCombined := &JsonRpcResponse{result: []byte(raw)}
+		hCombined, err := rCombined.CanonicalHashWithIgnoredFieldsForMethod("eth_call", []string{"meta.logs.meta", "*.receipt"})
+		require.NoError(t, err)
+
+		rExpected := &JsonRpcResponse{result: []byte(`{"meta":{"logs":{"keep":"0x1"}}}`)}
+		hExpected, err := rExpected.CanonicalHashForMethod("eth_call")
+		require.NoError(t, err)
+
+		assert.Equal(t, hExpected, hCombined)
+	})
+
+	t.Run("sub-slices sharing backing array and caller slice mutation do not poison cached hashes", func(t *testing.T) {
+		t.Parallel()
+		shared := &JsonRpcResponse{result: []byte(`{"a":"0x01","b":"0x02","c":"0x03"}`)}
+		backing := []string{"a", "b"}
+
+		hSub1, err := shared.CanonicalHashWithIgnoredFieldsForMethod("eth_call", backing[:1])
+		require.NoError(t, err)
+
+		hSub2, err := shared.CanonicalHashWithIgnoredFieldsForMethod("eth_call", backing[:2])
+		require.NoError(t, err)
+
+		fresh2 := &JsonRpcResponse{result: []byte(`{"a":"0x01","b":"0x02","c":"0x03"}`)}
+		hExpected2, err := fresh2.CanonicalHashWithIgnoredFieldsForMethod("eth_call", []string{"a", "b"})
+		require.NoError(t, err)
+		assert.NotEqual(t, hSub1, hSub2)
+		assert.Equal(t, hExpected2, hSub2)
+
+		// Mutating backing[0] in place after caching must not affect future lookups with different contents.
+		backing[0] = "c"
+		hMutated, err := shared.CanonicalHashWithIgnoredFieldsForMethod("eth_call", backing[:1])
+		require.NoError(t, err)
+		freshC := &JsonRpcResponse{result: []byte(`{"a":"0x01","b":"0x02","c":"0x03"}`)}
+		hExpectedC, err := freshC.CanonicalHashWithIgnoredFieldsForMethod("eth_call", []string{"c"})
+		require.NoError(t, err)
+		assert.Equal(t, hExpectedC, hMutated)
+	})
+}
