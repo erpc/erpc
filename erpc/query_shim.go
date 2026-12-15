@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
-	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
 	"go.opentelemetry.io/otel/attribute"
@@ -660,7 +659,7 @@ func (qe *EvmQueryExecutor) fetchBlock(ctx context.Context, pg *shimPageState, n
 	if isJSONNull(result) {
 		return nil, queryRangeUnavailable("block %#x is not available", n)
 	}
-	protoBlock, err := evm.ParseJsonRpcBlock(result, sonic.Unmarshal)
+	protoBlock, err := evm.ParseJsonRpcBlock(result, common.SonicCfg.Unmarshal)
 	if err != nil {
 		return nil, fmt.Errorf("decode block %#x: %w", n, err)
 	}
@@ -681,7 +680,7 @@ func (qe *EvmQueryExecutor) mergeReceipts(ctx context.Context, pg *shimPageState
 		return err
 	}
 	var raw []*evm.JsonRpcReceipt
-	if err := sonic.Unmarshal(result, &raw); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &raw); err != nil {
 		return fmt.Errorf("decode receipts of block %#x: %w", b.number, err)
 	}
 	byHash := make(map[string]*evm.Receipt, len(raw))
@@ -738,7 +737,7 @@ func (qe *EvmQueryExecutor) fetchLogs(ctx context.Context, pg *shimPageState, fr
 		return nil, err
 	}
 	var raw []*evm.JsonRpcLog
-	if err := sonic.Unmarshal(result, &raw); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &raw); err != nil {
 		return nil, fmt.Errorf("decode logs: %w", err)
 	}
 	out := make([]*evm.Log, len(raw))
@@ -764,7 +763,7 @@ func (qe *EvmQueryExecutor) blockTraces(ctx context.Context, pg *shimPageState, 
 		result, err := qe.forwardSubrequest(ctx, pg, "trace_block", []interface{}{hexQuantity(n)})
 		if err == nil {
 			var raw []map[string]interface{}
-			if err := sonic.Unmarshal(result, &raw); err != nil {
+			if err := common.SonicCfg.Unmarshal(result, &raw); err != nil {
 				return nil, fmt.Errorf("decode trace_block %#x: %w", n, err)
 			}
 			wantHash := evm.BytesToHex(h.Hash)
@@ -808,7 +807,7 @@ func (qe *EvmQueryExecutor) blockTraces(ctx context.Context, pg *shimPageState, 
 		return nil, err
 	}
 	var items []map[string]interface{}
-	if err := sonic.Unmarshal(result, &items); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &items); err != nil {
 		return nil, fmt.Errorf("decode debug_traceBlockByNumber %#x: %w", n, err)
 	}
 	if len(items) != len(txHashes) {

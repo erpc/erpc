@@ -15,6 +15,26 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// trackerShadowLogSem bounds concurrent off-path eth_getLogs shadow probes
+// when no ReceiptMeshHub semaphore is attached (e.g. local-only shadow).
+var trackerShadowLogSem = make(chan struct{}, 16)
+
+func (n *Network) tryAcquireLogShadowSlot() (release func(), ok bool) {
+	if n.receiptHub != nil {
+		if !n.receiptHub.TryAcquireShadowSlot() {
+			return nil, false
+		}
+		hub := n.receiptHub
+		return hub.ReleaseShadowSlot, true
+	}
+	select {
+	case trackerShadowLogSem <- struct{}{}:
+		return func() { <-trackerShadowLogSem }, true
+	default:
+		return nil, false
+	}
+}
+
 // AttachPeerMesh binds the optional peer mesh, config, and shared receipt hub
 // onto this network and its chain tracker.
 func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub) {
@@ -123,6 +143,13 @@ func (n *Network) tryTrackerHeldAnswer(
 		}
 	case "eth_gettransactionreceipt":
 		if txHash, ok := params[0].(string); ok && txHash != "" {
+			if n.isTrackerHeldAnswersObserveOnly() {
+				if t.HasHeldTxReceipt(txHash) {
+					telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, "shadow_local").Inc()
+					lg.Debug().Str("method", m).Str("source", "shadow_local").Msg("shadow hit in chain tracker memory (observeOnly)")
+				}
+				return nil, false
+			}
 			if raw, hit = t.HeldTxReceipt(txHash); hit {
 				source = "local"
 			}
@@ -131,37 +158,41 @@ func (n *Network) tryTrackerHeldAnswer(
 		if !hasContradictoryLogFilter(params) {
 			if f := logfilter.Parse(params); f != nil {
 				if n.isTrackerHeldAnswersObserveOnly() {
-					// Zero-latency read-only check first (local + bloom_empty).
-					raw, source, hit = t.HeldLogsReadOnly(ctx, f, false)
-					if !hit && allowPeer && n.receiptHub != nil && t.CanPeerPullLogs(f) && n.receiptHub.TryAcquireShadowSlot() {
-						// Run the bounded verified peer pull asynchronously so
-						// observeOnly never adds latency to live eth_getLogs
-						// misses or mutates ChainTracker receipt memory.
-						hub := n.receiptHub
-						tracker := t
-						filter := f
-						projId := n.projectId
-						netLbl := n.Label()
-						baseCtx := n.appCtx
-						if baseCtx == nil {
-							baseCtx = context.Background()
-						}
-						budget := hub.PullBudget()
-						if budget <= 0 {
-							budget = 5 * time.Millisecond
-						}
-						go func() {
-							defer hub.ReleaseShadowSlot()
-							pctx, cancel := context.WithTimeout(baseCtx, budget)
-							defer cancel()
-							if sraw, ssrc, shit := tracker.HeldLogsReadOnly(pctx, filter, true); shit && len(sraw) > 0 {
-								telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, projId, netLbl, m, "shadow_"+ssrc).Inc()
+					// Run ALL observeOnly eth_getLogs shadow measurement (bloom,
+					// local log scan, and verified peer pull) off the client
+					// request path under a bounded concurrency cap with zero
+					// response serialization, zero bloom-trust scheduling, and
+					// zero ChainTracker state mutation.
+					if t.CanPeerPullLogs(f) {
+						if release, ok := n.tryAcquireLogShadowSlot(); ok {
+							tracker := t
+							filter := f
+							projId := n.projectId
+							netLbl := n.Label()
+							canPeer := allowPeer
+							baseCtx := n.appCtx
+							if baseCtx == nil {
+								baseCtx = context.Background()
 							}
-						}()
+							budget := 5 * time.Millisecond
+							if n.receiptHub != nil {
+								if b := n.receiptHub.PullBudget(); b > 0 {
+									budget = b
+								}
+							}
+							go func() {
+								defer release()
+								pctx, cancel := context.WithTimeout(baseCtx, budget)
+								defer cancel()
+								if ssrc, shit := tracker.CheckHeldLogsShadow(pctx, filter, canPeer); shit {
+									telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, projId, netLbl, m, "shadow_"+ssrc).Inc()
+								}
+							}()
+						}
 					}
-				} else {
-					raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+					return nil, false
 				}
+				raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
 			}
 		}
 	}

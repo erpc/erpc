@@ -270,12 +270,12 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 
 | # | Trigger | Normalized error | JSON-RPC | U | N |
 |---|---|---|---|---|---|
-| 0 | Vendor hook returns non-nil | vendor-defined | vendor-defined | — | — |
+| 0 | Vendor hook returns non-nil (e.g. Alchemy HTTP 200 `-32011` `"request limit reached"` → `ErrEndpointServerSideException`, `−32603`, retryable; HTTP 429 falls through to rule 5) | vendor-defined | vendor-defined | — | — |
 | 1 | Block-range-too-large strings ("Try with this block range", "max block range", "range too large", "too many results", "try paginating", etc.) | `ErrEndpointRequestTooLarge` (`evm_block_range`) | −32012 | no | yes |
 | 2 | Address-count strings ("specify less number of address", "addresses or topics per search position", "filters"+"current limit is") | `ErrEndpointRequestTooLarge` (`evm_addresses`) | −32012 | no | yes |
 | 3 | "sender is over rate limit" (OP sequencer) | `ErrEndpointCapacityExceeded` | −32005 | no | **no** (all providers hit same sequencer) |
 | 4 | status 402, "reached the free tier", "Monthly capacity limit", "/billing" | `ErrEndpointBillingIssue` | −32005 | no | yes |
-| 5 | status 429, "Too many requests", "rate limit", "has exceeded", "limit exceeded", etc. | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
+| 5 | status 429, "Too many requests", "rate limit", "has exceeded", "limit exceeded", "queue size exceeded", etc. | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | 6 | Block-tag unsupported ("pending block is not available", "safe block not found", "finalized is not a supported", etc.) | `ErrEndpointClientSideException` | −32600 | yes | yes (deliberately retryable) |
 | 7 | Missing-data patterns ("missing trie node", "unknown block", "header not found", "transaction not found", "no historical rpc", etc.) | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 7b | "gas exhausted during precompiled contract execution" (HyperEVM node without HyperCore state for the requested block), any method except `eth_sendRawTransaction` — **must precede rule 14** | `ErrEndpointMissingData` | −32014 | yes | yes |

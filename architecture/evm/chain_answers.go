@@ -146,33 +146,50 @@ func (t *ChainTracker) HeldBlockReceipts(_ context.Context, ref string, requireC
 	return nil, "", false
 }
 
-// HeldTxReceipt answers eth_getTransactionReceipt from held full block receipts
-// in memory. A miss always returns (nil, false) — it never synthesizes null.
-func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
+func (t *ChainTracker) heldTxReceiptRecord(txHash string) (*heldReceipts, string, bool) {
 	if t == nil || txHash == "" {
-		return nil, false
+		return nil, "", false
 	}
 	norm := strings.ToLower(strings.TrimSpace(txHash))
 	v, ok := t.txIndex.Load(norm)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	blockKey, ok := v.(string)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	rv, ok := t.receipts.Load(blockKey)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	r := rv.(*heldReceipts)
-	if r == nil || r.fromLogs || r.number < 0 {
-		return nil, false
+	if r == nil || r.fromLogs || len(r.raw) == 0 || r.number < 0 {
+		return nil, "", false
 	}
-	// Never serve a transaction receipt from an orphaned/reorged-out block:
+	// Never serve or count a transaction receipt from an orphaned/reorged-out block:
 	// require the receipt's block to still be pinned on the canonical view.
 	pin, pinned := t.View().PinAt(uint64(r.number))
 	if !pinned || pin.Hash != r.hash {
+		return nil, "", false
+	}
+	return r, norm, true
+}
+
+// HasHeldTxReceipt reports whether txHash is indexed in a canonically pinned
+// full heldReceipts block without decoding the block's receipts or initializing
+// the lazy per-tx map. Used by observeOnly shadow mode for O(1) zero-decode
+// coverage measurement.
+func (t *ChainTracker) HasHeldTxReceipt(txHash string) bool {
+	_, _, ok := t.heldTxReceiptRecord(txHash)
+	return ok
+}
+
+// HeldTxReceipt answers eth_getTransactionReceipt from held full block receipts
+// in memory. A miss always returns (nil, false) — it never synthesizes null.
+func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
+	r, norm, ok := t.heldTxReceiptRecord(txHash)
+	if !ok {
 		return nil, false
 	}
 	return r.txReceipt(norm)
@@ -184,14 +201,17 @@ func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
 // held locally in memory, or pulled & verified from a peer within the bounded
 // 5ms budget; partial coverage always returns (nil, "", false) to fall through.
 func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, allowPeer bool) (json.RawMessage, string, bool) {
-	return t.heldLogs(ctx, f, allowPeer, true)
+	return t.heldLogs(ctx, f, allowPeer, false)
 }
 
-// HeldLogsReadOnly answers eth_getLogs identically to HeldLogs except peer
-// pulls never cache into t.receipts. Used by observeOnly shadow probes so
-// shadow measurement never mutates live ChainTracker memory.
-func (t *ChainTracker) HeldLogsReadOnly(ctx context.Context, f *logfilter.LogsFilter, allowPeer bool) (json.RawMessage, string, bool) {
-	return t.heldLogs(ctx, f, allowPeer, false)
+// CheckHeldLogsShadow evaluates whether eth_getLogs filter f would be answered
+// from held ChainTracker state or a verified peer pull in observeOnly shadow
+// mode. It is strictly non-mutating, trust-neutral (never schedules bloom trust
+// receipt fetches), and zero-serialization (counts encoded response bytes to
+// enforce GetLogsMaxResponseBytes without allocating a response buffer).
+func (t *ChainTracker) CheckHeldLogsShadow(ctx context.Context, f *logfilter.LogsFilter, allowPeer bool) (string, bool) {
+	_, source, ok := t.heldLogs(ctx, f, allowPeer, true)
+	return source, ok
 }
 
 // CanPeerPullLogs reports quickly (pure in-memory, zero I/O) whether f targets
@@ -225,11 +245,18 @@ func (t *ChainTracker) CanPeerPullLogs(f *logfilter.LogsFilter) bool {
 	return true
 }
 
-func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, allowPeer, cachePeer bool) (json.RawMessage, string, bool) {
+func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, allowPeer, shadow bool) (json.RawMessage, string, bool) {
 	if t == nil || f == nil || t.fetch == nil || t.fetch.bloom == nil {
 		return nil, "", false
 	}
 	gate := t.fetch.bloom
+	provesNoLogs := func(h *chainHeader) bool {
+		if shadow {
+			no, _ := gate.provesNoLogs(h, f.MayMatch)
+			return no
+		}
+		return t.provesNoLogs(h, f.MayMatch)
+	}
 	var maxResponseBytes int64
 	if t.network != nil {
 		if cfg := t.network.Config(); cfg != nil && cfg.Evm != nil {
@@ -245,7 +272,10 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(hash)
 		if h != nil {
-			if t.provesNoLogs(h, f.MayMatch) {
+			if provesNoLogs(h) {
+				if shadow {
+					return nil, "bloom_empty", true
+				}
 				return json.RawMessage("[]"), "bloom_empty", true
 			}
 		}
@@ -253,6 +283,9 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			items := r.matchNoMemo(f)
 			if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
 				return nil, "", false
+			}
+			if shadow {
+				return nil, "local", true
 			}
 			return encodeRawArray(items), "local", true
 		}
@@ -262,12 +295,15 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 				r, _, hit := hub.PullReceipts(pctx, t.projectId(), t.network.Id(), hash, h, gate, true)
 				cancel()
 				if hit && r != nil {
-					if cachePeer {
+					if !shadow {
 						t.storePeerReceipts(r)
 					}
 					items := r.matchNoMemo(f)
 					if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
 						return nil, "", false
+					}
+					if shadow {
+						return nil, "peer", true
 					}
 					return encodeRawArray(items), "peer", true
 				}
@@ -287,6 +323,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 
 	v := t.View()
 	var matched []json.RawMessage
+	var matchedCount int
 	var matchedBytes int64 = 2 // '[' and ']'
 	usedLocal := false
 	usedPeer := false
@@ -296,14 +333,17 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 	appendMatched := func(items []json.RawMessage) bool {
 		for _, it := range items {
 			add := int64(len(it))
-			if len(matched) > 0 {
+			if matchedCount > 0 {
 				add++ // comma
 			}
 			if maxResponseBytes > 0 && matchedBytes+add > maxResponseBytes {
 				return false
 			}
 			matchedBytes += add
-			matched = append(matched, it)
+			matchedCount++
+			if !shadow {
+				matched = append(matched, it)
+			}
 		}
 		return true
 	}
@@ -324,7 +364,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(c.Hash)
 		if h != nil {
-			if t.provesNoLogs(h, f.MayMatch) {
+			if provesNoLogs(h) {
 				usedBloomEmpty = true
 				continue
 			}
@@ -346,7 +386,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			peerPulls++
 			r, _, hit := hub.PullReceipts(peerCtx, t.projectId(), t.network.Id(), c.Hash, h, gate, true)
 			if hit && r != nil {
-				if cachePeer {
+				if !shadow {
 					t.storePeerReceipts(r)
 				}
 				if !appendMatched(r.matchNoMemo(f)) {
@@ -366,6 +406,9 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		source = "peer"
 	case !usedLocal && usedBloomEmpty:
 		source = "bloom_empty"
+	}
+	if shadow {
+		return nil, source, true
 	}
 	return encodeRawArray(matched), source, true
 }
