@@ -573,9 +573,17 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	span.SetAttributes(attribute.Int("split.pieces", len(subRequests)))
 	// The parent range already checked cache before upstream selection (and
 	// networkPreForward_eth_getLogs already served any prefix below the cache
-	// head). Skip redundant cache reads on upstream-pinned split pieces so large
-	// splits do not multiply cache misses by the number of pieces.
-	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, "true", up.Id())
+	// head). Skip redundant cache reads against read-only / head-reporting
+	// range-store connectors on upstream-pinned split pieces while keeping
+	// exact-key writable caches (memory/redis) eligible for cached sub-ranges.
+	skipCache := ""
+	if dirs := nrq.Directives(); dirs != nil {
+		skipCache = dirs.SkipCacheRead
+	}
+	if cache, ok := nrq.CacheDal().(*EvmJsonRpcCache); ok && cache != nil {
+		skipCache = cache.LogsSplitSkipCacheRead(ctx, nrq)
+	}
+	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, up.Id())
 	if err != nil {
 		return true, nil, err
 	}

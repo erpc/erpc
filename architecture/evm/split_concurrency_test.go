@@ -9,44 +9,102 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/data"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+type namedTestConnector struct {
+	data.Connector
+	id string
+}
+
+func (c *namedTestConnector) Id() string             { return c.id }
+func (c *namedTestConnector) Unwrap() data.Connector { return c.Connector }
+
 func TestUpstreamPreForward_EthGetLogs_SkipsCacheReadOnSplitPieces(t *testing.T) {
 	ctx := context.Background()
-	var mu sync.Mutex
-	var skips []string
-	var pins []string
+	nop := zerolog.Nop()
 
-	n := &queryTestNetwork{
-		cfg: &common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}},
-		forwardFn: func(_ context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
-			mu.Lock()
-			skips = append(skips, r.Directives().SkipCacheRead)
-			pins = append(pins, r.Directives().UseUpstream)
-			mu.Unlock()
-			return covLogsResult(`[]`), nil
-		},
+	newCache := func(t *testing.T, conns ...data.Connector) *EvmJsonRpcCache {
+		t.Helper()
+		policies := make([]*data.CachePolicy, 0, len(conns))
+		for _, conn := range conns {
+			p, err := data.NewCachePolicy(&common.CachePolicyConfig{
+				Network:   "*",
+				Method:    "eth_getLogs",
+				Connector: conn.Id(),
+				Finality:  common.DataFinalityStateFinalized,
+			}, conn)
+			require.NoError(t, err)
+			policies = append(policies, p)
+		}
+		return &EvmJsonRpcCache{
+			policies: policies,
+			logger:   &nop,
+		}
 	}
+
+	wrapFailsafe := func(t *testing.T, id string, conn data.Connector) data.Connector {
+		t.Helper()
+		fc, err := data.NewFailsafeConnector(ctx, &nop, &namedTestConnector{Connector: conn, id: id}, nil, nil)
+		require.NoError(t, err)
+		return fc
+	}
+
 	u := common.NewFakeUpstream("rpc-small")
 	u.Config().Evm = &common.EvmUpstreamConfig{GetLogsAutoSplittingRangeThreshold: 2}
 
-	// Parent request has default (empty) SkipCacheRead; upstream-pinned split
-	// pieces must skip redundant cache reads because the parent already checked
-	// cache before upstream selection.
-	rq := createTestRequest(map[string]interface{}{"fromBlock": "0x1", "toBlock": "0x6"})
-	rq.SetDirectives(&common.RequestDirectives{})
-	require.Empty(t, rq.Directives().SkipCacheRead)
+	run := func(t *testing.T, cache *EvmJsonRpcCache, parentSkip string) ([]string, []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var skips []string
+		var pins []string
 
-	handled, resp, err := upstreamPreForward_eth_getLogs(ctx, n, u, rq)
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.NotNil(t, resp)
+		n := &queryTestNetwork{
+			cfg: &common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}},
+			forwardFn: func(_ context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				mu.Lock()
+				skips = append(skips, r.Directives().SkipCacheRead)
+				pins = append(pins, r.Directives().UseUpstream)
+				mu.Unlock()
+				return covLogsResult(`[]`), nil
+			},
+		}
 
-	assert.Equal(t, []string{"true", "true", "true"}, skips)
-	assert.Equal(t, []string{"rpc-small", "rpc-small", "rpc-small"}, pins)
-	assert.Empty(t, rq.Directives().SkipCacheRead, "parent directives must remain unmodified")
+		rq := createTestRequest(map[string]interface{}{"fromBlock": "0x1", "toBlock": "0x6"})
+		rq.SetNetwork(n)
+		rq.SetCacheDal(cache)
+		rq.SetDirectives(&common.RequestDirectives{SkipCacheRead: parentSkip})
+
+		handled, resp, err := upstreamPreForward_eth_getLogs(ctx, n, u, rq)
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.NotNil(t, resp)
+		assert.Equal(t, parentSkip, rq.Directives().SkipCacheRead, "parent directives must remain unmodified")
+		return skips, pins
+	}
+
+	t.Run("range-store only skips cache completely on split pieces", func(t *testing.T) {
+		rangeConn := wrapFailsafe(t, "range-store", newHeadReportingConnector("range-store", 100, true))
+		skips, pins := run(t, newCache(t, rangeConn), "")
+		assert.Equal(t, []string{"true", "true", "true"}, skips)
+		assert.Equal(t, []string{"rpc-small", "rpc-small", "rpc-small"}, pins)
+	})
+
+	t.Run("writable exact-key cache stays readable for cached sub-ranges", func(t *testing.T) {
+		kvConn := wrapFailsafe(t, "memory-kv", plainConnector("memory-kv"))
+		skips, _ := run(t, newCache(t, kvConn), "")
+		assert.Equal(t, []string{"", "", ""}, skips)
+	})
+
+	t.Run("hybrid cache skips range-store connectors and keeps exact-key cache readable", func(t *testing.T) {
+		rangeConn := wrapFailsafe(t, "range-store", newHeadReportingConnector("range-store", 100, true))
+		kvConn := wrapFailsafe(t, "memory-kv", plainConnector("memory-kv"))
+		skips, _ := run(t, newCache(t, rangeConn, kvConn), "conn-a")
+		assert.Equal(t, []string{"conn-a|range-store", "conn-a|range-store", "conn-a|range-store"}, skips)
+	})
 }
 
 func TestExecuteGetLogsSubRequests_NetworkBulkheadCapsConcurrentRequests(t *testing.T) {
