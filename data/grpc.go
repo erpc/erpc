@@ -561,7 +561,7 @@ func fetchGrpcServers(ctx context.Context, logger *zerolog.Logger, endpoint stri
 		return nil, err
 	}
 	var arr []string
-	if err := sonic.Unmarshal(body, &arr); err == nil && len(arr) > 0 {
+	if err := common.SonicCfg.Unmarshal(body, &arr); err == nil && len(arr) > 0 {
 		return arr, nil
 	}
 	// Fallback to newline separated

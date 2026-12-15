@@ -151,6 +151,13 @@ func (n *Network) tryTrackerHeldAnswer(
 		}
 	case "eth_gettransactionreceipt":
 		if txHash, ok := params[0].(string); ok && txHash != "" {
+			if n.isTrackerHeldAnswersObserveOnly() {
+				if t.HasHeldTxReceipt(txHash) {
+					telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, "shadow_local").Inc()
+					lg.Debug().Str("method", m).Str("source", "shadow_local").Msg("shadow hit in chain tracker memory (observeOnly)")
+				}
+				return nil, false
+			}
 			if raw, hit = t.HeldTxReceipt(txHash); hit {
 				source = "local"
 			}

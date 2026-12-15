@@ -2206,6 +2206,72 @@ func TestNetworkForward_PermanentErrorGated_RetryableRetried(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ThreadPoolQueueExceeded_CountsAsRateLimitAndFailsOver", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_call")
+			}).
+			Persist().
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"error": map[string]interface{}{
+					"code":    -32000,
+					"message": "failure to submit eth_call to thread pool: queue size exceeded",
+				},
+			})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_call")
+			}).
+			Times(1).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  "0x0001",
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetworkForMissingDataRetry(t, ctx, nil,
+			&common.RetryPolicyConfig{
+				MaxAttempts: 2,
+				Delay:       common.Duration(10 * time.Millisecond),
+			},
+		)
+
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.Id())
+		require.Len(t, ups, 2)
+		var rpc1 common.Upstream
+		for _, u := range ups {
+			if u.Id() == "rpc1" {
+				rpc1 = u
+			}
+		}
+		require.NotNil(t, rpc1)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x0001"`, jrr.GetResultString())
+
+		m1 := network.metricsTracker.GetUpstreamMethodMetrics(rpc1, "eth_call", common.DataFinalityStateAll)
+		assert.Equal(t, int64(1), m1.RemoteRateLimitedTotal.Load(), "thread-pool queue overflow must count as remote rate limit")
+		assert.Equal(t, int64(0), m1.ErrorsTotal.Load(), "thread-pool queue overflow must not count as server error")
+	})
 }
 
 // Test: Single upstream errors are consistently wrapped in ErrUpstreamsExhausted.

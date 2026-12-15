@@ -125,6 +125,8 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			}
 		}
 
+		ml := strings.ToLower(msg)
+
 		if epoch, ok := nullRoundEpoch(code, err); ok {
 			md := common.NewErrEndpointMissingData(
 				common.NewErrJsonRpcExceptionInternal(int(code), code, err.Message, &ErrNullRound{Epoch: epoch}, details),
@@ -301,7 +303,11 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "upgrade your tier") ||
 			strings.Contains(msg, "rate limit") ||
 			strings.Contains(msg, "too many requests") ||
-			strings.Contains(msg, "limit exceeded") {
+			strings.Contains(msg, "limit exceeded") ||
+			// Node/proxy worker-pool saturation (e.g. "failure to submit eth_call
+			// to thread pool: queue size exceeded"): capacity limit, not a server
+			// bug, so throttle-rate tracking and failover apply.
+			strings.Contains(ml, "queue size exceeded") {
 			return common.NewErrEndpointCapacityExceeded(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -561,7 +567,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// idempotent success but a node-local refusal (see the mempool branch below)
 		//----------------------------------------------------------------
 
-		ml := strings.ToLower(msg)
 		if strings.Contains(ml, "already known") ||
 			strings.Contains(ml, "known transaction") ||
 			strings.Contains(ml, "already imported") ||
