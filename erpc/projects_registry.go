@@ -130,6 +130,9 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 			ttl = cfg.Pipelines.ChainTracker.ReceiptsTtl.Duration()
 		}
 		r.receiptHub = evm.NewReceiptMeshHub(m, scope, ttl)
+		if cfg != nil && cfg.Pipelines != nil && cfg.Pipelines.ChainTracker.IsObserveOnly() {
+			r.receiptHub.SetObserveOnly(true)
+		}
 	}
 	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled()) {
 		r.demandHub = NewDemandMeshHub(r.appCtx, m)

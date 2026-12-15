@@ -184,6 +184,48 @@ func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
 // held locally in memory, or pulled & verified from a peer within the bounded
 // 5ms budget; partial coverage always returns (nil, "", false) to fall through.
 func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, allowPeer bool) (json.RawMessage, string, bool) {
+	return t.heldLogs(ctx, f, allowPeer, true)
+}
+
+// HeldLogsReadOnly answers eth_getLogs identically to HeldLogs except peer
+// pulls never cache into t.receipts. Used by observeOnly shadow probes so
+// shadow measurement never mutates live ChainTracker memory.
+func (t *ChainTracker) HeldLogsReadOnly(ctx context.Context, f *logfilter.LogsFilter, allowPeer bool) (json.RawMessage, string, bool) {
+	return t.heldLogs(ctx, f, allowPeer, false)
+}
+
+// CanPeerPullLogs reports quickly (pure in-memory, zero I/O) whether f targets
+// a held blockHash or a concrete pinned range inside the tracker window so
+// async shadow probes skip historical queries without spawning goroutines.
+func (t *ChainTracker) CanPeerPullLogs(f *logfilter.LogsFilter) bool {
+	if t == nil || f == nil || t.fetch == nil || t.fetch.bloom == nil {
+		return false
+	}
+	if f.BlockHash != "" {
+		var hash [32]byte
+		if !decodeHex32(f.BlockHash, &hash) {
+			return false
+		}
+		return t.heldHeader(hash) != nil
+	}
+	if f.FromBlock < 0 || f.ToBlock < f.FromBlock {
+		return false
+	}
+	span := f.ToBlock - f.FromBlock + 1
+	if span > int64(t.window) {
+		return false
+	}
+	v := t.View()
+	if _, pinned := v.PinAt(uint64(f.FromBlock)); !pinned {
+		return false
+	}
+	if _, pinned := v.PinAt(uint64(f.ToBlock)); !pinned {
+		return false
+	}
+	return true
+}
+
+func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, allowPeer, cachePeer bool) (json.RawMessage, string, bool) {
 	if t == nil || f == nil || t.fetch == nil || t.fetch.bloom == nil {
 		return nil, "", false
 	}
@@ -220,7 +262,9 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 				r, _, hit := hub.PullReceipts(pctx, t.projectId(), t.network.Id(), hash, h, gate, true)
 				cancel()
 				if hit && r != nil {
-					t.storePeerReceipts(r)
+					if cachePeer {
+						t.storePeerReceipts(r)
+					}
 					items := r.matchNoMemo(f)
 					if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
 						return nil, "", false
@@ -302,7 +346,9 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			peerPulls++
 			r, _, hit := hub.PullReceipts(peerCtx, t.projectId(), t.network.Id(), c.Hash, h, gate, true)
 			if hit && r != nil {
-				t.storePeerReceipts(r)
+				if cachePeer {
+					t.storePeerReceipts(r)
+				}
 				if !appendMatched(r.matchNoMemo(f)) {
 					return nil, "", false
 				}

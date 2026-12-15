@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/erpc/erpc/architecture/evm/logfilter"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
@@ -395,6 +396,47 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
 	))
 	require.Equal(t, beforeShadow+1, afterShadow, "observeOnly must increment shadow_* counter")
+
+	// 5. ObserveOnly async shadow_peer probe: block 102 is held ONLY on Pod A.
+	// Pod B forwards eth_getLogs straight to upstream, does NOT cache peer
+	// receipts into Pod B's ChainTracker, and asynchronously records shadow_peer.
+	hdr102, h102, receipts102 := buildTestVerifiedEvmBlock(t, 102, gethcommon.HexToHash(h101), tx1, addr1, topic0, true)
+	nwA.chainTracker.Observe("rpc1", hdr102, true)
+	nwA.chainTracker.Sync(ctx)
+	nwB.chainTracker.Observe("rpc1", hdr102, true)
+	nwB.chainTracker.Sync(ctx)
+	trA.RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+		if strings.HasSuffix(key, "/"+h102) {
+			return receipts102, true, nil
+		}
+		if strings.HasSuffix(key, "/"+h100) {
+			return receipts100, true, nil
+		}
+		return nil, false, nil
+	}, nil)
+
+	beforeShadowPeer := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_peer",
+	))
+	beforeShadowPeerCalls := upstreamLogCalls.Load()
+	reqShadowPeer := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s","topics":["%s"]}]}`, h102, strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()))))
+	respShadowPeer, err := nwB.Forward(cancelB, reqShadowPeer)
+	require.NoError(t, err)
+	require.NotNil(t, respShadowPeer)
+	_, shadowPeerLbl := respShadowPeer.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, shadowPeerLbl, "observeOnly shadow_peer must never serve from <tracker>")
+	require.Greater(t, upstreamLogCalls.Load(), beforeShadowPeerCalls, "observeOnly shadow_peer must forward to upstream")
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_peer",
+		)) == beforeShadowPeer+1
+	}, 2*time.Second, 10*time.Millisecond, "observeOnly must record async shadow_peer telemetry")
+
+	// Verify shadow_peer did NOT mutate Pod B's local ChainTracker receipt memory.
+	f102 := logfilter.Parse([]any{map[string]any{"blockHash": h102, "address": strings.ToLower(addr1.Hex())}})
+	require.NotNil(t, f102)
+	_, _, localHitAfterShadow := nwB.chainTracker.HeldLogsReadOnly(cancelB, f102, false)
+	require.False(t, localHitAfterShadow, "observeOnly async shadow_peer probe must not mutate local ChainTracker memory")
 }
 
 func TestNetworkForward_TrackerHeldAnswersFallThroughOnSingleUpstreamSelector(t *testing.T) {

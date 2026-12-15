@@ -985,40 +985,71 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 			if stagger < 50*time.Millisecond {
 				stagger = 50 * time.Millisecond
 			}
-			t.fetch.bg.Go(func() {
-				tryPull := func() (*heldReceipts, bool) {
-					pctx, pcancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
-					r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
-					pcancel()
-					return r, hit && r != nil
-				}
-				r, hit := tryPull()
-				if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
-					wctx, wcancel := context.WithTimeout(ctx, stagger)
-					_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
-					wcancel()
-					if woke && ctx.Err() == nil {
-						r, hit = tryPull()
-					}
-				}
-				if hit {
-					t.mb.put(trackerMsg{kind: msgCall, fn: func() {
-						if t.jobs[hdr.hash] == j && j.attempt == attempt {
-							t.noteReceiptsFetch(true)
-							t.holdReceipts(r, "")
-							t.endJob(j, r)
+			if hub.IsObserveOnly() {
+				// Observe-only shadow mode: never stagger or suppress live
+				// upstream fetches; measure peer job deduplication asynchronously
+				// for non-owners without mutating ChainTracker state.
+				if !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && hub.TryAcquireShadowSlot() {
+					t.fetch.bg.Go(func() {
+						defer hub.ReleaseShadowSlot()
+						tryPull := func() bool {
+							pctx, pcancel := context.WithTimeout(t.ctx, hub.PullBudget())
+							r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+							pcancel()
+							return hit && r != nil
 						}
-					}})
-					return
+						hit := tryPull()
+						if !hit && t.ctx.Err() == nil {
+							wctx, wcancel := context.WithTimeout(t.ctx, stagger)
+							_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+							wcancel()
+							if woke && t.ctx.Err() == nil {
+								hit = tryPull()
+							}
+						}
+						if hit {
+							telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_hit").Inc()
+						} else {
+							telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_miss").Inc()
+						}
+					})
 				}
-				if ctx.Err() != nil {
-					return
-				}
-				w := t.fetch.submit(nil, spec)
-				res := w.wait(ctx)
-				t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.jobResult(j, attempt, spec, res) }})
-			})
-			return
+			} else {
+				t.fetch.bg.Go(func() {
+					tryPull := func() (*heldReceipts, bool) {
+						pctx, pcancel := context.WithTimeout(ctx, hub.PullBudget())
+						r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+						pcancel()
+						return r, hit && r != nil
+					}
+					r, hit := tryPull()
+					if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
+						wctx, wcancel := context.WithTimeout(ctx, stagger)
+						_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+						wcancel()
+						if woke && ctx.Err() == nil {
+							r, hit = tryPull()
+						}
+					}
+					if hit {
+						t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+							if t.jobs[hdr.hash] == j && j.attempt == attempt {
+								t.noteReceiptsFetch(true)
+								t.holdReceipts(r, "")
+								t.endJob(j, r)
+							}
+						}})
+						return
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					w := t.fetch.submit(nil, spec)
+					res := w.wait(ctx)
+					t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.jobResult(j, attempt, spec, res) }})
+				})
+				return
+			}
 		}
 	}
 	w := t.fetch.submit(nil, spec)

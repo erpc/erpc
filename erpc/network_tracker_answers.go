@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/architecture/evm/logfilter"
@@ -137,7 +138,38 @@ func (n *Network) tryTrackerHeldAnswer(
 	case "eth_getlogs":
 		if !hasContradictoryLogFilter(params) {
 			if f := logfilter.Parse(params); f != nil {
-				raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+				if n.isTrackerHeldAnswersObserveOnly() {
+					// Zero-latency read-only check first (local + bloom_empty).
+					raw, source, hit = t.HeldLogsReadOnly(ctx, f, false)
+					if !hit && allowPeer && n.receiptHub != nil && t.CanPeerPullLogs(f) && n.receiptHub.TryAcquireShadowSlot() {
+						// Run the bounded verified peer pull asynchronously so
+						// observeOnly never adds latency to live eth_getLogs
+						// misses or mutates ChainTracker receipt memory.
+						hub := n.receiptHub
+						tracker := t
+						filter := f
+						projId := n.projectId
+						netLbl := n.Label()
+						baseCtx := n.appCtx
+						if baseCtx == nil {
+							baseCtx = context.Background()
+						}
+						budget := hub.PullBudget()
+						if budget <= 0 {
+							budget = 5 * time.Millisecond
+						}
+						go func() {
+							defer hub.ReleaseShadowSlot()
+							pctx, cancel := context.WithTimeout(baseCtx, budget)
+							defer cancel()
+							if sraw, ssrc, shit := tracker.HeldLogsReadOnly(pctx, filter, true); shit && len(sraw) > 0 {
+								telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, projId, netLbl, m, "shadow_"+ssrc).Inc()
+							}
+						}()
+					}
+				} else {
+					raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+				}
 			}
 		}
 	}
