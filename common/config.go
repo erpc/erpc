@@ -853,15 +853,18 @@ type FailoverConfig struct {
 	// OnDefaultsExhausted tries upstreams not tagged `tier:fallback` first and
 	// advances to the fallback tier within the same request only once every
 	// other upstream failed with an error retryable toward the network.
+	// Defaults to true when omitted (no-op if no upstream is tagged
+	// `tier:fallback`); set to false to disable per-request fallback escape.
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
 }
 
-// Enabled reports whether any failover behaviour is configured.
+// Enabled reports whether per-request fallback-tier escape is active.
+// Defaults to true when unset; explicit false disables it.
 func (f *FailoverConfig) Enabled() bool {
-	if f == nil {
-		return false
+	if f == nil || f.OnDefaultsExhausted == nil {
+		return true
 	}
-	return f.OnDefaultsExhausted != nil && *f.OnDefaultsExhausted
+	return *f.OnDefaultsExhausted
 }
 
 // UnmarshalYAML provides backward compatibility for old single failsafe object format

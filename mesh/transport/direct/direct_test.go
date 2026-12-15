@@ -805,3 +805,106 @@ func TestDirectTransport_TightCallerDeadlineDoesNotTripSharedBreaker(t *testing.
 	}
 	require.Equal(t, 1, nodes[0].Breaker().OpenCount(time.Now()), "genuine peer timeout exceeding RequestTimeout must still trip circuit breaker")
 }
+
+func TestDirectTransport_TightCallerDeadlineDoesNotReprobePeer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+
+	var mu sync.Mutex
+	peerEvents := map[string]int{}
+	opCounts := map[string]int{}
+
+	nA, err := New(Options{
+		Self:                    discovery.Peer{ID: "reprobe-a", Region: "us-east-1"},
+		Listen:                  "127.0.0.1:0",
+		Discoverer:              discA,
+		RequestTimeout:          60 * time.Millisecond,
+		CircuitBreakerThreshold: 2,
+		CircuitBreakerCooldown:  5 * time.Second,
+		OnTransportOp: func(op, outcome string, _ time.Duration) {
+			mu.Lock()
+			opCounts[op+":"+outcome]++
+			mu.Unlock()
+		},
+		OnPeerEvent: func(event string) {
+			mu.Lock()
+			peerEvents[event]++
+			mu.Unlock()
+		},
+	})
+	require.NoError(t, err)
+	nB, err := New(Options{
+		Self:           discovery.Peer{ID: "reprobe-b", Region: "us-east-1"},
+		Listen:         "127.0.0.1:0",
+		Discoverer:     discB,
+		RequestTimeout: 60 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, nA.Start(ctx))
+	require.NoError(t, nB.Start(ctx))
+	defer nA.Close()
+	defer nB.Close()
+
+	peers := []discovery.Peer{nA.Self(), nB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(nA.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	var handlerDelay atomic.Int64
+	handlerDelay.Store(int64(25 * time.Millisecond))
+	nB.RegisterStore("chain/receipts", func(sctx context.Context, _ string) ([]byte, bool, error) {
+		select {
+		case <-time.After(time.Duration(handlerDelay.Load())):
+			return []byte("receipt-blob"), true, nil
+		case <-sctx.Done():
+			return nil, false, sctx.Err()
+		}
+	}, nil)
+
+	mu.Lock()
+	handshakesBefore := opCounts["handshake:ok"]
+	reprobesBefore := peerEvents["reprobed"]
+	mu.Unlock()
+
+	// Tight caller context deadlines (5ms < 60ms RequestTimeout) and tight GetOptions.Timeout
+	// must NOT emit reprobed events or extra /mesh/v1/info handshakes.
+	for i := 0; i < 4; i++ {
+		tightCtx, tcancel := context.WithTimeout(ctx, 5*time.Millisecond)
+		_, _, found, gerr := nA.Get(tightCtx, transport.ScopeRegion, "chain/receipts", "k1", nil)
+		tcancel()
+		require.NoError(t, gerr)
+		require.False(t, found)
+
+		_, _, found, gerr = nA.Get(ctx, transport.ScopeRegion, "chain/receipts", "k1", &transport.GetOptions{
+			Timeout: 5 * time.Millisecond,
+		})
+		require.NoError(t, gerr)
+		require.False(t, found)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, reprobesBefore, peerEvents["reprobed"], "caller-bounded store_get timeouts must not trigger peer reprobe")
+	require.Equal(t, handshakesBefore, opCounts["handshake:ok"], "caller-bounded store_get timeouts must not trigger extra peer handshakes")
+	require.Equal(t, 0, peerEvents["breaker_open"])
+	mu.Unlock()
+
+	// Genuine peer timeout exceeding RequestTimeout (120ms > 60ms) with an uncanceled caller
+	// context MUST still reprobe and open the breaker.
+	handlerDelay.Store(int64(120 * time.Millisecond))
+	for i := 0; i < 2; i++ {
+		_, _, found, gerr := nA.Get(ctx, transport.ScopeRegion, "chain/receipts", "k1", nil)
+		require.NoError(t, gerr)
+		require.False(t, found)
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return peerEvents["reprobed"] > reprobesBefore && peerEvents["breaker_open"] >= 1
+	}, time.Second, 10*time.Millisecond, "genuine peer timeout must still trigger reprobe and circuit breaker")
+}

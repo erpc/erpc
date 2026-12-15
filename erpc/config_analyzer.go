@@ -258,12 +258,17 @@ func GenerateValidationReport(ctx context.Context, cfg *common.Config) *Validati
 			}
 		}
 
-		// Warnings: failover enabled but no fallback-tier upstream to escalate to.
-		failoverEnabled := p.NetworkDefaults != nil && p.NetworkDefaults.Failover.Enabled()
+		// Warnings: failover explicitly enabled but no fallback-tier upstream to escalate to.
+		failoverExplicitlyEnabled := p.NetworkDefaults != nil &&
+			p.NetworkDefaults.Failover != nil &&
+			p.NetworkDefaults.Failover.OnDefaultsExhausted != nil &&
+			*p.NetworkDefaults.Failover.OnDefaultsExhausted
 		for _, nw := range p.Networks {
-			failoverEnabled = failoverEnabled || nw.Failover.Enabled()
+			if nw.Failover != nil && nw.Failover.OnDefaultsExhausted != nil && *nw.Failover.OnDefaultsExhausted {
+				failoverExplicitlyEnabled = true
+			}
 		}
-		if failoverEnabled && !projectHasFallbackTier(p) {
+		if failoverExplicitlyEnabled && !projectHasFallbackTier(p) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("project=%s failover.onDefaultsExhausted is enabled but no upstream is tagged '%s', so requests never escalate", p.Id, common.TagTierFallback))
 		}
 	}

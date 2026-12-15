@@ -1258,8 +1258,8 @@ func TestNetworkConfig_SetDefaults_FailoverInheritsFromDefaults(t *testing.T) {
 
 func TestFailoverConfig_Enabled(t *testing.T) {
 	var nilCfg *FailoverConfig
-	assert.False(t, nilCfg.Enabled())
-	assert.False(t, (&FailoverConfig{}).Enabled())
+	assert.True(t, nilCfg.Enabled())
+	assert.True(t, (&FailoverConfig{}).Enabled())
 	disabled, enabled := false, true
 	assert.False(t, (&FailoverConfig{OnDefaultsExhausted: &disabled}).Enabled())
 	assert.True(t, (&FailoverConfig{OnDefaultsExhausted: &enabled}).Enabled())

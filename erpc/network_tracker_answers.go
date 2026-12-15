@@ -129,7 +129,7 @@ func (n *Network) tryTrackerHeldAnswer(
 	jrq.RLockWithTrace(ctx)
 	params := append([]any(nil), jrq.Params...)
 	jrq.RUnlock()
-	if len(params) < 1 {
+	if len(params) != 1 {
 		return nil, false
 	}
 
@@ -146,7 +146,7 @@ func (n *Network) tryTrackerHeldAnswer(
 			raw, source, hit = t.HeldBlockReceipts(ctx, ref, requireCanonical)
 		}
 	case "eth_gettransactionreceipt":
-		if txHash, ok := params[0].(string); ok && txHash != "" {
+		if txHash, ok := params[0].(string); ok && logfilter.IsHexBytes(txHash, 32) {
 			if n.isTrackerHeldAnswersObserveOnly() {
 				if t.HasHeldTxReceipt(txHash) {
 					telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, "shadow_local").Inc()
@@ -159,45 +159,43 @@ func (n *Network) tryTrackerHeldAnswer(
 			}
 		}
 	case "eth_getlogs":
-		if !hasContradictoryLogFilter(params) {
-			if f := logfilter.Parse(params); f != nil {
-				if n.isTrackerHeldAnswersObserveOnly() {
-					// Run ALL observeOnly eth_getLogs shadow measurement (bloom,
-					// local log scan, and verified peer pull) off the client
-					// request path under a bounded concurrency cap with zero
-					// response serialization, zero bloom-trust scheduling, and
-					// zero ChainTracker state mutation.
-					if t.CanPeerPullLogs(f) {
-						if release, ok := n.tryAcquireLogShadowSlot(); ok {
-							tracker := t
-							filter := f
-							projId := n.projectId
-							netLbl := n.Label()
-							canPeer := allowPeer
-							baseCtx := n.appCtx
-							if baseCtx == nil {
-								baseCtx = context.Background()
-							}
-							budget := 5 * time.Millisecond
-							if n.receiptHub != nil {
-								if b := n.receiptHub.PullBudget(); b > 0 {
-									budget = b
-								}
-							}
-							go func() {
-								defer release()
-								pctx, cancel := context.WithTimeout(baseCtx, budget)
-								defer cancel()
-								if ssrc, shit := tracker.CheckHeldLogsShadow(pctx, filter, canPeer); shit {
-									telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, projId, netLbl, m, "shadow_"+ssrc).Inc()
-								}
-							}()
+		if f := logfilter.ParseStrict(params); f != nil {
+			if n.isTrackerHeldAnswersObserveOnly() {
+				// Run ALL observeOnly eth_getLogs shadow measurement (bloom,
+				// local log scan, and verified peer pull) off the client
+				// request path under a bounded concurrency cap with zero
+				// response serialization, zero bloom-trust scheduling, and
+				// zero ChainTracker state mutation.
+				if t.CanPeerPullLogs(f) {
+					if release, ok := n.tryAcquireLogShadowSlot(); ok {
+						tracker := t
+						filter := f
+						projId := n.projectId
+						netLbl := n.Label()
+						canPeer := allowPeer
+						baseCtx := n.appCtx
+						if baseCtx == nil {
+							baseCtx = context.Background()
 						}
+						budget := 5 * time.Millisecond
+						if n.receiptHub != nil {
+							if b := n.receiptHub.PullBudget(); b > 0 {
+								budget = b
+							}
+						}
+						go func() {
+							defer release()
+							pctx, cancel := context.WithTimeout(baseCtx, budget)
+							defer cancel()
+							if ssrc, shit := tracker.CheckHeldLogsShadow(pctx, filter, canPeer); shit {
+								telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, projId, netLbl, m, "shadow_"+ssrc).Inc()
+							}
+						}()
 					}
-					return nil, false
 				}
-				raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
+				return nil, false
 			}
+			raw, source, hit = t.HeldLogs(ctx, f, allowPeer)
 		}
 	}
 
@@ -237,9 +235,26 @@ func (n *Network) tryTrackerHeldAnswer(
 func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 	switch v := p.(type) {
 	case string:
-		return strings.TrimSpace(v), false
+		if logfilter.IsHexBytes(v, 32) || logfilter.IsHexQuantity(v) {
+			return v, false
+		}
+		return "", false
 	case map[string]any:
-		rc, _ := v["requireCanonical"].(bool)
+		for k := range v {
+			switch k {
+			case "blockHash", "blockNumber", "requireCanonical":
+			default:
+				return "", false
+			}
+		}
+		var rc bool
+		if rcVal, hasRC := v["requireCanonical"]; hasRC && rcVal != nil {
+			b, ok := rcVal.(bool)
+			if !ok {
+				return "", false
+			}
+			rc = b
+		}
 		bhVal, hasHash := v["blockHash"]
 		bnVal, hasNum := v["blockNumber"]
 		hasHash = hasHash && bhVal != nil
@@ -250,41 +265,18 @@ func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {
 		}
 		if hasHash {
 			bh, ok := bhVal.(string)
-			bh = strings.TrimSpace(bh)
-			if !ok || len(bh) != 66 || (!strings.HasPrefix(bh, "0x") && !strings.HasPrefix(bh, "0X")) {
+			if !ok || !logfilter.IsHexBytes(bh, 32) {
 				return "", false
 			}
 			return bh, rc
 		}
 		if hasNum {
 			bn, ok := bnVal.(string)
-			bn = strings.TrimSpace(bn)
-			if !ok || bn == "" || len(bn) == 66 {
+			if !ok || !logfilter.IsHexQuantity(bn) {
 				return "", false
 			}
 			return bn, rc
 		}
 	}
 	return "", false
-}
-
-// hasContradictoryLogFilter detects eth_getLogs filters that combine blockHash
-// with fromBlock or toBlock so they fall through to standard error handling.
-func hasContradictoryLogFilter(params []any) bool {
-	if len(params) == 0 {
-		return false
-	}
-	m, ok := params[0].(map[string]any)
-	if !ok {
-		return false
-	}
-	if bh, ok := m["blockHash"]; ok && bh != nil && bh != "" {
-		if fb, ok := m["fromBlock"]; ok && fb != nil && fb != "" {
-			return true
-		}
-		if tb, ok := m["toBlock"]; ok && tb != nil && tb != "" {
-			return true
-		}
-	}
-	return false
 }
