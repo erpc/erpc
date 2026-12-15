@@ -46,6 +46,11 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.Validate(); err != nil {
+			return err
+		}
+	}
 	if c.Projects != nil {
 		for _, project := range c.Projects {
 			if err := project.Validate(c); err != nil {

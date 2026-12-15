@@ -409,3 +409,38 @@ func TestIsReverseIndexable_Filters(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryConnector_SetCopiesValue(t *testing.T) {
+	logger := zerolog.New(io.Discard)
+	ctx := context.Background()
+	connector, err := NewMemoryConnector(ctx, &logger, "test-copy", &common.MemoryConnectorConfig{
+		MaxItems:     1000,
+		MaxTotalSize: "10MB",
+	})
+	require.NoError(t, err)
+	defer connector.Close()
+
+	// Simulate a slice into a much larger upstream read buffer (cap >> len).
+	backing := make([]byte, 512*1024)
+	payload := backing[64 : 64+1024]
+	for i := range payload {
+		payload[i] = 'A'
+	}
+	require.NoError(t, connector.Set(ctx, "evm:1:0x10", "rk-copy", payload, nil))
+	connector.cache.Wait()
+
+	// Overwrite the caller's backing array after Set; cached value must be unaffected.
+	for i := range backing {
+		backing[i] = 'Z'
+	}
+
+	got, err := connector.Get(ctx, ConnectorMainIndex, "evm:1:0x10", "rk-copy", nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1024)
+	require.Equal(t, len(got), cap(got), "cached slice must not retain oversized caller buffer")
+	for i, b := range got {
+		if b != 'A' {
+			t.Fatalf("cached byte[%d] corrupted: got %q, want 'A'", i, b)
+		}
+	}
+}

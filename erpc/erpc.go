@@ -10,6 +10,7 @@ import (
 	"github.com/erpc/erpc/clients"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
+	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/rs/zerolog"
@@ -19,6 +20,7 @@ type ERPC struct {
 	cfg               *common.Config
 	projectsRegistry  *ProjectsRegistry
 	adminAuthRegistry *auth.AuthRegistry
+	peerMesh          *mesh.Mesh
 	logger            *zerolog.Logger
 }
 
@@ -48,6 +50,45 @@ func NewERPC(
 		return nil, err
 	}
 
+	var peerMesh *mesh.Mesh
+	if cfg != nil && cfg.Mesh.IsEnabled() {
+		peerMesh, err = mesh.NewFromConfig(appCtx, logger, cfg.Mesh)
+		if err != nil {
+			return nil, err
+		}
+		if err := peerMesh.Start(appCtx); err != nil {
+			return nil, err
+		}
+	}
+
+	if peerMesh != nil {
+		hmEnabled := cfg.Mesh.Pipelines == nil || cfg.Mesh.Pipelines.StatePollers.EvmLatestEnabled()
+		followerOnly := cfg.Mesh.IsFollowerOnly()
+		ssCfg := &common.SharedStateConfig{
+			ClusterKey: cfg.ClusterKey,
+			HeadMesh: &common.HeadMeshConfig{
+				Enabled:      &hmEnabled,
+				FollowerOnly: &followerOnly,
+			},
+		}
+		if cfg.Mesh.Pipelines != nil && cfg.Mesh.Pipelines.StatePollers != nil {
+			ssCfg.HeadMesh.LeaseTtl = cfg.Mesh.Pipelines.StatePollers.LeaseTtl
+			ssCfg.HeadMesh.FallbackAfter = cfg.Mesh.Pipelines.StatePollers.FallbackAfter
+			ssCfg.HeadMesh.ObserveOnly = cfg.Mesh.Pipelines.StatePollers.ObserveOnly
+		}
+		if sharedState == nil {
+			sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+		} else if hmEnabled && ssCfg.HeadMesh.IsObserveOnly() {
+			// Dual-run shadow mode: keep the existing primary sharedState (for
+			// example Redis) serving live traffic untouched while mirroring
+			// head propagation over the peer mesh for side-by-side telemetry.
+			shadowReg := mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+			if shadowHM, ok := shadowReg.(data.HeadMeshRegistry); ok {
+				sharedState = mesh.WithShadowHeadMesh(sharedState, shadowHM)
+			}
+		}
+	}
+
 	if sharedState == nil {
 		cfg := &common.SharedStateConfig{
 			Connector: &common.ConnectorConfig{
@@ -59,10 +100,16 @@ func NewERPC(
 		}
 		err = cfg.SetDefaults(cfg.ClusterKey)
 		if err != nil {
+			if peerMesh != nil {
+				_ = peerMesh.Close()
+			}
 			return nil, err
 		}
 		sharedState, err = data.NewSharedStateRegistry(appCtx, logger, cfg)
 		if err != nil {
+			if peerMesh != nil {
+				_ = peerMesh.Close()
+			}
 			return nil, err
 		}
 	}
@@ -91,9 +138,14 @@ func NewERPC(
 		}
 	}
 
-	// Shutdown tracing after appCtx is finished/cancelled
+	// Shutdown tracing and peer mesh after appCtx is finished/cancelled
 	go func() { // #nosec G118 -- intentional: appCtx is already done; background is correct for shutdown
 		<-appCtx.Done()
+		if peerMesh != nil {
+			if err := peerMesh.Close(); err != nil {
+				logger.Error().Err(err).Msg("failed to close peer mesh")
+			}
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := common.ShutdownTracing(shutdownCtx); err != nil {
@@ -105,8 +157,13 @@ func NewERPC(
 		cfg:               cfg,
 		projectsRegistry:  projectRegistry,
 		adminAuthRegistry: adminAuthRegistry,
+		peerMesh:          peerMesh,
 		logger:            logger,
 	}, nil
+}
+
+func (e *ERPC) PeerMesh() *mesh.Mesh {
+	return e.peerMesh
 }
 
 func (e *ERPC) Bootstrap(ctx context.Context) {

@@ -5,7 +5,7 @@
     "effort": "high"
   },
   "review": {
-    "external_prs": true
+    "external_prs": false
   },
   "security": {
     "trusted_author_associations": ["OWNER", "MEMBER", "COLLABORATOR"],

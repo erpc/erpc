@@ -45,6 +45,7 @@ type Config struct {
 	HealthCheck  *HealthCheckConfig `yaml:"healthCheck,omitempty" json:"healthCheck"`
 	Admin        *AdminConfig       `yaml:"admin,omitempty" json:"admin"`
 	Database     *DatabaseConfig    `yaml:"database,omitempty" json:"database"`
+	Mesh         *MeshConfig        `yaml:"mesh,omitempty" json:"mesh,omitempty"`
 	Projects     []*ProjectConfig   `yaml:"projects,omitempty" json:"projects"`
 	RateLimiters *RateLimiterConfig `yaml:"rateLimiters,omitempty" json:"rateLimiters"`
 	Metrics      *MetricsConfig     `yaml:"metrics,omitempty" json:"metrics"`
@@ -353,6 +354,9 @@ type HeadMeshConfig struct {
 	// pods only consume peer-published headers, falling back to local polling when
 	// no fresh shared header arrives within FallbackAfter.
 	FollowerOnly *bool `yaml:"followerOnly,omitempty" json:"followerOnly,omitempty"`
+	// ObserveOnly enables shadow sampling: pods receive, validate, and count
+	// peer updates (shadow_follower_skip) without skipping local upstream polls.
+	ObserveOnly *bool `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
 }
 
 func (h *HeadMeshConfig) IsEnabled() bool {
@@ -361,6 +365,10 @@ func (h *HeadMeshConfig) IsEnabled() bool {
 
 func (h *HeadMeshConfig) IsFollowerOnly() bool {
 	return h != nil && h.FollowerOnly != nil && *h.FollowerOnly
+}
+
+func (h *HeadMeshConfig) IsObserveOnly() bool {
+	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
 }
 
 // CachingStrategy controls write-side admission when combined with a response
@@ -1319,6 +1327,15 @@ type ShadowUpstreamConfig struct {
 	// visibly large multicalls) diverges by construction and reports a mismatch that says nothing
 	// about correctness. Default false: the shadow is sent the primary's params as they are.
 	PinBlockTag bool `yaml:"pinBlockTag,omitempty" json:"pinBlockTag,omitempty"`
+	// TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
+	// Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+	// successful result (no primary error and no JSON-RPC error) and the shadow matches any
+	// explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+	// client. It suits a destination whose acceptance proves nothing, such as a block builder
+	// that acknowledges transactions it can never include: joined to the network, it would answer
+	// first and hide every real rejection.
+	// Default false: broadcasts are never mirrored.
+	TxBroadcasts bool `yaml:"txBroadcasts,omitempty" json:"txBroadcasts,omitempty"`
 }
 
 // Deprecated: UpstreamIntegrityConfig is a non-functional legacy stub (never

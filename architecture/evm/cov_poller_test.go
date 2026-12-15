@@ -1095,7 +1095,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		start := time.Now()
 		var clock atomic.Int64
 		p.tracker.SetClockForTest(func() time.Time { return start.Add(time.Duration(clock.Load())) })
-		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle"))
+		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), p.upstream.Id(), string(common.AskClock), "idle"))
 
 		// Every round Asks the head as the block clock does and polls
 		// finalized; it counts the node's fetches of each.
@@ -1143,7 +1143,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
 		assert.True(t, p.HeadBackingOff(), "the block clock skips it while it waits")
 		assert.Equal(t, AskMaxBackoff.Load(), p.BackedOffCadence(), "the bench reads the idle wait")
-		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle")), idleAsks,
+		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), p.upstream.Id(), string(common.AskClock), "idle")), idleAsks,
 			"the ask metric tells an idle wait from a failure backoff")
 
 		// The node moves again: it is fetched at most one backoff later,

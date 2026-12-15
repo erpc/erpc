@@ -110,6 +110,37 @@ func TestSharedHeadVariable_PubSubAndLease(t *testing.T) {
 	assert.Len(t, got, 1)
 	mu.Unlock()
 
+	// A leader head that a newer fallback head overtook, both published back
+	// to back while the subscriber is busy, still reaches the callbacks.
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	var hold atomic.Bool
+	v2.OnHeader(func(SharedHeadState) {
+		if hold.CompareAndSwap(true, false) {
+			entered <- struct{}{}
+			<-gate
+		}
+	})
+	hold.Store(true) // OnHeader replays the latest head on registration
+	require.NoError(t, v1.Publish(ctx, SharedHeadState{
+		Number: 100, Hash: "0x01", RawHeader: raw1,
+		SentAt: now.Add(5 * time.Millisecond).UnixNano(), RecvAt: now.UnixNano(),
+	}, 30*time.Second))
+	<-entered // the subscriber is busy with this head
+	require.NoError(t, v1.Publish(ctx, SharedHeadState{
+		Number: 100, Hash: "0x01", RawHeader: raw1,
+		SentAt: now.Add(20 * time.Millisecond).UnixNano(), RecvAt: now.UnixNano(),
+	}, 30*time.Second))
+	require.NoError(t, v1.Publish(ctx, SharedHeadState{
+		Number: 100, Hash: "0x01", RawHeader: raw1,
+		SentAt: now.Add(10 * time.Millisecond).UnixNano(), RecvAt: now.UnixNano(), Leader: true,
+	}, 30*time.Second))
+	close(gate)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 4 && got[3].Leader
+	}, 2*time.Second, 5*time.Millisecond, "the overtaken leader head reaches the callbacks")
+
 	// After lease expiry, pod-2 takes over leadership.
 	hub.ExpireAllLeases()
 	ok2After, err := v2.TryAcquireLease(ctx, 5*time.Second)

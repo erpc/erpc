@@ -1054,6 +1054,12 @@ func (c *counterInt64) scheduleBackgroundPushCurrent() {
 			unlock := c.tryAcquireLock(lockCtx)
 			lockCancel()
 			if unlock == nil {
+				// If this instance is the elected KV owner (e.g. follower-only peer
+				// excluded from lock leases) and could not take the lock, still persist
+				// its already-validated local state because Publish does not echo to self.
+				if owner, ok := c.registry.connector.(CounterOwnerPersister); ok && owner.IsCounterOwner(c.key) {
+					_, _ = c.storeRemoteState(local)
+				}
 				// Held elsewhere or failed: the publish above carries this value; a newer
 				// one sets bgPushRequested and runs this loop again.
 				continue
