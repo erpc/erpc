@@ -235,7 +235,7 @@ All fields live under `networks[].failsafe[].timeout` or `upstreams[].failsafe[]
 | Field | Type | Default | Behavior / footguns |
 |---|---|---|---|
 | `timeout.duration` | `Duration \| AdaptiveDuration` | Network: `120s` (<SourceLink file="common/defaults.go" lines="134-136" />); Upstream: `60s` (<SourceLink file="common/defaults.go" lines="155-157" />) | The timeout budget. Scalar sets `base` only (static mode). Object `{base, quantile, min, max}` enables adaptive mode. Zero/nil disables the timeout for this scope (fail-open). |
-| `timeout.duration.base` | `Duration` | `0` | Static fallback and cold-start addend. When `quantile == 0`, this IS the effective timeout. When `quantile > 0`, added to the quantile value before clamping. `coldStartFallback` prefers `base` over `max`. |
+| `timeout.duration.base` | `Duration` | `0` | Static timeout when `quantile == 0`. When `quantile > 0`, `base` is **added** to the quantile (`base + pQ`) before clamping to `[min, max]` — omit `base` for pure quantile timeouts so `base >= max` does not pin the timeout at `max`. `coldStartFallback` prefers `base` over `max`. |
 | `timeout.duration.quantile` | `float64` | `0` (static mode) | Percentile of per-method response times, range `[0, 1]`. When `> 0`, enables adaptive mode. Requires `base` or `max` to avoid cold-start fail-open. Source: <SourceLink file="common/adaptive_duration.go" lines="83-109" />. |
 | `timeout.duration.min` | `Duration` | **Auto-floor**: when `quantile > 0` and `min == 0`, auto-set to `base/2` (or `500ms` when `base == 0`) at build time. Source: <SourceLink file="common/timeout_func.go" lines="31-36" />. | Floor after quantile resolution. Prevents feedback-loop collapse. Cold-start: when quantile returns 0, `min` is used as the adaptive component inside `Resolve`. |
 | `timeout.duration.max` | `Duration` | `0` (uncapped) | Ceiling after quantile resolution. Cold-start fallback of last resort when `base == 0`: `coldStartFallback` returns `max`. If both `base` and `max` are zero, cold start is fail-open. Source: <SourceLink file="common/timeout_func.go" lines="89-91" />. |
@@ -248,10 +248,10 @@ All fields live under `networks[].failsafe[].timeout` or `upstreams[].failsafe[]
 | `timeout.minDuration` | `Duration` (string or int-as-ms) | `duration.min` | Same precedence rule. Source: <SourceLink file="common/config.go" lines="1474-1476" />. |
 | `timeout.maxDuration` | `Duration` (string or int-as-ms) | `duration.max` | Same precedence rule. Source: <SourceLink file="common/config.go" lines="1477-1479" />. |
 
-Legacy form still accepted:
+Legacy form still accepted (when `quantile` is set as a legacy sibling alongside a scalar `duration`, the scalar is not added to `base` and falls back to `max` if `maxDuration` is omitted):
 
 ```yaml
-# Legacy flat form — still valid, folded into duration.* at parse time
+# Legacy flat form — still valid, folded into duration.{quantile,min,max} at parse time
 timeout:
   duration: 5s
   quantile: 0.99
@@ -279,9 +279,8 @@ prevents the adaptive budget from collapsing after a run of fast responses:
     timeout:
       duration:
         quantile: 0.99
-        # base doubles as cold-start fallback — always set it
-        base: 30s
-        # min floor prevents feedback-loop collapse after a run of fast responses
+        # min floor prevents feedback-loop collapse after a run of fast responses;
+        # max acts as both ceiling and cold-start fallback (omit base so it is not added to p99)
         min: 20s
         max: 30s
   # finalized/unknown: same methods but no block-availability race → same ceiling is fine
@@ -290,7 +289,6 @@ prevents the adaptive budget from collapsing after a run of fast responses:
     timeout:
       duration:
         quantile: 0.99
-        base: 30s
         min: 20s
         max: 30s
   # generic catch-all for realtime reads; wider because methods like trace_* are slow
@@ -299,7 +297,6 @@ prevents the adaptive budget from collapsing after a run of fast responses:
     timeout:
       duration:
         quantile: 0.99
-        base: 60s
         min: 40s
         max: 60s
   - matchMethod: "*"
@@ -307,29 +304,28 @@ prevents the adaptive budget from collapsing after a run of fast responses:
     timeout:
       duration:
         quantile: 0.99
-        base: 60s
         min: 40s
         max: 60s`}
   ts={`failsafe: [
   {
     matchMethod: "eth_call|eth_getLogs",
     matchFinality: ["realtime", "unfinalized"],
-    timeout: { duration: { quantile: 0.99, base: "30s", min: "20s", max: "30s" } },
+    timeout: { duration: { quantile: 0.99, min: "20s", max: "30s" } },
   },
   {
     matchMethod: "eth_call|eth_getLogs",
     matchFinality: ["finalized", "unknown"],
-    timeout: { duration: { quantile: 0.99, base: "30s", min: "20s", max: "30s" } },
+    timeout: { duration: { quantile: 0.99, min: "20s", max: "30s" } },
   },
   {
     matchMethod: "*",
     matchFinality: ["realtime", "unfinalized"],
-    timeout: { duration: { quantile: 0.99, base: "60s", min: "40s", max: "60s" } },
+    timeout: { duration: { quantile: 0.99, min: "40s", max: "60s" } },
   },
   {
     matchMethod: "*",
     matchFinality: ["finalized", "unknown"],
-    timeout: { duration: { quantile: 0.99, base: "60s", min: "40s", max: "60s" } },
+    timeout: { duration: { quantile: 0.99, min: "40s", max: "60s" } },
   },
 ]`}
 />
@@ -347,34 +343,31 @@ don't time out prematurely:
   - id: primary
     endpoint: https://rpc.example.com
     failsafe:
-      # fee/nonce reads: extremely tight — these must be fast or skip the upstream
+      # fee/nonce reads: tight cap so stuck upstreams fail over quickly
       - matchMethod: "eth_getTransactionCount|eth_gasPrice|eth_maxPriorityFeePerGas"
         timeout:
           duration:
-            quantile: 0.8
-            base: 500ms
-            min: 100ms
-            max: 500ms
+            quantile: 0.9
+            min: 500ms
+            max: 1s
         hedge: null   # upstream scope owns no hedge/retry — network layer does
         retry: null
       # heavy data: legitimate eth_getLogs on wide ranges routinely take seconds
       - matchMethod: "eth_getLogs|eth_getBlockReceipts"
         timeout:
           duration:
-            quantile: 0.9
-            # raised from default — subgraph backfills legitimately take 2-15s
-            base: 15s
-            min: 2s
+            quantile: 0.95
+            # raised floor — big-range queries legitimately take seconds
+            min: 3s
             max: 15s
         hedge: null
         retry: null
-      # light getters: small responses, tight cap encourages fast hedging on stuck upstreams
+      # light getters: small responses, tight cap encourages fast failover on stuck upstreams
       - matchMethod: "eth_get*"
         timeout:
           duration:
-            quantile: 0.9
-            base: 5s
-            min: 200ms
+            quantile: 0.95
+            min: 2s
             max: 5s
         hedge: null
         retry: null
@@ -382,9 +375,8 @@ don't time out prematurely:
       - matchMethod: "*"
         timeout:
           duration:
-            quantile: 0.8
-            base: 60s
-            min: 500ms
+            quantile: 0.95
+            min: 10s
             max: 60s
         hedge: null
         retry: null`}
@@ -394,22 +386,22 @@ don't time out prematurely:
   failsafe: [
     {
       matchMethod: "eth_getTransactionCount|eth_gasPrice|eth_maxPriorityFeePerGas",
-      timeout: { duration: { quantile: 0.8, base: "500ms", min: "100ms", max: "500ms" } },
+      timeout: { duration: { quantile: 0.9, min: "500ms", max: "1s" } },
       hedge: null, retry: null,
     },
     {
       matchMethod: "eth_getLogs|eth_getBlockReceipts",
-      timeout: { duration: { quantile: 0.9, base: "15s", min: "2s", max: "15s" } },
+      timeout: { duration: { quantile: 0.95, min: "3s", max: "15s" } },
       hedge: null, retry: null,
     },
     {
       matchMethod: "eth_get*",
-      timeout: { duration: { quantile: 0.9, base: "5s", min: "200ms", max: "5s" } },
+      timeout: { duration: { quantile: 0.95, min: "2s", max: "5s" } },
       hedge: null, retry: null,
     },
     {
       matchMethod: "*",
-      timeout: { duration: { quantile: 0.8, base: "60s", min: "500ms", max: "60s" } },
+      timeout: { duration: { quantile: 0.95, min: "10s", max: "60s" } },
       hedge: null, retry: null,
     },
   ],
@@ -430,7 +422,6 @@ upstream ends the request with no hedge and no empty retry. The network timeout 
       duration:
         quantile: 0.99
         # 10s ceiling covers upstream timeout (8s) × 2 attempts without overflow
-        base: 10s
         min: 6s
         max: 10s
     retry:
@@ -440,7 +431,7 @@ upstream ends the request with no hedge and no empty retry. The network timeout 
     # no hedge key — parallel fan-out on a missing tx multiplies load for no gain`}
   ts={`failsafe: [{
   matchMethod: "eth_getTransactionByHash|eth_getTransactionReceipt",
-  timeout: { duration: { quantile: 0.99, base: "10s", min: "6s", max: "10s" } },
+  timeout: { duration: { quantile: 0.99, min: "6s", max: "10s" } },
   retry: { maxAttempts: 2, delay: "500ms" },
   // no hedge — parallel fan-out on a missing tx multiplies load for no gain
 }]`}

@@ -748,3 +748,60 @@ func TestDirectTransport_TelemetryCallbacks(t *testing.T) {
 		return peerEvents["removed"] >= 1
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+func TestDirectTransport_TightCallerDeadlineDoesNotTripSharedBreaker(t *testing.T) {
+	// RequestTimeout is 60ms and CircuitBreakerThreshold is 2 (from startDirectCluster).
+	nodes, _ := startDirectCluster(t, 2, func(int) string { return "us-east-1" }, "", 60*time.Millisecond)
+
+	var handlerDelay atomic.Int64
+	handlerDelay.Store(int64(25 * time.Millisecond))
+	nodes[1].RegisterStore("chain/receipts", func(ctx context.Context, _ string) ([]byte, bool, error) {
+		select {
+		case <-time.After(time.Duration(handlerDelay.Load())):
+			return []byte("receipt-blob"), true, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}, nil)
+
+	pushDelivered := make(chan string, 4)
+	nodes[1].RegisterTopic("poller/evm/latest", func(_ context.Context, msg transport.Message) {
+		pushDelivered <- msg.Key
+	})
+
+	// 1. Repeated tight 5ms caller-context deadlines must NOT trip the shared peer breaker.
+	for i := 0; i < 4; i++ {
+		tightCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, _, found, err := nodes[0].Get(tightCtx, transport.ScopeRegion, "chain/receipts", "k1", nil)
+		cancel()
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	// 2. Repeated tight GetOptions.Timeout (< RequestTimeout) must also NOT trip the breaker.
+	for i := 0; i < 4; i++ {
+		_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "k1", &transport.GetOptions{
+			Timeout: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	require.Equal(t, 0, nodes[0].Breaker().OpenCount(time.Now()), "tight caller store_get deadlines must never open the shared peer circuit breaker")
+
+	// 3. Head push over the same peer remains completely unaffected.
+	require.NoError(t, nodes[0].Publish(context.Background(), transport.ScopeRegion, "poller/evm/latest", "k-head", []byte("h1")))
+	select {
+	case got := <-pushDelivered:
+		require.Equal(t, "k-head", got)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected head push delivery without breaker interference")
+	}
+
+	// 4. Genuine transport-level timeout past RequestTimeout (120ms > 60ms) MUST still open the breaker.
+	handlerDelay.Store(int64(120 * time.Millisecond))
+	for i := 0; i < 2; i++ {
+		_, _, found, err := nodes[0].Get(context.Background(), transport.ScopeRegion, "chain/receipts", "k1", nil)
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	require.Equal(t, 1, nodes[0].Breaker().OpenCount(time.Now()), "genuine peer timeout exceeding RequestTimeout must still trip circuit breaker")
+}

@@ -2033,6 +2033,21 @@ func (c *TimeoutPolicyConfig) applyLegacySiblings(quantile float64, minD, maxD D
 	if c.Duration == nil {
 		c.Duration = &AdaptiveDuration{}
 	}
+	// In the legacy flat timeout form (`duration: 30s, quantile: 0.8,
+	// minDuration: 3s, maxDuration: 30s`), scalar `duration` was a cold-start
+	// fallback rather than an additive base: warm timeouts resolved to
+	// clamp(quantile, minDuration, maxDuration). Unmarshaling scalar `duration`
+	// populates `Base`, which AdaptiveDuration.Resolve adds to the quantile
+	// (`Base + pQ`) and silently pins every legacy quantile timeout at `Max`
+	// whenever `duration >= maxDuration`. Clear `Base` when folding a legacy
+	// sibling `quantile` onto a scalar-only `Duration`, and keep the scalar as
+	// `Max` if `maxDuration` was omitted.
+	if quantile > 0 && c.Duration.Base > 0 && c.Duration.Quantile == 0 && c.Duration.Min == 0 && c.Duration.Max == 0 {
+		if maxD == 0 {
+			maxD = c.Duration.Base
+		}
+		c.Duration.Base = 0
+	}
 	if c.Duration.Quantile == 0 {
 		c.Duration.Quantile = quantile
 	}

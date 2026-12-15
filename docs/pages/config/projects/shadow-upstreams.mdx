@@ -166,12 +166,12 @@ a flood of spurious error-total increments:
           exactBlock: 18820001
     failsafe:
       - timeout:
-          duration: 5s
           # adaptive timeout: p95 of node's own latency distribution, clamped
           # to [2s, 5s] so slow nodes don't hold the shadow goroutine open forever
-          quantile: 0.95
-          minDuration: 2s
-          maxDuration: 5s
+          duration:
+            quantile: 0.95
+            min: 2s
+            max: 5s
     shadow:
       enabled: true
       # nil sampleRate = always fire; start here and tune down if shadow load is high`}
@@ -190,11 +190,8 @@ a flood of spurious error-total increments:
   },
   failsafe: [{
     timeout: {
-      duration: "5s",
       // adaptive timeout: p95 clamped to [2s, 5s]
-      quantile: 0.95,
-      minDuration: "2s",
-      maxDuration: "5s",
+      duration: { quantile: 0.95, min: "2s", max: "5s" },
     },
   }],
   shadow: {
