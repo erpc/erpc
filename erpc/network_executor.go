@@ -127,14 +127,13 @@ func (e *networkExecutor) HasConsensus() bool {
 // through to the standard retry+hedge path; retry, hedge, breaker and timeout
 // still apply.
 //
-// A single-dispatch write (requestAirdrop) must never enter consensus: the
-// executor spawns maxParticipants slots in parallel, each drawing a
-// DISTINCT upstream, so one client call would mint once per participant and
-// then report a dispute over the signatures it just created. Falling
-// through to retry(hedge(sweep)) keeps the single-dispatch guard that the
-// hedge gate and the SVM post-forward write guard already enforce.
-// Tx broadcasts stay consensus-eligible on purpose — consensus
-// short-circuits them to the first valid signature.
+// A non-idempotent write (e.g. SVM requestAirdrop, EVM eth_sendTransaction and
+// stateful filter creation) must never enter consensus: the executor spawns
+// maxParticipants slots in parallel, each drawing a DISTINCT upstream, so one
+// client call would trigger duplicate side-effects and then dispute the
+// distinct results it produced. Signed tx broadcasts (eth_sendRawTransaction,
+// sendTransaction, sendRawTransaction) stay consensus-eligible on purpose —
+// consensus short-circuits them to the first valid tx hash or signature.
 func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
 	if !e.HasConsensus() || e.consensus == nil {
 		return false
@@ -143,7 +142,7 @@ func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
 		if rds := req.Directives(); rds != nil && rds.SkipConsensus {
 			return false
 		}
-		if m, err := req.Method(); err == nil && svm.IsSingleDispatchWriteMethod(m) {
+		if m, err := req.Method(); err == nil && (evm.IsNonRetryableWriteMethod(m) || svm.IsNonRetryableWriteMethod(m)) {
 			return false
 		}
 	}

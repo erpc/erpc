@@ -617,6 +617,27 @@ func (e *executor) runAnalyzer(
 		if maxWaitOnEmpty <= 0 && maxWaitOnResult <= 0 {
 			return
 		}
+		// Tx broadcasts short-circuit immediately on the first valid tx
+		// hash/signature (sendrawtx_first_success). Transient infrastructure
+		// failures (429/503/500/timeouts/-32005/unsupported/missing-data) and
+		// malformed acks carry no signal about tx validity and must never arm
+		// maxWaitOnEmpty to cut off slower broadcasters. Genuine deterministic
+		// client/nonce/execution rejections still arm maxWaitOnEmpty so invalid
+		// transactions stay latency-bounded across wide fan-out sets while
+		// giving peers until the cap to accept on mempool/nonce/blockhash skew.
+		if isTxBroadcastMethod(labels.method) {
+			if resp == nil || resp.Err == nil {
+				return
+			}
+			isTxRejection := common.HasErrorCode(
+				resp.Err,
+				common.ErrCodeEndpointClientSideException,
+				common.ErrCodeEndpointNonceException,
+			) || isConsensusValidError(resp.Err)
+			if !isTxRejection {
+				return
+			}
+		}
 		// Results that never reached an upstream (config-static skips like
 		// ignored methods or shadow upstreams, and empty-cursor outcomes —
 		// see isNoAttemptResult) are produced locally in microseconds and
