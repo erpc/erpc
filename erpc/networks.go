@@ -10,6 +10,7 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"net/url"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -1923,17 +1924,121 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 	}
 }
 
-// nullSweep asks at once every upstream the leg may still select (next,
-// attempted), once one answered req's transaction lookup null (spec §6.4
-// null tx lookup): the null is the answer only when each of them gives it,
-// so a null asks them all anyway, and asked one after another it took the
-// sum of their round trips, the slowest's in full. It returns the first
-// non-empty answer and cancels the other asks; nil when none found the
-// transaction.
-func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error)) *common.NormalizedResponse {
+// canonicalEndpointKey normalizes an upstream's endpoint URL so HTTP(S) and
+// WS(S) twins pointing at the same host and path share one key and are never
+// queried redundantly during a null transaction lookup sweep.
+func canonicalEndpointKey(u common.Upstream) string {
+	if u == nil {
+		return ""
+	}
+	cfg := u.Config()
+	if cfg == nil {
+		return "id:" + u.Id()
+	}
+	raw := strings.TrimSpace(cfg.Endpoint)
+	if raw == "" {
+		return "id:" + u.Id()
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Host)
+	switch scheme {
+	case "http", "https", "ws", "wss":
+		if strings.HasSuffix(host, ":80") && (scheme == "http" || scheme == "ws") {
+			host = strings.TrimSuffix(host, ":80")
+		} else if strings.HasSuffix(host, ":443") && (scheme == "https" || scheme == "wss") {
+			host = strings.TrimSuffix(host, ":443")
+		}
+		path := strings.TrimRight(parsed.Path, "/")
+		if parsed.RawQuery != "" {
+			return "rpc://" + host + path + "?" + parsed.RawQuery
+		}
+		return "rpc://" + host + path
+	default:
+		return strings.TrimRight(raw, "/")
+	}
+}
+
+// qualifiesForNullQuorum reports whether u's null transaction lookup may count
+// toward an early null-corroboration quorum: u must have reached the network
+// tip (so it did not miss a fresh transaction) and must not be bounded below
+// genesis or capped below tip (so it did not miss a historical or frozen-slice
+// transaction).
+func (n *Network) qualifiesForNullQuorum(u common.Upstream, tip int64) bool {
+	if u == nil || tip <= 0 || n.reachedHead(u, tip) < tip {
+		return false
+	}
+	cfg := u.Config()
+	if cfg != nil && cfg.Evm != nil {
+		if cfg.Evm.MaxAvailableRecentBlocks > 0 || cfg.Evm.NodeType == common.EvmNodeTypeFull {
+			return false
+		}
+		if ba := cfg.Evm.BlockAvailability; ba != nil {
+			if ba.Upper != nil && ba.Upper.ExactBlock != nil {
+				return false
+			}
+			if ba.Lower != nil {
+				if ba.Lower.LatestBlockMinus != nil {
+					return false
+				}
+				if ba.Lower.ExactBlock != nil && *ba.Lower.ExactBlock > 0 {
+					return false
+				}
+				if ba.Lower.EarliestBlockPlus != nil {
+					if *ba.Lower.EarliestBlockPlus > 0 {
+						return false
+					}
+					if eu, ok := u.(common.EvmUpstream); ok {
+						if minBound, _ := eu.EvmBlockAvailabilityBounds(); minBound > 0 {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func releaseDiscardedSweepResponse(req *common.NormalizedRequest, r *common.NormalizedResponse) {
+	if r == nil {
+		return
+	}
+	if req != nil {
+		req.ClearLastValidResponseIf(r)
+	}
+	r.Release()
+}
+
+// nullSweep corroborates a null transaction lookup once first answered req
+// null (spec §6.4 null tx lookup). It deduplicates canonical HTTP/WS endpoint
+// twins so the same backend endpoint is never asked twice, releases discarded
+// sweep responses, and when integrity.checks.nullTxLookup.params.quorum is set
+// settles early once that many tip-synced, unpruned distinct endpoints agree
+// on null. It returns the first non-empty answer and cancels/drains the other
+// asks, or nil when none found the transaction.
+func (n *Network) nullSweep(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	method string,
+	first common.Upstream,
+	next func() (common.Upstream, error),
+	attempted map[string]struct{},
+	send func(context.Context, common.Upstream) (*common.NormalizedResponse, error),
+) *common.NormalizedResponse {
 	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
 	defer span.End()
+
+	seenEndpoints := make(map[string]struct{})
+	if first != nil {
+		seenEndpoints[canonicalEndpointKey(first)] = struct{}{}
+	}
+
 	var ups []common.Upstream
+	dedupSkipped := 0
 	for {
 		u, err := next()
 		if err != nil {
@@ -1950,30 +2055,148 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 			n.handleBlockSkip(ctx, span, &ulg, u, req, method, skipErr, retryable)
 			continue
 		}
+		key := canonicalEndpointKey(u)
+		if _, dup := seenEndpoints[key]; dup {
+			dedupSkipped++
+			req.ConsumedUpstreams.Delete(u)
+			continue
+		}
+		seenEndpoints[key] = struct{}{}
 		ups = append(ups, u)
 	}
-	span.SetAttributes(attribute.Int("asked", len(ups)))
-	ctx, cancel := context.WithCancel(ctx)
+
+	filteredHedge := len(common.HedgeSkipTagsOf(ctx)) > 0
+	quorum := 0
+	if !filteredHedge {
+		quorum = evm.NullTxLookupQuorum(n, req)
+	}
+
+	tip := int64(0)
+	corroborated := 0
+	if quorum > 0 {
+		if h := req.EvmHead(); h != nil && h.Latest > tip {
+			tip = h.Latest
+		}
+		for _, sv := range req.SelectableUpstreams() {
+			if rh := n.reachedHead(sv, 0); rh > tip {
+				tip = rh
+			}
+		}
+		if tip <= 0 {
+			// Cold start / no head telemetry yet: sweep all deduplicated
+			// upstreams rather than guessing tip freshness.
+			quorum = 0
+		} else {
+			if n.qualifiesForNullQuorum(first, tip) {
+				corroborated = 1
+			}
+			if corroborated >= quorum {
+				for _, u := range ups {
+					req.ConsumedUpstreams.Delete(u)
+				}
+				if ctx.Err() == nil {
+					req.MarkNullTxSettled()
+				}
+				span.SetAttributes(attribute.Int("asked", 0), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
+				return nil
+			}
+			ups = stablePartition(ups, func(v common.Upstream) bool {
+				return !n.qualifiesForNullQuorum(v, tip)
+			})
+		}
+	}
+
+	if len(ups) == 0 {
+		if dedupSkipped > 0 && !filteredHedge && ctx.Err() == nil && req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey) {
+			req.MarkNullTxSettled()
+		}
+		span.SetAttributes(attribute.Int("asked", 0), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
+		return nil
+	}
+
+	sweepCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
 	type answer struct {
+		u   common.Upstream
 		r   *common.NormalizedResponse
 		err error
 	}
 	answers := make(chan answer, len(ups))
-	for _, u := range ups {
-		go func() {
-			r, err := send(ctx, u)
-			answers <- answer{r, err}
-		}()
+	inFlight := 0
+	nextIdx := 0
+	launch := func() {
+		u := ups[nextIdx]
+		nextIdx++
+		inFlight++
+		go func(target common.Upstream) {
+			r, err := send(sweepCtx, target)
+			answers <- answer{u: target, r: r, err: err}
+		}(u)
 	}
-	for range ups {
-		a := <-answers
-		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
-			span.SetAttributes(attribute.String("outcome", "found"))
-			return a.r
+
+	if quorum > 0 {
+		need := max(1, quorum-corroborated)
+		for nextIdx < len(ups) && inFlight < need {
+			launch()
+		}
+	} else {
+		for nextIdx < len(ups) {
+			launch()
 		}
 	}
-	span.SetAttributes(attribute.String("outcome", "null"))
+
+	freeUnlaunched := func() {
+		for i := nextIdx; i < len(ups); i++ {
+			req.ConsumedUpstreams.Delete(ups[i])
+		}
+	}
+	drainInFlight := func() {
+		cancel()
+		for inFlight > 0 {
+			a := <-answers
+			inFlight--
+			releaseDiscardedSweepResponse(req, a.r)
+		}
+	}
+
+	for inFlight > 0 {
+		a := <-answers
+		inFlight--
+		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
+			freeUnlaunched()
+			drainInFlight()
+			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "found"))
+			return a.r
+		}
+		cleanNull := a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultAbsent
+		releaseDiscardedSweepResponse(req, a.r)
+
+		if quorum > 0 {
+			if cleanNull && n.qualifiesForNullQuorum(a.u, tip) {
+				corroborated++
+				if corroborated >= quorum {
+					freeUnlaunched()
+					drainInFlight()
+					if ctx.Err() == nil {
+						req.MarkNullTxSettled()
+					}
+					span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
+					return nil
+				}
+			}
+			need := max(1, quorum-corroborated)
+			for nextIdx < len(ups) && inFlight < need {
+				launch()
+			}
+		}
+	}
+
+	freeUnlaunched()
+	if dedupSkipped > 0 && !filteredHedge && ctx.Err() == nil && req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey) {
+		req.MarkNullTxSettled()
+	}
+	span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
 	return nil
 }
 
@@ -3861,7 +4084,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
-						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
+						found := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
 						if found == nil {
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits
@@ -3871,6 +4094,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 							loopSpan.End()
 							break
 						}
+						releaseDiscardedSweepResponse(effectiveReq, r)
 						r, presence, isNonPresent, acceptEmpty = found, common.ResultPresent, false, true
 					}
 					if acceptEmpty {
@@ -4056,7 +4280,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if rd := effectiveReq.Directives(); rd != nil && !rd.RetryEmpty {
 			retryEmptyDisabled = true
 		}
-		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
+		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) || effectiveReq.NullTxSettled()) {
 			// Before returning a final non-consensus literal JSON `null` for
 			// eth_getLogs (which the network post-forward hook will rewrite to
 			// `[]` for client compatibility), run the same logsGate / logsProbe

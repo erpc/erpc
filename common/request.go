@@ -417,6 +417,11 @@ type NormalizedRequest struct {
 	// escalatedToFallbacks makes the per-request fallback escape happen at
 	// most once across retries and hedges.
 	escalatedToFallbacks atomic.Bool
+	// nullTxSettled records that nullSweep has corroborated a null transaction
+	// lookup (either by reaching the configured quorum of tip-synced full-history
+	// endpoints, or by exhausting every unique canonical endpoint without
+	// transient peer errors).
+	nullTxSettled atomic.Bool
 
 	lastValidResponse         atomic.Pointer[NormalizedResponse]
 	integrityCaught           atomic.Bool  // an integrity check rejected a response during this request
@@ -2088,6 +2093,65 @@ func (r *NormalizedRequest) EveryUpstreamAnsweredEmpty() bool {
 		}
 	}
 	return selectable > 0
+}
+
+// MarkNullTxSettled marks this request's null transaction lookup as settled so
+// hedge and retry wrappers stop without waiting for skipped duplicates or
+// remaining unqueried upstreams.
+func (r *NormalizedRequest) MarkNullTxSettled() {
+	if r != nil {
+		r.nullTxSettled.Store(true)
+	}
+}
+
+// NullTxSettled reports whether nullSweep has already corroborated and settled
+// a null transaction lookup for this request.
+func (r *NormalizedRequest) NullTxSettled() bool {
+	return r != nil && r.nullTxSettled.Load()
+}
+
+// EveryCanonicalUpstreamAnsweredEmpty reports whether every selectable upstream
+// either answered empty/permanently itself or shares a canonical key (as
+// produced by keyFn) with a selectable upstream that did. A transient error or
+// an upstream still in flight on a distinct canonical endpoint returns false.
+func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstream) string) bool {
+	if r == nil || keyFn == nil {
+		return r.EveryUpstreamAnsweredEmpty()
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+
+	selectable := 0
+	var answeredKeys map[string]struct{}
+	var unanswered []Upstream
+	for _, upstream := range r.upstreamList {
+		if !r.matchesUseUpstreamLocked(upstream) {
+			continue
+		}
+		selectable++
+		stored, ok := r.ErrorsByUpstream.Load(upstream)
+		if !ok {
+			unanswered = append(unanswered, upstream)
+			continue
+		}
+		err, _ := stored.(error)
+		if err == nil || (!HasErrorCode(err, ErrCodeEndpointMissingData) && IsRetryableTowardsUpstream(err)) {
+			return false
+		}
+		if answeredKeys == nil {
+			answeredKeys = make(map[string]struct{})
+		}
+		answeredKeys[keyFn(upstream)] = struct{}{}
+	}
+	if selectable == 0 {
+		return false
+	}
+	for _, upstream := range unanswered {
+		if _, covered := answeredKeys[keyFn(upstream)]; !covered {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream Upstream, resp *NormalizedResponse, err error) {

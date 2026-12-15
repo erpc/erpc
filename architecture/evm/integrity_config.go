@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -130,6 +131,38 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 		}
 	}
 	return true
+}
+
+// NullTxLookupQuorum returns the configured null-corroboration quorum for
+// integrity.checks.nullTxLookup (params.quorum), or 0 when unset (sweep every
+// unique canonical endpoint).
+func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
+	if !NullTxLookupOn(n, req) || n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return 0
+	}
+	selector := ""
+	if req != nil {
+		if dirs := req.Directives(); dirs != nil {
+			selector = dirs.IntegritySelector
+		}
+	}
+	s := resolveRequestSettings(n.Config().Integrity, selector)
+	if s == nil {
+		return 0
+	}
+	oc := s.Checks[integrity.NullTxLookup]
+	if oc == nil || len(oc.Params) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(oc.Params["quorum"])
+	if raw == "" {
+		return 0
+	}
+	q, err := strconv.Atoi(raw)
+	if err != nil || q <= 0 {
+		return 0
+	}
+	return q
 }
 
 // trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity

@@ -1011,7 +1011,7 @@ func (e *networkExecutor) runHedge(
 				// transiently errored). Keep the scheduled recovery hedge unless
 				// every upstream answered empty or an outer retry is guaranteed
 				// to take over.
-				if !req.EveryUpstreamAnsweredEmpty() &&
+				if !req.NullTxSettled() && !req.EveryUpstreamAnsweredEmpty() &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nr, nil, attempt) == "") {
 					return false
 				}
@@ -1055,5 +1055,5 @@ func (e *networkExecutor) runHedge(
 // Held for the hedge, every null waited a hedge delay and a second sweep for
 // a transaction that a block or mempool rarely brought within it.
 func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
-	return !consensusSlot && req.EveryUpstreamAnsweredEmpty() && evm.NullTxLookupOn(req.Network(), req)
+	return !consensusSlot && (req.NullTxSettled() || req.EveryUpstreamAnsweredEmpty()) && evm.NullTxLookupOn(req.Network(), req)
 }
