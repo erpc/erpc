@@ -25,6 +25,7 @@ const (
 	chainReceiptsAvailTopic = "chain/receipts/avail"
 	receiptAvailRingCap     = 2048
 	receiptShadowProbeLimit = 16
+	bgReceiptPullBudget     = 100 * time.Millisecond
 )
 
 type receiptAvailHint struct {
@@ -44,10 +45,11 @@ type ReceiptMeshHub struct {
 	scope      transport.Scope
 	store      *mesh.Store
 	availTopic *mesh.Topic[receiptAvailHint]
-	ttl          time.Duration
-	pullBudgetNs atomic.Int64
-	observeOnly  atomic.Bool
-	shadowSem    chan struct{}
+	ttl            time.Duration
+	pullBudgetNs   atomic.Int64
+	bgPullBudgetNs atomic.Int64
+	observeOnly    atomic.Bool
+	shadowSem      chan struct{}
 
 	mu       sync.RWMutex
 	trackers map[string]*ChainTracker // "<projectId>/<networkId>" -> network-wide tracker
@@ -111,9 +113,35 @@ func (h *ReceiptMeshHub) pullBudget() time.Duration {
 	return peerHeldAnswerBudget
 }
 
-// PullBudget returns the bounded wall-clock timeout for peer receipt pulls.
+// PullBudget returns the bounded wall-clock timeout for client-path peer receipt pulls.
 func (h *ReceiptMeshHub) PullBudget() time.Duration {
 	return h.pullBudget()
+}
+
+// SetBackgroundPullBudget overrides the wall-clock timeout used by background
+// ChainTracker receipt fetch jobs when pulling verified receipts from peers.
+// Passing <= 0 restores the default 100ms background pull budget.
+func (h *ReceiptMeshHub) SetBackgroundPullBudget(d time.Duration) {
+	if h == nil {
+		return
+	}
+	h.bgPullBudgetNs.Store(int64(d))
+}
+
+// BackgroundPullBudget returns the bounded wall-clock timeout for background
+// ChainTracker receipt jobs. Background jobs otherwise incur a full upstream
+// RPC round trip, so they use a larger budget than the 5ms client-path cap
+// to avoid aborting cryptographic verification on large blocks.
+func (h *ReceiptMeshHub) BackgroundPullBudget() time.Duration {
+	if h != nil {
+		if d := time.Duration(h.bgPullBudgetNs.Load()); d > 0 {
+			return d
+		}
+		if d := time.Duration(h.pullBudgetNs.Load()); d > bgReceiptPullBudget {
+			return d
+		}
+	}
+	return bgReceiptPullBudget
 }
 
 // SetObserveOnly toggles shadow/observe-only mode on the receipt hub. When
@@ -260,6 +288,16 @@ func (h *ReceiptMeshHub) PullReceipts(
 	if gate != nil && gate.prof().foreignRoots {
 		return nil, "", false
 	}
+	// Pre-gate on local header hash verification before issuing any peer store
+	// RPC so chains whose headers cannot be hash-verified never waste peer I/O
+	// or inflate verify_failed metrics.
+	hdr := localHeader.verifiedCopy.Load()
+	if hdr == nil && localHeader.hashRecomputes() {
+		hdr = localHeader.verifiedCopy.Load()
+	}
+	if hdr == nil || !localHeader.verified.Load() || hdr.hash != hash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
+		return nil, "", false
+	}
 
 	type pullResult struct {
 		r      *heldReceipts
@@ -273,13 +311,23 @@ func (h *ReceiptMeshHub) PullReceipts(
 		raw, peerID, found := h.store.Get(ctx, key, &transport.GetOptions{
 			PreferredPeer: preferred,
 		})
-		if !found || len(raw) == 0 || ctx.Err() != nil {
+		if !found || len(raw) == 0 {
 			resCh <- pullResult{}
+			return
+		}
+		if ctx.Err() != nil {
+			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "timeout").Inc()
+			resCh <- pullResult{peerID: peerID}
 			return
 		}
 		r, err := verifyAndBuildPeerLogs(ctx, raw, hash, localHeader, wantIndex)
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "timeout").Inc()
+			resCh <- pullResult{peerID: peerID}
+			return
+		}
+		if errors.Is(err, errPeerReceiptsUnsupported) {
+			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported").Inc()
 			resCh <- pullResult{peerID: peerID}
 			return
 		}
@@ -299,7 +347,10 @@ func (h *ReceiptMeshHub) PullReceipts(
 	}
 }
 
-var errPeerReceiptsUnauthenticated = errors.New("peer receipts failed commitment verification")
+var (
+	errPeerReceiptsUnauthenticated = errors.New("peer receipts failed commitment verification")
+	errPeerReceiptsUnsupported     = errors.New("peer receipts use unsupported transaction type")
+)
 
 type verifiedPeerLogJSON struct {
 	Address          string   `json:"address"`
@@ -417,6 +468,12 @@ func verifyAndBuildPeerLogs(
 		var rcpt gethtypes.Receipt
 		if err := rcpt.UnmarshalJSON(item); err != nil {
 			return nil, err
+		}
+		// Standard Ethereum trie commitment verification only supports legacy
+		// through EIP-7702 receipt types; custom L2 deposit/system receipt types
+		// fail closed without inflating cryptographic verify_failed alerts.
+		if rcpt.Type > gethtypes.SetCodeTxType {
+			return nil, errPeerReceiptsUnsupported
 		}
 		// Reject malformed/null log entries before invoking geth's CreateBloom
 		// (which dereferences every *types.Log pointer in rcpt.Logs).
