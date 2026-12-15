@@ -128,6 +128,9 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 			ttl = cfg.Pipelines.ChainTracker.ReceiptsTtl.Duration()
 		}
 		r.receiptHub = evm.NewReceiptMeshHub(m, scope, ttl)
+		if cfg != nil && cfg.Pipelines != nil && cfg.Pipelines.ChainTracker.IsObserveOnly() {
+			r.receiptHub.SetObserveOnly(true)
+		}
 	}
 	for _, pp := range r.preparedProjects {
 		if pp != nil && pp.networksRegistry != nil {

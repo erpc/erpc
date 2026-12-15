@@ -19,10 +19,12 @@ import (
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/mesh/transport/direct"
 	redistransport "github.com/erpc/erpc/mesh/transport/redis"
+	"github.com/erpc/erpc/telemetry"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethtypes "github.com/ethereum/go-ethereum/core/types"
 	gethtrie "github.com/ethereum/go-ethereum/trie"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -220,6 +222,8 @@ func TestChainTracker_HeldAnswersLocalPeerReorgAndNoMemo(t *testing.T) {
 
 	hubA := NewReceiptMeshHub(mA, transport.ScopeRegion, time.Minute)
 	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubA.SetPullBudget(250 * time.Millisecond)
+	hubB.SetPullBudget(250 * time.Millisecond)
 
 	netA := &namedLogOnlyNet{proj: "main", id: "evm:1"}
 	netB := &namedLogOnlyNet{proj: "main", id: "evm:1"}
@@ -705,9 +709,9 @@ func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T)
 
 	discA := discovery.NewStaticDiscoverer(nil)
 	discB := discovery.NewStaticDiscoverer(nil)
-	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 25 * time.Millisecond})
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
-	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 25 * time.Millisecond})
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
 	require.NoError(t, err)
@@ -750,6 +754,8 @@ func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T)
 	tB := StartChainTrackers(ctx, netB)
 	hubA := NewReceiptMeshHub(mA, transport.ScopeRegion, time.Minute)
 	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubA.SetPullBudget(250 * time.Millisecond)
+	hubB.SetPullBudget(250 * time.Millisecond)
 	hubA.RegisterTracker("main", "evm:1", tA)
 	hubB.RegisterTracker("main", "evm:1", tB)
 
@@ -812,6 +818,91 @@ func TestChainTracker_BackgroundReceiptOwnerDedupAndWaiterFallback(t *testing.T)
 	waiterNet.mu.Unlock()
 	_, okCanon := waiterTracker.resolveReceipts(ctx, h100, 100)
 	require.False(t, okCanon, "resolveReceipts must return unavailable for log-only peer records")
+}
+
+func TestChainTracker_ReceiptMeshObserveOnlyNeverSuppressesOrMutates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "shadow-pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "shadow-pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("e1", 99))
+	tx1 := gethcommon.HexToHash(testHash("e2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("e3", 7))
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x44}, true)
+
+	netA := &meshReceiptSweepNet{
+		proj:     "main",
+		id:       "evm:1",
+		receipts: map[string]json.RawMessage{h100: receipts100},
+		delay:    map[string]time.Duration{h100: 10 * time.Millisecond},
+	}
+	netB := &meshReceiptSweepNet{
+		proj:     "main",
+		id:       "evm:1",
+		receipts: map[string]json.RawMessage{h100: receipts100},
+		delay:    map[string]time.Duration{h100: 10 * time.Millisecond},
+	}
+
+	tA := StartChainTrackers(ctx, netA)
+	tB := StartChainTrackers(ctx, netB)
+	hubA := NewReceiptMeshHub(mA, transport.ScopeRegion, time.Minute)
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubA.SetPullBudget(250 * time.Millisecond)
+	hubB.SetPullBudget(250 * time.Millisecond)
+	hubA.SetObserveOnly(true)
+	hubB.SetObserveOnly(true)
+	hubA.RegisterTracker("main", "evm:1", tA)
+	hubB.RegisterTracker("main", "evm:1", tB)
+
+	tA.Observe("u1", hdr100, true)
+	tB.Observe("u1", hdr100, true)
+	tA.Sync(ctx)
+	tB.Sync(ctx)
+
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+
+	beforeHits := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_hit",
+	))
+	tA.mb.put(trackerMsg{kind: msgCall, fn: func() { tA.startJob(tA.heldHeader(b100), true) }})
+	tB.mb.put(trackerMsg{kind: msgCall, fn: func() { tB.startJob(tB.heldHeader(b100), true) }})
+
+	require.Eventually(t, func() bool {
+		return tA.heldReceiptsOf(b100) != nil && tB.heldReceiptsOf(b100) != nil &&
+			netA.fetches.Load() == 1 && netB.fetches.Load() == 1
+	}, 2*time.Second, 15*time.Millisecond, "observeOnly must never suppress either pod's upstream receipt fetch")
+	require.False(t, tA.heldReceiptsOf(b100).fromLogs, "observeOnly must preserve canonical local receipts on pod A")
+	require.False(t, tB.heldReceiptsOf(b100).fromLogs, "observeOnly must preserve canonical local receipts on pod B")
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_hit",
+		)) >= beforeHits+1
+	}, 2*time.Second, 15*time.Millisecond, "observeOnly non-owner must still record shadow_job_hit telemetry")
 }
 
 type budgetLogOnlyNet struct {
