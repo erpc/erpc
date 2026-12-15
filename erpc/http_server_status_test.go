@@ -394,4 +394,74 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 		body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
 		require.Equal(t, http.StatusOK, determineResponseStatusCode(body))
 	})
+
+	t.Run("uncorroborated 1-1 SVM permanent miss and retryable 429 preserves HTTP 429 in both ID orders", func(t *testing.T) {
+		svmPermMiss := func() error {
+			return common.NewErrEndpointMissingData(
+				common.NewErrJsonRpcExceptionInternal(
+					-32009,
+					common.JsonRpcErrorNumber(-32009),
+					"Slot 123 was skipped, or missing in long-term storage",
+					nil,
+					nil,
+				),
+				nil,
+			)
+		}
+		newSvmReq := func() *common.NormalizedRequest {
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[123]}`,
+			))
+			req.SetNetwork(&Network{networkId: "svm:mainnet-beta"})
+			return req
+		}
+		for _, tc := range []struct {
+			name   string
+			causes map[string]error
+		}{
+			{
+				name: "missing_upstream_sorts_first",
+				causes: map[string]error{
+					"up-a-miss": svmPermMiss(),
+					"up-b-429":  retryableCapacityCause("rate limited"),
+				},
+			},
+			{
+				name: "throttled_upstream_sorts_first",
+				causes: map[string]error{
+					"up-a-429":  retryableCapacityCause("rate limited"),
+					"up-b-miss": svmPermMiss(),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bundle := wrappedExhaustedBundle(tc.causes)
+				body := buildErrorResponseBody(newSvmReq(), bundle, bundle, nil, common.ArchitectureSvm)
+				require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(body, common.ArchitectureSvm))
+			})
+		}
+	})
+
+	t.Run("mixed execution exception and non-retryable sender limit preserves HTTP 429", func(t *testing.T) {
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(
+				-32000,
+				common.JsonRpcErrorCallException,
+				"execution reverted",
+				nil,
+				nil,
+			),
+		)
+		causes := map[string]error{
+			"up-a-exec":  execErr,
+			"up-b-limit": opStackSenderRateLimitCause(t),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newSendRawTxRequest(t), bundle, bundle, nil)
+		resp, ok := body.(*HttpJsonRpcErrorResponse)
+		require.True(t, ok)
+		errObj := resp.Error.(map[string]interface{})
+		require.Contains(t, errObj["message"], "execution reverted")
+		require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(resp))
+	})
 }

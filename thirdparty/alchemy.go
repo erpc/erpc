@@ -699,11 +699,12 @@ func (v *AlchemyVendor) GetVendorSpecificErrorIfAny(req *common.NormalizedReques
 			resp != nil &&
 			resp.StatusCode == http.StatusOK &&
 			strings.Contains(strings.ToLower(msg), "request limit reached") {
-			// Alchemy returns HTTP 200 with JSON-RPC -32011 "request limit reached"
-			// when an internal backend lookup exhausts its retry/search cap (for
-			// example, eth_getLogs for an unknown blockHash). Genuine account rate
-			// limits return HTTP 429. Classify as a server-side failure so eRPC
-			// retries other upstreams without surfacing HTTP 429 (-32005).
+			// Observed signature on Alchemy (e.g. eth_getLogs with an unknown
+			// blockHash): HTTP 200 with JSON-RPC -32011 "request limit reached".
+			// Leave HTTP 429 responses to the generic capacity-exceeded normalizer,
+			// and classify this HTTP 200 signature as a retryable server-side
+			// exception so eRPC tries other upstreams without surfacing HTTP 429
+			// (-32005). See docs/pages/reference/errors.mdx.
 			return common.NewErrEndpointServerSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					code,

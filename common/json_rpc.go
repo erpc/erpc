@@ -2315,12 +2315,12 @@ func isBlockUnavailableVerdict(err error) bool {
 	return agreed > 0
 }
 
-// dominantCauseCode returns the semantic error code of one per-upstream cause
+// DominantCauseCode returns the semantic error code of one per-upstream cause
 // inside ErrUpstreamsExhausted, peeling off outer transport/retry envelopes
 // (ErrUpstreamRequest, ErrFailsafeRetryExceeded) that upstream attempts carry.
 // Without unwrapping them, every wrapped cause tallies under the envelope code
 // and the dominance scan degrades into picking the alphabetically first upstream.
-func dominantCauseCode(err error) ErrorCode {
+func DominantCauseCode(err error) ErrorCode {
 	var last ErrorCode
 	for cur := err; cur != nil; {
 		se, ok := cur.(StandardError)
@@ -2371,7 +2371,7 @@ func TranslateToJsonRpcException(err error) error {
 			domCode     ErrorCode
 		)
 		for _, cause := range erx.Errors() {
-			c := dominantCauseCode(cause)
+			c := DominantCauseCode(cause)
 			if c == "" {
 				continue
 			}
