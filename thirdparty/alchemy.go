@@ -674,7 +674,7 @@ func (v *AlchemyVendor) GenerateConfigs(ctx context.Context, logger *zerolog.Log
 
 func (v *AlchemyVendor) GetVendorSpecificErrorIfAny(req *common.NormalizedRequest, resp *http.Response, jrr interface{}, details map[string]interface{}) error {
 	bodyMap, ok := jrr.(*common.JsonRpcResponse)
-	if !ok {
+	if !ok || bodyMap == nil || bodyMap.Error == nil {
 		return nil
 	}
 
@@ -694,6 +694,27 @@ func (v *AlchemyVendor) GetVendorSpecificErrorIfAny(req *common.NormalizedReques
 					nil,
 					details,
 				),
+			)
+		} else if code == -32011 &&
+			resp != nil &&
+			resp.StatusCode == http.StatusOK &&
+			strings.Contains(strings.ToLower(msg), "request limit reached") {
+			// Observed signature on Alchemy (e.g. eth_getLogs with an unknown
+			// blockHash): HTTP 200 with JSON-RPC -32011 "request limit reached".
+			// Leave HTTP 429 responses to the generic capacity-exceeded normalizer,
+			// and classify this HTTP 200 signature as a retryable server-side
+			// exception so eRPC tries other upstreams without surfacing HTTP 429
+			// (-32005). See docs/pages/reference/errors.mdx.
+			return common.NewErrEndpointServerSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					code,
+					common.JsonRpcErrorServerSideException,
+					msg,
+					nil,
+					details,
+				),
+				nil,
+				resp.StatusCode,
 			)
 		} else if code >= -32099 && code <= -32599 || code >= -32603 && code <= -32699 || code >= -32701 && code <= -32768 {
 			// For invalid request errors (codes above), there is a high chance that the error is due to a mistake that the user

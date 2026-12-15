@@ -1046,3 +1046,111 @@ func TestChainTracker_CheckHeldLogsShadowDoesNotScheduleBloomTrustChecks(t *test
 		return net.fetches.Load() >= 1
 	}, 2*time.Second, 15*time.Millisecond, "active HeldLogs should still schedule bloom trust on a cold tracker")
 }
+
+func TestChainTracker_HasHeldTxReceiptIsZeroDecodeAndRejectsOrphan(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	parent99 := gethcommon.HexToHash(testHash("g1", 99))
+	tx1 := gethcommon.HexToHash(testHash("g2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("g3", 7))
+
+	hdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x11}, true)
+	hdr100b, _, _ := buildVerifiedBlockAndReceipts(t, 100, parent99, gethcommon.HexToHash(testHash("g2", 2)), addr1, topic0, []byte{0x22}, true)
+
+	net := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	trk := StartChainTrackers(ctx, net)
+	trk.SetServeHeldAnswers(true)
+	trk.Observe("u1", hdr100, true)
+	trk.Sync(ctx)
+
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+	p100, err := parseReceipts(rcpts100, b100, trk.heldHeader(b100), false, true)
+	require.NoError(t, err)
+	trk.mb.put(trackerMsg{kind: msgCall, fn: func() { trk.holdReceipts(p100, "u1") }})
+	trk.Sync(ctx)
+
+	require.True(t, trk.HasHeldTxReceipt(tx1.Hex()), "indexed canonical tx must match via HasHeldTxReceipt")
+	require.Nil(t, p100.txByHash, "HasHeldTxReceipt must not trigger sync.Once block receipt unmarshaling")
+
+	// Reorg block 100 to an alternate hash: HasHeldTxReceipt must reject the orphaned block.
+	trk.Observe("u1", hdr100b, true)
+	trk.Observe("u2", hdr100b, true)
+	trk.Sync(ctx)
+	require.False(t, trk.HasHeldTxReceipt(tx1.Hex()), "orphaned block tx must not count as held")
+	require.Nil(t, p100.txByHash)
+}
+
+func TestReceiptMeshHub_PullReceiptsSeparatesTimeoutFromVerifyFailed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "to-pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "to-pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("h1", 99))
+	tx1 := gethcommon.HexToHash(testHash("h2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("h3", 7))
+	hdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x77}, true)
+
+	net := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	trk := StartChainTrackers(ctx, net)
+	trk.Observe("u1", hdr100, true)
+	trk.Sync(ctx)
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+	localHdr := trk.heldHeader(b100)
+	require.NotNil(t, localHdr)
+
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	// Return a valid payload from Pod A, then cancel ctx right after store.Get returns so
+	// verifyAndBuildPeerLogs sees a canceled context instead of a corrupt payload.
+	gotStore := make(chan struct{}, 1)
+	pctx, pcancel := context.WithCancel(ctx)
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		select {
+		case gotStore <- struct{}{}:
+		default:
+		}
+		// Cancel caller context immediately after sending the body so verification observes ctx.Canceled.
+		go func() {
+			time.Sleep(1 * time.Millisecond)
+			pcancel()
+		}()
+		return rcpts100, true, nil
+	}, nil)
+
+	beforeVerifyFailed := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed",
+	))
+	_, _, _ = hubB.PullReceipts(pctx, "main", "evm:1", b100, localHdr, trk.fetch.bloom, true)
+	<-gotStore
+	time.Sleep(25 * time.Millisecond)
+	afterVerifyFailed := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed",
+	))
+	require.Equal(t, beforeVerifyFailed, afterVerifyFailed, "context cancellation during PullReceipts must not increment verify_failed")
+}
