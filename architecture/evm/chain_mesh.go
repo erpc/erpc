@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/common"
@@ -42,7 +43,8 @@ type ReceiptMeshHub struct {
 	scope      transport.Scope
 	store      *mesh.Store
 	availTopic *mesh.Topic[receiptAvailHint]
-	ttl        time.Duration
+	ttl          time.Duration
+	pullBudgetNs atomic.Int64
 
 	mu       sync.RWMutex
 	trackers map[string]*ChainTracker // "<projectId>/<networkId>" -> network-wide tracker
@@ -85,6 +87,24 @@ func NewReceiptMeshHub(m *mesh.Mesh, scope transport.Scope, ttl time.Duration) *
 		}
 	})
 	return hub
+}
+
+// SetPullBudget overrides the per-request peer pull budget used when serving
+// held tip answers from peers. Passing <= 0 restores the default 5ms budget.
+func (h *ReceiptMeshHub) SetPullBudget(d time.Duration) {
+	if h == nil {
+		return
+	}
+	h.pullBudgetNs.Store(int64(d))
+}
+
+func (h *ReceiptMeshHub) pullBudget() time.Duration {
+	if h != nil {
+		if d := time.Duration(h.pullBudgetNs.Load()); d > 0 {
+			return d
+		}
+	}
+	return peerHeldAnswerBudget
 }
 
 func trackerScopeKey(projectId, networkId string) string {
