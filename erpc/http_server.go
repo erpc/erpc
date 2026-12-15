@@ -1917,6 +1917,7 @@ func statusCauseForBundle(origErr, pruned error) error {
 	}
 	activeVotes := 0
 	verdictVotes := 0
+	prunedPermanent := verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(pruned)
 	for _, cause := range ex.Errors() {
 		if !common.IsRetryableTowardNetwork(cause) &&
 			common.HasErrorCode(
@@ -1924,7 +1925,10 @@ func statusCauseForBundle(origErr, pruned error) error {
 				common.ErrCodeEndpointCapacityExceeded,
 				common.ErrCodeEndpointUnauthorized,
 			) {
-			return cause
+			// Return the full origErr bundle (not just cause) so both HTTP
+			// status (429/401) and billability (e.g. sibling execution revert)
+			// see the complete set of upstream outcomes.
+			return origErr
 		}
 		c := common.DominantCauseCode(cause)
 		if c == common.ErrCodeUpstreamRequestSkipped {
@@ -1932,6 +1936,9 @@ func statusCauseForBundle(origErr, pruned error) error {
 		}
 		activeVotes++
 		if c == verdictCode {
+			if verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(cause) != prunedPermanent {
+				continue
+			}
 			verdictVotes++
 		}
 	}

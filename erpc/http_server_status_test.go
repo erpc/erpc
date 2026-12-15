@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -397,11 +398,25 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 
 	t.Run("uncorroborated 1-1 SVM permanent miss and retryable 429 preserves HTTP 429 in both ID orders", func(t *testing.T) {
 		svmPermMiss := func() error {
-			return common.NewErrEndpointMissingData(
+			err := common.NewErrEndpointMissingData(
 				common.NewErrJsonRpcExceptionInternal(
 					-32009,
 					common.JsonRpcErrorNumber(-32009),
 					"Slot 123 was skipped, or missing in long-term storage",
+					nil,
+					nil,
+				),
+				nil,
+			)
+			err.(*common.ErrEndpointMissingData).WithPermanentMissingData(true)
+			return err
+		}
+		svmTransientMiss := func() error {
+			return common.NewErrEndpointMissingData(
+				common.NewErrJsonRpcExceptionInternal(
+					-32004,
+					common.JsonRpcErrorNumber(-32004),
+					"Block not available for slot 123",
 					nil,
 					nil,
 				),
@@ -433,6 +448,22 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 					"up-b-miss": svmPermMiss(),
 				},
 			},
+			{
+				name: "permanent_and_transient_miss_with_429_perm_first",
+				causes: map[string]error{
+					"up-a-perm":      svmPermMiss(),
+					"up-b-transient": svmTransientMiss(),
+					"up-c-429":       retryableCapacityCause("rate limited"),
+				},
+			},
+			{
+				name: "permanent_and_transient_miss_with_429_transient_first",
+				causes: map[string]error{
+					"up-a-transient": svmTransientMiss(),
+					"up-b-perm":      svmPermMiss(),
+					"up-c-429":       retryableCapacityCause("rate limited"),
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bundle := wrappedExhaustedBundle(tc.causes)
@@ -440,9 +471,20 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 				require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(body, common.ArchitectureSvm))
 			})
 		}
+
+		t.Run("two_permanent_misses_with_429_corroborate_HTTP_200", func(t *testing.T) {
+			causes := map[string]error{
+				"up-a-429":   retryableCapacityCause("rate limited"),
+				"up-b-perm1": svmPermMiss(),
+				"up-c-perm2": svmPermMiss(),
+			}
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newSvmReq(), bundle, bundle, nil, common.ArchitectureSvm)
+			require.Equal(t, http.StatusOK, determineResponseStatusCode(body, common.ArchitectureSvm))
+		})
 	})
 
-	t.Run("mixed execution exception and non-retryable sender limit preserves HTTP 429", func(t *testing.T) {
+	t.Run("mixed execution exception and non-retryable sender limit preserves HTTP 429 and billability", func(t *testing.T) {
 		execErr := common.NewErrEndpointExecutionException(
 			common.NewErrJsonRpcExceptionInternal(
 				-32000,
@@ -463,5 +505,7 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 		errObj := resp.Error.(map[string]interface{})
 		require.Contains(t, errObj["message"], "execution reverted")
 		require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(resp))
+		require.True(t, isBillableItem(context.Background(), resp),
+			"execution revert must remain billable even when a sibling non-retryable 429 sets HTTP 429")
 	})
 }
