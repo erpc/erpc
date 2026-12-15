@@ -146,33 +146,50 @@ func (t *ChainTracker) HeldBlockReceipts(_ context.Context, ref string, requireC
 	return nil, "", false
 }
 
-// HeldTxReceipt answers eth_getTransactionReceipt from held full block receipts
-// in memory. A miss always returns (nil, false) — it never synthesizes null.
-func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
+func (t *ChainTracker) heldTxReceiptRecord(txHash string) (*heldReceipts, string, bool) {
 	if t == nil || txHash == "" {
-		return nil, false
+		return nil, "", false
 	}
 	norm := strings.ToLower(strings.TrimSpace(txHash))
 	v, ok := t.txIndex.Load(norm)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	blockKey, ok := v.(string)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	rv, ok := t.receipts.Load(blockKey)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	r := rv.(*heldReceipts)
-	if r == nil || r.fromLogs || r.number < 0 {
-		return nil, false
+	if r == nil || r.fromLogs || len(r.raw) == 0 || r.number < 0 {
+		return nil, "", false
 	}
-	// Never serve a transaction receipt from an orphaned/reorged-out block:
+	// Never serve or count a transaction receipt from an orphaned/reorged-out block:
 	// require the receipt's block to still be pinned on the canonical view.
 	pin, pinned := t.View().PinAt(uint64(r.number))
 	if !pinned || pin.Hash != r.hash {
+		return nil, "", false
+	}
+	return r, norm, true
+}
+
+// HasHeldTxReceipt reports whether txHash is indexed in a canonically pinned
+// full heldReceipts block without decoding the block's receipts or initializing
+// the lazy per-tx map. Used by observeOnly shadow mode for O(1) zero-decode
+// coverage measurement.
+func (t *ChainTracker) HasHeldTxReceipt(txHash string) bool {
+	_, _, ok := t.heldTxReceiptRecord(txHash)
+	return ok
+}
+
+// HeldTxReceipt answers eth_getTransactionReceipt from held full block receipts
+// in memory. A miss always returns (nil, false) — it never synthesizes null.
+func (t *ChainTracker) HeldTxReceipt(txHash string) (json.RawMessage, bool) {
+	r, norm, ok := t.heldTxReceiptRecord(txHash)
+	if !ok {
 		return nil, false
 	}
 	return r.txReceipt(norm)
