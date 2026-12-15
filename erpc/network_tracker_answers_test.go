@@ -378,7 +378,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.NotEqual(t, common.SourceTracker, skipSrc, "SkipCacheRead request must never receive a leader's tracker hit")
 	require.Greater(t, upstreamLogCalls.Load(), beforeMixed)
 
-	// 4. ObserveOnly shadow mode samples shadow_* metrics without serving from <tracker>.
+	// 4. ObserveOnly shadow mode runs eth_getLogs probes off-path without serving from <tracker>.
 	observe := true
 	nwB.meshCfg.Pipelines.ChainTracker.ObserveOnly = &observe
 	beforeCalls := upstreamLogCalls.Load()
@@ -392,10 +392,29 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	_, shadowLbl := respShadow.SourceLabels()
 	require.NotEqual(t, common.SourceTracker, shadowLbl)
 	require.Greater(t, upstreamLogCalls.Load(), beforeCalls, "observeOnly must still forward to upstream")
-	afterShadow := testutil.ToFloat64(telemetry.CounterHandle(
-		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_bloom_empty",
+		)) == beforeShadow+1
+	}, 2*time.Second, 10*time.Millisecond, "observeOnly must increment shadow_bloom_empty counter off-path")
+
+	// Also verify off-path shadow_local on block 100 (already held on Pod B from step 1).
+	beforeShadowLocal := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_local",
 	))
-	require.Equal(t, beforeShadow+1, afterShadow, "observeOnly must increment shadow_* counter")
+	beforeShadowLocalCalls := upstreamLogCalls.Load()
+	reqShadowLocal := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":31,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s","topics":["%s"]}]}`, h100, strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()))))
+	respShadowLocal, err := nwB.Forward(cancelB, reqShadowLocal)
+	require.NoError(t, err)
+	require.NotNil(t, respShadowLocal)
+	_, shadowLocalLbl := respShadowLocal.SourceLabels()
+	require.NotEqual(t, common.SourceTracker, shadowLocalLbl, "observeOnly shadow_local must never serve from <tracker>")
+	require.Greater(t, upstreamLogCalls.Load(), beforeShadowLocalCalls, "observeOnly shadow_local must forward to upstream")
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_local",
+		)) == beforeShadowLocal+1
+	}, 2*time.Second, 10*time.Millisecond, "observeOnly must increment shadow_local counter off-path")
 
 	// 5. ObserveOnly async shadow_peer probe: block 102 is held ONLY on Pod A.
 	// Pod B forwards eth_getLogs straight to upstream, does NOT cache peer
@@ -435,7 +454,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	// Verify shadow_peer did NOT mutate Pod B's local ChainTracker receipt memory.
 	f102 := logfilter.Parse([]any{map[string]any{"blockHash": h102, "address": strings.ToLower(addr1.Hex())}})
 	require.NotNil(t, f102)
-	_, _, localHitAfterShadow := nwB.chainTracker.HeldLogsReadOnly(cancelB, f102, false)
+	_, localHitAfterShadow := nwB.chainTracker.CheckHeldLogsShadow(cancelB, f102, false)
 	require.False(t, localHitAfterShadow, "observeOnly async shadow_peer probe must not mutate local ChainTracker memory")
 }
 
