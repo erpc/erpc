@@ -427,3 +427,60 @@ func TestWaitCap_FireAndForgetDoesNotSealWaivers(t *testing.T) {
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeConsensusCompositionDispute),
 		"fire-and-forget wait-cap must not seal the bag and waive a still-running round, got: %v", err)
 }
+
+// TestWaitCap_NotArmedByClientLimitRefusal verifies that instant pre-execution
+// -38026 ClientLimitExceededError refusals do not arm maxWaitOnEmpty and cancel
+// a slower higher-cap participant that is actively executing the simulation.
+func TestWaitCap_NotArmedByClientLimitRefusal(t *testing.T) {
+	logger := zerolog.New(zerolog.NewTestWriter(t))
+	u1 := common.NewFakeUpstream("low-1")
+	u2 := common.NewFakeUpstream("low-2")
+	u3 := common.NewFakeUpstream("high-3")
+
+	pol := newBuilder().
+		WithLogger(&logger).
+		WithMaxParticipants(3).
+		WithAgreementThreshold(2).
+		WithLowParticipantsBehavior(common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult).
+		WithMaxWaitOnEmpty(common.NewStaticDuration(25 * time.Millisecond)).
+		Build()
+
+	req := newTestRequest()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	limitErr := func(u common.Upstream) error {
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
+		)
+		if se, ok := execErr.(common.StandardError); ok {
+			if base := se.Base(); base != nil {
+				base.WithRetryableTowardNetwork(true)
+				base.WithRetryableTowardUpstream(false)
+			}
+		}
+		return common.NewErrUpstreamRequest(execErr, u, "evm:123", "eth_simulateV1", 0, 1, 0, 0)
+	}
+
+	var slot atomic.Int32
+	resp, err := pol.Run(ctx, req, func(slotCtx context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		switch slot.Add(1) {
+		case 1:
+			return nil, limitErr(u1)
+		case 2:
+			return nil, limitErr(u2)
+		default:
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return validResponseWithValue("0xsimok").SetUpstream(u3), nil
+			case <-slotCtx.Done():
+				return nil, slotCtx.Err()
+			}
+		}
+	})
+	require.NoError(t, err, "fast -38026 refusals must not arm maxWaitOnEmpty and cancel the executing participant")
+	require.NotNil(t, resp)
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, `["0xsimok"]`, string(jrr.GetResultBytes()))
+}
