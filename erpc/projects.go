@@ -439,7 +439,7 @@ func (p *PreparedProject) dispatchShadow(
 	err error,
 	finality common.DataFinalityState,
 ) {
-	shadows := p.shadowTargets(network, method, network.ShadowUpstreams())
+	shadows := p.shadowTargets(network, nq, method, network.ShadowUpstreams())
 	if len(shadows) == 0 {
 		return
 	}
@@ -451,6 +451,9 @@ func (p *PreparedProject) dispatchShadow(
 			} else {
 				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
 			}
+			return
+		}
+		if common.IsTxBroadcastMethod(method) && jrr.Error != nil {
 			return
 		}
 		jrc, cerr := jrr.Clone()
@@ -466,6 +469,9 @@ func (p *PreparedProject) dispatchShadow(
 		cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
 		cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
 		go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, finality)
+		return
+	}
+	if common.IsTxBroadcastMethod(method) {
 		return
 	}
 	if shouldMirrorPrimaryError(nq, err) {

@@ -72,13 +72,17 @@ func (b *PeerBreaker) IsOpen(peerID string, now time.Time) bool {
 	return now.Before(st.openUntil)
 }
 
-func (b *PeerBreaker) RecordSuccess(peerID string) {
+func (b *PeerBreaker) RecordSuccess(peerID string) (closed bool) {
 	if b == nil || peerID == "" {
-		return
+		return false
 	}
 	b.mu.Lock()
-	delete(b.states, peerID)
+	if st, ok := b.states[peerID]; ok {
+		closed = !st.openUntil.IsZero()
+		delete(b.states, peerID)
+	}
 	b.mu.Unlock()
+	return closed
 }
 
 func (b *PeerBreaker) RecordFailure(peerID string, now time.Time) (opened bool) {
