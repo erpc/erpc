@@ -186,7 +186,7 @@ type EvmStatePoller struct {
 
 	sharedStateRegistry data.SharedStateRegistry
 
-	// Regional Redis Head Mesh (opt-in via sharedState.headMesh.enabled).
+	// Regional Head Mesh (opt-in via sharedState.headMesh.enabled or mesh.enabled).
 	sharedHead         data.SharedHeadVariable
 	headMeshCfg        *common.HeadMeshConfig
 	headMeshMu         sync.RWMutex
@@ -197,6 +197,17 @@ type EvmStatePoller struct {
 	sharedLeaderAt     time.Time // send time of the last lease holder's head
 	sharedLeaderRun    int       // that pod's on-time heads in a row
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
+
+	// Optional observe-only shadow Head Mesh running side-by-side with an
+	// active primary SharedStateRegistry (guarded by headMeshMu). Never mutates
+	// local head state or skips live upstream fetches.
+	shadowHead       data.SharedHeadVariable
+	shadowHeadCfg    *common.HeadMeshConfig
+	shadowHeadAt     time.Time
+	shadowLeaderBy   string
+	shadowLeaderAt   time.Time
+	shadowLeaderRun  int
+	shadowLeaseUntil time.Time
 
 	stateMu sync.RWMutex
 

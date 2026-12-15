@@ -72,6 +72,14 @@ type HeadMeshRegistry interface {
 	GetSharedHead(key string) SharedHeadVariable
 }
 
+// ShadowHeadMeshProvider is optionally implemented by a SharedStateRegistry
+// when an observe-only secondary Head Mesh (e.g., direct HTTP/2 Peer Mesh)
+// shadows an active primary SharedStateRegistry side by side for production
+// telemetry comparison without altering live traffic.
+type ShadowHeadMeshProvider interface {
+	ShadowHeadMeshRegistry() HeadMeshRegistry
+}
+
 type sharedHeadVariable struct {
 	registry  *sharedStateRegistry
 	connector HeadMeshConnector

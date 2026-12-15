@@ -130,6 +130,59 @@ func NewSharedStateRegistry(
 	return data.NewSharedStateRegistryWithConnector(appCtx, logger, cfg, m.Self().ID, adapter)
 }
 
+type shadowHeadMeshWrapper struct {
+	data.SharedStateRegistry
+	primaryHeadMesh data.HeadMeshRegistry
+	shadowHeadMesh  data.HeadMeshRegistry
+}
+
+var (
+	_ data.SharedStateRegistry    = (*shadowHeadMeshWrapper)(nil)
+	_ data.HeadMeshRegistry       = (*shadowHeadMeshWrapper)(nil)
+	_ data.ShadowHeadMeshProvider = (*shadowHeadMeshWrapper)(nil)
+)
+
+func (w *shadowHeadMeshWrapper) HeadMeshConfig() *common.HeadMeshConfig {
+	if w.primaryHeadMesh != nil {
+		return w.primaryHeadMesh.HeadMeshConfig()
+	}
+	return nil
+}
+
+func (w *shadowHeadMeshWrapper) HeadMeshInstanceID() string {
+	if w.primaryHeadMesh != nil {
+		return w.primaryHeadMesh.HeadMeshInstanceID()
+	}
+	return ""
+}
+
+func (w *shadowHeadMeshWrapper) GetSharedHead(key string) data.SharedHeadVariable {
+	if w.primaryHeadMesh != nil {
+		return w.primaryHeadMesh.GetSharedHead(key)
+	}
+	return nil
+}
+
+func (w *shadowHeadMeshWrapper) ShadowHeadMeshRegistry() data.HeadMeshRegistry {
+	return w.shadowHeadMesh
+}
+
+// WithShadowHeadMesh wraps primary so all live SharedStateRegistry and
+// HeadMeshRegistry operations continue targeting primary (for example, an
+// existing Redis shared state) untouched, while EvmStatePoller also mirrors
+// heads through shadow in strict observe-only mode for side-by-side telemetry.
+func WithShadowHeadMesh(primary data.SharedStateRegistry, shadow data.HeadMeshRegistry) data.SharedStateRegistry {
+	if primary == nil || shadow == nil {
+		return primary
+	}
+	primaryHM, _ := primary.(data.HeadMeshRegistry)
+	return &shadowHeadMeshWrapper{
+		SharedStateRegistry: primary,
+		primaryHeadMesh:     primaryHM,
+		shadowHeadMesh:      shadow,
+	}
+}
+
 func (a *ConnectorAdapter) Id() string {
 	return "mesh-" + a.mesh.Self().ID
 }
