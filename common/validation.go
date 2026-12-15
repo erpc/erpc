@@ -247,7 +247,8 @@ func (r *RateLimiterConfig) Validate() error {
 }
 
 func (b *RateLimitBudgetConfig) Validate() error {
-	if len(b.Rules) == 0 {
+	hasGetLogsLimits := b.GetLogsMaxAllowedRange > 0 || len(b.GetLogsMaxAllowedRangeByNetwork) > 0
+	if len(b.Rules) == 0 && !hasGetLogsLimits {
 		return fmt.Errorf("rateLimiter.*.budget.rules is required, add at least one rule")
 	}
 	for _, rule := range b.Rules {
@@ -258,6 +259,17 @@ func (b *RateLimitBudgetConfig) Validate() error {
 	for method, units := range b.CreditUnits {
 		if units < 0 {
 			return fmt.Errorf("rateLimiter.*.budget.creditUnits.%s must not be negative", method)
+		}
+	}
+	if b.GetLogsMaxAllowedRange < 0 {
+		return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRange must not be negative, got %d", b.GetLogsMaxAllowedRange)
+	}
+	for pattern, maxRange := range b.GetLogsMaxAllowedRangeByNetwork {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork pattern must not be empty")
+		}
+		if maxRange <= 0 {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork.%s must be > 0, got %d", pattern, maxRange)
 		}
 	}
 	return nil
