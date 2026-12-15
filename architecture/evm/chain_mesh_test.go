@@ -994,4 +994,55 @@ func TestChainTracker_HeldLogsRespectsMaxResponseBytesAndSkipsTxIndexWhenDisable
 	}})
 	_, _, okMerged := tCap.HeldLogs(ctx, fBoth, false)
 	require.False(t, okMerged, "merged held range exceeding GetLogsMaxResponseBytes must fall through")
+
+	// Shadow check enforces the exact same response-size budget without serializing bytes.
+	shadowSingleSrc, okShadowSingle := tCap.CheckHeldLogsShadow(ctx, f100, false)
+	require.True(t, okShadowSingle)
+	require.Equal(t, "local", shadowSingleSrc)
+	_, okShadowMerged := tCap.CheckHeldLogsShadow(ctx, fBoth, false)
+	require.False(t, okShadowMerged, "shadow check must also decline merged range exceeding GetLogsMaxResponseBytes")
+}
+
+func TestChainTracker_CheckHeldLogsShadowDoesNotScheduleBloomTrustChecks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	parent99 := gethcommon.HexToHash(testHash("d1", 99))
+	tx1 := gethcommon.HexToHash(testHash("d2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	otherAddr := gethcommon.HexToAddress("0x000000000000000000000000000000000000dead")
+	topic0 := gethcommon.HexToHash(testHash("d3", 7))
+
+	hdr100, h100, receipts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x55}, true)
+
+	net := &meshReceiptSweepNet{
+		proj:     "main",
+		id:       "evm:1",
+		receipts: map[string]json.RawMessage{h100: receipts100},
+	}
+	trk := StartChainTrackers(ctx, net)
+	trk.Observe("u1", hdr100, true)
+	trk.Sync(ctx)
+
+	// Filter for an address absent from block 100's nonzero bloom so bloomGate.provesNoLogs
+	// returns byTrust=true on a cold (untrusted) tracker.
+	fOtherHash := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": strings.ToLower(otherAddr.Hex())}})
+	fOtherRange := logfilter.Parse([]any{map[string]any{"fromBlock": "0x64", "toBlock": "0x64", "address": strings.ToLower(otherAddr.Hex())}})
+	require.NotNil(t, fOtherHash)
+	require.NotNil(t, fOtherRange)
+
+	_, okHash := trk.CheckHeldLogsShadow(ctx, fOtherHash, false)
+	require.False(t, okHash)
+	_, okRange := trk.CheckHeldLogsShadow(ctx, fOtherRange, false)
+	require.False(t, okRange)
+	trk.Sync(ctx)
+	time.Sleep(50 * time.Millisecond)
+	trk.Sync(ctx)
+	require.Equal(t, int32(0), net.fetches.Load(), "CheckHeldLogsShadow must never schedule bloom trust receipt fetches or warm live tracker state")
+
+	// Contrast with active HeldLogs: on the exact same cold tracker it DOES schedule bloom trust.
+	_, _, _ = trk.HeldLogs(ctx, fOtherHash, false)
+	require.Eventually(t, func() bool {
+		return net.fetches.Load() >= 1
+	}, 2*time.Second, 15*time.Millisecond, "active HeldLogs should still schedule bloom trust on a cold tracker")
 }
