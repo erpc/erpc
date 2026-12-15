@@ -1076,7 +1076,7 @@ const upstreamFailsafe: FailsafeConfig[] = [
     matchMethod: "eth_getLogs|eth_getBlockReceipts",
     // Heavy range queries routinely take seconds — floor of 2s prevents premature
     // upstream-level timeouts that burn network-level retry budget on subgraph backfills.
-    timeout: { duration: "15s", quantile: 0.9, minDuration: "2s", maxDuration: "15s" } as any,
+    timeout: { duration: { quantile: 0.9, min: "2s", max: "15s" } },
     // Hedge and retry are null at upstream scope — handled at network scope instead.
     hedge: null,
     retry: null,
@@ -1085,13 +1085,13 @@ const upstreamFailsafe: FailsafeConfig[] = [
     matchMethod: "eth_call",
     // eth_call latency is bimodal (cache hit ~5ms, heavy simulation ~10s).
     // Adaptive timeout tracks actual p80 so fast calls aren't capped at the ceiling.
-    timeout: { duration: "20s", quantile: 0.8, minDuration: "500ms", maxDuration: "20s" } as any,
+    timeout: { duration: { quantile: 0.8, min: "500ms", max: "20s" } },
     hedge: null,
     retry: null,
   },
   {
     matchMethod: "*",
-    timeout: { duration: "60s", quantile: 0.8, minDuration: "500ms", maxDuration: "60s" } as any,
+    timeout: { duration: { quantile: 0.8, min: "500ms", max: "60s" } },
     hedge: null,
     retry: null,
   },
