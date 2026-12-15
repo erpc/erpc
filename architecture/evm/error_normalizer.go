@@ -83,7 +83,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		var err *common.ErrJsonRpcExceptionExternal
 		if jr != nil && jr.Error != nil {
 			err = jr.Error
-			if ver := getVendorSpecificErrorIfAny(r, nr, jr, details); ver != nil {
+			if ver := getVendorSpecificErrorIfAny(r, nr, jr, upstream, details); ver != nil {
 				return ver
 			}
 		} else {
@@ -885,6 +885,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "does not exist") ||
 			strings.Contains(msg, "not available") ||
 			strings.Contains(msg, "is disabled") ||
+			strings.Contains(ml, "are disabled") ||
 			strings.Contains(msg, "is not available") {
 
 			if strings.Contains(msg, "Method") || strings.Contains(msg, "method") ||
@@ -1425,14 +1426,24 @@ func getVendorSpecificErrorIfAny(
 	rp *http.Response,
 	nr *common.NormalizedResponse,
 	jr *common.JsonRpcResponse,
+	upstream common.Upstream,
 	details map[string]interface{},
 ) error {
+	if nr == nil {
+		return nil
+	}
 	req := nr.Request()
 	if req == nil {
 		return nil
 	}
 
-	ups := req.LastUpstream()
+	ups := upstream
+	if ups == nil {
+		ups = nr.Upstream()
+	}
+	if ups == nil {
+		ups = req.LastUpstream()
+	}
 	if ups == nil {
 		return nil
 	}

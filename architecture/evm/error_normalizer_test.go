@@ -1398,4 +1398,76 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			t.Fatalf("HTTP 502 with -32602 must stay retryable toward network (err=%v)", err)
 		}
 	})
+
+	t.Run("plural disabled custom tracer fails over across upstreams without marking method unsupported", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Custom tracers are disabled by default", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+		}
+		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			t.Fatalf("must not classify custom-tracer disablement as ErrEndpointUnsupported (would auto-ignore built-in tracers)")
+		}
+		if !common.IsExplicitlyRetryableTowardNetwork(err) {
+			t.Fatalf("expected explicitly retryable toward network for single-pass failover (err=%v)", err)
+		}
+	})
+
+	t.Run("plural disabled methods classify as ErrEndpointUnsupported", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"callTracer"}],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Debug methods are disabled on this node", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			t.Fatalf("expected ErrEndpointUnsupported, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("vendor-specific error normalizer uses responding upstream rather than overwritten req.LastUpstream", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}],"id":1}`))
+		otherVendor := &stubErrorVendor{err: common.NewErrEndpointUnsupported(fmt.Errorf("wrong vendor rule"))}
+		respondingVendor := &stubErrorVendor{err: nil}
+		otherUp := &stubErrorUpstream{vendor: otherVendor}
+		respondingUp := &stubErrorUpstream{vendor: respondingVendor}
+
+		// Simulate a concurrent hedge/sweep leg overwriting req.LastUpstream before
+		// respondingUp's error response is normalized.
+		req.SetLastUpstream(otherUp)
+		nr := common.NewNormalizedResponse().WithRequest(req).SetUpstream(respondingUp)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Custom tracers are disabled by default", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, respondingUp)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("expected generic ErrEndpointClientSideException from respondingUp, got %T: %v", err, err)
+		}
+		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			t.Fatalf("must not apply otherUp's vendor error normalizer to respondingUp's response")
+		}
+	})
 }
+
+type stubErrorVendor struct {
+	common.Vendor
+	err error
+}
+
+func (v *stubErrorVendor) GetVendorSpecificErrorIfAny(_ *common.NormalizedRequest, _ *http.Response, _ interface{}, _ map[string]interface{}) error {
+	return v.err
+}
+
+type stubErrorUpstream struct {
+	common.Upstream
+	vendor common.Vendor
+}
+
+func (u *stubErrorUpstream) Vendor() common.Vendor { return u.vendor }

@@ -1020,9 +1020,11 @@ func (e *networkExecutor) runHedge(
 			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
 				// For retryable exhausted sweeps (e.g. a fast transient 503), only
 				// skip the scheduled recovery hedge when an outer retry attempt is
-				// guaranteed to take over; non-retryable exhausted sweeps can exit
+				// guaranteed to take over or every selectable upstream has already
+				// failed permanently; non-retryable exhausted sweeps can exit
 				// immediately.
 				if common.IsRetryableTowardNetwork(err) &&
+					!req.AllUpstreamsFailedPermanently() &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nil, err, attempt) == "") {
 					return false
 				}

@@ -291,6 +291,90 @@ func TestRunHedged_StopWhenIdleExitsImmediatelyWithoutCancellingInFlightHedge(t 
 	})
 }
 
+func TestRunHedged_SuppressFutureHedges(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prevents scheduled hedge when primary suppresses before delay", func(t *testing.T) {
+		var calls, hedgeFires atomic.Int32
+		r, err := RunHedged[[]byte](
+			context.Background(),
+			2,
+			func(int) time.Duration { return 20 * time.Millisecond },
+			func(ctx context.Context) ([]byte, error) {
+				calls.Add(1)
+				SuppressFutureHedges(ctx)
+				time.Sleep(80 * time.Millisecond)
+				return []byte("primary-corroborated"), nil
+			},
+			func(r []byte, err error) bool { return err == nil && r != nil },
+			nil,
+			HedgeHooks{
+				OnFire: func(int, time.Duration) { hedgeFires.Add(1) },
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("primary-corroborated"), r)
+		assert.Equal(t, int32(1), calls.Load(), "only primary attempt must run after SuppressFutureHedges")
+		assert.Equal(t, int32(0), hedgeFires.Load(), "OnFire must not trigger when hedges are suppressed")
+	})
+
+	t.Run("exits immediately without waiting for timer when suppressed primary returns non-kept error", func(t *testing.T) {
+		var calls atomic.Int32
+		start := time.Now()
+		_, err := RunHedged[[]byte](
+			context.Background(),
+			2,
+			func(int) time.Duration { return 500 * time.Millisecond },
+			func(ctx context.Context) ([]byte, error) {
+				calls.Add(1)
+				SuppressFutureHedges(ctx)
+				return nil, errors.New("probe failed")
+			},
+			func(r []byte, err error) bool { return err == nil && r != nil },
+			nil,
+			HedgeHooks{},
+		)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.Less(t, elapsed, 200*time.Millisecond, "must exit immediately instead of waiting for suppressed hedge timer")
+	})
+
+	t.Run("ClearHedgeScope isolates nested scope from enclosing suppression", func(t *testing.T) {
+		assert.Nil(t, ClearHedgeScope(nil))
+
+		var outerCalls atomic.Int32
+		r, err := RunHedged[[]byte](
+			context.Background(),
+			1,
+			func(int) time.Duration { return 25 * time.Millisecond },
+			func(ctx context.Context) ([]byte, error) {
+				if HedgeAttemptIndex(ctx) == 0 {
+					outerCalls.Add(1)
+					nestedCtx := ClearHedgeScope(ctx)
+					assert.Equal(t, 0, HedgeAttemptIndex(nestedCtx))
+					// Suppressing inside the cleared nested scope must not suppress the outer hedge.
+					SuppressFutureHedges(nestedCtx)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(200 * time.Millisecond):
+						return []byte("slow-primary"), nil
+					}
+				}
+				outerCalls.Add(1)
+				return []byte("outer-hedge"), nil
+			},
+			func(r []byte, err error) bool { return err == nil && r != nil },
+			nil,
+			HedgeHooks{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("outer-hedge"), r)
+		assert.Equal(t, int32(2), outerCalls.Load(), "outer hedge must still fire when nested cleared scope suppressed")
+	})
+}
+
 // BenchmarkHedgeTimerPool_vs_NewTimer — pins the pool win. At high
 // RPS this allocation differential is the entire reason for the
 // pool's existence; if `New` is ever <= `Pool` we should reconsider.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -62,6 +63,36 @@ func releaseHedgeTimer(t *time.Timer) {
 }
 
 type hedgeAttemptIndexKey struct{}
+type hedgeSuppressKey struct{}
+
+// SuppressFutureHedges prevents the enclosing RunHedged call from firing
+// additional speculative hedge legs (for example, once the primary leg enters a
+// self-hedging corroboration phase such as logsGate/logsProbe). Already-running
+// sibling legs are unaffected.
+func SuppressFutureHedges(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if flag, _ := ctx.Value(hedgeSuppressKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
+	}
+}
+
+// ClearHedgeScope resets any inherited hedge attempt index and suppression
+// handle on ctx so a nested execution scope (such as a child Network.Forward)
+// cannot observe or suppress an enclosing RunHedged call.
+func ClearHedgeScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if HedgeAttemptIndex(ctx) != 0 {
+		ctx = WithHedgeAttemptIndex(ctx, 0)
+	}
+	if flag, _ := ctx.Value(hedgeSuppressKey{}).(*atomic.Bool); flag != nil {
+		ctx = context.WithValue(ctx, hedgeSuppressKey{}, (*atomic.Bool)(nil))
+	}
+	return ctx
+}
 
 // WithHedgeAttemptIndex returns a copy of ctx carrying the given 0-based
 // hedge attempt index (0 for primary / non-hedged execution, 1..maxHedges for
@@ -145,6 +176,14 @@ func RunHedged[R any](
 
 	siblingCtx, cancelAll := context.WithCancel(parentCtx)
 	defer cancelAll()
+
+	var suppressed *atomic.Bool
+	if maxHedges > 0 {
+		suppressed = &atomic.Bool{}
+		siblingCtx = context.WithValue(siblingCtx, hedgeSuppressKey{}, suppressed)
+	} else if prev, _ := siblingCtx.Value(hedgeSuppressKey{}).(*atomic.Bool); prev != nil {
+		siblingCtx = context.WithValue(siblingCtx, hedgeSuppressKey{}, (*atomic.Bool)(nil))
+	}
 
 	resultCh := make(chan hedgeResult[R], maxHedges+1)
 	fired := 0
@@ -260,7 +299,11 @@ func RunHedged[R any](
 			return zero, parentCtx.Err()
 
 		case <-getHedgeC():
+			releaseHedgeTimer(hedgeTimer)
 			hedgeTimer = nil
+			if suppressed != nil && suppressed.Load() {
+				continue
+			}
 			// Hedge fires per its scheduled delay regardless of whether
 			// a primary has already returned with an error. The race
 			// continues if no winner was kept — operators want
@@ -301,7 +344,7 @@ func RunHedged[R any](
 			// signaled that idle waiting after a completed attempt should stop —
 			// return the last non-kept result with its error immediately.
 			if pending == 0 {
-				if hedgeTimer == nil {
+				if hedgeTimer == nil || (suppressed != nil && suppressed.Load()) {
 					return res.r, res.err
 				}
 				if hooks.StopWhenIdle != nil && hooks.StopWhenIdle(res.r, res.err) {

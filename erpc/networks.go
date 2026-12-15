@@ -2986,13 +2986,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// for its own readers.
 	ctx = context.WithValue(ctx, common.RequestContextKey, req)
 
-	// Reset any enclosing hedge attempt index so nested forwards spawned by a
-	// hedge leg (e.g. eth_getLogs splits, trace_filter splits, or verification
-	// sub-requests) start as primary executions rather than inheriting the
-	// parent leg's hedge state.
-	if failsafe.HedgeAttemptIndex(ctx) != 0 {
-		ctx = failsafe.WithHedgeAttemptIndex(ctx, 0)
-	}
+	// Reset any enclosing hedge attempt index and suppression handle so nested
+	// forwards spawned by a primary or hedge leg (e.g. eth_getLogs splits,
+	// trace_filter splits, or verification sub-requests) start as independent
+	// executions rather than inheriting the parent leg's hedge state.
+	ctx = failsafe.ClearHedgeScope(ctx)
 
 	if common.IsTracingDetailed() {
 		forwardSpan.SetAttributes(
@@ -3831,6 +3829,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if acceptEmpty && isGateableLogsEmpty && method == "eth_getLogs" {
+						// Once an unfiltered leg receives an empty eth_getLogs answer and
+						// enters logsGate/logsProbe, suppress future outer RunHedged legs:
+						// logsProbe already corroborates against peers with its own internal
+						// logsHedgeDelay, so firing a duplicate outer sweep only amplifies
+						// traffic while waiting on logs_hash or peer corroboration.
+						if len(hedgeSkipTags) == 0 && evm.LogsGateOn(n, effectiveReq) {
+							failsafe.SuppressFutureHedges(loopCtx)
+						}
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(loopCtx) == common.ResultAbsent {
@@ -4066,6 +4072,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
+						if len(hedgeSkipTags) == 0 && evm.LogsGateOn(n, effectiveReq) {
+							failsafe.SuppressFutureHedges(execSpanCtx)
+						}
 						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
