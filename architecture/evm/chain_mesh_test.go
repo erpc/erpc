@@ -1244,3 +1244,200 @@ func TestReceiptMeshHub_UnverifiedHeaderPreGateUnsupportedTypeAndBackgroundBudge
 	require.True(t, hitBG, "background 100ms pull budget must succeed on a 15ms peer fetch")
 	require.NotNil(t, rBG)
 }
+
+func TestReceiptMeshHub_NewHeadsUpgradeAndUnsupportedBeforeDecode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "nh-pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "nh-pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("n1", 99))
+	tx1 := gethcommon.HexToHash(testHash("n2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("n3", 7))
+	fullHdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x42}, true)
+
+	// Strip "transactions" to produce a WebSocket eth_subscribe("newHeads") header that
+	// still recomputes the exact same verified block hash but has zero RawTransactions.
+	var hdrMap map[string]any
+	require.NoError(t, json.Unmarshal(fullHdr100, &hdrMap))
+	delete(hdrMap, "transactions")
+	newHeadsHdr100, err := json.Marshal(hdrMap)
+	require.NoError(t, err)
+
+	// Build a full-tx header variant (eth_getBlockByNumber(..., true)) carrying tx object maps.
+	hdrMap["transactions"] = []any{map[string]any{"hash": strings.ToLower(tx1.Hex())}}
+	fullTxObjHdr100, err := json.Marshal(hdrMap)
+	require.NoError(t, err)
+
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+
+	net := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	trk := StartChainTrackers(ctx, net)
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubB.RegisterTracker("main", "evm:1", trk)
+
+	var storeCalls atomic.Int32
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		storeCalls.Add(1)
+		return rcpts100, true, nil
+	}, nil)
+
+	// 1. Observe newHeads-only header first: verifies hash, but has no RawTransactions.
+	// PullReceipts must pre-gate BEFORE issuing any peer store RPC or incrementing verify_failed.
+	trk.Observe("ws-src", newHeadsHdr100, true)
+	trk.Sync(ctx)
+	held := trk.heldHeader(b100)
+	require.NotNil(t, held)
+	require.True(t, held.verified.Load(), "newHeads header must still hash-verify")
+
+	beforeVF := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed"))
+	rNH, _, hitNH := hubB.PullReceipts(ctx, "main", "evm:1", b100, held, trk.fetch.bloom, true)
+	require.False(t, hitNH)
+	require.Nil(t, rNH)
+	require.Equal(t, int32(0), storeCalls.Load(), "newHeads-only header must skip peer store_get entirely")
+	require.Equal(t, beforeVF, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed")))
+
+	// 2. When a verified copy carrying RawTransactions (even as full tx objects) arrives for the
+	// same block hash, ChainTracker upgrades verifiedCopy atomically so PullReceipts now succeeds!
+	trk.Observe("poll-src", fullTxObjHdr100, true)
+	trk.Sync(ctx)
+	rUp, _, hitUp := hubB.PullReceipts(ctx, "main", "evm:1", b100, trk.heldHeader(b100), trk.fetch.bloom, true)
+	require.True(t, hitUp, "upgraded verifiedCopy with RawTransactions must allow verified peer pull")
+	require.NotNil(t, rUp)
+	require.Equal(t, int32(1), storeCalls.Load())
+
+	// 3. Non-standard L2 receipt type (> EIP-7702) with custom JSON fields that fail go-ethereum
+	// Receipt.UnmarshalJSON must still classify as unsupported (not verify_failed).
+	customL2Receipt := json.RawMessage(fmt.Sprintf(`[{
+		"type":"0x6a","status":null,"cumulativeGasUsed":"0x5208","gasUsed":"0x5208",
+		"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0",
+		"logsBloom":"not-a-bloom","logs":[]
+	}]`, h100, strings.ToLower(tx1.Hex())))
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return customL2Receipt, true, nil
+	}, nil)
+	beforeUnsup := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported"))
+	beforeVF2 := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed"))
+	_, _, hitL2 := hubB.PullReceipts(ctx, "main", "evm:1", b100, trk.heldHeader(b100), trk.fetch.bloom, false)
+	require.False(t, hitL2)
+	require.Equal(t, beforeUnsup+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported")))
+	require.Equal(t, beforeVF2, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed")))
+
+	// 4. Tampered blockHash claiming type 0x7e must STILL count as verify_failed, not unsupported.
+	tamperedType7e := json.RawMessage(fmt.Sprintf(`[{
+		"type":"0x7e","status":"0x1","cumulativeGasUsed":"0x5208","gasUsed":"0x5208",
+		"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0",
+		"logsBloom":"%s","logs":[]
+	}]`, testHash("ff", 999), strings.ToLower(tx1.Hex()), zeroBloomHex()))
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return tamperedType7e, true, nil
+	}, nil)
+	beforeUnsup2 := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported"))
+	beforeVF3 := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed"))
+	_, _, hitTampered := hubB.PullReceipts(ctx, "main", "evm:1", b100, trk.heldHeader(b100), trk.fetch.bloom, false)
+	require.False(t, hitTampered)
+	require.Equal(t, beforeUnsup2, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported")))
+	require.Equal(t, beforeVF3+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed")))
+}
+
+func TestReceiptMeshHub_SkipsBlindPeerPullWithoutAvailHint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "av-pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "av-pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	parent99 := gethcommon.HexToHash(testHash("v1", 99))
+	tx1 := gethcommon.HexToHash(testHash("v2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("v3", 7))
+	hdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x42}, true)
+	var b100 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+
+	hubA := NewReceiptMeshHub(mA, transport.ScopeRegion, time.Minute)
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	hubB.SetPullBudget(250 * time.Millisecond)
+
+	var storeCalls atomic.Int32
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		storeCalls.Add(1)
+		return rcpts100, true, nil
+	}, nil)
+
+	netB := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	tB := StartChainTrackers(ctx, netB)
+	hubB.RegisterTracker("main", "evm:1", tB)
+	tB.Observe("u1", hdr100, true)
+	tB.Sync(ctx)
+
+	fHash := logfilter.Parse([]any{map[string]any{"blockHash": h100, "address": strings.ToLower(addr1.Hex()), "topics": []any{strings.ToLower(topic0.Hex())}}})
+	fRange := logfilter.Parse([]any{map[string]any{"fromBlock": "0x64", "toBlock": "0x64", "address": strings.ToLower(addr1.Hex()), "topics": []any{strings.ToLower(topic0.Hex())}}})
+
+	// Before any peer advertises block 100 via NotifyHeld, both active HeldLogs and shadow
+	// CheckHeldLogsShadow must skip blind peer store_get RPCs completely.
+	_, _, hitBefore := tB.HeldLogs(ctx, fHash, true)
+	require.False(t, hitBefore)
+	_, hitShadowBefore := tB.CheckHeldLogsShadow(ctx, fRange, true)
+	require.False(t, hitShadowBefore)
+	require.Equal(t, int32(0), storeCalls.Load(), "direct mesh must not issue blind store_get RPCs without an availability hint")
+
+	// Once Pod A advertises holding block 100 via NotifyHeld, Pod B learns HasAvail and pulls in 1 hop.
+	hubA.NotifyHeld(ctx, "main", "evm:1", b100, rcpts100)
+	require.Eventually(t, func() bool {
+		return hubB.HasAvail("main", "evm:1", b100)
+	}, time.Second, 5*time.Millisecond)
+
+	srcShadow, hitShadowAfter := tB.CheckHeldLogsShadow(ctx, fRange, true)
+	require.True(t, hitShadowAfter)
+	require.Equal(t, "peer", srcShadow)
+	require.Equal(t, int32(1), storeCalls.Load())
+
+	rawLogs, srcAfter, hitAfter := tB.HeldLogs(ctx, fHash, true)
+	require.True(t, hitAfter)
+	require.Equal(t, "peer", srcAfter)
+	require.Contains(t, string(rawLogs), strings.ToLower(topic0.Hex()))
+}

@@ -269,18 +269,52 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	nwB.chainTracker.Observe("rpc1", hdr101, true)
 	nwB.chainTracker.Sync(ctx)
 
-	// Seed full receipts for block 100 ONLY on Pod A (via a single upstream fetch on A, or direct store).
-	// Calling Forward on Pod A misses tracker, fetches block 100 receipts from upstream, and let's also
-	// prime Pod A's tracker via a real fetch on A or direct PeerStore verification:
-	// First verify Pod A's receipt store serves block 100 once Pod A holds it.
-	// Use a dedicated test helper: hold receipts on A via ReceiptMeshHub PullReceipts path by seeding
-	// Pod A's store directly, then request block 100 on Pod B with ZERO upstream calls on B!
+	// Seed full receipts for block 100 ONLY on Pod A. First prove that before Pod A
+	// advertises block 100 via chain/receipts/avail, Pod B skips blind peer store_get
+	// RPCs and falls through to upstream cleanly. Then deliver the real HTTP/2 avail
+	// hint to Pod B and prove Pod B pulls from Pod A and answers with 0 upstream calls!
+	var storeGetCalls atomic.Int32
 	trA.RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+		storeGetCalls.Add(1)
 		if strings.HasSuffix(key, "/"+h100) {
 			return receipts100, true, nil
 		}
 		return nil, false, nil
 	}, nil)
+
+	reqLogs100Blind := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s","topics":["%s"]}]}`, h100, strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()))))
+	respBlind, err := nwB.Forward(cancelB, reqLogs100Blind)
+	require.NoError(t, err)
+	require.NotNil(t, respBlind)
+	require.Equal(t, int32(0), storeGetCalls.Load(), "unadvertised block must not trigger blind peer store_get RPC")
+	require.Equal(t, int32(1), upstreamLogCalls.Load(), "unadvertised block falls through to upstream cleanly")
+
+	// Deliver Pod A's availability hint over Pod B's real HTTP/2 /mesh/v1/push handler.
+	trB := eB2.PeerMesh().Transport().(*direct.DirectTransport)
+	deliverAvailHint := func(blockHashHex string) {
+		availKey := "main/evm:1/" + strings.ToLower(blockHashHex)
+		availPayload, merr := json.Marshal(map[string]string{"k": availKey, "p": trA.Self().ID})
+		require.NoError(t, merr)
+		availMsg, merr := json.Marshal(transport.Message{
+			ID:      "avail-" + blockHashHex,
+			Topic:   "chain/receipts/avail",
+			Key:     availKey,
+			Sender:  trA.Self().ID,
+			Region:  "us-east-1",
+			Payload: availPayload,
+		})
+		require.NoError(t, merr)
+		pushResp, perr := http.Post("http://"+trB.Self().Addr+"/mesh/v1/push", "application/json", strings.NewReader(string(availMsg)))
+		require.NoError(t, perr)
+		require.Equal(t, http.StatusNoContent, pushResp.StatusCode)
+		_ = pushResp.Body.Close()
+		bh := gethcommon.HexToHash(blockHashHex)
+		require.Eventually(t, func() bool {
+			return eB2.projectsRegistry.receiptHub.HasAvail("main", "evm:1", bh)
+		}, time.Second, 5*time.Millisecond)
+	}
+	deliverAvailHint(h100)
+	upstreamLogCalls.Store(0)
 
 	// 1. End-to-end network peer hit: Pod B has NO local receipts for block 100, pulls from Pod A
 	// over HTTP/2, cryptographically verifies receiptsRoot + RawTransactions against Pod B's held header,
@@ -339,16 +373,59 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.Equal(t, common.SourceTracker, srcLbl)
 	require.Equal(t, int32(0), upstreamLogCalls.Load(), "zero-bloom eth_getLogs must not hit upstream")
 
-	// 2b. Contradictory eth_getLogs filter combining blockHash with fromBlock/toBlock must fall through
-	// even when the blockHash is held in ChainTracker!
-	beforeContra := upstreamLogCalls.Load()
-	reqContra := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101)))
-	respContra, err := nwB.Forward(cancelB, reqContra)
-	require.NoError(t, err)
-	require.NotNil(t, respContra)
-	_, contraSrc := respContra.SourceLabels()
-	require.NotEqual(t, common.SourceTracker, contraSrc, "contradictory blockHash + fromBlock/toBlock filter must fall through")
-	require.Greater(t, upstreamLogCalls.Load(), beforeContra)
+	// 2b. Malformed eth_getLogs filters (invalid-width address, empty address, invalid topic,
+	// unknown filter key, extra positional param, contradictory blockHash+fromBlock) MUST never
+	// be answered from <tracker> on held zero-bloom or held-receipt blocks; they must preserve
+	// normal RPC validation errors (ErrInvalidRequest) or fall through to upstream.
+	badLogRequests := []struct {
+		name         string
+		body         string
+		expectInvReq bool
+	}{
+		{"contradictory blockHash and range", fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101), false},
+		{"short address on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":201,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"0x1234"}]}`, h101), true},
+		{"empty address on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":202,"method":"eth_getLogs","params":[{"blockHash":"%s","address":""}]}`, h101), false},
+		{"short address in list on held receipt block", fmt.Sprintf(`{"jsonrpc":"2.0","id":203,"method":"eth_getLogs","params":[{"blockHash":"%s","address":["%s","0x1234"]}]}`, h100, strings.ToLower(addr1.Hex())), true},
+		{"short topic on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":204,"method":"eth_getLogs","params":[{"blockHash":"%s","topics":["0x1234"]}]}`, h101), false},
+		{"unknown filter key on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":205,"method":"eth_getLogs","params":[{"blockHash":"%s","unknownField":true}]}`, h101), false},
+		{"extra positional param on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":206,"method":"eth_getLogs","params":[{"blockHash":"%s"},"extra"]}`, h101), false},
+		{"short address on concrete range", `{"jsonrpc":"2.0","id":207,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x65","address":"0x1234"}]}`, true},
+	}
+	for _, tc := range badLogRequests {
+		reqBad := common.NewNormalizedRequest([]byte(tc.body))
+		respBad, berr := nwB.Forward(cancelB, reqBad)
+		if tc.expectInvReq {
+			require.Error(t, berr, "%s must preserve normal ErrInvalidRequest instead of returning []", tc.name)
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "%s expected ErrInvalidRequest, got %v", tc.name, berr)
+			continue
+		}
+		if berr != nil {
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "%s unexpected non-validation error: %v", tc.name, berr)
+			continue
+		}
+		require.NotNil(t, respBad)
+		_, badSrc := respBad.SourceLabels()
+		require.NotEqual(t, common.SourceTracker, badSrc, "%s must never be answered from <tracker>", tc.name)
+	}
+
+	// Malformed eth_getBlockReceipts selectors (unknown key, non-bool requireCanonical, extra param)
+	// must also fall through to normal RPC handling on a held zero-bloom block.
+	badReceiptRequests := []string{
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":208,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","requireCanonical":"yes"}]}`, h101),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":209,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","bogus":1}]}`, h101),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":210,"method":"eth_getBlockReceipts","params":["%s","extra"]}`, h101),
+	}
+	for _, body := range badReceiptRequests {
+		reqBad := common.NewNormalizedRequest([]byte(body))
+		respBad, berr := nwB.Forward(cancelB, reqBad)
+		if berr != nil {
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "unexpected error for %s: %v", body, berr)
+			continue
+		}
+		require.NotNil(t, respBad)
+		_, badSrc := respBad.SourceLabels()
+		require.NotEqual(t, common.SourceTracker, badSrc, "malformed eth_getBlockReceipts request must fall through: %s", body)
+	}
 
 	// 3. Mixed-directive overlap: concurrent normal request + SkipCacheRead request for identical payload
 	// must NEVER share the leader's <tracker> hit with the SkipCacheRead follower!
@@ -433,6 +510,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		}
 		return nil, false, nil
 	}, nil)
+	deliverAvailHint(h102)
 
 	beforeShadowPeer := testutil.ToFloat64(telemetry.CounterHandle(
 		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_peer",

@@ -543,6 +543,18 @@ export interface PolicyEvalUpstreamArray
   sortByMisbehavior(): PolicyEvalUpstreamArray;
   sortByHeadLag(): PolicyEvalUpstreamArray;
   sortByFinalizationLag(): PolicyEvalUpstreamArray;
+  /**
+   * Stable partition that moves upstreams matching `predicate` to the end of
+   * the array while preserving relative order inside both groups.
+   */
+  demoteIf(
+    predicate:
+      | PolicyEvalPredicate
+      | ((
+          u: PolicyEvalUpstream,
+          upstreams: readonly PolicyEvalUpstream[],
+        ) => boolean),
+  ): PolicyEvalUpstreamArray;
 
   // ─── 4.6 Randomization & rotation ─────────────────────────────────────
   shuffle(seed?: number): PolicyEvalUpstreamArray;

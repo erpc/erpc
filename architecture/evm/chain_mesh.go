@@ -23,7 +23,7 @@ import (
 const (
 	chainReceiptsNamespace  = "chain/receipts"
 	chainReceiptsAvailTopic = "chain/receipts/avail"
-	receiptAvailRingCap     = 2048
+	receiptAvailRingCap     = 16384
 	receiptShadowProbeLimit = 16
 	bgReceiptPullBudget     = 100 * time.Millisecond
 )
@@ -266,6 +266,48 @@ func (h *ReceiptMeshHub) NotifyHeld(ctx context.Context, projectId, networkId st
 	_ = h.availTopic.Publish(ctx, key, receiptAvailHint{Key: key, PeerID: selfID})
 }
 
+// headerCanVerifyPeerReceipts reports whether localHeader carries a verified
+// block header that can cryptographically authenticate peer receipts for hash.
+// Headers from eth_subscribe("newHeads") verify their block hash but omit
+// RawTransactions; non-empty blocks require locally sourced transaction hashes
+// to authenticate peer receipts, so they fail closed before issuing peer RPCs.
+func headerCanVerifyPeerReceipts(localHeader *chainHeader, hash [32]byte) (*chainHeader, gethcommon.Hash, bool) {
+	if localHeader == nil {
+		return nil, gethcommon.Hash{}, false
+	}
+	hdr := localHeader.verifiedCopy.Load()
+	if hdr == nil && localHeader.hashRecomputes() {
+		hdr = localHeader.verifiedCopy.Load()
+	}
+	if hdr == nil || !localHeader.verified.Load() || hdr.hash != hash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
+		return nil, gethcommon.Hash{}, false
+	}
+	var wantRootBytes [32]byte
+	if !decodeHex32(hdr.parsed.ReceiptsRoot, &wantRootBytes) {
+		return nil, gethcommon.Hash{}, false
+	}
+	wantRoot := gethcommon.BytesToHash(wantRootBytes[:])
+	if wantRoot != gethtypes.EmptyReceiptsHash && len(hdr.parsed.RawTransactions) == 0 {
+		return nil, gethcommon.Hash{}, false
+	}
+	return hdr, wantRoot, true
+}
+
+// HasAvail reports whether a peer (or brokered shared store) is known to hold
+// receipts for hash. On direct peer transports with active peers, hot paths
+// skip blind peer store RPCs until a peer advertises the block via NotifyHeld;
+// on brokered transports (zero direct peers) it returns true so callers still
+// query the shared store.
+func (h *ReceiptMeshHub) HasAvail(projectId, networkId string, hash [32]byte) bool {
+	if h == nil || h.mesh == nil {
+		return false
+	}
+	if len(h.mesh.Peers(h.scope)) == 0 {
+		return true
+	}
+	return h.lookupAvail(receiptStoreKey(projectId, networkId, hexHash(hash))) != ""
+}
+
 // PullReceipts attempts a wall-clock-bounded pull-on-miss for block hash from a
 // peer in the mesh, cryptographically authenticates the receipts against the
 // receiving instance's own hash-verified header (receiptsRoot via DeriveSha +
@@ -288,14 +330,10 @@ func (h *ReceiptMeshHub) PullReceipts(
 	if gate != nil && gate.prof().foreignRoots {
 		return nil, "", false
 	}
-	// Pre-gate on local header hash verification before issuing any peer store
-	// RPC so chains whose headers cannot be hash-verified never waste peer I/O
-	// or inflate verify_failed metrics.
-	hdr := localHeader.verifiedCopy.Load()
-	if hdr == nil && localHeader.hashRecomputes() {
-		hdr = localHeader.verifiedCopy.Load()
-	}
-	if hdr == nil || !localHeader.verified.Load() || hdr.hash != hash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
+	// Pre-gate on local header hash verification and transaction hash availability
+	// before issuing any peer store RPC so unverified or newHeads-only headers
+	// never waste peer I/O or inflate verify_failed metrics.
+	if _, _, ok := headerCanVerifyPeerReceipts(localHeader, hash); !ok {
 		return nil, "", false
 	}
 
@@ -377,21 +415,10 @@ func verifyAndBuildPeerLogs(
 	localHeader *chainHeader,
 	wantIndex bool,
 ) (*heldReceipts, error) {
-	if localHeader == nil {
+	hdr, wantRoot, ok := headerCanVerifyPeerReceipts(localHeader, expectedHash)
+	if !ok {
 		return nil, errPeerReceiptsUnauthenticated
 	}
-	hdr := localHeader.verifiedCopy.Load()
-	if hdr == nil && localHeader.hashRecomputes() {
-		hdr = localHeader.verifiedCopy.Load()
-	}
-	if hdr == nil || !localHeader.verified.Load() || hdr.hash != expectedHash || hdr.parsed == nil || hdr.parsed.ReceiptsRoot == "" {
-		return nil, errPeerReceiptsUnauthenticated
-	}
-	var wantRootBytes [32]byte
-	if !decodeHex32(hdr.parsed.ReceiptsRoot, &wantRootBytes) {
-		return nil, errPeerReceiptsUnauthenticated
-	}
-	wantRoot := gethcommon.BytesToHash(wantRootBytes[:])
 
 	var raws []json.RawMessage
 	if err := common.SonicCfg.Unmarshal(raw, &raws); err != nil {
@@ -424,8 +451,14 @@ func verifyAndBuildPeerLogs(
 	}
 	headerTxHashes := make([]string, len(raws))
 	for i, tx := range hdr.parsed.RawTransactions {
-		s, ok := tx.(string)
-		if !ok || len(s) != 66 {
+		var s string
+		switch v := tx.(type) {
+		case string:
+			s = v
+		case map[string]any:
+			s, _ = v["hash"].(string)
+		}
+		if len(s) != 66 {
 			return nil, errPeerReceiptsUnauthenticated
 		}
 		var txBytes [32]byte
@@ -444,6 +477,7 @@ func verifyAndBuildPeerLogs(
 			return nil, ctx.Err()
 		}
 		var meta struct {
+			Type             string `json:"type"`
 			BlockHash        string `json:"blockHash"`
 			BlockNumber      string `json:"blockNumber"`
 			TransactionHash  string `json:"transactionHash"`
@@ -463,6 +497,18 @@ func verifyAndBuildPeerLogs(
 		txIdx, err := common.HexToInt64(meta.TransactionIndex)
 		if err != nil || txIdx != int64(i) {
 			return nil, errPeerReceiptsUnauthenticated
+		}
+		// Classify custom L2 deposit/system receipt types (> EIP-7702) before
+		// invoking standard go-ethereum Receipt JSON decoding so non-standard
+		// L2 receipt schemas fail closed as unsupported rather than verify_failed.
+		if meta.Type != "" {
+			txType, terr := common.HexToInt64(meta.Type)
+			if terr != nil || txType < 0 {
+				return nil, errPeerReceiptsUnauthenticated
+			}
+			if txType > int64(gethtypes.SetCodeTxType) {
+				return nil, errPeerReceiptsUnsupported
+			}
 		}
 
 		var rcpt gethtypes.Receipt
