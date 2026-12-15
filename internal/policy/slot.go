@@ -1057,11 +1057,15 @@ func materializeExcluded(ups []common.Upstream, excluded []ExcludedUpstream) []c
 	return out
 }
 
-// materializeReserve builds the slot's ranked reserve slice from non-cordoned
-// excluded upstreams. Non-fallback upstreams always precede tier:fallback;
-// within each tier entries are ranked by PREFER_FASTEST health quality
-// (descending score, ascending ID tie-break) rather than bootstrap/registry
-// order.
+// materializeReserve builds the slot's ranked reserve slice from eligible
+// excluded upstreams — dynamic health exclusions (excludeIf, removeBy*,
+// keepHealthy) and soft tier preferences (preferTag, preferVendor). Cordoned
+// upstreams and explicit static identity/tag/vendor/type filters (excludeId,
+// byId, excludeTag, byTag, excludeVendor, byVendor, byType, where, whereNot)
+// are never placed in the reserve. Non-fallback upstreams always precede
+// tier:fallback; within each tier entries are ranked by PREFER_FASTEST health
+// quality (descending score, ascending ID tie-break) rather than
+// bootstrap/registry order.
 func materializeReserve(
 	ups []common.Upstream,
 	excluded []ExcludedUpstream,
@@ -1082,7 +1086,7 @@ func materializeReserve(
 	}
 	items := make([]scored, 0, len(excluded))
 	for _, ex := range excluded {
-		if ex.Step == "removeCordoned" {
+		if isStaticExclusionStep(ex.Step) || verdicts[ex.ID].Static {
 			continue
 		}
 		u, ok := index[ex.ID]
@@ -1179,6 +1183,22 @@ func (s *Slot) reserveFor(method string) []ReserveEntry {
 	out = append(out, blockedFallback...)
 	out = append(out, base[fbSplit:]...)
 	return out
+}
+
+// isStaticExclusionStep reports whether `step` is a cordon or explicit static
+// identity/tag/vendor/type filter whose exclusions Reserve must never bypass.
+func isStaticExclusionStep(step string) bool {
+	switch step {
+	case "removeCordoned",
+		"excludeId", "byId",
+		"excludeTag", "byTag",
+		"excludeVendor", "byVendor",
+		"byType",
+		"where", "whereNot":
+		return true
+	default:
+		return false
+	}
 }
 
 // isLagExclusion reports whether `ex` was directly attributed to a lag step

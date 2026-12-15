@@ -458,6 +458,21 @@ export interface PolicyEvalUpstreamArray extends ReadonlyArray<PolicyEvalUpstrea
         when: PolicyEvalPredicate;
         probe?: boolean;
     }): PolicyEvalUpstreamArray;
+    /**
+     * Soft counterpart to `excludeIf`: moves upstreams matching `predicate`
+     * stably to the tail of the chain instead of removing them. Non-matching
+     * upstreams preserve their relative order at the front; matching upstreams
+     * preserve their relative order at the tail.
+     *
+     * Demoted upstreams remain in the routed order (so failover/hedge can still
+     * absorb bursts without leaking into fallback tiers) and are not recorded as
+     * excluded or shadow-probed. Place after `sortByScore` and before
+     * `stickyPrimary`: when both undemoted and demoted upstreams are present,
+     * `stickyPrimary` yields a demoted incumbent immediately to the undemoted
+     * front. When every upstream matches `predicate`, order is unchanged and
+     * `stickyPrimary` operates normally over the full set.
+     */
+    demoteIf(predicate: PolicyEvalPredicate): PolicyEvalUpstreamArray;
     reject(fn: (u: PolicyEvalUpstream, i: number, a: PolicyEvalUpstream[]) => unknown): PolicyEvalUpstreamArray;
     partition(fn: (u: PolicyEvalUpstream) => unknown): [PolicyEvalUpstreamArray, PolicyEvalUpstreamArray];
     unique(keyFn?: (u: PolicyEvalUpstream) => string): PolicyEvalUpstreamArray;

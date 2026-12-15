@@ -199,24 +199,31 @@
     }
     return false;
   }
-  function _recordProbeVerdict(id, eligible, lag) {
+  function _recordProbeVerdict(id, eligible, lag, isStatic) {
     const v = globalThis.__policyProbeVerdicts;
     if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false, l: false });
+    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
     if (eligible) cur.e = true; else cur.b = true;
     if (lag) cur.l = true;
+    if (isStatic) cur.s = true;
   }
   function _recordLagVerdict(id) {
     const v = globalThis.__policyProbeVerdicts;
     if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false, l: false });
+    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
     cur.l = true;
+  }
+  function _recordStaticVerdict(id) {
+    const v = globalThis.__policyProbeVerdicts;
+    if (!v) return;
+    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
+    cur.s = true;
   }
   // Judge upstreams NOT in the current chain (already dropped by earlier
   // steps) so later exclude steps still contribute verdicts for them. A
   // throwing judge is treated as "would not drop" — same defensive
   // posture as the rest of the eval.
-  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible, isLagFn) {
+  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible, isLagFn, isStatic) {
     const all = globalThis.__policyAllUpstreams;
     if (!all || all.length === chain.length) return;
     const present = new Set(chain.map(u => u.id));
@@ -229,8 +236,19 @@
         if (isLagFn) {
           try { lag = !!isLagFn(u); } catch (_e) { lag = false; }
         }
-        _recordProbeVerdict(u.id, eligible, lag);
+        _recordProbeVerdict(u.id, eligible, lag, isStatic);
       }
+    }
+  }
+  function _sweepAbsentForStatic(chain, wouldDrop) {
+    const all = globalThis.__policyAllUpstreams;
+    if (!all || all.length === chain.length) return;
+    const present = new Set(chain.map(u => u.id));
+    for (const u of all) {
+      if (present.has(u.id)) continue;
+      let drop = false;
+      try { drop = !!wouldDrop(u); } catch (_e) { drop = false; }
+      if (drop) _recordStaticVerdict(u.id);
     }
   }
 
@@ -365,7 +383,17 @@
   }
 
   define('byId', function (id) { return this.filter(u => matchAny(id, u.id)); });
-  define('excludeId', function (id) { return this.filter(u => !matchAny(id, u.id)); });
+  define('excludeId', function (id) {
+    const wouldDrop = (u) => matchAny(id, u.id);
+    _sweepAbsentForStatic(this, wouldDrop);
+    return this.filter(u => {
+      if (wouldDrop(u)) {
+        _recordStaticVerdict(u.id);
+        return false;
+      }
+      return true;
+    });
+  });
   define('byTag', function (pat) { return this.filter(u => hasMatchingTag(u, pat)); });
   // excludeTag(pat, opts?) — static exclusion by tag. Static exclusions
   // default to probe-BLOCKING: the upstream is out by decision, not by
@@ -375,17 +403,27 @@
   define('excludeTag', function (pat, opts) {
     const probe = !!(opts && opts.probe === true);
     const wouldDrop = (u) => hasMatchingTag(u, pat);
-    _sweepAbsentForVerdicts(this, wouldDrop, probe);
+    _sweepAbsentForVerdicts(this, wouldDrop, probe, null, true);
     return this.filter(u => {
       if (wouldDrop(u)) {
-        _recordProbeVerdict(u.id, probe);
+        _recordProbeVerdict(u.id, probe, false, true);
         return false;
       }
       return true;
     });
   });
   define('byVendor', function (v) { return this.filter(u => matchAny(v, u.vendor)); });
-  define('excludeVendor', function (v) { return this.filter(u => !matchAny(v, u.vendor)); });
+  define('excludeVendor', function (v) {
+    const wouldDrop = (u) => matchAny(v, u.vendor);
+    _sweepAbsentForStatic(this, wouldDrop);
+    return this.filter(u => {
+      if (wouldDrop(u)) {
+        _recordStaticVerdict(u.id);
+        return false;
+      }
+      return true;
+    });
+  });
   define('byType', function (t) { return this.filter(u => matchAny(t, u.type)); });
 
   define('where', function (f) {
@@ -398,11 +436,19 @@
     });
   });
   define('whereNot', function (f) {
+    const wouldDrop = (u) => {
+      if (f.id != null && matchAny(f.id, u.id)) return true;
+      if (f.tag != null && hasMatchingTag(u, f.tag)) return true;
+      if (f.vendor != null && matchAny(f.vendor, u.vendor)) return true;
+      if (f.type != null && matchAny(f.type, u.type)) return true;
+      return false;
+    };
+    _sweepAbsentForStatic(this, wouldDrop);
     return this.filter(u => {
-      if (f.id != null && matchAny(f.id, u.id)) return false;
-      if (f.tag != null && hasMatchingTag(u, f.tag)) return false;
-      if (f.vendor != null && matchAny(f.vendor, u.vendor)) return false;
-      if (f.type != null && matchAny(f.type, u.type)) return false;
+      if (wouldDrop(u)) {
+        _recordStaticVerdict(u.id);
+        return false;
+      }
       return true;
     });
   });
@@ -674,6 +720,40 @@
       }
     }
     return this.slice();
+  });
+
+  // ─── 4.3d demoteIf — predicate-driven tail demotion ───────────────────
+  //
+  // Soft counterpart to `excludeIf`: moves upstreams matching `predicate`
+  // stably to the tail of the chain instead of removing them. Non-matching
+  // upstreams keep their relative order at the front; matching upstreams
+  // keep their relative order at the tail.
+  //
+  // Demoted upstreams remain in the routed order (so failover/hedge can
+  // still reach them if the front fails) and are not recorded as excluded
+  // or shadow-probed. When both non-demoted and demoted upstreams are
+  // present, demoted entries are tagged non-enumerably so a subsequent
+  // `stickyPrimary` never pulls a demoted incumbent back ahead of an
+  // undemoted primary. When every upstream matches `predicate`, order is
+  // unchanged and `stickyPrimary` runs normally across the full set.
+  define('demoteIf', function (predicate) {
+    if (typeof predicate !== 'function') {
+      return this.slice();
+    }
+    const kept = [];
+    const demoted = [];
+    for (const u of this) {
+      if (predicate(u)) demoted.push(u);
+      else kept.push(u);
+    }
+    if (kept.length > 0 && demoted.length > 0) {
+      for (const u of demoted) {
+        if (u && typeof u === 'object') {
+          _set(u, '__policyDemoted', { value: true, enumerable: false, writable: true, configurable: true });
+        }
+      }
+    }
+    return kept.concat(demoted);
   });
 
   // ─── 4.4 Generic functional (extends what JS already gives us) ──────────
@@ -994,6 +1074,13 @@
       return this.slice();
     }
     const prevU = this[prevIdx];
+    // Never pull a demoteIf-demoted incumbent back ahead of an undemoted
+    // head upstream: yield immediately and publish the new primary so
+    // remaining healthy peers keep stickiness instead of flapping.
+    if (prevU.__policyDemoted && !cur.__policyDemoted) {
+      publish(cur.id, true);
+      return this.slice();
+    }
 
     function keepPrev() {
       const out = this.slice();

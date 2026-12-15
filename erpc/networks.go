@@ -2772,7 +2772,7 @@ func (n *Network) selectionOrder(ctx context.Context, req *common.NormalizedRequ
 	// the original list so the request fails with the descriptive per-upstream
 	// "method ignored" error.
 	if eligible, dropped := common.FilterMethodEligible(upsList, method); dropped > 0 {
-		if len(eligible) == 0 && !n.isStatefulMethod(method) && n.policyEngine != nil {
+		if len(eligible) == 0 && !n.isStatefulMethod(method) && n.policyEngine != nil && (n.cfg == nil || n.cfg.SelectionPolicy.CapableFallbackEnabled()) {
 			// Lag-excluded reserve upstreams are admitted only for finalized
 			// historical reads. When every routed upstream ignores `method`,
 			// the method-scoped tipScope has zero eligible voters so

@@ -3637,7 +3637,15 @@ type SelectionPolicyConfig struct {
 	// absent from the pool (a capability fact), distinct from the policy's
 	// soft health-based deprioritization. Default off. Pointer-typed so a
 	// future SetDefaults can distinguish "absent" from "explicitly false".
-	EvalPerBoundary *bool    `yaml:"evalPerBoundary,omitempty" json:"evalPerBoundary,omitempty" tstype:"boolean"`
+	EvalPerBoundary *bool `yaml:"evalPerBoundary,omitempty" json:"evalPerBoundary,omitempty" tstype:"boolean"`
+	// CapableFallback rescues non-stateful requests from the slot's
+	// policy-ranked reserve when filtering the policy's routed order leaves
+	// no upstream that serves the requested method (ignoreMethods/allowMethods).
+	// Cordoned upstreams and explicit static filters (excludeId/byId/excludeTag/
+	// byTag/excludeVendor/byVendor/byType/where/whereNot) are never bypassed,
+	// and lag-excluded reserve entries are admitted only for finalized reads.
+	// Defaults to true when omitted; set false to opt out.
+	CapableFallback *bool    `yaml:"capableFallback,omitempty" json:"capableFallback,omitempty" tstype:"boolean"`
 	EvalTimeout     Duration `yaml:"evalTimeout,omitempty" json:"evalTimeout" tstype:"Duration"`
 	// EvalFunc is the per-tick evaluation function. In YAML it's a JS
 	// source string; in TS configs it's a real arrow function compiled
@@ -3663,6 +3671,17 @@ type SelectionPolicyConfig struct {
 	// the legacy eval function into a modern `Eval` and emits warnings.
 	// Never serialized.
 	LegacySelectionPolicy *LegacySelectionPolicyFields `yaml:"-" json:"-"`
+}
+
+// CapableFallbackEnabled reports whether selection-time reserve rescue is
+// enabled when filtering the policy's routed order leaves no upstream that
+// serves the requested method. Defaults to true when omitted (nil receiver
+// or nil field).
+func (c *SelectionPolicyConfig) CapableFallbackEnabled() bool {
+	if c == nil || c.CapableFallback == nil {
+		return true
+	}
+	return *c.CapableFallback
 }
 
 // LegacySelectionPolicyFields mirrors the deprecated keys that used to

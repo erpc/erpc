@@ -1433,4 +1433,157 @@ func TestNetwork_CapableUpstreamsThePolicyLeftOut(t *testing.T) {
 		assert.EqualValues(t, 0, shallowCalls.Load(), "prepareCandidates OrderByHistoryDepth must try archival fallback before shallow fallback")
 		assert.Equal(t, before+1, promUtil.ToFloat64(escapeCounter))
 	})
+
+	t.Run("capableFallback false disables reserve rescue while nil enables it automatically", func(t *testing.T) {
+		t.Run("disabled returns method ignored without touching reserve", func(t *testing.T) {
+			t.Cleanup(util.ResetGock)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var fallbackHits atomic.Int32
+			network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+				primaryLatest:  "0x3e8",
+				fallbackLatest: "0x3e8",
+				enableFailover: false,
+				configure: func(cfgs []*common.UpstreamConfig) {
+					ignoreEthCall("primary-1", "primary-2")(cfgs)
+					for _, cfg := range cfgs {
+						if cfg.Id == "fallback-1" || cfg.Id == "fallback-2" {
+							cfg.Routing = &common.UpstreamRoutingConfig{Probe: common.ProbeModeOff}
+						}
+					}
+				},
+				network: func(cfg *common.NetworkConfig) {
+					cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+						EvalInterval:    0,
+						CapableFallback: util.BoolPtr(false),
+					}
+				},
+				mocks: func() {
+					for _, host := range []string{"rpc3.localhost", "rpc4.localhost"} {
+						h := host
+						gock.New("http://" + h).
+							Post("").
+							Persist().
+							Filter(func(r *http.Request) bool {
+								if r.URL.Host == h && strings.Contains(util.SafeReadBody(r), "eth_call") {
+									fallbackHits.Add(1)
+									return true
+								}
+								return false
+							}).
+							Reply(200).
+							JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x3333"}`))
+					}
+				},
+			})
+
+			counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_call")
+			before := promUtil.ToFloat64(counter)
+
+			req := ethCallRequest(1, "0x3e8")
+			req.SetNetwork(network)
+			resp, err := network.Forward(ctx, req)
+			if resp != nil {
+				resp.Release()
+			}
+			require.Error(t, err, "capableFallback=false must not rescue onto excluded fallback upstreams")
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamMethodIgnored), "got %v", err)
+			assert.EqualValues(t, 0, fallbackHits.Load(), "reserve upstreams must receive zero calls when capableFallback=false")
+			assert.Equal(t, before, promUtil.ToFloat64(counter))
+		})
+
+		t.Run("omitted capableFallback rescues automatically with nil SelectionPolicy or custom evalFunc and failover disabled", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				network func(cfg *common.NetworkConfig)
+			}{
+				{
+					name: "nil SelectionPolicy uses default policy with capableFallback enabled",
+					network: func(cfg *common.NetworkConfig) {
+						cfg.SelectionPolicy = nil
+						cfg.Failover = &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(false)}
+					},
+				},
+				{
+					name: "custom evalFunc with omitted capableFallback and failover disabled",
+					network: func(cfg *common.NetworkConfig) {
+						cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+							EvalInterval: 0,
+							EvalFunc:     `(ups, _ctx) => ups.preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })`,
+						}
+						cfg.Failover = &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(false)}
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Cleanup(util.ResetGock)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+
+					network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+						primaryLatest:  "0x3e8",
+						fallbackLatest: "0x3e8",
+						enableFailover: false,
+						configure:      ignoreEthCall("primary-1", "primary-2"),
+						network:        tc.network,
+					})
+
+					counter := telemetry.MetricSelectionCapableFallbackTotal.WithLabelValues("main", "evm:999", "eth_call")
+					before := promUtil.ToFloat64(counter)
+
+					got := servedAt(t, network, ctx, "0x3e8")
+					assert.Contains(t, []string{"0x3333", "0x4444"}, got)
+					assert.Equal(t, before+1, promUtil.ToFloat64(counter))
+				})
+			}
+		})
+
+		t.Run("explicit static excludeTag is never bypassed by capableFallback", func(t *testing.T) {
+			t.Cleanup(util.ResetGock)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var fallbackHits atomic.Int32
+			network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+				primaryLatest:  "0x3e8",
+				fallbackLatest: "0x3e8",
+				enableFailover: false,
+				configure:      ignoreEthCall("primary-1", "primary-2"),
+				network: func(cfg *common.NetworkConfig) {
+					cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+						EvalInterval: 0,
+						EvalFunc:     `(ups, _ctx) => ups.excludeTag('tier:fallback')`,
+					}
+				},
+				mocks: func() {
+					for _, host := range []string{"rpc3.localhost", "rpc4.localhost"} {
+						h := host
+						gock.New("http://" + h).
+							Post("").
+							Persist().
+							Filter(func(r *http.Request) bool {
+								if r.URL.Host == h && strings.Contains(util.SafeReadBody(r), "eth_call") {
+									fallbackHits.Add(1)
+									return true
+								}
+								return false
+							}).
+							Reply(200).
+							JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x3333"}`))
+					}
+				},
+			})
+
+			req := ethCallRequest(1, "0x3e8")
+			req.SetNetwork(network)
+			resp, err := network.Forward(ctx, req)
+			if resp != nil {
+				resp.Release()
+			}
+			require.Error(t, err, "explicit excludeTag must never be bypassed by capableFallback")
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamMethodIgnored), "got %v", err)
+			assert.EqualValues(t, 0, fallbackHits.Load())
+		})
+	})
 }

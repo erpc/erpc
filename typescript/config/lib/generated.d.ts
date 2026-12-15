@@ -1142,11 +1142,12 @@ export interface ShadowUpstreamConfig {
     pinBlockTag?: boolean;
     /**
      * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
-     * Solana sendTransaction) the client made, as it does any mirrored request: once the primary
-     * returned an answer, or failed after it reached an upstream (timeout, server error), with the
-     * shadow's answer never reaching the client. It suits a destination whose acceptance proves
-     * nothing, such as a block builder that acknowledges transactions it can never include:
-     * joined to the network, it would answer first and hide every real rejection.
+     * Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+     * successful result (no primary error and no JSON-RPC error) and the shadow matches any
+     * explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+     * client. It suits a destination whose acceptance proves nothing, such as a block builder
+     * that acknowledges transactions it can never include: joined to the network, it would answer
+     * first and hide every real rejection.
      * Default false: broadcasts are never mirrored.
      */
     txBroadcasts?: boolean;
@@ -2456,6 +2457,16 @@ export interface SelectionPolicyConfig {
      * future SetDefaults can distinguish "absent" from "explicitly false".
      */
     evalPerBoundary?: boolean;
+    /**
+     * CapableFallback rescues non-stateful requests from the slot's
+     * policy-ranked reserve when filtering the policy's routed order leaves
+     * no upstream that serves the requested method (ignoreMethods/allowMethods).
+     * Cordoned upstreams and explicit static filters (excludeId/byId/excludeTag/
+     * byTag/excludeVendor/byVendor/byType/where/whereNot) are never bypassed,
+     * and lag-excluded reserve entries are admitted only for finalized reads.
+     * Defaults to true when omitted; set false to opt out.
+     */
+    capableFallback?: boolean;
     evalTimeout?: Duration;
     /**
      * EvalFunc is the per-tick evaluation function. In YAML it's a JS

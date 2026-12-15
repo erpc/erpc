@@ -1,4 +1,5 @@
 (upstreams, ctx) => {
+  const isThrottled = all(samplesAbove(10), throttleRateAbove(0.4));
   const base = upstreams
     .removeCordoned()
     // Errors: drop upstreams that are clearly broken, gated on
@@ -42,47 +43,30 @@
     // back to the raw set rather than failing closed.
     .whenEmpty(() => upstreams);
 
-  // Throttling: demote synced-but-throttled upstreams to the tail behind
-  // unthrottled healthy primaries rather than hard-excluding them. Keeping
-  // them in the ranked order lets normal failover absorb 429 bursts without
-  // routing realtime reads to lagging peers or leaking into tier:fallback.
-  const [throttled, fresh] = base.partition(all(samplesAbove(10), throttleRateAbove(0.4)));
+  // Tier split: prefer non-fallback upstreams; activate healthy tier:fallback
+  // when every surviving primary is >40% throttled, while still keeping
+  // throttled primaries at the tail so normal failover absorbs 429 bursts
+  // without leaking into tier:fallback whenever an unthrottled primary exists.
+  const activateFallback = !base.some(u => !u.hasTag('tier:fallback') && !isThrottled(u))
+    && base.some(u => u.hasTag('tier:fallback') && !isThrottled(u));
+  const tier = activateFallback
+    ? base
+    : base.preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' });
 
-  let ranked;
-  if (fresh.length > 0) {
-    // Tier split on unthrottled survivors: prefer non-fallback; fall back to
-    // tier:fallback when every non-fallback upstream is throttled or excluded.
-    // stickyPrimary stays scoped to the unthrottled set so a throttled
-    // upstream cannot hold primary stickiness.
-    const tier = fresh
-      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
-      .sortByScore(PREFER_FASTEST)
-      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
-    const demoted = throttled.length > 0
-      ? (tier.some(u => !(u.tags || []).includes('tier:fallback'))
-          ? throttled.byTag('!tier:fallback')
-          : throttled)
-      : [];
-    ranked = demoted.length > 0
-      ? tier.union(demoted.sortByScore(PREFER_FASTEST))
-      : tier;
-  } else {
-    // Every surviving upstream is throttled: apply tier split and rank them
-    // directly so primaries still precede tier:fallback and stay sticky.
-    ranked = throttled
-      .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
-      .sortByScore(PREFER_FASTEST)
-      .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' });
-  }
-
-  // Shadow-mirror sampled real traffic to upstreams excluded for errors
-  // or latency, in the background, so they accumulate fresh tracker
-  // samples without touching real user traffic. sampleRate=0.1 bounds
-  // the per-excluded-upstream probe RPS on high-RPS networks;
-  // minSamples=10 ensures even low-traffic networks probe enough to
-  // clear the chain's `samplesAbove(N)` gates on re-admission.
-  // maxConcurrent=4 is the absolute concurrent cap per upstream.
-  // Per-upstream opt-out via `routing.probe: off`.
-  return ranked
+  return tier
+    // Rank healthy upstreams best-first, then stably demote synced-but-throttled
+    // upstreams to the tail so failover absorbs 429 bursts while stickyPrimary
+    // never holds a throttled incumbent ahead of an unthrottled peer.
+    .sortByScore(PREFER_FASTEST)
+    .demoteIf(isThrottled)
+    .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
+    // Shadow-mirror sampled real traffic to upstreams excluded for errors
+    // or latency, in the background, so they accumulate fresh tracker
+    // samples without touching real user traffic. sampleRate=0.1 bounds
+    // the per-excluded-upstream probe RPS on high-RPS networks;
+    // minSamples=10 ensures even low-traffic networks probe enough to
+    // clear the chain's `samplesAbove(N)` gates on re-admission.
+    // maxConcurrent=4 is the absolute concurrent cap per upstream.
+    // Per-upstream opt-out via `routing.probe: off`.
     .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
 }
