@@ -628,7 +628,11 @@ func (e *executor) runAnalyzer(
 		// participants are still in flight. The collection loop still
 		// counts these results toward maxToSpawn, so rounds where every
 		// participant skips terminate immediately without any cap.
-		if isNoAttemptResult(resp) {
+		// Local pre-execution refusals (-38026 ClientLimitExceededError) also
+		// return in milliseconds before executing EVM gas and carry no signal
+		// about how long a higher-cap participant needs to run the simulation;
+		// arming maxWaitOnEmpty off them would cancel a capable node mid-run.
+		if isNoAttemptResult(resp) || (resp != nil && isClientLimitExceededError(resp.Err)) {
 			return
 		}
 		// The caps mean "a usable answer is in hand; stragglers get this

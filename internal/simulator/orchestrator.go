@@ -58,6 +58,10 @@ type Orchestrator struct {
 
 	hub *UpstreamHub
 
+	// slice, when set, narrows every applied config to one network
+	// before boot. See Slice.
+	slice *Slice
+
 	cfgMu      sync.Mutex
 	currentCfg *common.Config
 	// currentYAML is the last-applied YAML source, with the policy body
@@ -125,6 +129,9 @@ type Options struct {
 	// Dumper, if non-nil, receives a JSONL record of every observable
 	// event (boot, knob change, request/response, …). See dump.go.
 	Dumper *Dumper
+	// Slice, if non-nil, narrows the seed (and every later applied
+	// config) to one network, so a full production config can boot.
+	Slice *Slice
 }
 
 // DefaultPolicySource is re-exported here for convenience so callers
@@ -155,6 +162,7 @@ func New(opts Options) (*Orchestrator, error) {
 		logger:        opts.Logger,
 		dumper:        opts.Dumper,
 		hub:           hub,
+		slice:         opts.Slice,
 		currentYAML:   opts.SeedYAML,
 		stopCh:        make(chan struct{}),
 		upstreamStats: make(map[string]*upstreamRollingStats),
@@ -249,12 +257,8 @@ func (o *Orchestrator) IsPaused() bool { return o.paused.Load() }
 // instance is replaced atomically; in-flight requests against the old
 // instance continue against its captured pointer until they finish.
 func (o *Orchestrator) bootFromYAML(ctx context.Context, yamlSrc string) error {
-	cfg, err := DecodeConfigYAML([]byte(yamlSrc))
+	cfg, idents, err := o.prepareConfig(yamlSrc)
 	if err != nil {
-		return err
-	}
-	idents := RewriteEndpoints(cfg, o.hub.Addr())
-	if err := FinalizeConfig(cfg); err != nil {
 		return err
 	}
 
@@ -328,8 +332,8 @@ func (o *Orchestrator) syncUpstreamKnobs(idents []UpstreamIdentity) {
 	// Add missing.
 	for _, id := range idents {
 		if _, ok := have[id.ID]; ok {
-			// Refresh identity-side fields (vendor / tags) only.
-			o.hub.RefreshIdentity(id.ID, id.Vendor, id.Tags)
+			// Refresh identity-side fields (vendor / tags / chain) only.
+			o.hub.RefreshIdentity(id)
 			continue
 		}
 		k := defaultKnobsFor(id)
@@ -378,15 +382,30 @@ func (o *Orchestrator) ApplyConfig(ctx context.Context, yamlSrc string) ConfigAp
 // finalize) so the operator sees the same errors here that they'd see
 // if they hit Apply.
 func (o *Orchestrator) ValidateConfig(yamlSrc string) ConfigApplyResult {
-	cfg, err := DecodeConfigYAML([]byte(yamlSrc))
-	if err != nil {
-		return ConfigApplyResult{Ok: false, Error: err.Error()}
-	}
-	RewriteEndpoints(cfg, o.hub.Addr())
-	if err := FinalizeConfig(cfg); err != nil {
+	if _, _, err := o.prepareConfig(yamlSrc); err != nil {
 		return ConfigApplyResult{Ok: false, Error: err.Error()}
 	}
 	return ConfigApplyResult{Ok: true}
+}
+
+// prepareConfig is the one decode path for boot and validation: decode,
+// slice to one network when configured, rewrite endpoints to the hub, then
+// SetDefaults + Validate.
+func (o *Orchestrator) prepareConfig(yamlSrc string) (*common.Config, []UpstreamIdentity, error) {
+	cfg, err := DecodeConfigYAML([]byte(yamlSrc))
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.slice != nil {
+		if err := o.slice.Apply(cfg); err != nil {
+			return nil, nil, err
+		}
+	}
+	idents := RewriteEndpoints(cfg, o.hub.Addr())
+	if err := FinalizeConfig(cfg); err != nil {
+		return nil, nil, err
+	}
+	return cfg, idents, nil
 }
 
 // ValidatePolicy compiles the user's selection-policy JS server-side

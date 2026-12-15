@@ -76,6 +76,11 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.SetDefaults(c.ClusterKey); err != nil {
+			return err
+		}
+	}
 
 	if c.Metrics == nil {
 		c.Metrics = &MetricsConfig{}

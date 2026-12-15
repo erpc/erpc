@@ -28,6 +28,7 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
@@ -169,6 +170,11 @@ type Network struct {
 	// pollDemand is the network's poll demand on this instance (spec §6.8):
 	// its upstreams' state pollers poll while it has demand.
 	pollDemand *common.PollDemand
+
+	// Optional generic peer mesh handles (nil when mesh is disabled).
+	peerMesh   *mesh.Mesh
+	meshCfg    *common.MeshConfig
+	receiptHub *evm.ReceiptMeshHub
 }
 
 // ClientRequested marks a client request on the network (spec §6.8 poll
@@ -3064,6 +3070,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// (defaultAllow would otherwise admit nil). Pre-feature warm entries
 	// still Get until TTL — flush/rotate the connector when first enabling
 	// customPolicy on a previously caching network.
+	// Evaluate per-request ChainTracker held answers BEFORE joining the in-flight
+	// multiplexer so callers with SkipCacheRead, non-configured upstream policies,
+	// or consensus failsafe never inherit a leader's tracker hit.
+	if resp, ok := n.tryTrackerHeldAnswer(ctx, &lg, req, method); ok {
+		forwardSpan.SetAttributes(attribute.Bool("tracker.held_answer", true))
+		return resp, nil
+	}
+
 	selectorOn := n.consensusPolicySelectorEnabled()
 
 	var mlx *Multiplexer
@@ -3454,25 +3468,29 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// answer the view did not take; then they read the Head's block
 		// by number (spec §6.4 client read).
 		tag := tagReads
+		// gas orders this leg's picks of an eth_call or eth_simulateV1 that names its gas.
+		gas := callGasFit(execSpanCtx, effectiveReq)
 		// The fallback escape below swaps in its own picker, leaving the
 		// request's routed list untouched for later retries. When a speculative
-		// hedge leg carries skipTags (e.g. "tier:expensive"), exclude matching
-		// upstreams without advancing the shared UpstreamIdx cursor so primary
-		// and failover legs keep full access to them.
+		// hedge leg carries skipTags (e.g. "tier:expensive"), or when gas-cap
+		// ordering is active (where gas.waits may release a short upstream),
+		// pick via NextUpstreamWhere so the shared UpstreamIdx cursor is never
+		// advanced past a fitter upstream by a waiting hedge leg.
 		hedgeSkipTags := common.HedgeSkipTagsOf(execSpanCtx)
 		nextUpstream := effectiveReq.NextUpstream
-		if len(hedgeSkipTags) > 0 {
+		if len(hedgeSkipTags) > 0 || (gas != 0 && !oneUpstreamOnly) {
 			nextUpstream = func() (common.Upstream, error) {
 				return effectiveReq.NextUpstreamWhere(func(u common.Upstream) bool {
 					if _, seen := attempted[u.Id()]; seen {
 						return false
 					}
-					return !common.UpstreamMatchesAnyTag(u, hedgeSkipTags)
+					if len(hedgeSkipTags) > 0 && common.UpstreamMatchesAnyTag(u, hedgeSkipTags) {
+						return false
+					}
+					return true
 				})
 			}
 		}
-		// gas orders this leg's picks of an eth_call that names its gas.
-		gas := callGasFit(execSpanCtx, effectiveReq)
 		// An empty result is a miss (rather than a legitimate answer, like a
 		// pending tx's null receipt) only for a concrete block whose empty
 		// answer the refusal rule does not call final.
