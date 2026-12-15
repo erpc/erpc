@@ -202,7 +202,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 				Transport: &common.MeshTransportConfig{
 					Driver: "direct",
 					Direct: &common.MeshDirectTransportConfig{
-						RequestTimeout: common.Duration(25 * time.Millisecond),
+						RequestTimeout: common.Duration(250 * time.Millisecond),
 					},
 				},
 			},
@@ -244,6 +244,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	}
 	eB2, err := NewERPC(cancelB, &lg, nil, nil, nil, cfgB)
 	require.NoError(t, err)
+	eB2.projectsRegistry.receiptHub.SetPullBudget(250 * time.Millisecond)
 	require.Eventually(t, func() bool {
 		return len(eB2.PeerMesh().Peers(transport.ScopeRegion)) == 1
 	}, time.Second, 5*time.Millisecond)

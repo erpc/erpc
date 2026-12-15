@@ -216,7 +216,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		if allowPeer && h != nil {
 			if hub := t.receiptHub.Load(); hub != nil {
-				pctx, cancel := context.WithTimeout(ctx, peerHeldAnswerBudget)
+				pctx, cancel := context.WithTimeout(ctx, hub.pullBudget())
 				r, _, hit := hub.PullReceipts(pctx, t.projectId(), t.network.Id(), hash, h, gate, true)
 				cancel()
 				if hit && r != nil {
@@ -294,7 +294,7 @@ func (t *ChainTracker) HeldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		if allowPeer && hub != nil && h != nil && peerPulls < maxPeerLogBlockPulls {
 			if peerCtx == nil {
-				peerCtx, peerCancel = context.WithTimeout(ctx, peerHeldAnswerBudget)
+				peerCtx, peerCancel = context.WithTimeout(ctx, hub.pullBudget())
 			}
 			if peerCtx.Err() != nil {
 				return nil, "", false
