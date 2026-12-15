@@ -86,6 +86,15 @@ func NewERPC(
 			if shadowHM, ok := shadowReg.(data.HeadMeshRegistry); ok {
 				sharedState = mesh.WithShadowHeadMesh(sharedState, shadowHM)
 			}
+		} else if hmEnabled {
+			// Active Peer Mesh Head Mesh alongside durable SharedStateRegistry:
+			// keep counters (operator cordons, watermarks) and explicit timing
+			// budgets on the configured primary sharedState while routing Head
+			// Mesh leases and live head broadcasts over the peer mesh.
+			activeReg := mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+			if activeHM, ok := activeReg.(data.HeadMeshRegistry); ok {
+				sharedState = mesh.WithActiveHeadMesh(sharedState, activeHM)
+			}
 		}
 	}
 
