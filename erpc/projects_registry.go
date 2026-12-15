@@ -15,6 +15,8 @@ import (
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/internal/policy"
 	"github.com/erpc/erpc/internal/policy/stdlib"
+	"github.com/erpc/erpc/mesh"
+	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/grafana/sobek"
@@ -62,6 +64,9 @@ type ProjectsRegistry struct {
 	staticProjects       []*common.ProjectConfig
 	vendorsRegistry      *thirdparty.VendorsRegistry
 	proxyPoolRegistry    *clients.ProxyPoolRegistry
+	peerMesh             *mesh.Mesh
+	meshCfg              *common.MeshConfig
+	receiptHub           *evm.ReceiptMeshHub
 	// userScript is the compiled program of the user's TS config file
 	// (when LoadConfig went through the .ts path). nil for YAML. Passed
 	// into every project's policy.Engine so its runtime pool can
@@ -105,6 +110,33 @@ func NewProjectsRegistry(
 	}
 
 	return reg, nil
+}
+
+// AttachPeerMesh binds the peer mesh and initializes shared mesh hubs across
+// every prepared project and its networks registry.
+func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) {
+	if r == nil || (m == nil && cfg == nil) {
+		return
+	}
+	r.peerMesh = m
+	r.meshCfg = cfg
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.ChainTracker.IsEnabled()) {
+		scope := transport.ScopeRegion
+		var ttl time.Duration
+		if cfg != nil && cfg.Pipelines != nil && cfg.Pipelines.ChainTracker != nil {
+			scope = transport.NormalizeScope(transport.Scope(cfg.Pipelines.ChainTracker.Scope))
+			ttl = cfg.Pipelines.ChainTracker.ReceiptsTtl.Duration()
+		}
+		r.receiptHub = evm.NewReceiptMeshHub(m, scope, ttl)
+		if cfg != nil && cfg.Pipelines != nil && cfg.Pipelines.ChainTracker.IsObserveOnly() {
+			r.receiptHub.SetObserveOnly(true)
+		}
+	}
+	for _, pp := range r.preparedProjects {
+		if pp != nil && pp.networksRegistry != nil {
+			pp.networksRegistry.AttachPeerMesh(m, cfg, r.receiptHub)
+		}
+	}
 }
 
 func (r *ProjectsRegistry) Bootstrap(appCtx context.Context) {

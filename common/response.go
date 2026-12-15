@@ -355,6 +355,9 @@ const (
 	// SourceHead: the network's head, such as eth_blockNumber, getSlot, or
 	// null for a block no upstream serves yet.
 	SourceHead = "<head>"
+	// SourceTracker: eRPC's chain tracker held memory or peer mesh store
+	// answering receipts/logs without hitting an upstream.
+	SourceTracker = "<tracker>"
 	// SourceLocal: eRPC's own answer to a method whose answer no upstream
 	// decides, such as eth_chainId or net_version.
 	SourceLocal = "<local>"
