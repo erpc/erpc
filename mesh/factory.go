@@ -79,6 +79,15 @@ func NewFromConfig(ctx context.Context, logger *zerolog.Logger, cfg *common.Mesh
 			TLSClientConfig: tlsCli,
 			Discoverer:      disc,
 			Logger:          logger,
+			OnTransportOp: func(op, outcome string, dur time.Duration) {
+				telemetry.CounterHandle(telemetry.MetricMeshTransportRequestsTotal, op, outcome).Inc()
+				if dur > 0 {
+					telemetry.MetricMeshTransportDurationSeconds.WithLabelValues(op, outcome).Observe(dur.Seconds())
+				}
+			},
+			OnPeerEvent: func(event string) {
+				telemetry.CounterHandle(telemetry.MetricMeshPeerEventsTotal, event).Inc()
+			},
 		}
 		if dcfg != nil {
 			opts.RequestTimeout = dcfg.RequestTimeout.Duration()

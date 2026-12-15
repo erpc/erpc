@@ -60,6 +60,8 @@ type Options struct {
 	GossipFanout            int
 	CircuitBreakerThreshold int
 	CircuitBreakerCooldown  time.Duration
+	OnTransportOp           func(op, outcome string, dur time.Duration)
+	OnPeerEvent             func(event string)
 	Logger                  *zerolog.Logger
 }
 
@@ -521,6 +523,7 @@ func (d *DirectTransport) Get(ctx context.Context, scope transport.Scope, namesp
 		now := time.Now()
 		p := candidates[i]
 		if !d.breaker.Allow(p.ID, now) {
+			d.recordOp("store_get", "breaker_open", 0)
 			continue
 		}
 		rctx := lookupCtx
@@ -531,15 +534,19 @@ func (d *DirectTransport) Get(ctx context.Context, scope transport.Scope, namesp
 				rctx, attemptCancel = context.WithTimeout(lookupCtx, d.opts.RequestTimeout)
 			}
 		}
+		start := time.Now()
 		val, found, err := d.doGet(rctx, p, namespace, key)
+		dur := time.Since(start)
 		if attemptCancel != nil {
 			attemptCancel()
 		}
 		if err != nil {
-			d.breaker.RecordFailure(p.ID, time.Now())
+			d.recordOp("store_get", classifyTransportError(err), dur)
+			d.recordPeerFailure(p.ID, time.Now())
 			continue
 		}
-		d.breaker.RecordSuccess(p.ID)
+		d.recordOp("store_get", "ok", dur)
+		d.recordPeerSuccess(p.ID)
 		if found {
 			return val, p.ID, true, nil
 		}
@@ -559,15 +566,19 @@ func (d *DirectTransport) Put(ctx context.Context, scope transport.Scope, namesp
 		return nil
 	}
 	if !d.breaker.Allow(owner.ID, time.Now()) {
+		d.recordOp("store_put", "breaker_open", 0)
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, d.opts.PushTimeout)
 	defer cancel()
+	start := time.Now()
 	if err := d.doPut(rctx, owner, namespace, key, val, ttl); err != nil {
-		d.breaker.RecordFailure(owner.ID, time.Now())
+		d.recordOp("store_put", classifyTransportError(err), time.Since(start))
+		d.recordPeerFailure(owner.ID, time.Now())
 		return err
 	}
-	d.breaker.RecordSuccess(owner.ID)
+	d.recordOp("store_put", "ok", time.Since(start))
+	d.recordPeerSuccess(owner.ID)
 	return nil
 }
 
@@ -705,10 +716,46 @@ func (d *DirectTransport) doPut(ctx context.Context, peer discovery.Peer, namesp
 	return nil
 }
 
+func (d *DirectTransport) recordOp(op, outcome string, dur time.Duration) {
+	if d.opts.OnTransportOp != nil {
+		d.opts.OnTransportOp(op, outcome, dur)
+	}
+}
+
+func (d *DirectTransport) recordPeerEvent(event string) {
+	if d.opts.OnPeerEvent != nil {
+		d.opts.OnPeerEvent(event)
+	}
+}
+
+func (d *DirectTransport) recordPeerFailure(peerID string, now time.Time) {
+	if d.breaker.RecordFailure(peerID, now) {
+		d.recordPeerEvent("breaker_open")
+	}
+}
+
+func (d *DirectTransport) recordPeerSuccess(peerID string) {
+	if d.breaker.RecordSuccess(peerID) {
+		d.recordPeerEvent("breaker_closed")
+	}
+}
+
+func classifyTransportError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "error"
+}
+
 func (d *DirectTransport) enqueuePush(peer discovery.Peer, wire []byte) {
 	// Non-consuming check here so only runPushWorker claims the single half-open
 	// probe slot once cooldown expires.
 	if d.breaker.IsOpen(peer.ID, time.Now()) {
+		d.recordOp("push", "breaker_open", 0)
 		return
 	}
 	d.peersMu.Lock()
@@ -734,6 +781,7 @@ func (d *DirectTransport) enqueuePush(peer discovery.Peer, wire []byte) {
 	case w.ch <- wire:
 	default:
 		// Non-blocking drop when peer push queue is saturated.
+		d.recordOp("push", "dropped_queue_full", 0)
 	}
 }
 
@@ -746,6 +794,7 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			return
 		case wire := <-w.ch:
 			if !d.breaker.Allow(w.peer.ID, time.Now()) {
+				d.recordOp("push", "breaker_open", 0)
 				continue
 			}
 			pctx, cancel := context.WithTimeout(ctx, d.opts.PushTimeout)
@@ -758,7 +807,8 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			req, err := http.NewRequestWithContext(pctx, http.MethodPost, targetURL, bytes.NewReader(body))
 			if err != nil {
 				cancel()
-				d.breaker.RecordFailure(w.peer.ID, time.Now())
+				d.recordOp("push", "error", 0)
+				d.recordPeerFailure(w.peer.ID, time.Now())
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
@@ -768,10 +818,13 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			if d.opts.AuthToken != "" {
 				req.Header.Set("Authorization", "Bearer "+d.opts.AuthToken)
 			}
+			start := time.Now()
 			resp, err := d.client.Do(req)
+			dur := time.Since(start)
 			cancel()
 			if err != nil {
-				d.breaker.RecordFailure(w.peer.ID, time.Now())
+				d.recordOp("push", classifyTransportError(err), dur)
+				d.recordPeerFailure(w.peer.ID, time.Now())
 				d.revalidatePeer(w.peer.Addr, false)
 				continue
 			}
@@ -779,9 +832,11 @@ func (d *DirectTransport) runPushWorker(ctx context.Context, w *peerPushWorker) 
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				d.breaker.RecordSuccess(w.peer.ID)
+				d.recordOp("push", "ok", dur)
+				d.recordPeerSuccess(w.peer.ID)
 			} else {
-				d.breaker.RecordFailure(w.peer.ID, time.Now())
+				d.recordOp("push", "error", dur)
+				d.recordPeerFailure(w.peer.ID, time.Now())
 			}
 		}
 	}
@@ -883,6 +938,7 @@ func (d *DirectTransport) revalidatePeer(addr string, invalidateNow bool) {
 	if alreadyProbing {
 		return
 	}
+	d.recordPeerEvent("reprobed")
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
@@ -1148,12 +1204,18 @@ func (d *DirectTransport) applyDiscoveredPeers(raw []discovery.Peer) {
 			delete(d.pushWrks, addr)
 		}
 	}
+	removedCount := 0
 	for addr := range d.enriched {
 		if _, ok := activeAddrs[addr]; !ok {
 			delete(d.enriched, addr)
+			removedCount++
 		}
 	}
 	d.peersMu.Unlock()
+
+	for range removedCount {
+		d.recordPeerEvent("removed")
+	}
 
 	for _, w := range stale {
 		w.cancel()
@@ -1212,6 +1274,7 @@ func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
 				d.peersMu.Unlock()
 				return
 			}
+			_, wasEnriched := d.enriched[p.Addr]
 			d.enriched[p.Addr] = info
 			var replacedWorker *peerPushWorker
 			if w, ok := d.pushWrks[p.Addr]; ok && (w.peer.ID != info.ID || w.peer.FollowerOnly != info.FollowerOnly) {
@@ -1222,6 +1285,10 @@ func (d *DirectTransport) probePeerInfo(p discovery.Peer) {
 			changed := !discovery.PeersEqual(d.peers, nextPeers)
 			d.peers = nextPeers
 			d.peersMu.Unlock()
+
+			if !wasEnriched && (self.ID == "" || info.ID != self.ID) {
+				d.recordPeerEvent("admitted")
+			}
 
 			if replacedWorker != nil {
 				replacedWorker.cancel()
@@ -1259,24 +1326,31 @@ func (d *DirectTransport) fetchPeerInfoOnce(addr string) (discovery.Peer, bool) 
 	defer cancel()
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, fmt.Sprintf("%s://%s/mesh/v1/info", d.scheme, addr), nil)
 	if err != nil {
+		d.recordOp("handshake", "error", 0)
 		return discovery.Peer{}, false
 	}
 	if d.opts.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+d.opts.AuthToken)
 	}
+	start := time.Now()
 	resp, err := d.client.Do(req)
+	dur := time.Since(start)
 	if err != nil {
+		d.recordOp("handshake", classifyTransportError(err), dur)
 		return discovery.Peer{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		d.recordOp("handshake", "error", dur)
 		return discovery.Peer{}, false
 	}
 	var info discovery.Peer
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info); err != nil || info.ID == "" {
+		d.recordOp("handshake", "error", dur)
 		return discovery.Peer{}, false
 	}
+	d.recordOp("handshake", "ok", dur)
 	return info, true
 }
 

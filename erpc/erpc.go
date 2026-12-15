@@ -61,7 +61,7 @@ func NewERPC(
 		}
 	}
 
-	if sharedState == nil && peerMesh != nil {
+	if peerMesh != nil {
 		hmEnabled := cfg.Mesh.Pipelines == nil || cfg.Mesh.Pipelines.StatePollers.EvmLatestEnabled()
 		followerOnly := cfg.Mesh.IsFollowerOnly()
 		ssCfg := &common.SharedStateConfig{
@@ -76,7 +76,17 @@ func NewERPC(
 			ssCfg.HeadMesh.FallbackAfter = cfg.Mesh.Pipelines.StatePollers.FallbackAfter
 			ssCfg.HeadMesh.ObserveOnly = cfg.Mesh.Pipelines.StatePollers.ObserveOnly
 		}
-		sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+		if sharedState == nil {
+			sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+		} else if hmEnabled && ssCfg.HeadMesh.IsObserveOnly() {
+			// Dual-run shadow mode: keep the existing primary sharedState (for
+			// example Redis) serving live traffic untouched while mirroring
+			// head propagation over the peer mesh for side-by-side telemetry.
+			shadowReg := mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)
+			if shadowHM, ok := shadowReg.(data.HeadMeshRegistry); ok {
+				sharedState = mesh.WithShadowHeadMesh(sharedState, shadowHM)
+			}
+		}
 	}
 
 	if sharedState == nil {
