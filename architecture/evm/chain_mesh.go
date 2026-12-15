@@ -278,7 +278,12 @@ func (h *ReceiptMeshHub) PullReceipts(
 			return
 		}
 		r, err := verifyAndBuildPeerLogs(ctx, raw, hash, localHeader, wantIndex)
-		if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) || ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "timeout").Inc()
+			resCh <- pullResult{peerID: peerID}
+			return
+		}
+		if err != nil || (gate != nil && r.bloom == bloomMismatch && gate.checking()) {
 			telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed").Inc()
 			resCh <- pullResult{peerID: peerID}
 			return

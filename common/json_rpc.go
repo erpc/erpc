@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,19 +288,15 @@ func (r *JsonRpcResponse) SetIDBytes(idBytes []byte) error {
 // sync.Pool exists for.
 const largeResultZeroCopyThreshold = 4 * 64 * 1024
 
-// stdlibSyntaxFallbackMaxBytes caps the body size eligible to fall back from
-// stdlib encoding/json to SonicCfg on a *json.SyntaxError (e.g. unescaped
-// control bytes like raw \t or \n in vendor revert messages or logs). This
-// preserves exact parity with main for <=2 MiB responses across both v1 and
-// jsonv2 stdlib backends while preventing multi-megabyte responses from
-// triggering sonic's arm64 DOM allocation spike.
-const stdlibSyntaxFallbackMaxBytes = 2 * 1024 * 1024
-
 func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reader, expectedSize int) error {
-	return r.parseFromStream(ctx, reader, expectedSize, runtime.GOARCH == "arm64")
+	return r.parseFromStreamWithAPI(ctx, reader, expectedSize, SonicCfg)
 }
 
 func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reader, expectedSize int, useStdlibForLarge bool) error {
+	return r.parseFromStreamWithAPI(ctx, reader, expectedSize, newArm64SafeSonicAPI(rawSonicCfg, useStdlibForLarge))
+}
+
+func (r *JsonRpcResponse) parseFromStreamWithAPI(ctx []context.Context, reader io.Reader, expectedSize int, api sonic.API) error {
 	if len(ctx) > 0 {
 		_, span := StartDetailSpan(ctx[0], "JsonRpcResponse.ParseFromStream")
 		defer span.End()
@@ -341,30 +336,7 @@ func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reade
 		}
 	}()
 
-	// On arm64, sonic's optdec parses the full body into a DOM tree before
-	// decoding temp, allocating 9-13x the body on large eth_getLogs arrays.
-	// Above the zero-copy cutoff on arm64, stdlib encoding/json unmarshals
-	// into sonic.NoCopyRawMessage with ~1x total allocation (~466 B overhead)
-	// while leaving amd64 and all <=256 KiB responses on Sonic untouched.
-	var unmarshalErr error
-	if useStdlibForLarge && len(data) > largeResultZeroCopyThreshold {
-		unmarshalErr = json.Unmarshal(data, &temp)
-		var synErr *json.SyntaxError
-		if errors.As(unmarshalErr, &synErr) {
-			if len(data) <= stdlibSyntaxFallbackMaxBytes {
-				temp = rawEnvelope{}
-				unmarshalErr = SonicCfg.Unmarshal(data, &temp)
-			} else {
-				log.Warn().
-					Int("bodyBytes", len(data)).
-					Int64("offset", synErr.Offset).
-					Msg("arm64 stdlib json parse syntax error above 2 MiB fallback cap")
-			}
-		}
-	} else {
-		unmarshalErr = SonicCfg.Unmarshal(data, &temp)
-	}
-	if unmarshalErr != nil {
+	if unmarshalErr := api.Unmarshal(data, &temp); unmarshalErr != nil {
 		// Parse error: copy data before stashing it for diagnostics so the
 		// buffer can return to the pool. Exceptional path, not hot.
 		dataCopy := make([]byte, len(data))
