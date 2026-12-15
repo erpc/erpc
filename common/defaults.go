@@ -2475,6 +2475,14 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 					n.Evm.LocalAnswers[method] = on
 				}
 			}
+			for userPattern, limit := range defaults.Evm.GetLogsMaxAllowedRangeByUser {
+				if _, set := n.Evm.GetLogsMaxAllowedRangeByUser[userPattern]; !set {
+					if n.Evm.GetLogsMaxAllowedRangeByUser == nil {
+						n.Evm.GetLogsMaxAllowedRangeByUser = make(map[string]int64, len(defaults.Evm.GetLogsMaxAllowedRangeByUser))
+					}
+					n.Evm.GetLogsMaxAllowedRangeByUser[userPattern] = limit
+				}
+			}
 		} else if n.Evm == nil && defaults.Evm != nil && n.Svm == nil && n.Architecture != ArchitectureSvm {
 			// Copy EVM defaults only onto networks that are (or can become) EVM.
 			// Without the SVM guard, a mixed project with networkDefaults.evm
@@ -2483,6 +2491,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			// flipping an `svm:`-authored network to architecture=evm.
 			n.Evm = &EvmNetworkConfig{}
 			*n.Evm = *defaults.Evm
+			if defaults.Evm.GetLogsMaxAllowedRangeByUser != nil {
+				n.Evm.GetLogsMaxAllowedRangeByUser = make(map[string]int64, len(defaults.Evm.GetLogsMaxAllowedRangeByUser))
+				for userPattern, limit := range defaults.Evm.GetLogsMaxAllowedRangeByUser {
+					n.Evm.GetLogsMaxAllowedRangeByUser[userPattern] = limit
+				}
+			}
 		}
 		if n.Svm != nil && defaults.Svm != nil {
 			mergeSvmNetworkDefaults(n.Svm, defaults.Svm)

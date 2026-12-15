@@ -2056,6 +2056,17 @@ func (e *EvmNetworkConfig) Validate() error {
 	if e.GetLogsMaxAllowedRange == 0 {
 		return fmt.Errorf("network.*.evm.getLogsMaxAllowedRange must be greater than 0")
 	}
+	for pattern, limit := range e.GetLogsMaxAllowedRangeByUser {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("network.*.evm.getLogsMaxAllowedRangeByUser has invalid pattern %q: must not be empty", pattern)
+		}
+		if err := ValidatePattern(pattern); err != nil {
+			return fmt.Errorf("network.*.evm.getLogsMaxAllowedRangeByUser has invalid pattern %q: %w", pattern, err)
+		}
+		if limit <= 0 {
+			return fmt.Errorf("network.*.evm.getLogsMaxAllowedRangeByUser[%q] must be greater than 0", pattern)
+		}
+	}
 	for method := range e.LocalAnswers {
 		if !slices.Contains(LocalAnswerMethods(), method) {
 			return fmt.Errorf("network.*.evm.localAnswers.%s: eRPC has no local answer for this method; one of %v", method, LocalAnswerMethods())

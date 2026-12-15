@@ -3348,12 +3348,18 @@ type EvmNetworkConfig struct {
 	ServedTip *EvmServedTipConfig `yaml:"servedTip,omitempty" json:"servedTip,omitempty"`
 	// ChainTracker configures the network's chain trackers: how far back they
 	// hold the chain and follow reorgs.
-	ChainTracker               *EvmChainTrackerConfig `yaml:"chainTracker,omitempty" json:"chainTracker,omitempty"`
-	GetLogsMaxAllowedRange     int64                  `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange"`
-	GetLogsMaxAllowedAddresses int64                  `yaml:"getLogsMaxAllowedAddresses,omitempty" json:"getLogsMaxAllowedAddresses"`
-	GetLogsMaxAllowedTopics    int64                  `yaml:"getLogsMaxAllowedTopics,omitempty" json:"getLogsMaxAllowedTopics"`
-	GetLogsSplitOnError        *bool                  `yaml:"getLogsSplitOnError,omitempty" json:"getLogsSplitOnError"`
-	GetLogsSplitConcurrency    int                    `yaml:"getLogsSplitConcurrency,omitempty" json:"getLogsSplitConcurrency"`
+	ChainTracker           *EvmChainTrackerConfig `yaml:"chainTracker,omitempty" json:"chainTracker,omitempty"`
+	GetLogsMaxAllowedRange int64                  `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange"`
+	// GetLogsMaxAllowedRangeByUser overrides GetLogsMaxAllowedRange for requests
+	// whose authenticated user ID matches a key (exact match, or wildcard pattern
+	// via WildcardMatch). An exact match wins directly; otherwise the smallest
+	// positive matching wildcard limit wins. Unmatched or unauthenticated requests
+	// fall back to GetLogsMaxAllowedRange.
+	GetLogsMaxAllowedRangeByUser map[string]int64 `yaml:"getLogsMaxAllowedRangeByUser,omitempty" json:"getLogsMaxAllowedRangeByUser,omitempty"`
+	GetLogsMaxAllowedAddresses   int64            `yaml:"getLogsMaxAllowedAddresses,omitempty" json:"getLogsMaxAllowedAddresses"`
+	GetLogsMaxAllowedTopics      int64            `yaml:"getLogsMaxAllowedTopics,omitempty" json:"getLogsMaxAllowedTopics"`
+	GetLogsSplitOnError          *bool            `yaml:"getLogsSplitOnError,omitempty" json:"getLogsSplitOnError"`
+	GetLogsSplitConcurrency      int              `yaml:"getLogsSplitConcurrency,omitempty" json:"getLogsSplitConcurrency"`
 	// GetLogsMaxResponseBytes caps the total size of a MERGED eth_getLogs response —
 	// the sum of every sub-response a split assembles, not the size of any one piece.
 	// Splitting exists to get past an upstream's per-request limits, so once a request

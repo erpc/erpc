@@ -915,3 +915,100 @@ func TestHttp_ConcurrentIdenticalRequests_NoEmptyBodyParse(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestHttp_EvmGetLogs_MaxRangeByUser_EnforcedWithTrustedUserHeader(t *testing.T) {
+	util.ResetGock()
+	defer util.ResetGock()
+	util.SetupMocksForEvmStatePoller()
+
+	cfg := &common.Config{
+		LogLevel: "warn",
+		Server: &common.ServerConfig{
+			ListenV4: util.BoolPtr(true),
+			HttpHostV4: func() *string {
+				s := "localhost"
+				return &s
+			}(),
+			HttpPort: util.IntPtr(0),
+		},
+		Database: &common.DatabaseConfig{
+			EvmJsonRpcCache: &common.CacheConfig{
+				Connectors: []*common.ConnectorConfig{
+					{Id: "mem", Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"}},
+				},
+				Policies: []*common.CachePolicyConfig{
+					{
+						Network:   "*",
+						Method:    "eth_getLogs",
+						Finality:  common.DataFinalityStateFinalized,
+						Connector: "mem",
+						TTL:       common.FixedDuration(5 * time.Minute),
+					},
+				},
+			},
+		},
+		Projects: []*common.ProjectConfig{
+			{
+				Id:                "test_project",
+				TrustUserIdHeader: true,
+				Networks: []*common.NetworkConfig{
+					{
+						Architecture: common.ArchitectureEvm,
+						Evm: &common.EvmNetworkConfig{
+							ChainId:                123,
+							GetLogsMaxAllowedRange: 100,
+							GetLogsMaxAllowedRangeByUser: map[string]int64{
+								"public_key": 10,
+							},
+						},
+					},
+				},
+				Upstreams: []*common.UpstreamConfig{
+					{
+						Id:       "rpc1",
+						Type:     common.UpstreamTypeEvm,
+						Endpoint: "http://rpc1.localhost",
+						Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+					},
+				},
+			},
+		},
+		RateLimiters: &common.RateLimiterConfig{},
+	}
+
+	send, _, _, shutdown, erpcInstance := createServerTestFixtures(cfg, t)
+	defer shutdown()
+
+	prj, err := erpcInstance.GetProject("test_project")
+	require.NoError(t, err)
+	ntw, err := prj.GetNetwork(context.Background(), util.EvmNetworkId(123))
+	require.NoError(t, err)
+
+	// 50 blocks (0x100..0x131): exceeds public_key's 10-block cap, fits the 100-block default.
+	const mediumRange = `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x100","toBlock":"0x131"}]}`
+	req := common.NewNormalizedRequest([]byte(mediumRange))
+	req.SetNetwork(ntw)
+	jrr, err := common.NewJsonRpcResponse(1, []map[string]interface{}{{"blockNumber": "0x110", "logIndex": "0x0"}}, nil)
+	require.NoError(t, err)
+	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).WithFinality(common.DataFinalityStateFinalized)
+	require.NoError(t, ntw.cacheDal.Set(context.Background(), req, resp))
+	require.Eventually(t, func() bool {
+		probe := common.NewNormalizedRequest([]byte(mediumRange))
+		probe.SetNetwork(ntw)
+		got, err := ntw.cacheDal.Get(context.Background(), probe)
+		return err == nil && got != nil && !got.IsObjectNull()
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Capped user is refused before cache lookup.
+	status, _, body := send(mediumRange, map[string]string{common.HeaderUserId: "public_key"}, nil)
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+	require.Contains(t, body, "ErrGetLogsExceededMaxAllowedRange")
+	require.Contains(t, body, `"code":-32012`)
+	require.NotContains(t, body, "0x110")
+
+	// Other users keep the 100-block network default and get the cached answer.
+	status, _, body = send(mediumRange, map[string]string{common.HeaderUserId: "paid_customer_prod"}, nil)
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+	require.Contains(t, body, "0x110")
+	require.NotContains(t, body, "ErrGetLogsExceededMaxAllowedRange")
+}
