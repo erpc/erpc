@@ -429,10 +429,10 @@ re-evaluated hourly as the cache fills:
           - matchMethod: "*"
             timeout:
               # tight cap: cache reads must be fast or it's not worth it
-              duration: 1s
-              quantile: 0.8
-              minDuration: 200ms
-              maxDuration: 1s
+              duration:
+                quantile: 0.8
+                min: 200ms
+                max: 1s
             hedge:
               # race a second cache read quickly — latency is stable enough
               # for static-style floor here (50ms)
@@ -467,7 +467,7 @@ export default createConfig({
       ],
       failsafe: [{
         matchMethod: "*",
-        timeout: { duration: "1s", quantile: 0.8, minDuration: "200ms", maxDuration: "1s" },
+        timeout: { duration: { quantile: 0.8, min: "200ms", max: "1s" } },
         hedge: { quantile: 0.9, maxCount: 1, minDelay: "50ms", maxDelay: "100ms" },
       }],
     }],
@@ -587,27 +587,27 @@ internal gRPC reader) override the whole `failsafe` slice — all-or-nothing:
         - matchMethod: "eth_getLogs|eth_getBlockReceipts"
           timeout:
             # 2s floor: big-range queries legitimately take seconds on archive nodes
-            duration: 15s
-            quantile: 0.9
-            minDuration: 2s
-            maxDuration: 15s
+            duration:
+              quantile: 0.9
+              min: 2s
+              max: 15s
           hedge: null
           retry: null
         - matchMethod: "eth_get*"
           timeout:
             # 200ms floor: light point-lookups should be fast
-            duration: 5s
-            quantile: 0.9
-            minDuration: 200ms
-            maxDuration: 5s
+            duration:
+              quantile: 0.9
+              min: 200ms
+              max: 5s
           hedge: null
           retry: null
         - matchMethod: "*"
           timeout:
-            duration: 60s
-            quantile: 0.8
-            minDuration: 500ms
-            maxDuration: 60s
+            duration:
+              quantile: 0.8
+              min: 500ms
+              max: 60s
           hedge: null
           retry: null
 
@@ -638,10 +638,10 @@ internal gRPC reader) override the whole `failsafe` slice — all-or-nothing:
           # retry races cheaper upstreams instead of bouncing back to the reader
           - matchMethod: "*"
             timeout:
-              duration: 500ms
-              quantile: 0.8
-              minDuration: 100ms
-              maxDuration: 500ms
+              duration:
+                quantile: 0.8
+                min: 100ms
+                max: 500ms
             retry:
               maxAttempts: 1`}
   ts={`import { createConfig } from "@erpc-cloud/config";
@@ -663,17 +663,17 @@ export default createConfig({
       failsafe: [
         {
           matchMethod: "eth_getLogs|eth_getBlockReceipts",
-          timeout: { duration: "15s", quantile: 0.9, minDuration: "2s", maxDuration: "15s" },
+          timeout: { duration: { quantile: 0.9, min: "2s", max: "15s" } },
           hedge: null, retry: null,
         },
         {
           matchMethod: "eth_get*",
-          timeout: { duration: "5s", quantile: 0.9, minDuration: "200ms", maxDuration: "5s" },
+          timeout: { duration: { quantile: 0.9, min: "200ms", max: "5s" } },
           hedge: null, retry: null,
         },
         {
           matchMethod: "*",
-          timeout: { duration: "60s", quantile: 0.8, minDuration: "500ms", maxDuration: "60s" },
+          timeout: { duration: { quantile: 0.8, min: "500ms", max: "60s" } },
           hedge: null, retry: null,
         },
       ],
@@ -698,7 +698,7 @@ export default createConfig({
       // retry races cheaper upstreams instead of bouncing back to the reader
       failsafe: [{
         matchMethod: "*",
-        timeout: { duration: "500ms", quantile: 0.8, minDuration: "100ms", maxDuration: "500ms" },
+        timeout: { duration: { quantile: 0.8, min: "100ms", max: "500ms" } },
         retry: { maxAttempts: 1 },
       }],
     }],

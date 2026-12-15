@@ -183,6 +183,70 @@ func WithShadowHeadMesh(primary data.SharedStateRegistry, shadow data.HeadMeshRe
 	}
 }
 
+func (w *shadowHeadMeshWrapper) Wait() {
+	if w.SharedStateRegistry != nil {
+		w.SharedStateRegistry.Wait()
+	}
+	if reg, ok := w.shadowHeadMesh.(data.SharedStateRegistry); ok {
+		reg.Wait()
+	}
+}
+
+type activeHeadMeshWrapper struct {
+	data.SharedStateRegistry
+	activeHeadMesh data.HeadMeshRegistry
+}
+
+var (
+	_ data.SharedStateRegistry = (*activeHeadMeshWrapper)(nil)
+	_ data.HeadMeshRegistry    = (*activeHeadMeshWrapper)(nil)
+)
+
+func (w *activeHeadMeshWrapper) HeadMeshConfig() *common.HeadMeshConfig {
+	if w.activeHeadMesh != nil {
+		return w.activeHeadMesh.HeadMeshConfig()
+	}
+	return nil
+}
+
+func (w *activeHeadMeshWrapper) HeadMeshInstanceID() string {
+	if w.activeHeadMesh != nil {
+		return w.activeHeadMesh.HeadMeshInstanceID()
+	}
+	return ""
+}
+
+func (w *activeHeadMeshWrapper) GetSharedHead(key string) data.SharedHeadVariable {
+	if w.activeHeadMesh != nil {
+		return w.activeHeadMesh.GetSharedHead(key)
+	}
+	return nil
+}
+
+func (w *activeHeadMeshWrapper) Wait() {
+	if w.SharedStateRegistry != nil {
+		w.SharedStateRegistry.Wait()
+	}
+	if reg, ok := w.activeHeadMesh.(data.SharedStateRegistry); ok {
+		reg.Wait()
+	}
+}
+
+// WithActiveHeadMesh wraps primary so durable SharedStateRegistry counters
+// (such as operator cordons and finalized watermarks) and configured timing
+// budgets (updateMaxWait, lockTtl, lockMaxWait) remain on primary (for example
+// Redis), while active HeadMeshRegistry operations (head leases and live head
+// broadcasts) run directly over the Peer Mesh.
+func WithActiveHeadMesh(primary data.SharedStateRegistry, active data.HeadMeshRegistry) data.SharedStateRegistry {
+	if primary == nil || active == nil {
+		return primary
+	}
+	return &activeHeadMeshWrapper{
+		SharedStateRegistry: primary,
+		activeHeadMesh:      active,
+	}
+}
+
 func (a *ConnectorAdapter) Id() string {
 	return "mesh-" + a.mesh.Self().ID
 }

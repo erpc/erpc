@@ -542,7 +542,12 @@ func (d *DirectTransport) Get(ctx context.Context, scope transport.Scope, namesp
 		}
 		if err != nil {
 			d.recordOp("store_get", classifyTransportError(err), dur)
-			d.recordPeerFailure(p.ID, time.Now())
+			callerTightBudget := opts != nil && opts.Timeout > 0 && opts.Timeout < d.opts.RequestTimeout
+			// Never let a caller-canceled context or a caller-imposed deadline shorter
+			// than RequestTimeout trip the shared peer circuit breaker and drop pushes.
+			if ctx.Err() == nil && !(callerTightBudget && errors.Is(err, context.DeadlineExceeded)) {
+				d.recordPeerFailure(p.ID, time.Now())
+			}
 			continue
 		}
 		d.recordOp("store_get", "ok", dur)
@@ -574,7 +579,9 @@ func (d *DirectTransport) Put(ctx context.Context, scope transport.Scope, namesp
 	start := time.Now()
 	if err := d.doPut(rctx, owner, namespace, key, val, ttl); err != nil {
 		d.recordOp("store_put", classifyTransportError(err), time.Since(start))
-		d.recordPeerFailure(owner.ID, time.Now())
+		if ctx.Err() == nil {
+			d.recordPeerFailure(owner.ID, time.Now())
+		}
 		return err
 	}
 	d.recordOp("store_put", "ok", time.Since(start))
