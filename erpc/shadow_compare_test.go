@@ -519,10 +519,10 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	const method = "eth_getBalance"
 	reply := `{"jsonrpc":"2.0","id":1,"result":"0x64"}`
 	skipped := map[string]*shadowCmpHits{
-		"shadowcmp-skip-ignored":     shadowCmpMock("rpc2.localhost", method, reply),
-		"shadowcmp-skip-sampled":     shadowCmpMock("rpc3.localhost", method, reply),
-		"shadowcmp-skip-recent":      shadowCmpMock("rpc4.localhost", method, reply),
-		"shadowcmp-skip-badpattern":  shadowCmpMock("rpc5.localhost", method, reply),
+		"shadowcmp-skip-ignored":    shadowCmpMock("rpc2.localhost", method, reply),
+		"shadowcmp-skip-sampled":    shadowCmpMock("rpc3.localhost", method, reply),
+		"shadowcmp-skip-recent":     shadowCmpMock("rpc4.localhost", method, reply),
+		"shadowcmp-skip-badpattern": shadowCmpMock("rpc5.localhost", method, reply),
 		"shadowcmp-skip-txbroadcast": shadowCmpMock("rpc6.localhost", method, reply),
 	}
 	controlHits := shadowCmpMock("rpc7.localhost", method, reply)

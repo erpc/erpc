@@ -63,11 +63,11 @@ func (a *MeshAuthConfig) MarshalYAML() (interface{}, error) {
 }
 
 type MeshDiscoveryConfig struct {
-	Driver          string                   `yaml:"driver,omitempty" json:"driver,omitempty"` // "static" | "dns" | "kubernetes"
-	RefreshInterval Duration                 `yaml:"refreshInterval,omitempty" json:"refreshInterval,omitempty" tstype:"Duration"`
-	Static          *MeshStaticDiscovery     `yaml:"static,omitempty" json:"static,omitempty"`
-	DNS             *MeshDNSDiscovery        `yaml:"dns,omitempty" json:"dns,omitempty"`
-	Kubernetes      *MeshKubernetesDiscovery `yaml:"kubernetes,omitempty" json:"kubernetes,omitempty"`
+	Driver          string                    `yaml:"driver,omitempty" json:"driver,omitempty"` // "static" | "dns" | "kubernetes"
+	RefreshInterval Duration                  `yaml:"refreshInterval,omitempty" json:"refreshInterval,omitempty" tstype:"Duration"`
+	Static          *MeshStaticDiscovery      `yaml:"static,omitempty" json:"static,omitempty"`
+	DNS             *MeshDNSDiscovery         `yaml:"dns,omitempty" json:"dns,omitempty"`
+	Kubernetes      *MeshKubernetesDiscovery  `yaml:"kubernetes,omitempty" json:"kubernetes,omitempty"`
 }
 
 type MeshStaticDiscovery struct {
@@ -97,7 +97,7 @@ type MeshKubernetesDiscovery struct {
 }
 
 type MeshTransportConfig struct {
-	Driver string                     `yaml:"driver,omitempty" json:"driver,omitempty"` // "direct" (default) | "redis"
+	Driver string                    `yaml:"driver,omitempty" json:"driver,omitempty"` // "direct" (default) | "redis"
 	Direct *MeshDirectTransportConfig `yaml:"direct,omitempty" json:"direct,omitempty"`
 	Redis  *MeshRedisTransportConfig  `yaml:"redis,omitempty" json:"redis,omitempty"`
 }
