@@ -269,18 +269,52 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	nwB.chainTracker.Observe("rpc1", hdr101, true)
 	nwB.chainTracker.Sync(ctx)
 
-	// Seed full receipts for block 100 ONLY on Pod A (via a single upstream fetch on A, or direct store).
-	// Calling Forward on Pod A misses tracker, fetches block 100 receipts from upstream, and let's also
-	// prime Pod A's tracker via a real fetch on A or direct PeerStore verification:
-	// First verify Pod A's receipt store serves block 100 once Pod A holds it.
-	// Use a dedicated test helper: hold receipts on A via ReceiptMeshHub PullReceipts path by seeding
-	// Pod A's store directly, then request block 100 on Pod B with ZERO upstream calls on B!
+	// Seed full receipts for block 100 ONLY on Pod A. First prove that before Pod A
+	// advertises block 100 via chain/receipts/avail, Pod B skips blind peer store_get
+	// RPCs and falls through to upstream cleanly. Then deliver the real HTTP/2 avail
+	// hint to Pod B and prove Pod B pulls from Pod A and answers with 0 upstream calls!
+	var storeGetCalls atomic.Int32
 	trA.RegisterStore("chain/receipts", func(_ context.Context, key string) ([]byte, bool, error) {
+		storeGetCalls.Add(1)
 		if strings.HasSuffix(key, "/"+h100) {
 			return receipts100, true, nil
 		}
 		return nil, false, nil
 	}, nil)
+
+	reqLogs100Blind := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"%s","topics":["%s"]}]}`, h100, strings.ToLower(addr1.Hex()), strings.ToLower(topic0.Hex()))))
+	respBlind, err := nwB.Forward(cancelB, reqLogs100Blind)
+	require.NoError(t, err)
+	require.NotNil(t, respBlind)
+	require.Equal(t, int32(0), storeGetCalls.Load(), "unadvertised block must not trigger blind peer store_get RPC")
+	require.Equal(t, int32(1), upstreamLogCalls.Load(), "unadvertised block falls through to upstream cleanly")
+
+	// Deliver Pod A's availability hint over Pod B's real HTTP/2 /mesh/v1/push handler.
+	trB := eB2.PeerMesh().Transport().(*direct.DirectTransport)
+	deliverAvailHint := func(blockHashHex string) {
+		availKey := "main/evm:1/" + strings.ToLower(blockHashHex)
+		availPayload, merr := json.Marshal(map[string]string{"k": availKey, "p": trA.Self().ID})
+		require.NoError(t, merr)
+		availMsg, merr := json.Marshal(transport.Message{
+			ID:      "avail-" + blockHashHex,
+			Topic:   "chain/receipts/avail",
+			Key:     availKey,
+			Sender:  trA.Self().ID,
+			Region:  "us-east-1",
+			Payload: availPayload,
+		})
+		require.NoError(t, merr)
+		pushResp, perr := http.Post("http://"+trB.Self().Addr+"/mesh/v1/push", "application/json", strings.NewReader(string(availMsg)))
+		require.NoError(t, perr)
+		require.Equal(t, http.StatusNoContent, pushResp.StatusCode)
+		_ = pushResp.Body.Close()
+		bh := gethcommon.HexToHash(blockHashHex)
+		require.Eventually(t, func() bool {
+			return eB2.projectsRegistry.receiptHub.HasAvail("main", "evm:1", bh)
+		}, time.Second, 5*time.Millisecond)
+	}
+	deliverAvailHint(h100)
+	upstreamLogCalls.Store(0)
 
 	// 1. End-to-end network peer hit: Pod B has NO local receipts for block 100, pulls from Pod A
 	// over HTTP/2, cryptographically verifies receiptsRoot + RawTransactions against Pod B's held header,
@@ -433,6 +467,7 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 		}
 		return nil, false, nil
 	}, nil)
+	deliverAvailHint(h102)
 
 	beforeShadowPeer := testutil.ToFloat64(telemetry.CounterHandle(
 		telemetry.MetricTrackerHeldAnswerTotal, nwB.projectId, nwB.Label(), "eth_getlogs", "shadow_peer",

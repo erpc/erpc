@@ -1008,7 +1008,10 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 								pcancel()
 								return hit && r != nil
 							}
-							hit := tryPull()
+							hit := false
+							if hub.HasAvail(projID, netID, hdr.hash) {
+								hit = tryPull()
+							}
 							if !hit && t.ctx.Err() == nil {
 								wctx, wcancel := context.WithTimeout(t.ctx, stagger)
 								_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
@@ -1032,7 +1035,11 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 							pcancel()
 							return r, hit && r != nil
 						}
-						r, hit := tryPull()
+						var r *heldReceipts
+						hit := false
+						if hub.HasAvail(projID, netID, hdr.hash) {
+							r, hit = tryPull()
+						}
 						if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
 							wctx, wcancel := context.WithTimeout(ctx, stagger)
 							_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
