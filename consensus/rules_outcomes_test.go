@@ -1020,3 +1020,60 @@ func TestConsensus_TiedPresentQuorumsDisputeUnderDefaults(t *testing.T) {
 		assert.Nil(t, winner.Result)
 	}
 }
+
+// TestSendRawTransaction_RetryableRevertsWaitForThirdAndAgreeOnFinalCode3
+// exercises the full in-flight broadcast lifecycle for network-retryable
+// execution reverts (code 3): while a 3rd slot is still outstanding, 2 reverts
+// must NOT short-circuit and cancel it; if the 3rd node accepts with a valid tx
+// hash, that hash wins; if the 3rd node rejects with insufficient funds, the
+// two reverts still agree on normalized JSON-RPC code 3 under returnError.
+func TestSendRawTransaction_RetryableRevertsWaitForThirdAndAgreeOnFinalCode3(t *testing.T) {
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+	cfg := &config{
+		maxParticipants:         3,
+		agreementThreshold:      2,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+	}
+	broadcastRevert := func() error {
+		return revertedErr().(common.RetryableError).WithRetryableTowardNetwork(true)
+	}
+	insufficientFunds := common.NewErrEndpointExecutionException(
+		common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorNumber(-32000), "insufficient funds", nil, nil),
+	)
+
+	// 1) In-flight: 2 retryable reverts arrived, 1 broadcaster still outstanding.
+	inFlight := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+	})
+	exec := &executor{consensusPolicy: &consensusPolicy{config: cfg}}
+	wInFlight := winnerOf(cfg, inFlight)
+	_, shortCircuited := exec.shouldShortCircuit(wInFlight, inFlight)
+	assert.False(t, shortCircuited, "two retryable broadcast reverts must not short-circuit while a 3rd slot is in flight")
+
+	// 2) Late accepted tx hash from the 3rd broadcaster wins over the two reverts.
+	txHash := "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	withHash := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+		resultOf(t, u3, txHash, 2),
+	})
+	wHash := winnerOf(cfg, withHash)
+	assert.Contains(t, winnerResultString(t, wHash), txHash)
+
+	// 3) All 3 rejected (2 reverts + 1 insufficient funds): reverts agree on code 3.
+	allRejected := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+		errorFrom(u3, insufficientFunds, 2),
+	})
+	wRej := winnerOf(cfg, allRejected)
+	require.NotNil(t, wRej)
+	require.Error(t, wRej.Error)
+	assert.True(t, common.HasErrorCode(wRej.Error, common.ErrCodeEndpointExecutionException))
+	var jre *common.ErrJsonRpcExceptionInternal
+	require.ErrorAs(t, wRej.Error, &jre)
+	assert.Equal(t, common.JsonRpcErrorNumber(3), jre.NormalizedCode(), "final broadcast revert must preserve normalized code 3")
+}

@@ -652,4 +652,85 @@ func TestNetwork_SimulateV1_GasCapAndClientLimit(t *testing.T) {
 		assert.Equal(t, int32(1), calls["sim2"].Load(), "second 600M upstream tried via headFirst")
 		assert.Equal(t, int32(1), calls["sim3"].Load(), "50M holder reached by bandNext recovery sweep")
 	})
+
+	t.Run("WaitingHedgesDoNotSkipIntermediateCapUpstreamOnFailover", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		upstreamTo := func(id string) *common.UpstreamConfig {
+			return &common.UpstreamConfig{
+				Type:     common.UpstreamTypeEvm,
+				Id:       id,
+				Endpoint: "http://" + id + ".localhost",
+				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+			}
+		}
+		network := setupSendRawTxNetwork(t, ctx, []*common.UpstreamConfig{
+			upstreamTo("rpc1"),
+			upstreamTo("rpc2"),
+			upstreamTo("rpc3"),
+		}, &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm: &common.EvmNetworkConfig{
+				ChainId:          123,
+				CallGasCapQuorum: 1,
+			},
+			Failsafe: []*common.FailsafeConfig{{
+				Retry: &common.RetryPolicyConfig{MaxAttempts: 4, Delay: common.Duration(10 * time.Millisecond)},
+				Hedge: &common.HedgePolicyConfig{Delay: common.NewStaticDuration(25 * time.Millisecond), MaxCount: 2},
+			}},
+		})
+
+		// Assign caps in registered order: low (50M) first, mid (600M) second,
+		// high (1B) last. gasShortLast orders them [high, mid, low]. Two hedges
+		// fire while high stalls for 90ms and then fails with 503; waiting
+		// hedges must not advance UpstreamIdx past mid so failover lands on
+		// mid (600M) and never hits low (50M).
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
+		require.Len(t, ups, 3)
+		ups[0].Config().Evm.CallGasCap = 50_000_000
+		ups[1].Config().Evm.CallGasCap = 600_000_000
+		ups[2].Config().Evm.CallGasCap = 1_000_000_000
+		low, mid, high := ups[0].Id(), ups[1].Id(), ups[2].Id()
+
+		calls := map[string]*atomic.Int32{low: {}, mid: {}, high: {}}
+		for _, id := range []string{low, mid, high} {
+			id := id
+			host := id + ".localhost"
+			reply := gock.New("http://" + host).Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), `"eth_simulateV1"`) {
+						return false
+					}
+					calls[id].Add(1)
+					return true
+				})
+			if id == high {
+				reply.Reply(503).Delay(90 * time.Millisecond).JSON(map[string]interface{}{
+					"jsonrpc": "2.0", "id": 1,
+					"error": map[string]interface{}{"code": -32000, "message": "temporary upstream overload"},
+				})
+			} else {
+				reply.Reply(200).JSON(map[string]interface{}{
+					"jsonrpc": "2.0", "id": 1,
+					"result": []map[string]interface{}{{"hash": "0x" + id}},
+				})
+			}
+		}
+
+		// blockOverrides.gasLimit = 1B (0x3b9aca00), calls[0].gas = 500M (0x1dcd6500).
+		reqBody := `{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"blockOverrides":{"gasLimit":"0x3b9aca00"},"calls":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x1dcd6500"}]}]},"latest"]}`
+		resp, err := network.Forward(ctx, common.NewNormalizedRequest([]byte(reqBody)))
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, string(jrr.GetResultBytes()), `"0x`+mid+`"`, "failover must land on 600M upstream, not skip to 50M")
+		assert.Equal(t, int32(1), calls[high].Load(), "1B upstream tried first")
+		assert.Equal(t, int32(1), calls[mid].Load(), "600M upstream reached after 1B failed despite 2 waiting hedges")
+		assert.Equal(t, int32(0), calls[low].Load(), "50M upstream must never be touched while 600M succeeds")
+	})
 }
