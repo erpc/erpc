@@ -373,16 +373,59 @@ func TestNetworkForward_TrackerHeldAnswersAndZeroUpstreamPeerHit(t *testing.T) {
 	require.Equal(t, common.SourceTracker, srcLbl)
 	require.Equal(t, int32(0), upstreamLogCalls.Load(), "zero-bloom eth_getLogs must not hit upstream")
 
-	// 2b. Contradictory eth_getLogs filter combining blockHash with fromBlock/toBlock must fall through
-	// even when the blockHash is held in ChainTracker!
-	beforeContra := upstreamLogCalls.Load()
-	reqContra := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101)))
-	respContra, err := nwB.Forward(cancelB, reqContra)
-	require.NoError(t, err)
-	require.NotNil(t, respContra)
-	_, contraSrc := respContra.SourceLabels()
-	require.NotEqual(t, common.SourceTracker, contraSrc, "contradictory blockHash + fromBlock/toBlock filter must fall through")
-	require.Greater(t, upstreamLogCalls.Load(), beforeContra)
+	// 2b. Malformed eth_getLogs filters (invalid-width address, empty address, invalid topic,
+	// unknown filter key, extra positional param, contradictory blockHash+fromBlock) MUST never
+	// be answered from <tracker> on held zero-bloom or held-receipt blocks; they must preserve
+	// normal RPC validation errors (ErrInvalidRequest) or fall through to upstream.
+	badLogRequests := []struct {
+		name         string
+		body         string
+		expectInvReq bool
+	}{
+		{"contradictory blockHash and range", fmt.Sprintf(`{"jsonrpc":"2.0","id":19,"method":"eth_getLogs","params":[{"blockHash":"%s","fromBlock":"0x65","toBlock":"0x65"}]}`, h101), false},
+		{"short address on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":201,"method":"eth_getLogs","params":[{"blockHash":"%s","address":"0x1234"}]}`, h101), true},
+		{"empty address on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":202,"method":"eth_getLogs","params":[{"blockHash":"%s","address":""}]}`, h101), false},
+		{"short address in list on held receipt block", fmt.Sprintf(`{"jsonrpc":"2.0","id":203,"method":"eth_getLogs","params":[{"blockHash":"%s","address":["%s","0x1234"]}]}`, h100, strings.ToLower(addr1.Hex())), true},
+		{"short topic on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":204,"method":"eth_getLogs","params":[{"blockHash":"%s","topics":["0x1234"]}]}`, h101), false},
+		{"unknown filter key on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":205,"method":"eth_getLogs","params":[{"blockHash":"%s","unknownField":true}]}`, h101), false},
+		{"extra positional param on held zero-bloom block", fmt.Sprintf(`{"jsonrpc":"2.0","id":206,"method":"eth_getLogs","params":[{"blockHash":"%s"},"extra"]}`, h101), false},
+		{"short address on concrete range", `{"jsonrpc":"2.0","id":207,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x65","address":"0x1234"}]}`, true},
+	}
+	for _, tc := range badLogRequests {
+		reqBad := common.NewNormalizedRequest([]byte(tc.body))
+		respBad, berr := nwB.Forward(cancelB, reqBad)
+		if tc.expectInvReq {
+			require.Error(t, berr, "%s must preserve normal ErrInvalidRequest instead of returning []", tc.name)
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "%s expected ErrInvalidRequest, got %v", tc.name, berr)
+			continue
+		}
+		if berr != nil {
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "%s unexpected non-validation error: %v", tc.name, berr)
+			continue
+		}
+		require.NotNil(t, respBad)
+		_, badSrc := respBad.SourceLabels()
+		require.NotEqual(t, common.SourceTracker, badSrc, "%s must never be answered from <tracker>", tc.name)
+	}
+
+	// Malformed eth_getBlockReceipts selectors (unknown key, non-bool requireCanonical, extra param)
+	// must also fall through to normal RPC handling on a held zero-bloom block.
+	badReceiptRequests := []string{
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":208,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","requireCanonical":"yes"}]}`, h101),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":209,"method":"eth_getBlockReceipts","params":[{"blockHash":"%s","bogus":1}]}`, h101),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":210,"method":"eth_getBlockReceipts","params":["%s","extra"]}`, h101),
+	}
+	for _, body := range badReceiptRequests {
+		reqBad := common.NewNormalizedRequest([]byte(body))
+		respBad, berr := nwB.Forward(cancelB, reqBad)
+		if berr != nil {
+			require.True(t, common.HasErrorCode(berr, common.ErrCodeInvalidRequest), "unexpected error for %s: %v", body, berr)
+			continue
+		}
+		require.NotNil(t, respBad)
+		_, badSrc := respBad.SourceLabels()
+		require.NotEqual(t, common.SourceTracker, badSrc, "malformed eth_getBlockReceipts request must fall through: %s", body)
+	}
 
 	// 3. Mixed-directive overlap: concurrent normal request + SkipCacheRead request for identical payload
 	// must NEVER share the leader's <tracker> hit with the SkipCacheRead follower!
