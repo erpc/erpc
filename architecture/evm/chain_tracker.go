@@ -990,11 +990,20 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// A header verifies when any held copy of its hash does; record the exact
 	// copy whose hash recomputed so verified field checks (such as saysEmpty)
 	// read that authentic copy rather than an earlier unverified copy's fields.
-	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
-		if h.verify(t.chainID()); h.verified.Load() {
-			nd.h.verifiedCopy.Store(h)
-			nd.h.verified.Store(true)
-			t.headersVerified().Store(true)
+	// Also upgrade a verified copy that arrived without transactions (e.g. from
+	// eth_subscribe("newHeads")) once a locally fetched verified copy carrying
+	// RawTransactions arrives for the same block hash.
+	if nd != nil && nd.h != h && !bytes.Equal(nd.h.raw, h.raw) {
+		cur := nd.h.verifiedCopy.Load()
+		needsVerify := !nd.h.verified.Load()
+		needsTxs := cur != nil && cur.parsed != nil && len(cur.parsed.RawTransactions) == 0 &&
+			h.parsed != nil && len(h.parsed.RawTransactions) > 0
+		if needsVerify || needsTxs {
+			if h.verify(t.chainID()); h.verified.Load() {
+				nd.h.verifiedCopy.Store(h)
+				nd.h.verified.Store(true)
+				t.headersVerified().Store(true)
+			}
 		}
 	}
 	if nd == nil {

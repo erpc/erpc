@@ -544,9 +544,11 @@ func (d *DirectTransport) Get(ctx context.Context, scope transport.Scope, namesp
 			d.recordOp("store_get", classifyTransportError(err), dur)
 			callerTightBudget := opts != nil && opts.Timeout > 0 && opts.Timeout < d.opts.RequestTimeout
 			// Never let a caller-canceled context or a caller-imposed deadline shorter
-			// than RequestTimeout trip the shared peer circuit breaker and drop pushes.
+			// than RequestTimeout trip the shared peer circuit breaker or trigger
+			// redundant peer reprobe handshakes.
 			if ctx.Err() == nil && !(callerTightBudget && errors.Is(err, context.DeadlineExceeded)) {
 				d.recordPeerFailure(p.ID, time.Now())
+				d.revalidatePeer(p.Addr, false)
 			}
 			continue
 		}
@@ -581,6 +583,7 @@ func (d *DirectTransport) Put(ctx context.Context, scope transport.Scope, namesp
 		d.recordOp("store_put", classifyTransportError(err), time.Since(start))
 		if ctx.Err() == nil {
 			d.recordPeerFailure(owner.ID, time.Now())
+			d.revalidatePeer(owner.Addr, false)
 		}
 		return err
 	}
@@ -660,7 +663,6 @@ func (d *DirectTransport) doGet(ctx context.Context, peer discovery.Peer, namesp
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		d.revalidatePeer(peer.Addr, false)
 		return nil, false, err
 	}
 	defer resp.Body.Close()
@@ -711,7 +713,6 @@ func (d *DirectTransport) doPut(ctx context.Context, peer discovery.Peer, namesp
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		d.revalidatePeer(peer.Addr, false)
 		return err
 	}
 	defer resp.Body.Close()
