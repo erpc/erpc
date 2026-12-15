@@ -186,8 +186,9 @@ type EvmStatePoller struct {
 
 	sharedStateRegistry data.SharedStateRegistry
 
-	// Regional Head Mesh (opt-in via sharedState.headMesh.enabled or mesh.enabled).
+	// Regional Head Mesh (works over direct peer mesh or Redis).
 	sharedHead         data.SharedHeadVariable
+	sharedFinalized    data.SharedHeadVariable
 	headMeshCfg        *common.HeadMeshConfig
 	headMeshMu         sync.RWMutex
 	sharedHeadHeader   SourceHeader // newest shared head, from any pod
@@ -197,6 +198,17 @@ type EvmStatePoller struct {
 	sharedLeaderAt     time.Time // send time of the last lease holder's head
 	sharedLeaderRun    int       // that pod's on-time heads in a row
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
+
+	// Finalized head mesh state (guarded by headMeshMu).
+	sharedFinAt              time.Time
+	lastLocalFinalizedPollMs atomic.Int64
+	shadowFinalizedMu        sync.Mutex
+	shadowFinalizedDone      chan struct{}
+	shadowFinalizedErr       error
+	sharedFinLeaderBy        string
+	sharedFinLeaderAt        time.Time
+	sharedFinLeaderRun       int
+	finMeshLeaseUntil        time.Time
 
 	// Optional observe-only shadow Head Mesh running side-by-side with an
 	// active primary SharedStateRegistry (guarded by headMeshMu). Never mutates
@@ -2246,7 +2258,97 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	)
 	defer span.End()
 
-	return e.finalizedBlockShared.TryUpdateIfStale(ctx, e.finalizedDebounce(), e.fetchFinalized)
+	debounce := e.finalizedDebounce()
+	if e.sharedFinalized != nil {
+		if e.headMeshCfg.IsObserveOnly() {
+			return e.pollFinalizedShadow(ctx, debounce)
+		}
+		if e.tryFinalizedMeshFresh(debounce) {
+			return e.finalizedBlockShared.GetValue(), nil
+		}
+		return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, func(fctx context.Context) (int64, error) {
+			if e.tryFinalizedMeshSkip(fctx, debounce) {
+				return e.finalizedBlockShared.GetValue(), nil
+			}
+			return e.fetchFinalized(fctx)
+		})
+	}
+	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
+}
+
+// pollFinalizedShadow runs a local-only finalized freshness check in observeOnly
+// shadow mode while keeping both lease I/O and the upstream RPC off the
+// foreground caller path, preserving in-flight coalescing, UpdateMaxWait, and
+// caller-deadline refresh sizing (mirroring TryUpdateIfStale).
+func (e *EvmStatePoller) pollFinalizedShadow(ctx context.Context, debounce time.Duration) (int64, error) {
+	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
+		return e.finalizedBlockShared.GetValue(), nil
+	}
+
+	e.shadowFinalizedMu.Lock()
+	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
+		e.shadowFinalizedMu.Unlock()
+		return e.finalizedBlockShared.GetValue(), nil
+	}
+	done := e.shadowFinalizedDone
+	if done == nil {
+		fetchTimeout := 3 * time.Second
+		if e.sharedStateRegistry != nil {
+			if fb := e.sharedStateRegistry.GetFallbackTimeout(); fb > 0 {
+				fetchTimeout = fb
+			}
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > fetchTimeout {
+				fetchTimeout = rem
+			}
+		}
+		done = make(chan struct{})
+		e.shadowFinalizedDone = done
+		e.shadowFinalizedErr = nil
+		e.bg.Go(func() {
+			// Evaluate lease / shadow skip metrics off the foreground path so a slow
+			// broker lease never extends caller wait beyond UpdateMaxWait or steals
+			// execution budget from the upstream RPC.
+			_ = e.tryFinalizedMeshSkip(e.appCtx, debounce)
+			started := time.Now()
+			fctx, cancel := context.WithTimeout(e.appCtx, fetchTimeout)
+			val, err := e.fetchFinalized(fctx)
+			cancel()
+			e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
+			if err == nil && val > 0 {
+				e.finalizedBlockShared.TryUpdate(e.appCtx, val, started)
+			}
+			e.shadowFinalizedMu.Lock()
+			e.shadowFinalizedErr = err
+			e.shadowFinalizedDone = nil
+			e.shadowFinalizedMu.Unlock()
+			close(done)
+		})
+	}
+	e.shadowFinalizedMu.Unlock()
+
+	maxWait := 50 * time.Millisecond
+	if e.sharedStateRegistry != nil {
+		if w := e.sharedStateRegistry.GetUpdateMaxWait(); w > 0 {
+			maxWait = w
+		}
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		e.shadowFinalizedMu.Lock()
+		err := e.shadowFinalizedErr
+		e.shadowFinalizedMu.Unlock()
+		return e.finalizedBlockShared.GetValue(), err
+	case <-timer.C:
+		// Foreground budget reached: return current value while background refresh finishes.
+		return e.finalizedBlockShared.GetValue(), nil
+	case <-ctx.Done():
+		return e.finalizedBlockShared.GetValue(), ctx.Err()
+	}
 }
 
 // finalizedPollerDebounce returns the upstream's configured minimum spacing
@@ -2268,7 +2370,8 @@ func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	e.stateMu.RLock()
 	cfg := e.cfg
 	e.stateMu.RUnlock()
-	d := max(e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg)), e.finalizedPollerDebounce())
+	deb := e.resolveDebounce(cfg)
+	d := max(e.resolveFinalizedDebounce(cfg, deb), e.finalizedPollerDebounce())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0
@@ -2289,6 +2392,7 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 	polled.Inc()
 
 	// Actually fetch from upstream
+	sent := time.Now()
 	b, err := e.fetchBlock(ctx, "finalized", common.UpstreamPoliciesTimeoutOnly)
 	if err != nil || b.number == 0 {
 		// A node with no finalized tag can answer it as missing data, but
@@ -2333,6 +2437,9 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 	// (spec §6.5); another instance's poll of the shared counter is none.
 	if bound := e.pollSrc.Load(); bound != nil && b.malformed == nil {
 		bound.intake.PolledFinalized(e.upstream.Id(), b.header)
+	}
+	if b.malformed == nil && b.header.h != nil {
+		e.publishSharedFinalized(b.header, sent, time.Now())
 	}
 
 	return b.number, nil

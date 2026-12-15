@@ -172,9 +172,12 @@ type Network struct {
 	pollDemand *common.PollDemand
 
 	// Optional generic peer mesh handles (nil when mesh is disabled).
-	peerMesh   *mesh.Mesh
-	meshCfg    *common.MeshConfig
-	receiptHub *evm.ReceiptMeshHub
+	peerMesh        *mesh.Mesh
+	meshCfg         *common.MeshConfig
+	receiptHub      *evm.ReceiptMeshHub
+	demandHub         *DemandMeshHub
+	lastDemandPubMs   atomic.Int64
+	tapDemandRenewing atomic.Bool
 }
 
 // ClientRequested marks a client request on the network (spec §6.8 poll
@@ -186,6 +189,7 @@ func (n *Network) ClientRequested() {
 		n.pollDemand.Request()
 	}
 	evm.ClientRequested(n)
+	n.notifyPeerDemand()
 }
 
 // PollDemandActive reports whether the network's upstreams poll on this

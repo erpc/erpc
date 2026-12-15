@@ -567,6 +567,12 @@ export interface HeadMeshConfig {
      * peer updates (shadow_follower_skip) without skipping local upstream polls.
      */
     observeOnly?: boolean;
+    /**
+     * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+     */
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    svmSlots?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response

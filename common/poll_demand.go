@@ -46,6 +46,22 @@ func NewPollDemand(cooldown time.Duration, onChange func(active bool)) *PollDema
 	return d
 }
 
+// Cooldown returns the configured inactivity window before demand quiets.
+func (d *PollDemand) Cooldown() time.Duration {
+	if d == nil {
+		return 0
+	}
+	return d.cooldown
+}
+
+// Held reports whether a local tap is currently holding demand open.
+func (d *PollDemand) Held() bool {
+	if d == nil {
+		return false
+	}
+	return d.held.Load()
+}
+
 // Request marks a client request; it is on every request's path.
 func (d *PollDemand) Request() {
 	d.lastAt.Store(time.Now().UnixNano())
