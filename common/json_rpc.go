@@ -2195,7 +2195,7 @@ func writeUint(buf *bytes.Buffer, n uint64) {
 	}
 }
 
-// findUpstreamsExhausted locates the ErrUpstreamsExhausted bundle that carries
+// FindUpstreamsExhausted locates the ErrUpstreamsExhausted bundle that carries
 // the per-upstream causes, seeing through single-cause wrappers placed on top
 // of it. The network retry loop wraps the exhausted error in an
 // ErrFailsafeRetryExceeded before it reaches translation; a direct type
@@ -2207,7 +2207,7 @@ func writeUint(buf *bytes.Buffer, n uint64) {
 // IsRetryableTowardNetwork. Descending into a multi-error fan-out would let an
 // exhausted bundle nested inside e.g. a consensus dispute hijack the
 // translation of an error that is not about upstream exhaustion at all.
-func findUpstreamsExhausted(err error) *ErrUpstreamsExhausted {
+func FindUpstreamsExhausted(err error) *ErrUpstreamsExhausted {
 	for cur := err; cur != nil; {
 		if erx, ok := cur.(*ErrUpstreamsExhausted); ok {
 			return erx
@@ -2270,7 +2270,7 @@ func hasLinearErrorCode(err error, codes ...ErrorCode) bool {
 // which collapses the bundle to one representative cause and thereby makes a
 // plurality indistinguishable from unanimity.
 func isBlockUnavailableVerdict(err error) bool {
-	erx := findUpstreamsExhausted(err)
+	erx := FindUpstreamsExhausted(err)
 	if erx == nil {
 		return hasLinearErrorCode(err, ErrCodeUpstreamBlockUnavailable)
 	}
@@ -2287,6 +2287,35 @@ func isBlockUnavailableVerdict(err error) bool {
 	return agreed > 0
 }
 
+// DominantCauseCode returns the semantic error code of one per-upstream cause
+// inside ErrUpstreamsExhausted, peeling off outer transport/retry envelopes
+// (ErrUpstreamRequest, ErrFailsafeRetryExceeded) that upstream attempts carry.
+// Without unwrapping them, every wrapped cause tallies under the envelope code
+// and the dominance scan degrades into picking the alphabetically first upstream.
+func DominantCauseCode(err error) ErrorCode {
+	var last ErrorCode
+	for cur := err; cur != nil; {
+		se, ok := cur.(StandardError)
+		if !ok {
+			return last
+		}
+		b := se.Base()
+		if b == nil {
+			return last
+		}
+		last = b.Code
+		if b.Code != ErrCodeUpstreamRequest && b.Code != ErrCodeFailsafeRetryExceeded {
+			return b.Code
+		}
+		next := se.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			return last
+		}
+		cur = next
+	}
+	return last
+}
+
 // TranslateToJsonRpcException is mainly responsible to translate internal eRPC errors (not those coming from upstreams) to
 // a proper json-rpc error with correct numeric code.
 func TranslateToJsonRpcException(err error) error {
@@ -2294,7 +2323,7 @@ func TranslateToJsonRpcException(err error) error {
 	// with a single representative cause, after which unanimity is unrecoverable.
 	blockUnavailableIsVerdict := isBlockUnavailableVerdict(err)
 
-	if erx := findUpstreamsExhausted(err); erx != nil {
+	if erx := FindUpstreamsExhausted(err); erx != nil {
 		// Scan an UpstreamsExhausted error to detect the most frequent error among upstreams
 		// This selection helps provide somewhat user-friendly error message vs just saying that "all upstreams failed"
 		//
@@ -2314,11 +2343,10 @@ func TranslateToJsonRpcException(err error) error {
 			domCode     ErrorCode
 		)
 		for _, cause := range erx.Errors() {
-			se, ok := cause.(StandardError)
-			if !ok {
+			c := DominantCauseCode(cause)
+			if c == "" {
 				continue
 			}
-			c := se.Base().Code
 			if firstAny == nil {
 				// Fallback when every cause turns out to be uninteresting.
 				firstAny = cause

@@ -1888,6 +1888,66 @@ func determineResponseStatusCode(res interface{}, architectureHint ...common.Net
 	return http.StatusOK
 }
 
+// statusCauseForBundle chooses the error tree that determineResponseStatusCode inspects.
+// When TranslateToJsonRpcException collapses an exhausted bundle to a generic
+// infrastructure failure (5xx, timeout, transport error), keeping the unpruned bundle
+// preserves a transport status sibling (429 capacity, 401 unauthorized) dropped by the
+// keep-one prune. When the prune elects a specific application verdict (missing data,
+// execution revert, client error, too large, unsupported), a retryable 429 or 401 on
+// a minority upstream must not override that verdict with HTTP 429/401; only
+// non-retryable transport limits (such as a sequencer-wide sender rate limit) survive.
+// Non-execution application verdicts require a strict majority of non-skipped
+// upstream causes so an uncorroborated tie (e.g. one missing-data / SVM permanent
+// miss and one retryable 429) preserves HTTP 429 backpressure regardless of upstream
+// ID sort order.
+func statusCauseForBundle(origErr, pruned error) error {
+	ex := common.FindUpstreamsExhausted(origErr)
+	if ex == nil {
+		return origErr
+	}
+	verdictCode := common.DominantCauseCode(pruned)
+	switch verdictCode {
+	case common.ErrCodeEndpointMissingData,
+		common.ErrCodeEndpointExecutionException,
+		common.ErrCodeEndpointClientSideException,
+		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointUnsupported:
+	default:
+		return origErr
+	}
+	activeVotes := 0
+	verdictVotes := 0
+	prunedPermanent := verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(pruned)
+	for _, cause := range ex.Errors() {
+		if !common.IsRetryableTowardNetwork(cause) &&
+			common.HasErrorCode(
+				cause,
+				common.ErrCodeEndpointCapacityExceeded,
+				common.ErrCodeEndpointUnauthorized,
+			) {
+			// Return the full origErr bundle (not just cause) so both HTTP
+			// status (429/401) and billability (e.g. sibling execution revert)
+			// see the complete set of upstream outcomes.
+			return origErr
+		}
+		c := common.DominantCauseCode(cause)
+		if c == common.ErrCodeUpstreamRequestSkipped {
+			continue
+		}
+		activeVotes++
+		if c == verdictCode {
+			if verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(cause) != prunedPermanent {
+				continue
+			}
+			verdictVotes++
+		}
+	}
+	if verdictCode != common.ErrCodeEndpointExecutionException && verdictVotes*2 <= activeVotes {
+		return origErr
+	}
+	return pruned
+}
+
 type HttpJsonRpcErrorResponse struct {
 	Jsonrpc string      `json:"jsonrpc"`
 	Id      interface{} `json:"id"`
@@ -2047,6 +2107,10 @@ func isSvmRequest(nq *common.NormalizedRequest, architectureHint ...common.Netwo
 
 // buildErrorResponseBody constructs the error response without logging.
 func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, includeErrorDetails *bool, architectureHint ...common.NetworkArchitecture) interface{} {
+	// Keep the intact pre-prune bundle for HTTP status selection before execution
+	// error extraction or single-cause unwrapping narrows err for the response body.
+	bundleErr := err
+
 	// This is a special attempt to extract execution errors first (e.g. execution reverted):
 	exe := &common.ErrEndpointExecutionException{}
 	if errors.As(err, &exe) {
@@ -2080,8 +2144,8 @@ func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, in
 	// is marked WithRetryableTowardNetwork(false) to stop futile sequencer failover
 	// — orderCauses then sorts it last and the strict-greater scan drops it. Losing
 	// that 429 makes clients resubmit the transaction instead of backing off.
-	causeForStatus := err
 	err = common.TranslateToJsonRpcException(err)
+	causeForStatus := statusCauseForBundle(bundleErr, err)
 	var jsonrpcVersion string = "2.0"
 	var reqId interface{} = nil
 	var method string = ""
