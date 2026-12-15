@@ -553,6 +553,70 @@ func TestDetermineWinner_Outcomes(t *testing.T) {
 			wantCode: common.ErrCodeEndpointExecutionException,
 		},
 		{
+			name: "provider limit (-38026) does not count as a consensus vote",
+			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, lowParticipantsBehavior: lowAcceptMost},
+			results: func(t *testing.T) []*execResult {
+				limitErr := func() error {
+					err := common.NewErrEndpointExecutionException(
+						common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
+					)
+					if se, ok := err.(common.StandardError); ok {
+						if base := se.Base(); base != nil {
+							base.WithRetryableTowardNetwork(true)
+							base.WithRetryableTowardUpstream(false)
+						}
+					}
+					return err
+				}
+				return []*execResult{
+					errorFrom(a, limitErr(), 0),
+					errorFrom(b, limitErr(), 1),
+					resultFrom(t, c, "0xa", 2),
+				}
+			},
+			wantValue: `"0xa"`,
+		},
+		{
+			name: "network-retryable broadcast revert still agrees in consensus under returnError",
+			cfg:  &config{maxParticipants: 3, agreementThreshold: 2, lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError},
+			results: func(t *testing.T) []*execResult {
+				broadcastRevert := func() error {
+					err := revertedErr()
+					return err.(common.RetryableError).WithRetryableTowardNetwork(true)
+				}
+				insufficientFunds := common.NewErrEndpointExecutionException(
+					common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorNumber(-32000), "insufficient funds", nil, nil),
+				)
+				return []*execResult{
+					errorFrom(a, broadcastRevert(), 0),
+					errorFrom(b, broadcastRevert(), 1),
+					errorFrom(c, insufficientFunds, 2),
+				}
+			},
+			wantCode: common.ErrCodeEndpointExecutionException,
+		},
+		{
+			name: "provider limit (-38026) and timeout do not corroborate each other as identical infrastructure errors",
+			cfg:  &config{maxParticipants: 2, agreementThreshold: 2, lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError},
+			results: func(t *testing.T) []*execResult {
+				limitErr := common.NewErrEndpointExecutionException(
+					common.NewErrJsonRpcExceptionInternal(-38026, common.JsonRpcErrorNumber(-38026), "Client adjustable limit reached", nil, nil),
+				)
+				if se, ok := limitErr.(common.StandardError); ok {
+					if base := se.Base(); base != nil {
+						base.WithRetryableTowardNetwork(true)
+						base.WithRetryableTowardUpstream(false)
+					}
+				}
+				timeoutErr := common.NewErrEndpointRequestTimeout(0, errors.New("deadline exceeded"))
+				return []*execResult{
+					errorFrom(a, limitErr, 0),
+					errorFrom(b, timeoutErr, 1),
+				}
+			},
+			wantCode: common.ErrCodeConsensusLowParticipants,
+		},
+		{
 			name: "split below threshold without dispute preference disputes",
 			cfg:  &config{maxParticipants: 3, agreementThreshold: 2},
 			results: func(t *testing.T) []*execResult {
@@ -955,4 +1019,61 @@ func TestConsensus_TiedPresentQuorumsDisputeUnderDefaults(t *testing.T) {
 		assert.True(t, common.HasErrorCode(winner.Error, common.ErrCodeConsensusDispute), "iter %d: got %v", i, winner.Error)
 		assert.Nil(t, winner.Result)
 	}
+}
+
+// TestSendRawTransaction_RetryableRevertsWaitForThirdAndAgreeOnFinalCode3
+// exercises the full in-flight broadcast lifecycle for network-retryable
+// execution reverts (code 3): while a 3rd slot is still outstanding, 2 reverts
+// must NOT short-circuit and cancel it; if the 3rd node accepts with a valid tx
+// hash, that hash wins; if the 3rd node rejects with insufficient funds, the
+// two reverts still agree on normalized JSON-RPC code 3 under returnError.
+func TestSendRawTransaction_RetryableRevertsWaitForThirdAndAgreeOnFinalCode3(t *testing.T) {
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+	cfg := &config{
+		maxParticipants:         3,
+		agreementThreshold:      2,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorReturnError,
+	}
+	broadcastRevert := func() error {
+		return revertedErr().(common.RetryableError).WithRetryableTowardNetwork(true)
+	}
+	insufficientFunds := common.NewErrEndpointExecutionException(
+		common.NewErrJsonRpcExceptionInternal(-32000, common.JsonRpcErrorNumber(-32000), "insufficient funds", nil, nil),
+	)
+
+	// 1) In-flight: 2 retryable reverts arrived, 1 broadcaster still outstanding.
+	inFlight := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+	})
+	exec := &executor{consensusPolicy: &consensusPolicy{config: cfg}}
+	wInFlight := winnerOf(cfg, inFlight)
+	_, shortCircuited := exec.shouldShortCircuit(wInFlight, inFlight)
+	assert.False(t, shortCircuited, "two retryable broadcast reverts must not short-circuit while a 3rd slot is in flight")
+
+	// 2) Late accepted tx hash from the 3rd broadcaster wins over the two reverts.
+	txHash := "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	withHash := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+		resultOf(t, u3, txHash, 2),
+	})
+	wHash := winnerOf(cfg, withHash)
+	assert.Contains(t, winnerResultString(t, wHash), txHash)
+
+	// 3) All 3 rejected (2 reverts + 1 insufficient funds): reverts agree on code 3.
+	allRejected := analyzeFor(t, cfg, "eth_sendRawTransaction", nil, []*execResult{
+		errorFrom(u1, broadcastRevert(), 0),
+		errorFrom(u2, broadcastRevert(), 1),
+		errorFrom(u3, insufficientFunds, 2),
+	})
+	wRej := winnerOf(cfg, allRejected)
+	require.NotNil(t, wRej)
+	require.Error(t, wRej.Error)
+	assert.True(t, common.HasErrorCode(wRej.Error, common.ErrCodeEndpointExecutionException))
+	var jre *common.ErrJsonRpcExceptionInternal
+	require.ErrorAs(t, wRej.Error, &jre)
+	assert.Equal(t, common.JsonRpcErrorNumber(3), jre.NormalizedCode(), "final broadcast revert must preserve normalized code 3")
 }

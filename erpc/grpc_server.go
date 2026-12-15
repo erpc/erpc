@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
-	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/auth"
 	"github.com/erpc/erpc/common"
 	"github.com/rs/zerolog"
@@ -224,7 +223,7 @@ func (gs *GrpcServer) ChainId(ctx context.Context, req *evm.ChainIdRequest) (*ev
 		return nil, grpcStatusOf(err)
 	}
 	var chainIDHex string
-	if err := sonic.Unmarshal(result, &chainIDHex); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &chainIDHex); err != nil {
 		return nil, grpcStatusOf(err)
 	}
 	chainID, err := evm.HexToUint64(chainIDHex)
@@ -250,7 +249,7 @@ func (gs *GrpcServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByN
 	if string(result) == "null" {
 		return &evm.GetBlockResponse{}, nil
 	}
-	protoBlock, err := evm.ParseJsonRpcBlock(result, sonic.Unmarshal)
+	protoBlock, err := evm.ParseJsonRpcBlock(result, common.SonicCfg.Unmarshal)
 	if err != nil {
 		return nil, grpcStatusOf(err)
 	}
@@ -278,7 +277,7 @@ func (gs *GrpcServer) GetBlockByHash(ctx context.Context, req *evm.GetBlockByHas
 	if string(result) == "null" {
 		return &evm.GetBlockResponse{}, nil
 	}
-	protoBlock, err := evm.ParseJsonRpcBlock(result, sonic.Unmarshal)
+	protoBlock, err := evm.ParseJsonRpcBlock(result, common.SonicCfg.Unmarshal)
 	if err != nil {
 		return nil, grpcStatusOf(err)
 	}
@@ -339,7 +338,7 @@ func (gs *GrpcServer) GetLogs(ctx context.Context, req *evm.GetLogsRequest) (*ev
 		return nil, grpcStatusOf(err)
 	}
 	var rawLogs []*evm.JsonRpcLog
-	if err := sonic.Unmarshal(result, &rawLogs); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &rawLogs); err != nil {
 		return nil, grpcStatusOf(err)
 	}
 	logs := make([]*evm.Log, 0, len(rawLogs))
@@ -370,7 +369,7 @@ func (gs *GrpcServer) GetTransactionByHash(ctx context.Context, req *evm.GetTran
 		return &evm.GetTransactionByHashResponse{}, nil
 	}
 	var txMap map[string]interface{}
-	if err := sonic.Unmarshal(result, &txMap); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &txMap); err != nil {
 		return nil, grpcStatusOf(err)
 	}
 	tx, err := evm.ParseJsonRpcTransaction(txMap, nil)
@@ -397,7 +396,7 @@ func (gs *GrpcServer) GetTransactionReceipt(ctx context.Context, req *evm.GetTra
 		return &evm.GetTransactionReceiptResponse{}, nil
 	}
 	var receipt evm.JsonRpcReceipt
-	if err := sonic.Unmarshal(result, &receipt); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &receipt); err != nil {
 		return nil, grpcStatusOf(err)
 	}
 	protoReceipt, err := receipt.ToProto()
@@ -429,7 +428,7 @@ func (gs *GrpcServer) GetBlockReceipts(ctx context.Context, req *evm.GetBlockRec
 		return nil, grpcStatusOf(err)
 	}
 	var rawReceipts []*evm.JsonRpcReceipt
-	if err := sonic.Unmarshal(result, &rawReceipts); err != nil {
+	if err := common.SonicCfg.Unmarshal(result, &rawReceipts); err != nil {
 		return nil, grpcStatusOf(err)
 	}
 	receipts := make([]*evm.Receipt, 0, len(rawReceipts))

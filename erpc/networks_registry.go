@@ -16,6 +16,7 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/mesh"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
@@ -31,6 +32,9 @@ type NetworksRegistry struct {
 	svmJsonRpcCache      *svm.SvmJsonRpcCache
 	rateLimitersRegistry *upstream.RateLimitersRegistry
 	policyEngine         *policy.Engine
+	peerMesh             *mesh.Mesh
+	meshCfg              *common.MeshConfig
+	receiptHub           *evm.ReceiptMeshHub
 	preparedNetworks     sync.Map // map[string]*Network
 	aliasToNetworkId     map[string]aliasEntry
 	aliasMu              *sync.RWMutex
@@ -98,6 +102,20 @@ func NewNetworksRegistry(
 		project.cfgMu.RUnlock()
 	}
 	return r
+}
+
+// AttachPeerMesh binds the peer mesh and receipt hub onto all existing and
+// future networks in this registry.
+func (nr *NetworksRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub) {
+	if nr == nil {
+		return
+	}
+	nr.peerMesh = m
+	nr.meshCfg = cfg
+	nr.receiptHub = receiptHub
+	for _, n := range nr.GetNetworks() {
+		n.AttachPeerMesh(m, cfg, receiptHub)
+	}
 }
 
 func NewNetwork(
@@ -415,6 +433,9 @@ func (nr *NetworksRegistry) prepareNetwork(nwCfg *common.NetworkConfig) (*Networ
 		if nr.svmJsonRpcCache != nil {
 			network.cacheDal = nr.svmJsonRpcCache.WithProjectId(nr.project.Config.Id)
 		}
+	}
+	if nr.peerMesh != nil || nr.receiptHub != nil || nr.meshCfg != nil {
+		network.AttachPeerMesh(nr.peerMesh, nr.meshCfg, nr.receiptHub)
 	}
 	// Register alias for lazy-created networks to support alias-based routing
 	if nwCfg.Alias != "" {

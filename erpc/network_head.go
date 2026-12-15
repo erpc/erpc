@@ -1091,8 +1091,14 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	}
 	sw.missed[u.Id()] = n.reachedHead(u, credit)
 	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
+	method, _ := req.Method()
 	fit := callGasFit(ctx, req)
-	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// For eth_call, fit is the exact declared gas, so upstreams short of it
+	// would clamp and return a non-retryable out-of-gas answer. For
+	// eth_simulateV1, fit is only a conservative hint (e.g. a 100M header
+	// override with a 30M call can still run on a 50M node), so order by fit
+	// without excluding a lower-cap holder from the recovery sweep.
+	skipShort := method == "eth_call" && fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
 	// When an unpinned read began above the lane's ceiling (no counted report
 	// reached block yet), do not spray every untried upstream on a miss: try
 	// only untried upstreams that may hold block (mayHold), else wait in

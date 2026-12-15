@@ -3128,7 +3128,7 @@ func (d *DirectiveDefaultsConfig) UnmarshalYAML(unmarshal func(interface{}) erro
 
 func (d *DirectiveDefaultsConfig) UnmarshalJSON(data []byte) error {
 	type raw DirectiveDefaultsConfig
-	if err := sonic.Unmarshal(data, (*raw)(d)); err != nil {
+	if err := SonicCfg.Unmarshal(data, (*raw)(d)); err != nil {
 		return err
 	}
 	if d.SkipCacheRead != nil {
