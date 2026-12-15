@@ -437,6 +437,10 @@ type NormalizedRequest struct {
 	// by evm.PinLatestTag (WithWireParams) without altering parsed params, so
 	// error-path shadow mirroring can reuse the actual attempted wire pin.
 	evmWirePinHeight atomic.Int64
+	// svmScanPageLimit records the target normalized page length when
+	// projectPreForward_scanCursor rewinds paginationKey on a limit-bearing
+	// V2 scan request (0 when no trim cap applies).
+	svmScanPageLimit atomic.Int64
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
 	// evmPinned is whether the view pinned its block when first asked
@@ -1532,6 +1536,20 @@ func (r *NormalizedRequest) SetParentRequestId(parentId interface{}) {
 		return
 	}
 	r.parentRequestId.Store(parentId)
+}
+
+func (r *NormalizedRequest) SvmScanPageLimit() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.svmScanPageLimit.Load()
+}
+
+func (r *NormalizedRequest) SetSvmScanPageLimit(limit int64) {
+	if r == nil || limit < 0 {
+		return
+	}
+	r.svmScanPageLimit.Store(limit)
 }
 
 func (r *NormalizedRequest) Finality(ctx context.Context) DataFinalityState {
