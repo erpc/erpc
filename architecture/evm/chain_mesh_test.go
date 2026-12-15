@@ -1154,3 +1154,93 @@ func TestReceiptMeshHub_PullReceiptsSeparatesTimeoutFromVerifyFailed(t *testing.
 	))
 	require.Equal(t, beforeVerifyFailed, afterVerifyFailed, "context cancellation during PullReceipts must not increment verify_failed")
 }
+
+func TestReceiptMeshHub_UnverifiedHeaderPreGateUnsupportedTypeAndBackgroundBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	discA := discovery.NewStaticDiscoverer(nil)
+	discB := discovery.NewStaticDiscoverer(nil)
+	trA, err := direct.New(direct.Options{Self: discovery.Peer{ID: "bg-pod-a", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discA, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	trB, err := direct.New(direct.Options{Self: discovery.Peer{ID: "bg-pod-b", Region: "us-east-1"}, Listen: "127.0.0.1:0", Discoverer: discB, RequestTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	mA, err := mesh.New(mesh.Options{Transport: trA, Logger: &lg})
+	require.NoError(t, err)
+	mB, err := mesh.New(mesh.Options{Transport: trB, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, mA.Start(ctx))
+	require.NoError(t, mB.Start(ctx))
+	defer mA.Close()
+	defer mB.Close()
+
+	peers := []discovery.Peer{mA.Self(), mB.Self()}
+	discA.Update(peers)
+	discB.Update(peers)
+	require.Eventually(t, func() bool {
+		return len(mA.Peers(transport.ScopeRegion)) == 1 && len(mB.Peers(transport.ScopeRegion)) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	hubB := NewReceiptMeshHub(mB, transport.ScopeRegion, time.Minute)
+	require.Equal(t, 5*time.Millisecond, hubB.PullBudget(), "client pull budget must stay at 5ms default")
+	require.Equal(t, 100*time.Millisecond, hubB.BackgroundPullBudget(), "background job pull budget must default to 100ms")
+
+	parent99 := gethcommon.HexToHash(testHash("a1", 99))
+	tx1 := gethcommon.HexToHash(testHash("a2", 1))
+	addr1 := gethcommon.HexToAddress("0x000000000000000000000000000000000000abcd")
+	topic0 := gethcommon.HexToHash(testHash("a3", 7))
+	hdr100, h100, rcpts100 := buildVerifiedBlockAndReceipts(t, 100, parent99, tx1, addr1, topic0, []byte{0x42}, true)
+
+	net := &namedLogOnlyNet{proj: "main", id: "evm:1"}
+	trk := StartChainTrackers(ctx, net)
+	trk.Observe("u1", hdr100, true)
+	hFake := testHash("a9", 200)
+	trk.Observe("u1", testHeaderWithBloom(200, hFake, h100, zeroBloomHex()), true)
+	trk.Sync(ctx)
+
+	var b100, b200 [32]byte
+	require.True(t, decodeHex32(h100, &b100))
+	require.True(t, decodeHex32(hFake, &b200))
+
+	// 1. Unverified local header must return immediately before issuing any peer store_get RPC.
+	var storeCalls atomic.Int32
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		storeCalls.Add(1)
+		return []byte("[]"), true, nil
+	}, nil)
+	beforeVF := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed"))
+	rUnv, _, hitUnv := hubB.PullReceipts(ctx, "main", "evm:1", b200, trk.heldHeader(b200), trk.fetch.bloom, false)
+	require.False(t, hitUnv)
+	require.Nil(t, rUnv)
+	require.Equal(t, int32(0), storeCalls.Load(), "unverified header must skip peer store RPC entirely")
+	require.Equal(t, beforeVF, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed")))
+
+	// 2. Non-standard receipt type (e.g. 0x7e deposit receipt) must fail closed as unsupported, not verify_failed.
+	depositReceipt := json.RawMessage(fmt.Sprintf(`[{
+		"type":"0x7e","status":"0x1","cumulativeGasUsed":"0x5208","gasUsed":"0x5208",
+		"blockHash":"%s","blockNumber":"0x64","transactionHash":"%s","transactionIndex":"0x0",
+		"logsBloom":"%s","logs":[]
+	}]`, h100, strings.ToLower(tx1.Hex()), zeroBloomHex()))
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		return depositReceipt, true, nil
+	}, nil)
+	beforeUnsup := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported"))
+	beforeVF2 := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed"))
+	rDep, _, hitDep := hubB.PullReceipts(ctx, "main", "evm:1", b100, trk.heldHeader(b100), trk.fetch.bloom, false)
+	require.False(t, hitDep, "unsupported custom receipt type must fail closed")
+	require.Nil(t, rDep)
+	require.Equal(t, beforeUnsup+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "unsupported")))
+	require.Equal(t, beforeVF2, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "verify_failed")))
+
+	// 3. Background pull budget (100ms) succeeds on a 15ms peer fetch that exceeds the 5ms client budget.
+	trA.RegisterStore(chainReceiptsNamespace, func(_ context.Context, _ string) ([]byte, bool, error) {
+		time.Sleep(15 * time.Millisecond)
+		return rcpts100, true, nil
+	}, nil)
+	bgCtx, bgCancel := context.WithTimeout(ctx, hubB.BackgroundPullBudget())
+	defer bgCancel()
+	rBG, _, hitBG := hubB.PullReceipts(bgCtx, "main", "evm:1", b100, trk.heldHeader(b100), trk.fetch.bloom, true)
+	require.True(t, hitBG, "background 100ms pull budget must succeed on a 15ms peer fetch")
+	require.NotNil(t, rBG)
+}

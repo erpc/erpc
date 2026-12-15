@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func init() { util.ConfigureTestLogger() }
@@ -826,6 +827,74 @@ func topLevelErrorCode(err error) string {
 		return string(se.Base().Code)
 	}
 	return ""
+}
+
+// TestNetwork_TimeoutPolicy_LegacyFlatQuantileNotPinned verifies that a legacy
+// flat quantile timeout (`duration: 5s, quantile: 0.9, minDuration: 200ms,
+// maxDuration: 5s`) adapts near the quantile/floor once warmed up rather than
+// pinning at maxDuration because scalar `duration` leaked into additive Base.
+func TestNetwork_TimeoutPolicy_LegacyFlatQuantileNotPinned(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	defer util.AssertNoPendingMocks(t, 0)
+
+	var timeoutCfg common.TimeoutPolicyConfig
+	err := yaml.Unmarshal([]byte("duration: 5s\nquantile: 0.9\nminDuration: 200ms\nmaxDuration: 5s\n"), &timeoutCfg)
+	require.NoError(t, err)
+
+	for i := 0; i < 6; i++ {
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+			}).
+			Times(1).
+			Reply(200).
+			Delay(20 * time.Millisecond).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  "0x1111",
+			})
+	}
+
+	// Slow request (1.5s): with adaptive timeout clamped at minDuration=200ms
+	// it must time out promptly (~200ms), NOT wait 5s or succeed at 1.5s.
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+		}).
+		Times(1).
+		Reply(200).
+		Delay(1500 * time.Millisecond).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  "0x2222",
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	network := setupTestNetworkWithTimeoutPolicy(t, ctx, &timeoutCfg)
+
+	for i := 0; i < 6; i++ {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		resp.Release()
+	}
+
+	start := time.Now()
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+	_, err = network.Forward(ctx, req)
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "expected legacy flat quantile timeout to fire near 200ms, not let a 1.5s call succeed")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "expected ErrFailsafeTimeoutExceeded, got: %v", err)
+	assert.Less(t, elapsed, 800*time.Millisecond, "legacy flat quantile timeout must not be pinned at maxDuration (5s); elapsed=%v", elapsed)
 }
 
 // Helper to set up network with timeout policy

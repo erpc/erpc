@@ -257,11 +257,11 @@ sub-millisecond and batch accumulation would only add wait time:
     failsafe:
       - matchMethod: "*"
         timeout:
-          duration: 1s
           # adaptive: cut off slow cache reads more aggressively as p80 warms up
-          quantile: 0.8
-          minDuration: 200ms
-          maxDuration: 1s
+          duration:
+            quantile: 0.8
+            min: 200ms
+            max: 1s
         hedge:
           # race a second cache node quickly — cache latency is stable, static delay is fine
           quantile: 0.9
@@ -281,11 +281,8 @@ sub-millisecond and batch accumulation would only add wait time:
   failsafe: [{
     matchMethod: "*",
     timeout: {
-      duration: "1s",
       // adaptive: cut off slow cache reads more aggressively as p80 warms
-      quantile: 0.8,
-      minDuration: "200ms",
-      maxDuration: "1s",
+      duration: { quantile: 0.8, min: "200ms", max: "1s" },
     },
     hedge: {
       // race a second cache node; cache latency is stable — static delay works

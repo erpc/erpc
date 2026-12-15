@@ -868,5 +868,5 @@ func TestCovJsonrpc_HasLinearErrorCode(t *testing.T) {
 	assert.False(t, hasLinearErrorCode(errors.New("plain"), ErrCodeNotImplemented))
 	assert.True(t, hasLinearErrorCode(NewErrFailsafeRetryExceeded(ScopeNetwork, NewErrNotImplemented("x"), nil), ErrCodeNotImplemented))
 	assert.False(t, hasLinearErrorCode(nil, ErrCodeNotImplemented))
-	assert.Nil(t, findUpstreamsExhausted(errors.New("plain")))
+	assert.Nil(t, FindUpstreamsExhausted(errors.New("plain")))
 }
