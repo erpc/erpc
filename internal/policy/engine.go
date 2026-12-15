@@ -425,27 +425,65 @@ func (e *Engine) GetOrderedInLane(networkID, method, finality string, laneUpstre
 	return e.getOrdered(networkID, method, finality, laneUpstreamIDs)
 }
 
-// ReserveInLane returns the cached policy-ranked reserve upstreams for
-// `(networkID, method, finality, laneUpstreamIDs)` — non-cordoned upstreams
-// left out of the slot's routed order, sorted non-fallback before
-// `tier:fallback` and by health score (tie-break by ID).
-//
-// Resolution mirrors `GetOrderedInLane`: narrow slot first when it has
-// ticked, wildcard fallback on cold-start. Callers MUST treat the returned
-// slice as read-only.
-func (e *Engine) ReserveInLane(networkID, method, finality string, laneUpstreamIDs []string) []ReserveEntry {
-	slot, wildcard := e.lookupSlotWithFallback(networkID, method, finality, laneUpstreamIDs)
-	nowMs := time.Now().UnixMilli()
-	for _, s := range []*Slot{slot, wildcard} {
-		if s == nil {
-			continue
-		}
-		if s.reserveCache.Load() != nil {
-			s.lastAccessedAtMs.Store(nowMs)
-			return s.reserveFor(method)
-		}
+// GetOrderedForSubset evaluates the network's selection policy against the
+// subset of registered upstreams identified by subsetIDs (for example, the
+// upstreams that serve a method none of the primary selection order supports).
+// The subset gets a cached lane slot keyed by the canonical subset IDs, with
+// slot-local stickiness so it never disturbs the network-wide sticky primary
+// or full-pool gauges, and is swept by the idle-slot loop when unused. On
+// first miss, the initial tick runs synchronously outside e.mu so even the
+// first request receives the policy's order.
+func (e *Engine) GetOrderedForSubset(networkID, method, finality string, subsetIDs []string) (ordered, held []common.Upstream) {
+	if len(subsetIDs) == 0 {
+		return nil, nil
 	}
-	return nil
+	bKey := "subset:" + boundaryKey(subsetIDs)
+
+	e.mu.RLock()
+	reg, hasReg := e.networks[networkID]
+	var key slotKey
+	if hasReg {
+		key = effectiveKey(reg.cfg, networkID, method, finality, "*")
+		key.boundary = bKey
+	}
+	slot := e.slots[key]
+	e.mu.RUnlock()
+
+	if !hasReg || reg.cfg == nil {
+		return nil, nil
+	}
+
+	if slot == nil {
+		label := reg.networkLabel
+		if label == "" {
+			label = networkID
+		}
+		upstreamsFn := subsetPool(reg.upstreamsFn, subsetIDs)
+		if key.method != "*" {
+			upstreamsFn = methodPool(upstreamsFn, key.method)
+		}
+		cand := newSlot(e, networkID, label, key.method, key.finality, key.boundary, upstreamsFn, reg.cfg)
+		cand.localSticky = true
+		cand.tickOnce()
+
+		e.mu.Lock()
+		if existing, ok := e.slots[key]; ok {
+			slot = existing
+		} else if e.networks[networkID] == reg && e.appCtx.Err() == nil {
+			e.slots[key] = cand
+			cand.start(e.appCtx)
+			slot = cand
+		} else {
+			slot = cand
+		}
+		e.mu.Unlock()
+	}
+
+	slot.lastAccessedAtMs.Store(time.Now().UnixMilli())
+	if r := slot.cache.Load(); r != nil {
+		return slot.methodBlocks.Load().filter(r.tip, method), r.heldFor(method)
+	}
+	return nil, nil
 }
 
 func (e *Engine) getOrdered(networkID, method, finality string, laneIDs []string) (ordered, held []common.Upstream) {
@@ -836,28 +874,12 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 		label = networkID
 	}
 	// For a lane (boundary != "*") the slot's pool is the network's
-	// upstreams filtered to the eligible set. The membership is resolved
-	// at every tick from the LIVE upstreams list, so a restarted upstream
-	// (new pointer, same id) is picked up and a removed one drops out; a
-	// genuinely different membership produces a different boundary key and
-	// therefore a different slot (this one ages out via the idle sweep).
+	// upstreams filtered to the eligible set. For a method-scoped slot
+	// (method != "*"), non-serving upstreams are also filtered out so
+	// policy rules and whenEmpty see only upstreams that serve the method.
 	upstreamsFn := reg.upstreamsFn
 	if key.boundary != "*" {
-		laneSet := make(map[string]struct{}, len(laneIDs))
-		for _, id := range laneIDs {
-			laneSet[id] = struct{}{}
-		}
-		base := reg.upstreamsFn
-		upstreamsFn = func() []common.Upstream {
-			all := base()
-			out := make([]common.Upstream, 0, len(laneSet))
-			for _, u := range all {
-				if _, ok := laneSet[u.Id()]; ok {
-					out = append(out, u)
-				}
-			}
-			return out
-		}
+		upstreamsFn = subsetPool(upstreamsFn, laneIDs)
 	}
 	if key.method != "*" {
 		upstreamsFn = methodPool(upstreamsFn, key.method)
@@ -872,21 +894,27 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 	return s, wildcard
 }
 
-// methodPool narrows a per-method slot's pool to the upstreams whose
-// ignoreMethods/allowMethods let them serve the method. An upstream that
-// never gets the method has no samples for it, so no health rule excludes
-// it: left in the pool, it keeps whenEmpty() from firing when every upstream
-// that serves the method is excluded, and requests then reach only
-// upstreams that skip the method ("method ignored", no attempt made). When
-// no upstream serves the method the pool stays whole, as Forward does, so
-// the request still fails with each upstream's own reason.
-func methodPool(base func() []common.Upstream, method string) func() []common.Upstream {
+func subsetPool(base func() []common.Upstream, ids []string) func() []common.Upstream {
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
 	return func() []common.Upstream {
 		all := base()
-		if eligible, _ := common.FilterMethodEligible(all, method); len(eligible) > 0 {
-			return eligible
+		out := make([]common.Upstream, 0, len(set))
+		for _, u := range all {
+			if _, ok := set[u.Id()]; ok {
+				out = append(out, u)
+			}
 		}
-		return all
+		return out
+	}
+}
+
+func methodPool(base func() []common.Upstream, method string) func() []common.Upstream {
+	return func() []common.Upstream {
+		eligible, _ := common.FilterMethodEligible(base(), method)
+		return eligible
 	}
 }
 

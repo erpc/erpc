@@ -62,7 +62,7 @@ func TestNetwork_MultiplexerAndMemoryCache_ByteSafety(t *testing.T) {
 					return false
 				}).
 				Reply(200).
-				Delay(60 * time.Millisecond).
+				Delay(60*time.Millisecond).
 				SetHeader("Content-Type", "application/json").
 				BodyString(upstreamBody)
 

@@ -919,19 +919,11 @@ func readProbeConfig(vm *sobek.Runtime) *ProbeConfig {
 // `shadowExcludeIf` → __policyShadowReasons) into a Go map. Empty map on
 // missing / malformed input — attribution is best-effort and shouldn't
 // break the eval if the JS-side wiring drifts.
-// ProbeVerdict is one upstream's row in the exclusion verdict matrix.
-// Eligible / Blocking drive shadow probing; Lag records whether any
-// lag-based exclusion rule (`blockNumberLagAbove`, `blockSecondsLagAbove`,
-// `finalizationLagAbove`, `finalizationSecondsLagAbove`, or `removeByLag`)
-// would drop the upstream, regardless of step order; Static records whether
-// an explicit static exclusion step (`excludeTag`, `excludeId`,
-// `excludeVendor`, `whereNot`) would drop it, regardless of step order.
-// See EvalResult.ProbeVerdicts.
+// ProbeVerdict is one upstream's row in the probe-eligibility verdict
+// matrix. See EvalResult.ProbeVerdicts.
 type ProbeVerdict struct {
 	Eligible bool
 	Blocking bool
-	Lag      bool
-	Static   bool
 }
 
 // ShouldProbe resolves the matrix rule: probe iff at least one
@@ -974,12 +966,6 @@ func readProbeVerdicts(vm *sobek.Runtime) map[string]ProbeVerdict {
 		}
 		if b := entry.Get("b"); b != nil {
 			pv.Blocking = b.ToBoolean()
-		}
-		if l := entry.Get("l"); l != nil {
-			pv.Lag = l.ToBoolean()
-		}
-		if s := entry.Get("s"); s != nil {
-			pv.Static = s.ToBoolean()
 		}
 		out[k] = pv
 	}

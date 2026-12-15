@@ -3,6 +3,7 @@ package policy_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,9 +41,9 @@ func (f *fakeUpstream) Tracker() common.HealthTracker {
 func (f *fakeUpstream) Forward(ctx context.Context, nq *common.NormalizedRequest, byPassMethodExclusion, isHedgeAttempt bool) (*common.NormalizedResponse, error) {
 	return nil, nil
 }
-func (f *fakeUpstream) Cordon(method, reason string)                   {}
-func (f *fakeUpstream) Uncordon(method, reason string)                 {}
-func (f *fakeUpstream) IgnoreMethod(method string)                     {}
+func (f *fakeUpstream) Cordon(method, reason string)   {}
+func (f *fakeUpstream) Uncordon(method, reason string) {}
+func (f *fakeUpstream) IgnoreMethod(method string)     {}
 func (f *fakeUpstream) ShouldHandleMethod(method string) (bool, error) {
 	if f.ignoreMethod != "" && method == f.ignoreMethod {
 		return false, nil
@@ -251,4 +252,85 @@ func TestEngine_PerMethodSlotFiltersNonServingUpstreams(t *testing.T) {
 	ordered := engine.GetOrdered("evm:1", method, "*")
 	require.Len(t, ordered, 1, "method slot must contain only the serving upstream restored by whenEmpty")
 	require.Equal(t, "rpc-tracer", ordered[0].Id())
+}
+
+func TestEngine_GetOrderedForSubset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logger := zerolog.Nop()
+	tracker := health.NewTracker(&logger, "test", time.Minute)
+
+	fast := &fakeUpstream{id: "rpc-fast", tier: "main", ignoreMethod: "trace_block"}
+	traceSynced := &fakeUpstream{id: "rpc-trace-synced", tier: "main"}
+	traceLag := &fakeUpstream{id: "rpc-trace-lag", tier: "main"}
+	traceCordoned := &fakeUpstream{id: "rpc-trace-cordoned", tier: "main"}
+	traceFallback := &fakeUpstream{id: "rpc-trace-fallback", tier: "fallback"}
+
+	// Network tip is 1000; rpc-trace-lag is 30 blocks behind.
+	tracker.SetLatestBlockNumber(fast, 1000, 0)
+	tracker.SetLatestBlockNumber(traceSynced, 1000, 0)
+	tracker.SetLatestBlockNumber(traceLag, 970, 0)
+	tracker.SetLatestBlockNumber(traceCordoned, 1000, 0)
+	tracker.SetLatestBlockNumber(traceFallback, 1000, 0)
+	tracker.Cordon(traceCordoned, "*", "operator")
+
+	// Make rpc-fast fastest so the wildcard slot selects it as network sticky primary.
+	for range 15 {
+		tracker.RecordUpstreamRequest(fast, "*", common.DataFinalityStateUnknown)
+		tracker.RecordUpstreamDuration(fast, "*", 5*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "test")
+		tracker.RecordUpstreamRequest(traceSynced, "*", common.DataFinalityStateUnknown)
+		tracker.RecordUpstreamDuration(traceSynced, "*", 40*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "test")
+	}
+
+	cfg := &common.SelectionPolicyConfig{
+		EvalInterval:         common.Duration(0),
+		EvalTimeout:          common.Duration(500 * time.Millisecond),
+		DisableTickerForTest: true,
+	}
+	require.NoError(t, cfg.SetDefaults())
+
+	engine := policy.NewEngine(ctx, &logger, "p1", tracker, policystdlib.Install, nil)
+	defer engine.Stop()
+	engine.SetIdleEvictionAfter(40 * time.Millisecond)
+
+	all := []common.Upstream{fast, traceSynced, traceLag, traceCordoned, traceFallback}
+	require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return all }, cfg))
+
+	// Wildcard slot primary is rpc-fast.
+	wildBefore := engine.GetOrdered("evm:1", "*", "*")
+	require.NotEmpty(t, wildBefore)
+	require.Equal(t, fast.Id(), wildBefore[0].Id())
+
+	// Concurrent first calls to GetOrderedForSubset must be race-free and return
+	// the policy's exact order immediately on the very first call:
+	// - rpc-trace-cordoned dropped by removeCordoned()
+	// - rpc-trace-lag dropped by blockNumberLagAbove(16)
+	// - rpc-trace-fallback kept out of primary tier by preferTag('!tier:fallback')
+	// leaving only rpc-trace-synced.
+	subsetIDs := []string{traceFallback.Id(), traceLag.Id(), traceCordoned.Id(), traceSynced.Id()}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, _ := engine.GetOrderedForSubset("evm:1", "trace_block", "*", subsetIDs)
+			require.Len(t, got, 1)
+			require.Equal(t, traceSynced.Id(), got[0].Id())
+		}()
+	}
+	wg.Wait()
+
+	// Subset slot uses local stickiness and must NOT overwrite the wildcard
+	// slot's sticky primary even after another tick.
+	policy.TickForTest(engine, "evm:1", "*")
+	wildAfter := engine.GetOrdered("evm:1", "*", "*")
+	require.NotEmpty(t, wildAfter)
+	require.Equal(t, fast.Id(), wildAfter[0].Id(), "subset slot must not disturb network-wide sticky primary")
+
+	// Idle subset slot is swept cleanly by the engine's idle eviction loop.
+	require.Equal(t, 2, policy.SlotCountForTest(engine))
+	time.Sleep(60 * time.Millisecond)
+	policy.SweepIdleSlotsForTest(engine)
+	require.Equal(t, 1, policy.SlotCountForTest(engine), "idle capability-subset slot must be evicted")
 }

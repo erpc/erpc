@@ -2457,16 +2457,6 @@ export interface SelectionPolicyConfig {
      * future SetDefaults can distinguish "absent" from "explicitly false".
      */
     evalPerBoundary?: boolean;
-    /**
-     * CapableFallback rescues non-stateful requests from the slot's
-     * policy-ranked reserve when filtering the policy's routed order leaves
-     * no upstream that serves the requested method (ignoreMethods/allowMethods).
-     * Cordoned upstreams and explicit static filters (excludeId/byId/excludeTag/
-     * byTag/excludeVendor/byVendor/byType/where/whereNot) are never bypassed,
-     * and lag-excluded reserve entries are admitted only for finalized reads.
-     * Defaults to true when omitted; set false to opt out.
-     */
-    capableFallback?: boolean;
     evalTimeout?: Duration;
     /**
      * EvalFunc is the per-tick evaluation function. In YAML it's a JS

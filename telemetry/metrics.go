@@ -1077,15 +1077,6 @@ var (
 		Help:      "Total number of times the per-request fallback escape hatch fired because the primary upstream set was exhausted with retryable errors.",
 	}, []string{"project", "network", "category"})
 
-	// MetricSelectionCapableFallbackTotal counts non-stateful requests rescued
-	// from the slot's policy-ranked reserve because the routed policy order held
-	// no upstream that serves the requested method.
-	MetricSelectionCapableFallbackTotal = DefineCounter(prometheus.CounterOpts{
-		Namespace: "erpc",
-		Name:      "selection_capable_fallback_total",
-		Help:      "Total number of times selection-time method filtering left no routed upstream and the request was rescued from the policy-ranked reserve.",
-	}, []string{"project", "network", "category"})
-
 	// MetricHeadRefusalTotal counts the refusal rule's outcomes for requests
 	// naming a block (spec §6.4, §17): served, thin_found and thin_missing
 	// (a thin-region read found or still empty or missing after its

@@ -502,22 +502,6 @@ export interface PolicyEvalUpstreamArray
     probe?: boolean;
   }): PolicyEvalUpstreamArray;
 
-  /**
-   * Soft counterpart to `excludeIf`: moves upstreams matching `predicate`
-   * stably to the tail of the chain instead of removing them. Non-matching
-   * upstreams preserve their relative order at the front; matching upstreams
-   * preserve their relative order at the tail.
-   *
-   * Demoted upstreams remain in the routed order (so failover/hedge can still
-   * absorb bursts without leaking into fallback tiers) and are not recorded as
-   * excluded or shadow-probed. Place after `sortByScore` and before
-   * `stickyPrimary`: when both undemoted and demoted upstreams are present,
-   * `stickyPrimary` yields a demoted incumbent immediately to the undemoted
-   * front. When every upstream matches `predicate`, order is unchanged and
-   * `stickyPrimary` operates normally over the full set.
-   */
-  demoteIf(predicate: PolicyEvalPredicate): PolicyEvalUpstreamArray;
-
   // ─── 4.4 Generic functional ───────────────────────────────────────────
   reject(
     fn: (u: PolicyEvalUpstream, i: number, a: PolicyEvalUpstream[]) => unknown,
@@ -559,6 +543,18 @@ export interface PolicyEvalUpstreamArray
   sortByMisbehavior(): PolicyEvalUpstreamArray;
   sortByHeadLag(): PolicyEvalUpstreamArray;
   sortByFinalizationLag(): PolicyEvalUpstreamArray;
+  /**
+   * Stable partition that moves upstreams matching `predicate` to the end of
+   * the array while preserving relative order inside both groups.
+   */
+  demoteIf(
+    predicate:
+      | PolicyEvalPredicate
+      | ((
+          u: PolicyEvalUpstream,
+          upstreams: readonly PolicyEvalUpstream[],
+        ) => boolean),
+  ): PolicyEvalUpstreamArray;
 
   // ─── 4.6 Randomization & rotation ─────────────────────────────────────
   shuffle(seed?: number): PolicyEvalUpstreamArray;

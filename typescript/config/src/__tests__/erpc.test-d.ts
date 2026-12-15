@@ -38,7 +38,6 @@ const _realisticConfig = createConfig({
             evalInterval: "1s",
             evalTimeout: "100ms",
             evalScope: "network",
-            capableFallback: true,
             // Real arrow function — NOT a string. This is the whole point
             // of `.ts` config: every chainable method + predicate factory
             // is type-checked here.
@@ -46,13 +45,14 @@ const _realisticConfig = createConfig({
               upstreams
                 .removeCordoned()
                 .excludeIf(errorRateAbove(0.5))
+                .excludeIf(throttleRateAbove(0.3))
                 .excludeIf(any(latencyDeviationAbove(3), latencyAbove(30_000)))
                 .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)))
                 .whenEmpty(() => upstreams)
                 .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
                 .sortByScore(PREFER_FASTEST)
-                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 .stickyPrimary({ hysteresis: 0.3, minSwitchInterval: "30s" })
+                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 .probeExcluded({ sampleRate: 1.0, maxConcurrent: 4, timeout: "10s" }),
           },
         },
@@ -232,29 +232,6 @@ const _includeIfBadCondition: SelectionPolicyEvalFunction = (upstreams) =>
 const _includeIfMissingCondition: SelectionPolicyEvalFunction = (upstreams) =>
   // @ts-expect-error — includeIf requires a condition argument
   upstreams.includeIf("tier:reserve");
-
-const _demoteIfBadPredicate: SelectionPolicyEvalFunction = (upstreams) =>
-  // @ts-expect-error — demoteIf requires a predicate function
-  upstreams.demoteIf("not-a-predicate");
-
-createConfig({
-  projects: [
-    {
-      id: "main",
-      upstreams: [{ endpoint: "alchemy://x" }],
-      networks: [
-        {
-          architecture: "evm",
-          evm: { chainId: 1 },
-          selectionPolicy: {
-            // @ts-expect-error — capableFallback must be a boolean
-            capableFallback: "no",
-          },
-        },
-      ],
-    },
-  ],
-});
 
 createConfig({
   projects: [

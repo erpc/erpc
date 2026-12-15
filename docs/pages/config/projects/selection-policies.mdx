@@ -37,8 +37,8 @@ the starting point for your own tweaks:
 
 <ConfigTabs
   path="projects[].networks[].selectionPolicy"
-  focusYaml="7,11,16,20,23,26,34,39-41,44"
-  focusTs="7,10,12,15,17,19,26,30-32,34"
+  focusYaml="7,10,15-16,46,48,51,54,56,59,64"
+  focusTs="7,9,14-15,20,22,24,26,28,30,32"
   yaml={`projects:
   - id: main
     networks:
@@ -47,41 +47,65 @@ the starting point for your own tweaks:
         selectionPolicy:
           evalFunc: |
             (upstreams, ctx) => {
-              const isThrottled = all(samplesAbove(10), throttleRateAbove(0.4));
-              const base = upstreams
-                .removeCordoned()
-                // Errors: drop upstreams that are clearly broken, gated on
-                // samplesAbove(10) so a single failed call can't evict a fresh-pod
-                // upstream. Thresholds are loose — failsafe (retry/hedge/consensus)
-                // already absorbs occasional failures.
+              const uncordoned = upstreams.removeCordoned();
+              return uncordoned
+                // Errors: drop upstreams that are clearly broken, gated
+                // on samplesAbove(10) so a single failed call can't evict a fresh-
+                // pod upstream. Thresholds are loose — failsafe (retry/hedge/
+                // consensus) already absorbs occasional failures.
                 .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
                 // Latency: only exclude when the upstream is BOTH absolutely slow
                 // AND consistently slower than peers across most of what it
-                // serves, or catastrophically slow (>10s absolute).
+                // serves. Two-stage check:
+                //
+                //   1. \`latencyAbove(3000)\` — absolute-latency floor. Drops the
+                //      deviation predicate entirely for upstreams below 3s p70.
+                //      Sub-3s upstreams stay in rotation regardless of how they
+                //      compare to a faster peer; \`sortByScore(PREFER_FASTEST)\` puts
+                //      them later in the ordered list and hedge catches the slack
+                //      on the request path. The 3s threshold is the "user-visible
+                //      pain" boundary — anything below is recoverable via hedge,
+                //      anything above starts hitting tail-latency SLOs.
+                //
+                //   2. \`latencyDeviationAbove(3, majority)\` — only AFTER passing
+                //      the absolute floor, also check the upstream is consistently
+                //      slower than peers. \`mode: 'majority'\` (more than half of the
+                //      per-method comparisons exceed 3×) keeps the predicate robust
+                //      against per-tick spikes on a single rare method that
+                //      would otherwise push a geomean over the threshold. The
+                //      lower multiplier (3 vs the older 10) is intentional — once
+                //      we've established the upstream is absolutely slow, a 3×
+                //      ratio is a strong "consistently behind peers" signal.
+                //
+                // Outer \`latencyAbove(10_000)\` is the catastrophic safety net
+                // (>10s absolute, unconditional exclusion regardless of peers or
+                // sample count).
+                //
+                // Outer \`samplesAbove(20)\` gates on aggregate counts so the
+                // predicate doesn't even run on cold-start pods.
                 .excludeIf(any(all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: 'majority' })), latencyAbove(10_000)))
                 // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
                 // probed: the state poller refreshes lag, probes cannot.
                 .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-                // Outage safety net: if everyone failed the health excludes, fall
-                // back to the raw set rather than failing closed.
-                .whenEmpty(() => upstreams);
-
-              // Tier split: prefer non-fallback; activate healthy tier:fallback
-              // when every surviving primary is >40% throttled.
-              const activateFallback = !base.some(u => !u.hasTag('tier:fallback') && !isThrottled(u))
-                && base.some(u => u.hasTag('tier:fallback') && !isThrottled(u));
-              const tier = activateFallback
-                ? base
-                : base.preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' });
-
-              return tier
-                // Rank healthy upstreams best-first, then stably demote throttled
-                // primaries to the tail so failover absorbs 429 bursts.
+                // Outage safety net: if every uncordoned upstream failed the health
+                // excludes, fall back to the uncordoned set rather than failing closed.
+                .whenEmpty(() => uncordoned)
+                // Tier split: prefer non-fallback; fall back to tier:fallback if no
+                // primary survives.
+                .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+                // Rank survivors by p70 latency.
                 .sortByScore(PREFER_FASTEST)
-                .demoteIf(isThrottled)
+                // Hold the primary stable across ticks unless a meaningfully better
+                // option exists for ≥30s.
                 .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
-                // Shadow-mirror sampled real traffic to upstreams excluded for errors
-                // or latency in the background. Per-upstream opt-out via \`routing.probe: off\`.
+                // Throttle: demote heavily rate-limited synced peers to the tail instead
+                // of excluding them, so primary traffic avoids them while per-request
+                // failover can still retry on them if the primary returns HTTP 429.
+                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
+                // Shadow-mirror sampled real traffic to upstreams excluded for
+                // errors or latency, in the background, so they
+                // accumulate fresh tracker samples without touching real user
+                // traffic. Per-upstream opt-out via \`routing.probe: off\`.
                 .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
             }`}
   ts={`projects: [{
@@ -91,31 +115,31 @@ the starting point for your own tweaks:
     evm: { chainId: 1 },
     selectionPolicy: {
       evalFunc: (upstreams, ctx) => {
-        const isThrottled = all(samplesAbove(10), throttleRateAbove(0.4));
-        const base = upstreams
-          .removeCordoned()
-          // Errors: drop upstreams that are clearly broken, gated on samplesAbove(10).
+        const uncordoned = upstreams.removeCordoned();
+        return uncordoned
+          // Errors: drop upstreams that are clearly broken, gated
+          // on samplesAbove(10) so a single failed call can't evict a fresh-
+          // pod upstream. Thresholds are loose — failsafe (retry/hedge/
+          // consensus) already absorbs occasional failures.
           .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
           // Latency: two-stage check — absolute floor (3s p70) AND consistently
           // slower than peers (3× majority), with a catastrophic >10s safety net.
+          // samplesAbove(20) gates cold-start pods. (Full rationale: see the
+          // shipped default_policy.js.)
           .excludeIf(any(all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: "majority" })), latencyAbove(10_000)))
-          // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not probed.
+          // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
+          // probed: the state poller refreshes lag, probes cannot.
           .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-          // Outage safety net: fall back to the raw set rather than failing closed.
-          .whenEmpty(() => upstreams);
-
-        // Tier split: prefer non-fallback; activate healthy tier:fallback when all primaries are throttled.
-        const activateFallback = !base.some(u => !u.hasTag("tier:fallback") && !isThrottled(u))
-          && base.some(u => u.hasTag("tier:fallback") && !isThrottled(u));
-        const tier = activateFallback
-          ? base
-          : base.preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" });
-
-        return tier
-          // Rank best-first, then stably demote throttled upstreams to the tail.
+          // Outage safety net: fall back to uncordoned upstreams rather than failing closed.
+          .whenEmpty(() => uncordoned)
+          // Tier split: prefer non-fallback; use tier:fallback when no primary survives.
+          .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
+          // Rank survivors by p70 latency.
           .sortByScore(PREFER_FASTEST)
-          .demoteIf(isThrottled)
+          // Hold the primary stable unless a meaningfully better option exists ≥30s.
           .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: "30s" })
+          // Throttle: demote heavily rate-limited synced peers to the tail.
+          .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
           // Background-probe excluded upstreams with sampled real traffic.
           .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: "60s", maxConcurrent: 4, timeout: "10s" });
       },
@@ -213,32 +237,26 @@ The default `evalScope: "network"` creates one slot per network. Setting `evalSc
 
 ```js
 (upstreams, ctx) => {
-  const isThrottled = all(samplesAbove(10), throttleRateAbove(0.4));
-  const base = upstreams
-    .removeCordoned()
+  const uncordoned = upstreams.removeCordoned();
+  return uncordoned
     .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
     .excludeIf(any(
         all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: 'majority' })),
         latencyAbove(10_000)
     ))
     .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-    .whenEmpty(() => upstreams);
-
-  const activateFallback = !base.some(u => !u.hasTag('tier:fallback') && !isThrottled(u))
-    && base.some(u => u.hasTag('tier:fallback') && !isThrottled(u));
-  const tier = activateFallback
-    ? base
-    : base.preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' });
-
-  return tier
+    .whenEmpty(() => uncordoned)
+    .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
     .sortByScore(PREFER_FASTEST)
-    .demoteIf(isThrottled)
     .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
+    .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
 }
 ```
 
-Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. Throttled-but-synced upstreams (`throttleRateAbove(0.4)` with `samplesAbove(10)`) are **demoted** to the tail via `.demoteIf(isThrottled)` behind unthrottled healthy primaries rather than hard-excluded — keeping them in the ranked order so normal failover absorbs 429 bursts without routing realtime reads to lagging peers or leaking into `tier:fallback`. When every surviving primary is >40% throttled and a healthy `tier:fallback` exists, `tier:fallback` activates ahead of the throttled primaries; when every surviving upstream is throttled, primaries still precede `tier:fallback`. `stickyPrimary` never holds a `.demoteIf(...)`-demoted incumbent ahead of an undemoted peer. The `whenEmpty` safety net prevents fail-closed behavior during a widespread outage. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
+Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. The `whenEmpty(() => uncordoned)` safety net prevents fail-closed behavior during a widespread outage while keeping cordoned upstreams out. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))` keeps heavily throttled synced peers out of primary traffic while leaving them at the tail of the candidate list so per-request failover can still retry on them if the primary returns HTTP 429. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
+
+**Method-capability lanes.** Method-scoped slots (`evalScope: 'network-method'` or `'network-method-finality'`) filter their input pool to upstreams that serve that method before evaluating `evalFunc`. At any scope (including the default `evalScope: 'network'`), if the primary selection order contains zero upstreams that serve a non-stateful method (for example, `trace_*` when the primary winner ignores traces), eRPC evaluates the same `evalFunc` on a cached capability-subset lane containing only registered upstreams that serve that method, using slot-local stickiness so the network-wide sticky primary is untouched. Stateful methods (such as `eth_newFilter`) stay on their original target.
 
 **Probe eligibility (which excluded upstreams get shadow traffic).** Not every exclusion benefits from probing, so exclude-family steps record a per-upstream probe verdict: `excludeIf(...)` defaults to probe-**eligible** (the predicate reads traffic metrics that freeze without traffic — probes are how the upstream proves recovery), while `excludeTag(...)` and `removeCordoned()` default to probe-**blocking** (static/admin exclusions don't reverse via traffic data, so probing them only burns quota). Each accepts an override: `excludeTag('tier:reserve', { probe: true })`, `excludeIf(blockNumberLagAbove(16), { probe: false })` — the default policy uses the latter for its lag rule, because the state poller refreshes lag regardless of traffic and probes cannot. Verdicts combine order-insensitively across the whole chain: every exclude step judges every upstream it *would* drop (including upstreams already dropped by earlier steps), and an excluded upstream is probed iff at least one probe-eligible step excludes it **and** no probe-blocking step does — so an upstream that is both erroring and tag-excluded is not probed, regardless of step order. Upstreams excluded only by untracked means (raw `filter`, `take`, …) default to probing. `routing.probe: 'off'` remains the per-upstream hard veto on top. The resolved verdict is visible per upstream in the decision output (`ProbeEligible`).
 
@@ -264,18 +282,16 @@ Per-upstream `routing.scoreMultipliers` on the upstream config merge with the ch
 
 **`blockMethods` — per-method exclusion.** `blockMethods({ match, when, probe? })` skips an upstream for single methods while it keeps serving all others. For each upstream and each method with samples that matches `match` (glob or array), `when` runs with `u.metrics` set to that method's numbers (`requestsTotal`, `latencyP`), so `samplesAbove` and `latencyAbove` work; rate predicates do not trip. A trip removes the upstream from that method's list at request time. If blocks would leave a method no upstream, all stay. Blocked upstreams receive probe traffic for that method unless `probe: false`. Each block increments `erpc_selection_method_block_total{method, upstream, reason}`. The step works at `evalScope: 'network'`.
 
-**`demoteIf` — predicate-driven tail demotion.** `demoteIf(predicate)` is the soft counterpart to `excludeIf`: it moves upstreams matching `predicate` stably to the tail of the chain instead of dropping them. Non-matching upstreams preserve their relative order at the front; matching upstreams preserve their relative order at the tail. Demoted upstreams stay in the routed list (never excluded or shadow-probed) so failover/hedge can still reach them when the front fails. Place `demoteIf` after `sortByScore` and before `stickyPrimary`: when both undemoted and demoted upstreams are present, `stickyPrimary` yields a demoted incumbent immediately to the undemoted front; when every upstream matches `predicate`, order is unchanged and `stickyPrimary` operates normally over the full set. Non-function arguments degrade to a no-op. Source: [`internal/policy/stdlib/stdlib.js`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js); tests: [`internal/policy/stdlib/reserve_test.go`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/reserve_test.go).
-
 **`includeIf` — conditional re-admission (pool-level quantifiers).** `includeIf(target, condition)` is the dual of `excludeIf`: it ADDS upstreams from the full universe back into the chain when an aggregate condition over the *surviving pool* holds — it never removes anyone. `target` comes first ("include *these* if *condition*"): a tag pattern (`'tier:reserve'`, `!` negation supported) or a selector object `{id, tag, vendor, type, position}` whose facets AND together; an object with no concrete facet (`{}`, `{position:'head'}`) is a deliberate no-op so it can never accidentally admit the entire universe. Admitted upstreams land at the tail by default (`position: 'head'` available in object form), are never duplicated by id, and are ranked by the subsequent `sortByScore` like everyone else. `condition` is a boolean or `(pool, ctx) => boolean` receiving the current chain — which is what enables pool-level ("network-level") questions via native array methods over the per-upstream predicate factories: `p.every(blockSecondsLagAbove(30))`, `p.length < 2`. Mind that native `every` is `true` on an empty array — guard with `p.length > 0 &&` when the empty pool should be handled by a separate explicit `p.length < 1` line. Malformed arguments and throwing conditions degrade to a no-op rather than sinking the eval. Source: [`internal/policy/stdlib/stdlib.js:L1023-L1116`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js#L1023-L1116); tests: [`internal/policy/stdlib/include_if_test.go`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/include_if_test.go).
 
 **Additional stdlib chain methods.** Beyond `excludeIf` / `includeIf`, the JS stdlib installs the following chainable `Array.prototype` methods (source: [`internal/policy/stdlib/stdlib.js`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js)):
 
 - **Identity/label filters**: `byId(id)`, `excludeId(id)`, `byTag(pat)`, `excludeTag(pat)`, `byVendor(name)`, `excludeVendor(name)`, `byType(t)`, `where(fn)`, `whereNot(fn)`.
 - **Health filters** (higher-level wrappers): `removeCordoned()`, `removeByErrorRate(threshold)`, `removeByThrottling(threshold)`, `removeByMisbehavior(threshold)`, `removeByLag(blocks)`, `removeByLatency(ms)`, `keepHealthy()`, `removeByMinRequests(n)`.
-- **Soft demotion**: `demoteIf(predicate)` — stably moves matching upstreams to the tail without excluding them; `stickyPrimary` yields a demoted incumbent to an undemoted front.
 - **Tier selection**: `preferTag(pat, opts?)`, `preferVendor(name, opts?)`.
 - **Diversity**: `spreadAcrossTags(prefix)` — interleaves the sorted list so adjacent positions come from different tag-partitions (e.g. `"region:"`).
-- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty. With a method axis in `evalScope`, the pool holds only the upstreams that serve the method, so `whenEmpty` fires when every one of them is excluded. Under any scope, when `capableFallback` is enabled (default `true`) and the routed order holds no upstream that serves a non-stateful method, selection rescues capable non-cordoned upstreams from the slot's policy-ranked reserve (excluding explicit static filters such as `excludeTag`/`byTag`/`excludeId`/`byId`/`excludeVendor`/`byVendor`/`byType`/`where`/`whereNot`, and admitting lag-excluded entries only for `finalized` reads; see [Failover](/config/projects/networks#failover)).
+- **Reordering / demotion**: `demoteIf(predicate)` — stable partition that moves matching upstreams to the end of the array while preserving relative order inside both groups.
+- **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty.
 - **Conditional/finality branching**: `when(mask, fn)`, `byFinality(handlers)`, `if(cond, fn)`, `unless(cond, fn)`, `fallbackTo(fn)`, `ensureMin(n, fn)`.
 
 **`hasMatchingTag` semantics** (used by `byTag`, `excludeTag`, `preferTag`, `includeIf` string targets — [`internal/policy/stdlib/stdlib.js:L267-293`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/stdlib.js#L267-L293)):
@@ -383,7 +399,6 @@ Defaults: <SourceLink file="common/defaults.go" lines="2512-2609" />
 | `evalInterval` | `Duration` | `15s` ([`common/defaults.go:L2532`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2532)) | `0` disables the ticker (frozen cache); tests only. Should be ≥ 3× `scoreMetricsWindowSize / 10` for stable quantile reads. An upstream that registers after its network started is evaluated at once, not at the next tick. |
 | `evalTimeout` | `Duration` | `100ms` ([`common/defaults.go:L3125-3126`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L3125-3126)) | Exceeded → warning logged and `timeout` counted; the eval cannot be interrupted, so its result is still applied. Must be `< evalInterval`. |
 | `evalScope` | `EvalScope` enum | `"network"` ([`common/defaults.go:L2556-2583`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2556-2583)) | `"network"` \| `"network-method"` \| `"network-finality"` \| `"network-method-finality"`. Narrower scopes multiply goroutines and JS evals. `scoreMultipliers.method`-specific entries **never match** in `"network"` scope because `ctx.method == "*"`. |
-| `capableFallback` | `*bool` | `true` when omitted (`nil`) ([`common/config.go:L3648,L3680-3685`](https://github.com/erpc/erpc/blob/main/common/config.go#L3680-L3685)) | Rescues non-stateful requests from the slot's policy-ranked reserve when filtering the routed order leaves no upstream that serves the requested method (`ignoreMethods`/`allowMethods`). Set `false` to opt out (returns `"method ignored"` instead). Never bypasses cordons or explicit static filters (`excludeId`, `byId`, `excludeTag`, `byTag`, `excludeVendor`, `byVendor`, `byType`, `where`, `whereNot`), and admits lag-excluded entries only for `finalized` reads. Merges per-field from `networkDefaults.selectionPolicy` without clobbering adjacent fields ([`common/defaults.go:L2657-2695`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2657-L2695)). |
 | `evalPerMethod` | `*bool` | `nil` — **deprecated** | Pointer-bool alias for the method axis. `SetDefaults` nils it unconditionally and derives `evalScope` instead. Excluded from TS surface (`tstype:"-"`). |
 | `evalPerFinality` | `*bool` | `nil` — **deprecated** | Same mechanics as `evalPerMethod` for the finality axis. Niled by `SetDefaults`. |
 | `evalFunc` | `string` (JS source) | `DefaultSelectionPolicySource` placeholder → upgraded to `default_policy.js` at engine register | Full JS function `(upstreams, ctx) => Upstream[]`. In TS configs, a real arrow function is stringified via `Function.prototype.toString()` at load time. |
@@ -744,7 +759,7 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 
 2. **`blockHeadLagSeconds` / `finalizationLagSeconds` are `0` until block-time EMA warms.** The EMA requires ≥3 `(blockNumber, blockTimestamp)` pairs with differing timestamps. Predicates like `blockSecondsLagAbove(30)` silently no-op until then. Use `blockNumberLagAbove(16)` as the primary guard. [`internal/policy/eval.go:L89-96`](https://github.com/erpc/erpc/blob/main/internal/policy/eval.go#L89-L96)
 
-3. **`whenEmpty(() => upstreams)` prevents fail-closed.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the full unfiltered set. The network sends traffic to degraded upstreams rather than returning `ErrUpstreamsExhausted`. [`internal/policy/default_policy.js:L42`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js#L42)
+3. **`whenEmpty(() => uncordoned)` prevents fail-closed without reviving cordoned upstreams.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the uncordoned set. The network sends traffic to degraded uncordoned upstreams rather than returning `ErrUpstreamsExhausted`, while keeping cordoned upstreams out. [`internal/policy/default_policy.js`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js)
 
 4. **No time-based re-admission.** An excluded upstream stays excluded until its tracker metrics actually improve. `probeExcluded` accelerates re-admission by feeding fresh samples; arbitrary time passage does not. [`erpc/networks_selection_policy_test.go:TestNetworkPolicy_NoTimeBasedReadmit_OnlyMetricsHeal`](https://github.com/erpc/erpc/blob/main/erpc/networks_selection_policy_test.go)
 
@@ -774,8 +789,6 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 
 17. **A lag-excluded frozen upstream still serves finalized block numbers.** `erpc_selection_position` stays `-1` for it (the tip ranking excludes it), while `erpc_selection_held_position` shows its place in the held ranking. It serves only requests whose highest block is at or below both the network's finalized block and its own; `latest`, tags, hashes, blocks above its own finalized block and consensus requests never reach it. A node whose polls stop answering stops joining requests once two fetch cadences pass, with no tick needed: the frozen check runs per request. [`erpc/networks_selection_policy_realpoll_test.go:TestNetworkPolicy_RealPoll_FrozenUpstreamServesFinalizedBlocks`](https://github.com/erpc/erpc/blob/main/erpc/networks_selection_policy_realpoll_test.go)
 
-18. **`capableFallback` never bypasses explicit static filters or cordons.** Selection-time reserve rescue (default `true`, disable with `selectionPolicy.capableFallback: false`) only rescues upstreams dropped by dynamic health rules (`excludeIf`, `removeBy*`, `keepHealthy`, `blockMethods`) or soft tier preferences (`preferTag`, `preferVendor`). Upstreams removed by `removeCordoned`, `excludeId`, `byId`, `excludeTag`, `byTag`, `excludeVendor`, `byVendor`, `byType`, `where`, or `whereNot` stay out of the reserve — even when an earlier `excludeIf` also tripped on the same upstream. [`internal/policy/slot.go:materializeReserve`](https://github.com/erpc/erpc/blob/main/internal/policy/slot.go), [`internal/policy/stdlib/reserve_test.go:TestReserveInLane_SkipsStaticFiltersRescuesDynamicAndPrefer`](https://github.com/erpc/erpc/blob/main/internal/policy/stdlib/reserve_test.go)
-
 ### Observability
 
 | Metric | Type | Labels | When it fires |
@@ -795,7 +808,6 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 | `erpc_selection_readmit_age_seconds` | Histogram | `project, network, method` | Distribution of exclusion age at readmit. |
 | `erpc_selection_primary_switch_total` | Counter | `project, network, method, from, to` | Primary upstream ID changes. |
 | `erpc_selection_sticky_hold_total` | Counter | `project, network, method, upstream` | Ticks where `stickyPrimary` held the primary against a challenger. |
-| `erpc_selection_capable_fallback_total` | Counter | `project, network, category` | Non-stateful request rescued from the slot's policy-ranked reserve when no routed upstream serves the method (`capableFallback` enabled). |
 | `erpc_selection_probe_requests_total` | Counter | `network, upstream, method` | Shadow-probe request fired to excluded upstream. |
 | `erpc_selection_probe_errors_total` | Counter | `network, upstream, method, reason` | Probe errored; `reason` ∈ `{timeout, throttled, auth, skipped, error}`. |
 | `erpc_selection_probe_skipped_total` | Counter | `network, reason` | Probe skipped; `reason` ∈ `{write_method, opt_out, sampled_out, max_concurrent, no_method}`. |

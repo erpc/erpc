@@ -182,48 +182,17 @@
   // excluded only by untracked means (raw filters, take, …) carry no
   // verdicts and default to probing — preserving prior behavior.
   // `routing.probe: 'off'` remains the per-upstream hard veto on top.
-  const LAG_SLUGS = new Set([
-    'block_head_lag_above',
-    'block_head_lag_seconds_above',
-    'finalization_lag_above',
-    'finalization_lag_seconds_above',
-  ]);
-  function _predicateHasLagLeaf(pred, u) {
-    if (!pred) return false;
-    let leaves;
-    if (typeof pred.policyLeaves === 'function') leaves = pred.policyLeaves(u);
-    else if (pred.policySlug) leaves = [pred.policySlug];
-    if (!leaves) return false;
-    for (let i = 0; i < leaves.length; i++) {
-      if (LAG_SLUGS.has(leaves[i])) return true;
-    }
-    return false;
-  }
-  function _recordProbeVerdict(id, eligible, lag, isStatic) {
+  function _recordProbeVerdict(id, eligible) {
     const v = globalThis.__policyProbeVerdicts;
     if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
+    const cur = v[id] || (v[id] = { e: false, b: false });
     if (eligible) cur.e = true; else cur.b = true;
-    if (lag) cur.l = true;
-    if (isStatic) cur.s = true;
-  }
-  function _recordLagVerdict(id) {
-    const v = globalThis.__policyProbeVerdicts;
-    if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
-    cur.l = true;
-  }
-  function _recordStaticVerdict(id) {
-    const v = globalThis.__policyProbeVerdicts;
-    if (!v) return;
-    const cur = v[id] || (v[id] = { e: false, b: false, l: false, s: false });
-    cur.s = true;
   }
   // Judge upstreams NOT in the current chain (already dropped by earlier
   // steps) so later exclude steps still contribute verdicts for them. A
   // throwing judge is treated as "would not drop" — same defensive
   // posture as the rest of the eval.
-  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible, isLagFn, isStatic) {
+  function _sweepAbsentForVerdicts(chain, wouldDrop, eligible) {
     const all = globalThis.__policyAllUpstreams;
     if (!all || all.length === chain.length) return;
     const present = new Set(chain.map(u => u.id));
@@ -231,24 +200,7 @@
       if (present.has(u.id)) continue;
       let drop = false;
       try { drop = !!wouldDrop(u); } catch (_e) { drop = false; }
-      if (drop) {
-        let lag = false;
-        if (isLagFn) {
-          try { lag = !!isLagFn(u); } catch (_e) { lag = false; }
-        }
-        _recordProbeVerdict(u.id, eligible, lag, isStatic);
-      }
-    }
-  }
-  function _sweepAbsentForStatic(chain, wouldDrop) {
-    const all = globalThis.__policyAllUpstreams;
-    if (!all || all.length === chain.length) return;
-    const present = new Set(chain.map(u => u.id));
-    for (const u of all) {
-      if (present.has(u.id)) continue;
-      let drop = false;
-      try { drop = !!wouldDrop(u); } catch (_e) { drop = false; }
-      if (drop) _recordStaticVerdict(u.id);
+      if (drop) _recordProbeVerdict(u.id, eligible);
     }
   }
 
@@ -383,17 +335,7 @@
   }
 
   define('byId', function (id) { return this.filter(u => matchAny(id, u.id)); });
-  define('excludeId', function (id) {
-    const wouldDrop = (u) => matchAny(id, u.id);
-    _sweepAbsentForStatic(this, wouldDrop);
-    return this.filter(u => {
-      if (wouldDrop(u)) {
-        _recordStaticVerdict(u.id);
-        return false;
-      }
-      return true;
-    });
-  });
+  define('excludeId', function (id) { return this.filter(u => !matchAny(id, u.id)); });
   define('byTag', function (pat) { return this.filter(u => hasMatchingTag(u, pat)); });
   // excludeTag(pat, opts?) — static exclusion by tag. Static exclusions
   // default to probe-BLOCKING: the upstream is out by decision, not by
@@ -403,27 +345,17 @@
   define('excludeTag', function (pat, opts) {
     const probe = !!(opts && opts.probe === true);
     const wouldDrop = (u) => hasMatchingTag(u, pat);
-    _sweepAbsentForVerdicts(this, wouldDrop, probe, null, true);
+    _sweepAbsentForVerdicts(this, wouldDrop, probe);
     return this.filter(u => {
       if (wouldDrop(u)) {
-        _recordProbeVerdict(u.id, probe, false, true);
+        _recordProbeVerdict(u.id, probe);
         return false;
       }
       return true;
     });
   });
   define('byVendor', function (v) { return this.filter(u => matchAny(v, u.vendor)); });
-  define('excludeVendor', function (v) {
-    const wouldDrop = (u) => matchAny(v, u.vendor);
-    _sweepAbsentForStatic(this, wouldDrop);
-    return this.filter(u => {
-      if (wouldDrop(u)) {
-        _recordStaticVerdict(u.id);
-        return false;
-      }
-      return true;
-    });
-  });
+  define('excludeVendor', function (v) { return this.filter(u => !matchAny(v, u.vendor)); });
   define('byType', function (t) { return this.filter(u => matchAny(t, u.type)); });
 
   define('where', function (f) {
@@ -436,19 +368,11 @@
     });
   });
   define('whereNot', function (f) {
-    const wouldDrop = (u) => {
-      if (f.id != null && matchAny(f.id, u.id)) return true;
-      if (f.tag != null && hasMatchingTag(u, f.tag)) return true;
-      if (f.vendor != null && matchAny(f.vendor, u.vendor)) return true;
-      if (f.type != null && matchAny(f.type, u.type)) return true;
-      return false;
-    };
-    _sweepAbsentForStatic(this, wouldDrop);
     return this.filter(u => {
-      if (wouldDrop(u)) {
-        _recordStaticVerdict(u.id);
-        return false;
-      }
+      if (f.id != null && matchAny(f.id, u.id)) return false;
+      if (f.tag != null && hasMatchingTag(u, f.tag)) return false;
+      if (f.vendor != null && matchAny(f.vendor, u.vendor)) return false;
+      if (f.type != null && matchAny(f.type, u.type)) return false;
       return true;
     });
   });
@@ -467,21 +391,7 @@
   define('removeByLag', function (opts) {
     const bh = (opts && opts.blockHead != null) ? opts.blockHead : Infinity;
     const fz = (opts && opts.finalization != null) ? opts.finalization : Infinity;
-    const wouldDrop = (u) => !(u.metrics.blockHeadLag < bh && u.metrics.finalizationLag < fz);
-    const all = globalThis.__policyAllUpstreams;
-    if (all && all.length > this.length) {
-      const present = new Set(this.map(u => u.id));
-      for (const u of all) {
-        if (!present.has(u.id) && wouldDrop(u)) _recordLagVerdict(u.id);
-      }
-    }
-    return this.filter(u => {
-      if (wouldDrop(u)) {
-        _recordLagVerdict(u.id);
-        return false;
-      }
-      return true;
-    });
+    return this.filter(u => u.metrics.blockHeadLag < bh && u.metrics.finalizationLag < fz);
   });
   define('removeByMinRequests', function (min) {
     return this.filter(u => u.metrics.requestsTotal >= min);
@@ -580,8 +490,7 @@
       if (typeof reasonOverrideOrOpts.reason === 'string') reasonOverride = reasonOverrideOrOpts.reason;
       if (reasonOverrideOrOpts.probe === false) probe = false;
     }
-    const isLag = (u) => _predicateHasLagLeaf(predicate, u);
-    _sweepAbsentForVerdicts(this, predicate, probe, isLag);
+    _sweepAbsentForVerdicts(this, predicate, probe);
     // Per-upstream leaf-slug attribution for metrics. The Go-side metric
     // emitter reads `__policyLeafReasons[id]` after the eval and emits
     // one `selection_exclusion_total{reason=<slug>}` increment per leaf.
@@ -590,7 +499,7 @@
     const leafLog = globalThis.__policyLeafReasons;
     return this.filter(u => {
       if (predicate(u)) {
-        _recordProbeVerdict(u.id, probe, isLag(u));
+        _recordProbeVerdict(u.id, probe);
         if (leafLog) {
           let leaves;
           if (typeof reasonOverride === 'string') {
@@ -720,40 +629,6 @@
       }
     }
     return this.slice();
-  });
-
-  // ─── 4.3d demoteIf — predicate-driven tail demotion ───────────────────
-  //
-  // Soft counterpart to `excludeIf`: moves upstreams matching `predicate`
-  // stably to the tail of the chain instead of removing them. Non-matching
-  // upstreams keep their relative order at the front; matching upstreams
-  // keep their relative order at the tail.
-  //
-  // Demoted upstreams remain in the routed order (so failover/hedge can
-  // still reach them if the front fails) and are not recorded as excluded
-  // or shadow-probed. When both non-demoted and demoted upstreams are
-  // present, demoted entries are tagged non-enumerably so a subsequent
-  // `stickyPrimary` never pulls a demoted incumbent back ahead of an
-  // undemoted primary. When every upstream matches `predicate`, order is
-  // unchanged and `stickyPrimary` runs normally across the full set.
-  define('demoteIf', function (predicate) {
-    if (typeof predicate !== 'function') {
-      return this.slice();
-    }
-    const kept = [];
-    const demoted = [];
-    for (const u of this) {
-      if (predicate(u)) demoted.push(u);
-      else kept.push(u);
-    }
-    if (kept.length > 0 && demoted.length > 0) {
-      for (const u of demoted) {
-        if (u && typeof u === 'object') {
-          _set(u, '__policyDemoted', { value: true, enumerable: false, writable: true, configurable: true });
-        }
-      }
-    }
-    return kept.concat(demoted);
   });
 
   // ─── 4.4 Generic functional (extends what JS already gives us) ──────────
@@ -948,6 +823,21 @@
   define('sortByHeadLag', function () { return this.sortBy(u => u.metrics.blockHeadLag); });
   define('sortByFinalizationLag', function () { return this.sortBy(u => u.metrics.finalizationLag); });
 
+  // demoteIf(predicate) — stable partition that moves upstreams matching
+  // predicate to the end of the array while preserving relative order inside
+  // both groups. Keeps degraded-but-usable peers (e.g. throttled synced
+  // upstreams) out of primary traffic while leaving them available to
+  // per-request retry/failover if every non-demoted peer fails.
+  define('demoteIf', function (predicate) {
+    if (typeof predicate !== 'function') return this.slice();
+    const keep = [], demoted = [];
+    for (let i = 0; i < this.length; i++) {
+      const u = this[i];
+      (predicate(u, this) ? demoted : keep).push(u);
+    }
+    return keep.concat(demoted);
+  });
+
   // ─── 4.6 Randomization & rotation ───────────────────────────────────────
 
   function rngFromSeed(seed) {
@@ -1074,13 +964,6 @@
       return this.slice();
     }
     const prevU = this[prevIdx];
-    // Never pull a demoteIf-demoted incumbent back ahead of an undemoted
-    // head upstream: yield immediately and publish the new primary so
-    // remaining healthy peers keep stickiness instead of flapping.
-    if (prevU.__policyDemoted && !cur.__policyDemoted) {
-      publish(cur.id, true);
-      return this.slice();
-    }
 
     function keepPrev() {
       const out = this.slice();

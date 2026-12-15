@@ -2380,11 +2380,9 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 				}
 			}
 		}
-		if defaults.SelectionPolicy != nil {
-			if n.SelectionPolicy == nil {
-				n.SelectionPolicy = &SelectionPolicyConfig{}
-			}
-			mergeSelectionPolicyDefaults(n.SelectionPolicy, defaults.SelectionPolicy)
+		if n.SelectionPolicy == nil && defaults.SelectionPolicy != nil {
+			n.SelectionPolicy = &SelectionPolicyConfig{}
+			*n.SelectionPolicy = *defaults.SelectionPolicy
 		}
 		if n.DirectiveDefaults == nil && defaults.DirectiveDefaults != nil {
 			n.DirectiveDefaults = &DirectiveDefaultsConfig{}
@@ -2648,51 +2646,6 @@ const DefaultServedTipQuorum = 2
 // ErrUpstreamBlockUnavailable): one original attempt + one retry after ~one block.
 // Separate from MaxAttempts, which governs genuine-error failover.
 const DefaultEmptyResultMaxAttempts = 2
-
-// mergeSelectionPolicyDefaults fills unset fields of dst from defaults without
-// clobbering fields explicitly set on dst or aliasing pointer fields across
-// networks. That lets operators toggle a single knob (such as capableFallback
-// or evalInterval) on networkDefaults or on one network without losing
-// adjacent selectionPolicy settings.
-func mergeSelectionPolicyDefaults(dst, defaults *SelectionPolicyConfig) {
-	if dst == nil || defaults == nil {
-		return
-	}
-	if dst.EvalInterval == 0 && defaults.EvalInterval != 0 {
-		dst.EvalInterval = defaults.EvalInterval
-	}
-	if dst.EvalTimeout == 0 && defaults.EvalTimeout != 0 {
-		dst.EvalTimeout = defaults.EvalTimeout
-	}
-	if dst.EvalScope == "" && dst.EvalPerMethod == nil && dst.EvalPerFinality == nil {
-		if defaults.EvalScope != "" {
-			dst.EvalScope = defaults.EvalScope
-		} else {
-			if defaults.EvalPerMethod != nil {
-				v := *defaults.EvalPerMethod
-				dst.EvalPerMethod = &v
-			}
-			if defaults.EvalPerFinality != nil {
-				v := *defaults.EvalPerFinality
-				dst.EvalPerFinality = &v
-			}
-		}
-	}
-	if dst.EvalPerBoundary == nil && defaults.EvalPerBoundary != nil {
-		v := *defaults.EvalPerBoundary
-		dst.EvalPerBoundary = &v
-	}
-	if dst.CapableFallback == nil && defaults.CapableFallback != nil {
-		v := *defaults.CapableFallback
-		dst.CapableFallback = &v
-	}
-	if dst.EvalFunc == "" && defaults.EvalFunc != "" {
-		dst.EvalFunc = defaults.EvalFunc
-	}
-	if !dst.DisableTickerForTest && defaults.DisableTickerForTest {
-		dst.DisableTickerForTest = true
-	}
-}
 
 // mergeSvmNetworkDefaults copies project-level SVM defaults into a network config.
 // Cluster is never copied — it is network identity (like chainId for EVM), so one

@@ -837,15 +837,18 @@ type FailoverConfig struct {
 	// OnDefaultsExhausted tries upstreams not tagged `tier:fallback` first and
 	// advances to the fallback tier within the same request only once every
 	// other upstream failed with an error retryable toward the network.
+	// Defaults to true when omitted (no-op if no upstream is tagged
+	// `tier:fallback`); set to false to disable per-request fallback escape.
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
 }
 
-// Enabled reports whether any failover behaviour is configured.
+// Enabled reports whether per-request fallback-tier escape is active.
+// Defaults to true when unset; explicit false disables it.
 func (f *FailoverConfig) Enabled() bool {
-	if f == nil {
-		return false
+	if f == nil || f.OnDefaultsExhausted == nil {
+		return true
 	}
-	return f.OnDefaultsExhausted != nil && *f.OnDefaultsExhausted
+	return *f.OnDefaultsExhausted
 }
 
 // UnmarshalYAML provides backward compatibility for old single failsafe object format
@@ -3637,15 +3640,7 @@ type SelectionPolicyConfig struct {
 	// absent from the pool (a capability fact), distinct from the policy's
 	// soft health-based deprioritization. Default off. Pointer-typed so a
 	// future SetDefaults can distinguish "absent" from "explicitly false".
-	EvalPerBoundary *bool `yaml:"evalPerBoundary,omitempty" json:"evalPerBoundary,omitempty" tstype:"boolean"`
-	// CapableFallback rescues non-stateful requests from the slot's
-	// policy-ranked reserve when filtering the policy's routed order leaves
-	// no upstream that serves the requested method (ignoreMethods/allowMethods).
-	// Cordoned upstreams and explicit static filters (excludeId/byId/excludeTag/
-	// byTag/excludeVendor/byVendor/byType/where/whereNot) are never bypassed,
-	// and lag-excluded reserve entries are admitted only for finalized reads.
-	// Defaults to true when omitted; set false to opt out.
-	CapableFallback *bool    `yaml:"capableFallback,omitempty" json:"capableFallback,omitempty" tstype:"boolean"`
+	EvalPerBoundary *bool    `yaml:"evalPerBoundary,omitempty" json:"evalPerBoundary,omitempty" tstype:"boolean"`
 	EvalTimeout     Duration `yaml:"evalTimeout,omitempty" json:"evalTimeout" tstype:"Duration"`
 	// EvalFunc is the per-tick evaluation function. In YAML it's a JS
 	// source string; in TS configs it's a real arrow function compiled
@@ -3671,17 +3666,6 @@ type SelectionPolicyConfig struct {
 	// the legacy eval function into a modern `Eval` and emits warnings.
 	// Never serialized.
 	LegacySelectionPolicy *LegacySelectionPolicyFields `yaml:"-" json:"-"`
-}
-
-// CapableFallbackEnabled reports whether selection-time reserve rescue is
-// enabled when filtering the policy's routed order leaves no upstream that
-// serves the requested method. Defaults to true when omitted (nil receiver
-// or nil field).
-func (c *SelectionPolicyConfig) CapableFallbackEnabled() bool {
-	if c == nil || c.CapableFallback == nil {
-		return true
-	}
-	return *c.CapableFallback
 }
 
 // LegacySelectionPolicyFields mirrors the deprecated keys that used to
