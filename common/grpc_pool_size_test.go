@@ -29,6 +29,30 @@ func TestGrpcConnectorConfig_Validate_PoolSize(t *testing.T) {
 	})
 }
 
+func TestGrpcConnectorConfig_Validate_GetHeaders(t *testing.T) {
+	t.Run("valid lowercase metadata passes", func(t *testing.T) {
+		require.NoError(t, (&GrpcConnectorConfig{
+			GetHeaders: map[string]string{"x-read-tier": "memory-only", "x_tag.1": "hot"},
+		}).Validate())
+	})
+	t.Run("empty key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"": "v"}}).Validate()
+		require.ErrorContains(t, err, "empty header key")
+	})
+	t.Run("uppercase key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"X-Read-Tier": "memory-only"}}).Validate()
+		require.ErrorContains(t, err, "lowercase ASCII")
+	})
+	t.Run("pseudo-header key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{":authority": "bad"}}).Validate()
+		require.ErrorContains(t, err, "must not start with ':'")
+	})
+	t.Run("non-printable value is rejected for non-bin key", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"x-read-tier": "hot\nonly"}}).Validate()
+		require.ErrorContains(t, err, "printable ASCII")
+	})
+}
+
 func TestGrpcUpstreamConfig_Validate_PoolSize(t *testing.T) {
 	t.Run("zero (unset) is valid", func(t *testing.T) {
 		require.NoError(t, (&GrpcUpstreamConfig{PoolSize: 0}).Validate(""))

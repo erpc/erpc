@@ -431,8 +431,8 @@ func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *
 		return req
 	}
 
-	// Wrap in FailsafeConnector with a tight 2/2 circuit breaker to prove
-	// OUT_OF_RANGE / MissingData responses count as clean cache misses.
+	// Wrap in FailsafeConnector to verify OUT_OF_RANGE / MissingData responses
+	// surface as ErrRecordNotFound misses through the cache executor path.
 	lg := zerolog.Nop()
 	fc, err := NewFailsafeConnector(context.Background(), &lg, gc, []*common.FailsafeConfig{{
 		MatchMethod: "*",
@@ -445,7 +445,7 @@ func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *
 	}}, nil)
 	require.NoError(t, err)
 
-	// Repeated misses must all return ErrRecordNotFound and keep the breaker closed.
+	// Repeated misses must all return ErrRecordNotFound.
 	for range 5 {
 		_, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", makeReq("0x10"))
 		require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "expected miss, got %v", err)
@@ -455,7 +455,7 @@ func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *
 	assert.Equal(t, []string{"cache-client"}, md.Get("x-caller"))
 	assert.Equal(t, []string{"user-42"}, md.Get("x-erpc-user-id"))
 
-	// Present block hits immediately with the breaker still closed.
+	// Present block hits immediately after repeated misses.
 	got, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
 	require.NoError(t, err)
 	assert.Contains(t, string(got), `"number":"0x14"`)

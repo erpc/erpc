@@ -422,8 +422,9 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 			span.SetAttributes(attribute.String("grpc.send_result", "nil_response"))
 		}
 		// The reader refuses what it does not support or does not hold
-		// (UNIMPLEMENTED, NOT_FOUND, OUT_OF_RANGE): that is a clean cache
-		// miss, not a connector error that should trip the circuit breaker.
+		// (UNIMPLEMENTED, NOT_FOUND, OUT_OF_RANGE): map to ErrRecordNotFound so
+		// attempt metrics record `not_found` and the breaker counts the timely
+		// miss as a success rather than ignoring an error.
 		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported, common.ErrCodeEndpointMissingData) {
 			return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
 		}

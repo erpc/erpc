@@ -647,6 +647,36 @@ func validateGrpcHealthCheckMount(scope, endpoint, healthCheckService string) er
 	return nil
 }
 
+// validateGrpcMetadataHeaders rejects keys or values that grpc-go refuses at
+// send time (empty, uppercase, pseudo-header, invalid token bytes, or
+// non-printable ASCII on non-binary values), failing at config load instead of
+// turning every cache Get() into a client-side error.
+func validateGrpcMetadataHeaders(scope string, headers map[string]string) error {
+	for k, v := range headers {
+		if k == "" {
+			return fmt.Errorf("%s contains an empty header key", scope)
+		}
+		if k[0] == ':' {
+			return fmt.Errorf("%s key %q must not start with ':'", scope, k)
+		}
+		for i := 0; i < len(k); i++ {
+			b := k[i]
+			valid := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+			if !valid {
+				return fmt.Errorf("%s key %q must contain only lowercase ASCII letters, digits, '.', '_', or '-'", scope, k)
+			}
+		}
+		if !strings.HasSuffix(k, "-bin") {
+			for i := 0; i < len(v); i++ {
+				if v[i] < 0x20 || v[i] > 0x7E {
+					return fmt.Errorf("%s value for key %q must contain only printable ASCII characters", scope, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Validate checks the gRPC cache-connector knobs. A zero PoolSize is valid and
 // means "use the built-in default".
 func (g *GrpcConnectorConfig) Validate() error {
@@ -657,6 +687,9 @@ func (g *GrpcConnectorConfig) Validate() error {
 		if err := validateGrpcHealthCheckMount("database.*.connector.grpc", server, g.HealthCheckService); err != nil {
 			return err
 		}
+	}
+	if err := validateGrpcMetadataHeaders("database.*.connector.grpc.getHeaders", g.GetHeaders); err != nil {
+		return err
 	}
 	return nil
 }
