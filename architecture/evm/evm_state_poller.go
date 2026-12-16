@@ -200,15 +200,11 @@ type EvmStatePoller struct {
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
 
 	// Finalized head mesh state (guarded by headMeshMu).
-	sharedFinAt              time.Time
-	lastLocalFinalizedPollMs atomic.Int64
-	shadowFinalizedMu        sync.Mutex
-	shadowFinalizedDone      chan struct{}
-	shadowFinalizedErr       error
-	sharedFinLeaderBy        string
-	sharedFinLeaderAt        time.Time
-	sharedFinLeaderRun       int
-	finMeshLeaseUntil        time.Time
+	sharedFinAt        time.Time
+	sharedFinLeaderBy  string
+	sharedFinLeaderAt  time.Time
+	sharedFinLeaderRun int
+	finMeshLeaseUntil  time.Time
 
 	// Optional observe-only shadow Head Mesh running side-by-side with an
 	// active primary SharedStateRegistry (guarded by headMeshMu). Never mutates
@@ -2260,9 +2256,6 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 
 	debounce := e.finalizedDebounce()
 	if e.sharedFinalized != nil {
-		if e.headMeshCfg.IsEvmFinalizedObserveOnly() {
-			return e.pollFinalizedShadow(ctx, debounce)
-		}
 		if e.tryFinalizedMeshFresh(debounce) {
 			return e.finalizedBlockShared.GetValue(), nil
 		}
@@ -2274,81 +2267,6 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 		})
 	}
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
-}
-
-// pollFinalizedShadow runs a local-only finalized freshness check in observeOnly
-// shadow mode while keeping both lease I/O and the upstream RPC off the
-// foreground caller path, preserving in-flight coalescing, UpdateMaxWait, and
-// caller-deadline refresh sizing (mirroring TryUpdateIfStale).
-func (e *EvmStatePoller) pollFinalizedShadow(ctx context.Context, debounce time.Duration) (int64, error) {
-	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
-		return e.finalizedBlockShared.GetValue(), nil
-	}
-
-	e.shadowFinalizedMu.Lock()
-	if lastMs := e.lastLocalFinalizedPollMs.Load(); lastMs > 0 && time.Since(time.UnixMilli(lastMs)) < debounce {
-		e.shadowFinalizedMu.Unlock()
-		return e.finalizedBlockShared.GetValue(), nil
-	}
-	done := e.shadowFinalizedDone
-	if done == nil {
-		fetchTimeout := 3 * time.Second
-		if e.sharedStateRegistry != nil {
-			if fb := e.sharedStateRegistry.GetFallbackTimeout(); fb > 0 {
-				fetchTimeout = fb
-			}
-		}
-		if dl, ok := ctx.Deadline(); ok {
-			if rem := time.Until(dl); rem > fetchTimeout {
-				fetchTimeout = rem
-			}
-		}
-		done = make(chan struct{})
-		e.shadowFinalizedDone = done
-		e.shadowFinalizedErr = nil
-		e.bg.Go(func() {
-			// Evaluate lease / shadow skip metrics off the foreground path so a slow
-			// broker lease never extends caller wait beyond UpdateMaxWait or steals
-			// execution budget from the upstream RPC.
-			_ = e.tryFinalizedMeshSkip(e.appCtx, debounce)
-			started := time.Now()
-			fctx, cancel := context.WithTimeout(e.appCtx, fetchTimeout)
-			val, err := e.fetchFinalized(fctx)
-			cancel()
-			e.lastLocalFinalizedPollMs.Store(time.Now().UnixMilli())
-			if err == nil && val > 0 {
-				e.finalizedBlockShared.TryUpdate(e.appCtx, val, started)
-			}
-			e.shadowFinalizedMu.Lock()
-			e.shadowFinalizedErr = err
-			e.shadowFinalizedDone = nil
-			e.shadowFinalizedMu.Unlock()
-			close(done)
-		})
-	}
-	e.shadowFinalizedMu.Unlock()
-
-	maxWait := 50 * time.Millisecond
-	if e.sharedStateRegistry != nil {
-		if w := e.sharedStateRegistry.GetUpdateMaxWait(); w > 0 {
-			maxWait = w
-		}
-	}
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-		e.shadowFinalizedMu.Lock()
-		err := e.shadowFinalizedErr
-		e.shadowFinalizedMu.Unlock()
-		return e.finalizedBlockShared.GetValue(), err
-	case <-timer.C:
-		// Foreground budget reached: return current value while background refresh finishes.
-		return e.finalizedBlockShared.GetValue(), nil
-	case <-ctx.Done():
-		return e.finalizedBlockShared.GetValue(), ctx.Err()
-	}
 }
 
 // finalizedPollerDebounce returns the upstream's configured minimum spacing
