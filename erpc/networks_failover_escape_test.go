@@ -798,8 +798,8 @@ func TestNetwork_CapableUpstreamsAndThrottleDemotion(t *testing.T) {
 
 		var primary1Calls, primary2TraceCalls, fb1TraceCalls, fb2TraceCalls atomic.Int32
 		network, upsList, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: true,
 			configure: func(cfgs []*common.UpstreamConfig) {
 				// primary-1 ignores trace_block; primary-2, fallback-1, fallback-2 serve it.
@@ -1010,8 +1010,8 @@ func TestNetwork_CapableUpstreamsAndThrottleDemotion(t *testing.T) {
 
 		var primary1Calls, primary2Calls atomic.Int32
 		network, upsList, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: false,
 			mocks: func() {
 				// First call to primary-1 succeeds; second returns 429.
@@ -1095,8 +1095,8 @@ func TestNetwork_CapableUpstreamsAndThrottleDemotion(t *testing.T) {
 
 		var fb1Calls, fb2Calls atomic.Int32
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			configure: func(cfgs []*common.UpstreamConfig) {
 				// fallback-1 (first in registry) has 50M gas cap; fallback-2 has 600M.
 				// Turn off shadow probes on fallbacks so only client escape calls are counted.
