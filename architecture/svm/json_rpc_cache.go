@@ -416,12 +416,13 @@ func (c *SvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 				connector.Id(), policy.String(), ttlLabel,
 			).Add(float64(len(valueToStore)))
 		}
-		setCtx := data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
 		// Per-connector clock: the loop is sequential, so a shared start would
 		// fold earlier policies' latency into later connectors' samples and
 		// mis-attribute "Cache Set Latency (Success)" panels.
+		// SVM doGet always reads ConnectorMainIndex, so no reverse-index companion
+		// entry is needed on Set.
 		setStart := time.Now()
-		if err := connector.Set(setCtx, groupKey, requestKey, valueToStore, storageTTL); err != nil {
+		if err := connector.Set(ctx, groupKey, requestKey, valueToStore, storageTTL); err != nil {
 			errSummary := common.ErrorSummary(err)
 			telemetry.MetricCacheSetErrorTotal.WithLabelValues(
 				c.projectId, req.NetworkLabel(), rpcReq.Method,
