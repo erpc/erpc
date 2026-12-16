@@ -1540,3 +1540,305 @@ func TestNetwork_DisabledCustomTracerFailsOverWithoutAutoIgnore(t *testing.T) {
 		assert.Less(t, elapsed, 300*time.Millisecond, "must exit immediately without waiting for 500ms hedge timer")
 	})
 }
+
+func TestNetwork_LogsProbe_DeprioritizeTags(t *testing.T) {
+	newDeprioNetwork := func(t *testing.T, ctx context.Context, deprioParam string, heads map[string]string) (*Network, map[string]common.Upstream) {
+		t.Helper()
+		headOf := func(id string) string {
+			if h, ok := heads[id]; ok && h != "" {
+				return h
+			}
+			return "0x400"
+		}
+		mkSrv := func(id string) string {
+			h := headOf(id)
+			srv, _ := startFakeEvmServerWithHeads(t, h, h, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+				return "0x1", nil
+			})
+			return srv.URL
+		}
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-primary", Type: common.UpstreamTypeEvm, Endpoint: mkSrv("a-primary"),
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-expensive", Type: common.UpstreamTypeEvm, Endpoint: mkSrv("b-expensive"),
+				Tags: []string{"tier:expensive"},
+				Evm:  &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "c-cheap-1", Type: common.UpstreamTypeEvm, Endpoint: mkSrv("c-cheap-1"),
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "d-cheap-2", Type: common.UpstreamTypeEvm, Endpoint: mkSrv("d-cheap-2"),
+				Tags: []string{"tier:free"},
+				Evm:  &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+		network.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.GetLogsEmptyGate: {
+						Enabled: util.BoolPtr(true),
+						Params:  map[string]string{"deprioritizeTags": deprioParam},
+					},
+				},
+			},
+		}
+		sampleBlockTime(t, network)
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
+		byID := make(map[string]common.Upstream, len(ups))
+		for _, u := range ups {
+			byID[u.Id()] = u
+		}
+		require.Len(t, byID, 4)
+		return network, byID
+	}
+
+	t.Run("deprioritizeUpstreamsByTags performs stable partition, wildcard matching, multi-tag relative order, and true no-alloc fast path", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, byID := newDeprioNetwork(t, ctx, "tier:expensive", nil)
+
+		orig := []common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]}
+		got := deprioritizeUpstreamsByTags(orig, []string{"tier:expensive"})
+		assert.Equal(t, []string{"a-primary", "c-cheap-1", "d-cheap-2", "b-expensive"}, []string{got[0].Id(), got[1].Id(), got[2].Id(), got[3].Id()})
+		// Original slice must not be mutated.
+		assert.Equal(t, "b-expensive", orig[1].Id())
+
+		// Wildcard pattern tested against UNORDERED orig proves wildcard matching actually reorders.
+		// Both b-expensive (tier:expensive) and d-cheap-2 (tier:free) match "tier:*", preserving relative order.
+		gotWild := deprioritizeUpstreamsByTags(orig, []string{"tier:*"})
+		assert.Equal(t, []string{"a-primary", "c-cheap-1", "b-expensive", "d-cheap-2"}, []string{gotWild[0].Id(), gotWild[1].Id(), gotWild[2].Id(), gotWild[3].Id()})
+
+		// Multi-tag unordered set preserves original selector order among deferred peers (b-expensive ahead of d-cheap-2).
+		gotMulti := deprioritizeUpstreamsByTags(orig, []string{"tier:free", "tier:expensive"})
+		assert.Equal(t, []string{"a-primary", "c-cheap-1", "b-expensive", "d-cheap-2"}, []string{gotMulti[0].Id(), gotMulti[1].Id(), gotMulti[2].Id(), gotMulti[3].Id()})
+
+		// Already-ordered slice returns the exact same backing array (true pointer identity via assert.Same).
+		gotNoAlloc := deprioritizeUpstreamsByTags(got, []string{"tier:expensive"})
+		assert.Same(t, &got[0], &gotNoAlloc[0], "already-ordered slice must return input slice without allocating")
+	})
+
+	t.Run("probes cheaper holder first and never calls tier:expensive when cheap peer agrees", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x400",
+			"d-cheap-2":   "0x400",
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		// Selection order places b-expensive ahead of c-cheap-1 and d-cheap-2 (e.g. prepaid fill).
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		probed := make(chan string, 8)
+		resp, err := network.logsProbe(ctx, req, byID["a-primary"], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			probed <- v.Id()
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.Equal(t, []string{"c-cheap-1"}, ids, "logsProbe must corroborate on cheaper peer first and make 0 calls to b-expensive")
+		assert.Equal(t, "c-cheap-1", resp.UpstreamId())
+	})
+
+	t.Run("cheap peer returning logs settles maybe_found without touching tier:expensive", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x400",
+			"d-cheap-2":   "0x400",
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		probed := make(chan string, 8)
+		resp, err := network.logsProbe(ctx, req, byID["a-primary"], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			probed <- v.Id()
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"blockNumber":"0x400"}]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.Equal(t, []string{"c-cheap-1"}, ids)
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx))
+	})
+
+	t.Run("falls back immediately to tier:expensive when cheaper peers do not hold block", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x3e8", // 1000: lags behind 1024
+			"d-cheap-2":   "0x3e8", // 1000: lags behind 1024
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		probed := make(chan string, 8)
+		start := time.Now()
+		resp, err := network.logsProbe(ctx, req, byID["a-primary"], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			probed <- v.Id()
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.Equal(t, []string{"b-expensive"}, ids, "must fall through immediately to tier:expensive when cheap peers lag")
+		assert.Less(t, elapsed, 200*time.Millisecond, "fallback to expensive holder must not wait on lagging cheap peers")
+	})
+
+	t.Run("falls back to tier:expensive when cheaper peers error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x400",
+			"d-cheap-2":   "0x400",
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		probed := make(chan string, 8)
+		resp, err := network.logsProbe(ctx, req, byID["a-primary"], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			probed <- v.Id()
+			if v.Id() != "b-expensive" {
+				return nil, errors.New("cheap peer transient error")
+			}
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.Equal(t, []string{"c-cheap-1", "d-cheap-2", "b-expensive"}, ids, "must exhaust cheap holders first then fall back to b-expensive")
+		assert.Equal(t, "b-expensive", resp.UpstreamId())
+	})
+
+	t.Run("falls through to tier:expensive via logsHedgeDelay when cheap peer stalls", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x400",
+			"d-cheap-2":   "0x3e8", // lags behind 1024 so only c-cheap-1 and b-expensive hold 1024
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		probed := make(chan string, 8)
+		cheapDone := make(chan struct{})
+		resp, err := network.logsProbe(ctx, req, byID["a-primary"], 1024, func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			if v.Id() == "c-cheap-1" {
+				defer close(cheapDone)
+				probed <- v.Id()
+				// Stall until canceled so logsHedgeDelay fires and falls through to b-expensive.
+				<-c.Done()
+				return nil, c.Err()
+			}
+			probed <- v.Id()
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		defer resp.Release()
+		select {
+		case <-cheapDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for canceled cheap probe goroutine to exit")
+		}
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.Equal(t, []string{"c-cheap-1", "b-expensive"}, ids, "stalling cheap peer must hedge into b-expensive after logsHedgeDelay")
+		assert.Equal(t, "b-expensive", resp.UpstreamId())
+	})
+
+	t.Run("filtered hedge skipTags still excludes tagged peers and preserves maybe_filtered_skip", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network, byID := newDeprioNetwork(t, ctx, "tier:expensive", map[string]string{
+			"a-primary":   "0x400",
+			"b-expensive": "0x400",
+			"c-cheap-1":   "0x3e8", // 1000: lags behind 1024
+			"d-cheap-2":   "0x3e8", // 1000: lags behind 1024
+		})
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x400","toBlock":"0x400"}]}`))
+		req.SetNetwork(network)
+		req.SetUpstreams([]common.Upstream{byID["a-primary"], byID["b-expensive"], byID["c-cheap-1"], byID["d-cheap-2"]})
+
+		hedgeCtx := common.WithHedgeSkipTags(ctx, []string{"tier:expensive"})
+		probed := make(chan string, 8)
+		resp, err := network.logsProbe(hedgeCtx, req, byID["a-primary"], 1024, func(_ context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
+			probed <- v.Id()
+			jrr := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[]`), nil)
+			return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetUpstream(v), nil
+		})
+		require.Error(t, err, "filtered hedge leg with excluded tier:expensive peer must return maybe_filtered_skip instead of winning with empty []")
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeNoUpstreamsLeftToSelect), "expected ErrCodeNoUpstreamsLeftToSelect, got: %v", err)
+		assert.Contains(t, err.Error(), "filtered hedge leg could not corroborate empty eth_getLogs")
+		assert.Nil(t, resp)
+		assert.Nil(t, req.LastValidResponse(), "rejected empty re-ask must not linger in LastValidResponse")
+		close(probed)
+
+		var ids []string
+		for id := range probed {
+			ids = append(ids, id)
+		}
+		assert.NotContains(t, ids, "b-expensive", "filtered hedge leg must never probe excluded tier:expensive peer")
+	})
+}
