@@ -1077,3 +1077,466 @@ func TestNetwork_HedgeSkipTags_IntegrityAndRefusalSafety(t *testing.T) {
 		assert.GreaterOrEqual(t, fb1Calls.Load(), int64(1))
 	})
 }
+
+func TestNetwork_LogsGateSuppressesOuterHedge(t *testing.T) {
+	t.Run("suppresses outer hedge while logsProbe corroborates empty eth_getLogs", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls, u3Calls atomic.Int64
+		// u1 answers [] quickly and triggers logsGate/logsProbe.
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		// u2 corroborates [] after 150ms (> 50ms outer hedge delay, < logsProbe internal delay).
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u2Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Delay(150 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		// u3 must never be called because outer hedge is suppressed during logsProbe.
+		gockWhole("http://u3.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u3.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u3Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+
+		tip, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+			{id: "u1", chainID: 123, latestBlock: 100},
+			{id: "u2", chainID: 123, latestBlock: 100},
+			{id: "u3", chainID: 123, latestBlock: 100},
+		}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nc *common.NetworkConfig) {
+			nc.Failsafe = []*common.FailsafeConfig{{
+				MatchMethod: "eth_getLogs",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(50 * time.Millisecond),
+				},
+			}}
+		})
+		sampleBlockTime(t, tip)
+
+		hdr101 := fakeHeader(101, tipHash("b", 101), tipHash("a", 100), 1_700_000_101)
+		hdr101["logsBloom"] = "0x" + strings.Repeat("ff", 256)
+		raw101, err := json.Marshal(hdr101)
+		require.NoError(t, err)
+		sh101, err := evm.ParseSourceHeader(raw101)
+		require.NoError(t, err)
+		for _, u := range ups {
+			require.Eventually(t, func() bool {
+				tip.intake.Observe(evm.Observation{Upstream: u.Id(), Header: sh101, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+				return u.EvmStatePoller().LatestBlock() >= 101
+			}, 2*time.Second, 5*time.Millisecond)
+		}
+		evm.SyncTrackersForTest(tip.appCtx, tip)
+		tip.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Level: "corroborated",
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, "u2", resp.UpstreamId(), "logsProbe must still corroborate with second holder u2")
+		assert.Equal(t, int64(1), u1Calls.Load(), "u1 called once for primary eth_getLogs")
+		assert.Equal(t, int64(1), u2Calls.Load(), "u2 called once by logsProbe for corroboration")
+		assert.Equal(t, int64(0), u3Calls.Load(), "u3 must receive zero calls because outer hedge was suppressed")
+		assert.Equal(t, 0, req.ExecState().Snapshot().NetworkHedges, "zero outer hedges must fire during logsProbe")
+	})
+
+	t.Run("still fires outer hedge when primary is slow before entering logsGate", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				Delay(150 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x65","logIndex":"0x0"}]}`))
+		})
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u2Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x65","logIndex":"0x0"}]}`))
+		})
+
+		tip, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+			{id: "u1", chainID: 123, latestBlock: 100},
+			{id: "u2", chainID: 123, latestBlock: 100},
+		}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nc *common.NetworkConfig) {
+			nc.Failsafe = []*common.FailsafeConfig{{
+				MatchMethod: "eth_getLogs",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(20 * time.Millisecond),
+				},
+			}}
+		})
+		sampleBlockTime(t, tip)
+
+		hdr101 := fakeHeader(101, tipHash("b", 101), tipHash("a", 100), 1_700_000_101)
+		hdr101["logsBloom"] = "0x" + strings.Repeat("ff", 256)
+		raw101, err := json.Marshal(hdr101)
+		require.NoError(t, err)
+		sh101, err := evm.ParseSourceHeader(raw101)
+		require.NoError(t, err)
+		for _, u := range ups {
+			require.Eventually(t, func() bool {
+				tip.intake.Observe(evm.Observation{Upstream: u.Id(), Header: sh101, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+				return u.EvmStatePoller().LatestBlock() >= 101
+			}, 2*time.Second, 5*time.Millisecond)
+		}
+		evm.SyncTrackersForTest(tip.appCtx, tip)
+		tip.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Level: "corroborated",
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		assert.Equal(t, "u2", resp.UpstreamId(), "slow primary before logsGate must still hedge to u2")
+		assert.Equal(t, int64(1), u1Calls.Load())
+		assert.Equal(t, int64(1), u2Calls.Load())
+		assert.Equal(t, 1, req.ExecState().Snapshot().NetworkHedges)
+	})
+
+	t.Run("suppresses outer hedge on literal JSON null eth_getLogs entering logsProbe", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls, u3Calls atomic.Int64
+		// Both u1 and u2 answer literal null on primary sweep, triggering post-sweep
+		// logsGate/logsProbe; u2 then answers [] during logsProbe after 150ms (> 50ms outer hedge).
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					n := u2Calls.Add(1)
+					return n == 1
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					return u2Calls.Load() >= 1
+				}).
+				Reply(200).
+				Delay(150 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		gockWhole("http://u3.localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u3.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u3Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+
+		tip, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+			{id: "u1", chainID: 123, latestBlock: 100},
+			{id: "u2", chainID: 123, latestBlock: 100},
+			{id: "u3", chainID: 123, latestBlock: 100},
+		}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(nc *common.NetworkConfig) {
+			nc.Failsafe = []*common.FailsafeConfig{{
+				MatchMethod: "eth_getLogs",
+				Hedge: &common.HedgePolicyConfig{
+					MaxCount: 1,
+					Delay:    common.NewStaticDuration(50 * time.Millisecond),
+				},
+			}}
+		})
+		sampleBlockTime(t, tip)
+
+		hdr101 := fakeHeader(101, tipHash("b", 101), tipHash("a", 100), 1_700_000_101)
+		hdr101["logsBloom"] = "0x" + strings.Repeat("ff", 256)
+		raw101, err := json.Marshal(hdr101)
+		require.NoError(t, err)
+		sh101, err := evm.ParseSourceHeader(raw101)
+		require.NoError(t, err)
+		for _, u := range ups {
+			require.Eventually(t, func() bool {
+				tip.intake.Observe(evm.Observation{Upstream: u.Id(), Header: sh101, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+				return u.EvmStatePoller().LatestBlock() >= 101
+			}, 2*time.Second, 5*time.Millisecond)
+		}
+		evm.SyncTrackersForTest(tip.appCtx, tip)
+		tip.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Level: "corroborated",
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, 0, req.ExecState().Snapshot().NetworkHedges, "zero outer hedges must fire during post-sweep null logsProbe")
+	})
+
+	t.Run("StopOnFastFailure preserves recovery hedge when NullTxLookupOn is false and no retries remain", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls atomic.Int64
+		u1Srv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getTransactionReceipt" {
+				if u1Calls.Add(1) == 1 {
+					return nil, nil
+				}
+				return map[string]any{"transactionHash": "0x" + strings.Repeat("aa", 32), "blockNumber": "0x1", "status": "0x1"}, nil
+			}
+			return "0x10", nil
+		})
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-u1", Type: common.UpstreamTypeEvm, Endpoint: u1Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		// NullTxLookup integrity is off (no Integrity config), MaxAttempts=1 (no outer retries),
+		// so StopOnFastFailure must NOT abort before the 60ms recovery hedge can retry.
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "eth_getTransactionReceipt",
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts: 1,
+			},
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(60 * time.Millisecond),
+				StopOnFastFailure: true,
+			},
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+		network.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					"nullTxLookup": {Enabled: util.BoolPtr(false)},
+				},
+			},
+		}
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x` + strings.Repeat("aa", 32) + `"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.False(t, jrr.IsNullResult(), "scheduled recovery hedge must run when NullTxLookupOn is false and no retries remain")
+		assert.Equal(t, int64(2), u1Calls.Load())
+		assert.Equal(t, 1, req.ExecState().Snapshot().NetworkHedges)
+	})
+}
+
+func TestNetwork_DisabledCustomTracerFailsOverWithoutAutoIgnore(t *testing.T) {
+	t.Run("fails over once for custom tracer without ignoring built-in callTracer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		u1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_traceBlockByNumber" {
+				u1Calls.Add(1)
+				if len(params) >= 2 && strings.Contains(string(params[1]), "callTracer") {
+					return []any{map[string]any{"result": map[string]any{"type": "CALL"}}}, nil
+				}
+				return nil, &jsonRpcErr{Code: -32612, Message: "Custom tracers are disabled by default"}
+			}
+			return "0x1", nil
+		})
+		u2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "debug_traceBlockByNumber" {
+				u2Calls.Add(1)
+				return []any{map[string]any{"result": map[string]any{"custom": true}}}, nil
+			}
+			return "0x1", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-u1", Type: common.UpstreamTypeEvm, Endpoint: u1Srv.URL,
+				AutoIgnoreUnsupportedMethods: util.BoolPtr(true),
+				Evm:                          &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-u2", Type: common.UpstreamTypeEvm, Endpoint: u2Srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "*",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 3},
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(200 * time.Millisecond),
+				StopOnFastFailure: true,
+			},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+
+		// Custom JS tracer fails over cleanly in one sweep from a-u1 to b-u2.
+		customReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}]}`))
+		customReq.SetNetwork(network)
+		resp, err := network.Forward(ctx, customReq)
+		require.NoError(t, err)
+		defer resp.Release()
+		assert.Equal(t, "b-u2", resp.UpstreamId())
+		assert.Equal(t, int64(1), u1Calls.Load(), "a-u1 must only be called once for disabled custom tracer")
+		assert.Equal(t, int64(1), u2Calls.Load())
+
+		// Give any hypothetical async IgnoreMethod goroutine time to settle, then verify built-in callTracer still routes to a-u1.
+		time.Sleep(25 * time.Millisecond)
+		builtinReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"callTracer"}]}`))
+		builtinReq.SetNetwork(network)
+		resp2, err := network.Forward(ctx, builtinReq)
+		require.NoError(t, err)
+		defer resp2.Release()
+		assert.Equal(t, "a-u1", resp2.UpstreamId(), "a-u1 must still serve built-in callTracer after rejecting custom tracer")
+		assert.Equal(t, int64(2), u1Calls.Load())
+	})
+
+	t.Run("stops immediately without retrying or hedging when every upstream disables custom tracers", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		makeDisabledSrv := func(counter *atomic.Int64) string {
+			srv, _ := startFakeEvmServer(t, func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "debug_traceBlockByNumber" {
+					counter.Add(1)
+					return nil, &jsonRpcErr{Code: -32612, Message: "Custom tracers are disabled by default"}
+				}
+				return "0x1", nil
+			})
+			return srv.URL
+		}
+
+		upCfgs := []*common.UpstreamConfig{
+			{
+				Id: "a-u1", Type: common.UpstreamTypeEvm, Endpoint: makeDisabledSrv(&u1Calls),
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+			{
+				Id: "b-u2", Type: common.UpstreamTypeEvm, Endpoint: makeDisabledSrv(&u2Calls),
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			},
+		}
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "*",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 3},
+			Hedge: &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(500 * time.Millisecond),
+				StopOnFastFailure: true,
+			},
+		}}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+		start := time.Now()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.Equal(t, int64(1), u1Calls.Load(), "a-u1 must never be re-asked across retries or hedges")
+		assert.Equal(t, int64(1), u2Calls.Load(), "b-u2 must never be re-asked across retries or hedges")
+		assert.Less(t, elapsed, 300*time.Millisecond, "must exit immediately without waiting for 500ms hedge timer")
+	})
+}

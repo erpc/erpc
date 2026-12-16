@@ -1691,6 +1691,15 @@ func (r *NormalizedRequest) MarkEscalatedToFallbacks() bool {
 	return r.escalatedToFallbacks.CompareAndSwap(false, true)
 }
 
+// EscalatedToFallbacks reports whether this request has already escalated to
+// the fallback tier.
+func (r *NormalizedRequest) EscalatedToFallbacks() bool {
+	if r == nil {
+		return false
+	}
+	return r.escalatedToFallbacks.Load()
+}
+
 // NetworkUpstreams returns a snapshot of the network-registry list (cordon-
 // inclusive, method-eligible) set via SetNetworkUpstreams. Returns nil when
 // unset; returns an empty (non-nil) slice when set to empty so callers can
