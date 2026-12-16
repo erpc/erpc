@@ -2827,40 +2827,5 @@ func applyRequestDirectives(project *PreparedProject, nw *Network, nq *common.No
 // rules prevent the given method from being handled.
 // DenyMethods is evaluated first; AllowMethods can re-admit a method that was denied.
 func isAdminMethodBlocked(cfg *common.AdminConfig, method string) (bool, error) {
-	blocked := false
-	for _, pattern := range cfg.DenyMethods {
-		match, err := common.WildcardMatch(pattern, method)
-		if err != nil {
-			return false, err
-		}
-		if match {
-			blocked = true
-			break
-		}
-	}
-	if blocked {
-		for _, pattern := range cfg.AllowMethods {
-			match, err := common.WildcardMatch(pattern, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	if len(cfg.AllowMethods) > 0 {
-		for _, pattern := range cfg.AllowMethods {
-			match, err := common.WildcardMatch(pattern, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	return false, nil
+	return cfg.IsMethodBlocked(method)
 }

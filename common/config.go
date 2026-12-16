@@ -295,6 +295,59 @@ type AdminConfig struct {
 	DenyMethods  []string    `yaml:"denyMethods,omitempty" json:"denyMethods,omitempty"`
 }
 
+// IsMethodBlocked reports whether DenyMethods/AllowMethods block the given admin method.
+// DenyMethods is evaluated first; AllowMethods can re-admit a denied method.
+func (a *AdminConfig) IsMethodBlocked(method string) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	blocked := false
+	for _, pattern := range a.DenyMethods {
+		match, err := WildcardMatch(pattern, method)
+		if err != nil {
+			return false, err
+		}
+		if match {
+			blocked = true
+			break
+		}
+	}
+	if blocked {
+		for _, pattern := range a.AllowMethods {
+			match, err := WildcardMatch(pattern, method)
+			if err != nil {
+				return false, err
+			}
+			if match {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if len(a.AllowMethods) > 0 {
+		for _, pattern := range a.AllowMethods {
+			match, err := WildcardMatch(pattern, method)
+			if err != nil {
+				return false, err
+			}
+			if match {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// AllowsMethod reports whether admin is enabled with auth and permits the given method.
+func (a *AdminConfig) AllowsMethod(method string) bool {
+	if a == nil || a.Auth == nil {
+		return false
+	}
+	blocked, err := a.IsMethodBlocked(method)
+	return err == nil && !blocked
+}
+
 type AliasingConfig struct {
 	Rules []*AliasingRuleConfig `yaml:"rules" json:"rules"`
 }
@@ -567,6 +620,9 @@ type MemoryConnectorConfig struct {
 	MaxItems     int    `yaml:"maxItems" json:"maxItems"`
 	MaxTotalSize string `yaml:"maxTotalSize" json:"maxTotalSize"`
 	EmitMetrics  *bool  `yaml:"emitMetrics,omitempty" json:"emitMetrics,omitempty"`
+	// RetainKeysForPurge is derived from admin config so memory cache connectors
+	// only pay per-entry key bytes when admin erpc_purgeCache is enabled.
+	RetainKeysForPurge bool `yaml:"-" json:"-"`
 }
 
 type MockConnectorConfig struct {

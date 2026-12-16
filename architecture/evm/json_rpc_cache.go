@@ -814,6 +814,17 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 			Msg("caching the response")
 	}
 
+	// Reverse-index companions are only queried when a fresh lookup resolves
+	// blockRef == "*" (e.g. tx-hash lookups or eth_blockNumber) while the
+	// response refines the stored partition to a concrete block. Concrete
+	// block/tag requests always read ConnectorMainIndex directly.
+	needsReverseIndex := false
+	if blockRef != "*" {
+		if reqBlockRef, _, reqRefErr := extractRefFromJsonRpcRequest(ctx, req, rpcReq); reqRefErr == nil && reqBlockRef == "*" {
+			needsReverseIndex = true
+		}
+	}
+
 	wg := sync.WaitGroup{}
 	errs := []error{}
 	errsMu := sync.Mutex{}
@@ -913,7 +924,10 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 
 			ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, errors.New("evm json-rpc cache driver timeout during set"))
 			defer cancel()
-			setCtx := data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			setCtx := ctx
+			if needsReverseIndex {
+				setCtx = data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			}
 			err = connector.Set(setCtx, pk, rk, valueToStore, storageTTL)
 			if err != nil {
 				errsMu.Lock()
