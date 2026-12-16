@@ -83,7 +83,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		var err *common.ErrJsonRpcExceptionExternal
 		if jr != nil && jr.Error != nil {
 			err = jr.Error
-			if ver := getVendorSpecificErrorIfAny(r, nr, jr, details); ver != nil {
+			if ver := getVendorSpecificErrorIfAny(r, nr, jr, upstream, details); ver != nil {
 				return ver
 			}
 		} else {
@@ -967,6 +967,64 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		}
 
 		//----------------------------------------------------------------
+		// Plural "are disabled" feature/capability errors
+		//----------------------------------------------------------------
+		// Handled outside the "not found" block so disabled features such as
+		// "Custom tracers are disabled by default" or "State overrides are
+		// disabled" are never misclassified as ErrEndpointMissingData and
+		// never shadow explicit -32601 unsupported errors above.
+		if strings.Contains(ml, " are disabled") || strings.HasPrefix(ml, "are disabled") {
+			if strings.Contains(ml, "tracer") {
+				// Custom/block/transaction tracers disabled on this upstream:
+				// fail over once to peers without marking the whole debug_*
+				// method unsupported (preserving built-in callTracer routing).
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorClientSideException,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(true)
+			}
+			if strings.Contains(ml, "method") || strings.Contains(ml, "module") {
+				return common.NewErrEndpointUnsupported(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorUnsupportedException,
+						err.Message,
+						nil,
+						details,
+					),
+				)
+			}
+			if strings.Contains(ml, "transaction") {
+				// Deterministic chain/node transaction-type rejections such as
+				// "Legacy transactions are disabled" or "Blob transactions are
+				// disabled" must not be retried as missing data or replayed.
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorInvalidArgument,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(false)
+			}
+			return common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorClientSideException,
+					err.Message,
+					nil,
+					details,
+				),
+			).WithRetryableTowardNetwork(true)
+		}
+
+		//----------------------------------------------------------------
 		// "Malformed transaction" errors (invalid RLP encoding, truncated data, etc.)
 		// These indicate the raw transaction bytes are invalid - not retryable
 		//----------------------------------------------------------------
@@ -1425,14 +1483,24 @@ func getVendorSpecificErrorIfAny(
 	rp *http.Response,
 	nr *common.NormalizedResponse,
 	jr *common.JsonRpcResponse,
+	upstream common.Upstream,
 	details map[string]interface{},
 ) error {
+	if nr == nil {
+		return nil
+	}
 	req := nr.Request()
 	if req == nil {
 		return nil
 	}
 
-	ups := req.LastUpstream()
+	ups := upstream
+	if ups == nil {
+		ups = nr.Upstream()
+	}
+	if ups == nil {
+		ups = req.LastUpstream()
+	}
 	if ups == nil {
 		return nil
 	}

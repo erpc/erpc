@@ -567,6 +567,17 @@ export interface HeadMeshConfig {
      * peer updates (shadow_follower_skip) without skipping local upstream polls.
      */
     observeOnly?: boolean;
+    /**
+     * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+     */
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    svmSlots?: boolean;
+    /**
+     * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+     */
+    evmFinalizedObserveOnly?: boolean;
+    svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -706,6 +717,17 @@ export interface GrpcConnectorConfig {
      * false prevents leaking caller identities to third-party providers.
      */
     forwardUserId?: boolean;
+    /**
+     * GetHeaders are optional gRPC metadata key/value pairs attached only on
+     * cache Get() calls — never on bootstrap eth_chainId probes or background
+     * head polls (earliest/latest/finalized). Use for per-read hints (such as
+     * memory-only read tiers or cache routing tags) that must not affect chain
+     * discovery or head tracking. Keys must be lowercase per gRPC metadata
+     * rules; keys pinned in grpc.headers take precedence on collision.
+     */
+    getHeaders?: {
+        [key: string]: string;
+    };
 }
 export interface MemoryConnectorConfig {
     maxItems: number;
@@ -1142,11 +1164,12 @@ export interface ShadowUpstreamConfig {
     pinBlockTag?: boolean;
     /**
      * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
-     * Solana sendTransaction) the client made, as it does any mirrored request: once the primary
-     * returned an answer, or failed after it reached an upstream (timeout, server error), with the
-     * shadow's answer never reaching the client. It suits a destination whose acceptance proves
-     * nothing, such as a block builder that acknowledges transactions it can never include:
-     * joined to the network, it would answer first and hide every real rejection.
+     * Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+     * successful result (no primary error and no JSON-RPC error) and the shadow matches any
+     * explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+     * client. It suits a destination whose acceptance proves nothing, such as a block builder
+     * that acknowledges transactions it can never include: joined to the network, it would answer
+     * first and hide every real rejection.
      * Default false: broadcasts are never mirrored.
      */
     txBroadcasts?: boolean;
@@ -3294,7 +3317,9 @@ export interface MeshStatePollersPipelineConfig {
     observeOnly?: boolean;
     evmLatest?: boolean;
     evmFinalized?: boolean;
+    evmFinalizedObserveOnly?: boolean;
     svmSlots?: boolean;
+    svmSlotsObserveOnly?: boolean;
     demandHeartbeats?: boolean;
     leaseTtl?: Duration;
     fallbackAfter?: Duration;

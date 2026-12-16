@@ -186,8 +186,9 @@ type EvmStatePoller struct {
 
 	sharedStateRegistry data.SharedStateRegistry
 
-	// Regional Head Mesh (opt-in via sharedState.headMesh.enabled or mesh.enabled).
+	// Regional Head Mesh (works over direct peer mesh or Redis).
 	sharedHead         data.SharedHeadVariable
+	sharedFinalized    data.SharedHeadVariable
 	headMeshCfg        *common.HeadMeshConfig
 	headMeshMu         sync.RWMutex
 	sharedHeadHeader   SourceHeader // newest shared head, from any pod
@@ -197,6 +198,13 @@ type EvmStatePoller struct {
 	sharedLeaderAt     time.Time // send time of the last lease holder's head
 	sharedLeaderRun    int       // that pod's on-time heads in a row
 	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
+
+	// Finalized head mesh state (guarded by headMeshMu).
+	sharedFinAt        time.Time
+	sharedFinLeaderBy  string
+	sharedFinLeaderAt  time.Time
+	sharedFinLeaderRun int
+	finMeshLeaseUntil  time.Time
 
 	// Optional observe-only shadow Head Mesh running side-by-side with an
 	// active primary SharedStateRegistry (guarded by headMeshMu). Never mutates
@@ -2246,7 +2254,19 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	)
 	defer span.End()
 
-	return e.finalizedBlockShared.TryUpdateIfStale(ctx, e.finalizedDebounce(), e.fetchFinalized)
+	debounce := e.finalizedDebounce()
+	if e.sharedFinalized != nil {
+		if e.tryFinalizedMeshFresh(debounce) {
+			return e.finalizedBlockShared.GetValue(), nil
+		}
+		return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, func(fctx context.Context) (int64, error) {
+			if e.tryFinalizedMeshSkip(fctx, debounce) {
+				return e.finalizedBlockShared.GetValue(), nil
+			}
+			return e.fetchFinalized(fctx)
+		})
+	}
+	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
 }
 
 // finalizedPollerDebounce returns the upstream's configured minimum spacing
@@ -2268,7 +2288,8 @@ func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	e.stateMu.RLock()
 	cfg := e.cfg
 	e.stateMu.RUnlock()
-	d := max(e.resolveFinalizedDebounce(cfg, e.resolveDebounce(cfg)), e.finalizedPollerDebounce())
+	deb := e.resolveDebounce(cfg)
+	d := max(e.resolveFinalizedDebounce(cfg, deb), e.finalizedPollerDebounce())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0
@@ -2289,6 +2310,7 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 	polled.Inc()
 
 	// Actually fetch from upstream
+	sent := time.Now()
 	b, err := e.fetchBlock(ctx, "finalized", common.UpstreamPoliciesTimeoutOnly)
 	if err != nil || b.number == 0 {
 		// A node with no finalized tag can answer it as missing data, but
@@ -2333,6 +2355,9 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 	// (spec §6.5); another instance's poll of the shared counter is none.
 	if bound := e.pollSrc.Load(); bound != nil && b.malformed == nil {
 		bound.intake.PolledFinalized(e.upstream.Id(), b.header)
+	}
+	if b.malformed == nil && b.header.h != nil {
+		e.publishSharedFinalized(b.header, sent, time.Now())
 	}
 
 	return b.number, nil

@@ -972,6 +972,7 @@ func (e *networkExecutor) runHedge(
 	}
 	release := func(r *common.NormalizedResponse) {
 		if r != nil {
+			req.ClearLastValidResponseIf(r)
 			r.Release()
 		}
 	}
@@ -1008,10 +1009,10 @@ func (e *networkExecutor) runHedge(
 			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
 				// A non-nil response reaching StopWhenIdle was declined by keep()
 				// (e.g. an inconclusive null-tx-lookup where another upstream
-				// transiently errored). Keep the scheduled recovery hedge unless
-				// every upstream answered empty or an outer retry is guaranteed
-				// to take over.
-				if !req.NullTxSettled() && !req.EveryUpstreamAnsweredEmpty() &&
+				// transiently errored or NullTxLookupOn is false). Keep the
+				// scheduled recovery hedge unless answeredNull settled the
+				// lookup or an outer retry is guaranteed to take over.
+				if !answeredNull(req, consensusSlot) &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nr, nil, attempt) == "") {
 					return false
 				}
@@ -1020,9 +1021,12 @@ func (e *networkExecutor) runHedge(
 			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
 				// For retryable exhausted sweeps (e.g. a fast transient 503), only
 				// skip the scheduled recovery hedge when an outer retry attempt is
-				// guaranteed to take over; non-retryable exhausted sweeps can exit
-				// immediately.
+				// guaranteed to take over or every selectable upstream (plus any
+				// tried fallback and untried fallback escape candidates) has
+				// already failed permanently; non-retryable exhausted sweeps can
+				// exit immediately.
 				if common.IsRetryableTowardNetwork(err) &&
+					!allUpstreamsExhaustedPermanently(ctx, req, uxe) &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nil, err, attempt) == "") {
 					return false
 				}
@@ -1056,4 +1060,50 @@ func (e *networkExecutor) runHedge(
 // a transaction that a block or mempool rarely brought within it.
 func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
 	return !consensusSlot && (req.NullTxSettled() || req.EveryUpstreamAnsweredEmpty()) && evm.NullTxLookupOn(req.Network(), req)
+}
+
+func allUpstreamsExhaustedPermanently(ctx context.Context, req *common.NormalizedRequest, uxe *common.ErrUpstreamsExhausted) bool {
+	if !req.AllUpstreamsFailedPermanently() {
+		return false
+	}
+	if uxe != nil {
+		for _, ue := range uxe.Errors() {
+			if ue == nil {
+				continue
+			}
+			permanent := !common.IsRetryableTowardsUpstream(ue) ||
+				common.HasErrorCode(ue, common.ErrCodeEndpointClientSideException) ||
+				common.IsPermanentlyMissingData(ue)
+			if !permanent {
+				return false
+			}
+		}
+	}
+	return !hasUntriedFallbackEscape(ctx, req)
+}
+
+func hasUntriedFallbackEscape(ctx context.Context, req *common.NormalizedRequest) bool {
+	if req == nil || req.EscalatedToFallbacks() {
+		return false
+	}
+	net, ok := req.Network().(*Network)
+	if !ok || net == nil || net.upstreamsRegistry == nil {
+		return false
+	}
+	method, _ := req.Method()
+	var selector string
+	if d := req.Directives(); d != nil {
+		selector = d.UseUpstream
+	}
+	for _, fb := range net.upstreamsRegistry.GetFallbackEscapeUpstreams(ctx, net.networkId, method, req.Finality(ctx)) {
+		if selector != "" {
+			if matches, _ := common.UpstreamMatchesSelector(selector, fb); !matches {
+				continue
+			}
+		}
+		if _, tried := req.ErrorsByUpstream.Load(fb); !tried {
+			return true
+		}
+	}
+	return false
 }

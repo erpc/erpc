@@ -62,19 +62,31 @@ func NewERPC(
 	}
 
 	if peerMesh != nil {
-		hmEnabled := cfg.Mesh.Pipelines == nil || cfg.Mesh.Pipelines.StatePollers.EvmLatestEnabled()
+		var sp *common.MeshStatePollersPipelineConfig
+		if cfg.Mesh.Pipelines != nil {
+			sp = cfg.Mesh.Pipelines.StatePollers
+		}
+		evmLatest := sp.EvmLatestEnabled()
+		evmFin := sp.EvmFinalizedEnabled()
+		svmSlots := sp.SvmSlotsEnabled()
+		hmEnabled := evmLatest || evmFin || svmSlots
 		followerOnly := cfg.Mesh.IsFollowerOnly()
 		ssCfg := &common.SharedStateConfig{
 			ClusterKey: cfg.ClusterKey,
 			HeadMesh: &common.HeadMeshConfig{
 				Enabled:      &hmEnabled,
 				FollowerOnly: &followerOnly,
+				EvmLatest:    &evmLatest,
+				EvmFinalized: &evmFin,
+				SvmSlots:     &svmSlots,
 			},
 		}
-		if cfg.Mesh.Pipelines != nil && cfg.Mesh.Pipelines.StatePollers != nil {
-			ssCfg.HeadMesh.LeaseTtl = cfg.Mesh.Pipelines.StatePollers.LeaseTtl
-			ssCfg.HeadMesh.FallbackAfter = cfg.Mesh.Pipelines.StatePollers.FallbackAfter
-			ssCfg.HeadMesh.ObserveOnly = cfg.Mesh.Pipelines.StatePollers.ObserveOnly
+		if sp != nil {
+			ssCfg.HeadMesh.LeaseTtl = sp.LeaseTtl
+			ssCfg.HeadMesh.FallbackAfter = sp.FallbackAfter
+			ssCfg.HeadMesh.ObserveOnly = sp.ObserveOnly
+			ssCfg.HeadMesh.EvmFinalizedObserveOnly = sp.EvmFinalizedObserveOnly
+			ssCfg.HeadMesh.SvmSlotsObserveOnly = sp.SvmSlotsObserveOnly
 		}
 		if sharedState == nil {
 			sharedState = mesh.NewSharedStateRegistry(appCtx, logger, peerMesh, ssCfg)

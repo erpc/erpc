@@ -147,14 +147,16 @@ func (c *MeshChainTrackerPipelineConfig) ServesHeldAnswers() bool {
 }
 
 type MeshStatePollersPipelineConfig struct {
-	Enabled          *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	ObserveOnly      *bool    `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
-	EvmLatest        *bool    `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
-	EvmFinalized     *bool    `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
-	SvmSlots         *bool    `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
-	DemandHeartbeats *bool    `yaml:"demandHeartbeats,omitempty" json:"demandHeartbeats,omitempty"`
-	LeaseTtl         Duration `yaml:"leaseTtl,omitempty" json:"leaseTtl,omitempty" tstype:"Duration"`
-	FallbackAfter    Duration `yaml:"fallbackAfter,omitempty" json:"fallbackAfter,omitempty" tstype:"Duration"`
+	Enabled                 *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ObserveOnly             *bool    `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
+	EvmLatest               *bool    `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
+	EvmFinalized            *bool    `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
+	EvmFinalizedObserveOnly *bool    `yaml:"evmFinalizedObserveOnly,omitempty" json:"evmFinalizedObserveOnly,omitempty"`
+	SvmSlots                *bool    `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
+	SvmSlotsObserveOnly     *bool    `yaml:"svmSlotsObserveOnly,omitempty" json:"svmSlotsObserveOnly,omitempty"`
+	DemandHeartbeats        *bool    `yaml:"demandHeartbeats,omitempty" json:"demandHeartbeats,omitempty"`
+	LeaseTtl                Duration `yaml:"leaseTtl,omitempty" json:"leaseTtl,omitempty" tstype:"Duration"`
+	FallbackAfter           Duration `yaml:"fallbackAfter,omitempty" json:"fallbackAfter,omitempty" tstype:"Duration"`
 }
 
 func (c *MeshStatePollersPipelineConfig) IsEnabled() bool {
@@ -163,6 +165,20 @@ func (c *MeshStatePollersPipelineConfig) IsEnabled() bool {
 
 func (c *MeshStatePollersPipelineConfig) IsObserveOnly() bool {
 	return c != nil && c.ObserveOnly != nil && *c.ObserveOnly
+}
+
+func (c *MeshStatePollersPipelineConfig) IsEvmFinalizedObserveOnly() bool {
+	if c != nil && c.EvmFinalizedObserveOnly != nil {
+		return *c.EvmFinalizedObserveOnly
+	}
+	return c.IsObserveOnly()
+}
+
+func (c *MeshStatePollersPipelineConfig) IsSvmSlotsObserveOnly() bool {
+	if c != nil && c.SvmSlotsObserveOnly != nil {
+		return *c.SvmSlotsObserveOnly
+	}
+	return c.IsObserveOnly()
 }
 
 func (c *MeshStatePollersPipelineConfig) EvmLatestEnabled() bool {

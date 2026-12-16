@@ -608,6 +608,17 @@ export interface HeadMeshConfig {
    * peer updates (shadow_follower_skip) without skipping local upstream polls.
    */
   observeOnly?: boolean;
+  /**
+   * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+   */
+  evmLatest?: boolean;
+  evmFinalized?: boolean;
+  svmSlots?: boolean;
+  /**
+   * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+   */
+  evmFinalizedObserveOnly?: boolean;
+  svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -745,6 +756,15 @@ export interface GrpcConnectorConfig {
    * false prevents leaking caller identities to third-party providers.
    */
   forwardUserId?: boolean;
+  /**
+   * GetHeaders are optional gRPC metadata key/value pairs attached only on
+   * cache Get() calls — never on bootstrap eth_chainId probes or background
+   * head polls (earliest/latest/finalized). Use for per-read hints (such as
+   * memory-only read tiers or cache routing tags) that must not affect chain
+   * discovery or head tracking. Keys must be lowercase per gRPC metadata
+   * rules; keys pinned in grpc.headers take precedence on collision.
+   */
+  getHeaders?: { [key: string]: string };
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
@@ -3324,7 +3344,9 @@ export interface MeshStatePollersPipelineConfig {
   observeOnly?: boolean;
   evmLatest?: boolean;
   evmFinalized?: boolean;
+  evmFinalizedObserveOnly?: boolean;
   svmSlots?: boolean;
+  svmSlotsObserveOnly?: boolean;
   demandHeartbeats?: boolean;
   leaseTtl?: Duration;
   fallbackAfter?: Duration;

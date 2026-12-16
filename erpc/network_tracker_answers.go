@@ -35,20 +35,28 @@ func (n *Network) tryAcquireLogShadowSlot() (release func(), ok bool) {
 	}
 }
 
-// AttachPeerMesh binds the optional peer mesh, config, and shared receipt hub
+// AttachPeerMesh binds the optional peer mesh, config, and shared hubs
 // onto this network and its chain tracker.
-func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub) {
+func (n *Network) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub, healthHub *HealthMeshHub) {
 	if n == nil {
 		return
 	}
 	n.peerMesh = m
 	n.meshCfg = cfg
 	n.receiptHub = receiptHub
+	n.demandHub = demandHub
+	n.healthHub = healthHub
 	if n.chainTracker != nil {
 		n.chainTracker.SetServeHeldAnswers(n.servesTrackerHeldAnswers())
 		if receiptHub != nil {
 			receiptHub.RegisterTracker(n.projectId, n.networkId, n.chainTracker)
 		}
+	}
+	if demandHub != nil {
+		demandHub.RegisterNetwork(n)
+	}
+	if healthHub != nil {
+		healthHub.RegisterNetwork(n)
 	}
 }
 

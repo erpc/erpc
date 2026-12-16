@@ -80,7 +80,49 @@ pipelines:
 
 		hm := &HeadMeshConfig{ObserveOnly: cfg.Pipelines.StatePollers.ObserveOnly}
 		require.True(t, hm.IsObserveOnly())
+		require.True(t, hm.IsEvmFinalizedObserveOnly())
+		require.True(t, hm.IsSvmSlotsObserveOnly())
 		require.False(t, (*HeadMeshConfig)(nil).IsObserveOnly())
+		require.False(t, (*HeadMeshConfig)(nil).IsEvmFinalizedObserveOnly())
+		require.False(t, (*HeadMeshConfig)(nil).IsSvmSlotsObserveOnly())
+	})
+
+	t.Run("per-feature finalized and SVM observeOnly overrides active evmLatest", func(t *testing.T) {
+		raw := `
+enabled: true
+discovery:
+  driver: static
+  static:
+    peers:
+      - addr: "127.0.0.1:4091"
+pipelines:
+  statePollers:
+    enabled: true
+    observeOnly: false
+    evmLatest: true
+    evmFinalized: true
+    evmFinalizedObserveOnly: true
+    svmSlots: true
+    svmSlotsObserveOnly: true
+    demandHeartbeats: false
+`
+		var cfg MeshConfig
+		require.NoError(t, yaml.Unmarshal([]byte(raw), &cfg))
+		require.NoError(t, cfg.SetDefaults("stage3-shadow"))
+		require.NoError(t, cfg.Validate())
+		require.False(t, cfg.Pipelines.StatePollers.IsObserveOnly())
+		require.True(t, cfg.Pipelines.StatePollers.IsEvmFinalizedObserveOnly())
+		require.True(t, cfg.Pipelines.StatePollers.IsSvmSlotsObserveOnly())
+		require.False(t, cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled())
+
+		hm := &HeadMeshConfig{
+			ObserveOnly:             cfg.Pipelines.StatePollers.ObserveOnly,
+			EvmFinalizedObserveOnly: cfg.Pipelines.StatePollers.EvmFinalizedObserveOnly,
+			SvmSlotsObserveOnly:     cfg.Pipelines.StatePollers.SvmSlotsObserveOnly,
+		}
+		require.False(t, hm.IsObserveOnly())
+		require.True(t, hm.IsEvmFinalizedObserveOnly())
+		require.True(t, hm.IsSvmSlotsObserveOnly())
 	})
 
 	t.Run("mesh auth token is redacted in JSON and YAML output", func(t *testing.T) {

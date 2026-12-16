@@ -67,6 +67,8 @@ type ProjectsRegistry struct {
 	peerMesh             *mesh.Mesh
 	meshCfg              *common.MeshConfig
 	receiptHub           *evm.ReceiptMeshHub
+	demandHub            *DemandMeshHub
+	healthHub            *HealthMeshHub
 	// userScript is the compiled program of the user's TS config file
 	// (when LoadConfig went through the .ts path). nil for YAML. Passed
 	// into every project's policy.Engine so its runtime pool can
@@ -132,9 +134,24 @@ func (r *ProjectsRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig) 
 			r.receiptHub.SetObserveOnly(true)
 		}
 	}
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.StatePollers.DemandHeartbeatsEnabled()) {
+		r.demandHub = NewDemandMeshHub(r.appCtx, m)
+	}
+	if m != nil && (cfg == nil || cfg.Pipelines == nil || cfg.Pipelines.HealthHints.IsEnabled()) {
+		var hcfg *common.MeshHealthHintsPipelineConfig
+		if cfg != nil && cfg.Pipelines != nil {
+			hcfg = cfg.Pipelines.HealthHints
+		}
+		r.healthHub = NewHealthMeshHub(r.appCtx, m, hcfg)
+	}
 	for _, pp := range r.preparedProjects {
-		if pp != nil && pp.networksRegistry != nil {
-			pp.networksRegistry.AttachPeerMesh(m, cfg, r.receiptHub)
+		if pp != nil {
+			if r.healthHub != nil {
+				r.healthHub.RegisterProject(pp)
+			}
+			if pp.networksRegistry != nil {
+				pp.networksRegistry.AttachPeerMesh(m, cfg, r.receiptHub, r.demandHub, r.healthHub)
+			}
 		}
 	}
 }

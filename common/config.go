@@ -357,6 +357,13 @@ type HeadMeshConfig struct {
 	// ObserveOnly enables shadow sampling: pods receive, validate, and count
 	// peer updates (shadow_follower_skip) without skipping local upstream polls.
 	ObserveOnly *bool `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
+	// Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+	EvmLatest    *bool `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
+	EvmFinalized *bool `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
+	SvmSlots     *bool `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
+	// Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+	EvmFinalizedObserveOnly *bool `yaml:"evmFinalizedObserveOnly,omitempty" json:"evmFinalizedObserveOnly,omitempty"`
+	SvmSlotsObserveOnly     *bool `yaml:"svmSlotsObserveOnly,omitempty" json:"svmSlotsObserveOnly,omitempty"`
 }
 
 func (h *HeadMeshConfig) IsEnabled() bool {
@@ -369,6 +376,32 @@ func (h *HeadMeshConfig) IsFollowerOnly() bool {
 
 func (h *HeadMeshConfig) IsObserveOnly() bool {
 	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedObserveOnly() bool {
+	if h != nil && h.EvmFinalizedObserveOnly != nil {
+		return *h.EvmFinalizedObserveOnly
+	}
+	return h.IsObserveOnly()
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsObserveOnly() bool {
+	if h != nil && h.SvmSlotsObserveOnly != nil {
+		return *h.SvmSlotsObserveOnly
+	}
+	return h.IsObserveOnly()
+}
+
+func (h *HeadMeshConfig) IsEvmLatestEnabled() bool {
+	return h.IsEnabled() && (h.EvmLatest == nil || *h.EvmLatest)
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedEnabled() bool {
+	return h.IsEnabled() && h.EvmFinalized != nil && *h.EvmFinalized
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsEnabled() bool {
+	return h.IsEnabled() && h.SvmSlots != nil && *h.SvmSlots
 }
 
 // CachingStrategy controls write-side admission when combined with a response
@@ -520,6 +553,14 @@ type GrpcConnectorConfig struct {
 	// trustUserIdHeader. Enable only for trusted internal BDS backends; default
 	// false prevents leaking caller identities to third-party providers.
 	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
+
+	// GetHeaders are optional gRPC metadata key/value pairs attached only on
+	// cache Get() calls — never on bootstrap eth_chainId probes or background
+	// head polls (earliest/latest/finalized). Use for per-read hints (such as
+	// memory-only read tiers or cache routing tags) that must not affect chain
+	// discovery or head tracking. Keys must be lowercase per gRPC metadata
+	// rules; keys pinned in grpc.headers take precedence on collision.
+	GetHeaders map[string]string `yaml:"getHeaders,omitempty" json:"getHeaders,omitempty"`
 }
 
 type MemoryConnectorConfig struct {
