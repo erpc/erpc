@@ -10,6 +10,8 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"net"
+	"net/url"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -1936,17 +1938,249 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 	}
 }
 
-// nullSweep asks at once every upstream the leg may still select (next,
-// attempted), once one answered req's transaction lookup null (spec §6.4
-// null tx lookup): the null is the answer only when each of them gives it,
-// so a null asks them all anyway, and asked one after another it took the
-// sum of their round trips, the slowest's in full. It returns the first
-// non-empty answer and cancels the other asks; nil when none found the
-// transaction.
-func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, method string, next func() (common.Upstream, error), attempted map[string]struct{}, send func(context.Context, common.Upstream) (*common.NormalizedResponse, error)) *common.NormalizedResponse {
+// canonicalEndpointKey normalizes an upstream's endpoint URL, auth/proxy
+// routing metadata, and EVM pruning/availability capabilities so HTTP(S) and
+// WS(S) twins pointing at the exact same backend share one key while distinct
+// credentials, headers, proxy pools, or archive-vs-pruned twins stay distinct.
+func canonicalEndpointKey(u common.Upstream) string {
+	if u == nil {
+		return ""
+	}
+	cfg := u.Config()
+	if cfg == nil {
+		return "id:" + u.Id()
+	}
+	raw := strings.TrimSpace(cfg.Endpoint)
+	if raw == "" {
+		return "id:" + u.Id()
+	}
+	var b strings.Builder
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "id:" + u.Id()
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "http", "https", "ws", "wss":
+		b.WriteString("rpc://")
+		if parsed.User != nil {
+			b.WriteString(parsed.User.String())
+			b.WriteByte('@')
+		}
+		hostname := strings.ToLower(parsed.Hostname())
+		port := parsed.Port()
+		if (port == "80" && (scheme == "http" || scheme == "ws")) ||
+			(port == "443" && (scheme == "https" || scheme == "wss")) {
+			port = ""
+		}
+		if port != "" {
+			b.WriteString(net.JoinHostPort(hostname, port))
+		} else if strings.Contains(hostname, ":") {
+			b.WriteByte('[')
+			b.WriteString(hostname)
+			b.WriteByte(']')
+		} else {
+			b.WriteString(hostname)
+		}
+		b.WriteString(strings.TrimRight(parsed.EscapedPath(), "/"))
+		if parsed.RawQuery != "" {
+			b.WriteByte('?')
+			b.WriteString(parsed.RawQuery)
+		}
+	default:
+		b.WriteString("raw:")
+		b.WriteString(strings.TrimRight(raw, "/"))
+	}
+	if cfg.JsonRpc != nil {
+		if cfg.JsonRpc.ProxyPool != "" {
+			b.WriteString("|proxy=")
+			b.WriteString(cfg.JsonRpc.ProxyPool)
+		}
+		if len(cfg.JsonRpc.Headers) > 0 {
+			type headerPair struct {
+				k string
+				v string
+			}
+			pairs := make([]headerPair, 0, len(cfg.JsonRpc.Headers))
+			for k, v := range cfg.JsonRpc.Headers {
+				pairs = append(pairs, headerPair{k: strings.ToLower(strings.TrimSpace(k)), v: v})
+			}
+			slices.SortFunc(pairs, func(a, b headerPair) int {
+				if c := cmp.Compare(a.k, b.k); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.v, b.v)
+			})
+			for _, hp := range pairs {
+				b.WriteString("|h:")
+				b.WriteString(hp.k)
+				b.WriteByte('=')
+				b.WriteString(hp.v)
+			}
+		}
+	}
+	if cfg.Evm != nil {
+		if cfg.Evm.NodeType != "" {
+			b.WriteString("|nt=")
+			b.WriteString(string(cfg.Evm.NodeType))
+		}
+		if cfg.Evm.MaxAvailableRecentBlocks > 0 {
+			b.WriteString("|marb=")
+			b.WriteString(strconv.FormatInt(cfg.Evm.MaxAvailableRecentBlocks, 10))
+		}
+		if ba := cfg.Evm.BlockAvailability; ba != nil {
+			appendAvailabilityBoundKey(&b, "|lo:", ba.Lower)
+			appendAvailabilityBoundKey(&b, "|hi:", ba.Upper)
+		}
+	}
+	return b.String()
+}
+
+func appendAvailabilityBoundKey(b *strings.Builder, prefix string, bound *common.EvmAvailabilityBoundConfig) {
+	if bound == nil {
+		return
+	}
+	b.WriteString(prefix)
+	if bound.ExactBlock != nil {
+		b.WriteString("ex=")
+		b.WriteString(strconv.FormatInt(*bound.ExactBlock, 10))
+	}
+	if bound.LatestBlockMinus != nil {
+		b.WriteString("lm=")
+		b.WriteString(strconv.FormatInt(*bound.LatestBlockMinus, 10))
+	}
+	if bound.EarliestBlockPlus != nil {
+		b.WriteString("ep=")
+		b.WriteString(strconv.FormatInt(*bound.EarliestBlockPlus, 10))
+	}
+}
+
+// observedHeadFresh returns u's directly observed head (without optimistic
+// creditedHead extrapolation) and whether its head evidence is fresh within
+// the chain's FreshnessWindow. Fails closed when freshness timestamps are
+// missing or stale so idle pollDemand heads or stalled push sources never
+// certify an early null-receipt quorum.
+func (n *Network) observedHeadFresh(u common.Upstream) (int64, bool) {
+	if u == nil {
+		return 0, false
+	}
+	maxAge := health.FreshnessWindow(n.EvmBlockTime())
+	if maxAge <= 0 {
+		maxAge = 15 * time.Second
+	}
+	if n.metricsTracker != nil && n.sources.pushSource(u.Id()) {
+		hv, ok := n.metricsTracker.HashVote(u)
+		head := max(hv.Number, n.heldAtLeast(u.Id()))
+		if !ok || hv.Number <= 0 || hv.Expired || hv.At.IsZero() || time.Since(hv.At) > maxAge {
+			return head, false
+		}
+		return head, true
+	}
+	eu, ok := u.(common.EvmUpstream)
+	if !ok {
+		return 0, false
+	}
+	sp := eu.EvmStatePoller()
+	if sp == nil || sp.IsObjectNull() {
+		return 0, false
+	}
+	polled := sp.LatestBlock()
+	head := max(polled, n.heldAtLeast(u.Id()))
+	reportAt := sp.LatestReportAt()
+	if polled <= 0 || head <= 0 || reportAt.IsZero() || time.Since(reportAt) > maxAge {
+		return head, false
+	}
+	return head, true
+}
+
+// qualifiesForNullQuorum reports whether u's null receipt lookup may count
+// toward an early null-corroboration quorum: u must be an EVM upstream with a
+// fresh directly observed head at or above tip (both now and at answer time,
+// when headAtAnswer > 0) and must not declare or dynamically probe pruning or
+// upper-bound caps below tip.
+func (n *Network) qualifiesForNullQuorum(u common.Upstream, tip int64, headAtAnswer int64) bool {
+	if u == nil || tip <= 0 {
+		return false
+	}
+	head, fresh := n.observedHeadFresh(u)
+	if !fresh || head < tip {
+		return false
+	}
+	if headAtAnswer > 0 && headAtAnswer < tip {
+		return false
+	}
+	cfg := u.Config()
+	if cfg == nil || cfg.Evm == nil {
+		return false
+	}
+	if cfg.Evm.MaxAvailableRecentBlocks > 0 {
+		return false
+	}
+	if cfg.Evm.NodeType != "" && cfg.Evm.NodeType != common.EvmNodeTypeArchive {
+		return false
+	}
+	if ba := cfg.Evm.BlockAvailability; ba != nil {
+		if ba.Upper != nil && (ba.Upper.ExactBlock != nil || ba.Upper.LatestBlockMinus != nil || ba.Upper.EarliestBlockPlus != nil) {
+			return false
+		}
+		if ba.Lower != nil {
+			if ba.Lower.LatestBlockMinus != nil {
+				return false
+			}
+			if ba.Lower.ExactBlock != nil && *ba.Lower.ExactBlock > 0 {
+				return false
+			}
+			if ba.Lower.EarliestBlockPlus != nil && *ba.Lower.EarliestBlockPlus > 0 {
+				return false
+			}
+		}
+	}
+	if eu, ok := u.(common.EvmUpstream); ok {
+		minBound, maxBound := eu.EvmBlockAvailabilityBounds()
+		if minBound > 0 || (maxBound > 0 && maxBound < tip) {
+			return false
+		}
+	}
+	return true
+}
+
+// nullSweep corroborates a null transaction lookup once first answered req
+// null (spec §6.4 null tx lookup). It deduplicates canonical HTTP/WS endpoint
+// twins so the same backend endpoint is never asked twice, and for mined
+// receipt lookups when integrity.checks.nullTxLookup.params.quorum (>= 2) is
+// set settles early once that many fresh, tip-synced, unpruned distinct
+// endpoints agree on null. It returns the first non-empty answer and cancels
+// remaining in-flight asks without blocking the winning return, or nil when
+// none found the transaction.
+func (n *Network) nullSweep(
+	ctx context.Context,
+	req *common.NormalizedRequest,
+	method string,
+	first common.Upstream,
+	next func() (common.Upstream, error),
+	attempted map[string]struct{},
+	send func(context.Context, common.Upstream) (*common.NormalizedResponse, error),
+) *common.NormalizedResponse {
 	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
 	defer span.End()
+
+	seenEndpoints := make(map[string]int)
+	if first != nil {
+		seenEndpoints[canonicalEndpointKey(first)] = -1
+	}
+	// Seed endpoints that already answered empty in an earlier sibling leg so
+	// canonical twins are not re-queried across split hedge legs.
+	req.ErrorsByUpstream.Range(func(k, v any) bool {
+		prevUps, okU := k.(common.Upstream)
+		prevErr, okE := v.(error)
+		if okU && okE && prevUps != nil && common.HasErrorCode(prevErr, common.ErrCodeEndpointMissingData) {
+			seenEndpoints[canonicalEndpointKey(prevUps)] = -1
+		}
+		return true
+	})
+
 	var ups []common.Upstream
+	var dedupTwins []common.Upstream
 	for {
 		u, err := next()
 		if err != nil {
@@ -1963,30 +2197,208 @@ func (n *Network) nullSweep(ctx context.Context, req *common.NormalizedRequest, 
 			n.handleBlockSkip(ctx, span, &ulg, u, req, method, skipErr, retryable)
 			continue
 		}
+		key := canonicalEndpointKey(u)
+		if idx, dup := seenEndpoints[key]; dup {
+			if idx >= 0 {
+				newHead, newFresh := n.observedHeadFresh(u)
+				oldHead, oldFresh := n.observedHeadFresh(ups[idx])
+				if (newFresh && !oldFresh) || (newFresh == oldFresh && newHead > oldHead) {
+					dedupTwins = append(dedupTwins, ups[idx])
+					ups[idx] = u
+					continue
+				}
+			}
+			// Keep dedup-skipped twins reserved in ConsumedUpstreams while this
+			// sweep is active so a concurrent outer hedge leg cannot query them.
+			dedupTwins = append(dedupTwins, u)
+			continue
+		}
+		seenEndpoints[key] = len(ups)
 		ups = append(ups, u)
 	}
-	span.SetAttributes(attribute.Int("asked", len(ups)))
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type answer struct {
-		r   *common.NormalizedResponse
-		err error
-	}
-	answers := make(chan answer, len(ups))
-	for _, u := range ups {
-		go func() {
-			r, err := send(ctx, u)
-			answers <- answer{r, err}
-		}()
-	}
-	for range ups {
-		a := <-answers
-		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
-			span.SetAttributes(attribute.String("outcome", "found"))
-			return a.r
+	dedupSkipped := len(dedupTwins)
+	freeDedupTwins := func() {
+		for _, u := range dedupTwins {
+			req.ConsumedUpstreams.Delete(u)
 		}
 	}
-	span.SetAttributes(attribute.String("outcome", "null"))
+
+	filteredHedge := len(common.HedgeSkipTagsOf(ctx)) > 0
+	quorum := 0
+	// Apply opt-in quorum only to mined receipt lookups (eth_getTransactionReceipt)
+	// so pending/mempool eth_getTransactionByHash queries still sweep every
+	// unique backend.
+	if !filteredHedge && method == "eth_getTransactionReceipt" {
+		quorum = evm.NullTxLookupQuorum(n, req)
+	}
+
+	type sweepCandidate struct {
+		u    common.Upstream
+		qual bool
+	}
+	cands := make([]sweepCandidate, len(ups))
+	for i, u := range ups {
+		cands[i] = sweepCandidate{u: u}
+	}
+
+	tip := int64(0)
+	corroborated := 0
+	remainingQualifying := 0
+	if quorum >= 2 {
+		if h := req.EvmHead(); h != nil && h.Latest > tip {
+			tip = h.Latest
+		}
+		if nh := n.EvmHead(ctx, req); nh.Latest > tip {
+			tip = nh.Latest
+		}
+		for _, sv := range req.SelectableUpstreams() {
+			if oh, _ := n.observedHeadFresh(sv); oh > tip {
+				tip = oh
+			}
+		}
+		if tip <= 0 {
+			// Cold start / no head telemetry yet: sweep all deduplicated
+			// upstreams in parallel rather than guessing tip freshness.
+			quorum = 0
+		} else {
+			if n.qualifiesForNullQuorum(first, tip, req.HeadAtError(first)) {
+				corroborated = 1
+			}
+			// Snapshot qualification once per candidate before partitioning so
+			// remainingQualifying and launch() stay strictly consistent even if
+			// freshness expires mid-sweep.
+			var qualCands, nonQualCands []sweepCandidate
+			for _, u := range ups {
+				q := n.qualifiesForNullQuorum(u, tip, 0)
+				if q {
+					qualCands = append(qualCands, sweepCandidate{u: u, qual: true})
+				} else {
+					nonQualCands = append(nonQualCands, sweepCandidate{u: u, qual: false})
+				}
+			}
+			remainingQualifying = len(qualCands)
+			cands = append(qualCands, nonQualCands...)
+			if corroborated+remainingQualifying < quorum {
+				// Quorum is mathematically unreachable with the current pool;
+				// sweep all unique peers in parallel (1 RTT) instead of serially.
+				quorum = 0
+			}
+		}
+	}
+
+	if len(cands) == 0 {
+		settled := false
+		if !filteredHedge && ctx.Err() == nil && req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey) {
+			req.MarkNullTxSettled()
+			settled = true
+		}
+		if !settled {
+			freeDedupTwins()
+		}
+		span.SetAttributes(attribute.Int("asked", 0), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
+		return nil
+	}
+
+	sweepCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type answer struct {
+		u            common.Upstream
+		r            *common.NormalizedResponse
+		err          error
+		qualAtLaunch bool
+	}
+	answers := make(chan answer, len(cands))
+	inFlight := 0
+	inFlightQual := 0
+	nextIdx := 0
+	launch := func() {
+		cand := cands[nextIdx]
+		nextIdx++
+		qual := quorum >= 2 && cand.qual
+		if qual {
+			remainingQualifying--
+			inFlightQual++
+		}
+		inFlight++
+		go func(target common.Upstream, q bool) {
+			r, err := send(sweepCtx, target)
+			answers <- answer{u: target, r: r, err: err, qualAtLaunch: q}
+		}(cand.u, qual)
+	}
+
+	if quorum >= 2 {
+		need := max(1, quorum-corroborated)
+		for nextIdx < len(cands) && inFlight < need {
+			launch()
+		}
+	} else {
+		for nextIdx < len(cands) {
+			launch()
+		}
+	}
+
+	freeUnlaunched := func() {
+		for i := nextIdx; i < len(cands); i++ {
+			req.ConsumedUpstreams.Delete(cands[i].u)
+		}
+	}
+
+	for inFlight > 0 {
+		a := <-answers
+		inFlight--
+		if a.qualAtLaunch {
+			inFlightQual--
+		}
+		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
+			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "found"))
+			return a.r
+		}
+		cleanNull := a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultAbsent
+
+		if quorum >= 2 {
+			if cleanNull && a.qualAtLaunch && n.qualifiesForNullQuorum(a.u, tip, req.HeadAtError(a.u)) {
+				corroborated++
+				if corroborated >= quorum {
+					if ctx.Err() == nil {
+						req.MarkNullTxSettled()
+					} else {
+						freeUnlaunched()
+						freeDedupTwins()
+					}
+					span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
+					return nil
+				}
+			}
+			if sweepCtx.Err() != nil {
+				continue
+			}
+			if corroborated+inFlightQual+remainingQualifying < quorum {
+				// Quorum is no longer reachable; launch remaining unique peers
+				// in parallel rather than degrading to serial 1-by-1 waves.
+				quorum = 0
+				for nextIdx < len(cands) {
+					launch()
+				}
+			} else {
+				need := max(1, quorum-corroborated)
+				for nextIdx < len(cands) && inFlight < need {
+					launch()
+				}
+			}
+		}
+	}
+
+	freeUnlaunched()
+	settled := false
+	if !filteredHedge && ctx.Err() == nil && req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey) {
+		req.MarkNullTxSettled()
+		settled = true
+	}
+	if !settled {
+		freeDedupTwins()
+	}
+	span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
 	return nil
 }
 
@@ -3873,7 +4285,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
-						found := n.nullSweep(loopCtx, effectiveReq, method, nextUpstream, attempted, send)
+						found := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
 						if found == nil {
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits
@@ -4004,6 +4416,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// consume the request-wide MarkEscalatedToFallbacks() CAS while
 			// excluding a tagged fallback the primary leg still needs).
 			if (bestResp == nil || (!failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) && emptyIsMiss(execSpanCtx))) &&
+				!effectiveReq.NullTxSettled() &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
 				n.cfg.Failover.Enabled() && !failsafeExecutor.runsConsensus(effectiveReq) &&
 				!n.isStatefulMethod(method) {
@@ -4068,7 +4481,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if rd := effectiveReq.Directives(); rd != nil && !rd.RetryEmpty {
 			retryEmptyDisabled = true
 		}
-		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp)) {
+		if bestResp != nil && (failsafeExecutor.runsConsensus(effectiveReq) || retryEmptyDisabled || !hasRetryablePeerErr.Load() || failsafeExecutor.acceptsResult(execSpanCtx, method, bestResp) || effectiveReq.NullTxSettled()) {
 			// Before returning a final non-consensus literal JSON `null` for
 			// eth_getLogs (which the network post-forward hook will rewrite to
 			// `[]` for client compatibility), run the same logsGate / logsProbe

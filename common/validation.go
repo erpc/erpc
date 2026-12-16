@@ -2420,6 +2420,21 @@ func (s *IntegritySettings) validate() error {
 		if oc != nil && oc.OnFailure != "" && !isIntegrityBehavior(oc.OnFailure) {
 			return fmt.Errorf("integrity.checks.%s.onFailure '%s' is invalid (an unknown value silently keeps the default), must be one of: recordOnly | hardReject | off", id, oc.OnFailure)
 		}
+		if id == "nullTxLookup" && oc != nil && len(oc.Params) > 0 {
+			for k, v := range oc.Params {
+				if k != "quorum" {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.%s is not a known param; supported params: quorum", k)
+				}
+				raw := strings.TrimSpace(v)
+				if raw == "" {
+					continue
+				}
+				q, err := strconv.Atoi(raw)
+				if err != nil || q < 2 {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.quorum '%s' is invalid; must be an integer >= 2", v)
+				}
+			}
+		}
 	}
 	if ib := s.InvalidBehavior; ib != nil {
 		if ib.Finalized != "" && !isIntegrityBehavior(ib.Finalized) {

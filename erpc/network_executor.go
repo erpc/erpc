@@ -1059,7 +1059,7 @@ func (e *networkExecutor) runHedge(
 // Held for the hedge, every null waited a hedge delay and a second sweep for
 // a transaction that a block or mempool rarely brought within it.
 func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
-	return !consensusSlot && req.EveryUpstreamAnsweredEmpty() && evm.NullTxLookupOn(req.Network(), req)
+	return !consensusSlot && (req.NullTxSettled() || req.EveryUpstreamAnsweredEmpty()) && evm.NullTxLookupOn(req.Network(), req)
 }
 
 func allUpstreamsExhaustedPermanently(ctx context.Context, req *common.NormalizedRequest, uxe *common.ErrUpstreamsExhausted) bool {
