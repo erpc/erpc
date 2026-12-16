@@ -2112,8 +2112,11 @@ func (r *NormalizedRequest) NullTxSettled() bool {
 
 // EveryCanonicalUpstreamAnsweredEmpty reports whether every selectable upstream
 // either answered empty/permanently itself or shares a canonical key (as
-// produced by keyFn) with a selectable upstream that did. A transient error or
-// an upstream still in flight on a distinct canonical endpoint returns false.
+// produced by keyFn) with a selectable upstream that explicitly answered empty
+// (ErrCodeEndpointMissingData). A transient error, an arbitrary non-retryable
+// error (such as ErrEndpointUnsupported or ErrEndpointUnauthorized) on a twin,
+// or an upstream still in flight on a distinct canonical endpoint does not
+// cover unanswered twins.
 func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstream) string) bool {
 	if r == nil || keyFn == nil {
 		return r.EveryUpstreamAnsweredEmpty()
@@ -2122,7 +2125,7 @@ func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstr
 	defer r.upstreamMutex.Unlock()
 
 	selectable := 0
-	var answeredKeys map[string]struct{}
+	var emptyKeys map[string]struct{}
 	var unanswered []Upstream
 	for _, upstream := range r.upstreamList {
 		if !r.matchesUseUpstreamLocked(upstream) {
@@ -2135,19 +2138,22 @@ func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstr
 			continue
 		}
 		err, _ := stored.(error)
-		if err == nil || (!HasErrorCode(err, ErrCodeEndpointMissingData) && IsRetryableTowardsUpstream(err)) {
+		isEmpty := HasErrorCode(err, ErrCodeEndpointMissingData)
+		if err == nil || (!isEmpty && IsRetryableTowardsUpstream(err)) {
 			return false
 		}
-		if answeredKeys == nil {
-			answeredKeys = make(map[string]struct{})
+		if isEmpty {
+			if emptyKeys == nil {
+				emptyKeys = make(map[string]struct{})
+			}
+			emptyKeys[keyFn(upstream)] = struct{}{}
 		}
-		answeredKeys[keyFn(upstream)] = struct{}{}
 	}
 	if selectable == 0 {
 		return false
 	}
 	for _, upstream := range unanswered {
-		if _, covered := answeredKeys[keyFn(upstream)]; !covered {
+		if _, covered := emptyKeys[keyFn(upstream)]; !covered {
 			return false
 		}
 	}

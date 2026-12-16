@@ -134,11 +134,17 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 }
 
 // NullTxLookupQuorum returns the configured null-corroboration quorum for
-// integrity.checks.nullTxLookup (params.quorum), or 0 when unset (sweep every
-// unique canonical endpoint).
+// integrity.checks.nullTxLookup (params.quorum, minimum 2), or 0 when unset or
+// when nullTxLookup itself is disabled (sweep every unique canonical endpoint).
 func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
-	if !NullTxLookupOn(n, req) || n == nil || n.Config() == nil || n.Config().Integrity == nil {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
 		return 0
+	}
+	if req != nil {
+		method, _ := req.Method()
+		if method != "eth_getTransactionReceipt" && method != "eth_getTransactionByHash" {
+			return 0
+		}
 	}
 	selector := ""
 	if req != nil {
@@ -151,7 +157,7 @@ func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
 		return 0
 	}
 	oc := s.Checks[integrity.NullTxLookup]
-	if oc == nil || len(oc.Params) == 0 {
+	if oc == nil || (oc.Enabled != nil && !*oc.Enabled) || len(oc.Params) == 0 {
 		return 0
 	}
 	raw := strings.TrimSpace(oc.Params["quorum"])
@@ -159,7 +165,7 @@ func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
 		return 0
 	}
 	q, err := strconv.Atoi(raw)
-	if err != nil || q <= 0 {
+	if err != nil || q < 2 {
 		return 0
 	}
 	return q

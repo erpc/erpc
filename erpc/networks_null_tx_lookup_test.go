@@ -265,6 +265,98 @@ func TestCanonicalEndpointKey(t *testing.T) {
 		canonicalEndpointKey(mk("u2", "")),
 		"empty endpoints must fall back to distinct upstream IDs",
 	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(mk("u1", "https://keyA:s@rpc.example.com/v1")),
+		canonicalEndpointKey(mk("u2", "https://keyB:s@rpc.example.com/v1")),
+		"distinct HTTP basic auth credentials must not collide",
+	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(mk("u1", "https://rpc.example.com/a%2Fb")),
+		canonicalEndpointKey(mk("u2", "https://rpc.example.com/a/b")),
+		"escaped path segments must not collide with raw slashes",
+	)
+	assert.Equal(t,
+		canonicalEndpointKey(mk("u-v6-http", "http://[::1]:80/rpc")),
+		canonicalEndpointKey(mk("u-v6-ws", "ws://[::1]/rpc/")),
+		"IPv6 HTTP/WS twins with default port must collapse cleanly",
+	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(mk("u-slash1", "/")),
+		canonicalEndpointKey(mk("u-slash2", "/")),
+		"hostless malformed endpoints must fall back to distinct upstream IDs",
+	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(mk("u-raw-rpc", "rpc://node.example.com/v1")),
+		canonicalEndpointKey(mk("u-https", "https://node.example.com/v1")),
+		"literal custom rpc:// scheme must not collide with normalized https://",
+	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(&stubEndpointUpstream{
+			id: "u-hdr-a",
+			cfg: &common.UpstreamConfig{
+				Id:       "u-hdr-a",
+				Endpoint: "https://gateway.example.com/rpc",
+				JsonRpc:  &common.JsonRpcUpstreamConfig{Headers: map[string]string{"Authorization": "Bearer a"}},
+			},
+		}),
+		canonicalEndpointKey(&stubEndpointUpstream{
+			id: "u-hdr-b",
+			cfg: &common.UpstreamConfig{
+				Id:       "u-hdr-b",
+				Endpoint: "https://gateway.example.com/rpc",
+				JsonRpc:  &common.JsonRpcUpstreamConfig{Headers: map[string]string{"Authorization": "Bearer b"}},
+			},
+		}),
+		"distinct JSON-RPC headers must not collide",
+	)
+	assert.NotEqual(t,
+		canonicalEndpointKey(&stubEndpointUpstream{
+			id: "u-full",
+			cfg: &common.UpstreamConfig{
+				Id:       "u-full",
+				Endpoint: "https://node.example.com/v1",
+				Evm:      &common.EvmUpstreamConfig{NodeType: common.EvmNodeTypeFull},
+			},
+		}),
+		canonicalEndpointKey(&stubEndpointUpstream{
+			id: "u-archive",
+			cfg: &common.UpstreamConfig{
+				Id:       "u-archive",
+				Endpoint: "wss://node.example.com/v1",
+				Evm:      &common.EvmUpstreamConfig{NodeType: common.EvmNodeTypeArchive},
+			},
+		}),
+		"pruned full node and archive twin must not collapse",
+	)
+}
+
+func TestNullTxLookup_IntegrityConfigValidation(t *testing.T) {
+	t.Parallel()
+	valid := &common.IntegrityConfig{
+		IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{
+				integrity.NullTxLookup: {Enabled: util.BoolPtr(true), Params: map[string]string{"quorum": "2"}},
+			},
+		},
+	}
+	assert.NoError(t, valid.Validate())
+
+	for _, bad := range []map[string]string{
+		{"quorum": "1"},
+		{"quorum": "0"},
+		{"quorum": "-2"},
+		{"quorum": "two"},
+		{"quorom": "2"},
+	} {
+		cfg := &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.NullTxLookup: {Enabled: util.BoolPtr(true), Params: bad},
+				},
+			},
+		}
+		assert.Error(t, cfg.Validate(), "params %v must be rejected loudly at config load", bad)
+	}
 }
 
 func TestNullSweep_CanonicalEndpointDeduplication(t *testing.T) {
@@ -631,5 +723,148 @@ func TestNullSweep_BoundedQuorum(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, jrr.GetResultString(), "0xrecovered", "must recover tx when quorum=2 was not reached due to transient peer error")
 		assert.GreaterOrEqual(t, c2.Load(), int64(2))
+	})
+
+	t.Run("prioritizes qualifying tip-synced peers before pruned or lagging peers", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var cQual1, cPruned, cLag, cQual2 atomic.Int64
+		mkNull := func(head string, counter *atomic.Int64) string {
+			srv, _ := startFakeEvmServerWithHeads(t, head, "0x400", func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_getTransactionReceipt" {
+					counter.Add(1)
+					return nil, nil
+				}
+				return "0x0", nil
+			})
+			return srv.URL
+		}
+		latestMinus := int64(100)
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-qual1", Type: common.UpstreamTypeEvm, Endpoint: mkNull("0x500", &cQual1), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-pruned", Type: common.UpstreamTypeEvm, Endpoint: mkNull("0x500", &cPruned), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour), BlockAvailability: &common.EvmBlockAvailabilityConfig{Lower: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: &latestMinus}}}},
+			{Id: "c-lag", Type: common.UpstreamTypeEvm, Endpoint: mkNull("0x4fc", &cLag), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "d-qual2", Type: common.UpstreamTypeEvm, Endpoint: mkNull("0x500", &cQual2), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "eth_getTransactionReceipt",
+			Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(600 * time.Millisecond)},
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+		network.cfg.Integrity = quorumIntegrity("2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x000000000000000000000000000000000000000000000000000000000000c0de"]}`))
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		assert.Equal(t, int64(1), cQual1.Load())
+		assert.Equal(t, int64(1), cQual2.Load(), "d-qual2 must be partitioned ahead of pruned and lagging peers")
+		assert.Equal(t, int64(0), cPruned.Load(), "pruned peer must not be queried before qualifying d-qual2")
+		assert.Equal(t, int64(0), cLag.Load(), "lagging peer must not be queried before qualifying d-qual2")
+	})
+
+	t.Run("preserves LastValidResponse null fallback when third peer 503 exhausts retries", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mkNull := func() string {
+			srv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_getTransactionReceipt" {
+					return nil, nil
+				}
+				return "0x0", nil
+			})
+			return srv.URL
+		}
+		errSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getTransactionReceipt" {
+				return nil, &jsonRpcErr{Code: -32000, Message: "backend overloaded"}
+			}
+			return "0x0", nil
+		})
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-u1", Type: common.UpstreamTypeEvm, Endpoint: mkNull(), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-u2", Type: common.UpstreamTypeEvm, Endpoint: mkNull(), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "c-err", Type: common.UpstreamTypeEvm, Endpoint: errSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "eth_getTransactionReceipt",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 2, Delay: common.Duration(5 * time.Millisecond)},
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x000000000000000000000000000000000000000000000000000000000000f00d"]}`))
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+		req.SetNetwork(network)
+		_, _ = network.Forward(ctx, req)
+
+		lv := req.LastValidResponse()
+		require.NotNil(t, lv, "LastValidResponse must remain preserved as null fallback after sweep")
+		jrr, jerr := lv.JsonRpcResponse()
+		require.NoError(t, jerr)
+		assert.Equal(t, "null", jrr.GetResultString())
+	})
+
+	t.Run("eth_getTransactionByHash sweeps all unique peers even when quorum=2 is set", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var c1, c2, c3 atomic.Int64
+		mkNull := func(counter *atomic.Int64) string {
+			srv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_getTransactionByHash" {
+					counter.Add(1)
+					return nil, nil
+				}
+				return "0x0", nil
+			})
+			return srv.URL
+		}
+		mempoolSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, _ []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_getTransactionByHash" {
+				c3.Add(1)
+				return map[string]any{"hash": "0xpendingtx"}, nil
+			}
+			return "0x0", nil
+		})
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-u1", Type: common.UpstreamTypeEvm, Endpoint: mkNull(&c1), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-u2", Type: common.UpstreamTypeEvm, Endpoint: mkNull(&c2), Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "c-u3", Type: common.UpstreamTypeEvm, Endpoint: mempoolSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		failsafeCfg := []*common.FailsafeConfig{{
+			MatchMethod: "eth_getTransactionByHash",
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, failsafeCfg)
+		network.cfg.Integrity = quorumIntegrity("2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["0xpendingtx"]}`))
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, jrr.GetResultString(), "0xpendingtx", "eth_getTransactionByHash must still sweep 3rd peer for pending mempool tx")
+		assert.Equal(t, int64(1), c3.Load())
+	})
+
+	t.Run("EveryCanonicalUpstreamAnsweredEmpty does not let non-retryable error cover unanswered twin", func(t *testing.T) {
+		t.Parallel()
+		u1 := &stubEndpointUpstream{id: "u1-ws", cfg: &common.UpstreamConfig{Id: "u1-ws", Endpoint: "wss://node.example.com/v1"}}
+		u2 := &stubEndpointUpstream{id: "u2-http", cfg: &common.UpstreamConfig{Id: "u2-http", Endpoint: "https://node.example.com/v1"}}
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x1"]}`))
+		req.SetUpstreams([]common.Upstream{u1, u2})
+		req.ErrorsByUpstream.Store(u1, common.NewErrEndpointUnsupported(fmt.Errorf("ws disabled")))
+		assert.False(t, req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey), "ErrEndpointUnsupported on u1-ws must not cover unanswered HTTP twin u2-http")
+
+		req.ErrorsByUpstream.Store(u1, common.NewErrEndpointMissingData(fmt.Errorf("null"), u1))
+		assert.True(t, req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey), "explicit ErrEndpointMissingData on u1-ws covers canonical twin u2-http")
 	})
 }
