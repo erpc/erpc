@@ -466,7 +466,7 @@ func GrpcBdsServes(method string) bool {
 func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -598,7 +598,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -663,7 +663,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []map[string]interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -797,7 +797,7 @@ func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn,
 func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -853,7 +853,7 @@ func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, c
 func (c *GenericGrpcBdsClient) handleGetTransactionReceipt(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -958,7 +958,7 @@ func (c *GenericGrpcBdsClient) handleChainId(ctx context.Context, conn *bdsConn,
 func (c *GenericGrpcBdsClient) handleGetBlockReceipts(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
@@ -1201,7 +1201,7 @@ var errSvmEncodingUnsupported = errors.New("svm getBlock encoding not served by 
 func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
