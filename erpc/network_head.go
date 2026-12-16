@@ -961,8 +961,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		computed, moved := n.headsComputed(), t.CreditMoved()
 		for _, u := range out {
 			var r holdRank
+			proved := n.hasHoldProof(u, bn, credit, nil)
 			switch held, status := t.HoldAt(u.Id(), uint64(bn), retry); {
-			case n.mayHold(u, bn, credit, nil):
+			case proved:
 			case status == evm.HoldKnown:
 				r.at = held
 			case retry:
@@ -970,13 +971,16 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			case status == evm.HoldLacked:
 				r.tier = 1
 			}
+			if !proved && isHeadUpperBound(u) {
+				r.tier += 2
+			}
 			rank[u.Id()] = r
 		}
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), rank[a.Id()].compare(rank[b.Id()]))
 		})
 		top := rank[out[0].Id()]
-		if top.tier > 0 {
+		if top.tier == 1 || top.tier >= 3 {
 			return out
 		}
 		due := top.at
@@ -1130,21 +1134,28 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
-// (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals stay in selection order.
+// (mayHold), then unproved unbounded upstreams before unproved live-head-guarded
+// upstreams (upper.latestBlockMinus: 0), each ordered by when each most likely
+// holds it (ChainTracker.HoldAt), then unmeasured, then only-lacked; equals
+// stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
 		r := holdRank{tier: 2}
-		if n.mayHold(u, block, credit, nil) {
+		if n.hasHoldProof(u, block, credit, nil) {
 			r = holdRank{tier: 0}
-		} else if t != nil {
-			switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
-			case evm.HoldKnown:
-				r = holdRank{tier: 1, at: held}
-			case evm.HoldLacked:
-				r = holdRank{tier: 3}
+		} else {
+			if t != nil {
+				switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
+				case evm.HoldKnown:
+					r = holdRank{tier: 1, at: held}
+				case evm.HoldLacked:
+					r = holdRank{tier: 3}
+				}
+			}
+			if isHeadUpperBound(u) {
+				r.tier += 3
 			}
 		}
 		rank[u.Id()] = r
