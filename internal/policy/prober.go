@@ -445,10 +445,9 @@ func isProbeUnsafeMethod(method string) bool {
 	if method == "" {
 		return true // unknown method → skip
 	}
-	// SVM write set (bare, unprefixed names): sendTransaction,
-	// sendRawTransaction, requestAirdrop. Mirroring a broadcast is a
-	// duplicate wire send; mirroring requestAirdrop double-airdrops.
-	if svm.IsNonRetryableWriteMethod(method) {
+	// Never mirror any signed transaction broadcast (EVM or SVM) or
+	// non-idempotent SVM write (requestAirdrop) as a background probe.
+	if common.IsTxBroadcastMethod(method) || svm.IsNonRetryableWriteMethod(method) {
 		return true
 	}
 	// Lowercase prefix check — covers eth_sendRawTransaction,

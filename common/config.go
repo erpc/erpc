@@ -3293,6 +3293,14 @@ type SvmNetworkConfig struct {
 	// same (poll), matching the opt-in skip framing.
 	SkipProcessedSlotProbe bool `yaml:"skipProcessedSlotProbe,omitempty" json:"skipProcessedSlotProbe,omitempty"`
 
+	// IdempotentTransactionBroadcast enables idempotency handling for SVM
+	// sendTransaction / sendRawTransaction. When enabled (default), preflight
+	// AlreadyProcessed rejections are converted into synthetic success responses
+	// carrying the signed transaction's first base58 signature so broadcast
+	// fan-out and client retries remain idempotent.
+	// Set to false to disable this behavior and return raw upstream errors.
+	IdempotentTransactionBroadcast *bool `yaml:"idempotentTransactionBroadcast,omitempty" json:"idempotentTransactionBroadcast,omitempty"`
+
 	// MaxFinalizedSlotLag bounds how many slots an upstream's FinalizedSlot may
 	// trail the pool's highest FinalizedSlot before it is excluded from
 	// consensus voting on finalized data. Only applied when a consensus policy

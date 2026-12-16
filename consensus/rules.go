@@ -1008,10 +1008,12 @@ var shortCircuitRules = []shortCircuitRule{
 			if best.Count < a.config.agreementThreshold {
 				return false
 			}
-			// A node-local refusal of a broadcast ("nonce too high" from a node
-			// behind the sender's last mined transaction, "underpriced") does not
-			// bind an outstanding participant, and any acceptance wins.
-			if isTxBroadcastMethod(a.method) && a.hasRemaining() && common.IsRetryableExecutionException(best.RepresentativeError) {
+			// For tx broadcasts, any single valid tx hash/signature overrides any
+			// number of errors (consensusRules[0]). A node-local refusal
+			// ("nonce too high", "underpriced", lagging blockhash, preflight drift)
+			// does not bind an outstanding participant, so never short-circuit to
+			// an error while other broadcast participants are still in flight.
+			if isTxBroadcastMethod(a.method) && a.hasRemaining() {
 				return false
 			}
 			// Don't short-circuit when preferHighestValueFor is configured for this method;

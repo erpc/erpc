@@ -4346,19 +4346,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						lastErr = common.NewErrEndpointContentValidation(
 							fmt.Errorf("upstream responded malformed broadcast acknowledgment"), u,
 						)
-						// Outside consensus, Solana broadcasts enforce single
-						// dispatch: the node already returned HTTP 200 after
-						// receiving the signed transaction, so surface a
-						// non-retryable validation error instead of replaying
-						// to another vendor (keep EVM sweeps and explicit
-						// consensus broadcast voting intact).
-						if n.cfg.Architecture == common.ArchitectureSvm && !failsafeExecutor.runsConsensus(effectiveReq) {
-							lastErr = common.NewErrEndpointClientSideException(lastErr).WithRetryableTowardNetwork(false)
-							effectiveReq.ErrorsByUpstream.Store(u, lastErr)
-							common.SetTraceSpanError(loopSpan, lastErr)
-							loopSpan.End()
-							return nil, lastErr
-						}
 						effectiveReq.ErrorsByUpstream.Store(u, lastErr)
 						hasRetryablePeerErr.Store(true)
 						common.SetTraceSpanError(loopSpan, lastErr)
@@ -5497,9 +5484,13 @@ func (n *Network) handleMultiplexing(ctx context.Context, lg *zerolog.Logger, re
 		return nil, nil, nil
 	}
 
-	// A non-retryable write (e.g. creating a filter) must reach an upstream
-	// once per call, so it is never shared with a concurrent identical call.
-	if method, _ := req.Method(); evm.IsNonRetryableWriteMethod(method) || svm.IsNonRetryableWriteMethod(method) {
+	// Non-retryable writes (e.g. creating a filter, requestAirdrop) and signed
+	// transaction broadcasts (eth_sendRawTransaction, sendTransaction,
+	// sendRawTransaction) must reach an upstream per call, so they are never
+	// coalesced with a concurrent identical call.
+	if method, _ := req.Method(); common.IsTxBroadcastMethod(method) ||
+		evm.IsNonRetryableWriteMethod(method) ||
+		svm.IsNonRetryableWriteMethod(method) {
 		return nil, nil, nil
 	}
 
