@@ -1876,3 +1876,119 @@ func TestExecuteGetLogsSubRequests_MergedResponseSizeBudget(t *testing.T) {
 		assert.Greater(t, size, 200, "all four pieces should have been merged")
 	})
 }
+
+type mockBudgetNetwork struct {
+	mockNetwork
+	budgets map[string]*common.RateLimitBudgetConfig
+}
+
+func (m *mockBudgetNetwork) GetRateLimitBudgetConfig(budgetId string) *common.RateLimitBudgetConfig {
+	if m == nil || m.budgets == nil {
+		return nil
+	}
+	return m.budgets[budgetId]
+}
+
+func TestProjectAndNetworkPreForward_GetLogsMaxAllowedRangeByBudget(t *testing.T) {
+	ctx := context.Background()
+	budgets := map[string]*common.RateLimitBudgetConfig{
+		"public-tier": {
+			Id: "public-tier",
+			GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+				"evm:143": 2000,
+			},
+		},
+		"vip-tier": {
+			Id:                     "vip-tier",
+			GetLogsMaxAllowedRange: 50000,
+		},
+	}
+
+	makeNet := func(networkId string, defaultCap int64) *mockBudgetNetwork {
+		n := &mockBudgetNetwork{budgets: budgets}
+		n.On("Id").Return(networkId).Maybe()
+		n.On("Label").Return(networkId).Maybe()
+		n.On("ProjectId").Return("test_project").Maybe()
+		n.On("Config").Return(&common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm: &common.EvmNetworkConfig{
+				GetLogsMaxAllowedRange: defaultCap,
+			},
+		}).Maybe()
+		return n
+	}
+
+	makeLogsReq := func(from, to int64, budget string) *common.NormalizedRequest {
+		fromHex, _ := common.NormalizeHex(from)
+		toHex, _ := common.NormalizeHex(to)
+		jrq := common.NewJsonRpcRequest("eth_getLogs", []interface{}{
+			map[string]interface{}{"fromBlock": fromHex, "toBlock": toHex},
+		})
+		nq := common.NewNormalizedRequestFromJsonRpcRequest(jrq)
+		if budget != "" {
+			nq.SetUser(&common.User{Id: "caller", RateLimitBudget: budget})
+		}
+		return nq
+	}
+
+	t.Run("budget per-network cap tighter than network default rejects at project and network pre-forward", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+
+		// 2001 blocks rejected for public-tier
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1000, 3000, "public-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+		assert.Contains(t, err.Error(), "2000")
+
+		// Backstop in networkPreForward enforces the same cap
+		handled, _, err = networkPreForward_eth_getLogs(ctx, n, nil, makeLogsReq(1000, 3000, "public-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+
+		// Exactly 2000 blocks allowed for public-tier
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1001, 3000, "public-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("other networks keep network default when budget only caps one chain", func(t *testing.T) {
+		n := makeNet("evm:1", 20000)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, "public-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("unknown budget or unauthenticated request falls back to network default", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+
+		// Paying customer with a budget not defined in eRPC gets network default (20k)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, "paid-tier-external"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		// Over network default still rejected
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 20001, "paid-tier-external"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+
+		// No user gets network default
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, ""))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("budget cap wider than network default allows larger range for vip budget", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 30000, "vip-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 50001, "vip-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+	})
+}

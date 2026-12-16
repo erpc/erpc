@@ -524,9 +524,22 @@ func (a *consensusAnalysis) getLeaderFirstErrorIncludingInfra() error {
 
 // --- Helper and Utility Functions ---
 
+// isClientLimitExceededError reports whether err is -38026
+// (ClientLimitExceededError), a local node limit such as --rpc.gascap rather
+// than chain state. It must neither count as a consensus vote nor collide with
+// generic infrastructure timeouts in the all-infrastructure fallback.
+func isClientLimitExceededError(err error) bool {
+	var jre *common.ErrJsonRpcExceptionInternal
+	return errors.As(err, &jre) && jre.NormalizedCode() == -38026
+}
+
 // isConsensusValidError checks if an error can be part of consensus (e.g., EVM revert).
+// Local node limit refusals (-38026) do not vote so low-cap nodes cannot outvote
+// a participant capable of running the request; other execution exceptions
+// (including network-retryable broadcast reverts) keep their existing vote.
 func isConsensusValidError(err error) bool {
-	return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException)
+	return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) &&
+		!isClientLimitExceededError(err)
 }
 
 // isAgreedUponError checks for errors that are not execution-related but can be agreed upon (e.g., invalid params).
@@ -610,7 +623,11 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 		r.CachedResponseType = errorResponseType(r.Err)
 		r.CachedHash, _ = resultOrErrorToHash(r, ctx, config)
 		if r.CachedHash == "" {
-			r.CachedHash = "error:generic"
+			if isClientLimitExceededError(r.Err) {
+				r.CachedHash = "error:client_limit_exceeded"
+			} else {
+				r.CachedHash = "error:generic"
+			}
 		}
 		r.CachedResponseSize = 0
 		return

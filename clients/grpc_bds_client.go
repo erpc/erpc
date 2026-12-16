@@ -471,7 +471,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -603,7 +603,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -668,7 +668,7 @@ func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn,
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -802,7 +802,7 @@ func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, c
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -858,7 +858,7 @@ func (c *GenericGrpcBdsClient) handleGetTransactionReceipt(ctx context.Context, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -963,7 +963,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockReceipts(ctx context.Context, conn 
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -1074,9 +1074,10 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers and, when
+// WithHeaders returns ctx carrying any existing outgoing metadata merged with
+// the configured grpc.headers (configured keys win on collision) and, when
 // grpc.forwardUserId is enabled, req's user id as outgoing metadata; ctx
-// unchanged when there is neither.
+// unchanged when there is none.
 func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
 	if c == nil {
 		return ctx
@@ -1090,13 +1091,22 @@ func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.Norm
 	if len(c.headers) == 0 && userId == "" {
 		return ctx
 	}
-	md := make(metadata.MD, len(c.headers)+1)
+	existing, hasExisting := metadata.FromOutgoingContext(ctx)
+	md := make(metadata.MD, len(c.headers)+len(existing)+1)
+	// Preserve per-call outgoing metadata (such as connector getHeaders) and
+	// overlay configured grpc.headers so operator-pinned keys always win on
+	// collision.
+	if hasExisting {
+		for k, vals := range existing {
+			md[k] = append([]string(nil), vals...)
+		}
+	}
 	for k, v := range c.headers {
 		md.Set(k, v)
 	}
-	// Trusted BDS backends (such as Prism's per-caller cold-read pool) read
-	// this key when opted in via grpc.forwardUserId. A value the operator
-	// pinned in grpc.headers wins, so one upstream sees one meaning.
+	// Trusted BDS backends read this key when opted in via grpc.forwardUserId.
+	// A value the operator pinned in grpc.headers wins, so one upstream sees
+	// one meaning.
 	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
 		md.Set(common.HeaderUserId, userId)
 	}
@@ -1196,7 +1206,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	if len(params) < 1 {
@@ -1215,7 +1225,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 		if merr != nil {
 			return nil, fmt.Errorf("failed to marshal getBlock config: %w", merr)
 		}
-		if uerr := sonic.Unmarshal(optBytes, &opts); uerr != nil {
+		if uerr := common.SonicCfg.Unmarshal(optBytes, &opts); uerr != nil {
 			return nil, fmt.Errorf("failed to parse getBlock config: %w", uerr)
 		}
 	}

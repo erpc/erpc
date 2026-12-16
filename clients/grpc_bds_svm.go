@@ -33,7 +33,7 @@ func svmParams(jrReq *common.JsonRpcRequest) ([]interface{}, error) {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
 	var params []interface{}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	return params, nil

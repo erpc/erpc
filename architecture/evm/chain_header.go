@@ -388,7 +388,7 @@ func withoutFields(block json.RawMessage, keys []string) (json.RawMessage, error
 // StreamBlockHeader is the gRPC StreamBlocks header of a block: its proto
 // header, with every header key the node sent (otherFields).
 func StreamBlockHeader(block json.RawMessage) (*bdsevm.BlockHeader, error) {
-	pb, err := bdsevm.ParseJsonRpcBlock(block, sonic.Unmarshal)
+	pb, err := bdsevm.ParseJsonRpcBlock(block, common.SonicCfg.Unmarshal)
 	if err != nil {
 		return nil, err
 	}

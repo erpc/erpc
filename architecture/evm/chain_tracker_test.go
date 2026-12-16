@@ -844,6 +844,37 @@ func TestChainTracker_Receipts(t *testing.T) {
 		_, ok := c.receiptsByHash(context.Background(), testHash("b", 0), 0) // oldest → evicted, nil network
 		assert.False(t, ok, "oldest receipts should be evicted")
 	})
+
+	t.Run("historical receipts outside reorg window do not arm tip prefetch", func(t *testing.T) {
+		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 4, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+		c.Sync(context.Background())
+		require.False(t, c.receiptsDemanded())
+
+		// Head is 20, window is 4 -> heights < 16 are classFill (historical).
+		_, _ = c.receiptsByHash(context.Background(), testHash("old", 10), 10)
+		assert.False(t, c.receiptsDemanded(), "historical block outside reorg window must not arm tip prefetch")
+		assert.Zero(t, c.receiptsReadAt.Load())
+
+		// Unknown unheld hash with number < 0 also resolves as classFill.
+		_, _ = c.receiptsByHash(context.Background(), testHash("unknown", 5), -1)
+		assert.False(t, c.receiptsDemanded(), "unheld hash with unknown height must not arm tip prefetch")
+		assert.Zero(t, c.receiptsReadAt.Load())
+
+		// A block within the reorg window arms tip prefetch demand.
+		_, _ = c.receiptsByHash(context.Background(), testHash("a", 18), 18)
+		assert.True(t, c.receiptsDemanded(), "block within reorg window must arm tip prefetch")
+	})
+
+	t.Run("unknown height for a held tip header arms tip prefetch", func(t *testing.T) {
+		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 4, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+		c.Sync(context.Background())
+
+		// Caller passes number=-1, but the hash is a held near-tip header (block 19).
+		_, _ = c.receiptsByHash(context.Background(), testHash("a", 19), -1)
+		assert.True(t, c.receiptsDemanded(), "held header within reorg window must arm tip prefetch even with number=-1")
+	})
 }
 
 func TestChainTracker_NarrowAnchors(t *testing.T) {

@@ -304,6 +304,7 @@ export interface Config {
     healthCheck?: HealthCheckConfig;
     admin?: AdminConfig;
     database?: DatabaseConfig;
+    mesh?: MeshConfig;
     projects?: (ProjectConfig | undefined)[];
     rateLimiters?: RateLimiterConfig;
     metrics?: MetricsConfig;
@@ -561,6 +562,22 @@ export interface HeadMeshConfig {
      * no fresh shared header arrives within FallbackAfter.
      */
     followerOnly?: boolean;
+    /**
+     * ObserveOnly enables shadow sampling: pods receive, validate, and count
+     * peer updates (shadow_follower_skip) without skipping local upstream polls.
+     */
+    observeOnly?: boolean;
+    /**
+     * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+     */
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    svmSlots?: boolean;
+    /**
+     * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+     */
+    evmFinalizedObserveOnly?: boolean;
+    svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -700,6 +717,17 @@ export interface GrpcConnectorConfig {
      * false prevents leaking caller identities to third-party providers.
      */
     forwardUserId?: boolean;
+    /**
+     * GetHeaders are optional gRPC metadata key/value pairs attached only on
+     * cache Get() calls — never on bootstrap eth_chainId probes or background
+     * head polls (earliest/latest/finalized). Use for per-read hints (such as
+     * memory-only read tiers or cache routing tags) that must not affect chain
+     * discovery or head tracking. Keys must be lowercase per gRPC metadata
+     * rules; keys pinned in grpc.headers take precedence on collision.
+     */
+    getHeaders?: {
+        [key: string]: string;
+    };
 }
 export interface MemoryConnectorConfig {
     maxItems: number;
@@ -1136,11 +1164,12 @@ export interface ShadowUpstreamConfig {
     pinBlockTag?: boolean;
     /**
      * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
-     * Solana sendTransaction) the client made, as it does any mirrored request: once the primary
-     * returned an answer, or failed after it reached an upstream (timeout, server error), with the
-     * shadow's answer never reaching the client. It suits a destination whose acceptance proves
-     * nothing, such as a block builder that acknowledges transactions it can never include:
-     * joined to the network, it would answer first and hide every real rejection.
+     * Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+     * successful result (no primary error and no JSON-RPC error) and the shadow matches any
+     * explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+     * client. It suits a destination whose acceptance proves nothing, such as a block builder
+     * that acknowledges transactions it can never include: joined to the network, it would answer
+     * first and hide every real rejection.
      * Default false: broadcasts are never mirrored.
      */
     txBroadcasts?: boolean;
@@ -3199,6 +3228,110 @@ export interface ExecStateSnapshot {
  * "" when it cannot tell, and the waiver then holds the quota.
  */
 export type HistoryEvidence = any;
+/**
+ * MeshConfig enables the opt-in generic peer-to-peer mesh across eRPC instances.
+ * Discovery (static, dns, kubernetes), transport (direct HTTP/2 or redis fallback),
+ * and domain pipelines (chain tracker, state pollers, health hints) are decoupled.
+ */
+export interface MeshConfig {
+    enabled?: boolean;
+    instanceId?: string;
+    region?: string;
+    zone?: string;
+    listen?: string;
+    advertise?: string;
+    followerOnly?: boolean;
+    auth?: MeshAuthConfig;
+    tls?: TLSConfig;
+    discovery?: MeshDiscoveryConfig;
+    transport?: MeshTransportConfig;
+    pipelines?: MeshPipelinesConfig;
+}
+export interface MeshAuthConfig {
+    token?: string;
+}
+export interface MeshDiscoveryConfig {
+    driver?: string;
+    refreshInterval?: Duration;
+    static?: MeshStaticDiscovery;
+    dns?: MeshDNSDiscovery;
+    kubernetes?: MeshKubernetesDiscovery;
+}
+export interface MeshStaticDiscovery {
+    peers?: (MeshStaticPeer | undefined)[];
+}
+export interface MeshStaticPeer {
+    id?: string;
+    addr?: string;
+    region?: string;
+    zone?: string;
+}
+export interface MeshDNSDiscovery {
+    hostname?: string;
+    port?: number;
+    recordType?: string;
+}
+export interface MeshKubernetesDiscovery {
+    apiServer?: string;
+    namespace?: string;
+    service?: string;
+    labelSelector?: string;
+    portName?: string;
+    port?: number;
+}
+export interface MeshTransportConfig {
+    driver?: string;
+    direct?: MeshDirectTransportConfig;
+    redis?: MeshRedisTransportConfig;
+}
+export interface MeshDirectTransportConfig {
+    requestTimeout?: Duration;
+    crossRegionTimeout?: Duration;
+    pushTimeout?: Duration;
+    maxPushBytes?: number;
+    maxStoreBytes?: number;
+    directFanoutLimit?: number;
+    gossipFanout?: number;
+    circuitBreakerThreshold?: number;
+    circuitBreakerCooldown?: Duration;
+}
+export interface MeshRedisTransportConfig {
+    keyPrefix?: string;
+    requestTimeout?: Duration;
+    connector?: ConnectorConfig;
+}
+export interface MeshPipelinesConfig {
+    chainTracker?: MeshChainTrackerPipelineConfig;
+    statePollers?: MeshStatePollersPipelineConfig;
+    healthHints?: MeshHealthHintsPipelineConfig;
+}
+export interface MeshChainTrackerPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    serveHeldAnswers?: boolean;
+    scope?: string;
+    receiptsTtl?: Duration;
+}
+export interface MeshStatePollersPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    evmFinalizedObserveOnly?: boolean;
+    svmSlots?: boolean;
+    svmSlotsObserveOnly?: boolean;
+    demandHeartbeats?: boolean;
+    leaseTtl?: Duration;
+    fallbackAfter?: Duration;
+}
+export interface MeshHealthHintsPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    publishInterval?: Duration;
+    cordonTtl?: Duration;
+    rangeLimitTtl?: Duration;
+    minPeerQuorum?: number;
+}
 export type NetworkArchitecture = string;
 export declare const ArchitectureEvm: NetworkArchitecture;
 export declare const ArchitectureSvm: NetworkArchitecture;

@@ -819,3 +819,76 @@ func TestSvm_BareHttpFailure_ClassifiedFromStatusAndFailsOver(t *testing.T) {
 		})
 	}
 }
+
+// TestSvm_ReadMethod_32003CacheUnavailable_FailsOver verifies that a -32003
+// proxy cache outage on a read method (such as getProgramAccounts) fails over
+// to a healthy upstream, while -32003 on sendTransaction still stops failover.
+func TestSvm_ReadMethod_32003CacheUnavailable_FailsOver(t *testing.T) {
+	t.Run("getProgramAccounts fails over on -32003 cache unavailable", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-32003-gpa-rpc1.localhost"
+		h2 := "svm-32003-gpa-rpc2.localhost"
+		util.SetupMocksForSvmStatePoller(h1, 1000, 990)
+		util.SetupMocksForSvmStatePoller(h2, 1000, 990)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		primary := svmCountedMock(h1, "getProgramAccounts", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Cache not available for: getProgramAccounts"}}`)
+		secondary := svmCountedMock(h2, "getProgramAccounts", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":[{"pubkey":"11111111111111111111111111111111"}]}}`)
+
+		net := setupTestSvmNetwork(t, ctx, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"getProgramAccounts","params":["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",{"encoding":"base64","withContext":true}]}`))
+		resp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err, "getProgramAccounts -32003 cache error must fail over to healthy upstream")
+		require.NotNil(t, resp)
+
+		jrr, jerr := resp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		require.Contains(t, string(jrr.GetResultBytes()), "11111111111111111111111111111111")
+		require.EqualValues(t, 1, primary.Load(), "primary must be tried once")
+		require.EqualValues(t, 1, secondary.Load(), "healthy secondary must serve the failover request")
+	})
+
+	t.Run("sendTransaction -32003 stays non-retryable", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-32003-tx-rpc1.localhost"
+		h2 := "svm-32003-tx-rpc2.localhost"
+		util.SetupMocksForSvmStatePoller(h1, 1000, 990)
+		util.SetupMocksForSvmStatePoller(h2, 1000, 990)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		primary := svmCountedMock(h1, "sendTransaction", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Transaction signature verification failure"}}`)
+		secondary := svmCountedMock(h2, "sendTransaction", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"result":"DuplicateSig"}`)
+
+		net := setupTestSvmNetwork(t, ctx, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+		_, err := svmProjectForward(ctx, net, req)
+		require.Error(t, err)
+		require.EqualValues(t, 1, primary.Load())
+		require.Zero(t, secondary.Load(), "sendTransaction -32003 must never fail over to a second upstream")
+		require.EqualValues(t, -32003, svmClientErrorCode(t, req, err))
+	})
+}

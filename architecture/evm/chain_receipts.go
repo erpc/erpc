@@ -306,6 +306,9 @@ type heldReceipts struct {
 
 	view     sync.Once
 	receipts []integrity.Receipt
+
+	txOnce   sync.Once
+	txByHash map[string]json.RawMessage
 }
 
 // logsIndex is one block's logs, verbatim, by address and topic0.
@@ -657,6 +660,21 @@ func (r *heldReceipts) match(f *logfilter.LogsFilter) []json.RawMessage {
 	return out
 }
 
+// matchNoMemo evaluates f against the block's address/topic0 index without
+// memoizing one-off HTTP filter keys in r.matches.
+func (r *heldReceipts) matchNoMemo(f *logfilter.LogsFilter) []json.RawMessage {
+	x := r.index()
+	if x == nil {
+		return nil
+	}
+	pos := x.positions(f)
+	out := make([]json.RawMessage, len(pos))
+	for i, p := range pos {
+		out[i] = x.logs[p]
+	}
+	return out
+}
+
 func (x *logsIndex) positions(f *logfilter.LogsFilter) []int32 {
 	var cand []int32
 	switch addrs, t0 := f.Addresses(), f.Topic0(); {
@@ -772,18 +790,52 @@ func (t *ChainTracker) holdReceipts(r *heldReceipts, upstreamId string) {
 		t.receiptsDown = time.Time{}
 	}
 	key := hexHash(r.hash)
+	var txHashes []string
+	if t.indexTxReceipts.Load() && !r.fromLogs && len(r.raw) > 0 {
+		txHashes = extractReceiptTxHashes(r.raw)
+		for _, txH := range txHashes {
+			t.txIndex.Store(txH, key)
+		}
+	}
 	if _, seen := t.receipts.Load(key); !seen {
-		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number})
+		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number, txHashes: txHashes})
+	} else if len(txHashes) > 0 {
+		for i := range t.receiptsOrder {
+			if t.receiptsOrder[i].key == key {
+				t.receiptsOrder[i].txHashes = txHashes
+				break
+			}
+		}
 	}
 	t.receipts.Store(key, r)
 	t.evictReceipts()
 	for len(t.receiptsOrder) > t.receiptsCap() {
-		t.receipts.Delete(t.receiptsOrder[0].key)
+		ev := t.receiptsOrder[0]
+		t.receipts.Delete(ev.key)
+		for _, txH := range ev.txHashes {
+			t.txIndex.CompareAndDelete(txH, ev.key)
+		}
 		t.receiptsOrder = t.receiptsOrder[1:]
 	}
 	if r.bloom != bloomUnknown {
 		t.fetch.bloom.noted(r.h, r.bloom)
 		t.recordBloom(upstreamId, r.h, r.bloom == bloomMatch)
+	}
+	if !r.fromLogs && len(r.raw) > 0 && upstreamId != "" && r.h != nil {
+		r.h.verify(t.chainID())
+		if r.h.verified.Load() {
+			if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+				// r.raw is immutable after holdReceipts; pass directly to avoid a
+				// synchronous block-sized allocation/copy on the tracker goroutine.
+				raw := r.raw
+				hash := r.hash
+				projID := t.projectId()
+				netID := t.network.Id()
+				t.fetch.bg.Go(func() {
+					hub.NotifyHeld(t.ctx, projID, netID, hash, raw)
+				})
+			}
+		}
 	}
 	t.receiptsDirty = true
 }
@@ -799,6 +851,9 @@ func (t *ChainTracker) evictReceipts() {
 	t.receiptsOrder = slices.DeleteFunc(t.receiptsOrder, func(e receiptsEntry) bool {
 		if e.number >= 0 && e.number < lo {
 			t.receipts.Delete(e.key)
+			for _, txH := range e.txHashes {
+				t.txIndex.CompareAndDelete(txH, e.key)
+			}
 			return true
 		}
 		return false
@@ -917,6 +972,104 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 	j.cancel = cancel
 	j.attempt++
 	attempt := j.attempt
+	// Before hitting external vendors on a job's first attempt, try pulling
+	// verified receipts from a mesh peer (hard <=5ms cap, full local parse +
+	// bloom verification). Non-owners wait briefly (up to min(blockTime/2, 400ms))
+	// for the single HRW owner's instant avail hint so N instances issue 1
+	// background eth_getBlockReceipts RPC instead of N.
+	if attempt == 1 && !j.logs && !j.fresh {
+		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+			hdr := j.h
+			gate := t.fetch.bloom
+			if hdr != nil {
+				hdr.verify(t.chainID())
+			}
+			// Only stagger/pull from peers when the local header is hash-verified
+			// and the chain uses standard receipt roots; otherwise fetch directly
+			// from upstream without wasting stagger delay or shadow slots.
+			if hdr != nil && hdr.verified.Load() && (gate == nil || !gate.prof().foreignRoots) {
+				projID := t.projectId()
+				netID := t.network.Id()
+				wantIdx := t.needsOf(hdr, t.wantsSnapshot())
+				stagger := min(t.BlockTime()/2, 400*time.Millisecond)
+				if stagger < 50*time.Millisecond {
+					stagger = 50 * time.Millisecond
+				}
+				if hub.IsObserveOnly() {
+					// Observe-only shadow mode: never stagger or suppress live
+					// upstream fetches; measure peer job deduplication asynchronously
+					// for non-owners without mutating ChainTracker state.
+					if !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && hub.TryAcquireShadowSlot() {
+						t.fetch.bg.Go(func() {
+							defer hub.ReleaseShadowSlot()
+							tryPull := func() bool {
+								pctx, pcancel := context.WithTimeout(t.ctx, hub.BackgroundPullBudget())
+								r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+								pcancel()
+								return hit && r != nil
+							}
+							hit := false
+							if hub.HasAvail(projID, netID, hdr.hash) {
+								hit = tryPull()
+							}
+							if !hit && t.ctx.Err() == nil {
+								wctx, wcancel := context.WithTimeout(t.ctx, stagger)
+								_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+								wcancel()
+								if woke && t.ctx.Err() == nil {
+									hit = tryPull()
+								}
+							}
+							if hit {
+								telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_hit").Inc()
+							} else {
+								telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_miss").Inc()
+							}
+						})
+					}
+				} else {
+					t.fetch.bg.Go(func() {
+						tryPull := func() (*heldReceipts, bool) {
+							pctx, pcancel := context.WithTimeout(ctx, hub.BackgroundPullBudget())
+							r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+							pcancel()
+							return r, hit && r != nil
+						}
+						var r *heldReceipts
+						hit := false
+						if hub.HasAvail(projID, netID, hdr.hash) {
+							r, hit = tryPull()
+						}
+						if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
+							wctx, wcancel := context.WithTimeout(ctx, stagger)
+							_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+							wcancel()
+							if woke && ctx.Err() == nil {
+								r, hit = tryPull()
+							}
+						}
+						if hit {
+							t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+								if t.jobs[hdr.hash] == j && j.attempt == attempt {
+									t.noteReceiptsFetch(true)
+									t.holdReceipts(r, "")
+									t.endJob(j, r)
+								}
+							}})
+							return
+						}
+						if ctx.Err() != nil {
+							return
+						}
+						w := t.fetch.submit(nil, spec)
+						res := w.wait(ctx)
+						t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.jobResult(j, attempt, spec, res) }})
+					})
+					return
+				}
+			}
+		}
+	}
 	w := t.fetch.submit(nil, spec)
 	t.fetch.bg.Go(func() {
 		res := w.wait(ctx)

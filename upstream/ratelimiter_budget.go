@@ -25,6 +25,7 @@ import (
 type RateLimiterBudget struct {
 	logger     *zerolog.Logger
 	Id         string
+	cfg        *common.RateLimitBudgetConfig
 	Rules      []*RateLimitRule
 	registry   *RateLimitersRegistry
 	rulesMu    sync.RWMutex

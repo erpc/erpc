@@ -52,6 +52,7 @@ const _realisticConfig = createConfig({
                 .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
                 .sortByScore(PREFER_FASTEST)
                 .stickyPrimary({ hysteresis: 0.3, minSwitchInterval: "30s" })
+                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 .probeExcluded({ sampleRate: 1.0, maxConcurrent: 4, timeout: "10s" }),
           },
         },
