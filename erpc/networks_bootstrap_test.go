@@ -402,3 +402,68 @@ projects:
 		require.Contains(t, []string{"eth_chainId", "eth_sendRawTransaction"}, m, "the send-only upstream must receive only sends")
 	}
 }
+
+// A request for an unconfigured / unsupported network must return
+// ErrNetworkNotSupported and transition the network bootstrap task to TaskFatal
+// so the NetworksRegistry initializer stops retrying unknown chain IDs forever.
+func TestNetworksBootstrap_LazyUnsupportedNetworkStopsRetrying(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	prjCfg := &common.ProjectConfig{Id: "prj-unsupported"}
+	require.NoError(t, prjCfg.SetDefaults(nil))
+
+	ssr, err := data.NewSharedStateRegistry(ctx, &log.Logger, &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: "memory",
+			Memory: &common.MemoryConnectorConfig{MaxItems: 1000, MaxTotalSize: "10MB"},
+		},
+	})
+	require.NoError(t, err)
+
+	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{}, &log.Logger)
+	require.NoError(t, err)
+
+	vr := thirdparty.NewVendorsRegistry()
+	pr, err := thirdparty.NewProvidersRegistry(&log.Logger, vr, nil, nil)
+	require.NoError(t, err)
+
+	mt := health.NewTracker(&log.Logger, "prj-unsupported", time.Minute)
+	upr := upstream.NewUpstreamsRegistry(ctx, &log.Logger, "prj-unsupported", nil, ssr, rlr, vr, pr, nil, mt, nil)
+	t.Cleanup(func() { upr.Wait() })
+
+	prj := &PreparedProject{Config: prjCfg}
+	nr := NewNetworksRegistry(prj, ctx, upr, mt, nil, nil, rlr, nil, &log.Logger)
+	nr.initializer = util.NewInitializer(ctx, &log.Logger, &util.InitializerConfig{
+		TaskTimeout:   5 * time.Second,
+		AutoRetry:     true,
+		RetryFactor:   1.5,
+		RetryMinDelay: 15 * time.Millisecond,
+		RetryMaxDelay: 50 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = nr.initializer.Stop(nil) })
+
+	nw, err := nr.GetNetwork(ctx, "evm:999999")
+	require.Nil(t, nw)
+	require.Error(t, err)
+	require.True(t, common.HasErrorCode(err, common.ErrCodeNetworkNotSupported), "got: %v", err)
+	require.Equal(t, util.StateFatal, nr.initializer.State())
+
+	// Subsequent requests must return ErrNetworkNotSupported immediately
+	// without adding retries or changing the task attempt count.
+	statusBefore := nr.initializer.Status()
+	require.Len(t, statusBefore.Tasks, 1)
+	require.Equal(t, util.TaskFatal, statusBefore.Tasks[0].State)
+	attemptsBefore := statusBefore.Tasks[0].Attempts
+
+	time.Sleep(120 * time.Millisecond)
+	for range 5 {
+		nw, err = nr.GetNetwork(ctx, "evm:999999")
+		require.Nil(t, nw)
+		require.Error(t, err)
+		require.True(t, common.HasErrorCode(err, common.ErrCodeNetworkNotSupported), "got: %v", err)
+	}
+
+	statusAfter := nr.initializer.Status()
+	require.Equal(t, attemptsBefore, statusAfter.Tasks[0].Attempts, "unsupported network task must not retry after reaching TaskFatal")
+}
