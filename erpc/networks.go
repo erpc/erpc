@@ -174,9 +174,9 @@ type Network struct {
 	pollDemand *common.PollDemand
 
 	// Optional generic peer mesh handles (nil when mesh is disabled).
-	peerMesh        *mesh.Mesh
-	meshCfg         *common.MeshConfig
-	receiptHub      *evm.ReceiptMeshHub
+	peerMesh          *mesh.Mesh
+	meshCfg           *common.MeshConfig
+	receiptHub        *evm.ReceiptMeshHub
 	demandHub         *DemandMeshHub
 	healthHub         *HealthMeshHub
 	lastDemandPubMs   atomic.Int64
@@ -3280,17 +3280,39 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // minority fork last. An eth_call that names more gas than some upstreams
 // give puts those after all others (gasShortLast).
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
-	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 && bn > 0 {
-		head := n.requestHead(ctx, req)
-		var holds func(common.Upstream) bool
-		if tag {
-			holds = n.tagHolds(req, bn)
-		} else {
-			holds = n.thinHolds(req, head, bn)
+	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 {
+		if bn > 0 {
+			head := n.requestHead(ctx, req)
+			var holds func(common.Upstream) bool
+			if tag {
+				holds = n.tagHolds(req, bn)
+			} else {
+				holds = n.thinHolds(req, head, bn)
+			}
+			front, back := n.splitHolders(upsList, bn, creditCap(head), holds)
+			upsList = append(front, back...)
+			upsList = n.preferTipLeaderForNearTipGetBlock(upsList, method, bn, head.Leader, head.Latest, holds)
+		} else if req != nil && slices.ContainsFunc(upsList, isHeadUpperBound) {
+			// When routingBlockNumber returned 0 (for example an anchored or
+			// interpolated "latest" tag pinned to a Firm Head), unbounded peers
+			// keep selection order, while unproved live-head-guarded peers
+			// (upper.latestBlockMinus: 0) still move behind proved and unbounded
+			// peers for the resolved block number (or PinLatestTag height) so
+			// lagging guarded stores do not run ahead of live peers.
+			head := n.requestHead(ctx, req)
+			credit := creditCap(head)
+			_, effBn := n.extractRequestBlockRefAndNumber(ctx, req)
+			upsList = stablePartition(upsList, func(u common.Upstream) bool {
+				if !isHeadUpperBound(u) {
+					return false
+				}
+				targetBn := effBn
+				if _, height, pinned := evm.PinLatestTag(ctx, n, u, req); pinned && height > 0 {
+					targetBn = height
+				}
+				return targetBn > 0 && !n.hasHoldProof(u, targetBn, credit, nil)
+			})
 		}
-		front, back := n.splitHolders(upsList, bn, creditCap(head), holds)
-		upsList = append(front, back...)
-		upsList = n.preferTipLeaderForNearTipGetBlock(upsList, method, bn, head.Leader, head.Latest, holds)
 	}
 
 	// Failover tiering: try default-tier upstreams before fallback-tier ones,

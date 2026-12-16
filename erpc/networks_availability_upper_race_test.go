@@ -1188,4 +1188,117 @@ func TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenG
 		require.Equal(t, []string{"guarded-proved", "unbounded", "guarded-leader", "guarded-other"},
 			[]string{ordered4[0].Id(), ordered4[1].Id(), ordered4[2].Id(), ordered4[3].Id()})
 	})
+
+	t.Run("InterpolatedLatestTagWithZeroNamedBlockDemotesLaggingGuardedStore", func(t *testing.T) {
+		ctx := context.Background()
+		n := pathsBareNetwork(nil)
+		makeGuarded := func(id string, head int64, pinLatest bool) common.Upstream {
+			return pathsFakeUpstream(id, head, head-10, func(u *common.FakeUpstream) {
+				u.Config().Evm = &common.EvmUpstreamConfig{
+					BlockAvailability: &common.EvmBlockAvailabilityConfig{
+						Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+					},
+				}
+				if pinLatest {
+					pt := true
+					u.Config().Evm.PinLatestTag = &pt
+				}
+			})
+		}
+
+		// Selection order ranks a lagging guarded store ahead of two live unbounded
+		// peers, and a lagging unbounded peer ahead of a live unbounded peer.
+		guardedLagging := makeGuarded("guarded-lagging", 90, false)
+		guardedAtTip := makeGuarded("guarded-at-tip", 100, false)
+		unboundedLagging := pathsFakeUpstream("unbounded-lagging", 95, 85)
+		unboundedLive := pathsFakeUpstream("unbounded-live", 100, 90)
+		ups := []common.Upstream{guardedLagging, unboundedLagging, unboundedLive, guardedAtTip}
+
+		// Anchored/interpolated "latest" request: routingBlockNumber returned 0,
+		// while prepareRequest already resolved req.EvmBlockNumber() = 100.
+		reqLatest := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x64",false]}`))
+		reqLatest.SetEvmBlockNumber(int64(100))
+		reqLatest.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90, Anchored: true})
+
+		ordered := n.preferUpstreams(ctx, reqLatest, "eth_getBlockByNumber", ups, 0, false)
+		require.Equal(t, []string{"unbounded-lagging", "unbounded-live", "guarded-at-tip", "guarded-lagging"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id(), ordered[3].Id()},
+			"unbounded peers must keep selection order (P15) while unproved guarded-lagging moves behind them")
+
+		// Historical block within guarded-lagging's head (bn=85): guarded-lagging
+		// has hold proof and stays first.
+		reqHist := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x55",false]}`))
+		reqHist.SetEvmBlockNumber(int64(85))
+		reqHist.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90, Anchored: true})
+
+		orderedHist := n.preferUpstreams(ctx, reqHist, "eth_getBlockByNumber", ups, 0, false)
+		require.Equal(t, []string{"guarded-lagging", "unbounded-lagging", "unbounded-live", "guarded-at-tip"},
+			[]string{orderedHist[0].Id(), orderedHist[1].Id(), orderedHist[2].Id(), orderedHist[3].Id()},
+			"proved guarded store must keep its first-place selection rank for blocks it holds")
+
+		// Non-block method (eth_chainId): effBn == 0, order stays untouched.
+		reqNoBlock := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`))
+		reqNoBlock.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90})
+		orderedNoBlock := n.preferUpstreams(ctx, reqNoBlock, "eth_chainId", ups, 0, false)
+		require.Equal(t, []string{"guarded-lagging", "unbounded-lagging", "unbounded-live", "guarded-at-tip"},
+			[]string{orderedNoBlock[0].Id(), orderedNoBlock[1].Id(), orderedNoBlock[2].Id(), orderedNoBlock[3].Id()})
+
+		// PinLatestTag + upper.latestBlockMinus: 0 on an uninterpolated "latest"
+		// eth_call (bn == 0, effBn == 0): PinLatestTag pins height=100, so the
+		// lagging guarded peer moves behind unbounded peers.
+		guardedPinLagging := makeGuarded("guarded-pin-lagging", 90, true)
+		reqCallLatest := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`))
+		reqCallLatest.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90})
+		orderedPin := n.preferUpstreams(ctx, reqCallLatest, "eth_call", []common.Upstream{guardedPinLagging, unboundedLive}, 0, false)
+		require.Equal(t, []string{"unbounded-live", "guarded-pin-lagging"},
+			[]string{orderedPin[0].Id(), orderedPin[1].Id()})
+	})
+}
+
+// TestNetworkAvailability_UpperLatestMinusZero_InterpolatedLatestSkipsLaggingGuardedStore
+// verifies end-to-end through Network.Forward that an interpolated "latest"
+// eth_call where routingBlockNumber returns 0 (Firm == Latest) dispatches first
+// to a live unbounded upstream instead of a higher-ranked lagging upstream
+// carrying upper.latestBlockMinus: 0.
+func TestNetworkAvailability_UpperLatestMinusZero_InterpolatedLatestSkipsLaggingGuardedStore(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const liveTip = int64(0x1e8480)
+	network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+		{id: "guarded-store-lagging", staleTip: liveTip - 10, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"block not found"}}`},
+		{id: "live-node-a", staleTip: liveTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xabc123"}`},
+		{id: "live-node-b", staleTip: liveTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xdef456"}`},
+	})
+
+	// Seed hashed headers so the network Head has Firm == Latest == liveTip,
+	// matching live production where prepareRequest interpolates "latest" to
+	// liveTip after routingBlockNumber returned 0.
+	for _, u := range network.upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(123)) {
+		head := liveTip
+		if u.Id() == "guarded-store-lagging" {
+			head = liveTip - 10
+		}
+		for b := liveTip - 10; b <= head; b++ {
+			voteHead(t, network, u, b)
+		}
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`))
+	req.SetNetwork(network)
+
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	require.Equal(t, `"0xabc123"`, jrr.GetResultString())
+	resp.Release()
+
+	require.Equal(t, int64(0), *calls["guarded-store-lagging"],
+		"lagging upper.latestBlockMinus: 0 store must not be tried ahead of live unbounded node on interpolated latest")
+	require.Equal(t, int64(1), *calls["live-node-a"])
+	require.Equal(t, int64(0), *calls["live-node-b"])
 }
