@@ -2118,7 +2118,10 @@ func (r *NormalizedRequest) NullTxSettled() bool {
 // or an upstream still in flight on a distinct canonical endpoint does not
 // cover unanswered twins.
 func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstream) string) bool {
-	if r == nil || keyFn == nil {
+	if r == nil {
+		return false
+	}
+	if keyFn == nil {
 		return r.EveryUpstreamAnsweredEmpty()
 	}
 	r.upstreamMutex.Lock()

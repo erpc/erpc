@@ -1984,16 +1984,25 @@ func canonicalEndpointKey(u common.Upstream) string {
 			b.WriteString(cfg.JsonRpc.ProxyPool)
 		}
 		if len(cfg.JsonRpc.Headers) > 0 {
-			keys := make([]string, 0, len(cfg.JsonRpc.Headers))
-			for k := range cfg.JsonRpc.Headers {
-				keys = append(keys, k)
+			type headerPair struct {
+				k string
+				v string
 			}
-			slices.Sort(keys)
-			for _, k := range keys {
+			pairs := make([]headerPair, 0, len(cfg.JsonRpc.Headers))
+			for k, v := range cfg.JsonRpc.Headers {
+				pairs = append(pairs, headerPair{k: strings.ToLower(strings.TrimSpace(k)), v: v})
+			}
+			slices.SortFunc(pairs, func(a, b headerPair) int {
+				if c := cmp.Compare(a.k, b.k); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.v, b.v)
+			})
+			for _, hp := range pairs {
 				b.WriteString("|h:")
-				b.WriteString(strings.ToLower(strings.TrimSpace(k)))
+				b.WriteString(hp.k)
 				b.WriteByte('=')
-				b.WriteString(cfg.JsonRpc.Headers[k])
+				b.WriteString(hp.v)
 			}
 		}
 	}
@@ -2034,35 +2043,38 @@ func appendAvailabilityBoundKey(b *strings.Builder, prefix string, bound *common
 }
 
 // observedHeadFresh returns u's directly observed head (without optimistic
-// creditedHead extrapolation) and whether its poller evidence is fresh enough
-// to trust for early null-receipt quorum (preventing stale pollDemand heads
-// after an idle period from certifying a false null).
+// creditedHead extrapolation) and whether its head evidence is fresh within
+// the chain's FreshnessWindow. Fails closed when freshness timestamps are
+// missing or stale so idle pollDemand heads or stalled push sources never
+// certify an early null-receipt quorum.
 func (n *Network) observedHeadFresh(u common.Upstream) (int64, bool) {
 	if u == nil {
 		return 0, false
 	}
-	var head int64
-	if n.metricsTracker != nil && n.sources.pushSource(u.Id()) {
-		head = n.metricsTracker.HashVoteNumber(u)
-	} else {
-		head = upstreamLatestBlock(u)
+	maxAge := health.FreshnessWindow(n.EvmBlockTime())
+	if maxAge <= 0 {
+		maxAge = 15 * time.Second
 	}
-	head = max(head, n.heldAtLeast(u.Id()))
-	if head <= 0 {
+	if n.metricsTracker != nil && n.sources.pushSource(u.Id()) {
+		hv, ok := n.metricsTracker.HashVote(u)
+		head := max(hv.Number, n.heldAtLeast(u.Id()))
+		if !ok || hv.Number <= 0 || hv.Expired || hv.At.IsZero() || time.Since(hv.At) > maxAge {
+			return head, false
+		}
+		return head, true
+	}
+	eu, ok := u.(common.EvmUpstream)
+	if !ok {
 		return 0, false
 	}
-	if eu, ok := u.(common.EvmUpstream); ok {
-		if sp := eu.EvmStatePoller(); sp != nil {
-			if reportAt := sp.LatestReportAt(); !reportAt.IsZero() {
-				maxAge := max(3*health.FreshnessWindow(n.EvmBlockTime()), 15*time.Second)
-				if cfg := u.Config(); cfg != nil && cfg.Evm != nil && cfg.Evm.StatePollerInterval > 0 {
-					maxAge = max(maxAge, min(2*cfg.Evm.StatePollerInterval.Duration(), 60*time.Second))
-				}
-				if time.Since(reportAt) > maxAge {
-					return head, false
-				}
-			}
-		}
+	sp := eu.EvmStatePoller()
+	if sp == nil || sp.IsObjectNull() {
+		return 0, false
+	}
+	head := max(sp.LatestBlock(), n.heldAtLeast(u.Id()))
+	reportAt := sp.LatestReportAt()
+	if head <= 0 || reportAt.IsZero() || time.Since(reportAt) > maxAge {
+		return head, false
 	}
 	return head, true
 }
@@ -2142,6 +2154,16 @@ func (n *Network) nullSweep(
 	if first != nil {
 		seenEndpoints[canonicalEndpointKey(first)] = -1
 	}
+	// Seed endpoints that already answered empty in an earlier sibling leg so
+	// canonical twins are not re-queried across split hedge legs.
+	req.ErrorsByUpstream.Range(func(k, v any) bool {
+		prevUps, okU := k.(common.Upstream)
+		prevErr, okE := v.(error)
+		if okU && okE && prevUps != nil && common.HasErrorCode(prevErr, common.ErrCodeEndpointMissingData) {
+			seenEndpoints[canonicalEndpointKey(prevUps)] = -1
+		}
+		return true
+	})
 
 	var ups []common.Upstream
 	var dedupTwins []common.Upstream
@@ -2164,9 +2186,9 @@ func (n *Network) nullSweep(
 		key := canonicalEndpointKey(u)
 		if idx, dup := seenEndpoints[key]; dup {
 			if idx >= 0 {
-				newHead, _ := n.observedHeadFresh(u)
-				oldHead, _ := n.observedHeadFresh(ups[idx])
-				if newHead > oldHead {
+				newHead, newFresh := n.observedHeadFresh(u)
+				oldHead, oldFresh := n.observedHeadFresh(ups[idx])
+				if (newFresh && !oldFresh) || (newFresh == oldFresh && newHead > oldHead) {
 					dedupTwins = append(dedupTwins, ups[idx])
 					ups[idx] = u
 					continue
@@ -2196,12 +2218,24 @@ func (n *Network) nullSweep(
 		quorum = evm.NullTxLookupQuorum(n, req)
 	}
 
+	type sweepCandidate struct {
+		u    common.Upstream
+		qual bool
+	}
+	cands := make([]sweepCandidate, len(ups))
+	for i, u := range ups {
+		cands[i] = sweepCandidate{u: u}
+	}
+
 	tip := int64(0)
 	corroborated := 0
 	remainingQualifying := 0
 	if quorum >= 2 {
 		if h := req.EvmHead(); h != nil && h.Latest > tip {
 			tip = h.Latest
+		}
+		if nh := n.EvmHead(ctx, req); nh.Latest > tip {
+			tip = nh.Latest
 		}
 		for _, sv := range req.SelectableUpstreams() {
 			if oh, _ := n.observedHeadFresh(sv); oh > tip {
@@ -2216,14 +2250,20 @@ func (n *Network) nullSweep(
 			if n.qualifiesForNullQuorum(first, tip, req.HeadAtError(first)) {
 				corroborated = 1
 			}
-			ups = stablePartition(ups, func(v common.Upstream) bool {
-				return !n.qualifiesForNullQuorum(v, tip, 0)
-			})
-			for _, v := range ups {
-				if n.qualifiesForNullQuorum(v, tip, 0) {
-					remainingQualifying++
+			// Snapshot qualification once per candidate before partitioning so
+			// remainingQualifying and launch() stay strictly consistent even if
+			// freshness expires mid-sweep.
+			var qualCands, nonQualCands []sweepCandidate
+			for _, u := range ups {
+				q := n.qualifiesForNullQuorum(u, tip, 0)
+				if q {
+					qualCands = append(qualCands, sweepCandidate{u: u, qual: true})
+				} else {
+					nonQualCands = append(nonQualCands, sweepCandidate{u: u, qual: false})
 				}
 			}
+			remainingQualifying = len(qualCands)
+			cands = append(qualCands, nonQualCands...)
 			if corroborated+remainingQualifying < quorum {
 				// Quorum is mathematically unreachable with the current pool;
 				// sweep all unique peers in parallel (1 RTT) instead of serially.
@@ -2232,7 +2272,7 @@ func (n *Network) nullSweep(
 		}
 	}
 
-	if len(ups) == 0 {
+	if len(cands) == 0 {
 		settled := false
 		if !filteredHedge && ctx.Err() == nil && req.EveryCanonicalUpstreamAnsweredEmpty(canonicalEndpointKey) {
 			req.MarkNullTxSettled()
@@ -2254,14 +2294,14 @@ func (n *Network) nullSweep(
 		err          error
 		qualAtLaunch bool
 	}
-	answers := make(chan answer, len(ups))
+	answers := make(chan answer, len(cands))
 	inFlight := 0
 	inFlightQual := 0
 	nextIdx := 0
 	launch := func() {
-		u := ups[nextIdx]
+		cand := cands[nextIdx]
 		nextIdx++
-		qual := quorum >= 2 && n.qualifiesForNullQuorum(u, tip, 0)
+		qual := quorum >= 2 && cand.qual
 		if qual {
 			remainingQualifying--
 			inFlightQual++
@@ -2270,23 +2310,23 @@ func (n *Network) nullSweep(
 		go func(target common.Upstream, q bool) {
 			r, err := send(sweepCtx, target)
 			answers <- answer{u: target, r: r, err: err, qualAtLaunch: q}
-		}(u, qual)
+		}(cand.u, qual)
 	}
 
 	if quorum >= 2 {
 		need := max(1, quorum-corroborated)
-		for nextIdx < len(ups) && inFlight < need {
+		for nextIdx < len(cands) && inFlight < need {
 			launch()
 		}
 	} else {
-		for nextIdx < len(ups) {
+		for nextIdx < len(cands) {
 			launch()
 		}
 	}
 
 	freeUnlaunched := func() {
-		for i := nextIdx; i < len(ups); i++ {
-			req.ConsumedUpstreams.Delete(ups[i])
+		for i := nextIdx; i < len(cands); i++ {
+			req.ConsumedUpstreams.Delete(cands[i].u)
 		}
 	}
 
@@ -2297,7 +2337,6 @@ func (n *Network) nullSweep(
 			inFlightQual--
 		}
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
-			freeUnlaunched()
 			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "found"))
 			return a.r
 		}
@@ -2307,9 +2346,11 @@ func (n *Network) nullSweep(
 			if cleanNull && a.qualAtLaunch && n.qualifiesForNullQuorum(a.u, tip, req.HeadAtError(a.u)) {
 				corroborated++
 				if corroborated >= quorum {
-					freeUnlaunched()
 					if ctx.Err() == nil {
 						req.MarkNullTxSettled()
+					} else {
+						freeUnlaunched()
+						freeDedupTwins()
 					}
 					span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
 					return nil
@@ -2322,12 +2363,12 @@ func (n *Network) nullSweep(
 				// Quorum is no longer reachable; launch remaining unique peers
 				// in parallel rather than degrading to serial 1-by-1 waves.
 				quorum = 0
-				for nextIdx < len(ups) {
+				for nextIdx < len(cands) {
 					launch()
 				}
 			} else {
 				need := max(1, quorum-corroborated)
-				for nextIdx < len(ups) && inFlight < need {
+				for nextIdx < len(cands) && inFlight < need {
 					launch()
 				}
 			}
