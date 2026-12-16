@@ -282,7 +282,7 @@ func TestEvmStatePoller_FinalizedMeshLongPollIntervalBudgetAndShadowMaxWait(t *t
 		}
 	}
 	// Wrap Forward delay by triggering onLatest? meshFakeUpstream only calls onLatest on "latest",
-	// so test pollFinalizedShadow timeout using a slow upstream wrapper directly!
+	// so test shadow PollFinalizedBlockNumber timeout using a slow upstream wrapper directly!
 	_ = slowDelay
 	_ = uShadow
 	slowUp := &slowFinalizedUpstream{meshFakeUpstream: newMeshFakeUpstream("rpc-slow-fin", "http://rpc-slow-fin.local", 4000), delay: 180 * time.Millisecond}
@@ -514,14 +514,21 @@ func TestEvmStatePoller_FinalizedMeshDelayedLeaseCallerDeadlineAndLatestOnlyShad
 	pRewind.debounceInterval = 10 * time.Millisecond
 	pRewind.stateMu.Unlock()
 
-	pRewind.finalizedBlockShared.TryUpdate(ctx, 5000, time.Now())
+	// Seed a stale finalized value (> debounce=10ms) so PollFinalizedBlockNumber genuinely
+	// starts a background fetch of 5050 via TryUpdateIfStale.
+	pRewind.finalizedBlockShared.TryUpdate(ctx, 5000, time.Now().Add(-time.Second))
 	_, err = pRewind.PollFinalizedBlockNumber(ctx) // returns after 20ms while 140ms fetch of 5050 is in flight
 	require.NoError(t, err)
 
 	// Rewind to 4900 while the fetch of 5050 (started earlier) is still in flight!
 	time.Sleep(25 * time.Millisecond)
 	require.True(t, pRewind.finalizedBlockShared.Rewind(4900))
+	// Join the in-flight TryUpdateIfStale background refresh without starting a new one.
+	_ = pRewind.finalizedBlockShared.UpdateIfStale(ctx, time.Hour, func(context.Context) (int64, error) {
+		return 0, nil
+	})
 	pRewind.Wait()
+	require.Equal(t, int32(1), slowRewindUp.calls.Load(), "background shadow fetch must have executed")
 	require.Equal(t, int64(4900), pRewind.FinalizedBlock(), "stale pre-rollback shadow response must be rejected by start-time timestamp")
 }
 
@@ -618,4 +625,193 @@ func TestEvmStatePoller_FinalizedObserveOnlyOverrideAndDelayedPreDropTrackerGuar
 	pActive.Wait()
 	require.Equal(t, int64(6900), pActive.FinalizedBlock(), "delayed pre-drop sample must not override rewound counter")
 	require.Equal(t, int64(6950), trActive.GetNetworkFinalizedBlock(uActive.NetworkId()), "delayed pre-drop sample must not advance tracker finalized height to 7000")
+}
+
+type inMemoryCounterBus struct {
+	mu   sync.Mutex
+	subs map[string]map[chan data.CounterInt64State]struct{}
+}
+
+func newInMemoryCounterBus() *inMemoryCounterBus {
+	return &inMemoryCounterBus{
+		subs: make(map[string]map[chan data.CounterInt64State]struct{}),
+	}
+}
+
+func (b *inMemoryCounterBus) watch(ctx context.Context, key string) (<-chan data.CounterInt64State, func(), error) {
+	ch := make(chan data.CounterInt64State, 32)
+	b.mu.Lock()
+	if b.subs[key] == nil {
+		b.subs[key] = make(map[chan data.CounterInt64State]struct{})
+	}
+	b.subs[key][ch] = struct{}{}
+	b.mu.Unlock()
+	cleanup := func() {
+		b.mu.Lock()
+		if m := b.subs[key]; m != nil {
+			delete(m, ch)
+		}
+		b.mu.Unlock()
+	}
+	go func() {
+		<-ctx.Done()
+		cleanup()
+	}()
+	return ch, cleanup, nil
+}
+
+func (b *inMemoryCounterBus) publish(key string, st data.CounterInt64State) {
+	b.mu.Lock()
+	var targets []chan data.CounterInt64State
+	for ch := range b.subs[key] {
+		targets = append(targets, ch)
+	}
+	b.mu.Unlock()
+	for _, ch := range targets {
+		select {
+		case ch <- st:
+		default:
+		}
+	}
+}
+
+type pubsubCounterHeadMeshConnector struct {
+	data.Connector
+	hm  data.HeadMeshConnector
+	bus *inMemoryCounterBus
+}
+
+func (c *pubsubCounterHeadMeshConnector) WatchSharedHead(ctx context.Context, key string) (<-chan data.SharedHeadState, func(), error) {
+	return c.hm.WatchSharedHead(ctx, key)
+}
+
+func (c *pubsubCounterHeadMeshConnector) PublishSharedHead(ctx context.Context, key string, state data.SharedHeadState, ttl time.Duration) error {
+	return c.hm.PublishSharedHead(ctx, key, state, ttl)
+}
+
+func (c *pubsubCounterHeadMeshConnector) TryAcquireHeadLease(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	return c.hm.TryAcquireHeadLease(ctx, key, owner, ttl)
+}
+
+func (c *pubsubCounterHeadMeshConnector) WatchCounterInt64(ctx context.Context, key string) (<-chan data.CounterInt64State, func(), error) {
+	return c.bus.watch(ctx, key)
+}
+
+func (c *pubsubCounterHeadMeshConnector) PublishCounterInt64(_ context.Context, key string, value data.CounterInt64State) error {
+	c.bus.publish(key, value)
+	return nil
+}
+
+func TestEvmStatePoller_FinalizedShadowRespectsFreshSharedCounter(t *testing.T) {
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	hub := data.NewInMemoryHeadMeshHub()
+	bus := newInMemoryCounterBus()
+	en, off := true, false
+	const debounce = 120 * time.Millisecond
+
+	makePoller := func(podID string, finShadow bool) (*EvmStatePoller, *meshFakeUpstream) {
+		mem, err := data.NewMemoryConnector(ctx, &lg, "mem-counter-shadow-"+podID, &common.MemoryConnectorConfig{MaxItems: 100, MaxTotalSize: "1MB"})
+		require.NoError(t, err)
+		base := hub.NewConnector(ctx, mem)
+		conn := &pubsubCounterHeadMeshConnector{
+			Connector: base,
+			hm:        base.(data.HeadMeshConnector),
+			bus:       bus,
+		}
+		hm := &common.HeadMeshConfig{
+			Enabled:       &en,
+			ObserveOnly:   &off,
+			EvmLatest:     &en,
+			EvmFinalized:  &en,
+			LeaseTtl:      common.Duration(5 * time.Second),
+			FallbackAfter: common.Duration(500 * time.Millisecond),
+		}
+		if finShadow {
+			hm.EvmFinalizedObserveOnly = &en
+		}
+		reg := data.NewSharedStateRegistryWithConnector(ctx, &lg, &common.SharedStateConfig{
+			ClusterKey:      "fin-shadow-counter-fresh",
+			UpdateMaxWait:   common.Duration(100 * time.Millisecond),
+			FallbackTimeout: common.Duration(500 * time.Millisecond),
+			HeadMesh:        hm,
+		}, podID, conn)
+		u := newMeshFakeUpstream("rpc-fin-counter", "http://rpc-fin-counter.local", 7000)
+		u.cfg.Evm.StatePollerDebounce = common.Duration(debounce)
+		u.cfg.Evm.FinalizedPollerDebounce = common.Duration(debounce)
+		p := NewEvmStatePoller("prj", ctx, &lg, u, health.NewTracker(&lg, "prj", time.Minute), reg)
+		p.stateMu.Lock()
+		p.debounceInterval = debounce
+		p.stateMu.Unlock()
+		return p, u
+	}
+
+	pLeader, uLeader := makePoller("leader-counter", false)
+	pShadow, uShadow := makePoller("shadow-counter", true)
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Leader takes the finalized lease first at 7000; once that shared-counter
+	// report expires, shadow-counter performs one local poll at 7000 (without holding
+	// the lease) and lets its own local poll go strictly stale.
+	val, err := pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(7000), val)
+
+	time.Sleep(debounce + 30*time.Millisecond)
+
+	val, err = pShadow.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(7000), val)
+	require.Equal(t, int32(1), uShadow.calls.Load())
+
+	time.Sleep(debounce + 30*time.Millisecond)
+
+	// 2. Leader polls twice across two debounce windows (7001, then 7002):
+	// this builds mesh trust (finalizedMeshTrustRun=2) AND pushes 7002
+	// over the shared counter bus (like Redis pub/sub) to shadow-counter.
+	uLeader.blockNum.Store(7001)
+	_, err = pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	time.Sleep(debounce + 20*time.Millisecond)
+	uLeader.blockNum.Store(7002)
+	_, err = pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		pShadow.headMeshMu.RLock()
+		run := pShadow.sharedFinLeaderRun
+		pShadow.headMeshMu.RUnlock()
+		return run >= finalizedMeshTrustRun && pShadow.FinalizedBlock() == 7002
+	}, time.Second, 10*time.Millisecond, "shadow pod must receive both leader mesh trust and remote shared counter update 7002")
+
+	// 3. With a fresh shared-counter report (7002) and a stale local poll timestamp (>2*debounce old),
+	// PollFinalizedBlockNumber MUST NOT add an upstream RPC or inflate finalized_shadow_follower_skip.
+	callsBeforeFresh := uShadow.calls.Load()
+	shadowBeforeFresh := testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	))
+	val, err = pShadow.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(7002), val)
+	require.Equal(t, callsBeforeFresh, uShadow.calls.Load(), "finalized shadow must not send an upstream RPC when shared counter report is fresh")
+	require.Equal(t, shadowBeforeFresh, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	)), "finalized shadow must not count a shadow skip when shared counter already suppressed the poll")
+
+	// 4. Once the shared counter goes stale while the finalized block stays at 7002
+	// (no new shared-counter change published, but mesh leader publishes a fresh heartbeat),
+	// shadow runs the same local poll as non-shadow and records the true incremental shadow skip.
+	uShadow.blockNum.Store(7002)
+	time.Sleep(debounce + 30*time.Millisecond)
+	_, err = pLeader.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	time.Sleep(25 * time.Millisecond)
+
+	val, err = pShadow.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(7002), val)
+	require.Equal(t, callsBeforeFresh+1, uShadow.calls.Load(), "stale shared counter must execute local finalized poll in observeOnly mode")
+	require.Equal(t, shadowBeforeFresh+1, testutil.ToFloat64(telemetry.CounterHandle(
+		telemetry.MetricHeadMeshEventsTotal, "prj", pShadow.netLabel(), "finalized_shadow_follower_skip",
+	)), "stale shared counter with fresh mesh leader must record true incremental finalized_shadow_follower_skip")
 }
