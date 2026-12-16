@@ -1830,6 +1830,9 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 	allUps := req.SelectableUpstreams()
 	ups := filterHedgeSkipTags(ctx, allUps)
 	peersExcluded := len(ups) < len(allUps)
+	if deprioTags := evm.LogsGateDeprioritizeTags(n, req); len(deprioTags) > 0 {
+		ups = deprioritizeUpstreamsByTags(ups, deprioTags)
+	}
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0

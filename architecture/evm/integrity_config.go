@@ -104,6 +104,44 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.GetLogsEmptyGate).Enabled
 }
 
+// LogsGateDeprioritizeTags returns the configured comma-separated upstream tag
+// patterns (integrity.checks.getLogsEmptyGate.params.deprioritizeTags) that
+// logsProbe moves to the back of its peer list so cheaper peers corroborate
+// empty eth_getLogs answers before expensive ones, while keeping tagged peers
+// available as fallbacks if no cheaper peer holds the block or succeeds.
+// Aligns its enabled predicate with LogsGateOn so deprioritization stays active
+// whenever logsProbe runs (including observe/recordOnly modes). Returns nil
+// when unset or getLogsEmptyGate is disabled.
+func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) []string {
+	if n == nil {
+		return nil
+	}
+	var dirs *common.RequestDirectives
+	if req != nil {
+		dirs = req.Directives()
+	}
+	cs, _, _, _ := resolveIntegrity(n, dirs)
+	cfg := cs.For(integrity.GetLogsEmptyGate)
+	if !cfg.Enabled || len(cfg.Params) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(cfg.Params["deprioritizeTags"])
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if tag := strings.TrimSpace(p); tag != "" {
+			out = append(out, tag)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // NullTxLookupOn reports whether req's transaction lookup takes a null from
 // every routed upstream as its answer after a single parallel sweep: enabled
 // by default for by-hash transaction lookups (EVM & SVM) unless RetryPending
@@ -262,7 +300,7 @@ func overlaySettings(base, over *common.IntegritySettings) {
 		if base.Checks == nil {
 			base.Checks = make(map[string]*common.IntegrityCheckConfig, len(over.Checks))
 		}
-		base.Checks[id] = c.Copy()
+		base.Checks[id] = common.MergeIntegrityCheckConfig(base.Checks[id], c)
 	}
 }
 

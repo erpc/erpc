@@ -1088,6 +1088,56 @@ func filterHedgeSkipTags(ctx context.Context, ups []common.Upstream) []common.Up
 	return out
 }
 
+// deprioritizeUpstreamsByTags returns a stable reordering of ups with upstreams
+// matching any pattern in tags moved after non-matching upstreams. tags is an
+// unordered set of deferred tag patterns (not a priority ladder): relative
+// selection order is preserved within both the non-matching and matching groups,
+// so operators who want to keep expensive peers ahead of unreliable free peers
+// can defer both (e.g. "tier:expensive, tier:free"). No upstream is dropped, so
+// tagged peers remain available as fallbacks when no cheaper peer holds the
+// block or succeeds. Returns ups unchanged (zero allocation) when tags is empty
+// or reordering would not change the slice.
+func deprioritizeUpstreamsByTags(ups []common.Upstream, tags []string) []common.Upstream {
+	if len(tags) == 0 || len(ups) <= 1 {
+		return ups
+	}
+	firstMatched := -1
+	for i, u := range ups {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			firstMatched = i
+			break
+		}
+	}
+	if firstMatched < 0 {
+		return ups
+	}
+	firstUnmatchedAfter := -1
+	for i := firstMatched + 1; i < len(ups); i++ {
+		if !common.UpstreamMatchesAnyTag(ups[i], tags) {
+			firstUnmatchedAfter = i
+			break
+		}
+	}
+	if firstUnmatchedAfter < 0 {
+		return ups
+	}
+	out := make([]common.Upstream, 0, len(ups))
+	out = append(out, ups[:firstMatched]...)
+	deferred := make([]common.Upstream, 0, len(ups)-firstMatched)
+	// ups[firstMatched:firstUnmatchedAfter] are already known to match tags;
+	// ups[firstUnmatchedAfter] is already known not to match.
+	deferred = append(deferred, ups[firstMatched:firstUnmatchedAfter]...)
+	out = append(out, ups[firstUnmatchedAfter])
+	for _, u := range ups[firstUnmatchedAfter+1:] {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			deferred = append(deferred, u)
+		} else {
+			out = append(out, u)
+		}
+	}
+	return append(out, deferred...)
+}
+
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	if sw.missed == nil {
