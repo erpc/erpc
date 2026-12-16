@@ -190,9 +190,31 @@ func NewSvmStatePoller(
 	networkId := up.NetworkId()
 	lg := logger.With().Str("component", "svmStatePoller").Str("networkId", networkId).Logger()
 
+	e := &SvmStatePoller{
+		projectId: projectId,
+		appCtx:    appCtx,
+		logger:    &lg,
+		upstream:  up,
+		tracker:   tracker,
+	}
+
+	// Start healthy — flipped to false only after deadPollsBeforeUnhealthy
+	// consecutive all-failed polls. "Not yet observed" must never read as
+	// unhealthy (see applyHealthToRouting).
+	e.healthy.Store(true)
+
+	// When skipStatePoller is enabled, keep this upstream strictly slot-unknown:
+	// do not attach shared-state counters (which would restore pre-rollout Redis
+	// slots or receive draining-pod pubsub updates during warm rollouts), do not
+	// join the SVM slot mesh, and do not feed health.Tracker slot callbacks
+	// (which would freeze a positive head and trip blockNumberLagAbove once peer
+	// upstreams advance).
+	if e.skipped() {
+		return e
+	}
+
 	latestKey := fmt.Sprintf("svm/latestSlot/%s", common.UniqueUpstreamKey(up))
 	finalizedKey := fmt.Sprintf("svm/finalizedSlot/%s", common.UniqueUpstreamKey(up))
-
 	firstAvailableKey := fmt.Sprintf("svm/firstAvailableSlot/%s", common.UniqueUpstreamKey(up))
 
 	latestShared := sharedState.GetCounterInt64(latestKey, DefaultToleratedSlotRollback)
@@ -204,17 +226,9 @@ func NewSvmStatePoller(
 	// is normal operation, not the wrong-node signal that callback reports.
 	firstAvailableShared := sharedState.GetCounterInt64(firstAvailableKey, 0)
 
-	e := &SvmStatePoller{
-		projectId:           projectId,
-		appCtx:              appCtx,
-		logger:              &lg,
-		upstream:            up,
-		tracker:             tracker,
-		latestSlotShared:    latestShared,
-		finalizedSlotShared: finalizedShared,
-
-		firstAvailableSlotShared: firstAvailableShared,
-	}
+	e.latestSlotShared = latestShared
+	e.finalizedSlotShared = finalizedShared
+	e.firstAvailableSlotShared = firstAvailableShared
 
 	e.initSlotMesh(sharedState)
 
@@ -227,6 +241,9 @@ func NewSvmStatePoller(
 	// local refresh is still pending a real observation (see
 	// firstAvailableSlotPending).
 	firstAvailableShared.OnValue(func(v int64) {
+		if e.skipped() {
+			return
+		}
 		e.firstAvailableSlotPending.Store(false)
 		e.firstAvailableSlotKnown.Store(true)
 		e.gauge(telemetry.MetricUpstreamSvmFirstAvailableSlot).Set(float64(v))
@@ -240,6 +257,9 @@ func NewSvmStatePoller(
 	// tracker can never be fed a slot the counter itself refused.
 	if tracker != nil {
 		latestShared.OnValue(func(value int64) {
+			if e.skipped() {
+				return
+			}
 			// Processed-slot lag drives score-based upstream selection on every
 			// path, not just the consensus slot-lag pre-filter. Solana slots
 			// carry no block timestamp, so pass 0 (EVM passes 0 here too, to
@@ -247,6 +267,9 @@ func NewSvmStatePoller(
 			e.tracker.SetLatestBlockNumber(e.upstream, value, 0)
 		})
 		finalizedShared.OnValue(func(value int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.SetFinalizedBlockNumber(e.upstream, value)
 		})
 
@@ -254,21 +277,31 @@ func NewSvmStatePoller(
 		// non-canonical / wrong-node signal: a load balancer swapping in a node
 		// on another fork, a snapshot restore, or a cross-wired endpoint.
 		latestShared.OnLargeRollback(func(currentVal, newVal int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.RecordBlockHeadLargeRollback(e.upstream, "latest", currentVal, newVal)
 		})
 		finalizedShared.OnLargeRollback(func(currentVal, newVal int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.RecordBlockHeadLargeRollback(e.upstream, "finalized", currentVal, newVal)
 		})
 	}
 
-	// Start healthy — flipped to false only after deadPollsBeforeUnhealthy
-	// consecutive all-failed polls. "Not yet observed" must never read as
-	// unhealthy (see applyHealthToRouting).
-	e.healthy.Store(true)
 	// skipProcessed stays at its zero value (false = poll). Skipping is
 	// correct only on ~1-slot-finality chains and is strictly opt-in
 	// (svm.skipProcessedSlotProbe: true).
 	return e
+}
+
+func (e *SvmStatePoller) skipped() bool {
+	if e == nil || e.upstream == nil {
+		return false
+	}
+	cfg := e.upstream.Config()
+	return cfg != nil && cfg.Svm != nil && cfg.Svm.SkipStatePoller != nil && *cfg.Svm.SkipStatePoller
 }
 
 func (e *SvmStatePoller) IsObjectNull() bool {
@@ -292,7 +325,7 @@ func (e *SvmStatePoller) recoverPanicValue(where string, r interface{}) {
 }
 
 func (e *SvmStatePoller) Bootstrap(ctx context.Context) error {
-	if cfg := e.upstream.Config(); cfg != nil && cfg.Svm != nil && cfg.Svm.SkipStatePoller != nil && *cfg.Svm.SkipStatePoller {
+	if e.skipped() {
 		e.logger.Debug().Msg("skipping svm state poller for upstream as skipStatePoller is set")
 		return nil
 	}
@@ -389,6 +422,9 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // outcomes plus the shred-lag cordon, and on a dead endpoint its failure
 // re-probe was the poller's most expensive path.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
+	if e.skipped() {
+		return nil
+	}
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
 
@@ -634,10 +670,16 @@ func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.Norm
 }
 
 func (e *SvmStatePoller) LatestSlot() int64 {
+	if e == nil || e.skipped() || e.latestSlotShared == nil {
+		return 0
+	}
 	return e.latestSlotShared.GetValue()
 }
 
 func (e *SvmStatePoller) FinalizedSlot() int64 {
+	if e == nil || e.skipped() || e.finalizedSlotShared == nil {
+		return 0
+	}
 	return e.finalizedSlotShared.GetValue()
 }
 
@@ -683,6 +725,9 @@ func (e *SvmStatePoller) IsHealthy() bool {
 // on a cold poller and leave firstAvailableSlotPlus enforcing from genesis if
 // the async fetch later fails.
 func (e *SvmStatePoller) refreshFirstAvailableSlot(ctx context.Context) {
+	if e == nil || e.skipped() || e.firstAvailableSlotShared == nil {
+		return
+	}
 	staleness := e.floorUpdateRate()
 	if staleness == 0 {
 		if e.firstAvailableSlotKnown.Load() {
@@ -839,7 +884,7 @@ func (e *SvmStatePoller) gauge(vec *prometheus.GaugeVec) prometheus.Gauge {
 // upstream without the method — and callers MUST read that as "no constraint",
 // never as "nothing available".
 func (e *SvmStatePoller) FirstAvailableSlot() (int64, bool) {
-	if !e.firstAvailableSlotKnown.Load() {
+	if e == nil || e.skipped() || e.firstAvailableSlotShared == nil || !e.firstAvailableSlotKnown.Load() {
 		return 0, false
 	}
 	return e.firstAvailableSlotShared.GetValue(), true
@@ -902,7 +947,7 @@ func (e *SvmStatePoller) applyHealthToRouting() {
 // evidence for the poll traffic gate; the poller's own fetches use the private
 // variant so a poll never satisfies its own gate.
 func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.latestSlotShared == nil {
 		return
 	}
 	e.lastExternalLatestAt.Store(time.Now().UnixMilli())
@@ -914,7 +959,7 @@ func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestLatestSlotAt(slot int64, at time.Time) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.latestSlotShared == nil {
 		return
 	}
 	e.latestSlotShared.TryUpdate(e.appCtx, slot, at)
@@ -926,7 +971,7 @@ func (e *SvmStatePoller) suggestLatestSlotAt(slot int64, at time.Time) {
 // SuggestFinalizedSlot is the finalized-commitment sibling of
 // SuggestLatestSlot; same external-vs-internal split.
 func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.finalizedSlotShared == nil {
 		return
 	}
 	e.lastExternalFinalizedAt.Store(time.Now().UnixMilli())
@@ -938,7 +983,7 @@ func (e *SvmStatePoller) suggestFinalizedSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestFinalizedSlotAt(slot int64, at time.Time) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.finalizedSlotShared == nil {
 		return
 	}
 	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, at)

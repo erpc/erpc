@@ -24,6 +24,9 @@ type svmSlotPayload struct {
 }
 
 func (e *SvmStatePoller) initSlotMesh(sharedState data.SharedStateRegistry) {
+	if e.skipped() {
+		return
+	}
 	hmr, ok := sharedState.(data.HeadMeshRegistry)
 	if !ok || hmr == nil {
 		return
@@ -60,7 +63,7 @@ func (e *SvmStatePoller) slotMeshLeaseTtl(debounce time.Duration) time.Duration 
 }
 
 func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
-	if e.appCtx.Err() != nil {
+	if e.appCtx.Err() != nil || e.skipped() {
 		return
 	}
 	var p svmSlotPayload
@@ -127,7 +130,7 @@ func (e *SvmStatePoller) onSharedSlot(st data.SharedHeadState) {
 	if p.Finalized > 0 {
 		e.suggestFinalizedSlotAt(p.Finalized, sentAt)
 	}
-	if p.FirstAvailableKnown && !e.firstAvailableSlotKnown.Load() {
+	if p.FirstAvailableKnown && e.firstAvailableSlotShared != nil && !e.firstAvailableSlotKnown.Load() {
 		e.firstAvailableSlotShared.TryUpdate(e.appCtx, p.FirstAvailable, sentAt)
 		e.firstAvailableSlotKnown.Store(true)
 	}
@@ -196,13 +199,17 @@ func (e *SvmStatePoller) trySvmSlotMesh(ctx context.Context, debounce time.Durat
 }
 
 func (e *SvmStatePoller) publishSharedSlot(isLeader bool, processed, finalized int64) {
-	if e.sharedSlot == nil || e.slotMeshCfg.IsFollowerOnly() || (processed <= 0 && finalized <= 0) {
+	if e.sharedSlot == nil || e.skipped() || e.slotMeshCfg.IsFollowerOnly() || (processed <= 0 && finalized <= 0) {
 		return
+	}
+	var firstAvail int64
+	if e.firstAvailableSlotShared != nil {
+		firstAvail = e.firstAvailableSlotShared.GetValue()
 	}
 	p := svmSlotPayload{
 		Processed:           processed,
 		Finalized:           finalized,
-		FirstAvailable:      e.firstAvailableSlotShared.GetValue(),
+		FirstAvailable:      firstAvail,
 		FirstAvailableKnown: e.firstAvailableSlotKnown.Load(),
 	}
 	raw, err := json.Marshal(&p)
