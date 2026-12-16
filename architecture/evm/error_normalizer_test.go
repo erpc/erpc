@@ -1398,6 +1398,10 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 			t.Fatalf("HTTP 502 with -32602 must stay retryable toward network (err=%v)", err)
 		}
 	})
+}
+
+func TestExtractJsonRpcError_PluralDisabledFeatures(t *testing.T) {
+	t.Parallel()
 
 	t.Run("plural disabled custom tracer fails over across upstreams without marking method unsupported", func(t *testing.T) {
 		t.Parallel()
@@ -1418,20 +1422,126 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 		}
 	})
 
-	t.Run("plural disabled methods classify as ErrEndpointUnsupported", func(t *testing.T) {
+	t.Run("method-prefixed disabled custom tracer still avoids auto-ignoring whole debug method", func(t *testing.T) {
 		t.Parallel()
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"callTracer"}],"id":1}`))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}],"id":1}`))
 		nr := common.NewNormalizedResponse().WithRequest(req)
 		r := &http.Response{StatusCode: 200, Header: http.Header{}}
-		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Debug methods are disabled on this node", ""))
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Method debug_traceBlockByNumber: custom tracers are disabled", ""))
 
 		err := ExtractJsonRpcError(r, nr, jr, nil)
-		if !common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
-			t.Fatalf("expected ErrEndpointUnsupported, got %T: %v", err, err)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+		}
+		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			t.Fatalf("must not auto-ignore debug_traceBlockByNumber when only custom tracers are disabled")
+		}
+		if !common.IsExplicitlyRetryableTowardNetwork(err) {
+			t.Fatalf("expected single-pass failover toward network (err=%v)", err)
 		}
 	})
 
-	t.Run("vendor-specific error normalizer uses responding upstream rather than overwritten req.LastUpstream", func(t *testing.T) {
+	t.Run("plural disabled methods classify as ErrEndpointUnsupported case-insensitively", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"Debug methods are disabled on this node",
+			"DEBUG METHODS ARE DISABLED",
+			"debug modules are disabled",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"callTracer"}],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+				t.Fatalf("msg=%q: expected ErrEndpointUnsupported, got %T: %v", msg, err, err)
+			}
+		}
+	})
+
+	t.Run("explicit -32601 unsupported code is not shadowed by plural disabled rule", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1"],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32601, "Debug APIs are disabled", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			t.Fatalf("expected ErrEndpointUnsupported for -32601, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("state overrides and block/transaction tracers are not misclassified as ErrEndpointMissingData", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"State overrides are disabled",
+			"Block tracers are disabled",
+			"Transaction tracers are disabled",
+			"State diffs are disabled",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001"},"latest"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+				t.Fatalf("msg=%q: must not classify as ErrEndpointMissingData", msg)
+			}
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("msg=%q: expected ErrEndpointClientSideException, got %T: %v", msg, err, err)
+			}
+			if !common.IsExplicitlyRetryableTowardNetwork(err) {
+				t.Fatalf("msg=%q: expected single-pass failover toward network", msg)
+			}
+		}
+	})
+
+	t.Run("disabled transaction types are non-retryable client errors and never missing data", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"Legacy transactions are disabled",
+			"Blob transactions are disabled",
+			"Unprotected transactions are disabled",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+				t.Fatalf("msg=%q: must not classify as ErrEndpointMissingData", msg)
+			}
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("msg=%q: expected ErrEndpointClientSideException, got %T: %v", msg, err, err)
+			}
+			if common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("msg=%q: must not be retried or replayed across upstreams (err=%v)", msg, err)
+			}
+		}
+	})
+
+	t.Run("word-boundary check ignores words merely ending in are", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, "middleware disabled temporarily", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("unanchored suffix 'middleware disabled' must not trigger plural disabled client error (got %T: %v)", err, err)
+		}
+	})
+}
+
+func TestGetVendorSpecificErrorIfAny_RespondingUpstreamAndNilSafety(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uses responding upstream rather than overwritten req.LastUpstream", func(t *testing.T) {
 		t.Parallel()
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x1",{"tracer":"{}"}],"id":1}`))
 		otherVendor := &stubErrorVendor{err: common.NewErrEndpointUnsupported(fmt.Errorf("wrong vendor rule"))}
@@ -1452,6 +1562,33 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 		}
 		if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
 			t.Fatalf("must not apply otherUp's vendor error normalizer to respondingUp's response")
+		}
+	})
+
+	t.Run("falls back to nr.Upstream when explicit upstream parameter is nil", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`))
+		otherVendor := &stubErrorVendor{err: common.NewErrEndpointUnsupported(fmt.Errorf("wrong vendor"))}
+		expectedErr := common.NewErrEndpointCapacityExceeded(fmt.Errorf("nr vendor rule"))
+		respondingUp := &stubErrorUpstream{vendor: &stubErrorVendor{err: expectedErr}}
+		req.SetLastUpstream(&stubErrorUpstream{vendor: otherVendor})
+		nr := common.NewNormalizedResponse().WithRequest(req).SetUpstream(respondingUp)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, "some error", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded) {
+			t.Fatalf("expected nr.Upstream() vendor error, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("nil NormalizedResponse does not panic", func(t *testing.T) {
+		t.Parallel()
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32612, "Custom tracers are disabled by default", ""))
+		err := ExtractJsonRpcError(r, nil, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("expected ErrEndpointClientSideException with nil nr, got %T: %v", err, err)
 		}
 	})
 }

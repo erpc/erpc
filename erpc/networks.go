@@ -1735,7 +1735,7 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // and a network without a tracker or pins pass as before, unjudged; so
 // does every answer while req's integrity leaves the check off
 // (evm.LogsGateOn): no verdict, no lookup, no trust check, no probe.
-func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream) (block int64, maybe bool) {
+func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, suppressHedge bool) (block int64, maybe bool) {
 	if !evm.LogsGateOn(n, req) {
 		return 0, false
 	}
@@ -1780,6 +1780,14 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 		// from "every peer was excluded by skipTags on this leg".
 		n.countLogsGate("maybe_alone")
 		return 0, false
+	}
+	if suppressHedge {
+		// Suppress additional outer RunHedged legs now that logsGate has
+		// confirmed logsProbe will corroborate this empty eth_getLogs using
+		// its own internal logsHedgeDelay. Placed after local eligibility and
+		// verdict checks so historical/non-gated queries never suppress outer
+		// hedges, and skipped for tag-filtered hedge legs or consensus slots.
+		failsafe.SuppressFutureHedges(ctx)
 	}
 	return block, true
 }
@@ -3829,15 +3837,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if acceptEmpty && isGateableLogsEmpty && method == "eth_getLogs" {
-						// Once an unfiltered leg receives an empty eth_getLogs answer and
-						// enters logsGate/logsProbe, suppress future outer RunHedged legs:
-						// logsProbe already corroborates against peers with its own internal
-						// logsHedgeDelay, so firing a duplicate outer sweep only amplifies
-						// traffic while waiting on logs_hash or peer corroboration.
-						if len(hedgeSkipTags) == 0 && evm.LogsGateOn(n, effectiveReq) {
-							failsafe.SuppressFutureHedges(loopCtx)
-						}
-						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
+						suppressHedge := len(hedgeSkipTags) == 0 && !failsafeExecutor.runsConsensus(effectiveReq)
+						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u, suppressHedge); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(loopCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4072,10 +4073,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if len(hedgeSkipTags) == 0 && evm.LogsGateOn(n, effectiveReq) {
-							failsafe.SuppressFutureHedges(execSpanCtx)
-						}
-						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps); maybe {
+						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, len(hedgeSkipTags) == 0); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4131,7 +4129,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps); maybe {
+						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, false); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)

@@ -885,7 +885,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "does not exist") ||
 			strings.Contains(msg, "not available") ||
 			strings.Contains(msg, "is disabled") ||
-			strings.Contains(ml, "are disabled") ||
 			strings.Contains(msg, "is not available") {
 
 			if strings.Contains(msg, "Method") || strings.Contains(msg, "method") ||
@@ -965,6 +964,64 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
+		}
+
+		//----------------------------------------------------------------
+		// Plural "are disabled" feature/capability errors
+		//----------------------------------------------------------------
+		// Handled outside the "not found" block so disabled features such as
+		// "Custom tracers are disabled by default" or "State overrides are
+		// disabled" are never misclassified as ErrEndpointMissingData and
+		// never shadow explicit -32601 unsupported errors above.
+		if strings.Contains(ml, " are disabled") || strings.HasPrefix(ml, "are disabled") {
+			if strings.Contains(ml, "tracer") {
+				// Custom/block/transaction tracers disabled on this upstream:
+				// fail over once to peers without marking the whole debug_*
+				// method unsupported (preserving built-in callTracer routing).
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorClientSideException,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(true)
+			}
+			if strings.Contains(ml, "method") || strings.Contains(ml, "module") {
+				return common.NewErrEndpointUnsupported(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorUnsupportedException,
+						err.Message,
+						nil,
+						details,
+					),
+				)
+			}
+			if strings.Contains(ml, "transaction") {
+				// Deterministic chain/node transaction-type rejections such as
+				// "Legacy transactions are disabled" or "Blob transactions are
+				// disabled" must not be retried as missing data or replayed.
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorInvalidArgument,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(false)
+			}
+			return common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorClientSideException,
+					err.Message,
+					nil,
+					details,
+				),
+			).WithRetryableTowardNetwork(true)
 		}
 
 		//----------------------------------------------------------------
