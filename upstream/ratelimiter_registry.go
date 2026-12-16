@@ -181,6 +181,7 @@ func (r *RateLimitersRegistry) initializeBudgets() {
 		}
 		budget := &RateLimiterBudget{
 			Id:          budgetCfg.Id,
+			cfg:         budgetCfg,
 			Rules:       make([]*RateLimitRule, 0),
 			registry:    r,
 			logger:      &lg,
@@ -260,6 +261,18 @@ func (r *RateLimitersRegistry) GetBudget(budgetId string) (*RateLimiterBudget, e
 	}
 
 	return nil, common.NewErrRateLimitBudgetNotFound(budgetId)
+}
+
+// GetBudgetConfig returns the immutable config for budgetId in O(1), or nil
+// when the registry has no budget registered under that ID.
+func (r *RateLimitersRegistry) GetBudgetConfig(budgetId string) *common.RateLimitBudgetConfig {
+	if r == nil || budgetId == "" {
+		return nil
+	}
+	if budget, ok := r.budgetsLimiters.Load(budgetId); ok {
+		return budget.(*RateLimiterBudget).cfg
+	}
+	return nil
 }
 
 func (r *RateLimitersRegistry) GetBudgets() []*common.RateLimitBudgetConfig {

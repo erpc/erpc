@@ -915,3 +915,235 @@ func TestHttp_ConcurrentIdenticalRequests_NoEmptyBodyParse(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestHttp_EvmGetLogs_MaxRangeByBudget(t *testing.T) {
+	runServer := func(t *testing.T, cfg *common.Config) (string, func()) {
+		t.Helper()
+		logger := log.Logger
+		ctx, cancel := context.WithCancel(context.Background())
+
+		ssr, err := data.NewSharedStateRegistry(ctx, &logger, &common.SharedStateConfig{
+			Connector: &common.ConnectorConfig{
+				Driver: "memory",
+				Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+			},
+		})
+		require.NoError(t, err)
+		erpcInstance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+		require.NoError(t, err)
+		stopERPCAtEnd(t, erpcInstance, ctx)
+		erpcInstance.Bootstrap(ctx)
+
+		httpServer, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, erpcInstance)
+		require.NoError(t, err)
+
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := listener.Addr().(*net.TCPAddr).Port
+		go func() { _ = httpServer.serverV4.Serve(listener) }()
+		time.Sleep(100 * time.Millisecond)
+
+		return fmt.Sprintf("http://localhost:%d", port), func() {
+			_ = httpServer.serverV4.Shutdown(ctx)
+			cancel()
+		}
+	}
+
+	sendLogs := func(t *testing.T, url string, headers map[string]string, fromHex, toHex string) (int, string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"%s","toBlock":"%s"}],"id":1}`, fromHex, toHex)
+		req, err := http.NewRequest("POST", url, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(b)
+	}
+
+	t.Run("trusted budget header enforces per-network cap without auth", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		gock.EnableNetworking()
+		gock.NetworkingFilter(func(req *http.Request) bool {
+			return strings.Split(req.URL.Host, ":")[0] == "localhost"
+		})
+		util.SetupMocksForEvmStatePoller()
+
+		gock.New("http://rpc1.localhost").
+			Post("/").
+			Persist().
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+
+		cfg := &common.Config{
+			Server: &common.ServerConfig{ListenV4: util.BoolPtr(true)},
+			RateLimiters: &common.RateLimiterConfig{
+				Store: &common.RateLimitStoreConfig{Driver: "memory"},
+				Budgets: []*common.RateLimitBudgetConfig{
+					{
+						Id: "public-tier",
+						GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+							"evm:123": 2000,
+						},
+					},
+				},
+			},
+			Projects: []*common.ProjectConfig{{
+				Id:                "test_project",
+				TrustUserIdHeader: true,
+				Networks: []*common.NetworkConfig{{
+					Architecture: common.ArchitectureEvm,
+					Evm: &common.EvmNetworkConfig{
+						ChainId:                123,
+						GetLogsMaxAllowedRange: 20000,
+					},
+				}},
+				Upstreams: []*common.UpstreamConfig{{
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc1.localhost",
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				}},
+			}},
+		}
+		require.NoError(t, cfg.SetDefaults(nil))
+		require.NoError(t, cfg.Validate())
+
+		baseURL, cleanup := runServer(t, cfg)
+		defer cleanup()
+
+		// 1) public-tier over 2000 blocks (5000 blocks: 0x1..0x1388) -> rejected before upstream
+		status, body := sendLogs(t, baseURL+"/test_project/evm/123", map[string]string{
+			common.HeaderUserId:          "public_caller",
+			common.HeaderRateLimitBudget: "public-tier",
+		}, "0x1", "0x1388")
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, "ErrGetLogsExceededMaxAllowedRange")
+		require.Contains(t, body, `"maxAllowedRange":2000`)
+
+		// 2) public-tier within 2000 blocks (1000 blocks: 0x1..0x3e8) -> allowed
+		status, body = sendLogs(t, baseURL+"/test_project/evm/123", map[string]string{
+			common.HeaderUserId:          "public_caller",
+			common.HeaderRateLimitBudget: "public-tier",
+		}, "0x1", "0x3e8")
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, `"result":[]`)
+
+		// 3) External paying budget not listed in eRPC -> falls back cleanly to 20k network default
+		status, body = sendLogs(t, baseURL+"/test_project/evm/123", map[string]string{
+			common.HeaderUserId:          "paid_caller",
+			common.HeaderRateLimitBudget: "paid-tier-external",
+		}, "0x1", "0x2710") // 10000 blocks
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, `"result":[]`)
+	})
+
+	t.Run("auth strategy budget enforces per-network cap and ignores spoofed header", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		gock.EnableNetworking()
+		gock.NetworkingFilter(func(req *http.Request) bool {
+			return strings.Split(req.URL.Host, ":")[0] == "localhost"
+		})
+		util.SetupMocksForEvmStatePoller()
+
+		gock.New("http://rpc1.localhost").
+			Post("/").
+			Persist().
+			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_getLogs") }).
+			Reply(200).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+
+		cfg := &common.Config{
+			Server: &common.ServerConfig{ListenV4: util.BoolPtr(true)},
+			RateLimiters: &common.RateLimiterConfig{
+				Store: &common.RateLimitStoreConfig{Driver: "memory"},
+				Budgets: []*common.RateLimitBudgetConfig{
+					{
+						Id: "restricted-auth-budget",
+						Rules: []*common.RateLimitRuleConfig{{
+							Method:   "*",
+							MaxCount: 1000,
+							Period:   common.RateLimitPeriodMinute,
+						}},
+						GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+							"evm:123": 1000,
+						},
+					},
+					{
+						Id: "vip-auth-budget",
+						Rules: []*common.RateLimitRuleConfig{{
+							Method:   "*",
+							MaxCount: 1000,
+							Period:   common.RateLimitPeriodMinute,
+						}},
+						GetLogsMaxAllowedRange: 30000,
+					},
+				},
+			},
+			Projects: []*common.ProjectConfig{{
+				Id:                "test_project",
+				TrustUserIdHeader: true,
+				Auth: &common.AuthConfig{
+					Strategies: []*common.AuthStrategyConfig{
+						{
+							Type: common.AuthTypeSecret,
+							Secret: &common.SecretStrategyConfig{
+								Id:              "public-secret",
+								Value:           "tok-public",
+								RateLimitBudget: "restricted-auth-budget",
+							},
+						},
+						{
+							Type: common.AuthTypeSecret,
+							Secret: &common.SecretStrategyConfig{
+								Id:              "vip-secret",
+								Value:           "tok-vip",
+								RateLimitBudget: "vip-auth-budget",
+							},
+						},
+					},
+				},
+				Networks: []*common.NetworkConfig{{
+					Architecture: common.ArchitectureEvm,
+					Evm: &common.EvmNetworkConfig{
+						ChainId:                123,
+						GetLogsMaxAllowedRange: 20000,
+					},
+				}},
+				Upstreams: []*common.UpstreamConfig{{
+					Type:     common.UpstreamTypeEvm,
+					Endpoint: "http://rpc1.localhost",
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				}},
+			}},
+		}
+		require.NoError(t, cfg.SetDefaults(nil))
+		require.NoError(t, cfg.Validate())
+
+		baseURL, cleanup := runServer(t, cfg)
+		defer cleanup()
+
+		// Spoofed X-ERPC-Rate-Limit-Budget: vip-auth-budget cannot override authenticated user's budget
+		status, body := sendLogs(t, baseURL+"/test_project/evm/123", map[string]string{
+			"X-ERPC-Secret-Token":        "tok-public",
+			common.HeaderRateLimitBudget: "vip-auth-budget",
+		}, "0x1", "0x7d0") // 2000 blocks > 1000
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, "ErrGetLogsExceededMaxAllowedRange")
+		require.Contains(t, body, `"maxAllowedRange":1000`)
+
+		// Authenticated VIP user gets 30000 cap (25000 blocks: 0x1..0x61a8 succeeds)
+		status, body = sendLogs(t, baseURL+"/test_project/evm/123", map[string]string{
+			"X-ERPC-Secret-Token": "tok-vip",
+		}, "0x1", "0x61a8")
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, `"result":[]`)
+	})
+}

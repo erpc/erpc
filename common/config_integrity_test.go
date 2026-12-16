@@ -105,6 +105,61 @@ func TestMergeIntegrityConfig(t *testing.T) {
 		m.Budget.MaxPerSecond = 999
 		assert.Equal(t, 10, project.Budget.MaxPerSecond)
 	})
+	t.Run("overlapping check configs merge field-by-field instead of clobbering", func(t *testing.T) {
+		// Case 1: project enables check; network adds params without repeating enabled: true.
+		projEnable := &IntegrityConfig{
+			IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Enabled: &tru, OnFailure: "recordOnly"},
+				},
+			},
+		}
+		netParamsOnly := &IntegrityConfig{
+			IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Params: map[string]string{"deprioritizeTags": "tier:expensive"}},
+				},
+			},
+		}
+		m1 := MergeIntegrityConfig(projEnable, netParamsOnly)
+		require.NotNil(t, m1.Checks["getLogsEmptyGate"].Enabled)
+		assert.True(t, *m1.Checks["getLogsEmptyGate"].Enabled, "network params-only override must keep project enabled=true")
+		assert.Equal(t, "recordOnly", m1.Checks["getLogsEmptyGate"].OnFailure)
+		assert.Equal(t, "tier:expensive", m1.Checks["getLogsEmptyGate"].Params["deprioritizeTags"])
+
+		// Case 2: project sets params; network repeats enabled: true without repeating params.
+		projWithParams := &IntegrityConfig{
+			IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Enabled: &tru, Params: map[string]string{"deprioritizeTags": "tier:expensive"}},
+				},
+			},
+		}
+		netEnableOnly := &IntegrityConfig{
+			IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Enabled: &tru},
+				},
+			},
+		}
+		m2 := MergeIntegrityConfig(projWithParams, netEnableOnly)
+		require.NotNil(t, m2.Checks["getLogsEmptyGate"].Enabled)
+		assert.True(t, *m2.Checks["getLogsEmptyGate"].Enabled)
+		assert.Equal(t, "tier:expensive", m2.Checks["getLogsEmptyGate"].Params["deprioritizeTags"], "network enabled-only override must keep inherited params")
+
+		// Case 3: network explicitly clears deprioritizeTags with "" while keeping enabled: true.
+		netClearParam := &IntegrityConfig{
+			IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Params: map[string]string{"deprioritizeTags": ""}},
+				},
+			},
+		}
+		m3 := MergeIntegrityConfig(projWithParams, netClearParam)
+		require.NotNil(t, m3.Checks["getLogsEmptyGate"].Enabled)
+		assert.True(t, *m3.Checks["getLogsEmptyGate"].Enabled)
+		assert.Equal(t, "", m3.Checks["getLogsEmptyGate"].Params["deprioritizeTags"])
+	})
 }
 
 func TestIntegrityConfig_CopyIsDeep(t *testing.T) {

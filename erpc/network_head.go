@@ -961,8 +961,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		computed, moved := n.headsComputed(), t.CreditMoved()
 		for _, u := range out {
 			var r holdRank
+			proved := n.hasHoldProof(u, bn, credit, nil)
 			switch held, status := t.HoldAt(u.Id(), uint64(bn), retry); {
-			case n.mayHold(u, bn, credit, nil):
+			case proved:
 			case status == evm.HoldKnown:
 				r.at = held
 			case retry:
@@ -970,13 +971,16 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			case status == evm.HoldLacked:
 				r.tier = 1
 			}
+			if !proved && isHeadUpperBound(u) {
+				r.tier += 2
+			}
 			rank[u.Id()] = r
 		}
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), rank[a.Id()].compare(rank[b.Id()]))
 		})
 		top := rank[out[0].Id()]
-		if top.tier > 0 {
+		if top.tier == 1 || top.tier >= 3 {
 			return out
 		}
 		due := top.at
@@ -1084,6 +1088,56 @@ func filterHedgeSkipTags(ctx context.Context, ups []common.Upstream) []common.Up
 	return out
 }
 
+// deprioritizeUpstreamsByTags returns a stable reordering of ups with upstreams
+// matching any pattern in tags moved after non-matching upstreams. tags is an
+// unordered set of deferred tag patterns (not a priority ladder): relative
+// selection order is preserved within both the non-matching and matching groups,
+// so operators who want to keep expensive peers ahead of unreliable free peers
+// can defer both (e.g. "tier:expensive, tier:free"). No upstream is dropped, so
+// tagged peers remain available as fallbacks when no cheaper peer holds the
+// block or succeeds. Returns ups unchanged (zero allocation) when tags is empty
+// or reordering would not change the slice.
+func deprioritizeUpstreamsByTags(ups []common.Upstream, tags []string) []common.Upstream {
+	if len(tags) == 0 || len(ups) <= 1 {
+		return ups
+	}
+	firstMatched := -1
+	for i, u := range ups {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			firstMatched = i
+			break
+		}
+	}
+	if firstMatched < 0 {
+		return ups
+	}
+	firstUnmatchedAfter := -1
+	for i := firstMatched + 1; i < len(ups); i++ {
+		if !common.UpstreamMatchesAnyTag(ups[i], tags) {
+			firstUnmatchedAfter = i
+			break
+		}
+	}
+	if firstUnmatchedAfter < 0 {
+		return ups
+	}
+	out := make([]common.Upstream, 0, len(ups))
+	out = append(out, ups[:firstMatched]...)
+	deferred := make([]common.Upstream, 0, len(ups)-firstMatched)
+	// ups[firstMatched:firstUnmatchedAfter] are already known to match tags;
+	// ups[firstUnmatchedAfter] is already known not to match.
+	deferred = append(deferred, ups[firstMatched:firstUnmatchedAfter]...)
+	out = append(out, ups[firstUnmatchedAfter])
+	for _, u := range ups[firstUnmatchedAfter+1:] {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			deferred = append(deferred, u)
+		} else {
+			out = append(out, u)
+		}
+	}
+	return append(out, deferred...)
+}
+
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	if sw.missed == nil {
@@ -1091,8 +1145,14 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	}
 	sw.missed[u.Id()] = n.reachedHead(u, credit)
 	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
+	method, _ := req.Method()
 	fit := callGasFit(ctx, req)
-	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// For eth_call, fit is the exact declared gas, so upstreams short of it
+	// would clamp and return a non-retryable out-of-gas answer. For
+	// eth_simulateV1, fit is only a conservative hint (e.g. a 100M header
+	// override with a 30M call can still run on a 50M node), so order by fit
+	// without excluding a lower-cap holder from the recovery sweep.
+	skipShort := method == "eth_call" && fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
 	// When an unpinned read began above the lane's ceiling (no counted report
 	// reached block yet), do not spray every untried upstream on a miss: try
 	// only untried upstreams that may hold block (mayHold), else wait in
@@ -1124,21 +1184,28 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
-// (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals stay in selection order.
+// (mayHold), then unproved unbounded upstreams before unproved live-head-guarded
+// upstreams (upper.latestBlockMinus: 0), each ordered by when each most likely
+// holds it (ChainTracker.HoldAt), then unmeasured, then only-lacked; equals
+// stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
 		r := holdRank{tier: 2}
-		if n.mayHold(u, block, credit, nil) {
+		if n.hasHoldProof(u, block, credit, nil) {
 			r = holdRank{tier: 0}
-		} else if t != nil {
-			switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
-			case evm.HoldKnown:
-				r = holdRank{tier: 1, at: held}
-			case evm.HoldLacked:
-				r = holdRank{tier: 3}
+		} else {
+			if t != nil {
+				switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
+				case evm.HoldKnown:
+					r = holdRank{tier: 1, at: held}
+				case evm.HoldLacked:
+					r = holdRank{tier: 3}
+				}
+			}
+			if isHeadUpperBound(u) {
+				r.tier += 3
 			}
 		}
 		rank[u.Id()] = r

@@ -426,6 +426,9 @@ func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan,
 			return
 		}
 		minBound, maxBound := eu.EvmBlockAvailabilityBounds()
+		if isHeadUpperBound(u) {
+			maxBound = math.MaxInt64
+		}
 		windows = append(windows, window{minBound, maxBound})
 	}
 	for _, u := range natives {

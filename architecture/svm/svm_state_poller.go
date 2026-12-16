@@ -165,6 +165,18 @@ type SvmStatePoller struct {
 	// rotation, making cordon/uncordon edge-triggered and keeping a recovery
 	// from lifting an operator's manual cordon. See applyHealthToRouting.
 	cordonedByHealth atomic.Bool
+
+	// Peer mesh slot sharing (direct P2P or Redis via HeadMeshRegistry).
+	sharedSlot     data.SharedHeadVariable
+	slotMeshCfg    *common.HeadMeshConfig
+	slotMeshMu     sync.RWMutex
+	procLeaderBy   string
+	procLeaderAt   time.Time
+	procLeaderRun  int
+	finLeaderBy    string
+	finLeaderAt    time.Time
+	finLeaderRun   int
+	slotLeaseUntil time.Time
 }
 
 func NewSvmStatePoller(
@@ -203,6 +215,8 @@ func NewSvmStatePoller(
 
 		firstAvailableSlotShared: firstAvailableShared,
 	}
+
+	e.initSlotMesh(sharedState)
 
 	// Any accepted floor CHANGE marks the floor known and refreshes the gauge,
 	// whatever produced it (this instance's fetch, or a peer's push). OnValue
@@ -386,8 +400,9 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		}
 	}
 
-	skipSlots := false
-	if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
+	trafficSkip := false
+	meshSkipProc, meshSkipFin, meshLeader := e.trySvmSlotMesh(ctx, d)
+	if !meshSkipProc && !meshSkipFin && d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
 		nowMs := time.Now().UnixMilli()
 		window := d.Milliseconds()
 		latestAt := e.lastExternalLatestAt.Load()
@@ -395,12 +410,12 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		if window > 0 &&
 			latestAt > 0 && nowMs-latestAt < window &&
 			finalizedAt > 0 && nowMs-finalizedAt < window {
-			skipSlots = true
+			trafficSkip = true
 		}
 	}
-	if skipSlots {
+	if trafficSkip {
 		e.slotPollSkips++
-	} else {
+	} else if !meshSkipProc || !meshSkipFin {
 		e.slotPollSkips = 0
 	}
 
@@ -409,46 +424,48 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// Probe outcomes for the liveness verdict: each fan-out goroutine writes
 	// only its own outcome and all are read after wg.Wait() — no atomics
 	// needed, wg.Wait() is the happens-before barrier.
-	var outLatest, outFinalized, outShred probeOutcome
+	outLatest := probeNoSignal
+	outFinalized := probeNoSignal
+	outShred := probeNoSignal
 
 	// Shared variable for shred → filled by the shred goroutine, read after Wait.
 	// Only the shred goroutine writes, so no atomics needed.
 	var shredSlot int64
+	var polledLatest, polledFinalized int64
 
-	if !skipSlots {
-		// skipProcessedSlotProbe:true (Alpenglow mode): the finalized
-		// probe feeds the latest view too, saving one call per poll.
-		// A skipped probe is probeNoSignal — never dispatched — so its
-		// zero-value probeDead cannot invent a dead streak when the
-		// remaining probes are themselves no-signal.
-		skipProcessed := e.skipProcessed.Load()
-		if !skipProcessed {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				defer e.recoverPanic("fetchSlot.processed")
-				slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
-				outLatest = outcome
-				if slot > 0 {
-					e.suggestLatestSlot(slot)
-				}
-			}()
-		} else {
-			outLatest = probeNoSignal
-			wg.Add(1)
-		}
+	skipProcessedCfg := e.skipProcessed.Load()
+	runProcessed := !trafficSkip && !meshSkipProc && !skipProcessedCfg
+	runFinalized := !trafficSkip && !meshSkipFin
 
+	if runProcessed {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer e.recoverPanic("fetchSlot.processed")
+			slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
+			outLatest = outcome
+			if slot > 0 {
+				polledLatest = slot
+				e.suggestLatestSlot(slot)
+			}
+		}()
+	}
+
+	if runFinalized {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer e.recoverPanic("fetchSlot.finalized")
 			slot, outcome := e.fetchSlot(ctx, reqGetSlotFinalized)
 			outFinalized = outcome
 			if slot > 0 {
+				polledFinalized = slot
 				e.suggestFinalizedSlot(slot)
-				if skipProcessed {
+				if skipProcessedCfg {
 					// The root trails the processed tip by ~1 slot, so the
 					// finalized sample is also a valid latest-view
 					// observation (same rule the traffic harvest applies).
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}
@@ -468,13 +485,21 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 	wg.Wait()
 
-	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
-	// probeNoSignal on every probe carries no evidence — the counter and the
-	// last verdict stand.
+	if (runProcessed || runFinalized) && (polledLatest > 0 || polledFinalized > 0) {
+		e.publishSharedSlot(meshLeader, polledLatest, polledFinalized)
+	} else if meshLeader && trafficSkip {
+		// A busy leader that skipped slot probes on fresh local traffic must still
+		// publish those fresh traffic-observed slots so quiet followers earn trust.
+		e.publishSharedSlot(true, e.LatestSlot(), e.FinalizedSlot())
+	}
+
+	// Liveness verdict from the LOCAL probe outcomes only (never a peer mesh skip):
+	// trafficSkip proves local clients just received fresh answers; remote mesh skips
+	// leave local liveness to the remaining local probes (e.g. getMaxShredInsertSlot).
 	anyAnswered := outLatest == probeAnswered || outFinalized == probeAnswered || outShred == probeAnswered
 	anyDead := outLatest == probeDead || outFinalized == probeDead || outShred == probeDead
 	switch {
-	case skipSlots || anyAnswered:
+	case trafficSkip || anyAnswered:
 		e.consecutiveDeadPolls = 0
 		e.healthy.Store(true)
 	case anyDead:
@@ -885,10 +910,14 @@ func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
+	e.suggestLatestSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestLatestSlotAt(slot int64, at time.Time) {
 	if slot <= 0 {
 		return
 	}
-	e.latestSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.latestSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed lives in the counter's OnValue callback (NewSvmStatePoller):
 	// it also covers traffic-fed and cross-instance updates, and skips values
 	// the counter rejected.
@@ -905,9 +934,13 @@ func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestFinalizedSlot(slot int64) {
+	e.suggestFinalizedSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestFinalizedSlotAt(slot int64, at time.Time) {
 	if slot <= 0 {
 		return
 	}
-	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed: see suggestLatestSlot.
 }

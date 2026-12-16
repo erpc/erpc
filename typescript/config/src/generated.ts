@@ -351,6 +351,7 @@ export interface Config {
   healthCheck?: HealthCheckConfig;
   admin?: AdminConfig;
   database?: DatabaseConfig;
+  mesh?: MeshConfig;
   projects?: (ProjectConfig | undefined)[];
   rateLimiters?: RateLimiterConfig;
   metrics?: MetricsConfig;
@@ -602,6 +603,22 @@ export interface HeadMeshConfig {
    * no fresh shared header arrives within FallbackAfter.
    */
   followerOnly?: boolean;
+  /**
+   * ObserveOnly enables shadow sampling: pods receive, validate, and count
+   * peer updates (shadow_follower_skip) without skipping local upstream polls.
+   */
+  observeOnly?: boolean;
+  /**
+   * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+   */
+  evmLatest?: boolean;
+  evmFinalized?: boolean;
+  svmSlots?: boolean;
+  /**
+   * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+   */
+  evmFinalizedObserveOnly?: boolean;
+  svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -739,6 +756,15 @@ export interface GrpcConnectorConfig {
    * false prevents leaking caller identities to third-party providers.
    */
   forwardUserId?: boolean;
+  /**
+   * GetHeaders are optional gRPC metadata key/value pairs attached only on
+   * cache Get() calls — never on bootstrap eth_chainId probes or background
+   * head polls (earliest/latest/finalized). Use for per-read hints (such as
+   * memory-only read tiers or cache routing tags) that must not affect chain
+   * discovery or head tracking. Keys must be lowercase per gRPC metadata
+   * rules; keys pinned in grpc.headers take precedence on collision.
+   */
+  getHeaders?: { [key: string]: string };
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
@@ -3225,6 +3251,114 @@ export type HistoryEvidence = any;
 //////////
 // source: history_evidence_evm.go
 
+
+//////////
+// source: mesh_config.go
+
+/**
+ * MeshConfig enables the opt-in generic peer-to-peer mesh across eRPC instances.
+ * Discovery (static, dns, kubernetes), transport (direct HTTP/2 or redis fallback),
+ * and domain pipelines (chain tracker, state pollers, health hints) are decoupled.
+ */
+export interface MeshConfig {
+  enabled?: boolean;
+  instanceId?: string;
+  region?: string;
+  zone?: string;
+  listen?: string;
+  advertise?: string;
+  followerOnly?: boolean;
+  auth?: MeshAuthConfig;
+  tls?: TLSConfig;
+  discovery?: MeshDiscoveryConfig;
+  transport?: MeshTransportConfig;
+  pipelines?: MeshPipelinesConfig;
+}
+export interface MeshAuthConfig {
+  token?: string;
+}
+export interface MeshDiscoveryConfig {
+  driver?: string; // "static" | "dns" | "kubernetes"
+  refreshInterval?: Duration;
+  static?: MeshStaticDiscovery;
+  dns?: MeshDNSDiscovery;
+  kubernetes?: MeshKubernetesDiscovery;
+}
+export interface MeshStaticDiscovery {
+  peers?: (MeshStaticPeer | undefined)[];
+}
+export interface MeshStaticPeer {
+  id?: string;
+  addr?: string;
+  region?: string;
+  zone?: string;
+}
+export interface MeshDNSDiscovery {
+  hostname?: string;
+  port?: number /* int */;
+  recordType?: string; // "a" | "srv"
+}
+export interface MeshKubernetesDiscovery {
+  apiServer?: string;
+  namespace?: string;
+  service?: string;
+  labelSelector?: string;
+  portName?: string;
+  port?: number /* int */;
+}
+export interface MeshTransportConfig {
+  driver?: string; // "direct" (default) | "redis"
+  direct?: MeshDirectTransportConfig;
+  redis?: MeshRedisTransportConfig;
+}
+export interface MeshDirectTransportConfig {
+  requestTimeout?: Duration;
+  crossRegionTimeout?: Duration;
+  pushTimeout?: Duration;
+  maxPushBytes?: number /* int */;
+  maxStoreBytes?: number /* int */;
+  directFanoutLimit?: number /* int */;
+  gossipFanout?: number /* int */;
+  circuitBreakerThreshold?: number /* int */;
+  circuitBreakerCooldown?: Duration;
+}
+export interface MeshRedisTransportConfig {
+  keyPrefix?: string;
+  requestTimeout?: Duration;
+  connector?: ConnectorConfig;
+}
+export interface MeshPipelinesConfig {
+  chainTracker?: MeshChainTrackerPipelineConfig;
+  statePollers?: MeshStatePollersPipelineConfig;
+  healthHints?: MeshHealthHintsPipelineConfig;
+}
+export interface MeshChainTrackerPipelineConfig {
+  enabled?: boolean;
+  observeOnly?: boolean;
+  serveHeldAnswers?: boolean;
+  scope?: string; // "region" | "global"
+  receiptsTtl?: Duration;
+}
+export interface MeshStatePollersPipelineConfig {
+  enabled?: boolean;
+  observeOnly?: boolean;
+  evmLatest?: boolean;
+  evmFinalized?: boolean;
+  evmFinalizedObserveOnly?: boolean;
+  svmSlots?: boolean;
+  svmSlotsObserveOnly?: boolean;
+  demandHeartbeats?: boolean;
+  leaseTtl?: Duration;
+  fallbackAfter?: Duration;
+}
+export interface MeshHealthHintsPipelineConfig {
+  enabled?: boolean;
+  observeOnly?: boolean;
+  publishInterval?: Duration;
+  cordonTtl?: Duration;
+  rangeLimitTtl?: Duration;
+  minPeerQuorum?: number /* int */;
+}
 
 //////////
 // source: network.go

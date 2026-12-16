@@ -525,6 +525,17 @@ Layers that make those grades work:
  unanimous rule over-commits beyond the quota contract and blocks archive
  majorities when a sibling returns a transport error.
 
+ When no non-empty group meets `agreementThreshold`, the waiver also
+ promotes a lone at-threshold `missingdata:permanent` group (e.g. archive
+ externals returning Solana `-32009` on a skipped slot) over competing
+ waived transient `missingdata` abstainers (e.g. pruned internals returning
+ `-32001`), once removing waived-tag participants drops every competing
+ `missingdata` group below threshold and the remaining quotas are satisfied.
+ Keeping the permanence hash split preserves 3-vs-1 transient majorities,
+ prevents pruned internals + one bad archive from short-circuiting a healthy
+ archive, keeps unwaived external permanence ties disputing, and emits the
+ `missing_data` waiver metric.
+
  The waiver is **round-complete**: it reports no waivers while responses can
  still arrive. Because composition disputes deliberately do **not**
  short-circuit while `hasRemaining`, a round with an unanswered required

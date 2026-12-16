@@ -32,7 +32,7 @@ func (p *PreparedProject) shadowTargets(network *Network, origReq *common.Normal
 	// sendTransaction / sendRawTransaction) is the same transaction wherever it
 	// lands, so it reaches only the shadows that ask for it (shadow.txBroadcasts)
 	// and match any explicit UseUpstream selector on the request.
-	if svm.IsSingleDispatchWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
+	if svm.IsNonRetryableWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
 		return nil
 	}
 	txBroadcast := common.IsTxBroadcastMethod(method)

@@ -325,14 +325,35 @@ func (e *JsonRpcErrorExtractor) Extract(
 			details, resp.StatusCode,
 		)
 
+	// --- Transaction signature verification failure (-32003) ------------------
+	//
+	// Agave assigns -32003 to TransactionSignatureVerificationFailure, which
+	// can only occur on transaction-submission/simulation methods. Some RPC
+	// caching proxies reuse -32003 for proxy-local cache outages (e.g. "Cache
+	// not available for: getProgramAccounts") on read methods; treating those
+	// as non-retryable client errors aborts failover to healthy upstreams.
+	case svmCodeTxSignatureVerifyFailure:
+		method := ""
+		if nr != nil && nr.Request() != nil {
+			method, _ = nr.Request().Method()
+		}
+		if (method != "" && !isSvmTransactionMethod(method)) || strings.Contains(strings.ToLower(msg), "cache not available") {
+			return common.NewErrEndpointServerSideException(
+				common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorServerSideException), msg, nil, details),
+				details, resp.StatusCode,
+			)
+		}
+		wrapped := common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorClientSideException), msg, nil, details)
+		return common.NewErrEndpointClientSideException(wrapped).WithRetryableTowardNetwork(false)
+
 	// --- Client-side errors — do NOT retry across upstreams -------------------
 	//
 	// The request itself is the problem; every upstream answers identically.
-	//   -32002/-32003/-32006/-32013: the transaction content is invalid
-	//     (preflight, signature verification, precompile verification, signature
-	//     length). -32002 in particular MUST keep its native code and data: the
-	//     data is an RpcSimulateTransactionResult and @solana/web3.js only
-	//     raises SendTransactionError (with .logs) when it sees code -32002.
+	//   -32002/-32006/-32013: the transaction content is invalid (preflight,
+	//     precompile verification, signature length). -32002 in particular MUST
+	//     keep its native code and data: the data is an RpcSimulateTransactionResult
+	//     and @solana/web3.js only raises SendTransactionError (with .logs) when
+	//     it sees code -32002.
 	//   -32015: caller omitted/undersized maxSupportedTransactionVersion — a
 	//     versioned transaction is present regardless of which node answers.
 	//   -32018: caller-supplied slot is not an epoch boundary.
@@ -341,7 +362,7 @@ func (e *JsonRpcErrorExtractor) Extract(
 	//     already understands.
 	// WithRetryableTowardNetwork(false) scopes the opt-out to SVM only — EVM
 	// ClientSideException still retries (its default).
-	case svmCodeSendTxPreflightFailure, svmCodeTxSignatureVerifyFailure,
+	case svmCodeSendTxPreflightFailure,
 		svmCodeTxPrecompileVerifyFailure, svmCodeTxSignatureLenMismatch,
 		svmCodeUnsupportedTxVersion, svmCodeSlotNotEpochBoundary,
 		svmCodeInvalidRequest, svmCodeInvalidParams:
@@ -449,6 +470,15 @@ func (e *JsonRpcErrorExtractor) Extract(
 		common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorServerSideException), msg, nil, details),
 		details, resp.StatusCode,
 	)
+}
+
+// isSvmTransactionMethod reports whether method submits or simulates a signed
+// Solana transaction, the only methods where Agave's -32003
+// TransactionSignatureVerificationFailure can legitimately occur.
+func isSvmTransactionMethod(method string) bool {
+	return strings.EqualFold(method, "sendTransaction") ||
+		strings.EqualFold(method, "sendRawTransaction") ||
+		strings.EqualFold(method, "simulateTransaction")
 }
 
 // isRateLimitMessage covers vendor-specific rate-limit wording that arrives in
