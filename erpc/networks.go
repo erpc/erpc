@@ -4906,6 +4906,13 @@ func (n *Network) Config() *common.NetworkConfig {
 	return n.cfg
 }
 
+func (n *Network) GetRateLimitBudgetConfig(budgetId string) *common.RateLimitBudgetConfig {
+	if n == nil || n.rateLimitersRegistry == nil || budgetId == "" {
+		return nil
+	}
+	return n.rateLimitersRegistry.GetBudgetConfig(budgetId)
+}
+
 func (n *Network) GetFinality(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) common.DataFinalityState {
 	ctx, span := common.StartDetailSpan(ctx, "Network.GetFinality")
 	defer span.End()

@@ -770,15 +770,18 @@ type ProjectConfig struct {
 	RateLimitBudget  string            `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
 	// Configure user agent tracking at the project level
 	UserAgentMode UserAgentTrackingMode `yaml:"userAgentMode,omitempty" json:"userAgentMode"`
-	// TrustUserIdHeader makes erpc read the caller's user identity from the
-	// X-ERPC-User-Id request header (see common.HeaderUserId) and use it for the
-	// `user` metric/log label — but only when no auth strategy resolved a user
-	// (auth wins) and only for attribution (no rate-limit budget is derived).
-	// This is for deployments that authenticate callers in front of erpc (e.g. a
-	// gateway) and want per-user erpc telemetry without erpc performing auth.
-	// erpc does NOT validate the header, so enable this ONLY when erpc is reachable
-	// solely by a trusted proxy that sets the header and strips any client copy —
-	// otherwise callers can spoof their own attribution. Default false.
+	// TrustUserIdHeader makes erpc read the caller's user identity from
+	// X-ERPC-User-Id (see common.HeaderUserId) and optional rate-limit budget ID
+	// from X-ERPC-Rate-Limit-Budget (see common.HeaderRateLimitBudget) — but only
+	// when no auth strategy resolved a user (auth wins). This is for deployments
+	// that authenticate callers in front of erpc (e.g. an API gateway) and want
+	// per-user telemetry and budget-scoped request policies (such as
+	// getLogsMaxAllowedRange) without erpc performing auth itself. Setting the
+	// budget via header does not enable eRPC auth rate limiting unless an auth
+	// strategy is configured, and never grants strategy capabilities such as
+	// allowClientDirectives. erpc does NOT validate these headers, so enable this
+	// ONLY when erpc is reachable solely by a trusted proxy that sets them and
+	// strips any client copy. Default false.
 	TrustUserIdHeader     bool     `yaml:"trustUserIdHeader,omitempty" json:"trustUserIdHeader"`
 	ForwardHeaders        []string `yaml:"forwardHeaders,omitempty" json:"forwardHeaders"`
 	AllowClientDirectives *string  `yaml:"allowClientDirectives,omitempty" json:"allowClientDirectives"`
@@ -2766,12 +2769,71 @@ type RateLimiterConfig struct {
 
 type RateLimitBudgetConfig struct {
 	Id    string                 `yaml:"id" json:"id"`
-	Rules []*RateLimitRuleConfig `yaml:"rules" json:"rules" tstype:"RateLimitRuleConfig[]"`
+	Rules []*RateLimitRuleConfig `yaml:"rules,omitempty" json:"rules,omitempty" tstype:"RateLimitRuleConfig[]"`
 	// CreditUnits prices methods for this budget's countMode: credit rules. "*"
 	// is the fallback, an unpriced method costs 1, and a method priced 0 is
 	// exempt. An upstream on rateLimitCountMode: credit prices from its vendor
 	// instead and may not combine the two.
 	CreditUnits map[string]int64 `yaml:"creditUnits,omitempty" json:"creditUnits,omitempty"`
+	// GetLogsMaxAllowedRange, when > 0, overrides evm.getLogsMaxAllowedRange for
+	// requests whose user is assigned to this budget across all EVM networks
+	// unless a more specific entry in GetLogsMaxAllowedRangeByNetwork matches.
+	GetLogsMaxAllowedRange int64 `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange,omitempty"`
+	// GetLogsMaxAllowedRangeByNetwork overrides evm.getLogsMaxAllowedRange for
+	// specific EVM networks (keyed by network ID, network alias, or wildcard
+	// pattern such as "evm:1" or "evm:*") for requests whose user is assigned to
+	// this budget. Exact network ID matches win over exact alias matches, which
+	// win over wildcard patterns; among multiple matching wildcards the smallest
+	// positive limit wins.
+	GetLogsMaxAllowedRangeByNetwork map[string]int64 `yaml:"getLogsMaxAllowedRangeByNetwork,omitempty" json:"getLogsMaxAllowedRangeByNetwork,omitempty"`
+}
+
+// ResolveGetLogsMaxAllowedRange returns the effective eth_getLogs block-range
+// limit configured on this budget for the given network (by canonical ID and
+// optional alias/label), or 0 when the budget defines no override for it.
+func (b *RateLimitBudgetConfig) ResolveGetLogsMaxAllowedRange(networkId, networkLabel string) int64 {
+	if b == nil {
+		return 0
+	}
+	if len(b.GetLogsMaxAllowedRangeByNetwork) > 0 {
+		if networkId != "" {
+			if v, ok := b.GetLogsMaxAllowedRangeByNetwork[networkId]; ok && v > 0 {
+				return v
+			}
+		}
+		if networkLabel != "" && networkLabel != networkId {
+			if v, ok := b.GetLogsMaxAllowedRangeByNetwork[networkLabel]; ok && v > 0 {
+				return v
+			}
+		}
+		var wildcardLimit int64
+		for pattern, v := range b.GetLogsMaxAllowedRangeByNetwork {
+			if v <= 0 || !strings.Contains(pattern, "*") {
+				continue
+			}
+			matched := false
+			if networkId != "" {
+				if m, err := WildcardMatch(pattern, networkId); err == nil && m {
+					matched = true
+				}
+			}
+			if !matched && networkLabel != "" && networkLabel != networkId {
+				if m, err := WildcardMatch(pattern, networkLabel); err == nil && m {
+					matched = true
+				}
+			}
+			if matched && (wildcardLimit == 0 || v < wildcardLimit) {
+				wildcardLimit = v
+			}
+		}
+		if wildcardLimit > 0 {
+			return wildcardLimit
+		}
+	}
+	if b.GetLogsMaxAllowedRange > 0 {
+		return b.GetLogsMaxAllowedRange
+	}
+	return 0
 }
 
 type RateLimitRuleConfig struct {

@@ -148,7 +148,7 @@ func TestCovLogs_CheckGetLogsHardLimits_NoEvmConfig(t *testing.T) {
 	for name, cfg := range map[string]*common.NetworkConfig{"nil config": nil, "nil evm": {}} {
 		t.Run(name, func(t *testing.T) {
 			n := &queryTestNetwork{cfg: cfg}
-			from, to, resolved, err := checkGetLogsHardLimits(ctx, n, "0x1", "0x186a0", 1000, 1000)
+			from, to, resolved, err := checkGetLogsHardLimits(ctx, n, nil, "0x1", "0x186a0", 1000, 1000)
 			require.NoError(t, err, "without evm config no hard limit applies")
 			assert.True(t, resolved)
 			assert.Equal(t, int64(1), from)

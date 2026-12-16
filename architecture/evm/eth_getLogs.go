@@ -215,16 +215,43 @@ func isHexDigits(s string) bool {
 	return true
 }
 
+// resolveGetLogsMaxAllowedRange returns the effective eth_getLogs block-range
+// limit for this request on network n. When the request carries a user with a
+// RateLimitBudget that configures getLogsMaxAllowedRange or a matching
+// getLogsMaxAllowedRangeByNetwork entry, that budget limit overrides the
+// network default; otherwise evm.getLogsMaxAllowedRange applies.
+func resolveGetLogsMaxAllowedRange(n common.Network, nq *common.NormalizedRequest) int64 {
+	if n == nil {
+		return 0
+	}
+	if nq != nil {
+		if user := nq.User(); user != nil && user.RateLimitBudget != "" {
+			if resolver, ok := n.(common.RateLimitBudgetResolver); ok {
+				if bcfg := resolver.GetRateLimitBudgetConfig(user.RateLimitBudget); bcfg != nil {
+					if maxRange := bcfg.ResolveGetLogsMaxAllowedRange(n.Id(), n.Label()); maxRange > 0 {
+						return maxRange
+					}
+				}
+			}
+		}
+	}
+	if ncfg := n.Config(); ncfg != nil && ncfg.Evm != nil {
+		return ncfg.Evm.GetLogsMaxAllowedRange
+	}
+	return 0
+}
+
 // checkGetLogsHardLimits resolves an eth_getLogs range and enforces the
-// network's hard limits (getLogsMaxAllowedRange/Addresses/Topics). They depend
-// only on network config, never on the selected upstreams, so the project hook
-// can enforce them before the cache read: a request the network will refuse
-// must not cost a cache connector (e.g. one wide Prism scan) first.
+// hard limits (getLogsMaxAllowedRange/Addresses/Topics, including any
+// per-budget range override). They depend only on network/budget config and
+// caller identity, never on the selected upstreams, so the project hook can
+// enforce them before the cache read: a request that will be refused must not
+// cost a cache connector first.
 //
 // resolved is false when either bound cannot be resolved to a block number
 // (unresolvable tag, no state yet); no limit is checked then and the request
 // passes through, as it always has.
-func checkGetLogsHardLimits(ctx context.Context, n common.Network, fbStr, tbStr string, addrCount, topicCount int64) (fromBlock, toBlock int64, resolved bool, err error) {
+func checkGetLogsHardLimits(ctx context.Context, n common.Network, nq *common.NormalizedRequest, fbStr, tbStr string, addrCount, topicCount int64) (fromBlock, toBlock int64, resolved bool, err error) {
 	fromHex, fromBlock := resolveBlockTagForGetLogs(ctx, n, fbStr)
 	toHex, toBlock := resolveBlockTagForGetLogs(ctx, n, tbStr)
 	// Block 0 is genesis: the resolver returns ("0x0", 0). An unresolved tag
@@ -238,13 +265,13 @@ func checkGetLogsHardLimits(ctx context.Context, n common.Network, fbStr, tbStr 
 			errors.New("fromBlock (" + strconv.FormatInt(fromBlock, 10) + ") must be less than or equal to toBlock (" + strconv.FormatInt(toBlock, 10) + ")"),
 		)
 	}
+	requestRange := toBlock - fromBlock + 1
+	if maxRange := resolveGetLogsMaxAllowedRange(n, nq); maxRange > 0 && requestRange > maxRange {
+		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedRange(requestRange, maxRange)
+	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil {
 		return fromBlock, toBlock, true, nil
-	}
-	requestRange := toBlock - fromBlock + 1
-	if maxRange := ncfg.Evm.GetLogsMaxAllowedRange; maxRange > 0 && requestRange > maxRange {
-		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedRange(requestRange, maxRange)
 	}
 	if maxAddrs := ncfg.Evm.GetLogsMaxAllowedAddresses; maxAddrs > 0 && addrCount > maxAddrs {
 		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedAddresses(addrCount, maxAddrs)
@@ -304,7 +331,7 @@ func projectPreForward_eth_getLogs(ctx context.Context, n common.Network, nq *co
 	// selected upstream is rejected, and a range that exceeds it can still
 	// be served from cache.
 	limitCtx := context.WithValue(ctx, common.RequestContextKey, nq)
-	fromBlock, toBlock, resolved, limitErr := checkGetLogsHardLimits(limitCtx, n, fbStr, tbStr, addrCount, topicCount)
+	fromBlock, toBlock, resolved, limitErr := checkGetLogsHardLimits(limitCtx, n, nq, fbStr, tbStr, addrCount, topicCount)
 
 	if resolved && toBlock >= fromBlock {
 		rangeSize := float64(toBlock - fromBlock + 1)
@@ -391,7 +418,7 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 	// Resolve block tags (like "latest", "finalized") and enforce the hard limits.
 	// If either bound cannot be resolved (e.g., "safe", "pending", or no state
 	// available), pass through to upstream without validation.
-	fromBlock, toBlock, resolved, err := checkGetLogsHardLimits(ctx, n, fbStr, tbStr, addrCount, topicCount)
+	fromBlock, toBlock, resolved, err := checkGetLogsHardLimits(ctx, n, nrq, fbStr, tbStr, addrCount, topicCount)
 	if !resolved {
 		return false, nil, nil
 	}

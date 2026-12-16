@@ -220,8 +220,17 @@ const (
 // that authenticates callers *in front of* erpc (e.g. an API gateway) attribute
 // erpc's per-user metrics and logs without erpc performing auth itself. erpc
 // does NOT validate the value — the gateway is trusted to set it and to strip
-// any client-supplied copy. See [NormalizedRequest.SetUserFromTrustedHeader].
+// any client-supplied copy. See [NormalizedRequest.SetUserFromTrustedHeaders].
 const HeaderUserId = "X-ERPC-User-Id"
+
+// HeaderRateLimitBudget is the optional request header erpc reads as the
+// caller's rate-limit budget ID when a project enables
+// ProjectConfig.TrustUserIdHeader and no auth strategy resolved a user. It lets
+// a trusted front-door proxy forward a caller's budget name so budget-scoped
+// request policies (such as per-budget getLogsMaxAllowedRange overrides) apply
+// without duplicating user lists in YAML. erpc does NOT validate the value —
+// the proxy must strip any client-supplied copy.
+const HeaderRateLimitBudget = "X-ERPC-Rate-Limit-Budget"
 
 const (
 	queryDirectiveRetryEmpty                 = "retry-empty"
@@ -535,23 +544,34 @@ func (r *NormalizedRequest) SetUser(user *User) {
 }
 
 // SetUserFromTrustedHeader assigns the request's user identity from a value
-// supplied by a trusted upstream (the [HeaderUserId] header), for deployments
-// that authenticate callers in front of erpc and want per-user metrics/logs
-// without erpc doing auth. It is a no-op when value is empty (after trimming)
-// or when an auth strategy already resolved a user — auth always wins. Only the
-// Id is set; no rate-limit budget is attached, so this never enables user-level
-// rate limiting. erpc does not validate value; gate it behind
-// ProjectConfig.TrustUserIdHeader and only trust the header from a proxy that
-// strips any client-supplied copy.
+// supplied by a trusted upstream (the [HeaderUserId] header). Equivalent to
+// SetUserFromTrustedHeaders(value, "").
 func (r *NormalizedRequest) SetUserFromTrustedHeader(value string) {
+	r.SetUserFromTrustedHeaders(value, "")
+}
+
+// SetUserFromTrustedHeaders assigns the request's user identity and optional
+// rate-limit budget ID from values supplied by a trusted upstream
+// ([HeaderUserId] and [HeaderRateLimitBudget]), for deployments that
+// authenticate callers in front of erpc without erpc doing auth. It is a no-op
+// when both values are empty (after trimming) or when an auth strategy already
+// resolved a user — auth always wins. Strategy capabilities (such as
+// AllowClientDirectives) are never set here. erpc does not validate these
+// values; gate behind ProjectConfig.TrustUserIdHeader and only trust headers
+// from a proxy that strips any client-supplied copy.
+func (r *NormalizedRequest) SetUserFromTrustedHeaders(userId, rateLimitBudget string) {
 	if r == nil || r.User() != nil {
 		return
 	}
-	value = strings.TrimSpace(value)
-	if value == "" {
+	userId = strings.TrimSpace(userId)
+	rateLimitBudget = strings.TrimSpace(rateLimitBudget)
+	if userId == "" && rateLimitBudget == "" {
 		return
 	}
-	r.user.Store(&User{Id: value})
+	r.user.Store(&User{
+		Id:              userId,
+		RateLimitBudget: rateLimitBudget,
+	})
 }
 
 func (r *NormalizedRequest) User() *User {

@@ -403,7 +403,10 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 	}
 	nq.SetUser(user)
 	if project.Config.TrustUserIdHeader && nq.User() == nil {
-		nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
+		nq.SetUserFromTrustedHeaders(
+			headers.Get(common.HeaderUserId),
+			headers.Get(common.HeaderRateLimitBudget),
+		)
 	}
 
 	if err := project.CheckMethodAllowed(wsc.networkId, nq, method, headers, queryArgs); err != nil {

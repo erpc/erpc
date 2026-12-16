@@ -750,12 +750,15 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 				}
 
 				// Trusted upstream identity: when auth resolved no user and the
-				// project opts in, take the user id from the X-ERPC-User-Id header
-				// (set by a trusted gateway that already authenticated the caller)
-				// so per-user metrics/logs stay attributed without erpc doing auth.
+				// project opts in, take the user id and optional rate-limit budget
+				// from the trusted gateway headers so per-user telemetry and
+				// budget-scoped request policies apply without erpc doing auth.
 				if project != nil && project.Config != nil && project.Config.TrustUserIdHeader && nq.User() == nil {
-					nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
-					if user := nq.User(); user != nil {
+					nq.SetUserFromTrustedHeaders(
+						headers.Get(common.HeaderUserId),
+						headers.Get(common.HeaderRateLimitBudget),
+					)
+					if user := nq.User(); user != nil && user.Id != "" {
 						rlg = rlg.With().Str("userId", user.Id).Logger()
 					}
 				}
