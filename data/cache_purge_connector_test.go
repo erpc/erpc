@@ -255,8 +255,8 @@ func TestMemoryConnector_Purge_UnsupportedWithoutKeyRetention(t *testing.T) {
 
 	// Stored entry retains zero key bytes when RetainKeysForPurge is false.
 	conn.cache.IterValues(func(e memoryCacheEntry) bool {
-		require.Zero(t, e.keyLen)
-		require.Equal(t, []byte("payload"), e.valueBytes())
+		require.Empty(t, e.key)
+		require.Equal(t, []byte("payload"), e.val)
 		return false
 	})
 

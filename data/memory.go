@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/dustin/go-humanize"
@@ -32,19 +31,9 @@ const (
 )
 
 type memoryCacheEntry struct {
-	// buf holds value bytes alone when purge key retention is off (keyLen == 0),
-	// or key bytes followed by value bytes when purge key retention is on.
-	buf    []byte
-	keyLen int
-}
-
-func (e memoryCacheEntry) valueBytes() []byte {
-	if e.keyLen == 0 {
-		return e.buf
-	}
-	// Full slice expression prevents callers from observing key bytes or
-	// appending into the shared buffer.
-	return e.buf[e.keyLen:len(e.buf):len(e.buf)]
+	// key is populated only when purge key retention is enabled.
+	key string
+	val []byte
 }
 
 var _ Connector = (*MemoryConnector)(nil)
@@ -126,7 +115,7 @@ func NewMemoryConnector(
 		BufferItems: 64,          // number of keys per Get buffer.
 		Metrics:     enableMetrics,
 		Cost: func(e memoryCacheEntry) int64 {
-			return int64(len(e.buf) + memoryEntryOverhead)
+			return int64(len(e.key)) + int64(len(e.val)) + memoryEntryOverhead
 		},
 	}
 
@@ -191,22 +180,16 @@ func (m *MemoryConnector) Set(ctx context.Context, partitionKey, rangeKey string
 
 func (m *MemoryConnector) makeEntry(key string, value []byte) memoryCacheEntry {
 	if !m.retainKeysForPurge {
-		return memoryCacheEntry{buf: bytes.Clone(value)}
+		return memoryCacheEntry{val: bytes.Clone(value)}
 	}
-	buf := make([]byte, len(key)+len(value))
-	copy(buf, key)
-	copy(buf[len(key):], value)
-	return memoryCacheEntry{buf: buf, keyLen: len(key)}
+	return memoryCacheEntry{key: key, val: bytes.Clone(value)}
 }
 
 func (m *MemoryConnector) makeStringEntry(key, value string) memoryCacheEntry {
 	if !m.retainKeysForPurge {
-		return memoryCacheEntry{buf: []byte(value)}
+		return memoryCacheEntry{val: []byte(value)}
 	}
-	buf := make([]byte, len(key)+len(value))
-	copy(buf, key)
-	copy(buf[len(key):], value)
-	return memoryCacheEntry{buf: buf, keyLen: len(key)}
+	return memoryCacheEntry{key: key, val: []byte(value)}
 }
 
 func nextPowerOfTwo(x int64) int64 {
@@ -270,10 +253,8 @@ func (m *MemoryConnector) Get(ctx context.Context, index, partitionKey, rangeKey
 		rviEntry, found := m.cache.Get(memoryReverseIndexPrefix + "#" + partitionKey + "#" + rangeKey)
 		// Replace wildcard partitionKey with the resolved concrete value if found
 		// otherwise we will continue with the original partitionKey for lookup.
-		if found {
-			if fullKey := rviEntry.valueBytes(); len(fullKey) > 0 {
-				partitionKey = string(fullKey)
-			}
+		if found && len(rviEntry.val) > 0 {
+			partitionKey = string(rviEntry.val)
 		}
 	}
 
@@ -285,7 +266,7 @@ func (m *MemoryConnector) Get(ctx context.Context, index, partitionKey, rangeKey
 		return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, MemoryDriverName)
 	}
 
-	return entry.valueBytes(), nil
+	return entry.val, nil
 }
 
 func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
@@ -469,23 +450,22 @@ func (m *MemoryConnector) DeleteByPattern(ctx context.Context, opts PatternDelet
 	var matched int64
 	var toDelete []string
 	m.cache.IterValues(func(e memoryCacheEntry) bool {
-		if e.keyLen <= 0 || e.keyLen > len(e.buf) {
+		if e.key == "" {
 			return false
 		}
-		keyView := unsafe.String(unsafe.SliceData(e.buf), e.keyLen)
-		if !globMatchAny(keyView, patterns) {
+		if !globMatchAny(e.key, patterns) {
 			return false
 		}
 		if opts.UnsuffixedOnly {
-			if !matchUnsuffixedMainKey(opts.NetworkId, keyView, opts.Method) {
+			if !matchUnsuffixedMainKey(opts.NetworkId, e.key, opts.Method) {
 				return false
 			}
-		} else if opts.Method != "" && !physicalKeyMatchesMethod(keyView, opts.Method) {
+		} else if opts.Method != "" && !physicalKeyMatchesMethod(e.key, opts.Method) {
 			return false
 		}
 		matched++
 		if !opts.DryRun {
-			toDelete = append(toDelete, string(e.buf[:e.keyLen]))
+			toDelete = append(toDelete, e.key)
 		}
 		return false
 	})
