@@ -391,7 +391,12 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	skipSlots := false
 	if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
 		nowMs := time.Now().UnixMilli()
-		window := d.Milliseconds()
+		// Cap traffic-gate freshness at FreshnessWindow(DefaultPollInterval) (2s,
+		// ~5 slots) rather than the full statePollerDebounce: under a long
+		// debounce (e.g. 60s or 1h), a traffic suggestion from minutes ago is
+		// stale and must not suppress getSlot probes on the next Poll tick.
+		gateWindow := min(d, health.FreshnessWindow(DefaultPollInterval))
+		window := gateWindow.Milliseconds()
 		latestAt := e.lastExternalLatestAt.Load()
 		finalizedAt := e.lastExternalFinalizedAt.Load()
 		if window > 0 &&
@@ -408,14 +413,11 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 	var wg sync.WaitGroup
 
-	// Probe outcomes for the liveness verdict: each fan-out goroutine writes
-	// only its own outcome and all are read after wg.Wait() — no atomics
-	// needed, wg.Wait() is the happens-before barrier.
+	// Probe outcomes and paired slot readings for this tick: each fan-out
+	// goroutine writes only its own slot/outcome and all are read after
+	// wg.Wait() — no atomics needed, wg.Wait() is the happens-before barrier.
 	var outLatest, outFinalized, outShred probeOutcome
-
-	// Shared variable for shred → filled by the shred goroutine, read after Wait.
-	// Only the shred goroutine writes, so no atomics needed.
-	var shredSlot int64
+	var polledLatest, polledFinalized, shredSlot int64
 
 	if !skipSlots {
 		// skipProcessedSlotProbe:true (Alpenglow mode): the finalized
@@ -432,6 +434,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 				slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
 				outLatest = outcome
 				if slot > 0 {
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}()
@@ -446,11 +449,13 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			slot, outcome := e.fetchSlot(ctx, reqGetSlotFinalized)
 			outFinalized = outcome
 			if slot > 0 {
+				polledFinalized = slot
 				e.suggestFinalizedSlot(slot)
 				if skipProcessed {
 					// The root trails the processed tip by ~1 slot, so the
 					// finalized sample is also a valid latest-view
 					// observation (same rule the traffic harvest applies).
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}
@@ -488,23 +493,22 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		// probeNoSignal on every probe: hold.
 	}
 
-	// Safe to read LatestSlot() now — the processed-slot goroutine has joined
-	// (and on a skipped tick the shared value is traffic-fed and current).
+	// Update paired lag metrics ONLY when the corresponding getSlot probe
+	// actually ran and returned a slot in this same Poll tick. Comparing a
+	// fresh getMaxShredInsertSlot against a stale/skipped LatestSlot or
+	// FinalizedSlot would skew lag readings — either false-cordoning a healthy
+	// node for shred lag or zeroing finalizedIndexingLag.
 	if shredSlot > 0 {
 		e.shredInsertSlot.Store(shredSlot)
-		// Measure finalized indexing lag from this paired poll rather than
-		// capping later live getSlot answers against the old absolute
-		// shredSlot: under a long statePollerDebounce the absolute watermark
-		// freezes while live traffic advances finalizedSlot.
-		if fin := e.FinalizedSlot(); fin > 0 {
+		if !skipSlots && polledFinalized > 0 {
 			var idxLag int64
-			if fin > shredSlot {
-				idxLag = fin - shredSlot
+			if polledFinalized > shredSlot {
+				idxLag = polledFinalized - shredSlot
 			}
 			e.finalizedIndexingLag.Store(idxLag)
 			e.finalizedIndexingLagKnown.Store(true)
 		}
-		if latest := e.LatestSlot(); latest > 0 {
+		if !skipSlots && polledLatest > 0 {
 			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
 			// structurally >= the replayed (processed) slot, so ingestion lag is
 			// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
@@ -513,7 +517,7 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 			// slot while the node still answers its state probes "ok". Subtracting the
 			// other way inverts it — a degraded node then yields a negative
 			// number that clamps to zero and the detector can never fire.
-			lag := shredSlot - latest
+			lag := shredSlot - polledLatest
 			if lag < 0 {
 				// A watermark BEHIND the processed slot is structurally
 				// impossible on one node, so this is a skewed pair of samples:
