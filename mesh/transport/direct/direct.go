@@ -414,11 +414,10 @@ func (d *DirectTransport) Owner(scope transport.Scope, key string) (discovery.Pe
 	return transport.OwnerHRW(healthy, key)
 }
 
-func (d *DirectTransport) TryAcquireLease(_ context.Context, scope transport.Scope, key string, _ time.Duration) (bool, error) {
+var _ transport.LeaseRanker = (*DirectTransport)(nil)
+
+func (d *DirectTransport) leaseEligiblePeers(scope transport.Scope) []discovery.Peer {
 	self := d.Self()
-	if self.FollowerOnly {
-		return false, nil
-	}
 	d.peersMu.RLock()
 	cur := d.peers
 	d.peersMu.RUnlock()
@@ -433,6 +432,25 @@ func (d *DirectTransport) TryAcquireLease(_ context.Context, scope transport.Sco
 			eligible = append(eligible, p)
 		}
 	}
+	return eligible
+}
+
+// RankLeaseOwners returns eligible non-follower-only peers in scope ordered by
+// Rendezvous Hash (HRW) priority for key (index 0 is the primary owner).
+func (d *DirectTransport) RankLeaseOwners(scope transport.Scope, key string) []discovery.Peer {
+	eligible := d.leaseEligiblePeers(scope)
+	if len(eligible) == 0 {
+		return nil
+	}
+	return transport.RankHRW(eligible, key)
+}
+
+func (d *DirectTransport) TryAcquireLease(_ context.Context, scope transport.Scope, key string, _ time.Duration) (bool, error) {
+	self := d.Self()
+	if self.FollowerOnly {
+		return false, nil
+	}
+	eligible := d.leaseEligiblePeers(scope)
 	if len(eligible) == 0 {
 		return true, nil
 	}

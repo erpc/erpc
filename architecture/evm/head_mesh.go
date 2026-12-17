@@ -75,15 +75,23 @@ func (e *EvmStatePoller) headClockMinInterval() time.Duration {
 	return 0
 }
 
-// headMeshPace is how far apart the leader's fetches of the upstream lie at
-// most: its poll interval (and any network headClockMinInterval floor), never
-// below the cadence, and the block a clock turn may land after it (latestPace).
-func (e *EvmStatePoller) headMeshPace() time.Duration {
+// headMeshBasePace is the upstream's configured periodic poll interval (and any
+// network headClockMinInterval floor), never below the cadence (without the
+// extra +min(bt, pace) clock-turn slack).
+func (e *EvmStatePoller) headMeshBasePace() time.Duration {
 	pace := e.pollCadence()
 	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
 		pace = max(pace, cfg.Evm.StatePollerInterval.Duration())
 	}
 	pace = max(pace, e.headClockMinInterval())
+	return pace
+}
+
+// headMeshPace is how far apart the leader's fetches of the upstream lie at
+// most: its poll interval (and any network headClockMinInterval floor), never
+// below the cadence, and the block a clock turn may land after it (latestPace).
+func (e *EvmStatePoller) headMeshPace() time.Duration {
+	pace := e.headMeshBasePace()
 	return pace + min(e.tracker.GetNetworkBlockTime(e.upstream.NetworkId()), pace)
 }
 
@@ -140,29 +148,108 @@ func (e *EvmStatePoller) shadowHeadLeaseTtl() time.Duration {
 	return ttl
 }
 
+// headMeshLeaseRank queries local deterministic HRW ranking for shv without
+// holding e.headMeshMu so e.headMeshMu and DirectTransport.peersMu never nest.
+func headMeshLeaseRank(shv data.SharedHeadVariable) (rank int, active bool) {
+	if checker, ok := shv.(data.StatelessHeadLeaseChecker); ok {
+		return checker.HeadLeaseRank()
+	}
+	return -1, false
+}
+
+// headMeshPeerRank queries peerID's local deterministic HRW rank for shv
+// without holding e.headMeshMu.
+func headMeshPeerRank(shv data.SharedHeadVariable, peerID string) int {
+	if checker, ok := shv.(data.StatelessHeadLeaseChecker); ok {
+		return checker.PeerLeaseRank(peerID)
+	}
+	return -1
+}
+
+// isHeadMeshLeaderState reports whether this pod currently leads Head Mesh
+// polling based on pre-fetched HRW rank and lock-protected lease/backup state.
+func isHeadMeshLeaderState(followerOnly bool, now time.Time, rank int, stateless bool, leaseUntil, backupUntil time.Time, backupRank int) bool {
+	if followerOnly {
+		return false
+	}
+	if stateless {
+		if rank == 0 {
+			return true
+		}
+		return rank > 0 && backupRank == rank && now.Before(backupUntil)
+	}
+	return now.Before(leaseUntil)
+}
+
 func (e *EvmStatePoller) shadowHeadFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
+	rank, stateless := headMeshLeaseRank(e.shadowHead)
 	e.headMeshMu.RLock()
-	at, leaderAt, run, leaseUntil := e.shadowHeadAt, e.shadowLeaderAt, e.shadowLeaderRun, e.shadowLeaseUntil
+	leaderAt, run, leaseUntil := e.shadowLeaderAt, e.shadowLeaderRun, e.shadowLeaseUntil
 	e.headMeshMu.RUnlock()
-	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(leaderAt) < maxAge
+	if isHeadMeshLeaderState(e.shadowHeadCfg.IsFollowerOnly(), now, rank, stateless, leaseUntil, time.Time{}, 0) {
+		return time.Time{}, false
+	}
+	return leaderAt, run >= headMeshTrustRun && now.Sub(leaderAt) < maxAge
 }
 
-// headMeshFollows returns the newest shared head's send time, and whether
-// this pod follows the regional leader at now: it does not hold the lease
-// itself, the lease holder published headMeshTrustRun heads on time in a
-// row, and its last is younger than maxAge. A lease holder never follows:
-// the heads it hears are other pods' fallback fetches, not a leader's.
+func (e *EvmStatePoller) headMeshFollowsWithRank(now time.Time, maxAge time.Duration, rank int, stateless bool) (time.Time, bool) {
+	e.headMeshMu.RLock()
+	leaderAt, run, leaseUntil := e.sharedLeaderAt, e.sharedLeaderRun, e.headMeshLeaseUntil
+	backupUntil, backupRank := e.headMeshBackupUntil, e.headMeshBackupRank
+	e.headMeshMu.RUnlock()
+	if isHeadMeshLeaderState(e.headMeshCfg.IsFollowerOnly(), now, rank, stateless, leaseUntil, backupUntil, backupRank) {
+		return time.Time{}, false
+	}
+	return leaderAt, run >= headMeshTrustRun && now.Sub(leaderAt) < maxAge
+}
+
+// headMeshFollows returns the trusted leader's newest head send time, and
+// whether this pod follows the regional leader at now: it is not the active
+// leader itself, the leader published headMeshTrustRun heads on time in a row,
+// and its last is younger than maxAge. A leader never follows: the heads it
+// hears are other pods' fallback fetches, not a leader's.
 func (e *EvmStatePoller) headMeshFollows(now time.Time, maxAge time.Duration) (time.Time, bool) {
-	e.headMeshMu.RLock()
-	at, leaderAt, run, leaseUntil := e.sharedHeadAt, e.sharedLeaderAt, e.sharedLeaderRun, e.headMeshLeaseUntil
-	e.headMeshMu.RUnlock()
-	return at, !now.Before(leaseUntil) && run >= headMeshTrustRun && now.Sub(leaderAt) < maxAge
+	rank, stateless := headMeshLeaseRank(e.sharedHead)
+	return e.headMeshFollowsWithRank(now, maxAge, rank, stateless)
 }
 
-// HeadMeshCovers reports whether the regional leader takes this upstream's
-// block clock turn at at: the pod follows a leader whose last head is
-// younger than the leader's pace allows (dueTurns).
+// HeadMeshLeaderAt returns the send time of the trusted regional Head Mesh
+// leader's newest head when this pod actively follows it (not observe-only,
+// not holding the lease or active HRW leader, and trusted for at least
+// headMeshTrustRun consecutive on-time heads). Returns zero otherwise.
+func (e *EvmStatePoller) HeadMeshLeaderAt() time.Time {
+	if e.IsObjectNull() || e.sharedHead == nil || e.headMeshCfg.IsObserveOnly() {
+		return time.Time{}
+	}
+	now := time.Now()
+	rank, stateless := headMeshLeaseRank(e.sharedHead)
+	e.headMeshMu.RLock()
+	leaderAt, run, leaseUntil := e.sharedLeaderAt, e.sharedLeaderRun, e.headMeshLeaseUntil
+	backupUntil, backupRank := e.headMeshBackupUntil, e.headMeshBackupRank
+	e.headMeshMu.RUnlock()
+	if isHeadMeshLeaderState(e.headMeshCfg.IsFollowerOnly(), now, rank, stateless, leaseUntil, backupUntil, backupRank) {
+		return time.Time{}
+	}
+	if run < headMeshTrustRun {
+		return time.Time{}
+	}
+	return leaderAt
+}
+
+// HeadMeshCovers reports whether the regional leader covers this upstream at
+// at without emitting telemetry side effects.
 func (e *EvmStatePoller) HeadMeshCovers(at time.Time) bool {
+	if e.IsObjectNull() || e.sharedHead == nil || e.headMeshCfg.IsObserveOnly() {
+		return false
+	}
+	_, ok := e.headMeshFollows(at, e.headMeshBudget(e.headMeshPace()))
+	return ok
+}
+
+// HeadMeshSkipClockTurn reports whether the regional leader takes this
+// upstream's block clock turn at at (dueTurns), recording shadow_clock_skip
+// when an observe-only or side-by-side shadow Head Mesh would skip the turn.
+func (e *EvmStatePoller) HeadMeshSkipClockTurn(at time.Time) bool {
 	if e.IsObjectNull() {
 		return false
 	}
@@ -182,6 +269,18 @@ func (e *EvmStatePoller) HeadMeshCovers(at time.Time) bool {
 	}
 	_, ok := e.headMeshFollows(at, e.headMeshBudget(e.headMeshPace()))
 	return ok
+}
+
+// clearHeadMeshBackup releases active HRW backup leadership after a failed
+// upstream fetch so a failing backup pod yields and can follow a healthy peer.
+func (e *EvmStatePoller) clearHeadMeshBackup() {
+	if e.sharedHead == nil {
+		return
+	}
+	e.headMeshMu.Lock()
+	e.headMeshBackupUntil = time.Time{}
+	e.headMeshBackupRank = 0
+	e.headMeshMu.Unlock()
 }
 
 func (e *EvmStatePoller) emitHeadMeshEvent(event string) {
@@ -241,20 +340,58 @@ func (e *EvmStatePoller) onSharedHead(st data.SharedHeadState) {
 		return
 	}
 
-	budget := e.headMeshBudget(e.headMeshPace())
+	trustBudget := e.headMeshBudget(e.headMeshPace())
+	ignoreBudget := e.headMeshBudget(e.headMeshBasePace())
+	var (
+		stateless  bool
+		senderRank = -1
+		curRank    = -1
+		rankedBy   string
+	)
+	if st.Leader {
+		_, stateless = headMeshLeaseRank(e.sharedHead)
+		if stateless {
+			senderRank = headMeshPeerRank(e.sharedHead, st.UpdatedBy)
+		}
+	}
 	e.headMeshMu.Lock()
+	if st.Leader && stateless {
+		for e.sharedLeaderBy != "" && e.sharedLeaderBy != st.UpdatedBy && e.sharedLeaderBy != rankedBy {
+			curBy := e.sharedLeaderBy
+			e.headMeshMu.Unlock()
+			curRank = headMeshPeerRank(e.sharedHead, curBy)
+			rankedBy = curBy
+			e.headMeshMu.Lock()
+		}
+	}
 	// Only the lease holder's on-time heads build trust. Another pod's
 	// fallback head is shared as data but leaves the count alone: with 3+
 	// pods, letting it reset the count made every follower fall back. The
 	// count comes before the newest-head check: a fallback fetch sent after
 	// the leader's can still land first.
-	if st.Leader && sentAt.After(e.sharedLeaderAt) {
-		if st.UpdatedBy != "" && st.UpdatedBy == e.sharedLeaderBy && sentAt.Sub(e.sharedLeaderAt) < budget {
-			e.sharedLeaderRun++
-		} else {
-			e.sharedLeaderRun = 1
+	if st.Leader {
+		if stateless && e.headMeshBackupRank > 0 && senderRank >= 0 && senderRank < e.headMeshBackupRank {
+			e.headMeshBackupUntil = time.Time{}
+			e.headMeshBackupRank = 0
 		}
-		e.sharedLeaderBy, e.sharedLeaderAt = st.UpdatedBy, sentAt
+		if sentAt.After(e.sharedLeaderAt) {
+			ignoreLeader := stateless &&
+				e.sharedLeaderBy != "" &&
+				st.UpdatedBy != e.sharedLeaderBy &&
+				!e.sharedLeaderRecvAt.IsZero() &&
+				recvAt.Sub(e.sharedLeaderRecvAt) < ignoreBudget &&
+				curRank >= 0 &&
+				(senderRank < 0 || senderRank > curRank)
+			if !ignoreLeader {
+				if st.UpdatedBy != "" && st.UpdatedBy == e.sharedLeaderBy && sentAt.Sub(e.sharedLeaderAt) < trustBudget {
+					e.sharedLeaderRun++
+				} else {
+					e.sharedLeaderRun = 1
+				}
+				e.sharedLeaderBy, e.sharedLeaderAt, e.sharedLeaderRecvAt = st.UpdatedBy, sentAt, recvAt
+				e.headMeshSilenceSince = time.Time{}
+			}
+		}
 	}
 	if !e.sharedHeadAt.IsZero() && sentAt.Before(e.sharedHeadAt) {
 		e.headMeshMu.Unlock()
@@ -344,9 +481,43 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 	}
 	var primaryLeader bool
 	if e.sharedHead != nil && !e.headMeshCfg.IsFollowerOnly() {
-		e.headMeshMu.RLock()
-		primaryLeader = time.Now().Before(e.headMeshLeaseUntil)
-		e.headMeshMu.RUnlock()
+		now := time.Now()
+		rank, stateless := headMeshLeaseRank(e.sharedHead)
+		var (
+			renewLease     bool
+			leaseTtl       time.Duration
+			prevLeaseUntil time.Time
+		)
+		if stateless {
+			if rank == 0 {
+				primaryLeader = true
+			} else if rank > 0 {
+				leaseTtl = e.headMeshLeaseTtl()
+				e.headMeshMu.RLock()
+				backupActive := e.headMeshBackupRank == rank && now.Before(e.headMeshBackupUntil)
+				e.headMeshMu.RUnlock()
+				if backupActive {
+					// Extend active backup leadership only after a verified
+					// successful upstream fetch, re-checking under Lock so a
+					// concurrent higher-rank yield in onSharedHead is preserved.
+					e.headMeshMu.Lock()
+					if e.headMeshBackupRank == rank && now.Before(e.headMeshBackupUntil) {
+						e.headMeshBackupUntil = now.Add(leaseTtl)
+						primaryLeader = true
+					}
+					e.headMeshMu.Unlock()
+				}
+			}
+		} else {
+			leaseTtl = e.headMeshLeaseTtl()
+			e.headMeshMu.RLock()
+			prevLeaseUntil = e.headMeshLeaseUntil
+			e.headMeshMu.RUnlock()
+			primaryLeader = now.Before(prevLeaseUntil)
+			if primaryLeader && prevLeaseUntil.Sub(now) < leaseTtl/2 {
+				renewLease = e.headMeshRenewing.CompareAndSwap(false, true)
+			}
+		}
 		raw := bytes.Clone(sh.h.raw)
 		st := data.SharedHeadState{
 			Number:    int64(sh.h.number),
@@ -357,15 +528,39 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 			Leader:    primaryLeader,
 		}
 		ttl := e.headMeshSnapshotTtl()
-		e.bg.Go(func() {
-			ctx, cancel := context.WithTimeout(e.appCtx, e.headMeshOpTimeout())
-			defer cancel()
-			if err := e.sharedHead.Publish(ctx, st, ttl); err != nil {
+		if !e.bg.Go(func() {
+			if renewLease {
+				defer e.headMeshRenewing.Store(false)
+				leaseCtx, leaseCancel := context.WithTimeout(e.appCtx, e.headMeshOpTimeout())
+				acquired, err := e.sharedHead.TryAcquireLease(leaseCtx, leaseTtl)
+				leaseCancel()
+				if err == nil {
+					var newUntil time.Time
+					if acquired {
+						newUntil = time.Now().Add(leaseTtl)
+					}
+					e.headMeshMu.Lock()
+					if acquired {
+						if newUntil.After(e.headMeshLeaseUntil) {
+							e.headMeshLeaseUntil = newUntil
+						}
+					} else if !e.headMeshLeaseUntil.After(prevLeaseUntil) {
+						e.headMeshLeaseUntil = time.Time{}
+					}
+					e.headMeshMu.Unlock()
+					st.Leader = acquired
+				}
+			}
+			pubCtx, pubCancel := context.WithTimeout(e.appCtx, e.headMeshOpTimeout())
+			defer pubCancel()
+			if err := e.sharedHead.Publish(pubCtx, st, ttl); err != nil {
 				e.logger.Debug().Err(err).Int64("blockNumber", st.Number).Msg("failed to publish shared head to mesh")
 				return
 			}
 			e.emitHeadMeshEvent("published")
-		})
+		}) && renewLease {
+			e.headMeshRenewing.Store(false)
+		}
 	}
 	if e.shadowHead != nil && !e.shadowHeadCfg.IsFollowerOnly() {
 		raw := bytes.Clone(sh.h.raw)
@@ -401,37 +596,44 @@ func (e *EvmStatePoller) publishSharedHead(sh SourceHeader, sent, recv time.Time
 }
 
 // tryHeadMeshFresh reports whether an already-received regional Head Mesh
-// header satisfies a HeadNeedHash Ask within (pace, after) with zero Redis I/O.
+// leader header satisfies a HeadNeedHash Ask within (pace, after) with zero Redis I/O.
 func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Duration, after, now time.Time) (time.Time, bool) {
 	if need != common.HeadNeedHash {
 		return time.Time{}, false
 	}
 	if e.shadowHead != nil {
+		shadowRank, shadowStateless := headMeshLeaseRank(e.shadowHead)
 		e.headMeshMu.RLock()
-		shadowAt, shadowLeaseUntil := e.shadowHeadAt, e.shadowLeaseUntil
+		shadowLeaderAt, shadowLeaseUntil := e.shadowLeaderAt, e.shadowLeaseUntil
 		e.headMeshMu.RUnlock()
-		if !now.Before(shadowLeaseUntil) && !shadowAt.IsZero() && withinPace(shadowAt, after, now, pace) {
+		shadowLeader := isHeadMeshLeaderState(e.shadowHeadCfg.IsFollowerOnly(), now, shadowRank, shadowStateless, shadowLeaseUntil, time.Time{}, 0)
+		if !shadowLeader && !shadowLeaderAt.IsZero() && withinPace(shadowLeaderAt, after, now, pace) {
 			e.emitHeadMeshEvent("shadow_follower_skip")
 		}
 	}
 	if e.sharedHead == nil {
 		return time.Time{}, false
 	}
-	e.headMeshMu.RLock()
-	sharedAt, leaseUntil := e.sharedHeadAt, e.headMeshLeaseUntil
-	e.headMeshMu.RUnlock()
-	// A lease holder never follows: the heads it hears are other pods'
-	// fallback or settle fetches, not a leader's.
-	if now.Before(leaseUntil) {
+	rank, stateless := headMeshLeaseRank(e.sharedHead)
+	if !e.headMeshCfg.IsFollowerOnly() && stateless && rank == 0 {
 		return time.Time{}, false
 	}
-	if !sharedAt.IsZero() && withinPace(sharedAt, after, now, pace) {
+	e.headMeshMu.RLock()
+	leaderAt, leaseUntil := e.sharedLeaderAt, e.headMeshLeaseUntil
+	backupUntil, backupRank := e.headMeshBackupUntil, e.headMeshBackupRank
+	e.headMeshMu.RUnlock()
+	// A leader (lease holder, stateless HRW primary, or active backup) never
+	// follows: the heads it hears are other pods' fallback or settle fetches.
+	if isHeadMeshLeaderState(e.headMeshCfg.IsFollowerOnly(), now, rank, stateless, leaseUntil, backupUntil, backupRank) {
+		return time.Time{}, false
+	}
+	if !leaderAt.IsZero() && withinPace(leaderAt, after, now, pace) {
 		if e.headMeshCfg.IsObserveOnly() {
 			e.emitHeadMeshEvent("shadow_follower_skip")
 			return time.Time{}, false
 		}
 		e.emitHeadMeshEvent("follower_skip")
-		return sharedAt, true
+		return leaderAt, true
 	}
 	return time.Time{}, false
 }
@@ -441,6 +643,70 @@ func (e *EvmStatePoller) tryHeadMeshFresh(need common.HeadNeed, pace time.Durati
 // at; false fetches locally, as the lease's leader, on a lease error, or
 // unless the pod follows the leader (headMeshFollows) within the pace.
 func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duration) (time.Time, bool) {
+	now := time.Now()
+	rank, stateless := headMeshLeaseRank(e.sharedHead)
+	if stateless {
+		if !e.headMeshCfg.IsFollowerOnly() && rank == 0 {
+			e.headMeshMu.Lock()
+			e.headMeshBackupUntil = time.Time{}
+			e.headMeshBackupRank = 0
+			e.headMeshMu.Unlock()
+			return time.Time{}, false
+		}
+		if at, ok := e.headMeshFollowsWithRank(now, e.headMeshBudget(pace), rank, true); ok {
+			if e.headMeshCfg.IsObserveOnly() {
+				e.emitHeadMeshEvent("shadow_follower_skip")
+				return time.Time{}, false
+			}
+			e.emitHeadMeshEvent("follower_skip")
+			return at, true
+		}
+		if !e.headMeshCfg.IsFollowerOnly() && !e.headMeshCfg.IsObserveOnly() && rank > 0 {
+			promoBudget := e.headMeshBudget(max(pace, e.headMeshBasePace()))
+			fb := e.headMeshFallbackAfter()
+			ttl := e.headMeshLeaseTtl()
+			activeBackup := false
+			promoted := false
+			e.headMeshMu.Lock()
+			if e.headMeshBackupRank == rank && now.Before(e.headMeshBackupUntil) {
+				// Fetch locally as active backup leader without pre-extending
+				// headMeshBackupUntil (publishSharedHead extends on success;
+				// fetchLatest clears on failure).
+				activeBackup = true
+			} else {
+				if e.headMeshBackupRank != 0 && e.headMeshBackupRank != rank {
+					e.headMeshBackupUntil = time.Time{}
+					e.headMeshBackupRank = 0
+				}
+				threshold := promoBudget + time.Duration(rank-1)*fb
+				if e.sharedLeaderAt.IsZero() {
+					if e.headMeshSilenceSince.IsZero() || (!e.headMeshLastAskAt.IsZero() && now.Sub(e.headMeshLastAskAt) > promoBudget) {
+						e.headMeshSilenceSince = now
+					}
+					e.headMeshLastAskAt = now
+					promoted = now.Sub(e.headMeshSilenceSince) >= threshold
+				} else {
+					e.headMeshLastAskAt = now
+					promoted = now.Sub(e.sharedLeaderAt) >= threshold
+				}
+				if promoted {
+					e.headMeshBackupUntil = now.Add(ttl)
+					e.headMeshBackupRank = rank
+				}
+			}
+			e.headMeshMu.Unlock()
+			if activeBackup {
+				return time.Time{}, false
+			}
+			if promoted {
+				e.emitHeadMeshEvent("backup_leader_promoted")
+				return time.Time{}, false
+			}
+		}
+		e.emitHeadMeshEvent("stale_fallback")
+		return time.Time{}, false
+	}
+
 	if !e.headMeshCfg.IsFollowerOnly() {
 		ttl := e.headMeshLeaseTtl()
 		leaseCtx, cancel := context.WithTimeout(ctx, e.headMeshOpTimeout())
@@ -464,7 +730,7 @@ func (e *EvmStatePoller) tryHeadMeshLease(ctx context.Context, pace time.Duratio
 	}
 	// Read the shared head after the lease round-trip, so one published
 	// while TryAcquireLease was in flight counts.
-	if at, ok := e.headMeshFollows(time.Now(), e.headMeshBudget(pace)); ok {
+	if at, ok := e.headMeshFollowsWithRank(time.Now(), e.headMeshBudget(pace), -1, false); ok {
 		if e.headMeshCfg.IsObserveOnly() {
 			e.emitHeadMeshEvent("shadow_follower_skip")
 			return time.Time{}, false

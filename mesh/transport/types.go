@@ -84,3 +84,10 @@ type Transport interface {
 	// transport uses atomic SET NX PX.
 	TryAcquireLease(ctx context.Context, scope Scope, key string, ttl time.Duration) (bool, error)
 }
+
+// LeaseRanker is optionally implemented by deterministic stateless transports
+// (such as DirectTransport) that rank eligible lease owners locally via
+// Rendezvous Hashing in 0 RTT.
+type LeaseRanker interface {
+	RankLeaseOwners(scope Scope, key string) []discovery.Peer
+}

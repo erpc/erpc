@@ -191,17 +191,23 @@ type EvmStatePoller struct {
 	sharedStateRegistry data.SharedStateRegistry
 
 	// Regional Head Mesh (works over direct peer mesh or Redis).
-	sharedHead         data.SharedHeadVariable
-	sharedFinalized    data.SharedHeadVariable
-	headMeshCfg        *common.HeadMeshConfig
-	headMeshMu         sync.RWMutex
-	sharedHeadHeader   SourceHeader // newest shared head, from any pod
-	sharedHeadAt       time.Time
-	sharedHeadRecvAt   time.Time
-	sharedLeaderBy     string    // pod of the last lease holder's head
-	sharedLeaderAt     time.Time // send time of the last lease holder's head
-	sharedLeaderRun    int       // that pod's on-time heads in a row
-	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
+	sharedHead           data.SharedHeadVariable
+	sharedFinalized      data.SharedHeadVariable
+	headMeshCfg          *common.HeadMeshConfig
+	headMeshMu           sync.RWMutex
+	sharedHeadHeader     SourceHeader // newest shared head, from any pod
+	sharedHeadAt         time.Time
+	sharedHeadRecvAt     time.Time
+	sharedLeaderBy       string    // pod of the last lease holder's head
+	sharedLeaderAt       time.Time // send time of the last lease holder's head
+	sharedLeaderRecvAt   time.Time // local monotonic recv time when sharedLeaderAt was accepted
+	sharedLeaderRun      int       // that pod's on-time heads in a row
+	headMeshLeaseUntil   time.Time // while this pod holds the lease it never follows
+	headMeshBackupUntil  time.Time // while non-rank-0 HRW backup holds active backup leadership
+	headMeshBackupRank   int       // HRW rank (> 0) at which backup leadership was promoted
+	headMeshSilenceSince time.Time // lazy demand-anchored start of leader silence while sharedLeaderAt is zero
+	headMeshLastAskAt    time.Time // last tryHeadMeshLease timestamp for idle-wake detection
+	headMeshRenewing     atomic.Bool
 
 	// Finalized head mesh state (guarded by headMeshMu).
 	sharedFinAt        time.Time
@@ -1439,6 +1445,12 @@ func (e *EvmStatePoller) runFetch(f *headFetch) {
 // (latestGiveUp), and the reconciler polls other sources
 // (LatestUnsupported).
 func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header common.EvmHeader, number int64, err error) {
+	published := false
+	defer func() {
+		if !published {
+			e.clearHeadMeshBackup()
+		}
+	}()
 	if e.logger.GetLevel() <= zerolog.TraceLevel {
 		e.logger.Trace().Str("ptr", fmt.Sprintf("%p", e)).Str("stack", string(debug.Stack())).Msg("fetching latest block number for evm state poller")
 	}
@@ -1491,6 +1503,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 			return nil, 0, nil
 		}
 		e.publishSharedHead(b.header, f.sent, f.recv)
+		published = true
 		header = b.header
 		counter := e.latestBlockShared.GetValue()
 		if counter >= b.number {
@@ -1512,6 +1525,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	if b.malformed == nil {
 		header = b.header
 		e.publishSharedHead(b.header, f.sent, f.recv)
+		published = true
 	}
 
 	// Directly update tracker with the correct timestamp for this locally-fetched block

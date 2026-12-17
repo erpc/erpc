@@ -618,3 +618,180 @@ func TestMesh_RedisTransportFollowerOnlyPersistsOneShotCordonForLateJoiner(t *te
 		return false
 	}, 2*time.Second, 20*time.Millisecond, "fresh Redis registry must bootstrap one-shot cordon written by follower-only pod")
 }
+
+func TestMesh_StatelessHeadLeaseRanking(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lg := zerolog.Nop()
+
+	// 1. Single-pod direct transport (0 remote peers) reports active=true with
+	// rank=0 for a normal pod (and rank=-1 for follower-only), including when
+	// Self().ID is omitted and falls back to Self().Addr.
+	singleDisc := discovery.NewStaticDiscoverer(nil)
+	singleTr, err := direct.New(direct.Options{
+		Self:       discovery.Peer{ID: "solo-pod", Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: singleDisc,
+	})
+	require.NoError(t, err)
+	singleMesh, err := mesh.New(mesh.Options{Transport: singleTr, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, singleMesh.Start(ctx))
+	defer singleMesh.Close()
+
+	singleReg := mesh.NewSharedStateRegistry(ctx, &lg, singleMesh, nil)
+	singleHead := singleReg.(data.HeadMeshRegistry).GetSharedHead("latestHead/up-solo")
+	checker, ok := singleHead.(data.StatelessHeadLeaseChecker)
+	require.True(t, ok)
+	rank, active := checker.HeadLeaseRank()
+	require.True(t, active, "single-pod direct transport must keep stateless HRW active so scale-down leads immediately")
+	require.Equal(t, 0, rank)
+	require.Equal(t, 0, checker.PeerLeaseRank("solo-pod"))
+
+	// Single-pod direct transport with empty Self().ID normalizes to Addr.
+	anonTr, err := direct.New(direct.Options{
+		Self:       discovery.Peer{Region: "us-east-1"},
+		Listen:     "127.0.0.1:0",
+		Discoverer: discovery.NewStaticDiscoverer(nil),
+	})
+	require.NoError(t, err)
+	anonMesh, err := mesh.New(mesh.Options{Transport: anonTr, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, anonMesh.Start(ctx))
+	defer anonMesh.Close()
+	anonReg := mesh.NewSharedStateRegistry(ctx, &lg, anonMesh, nil)
+	anonHead := anonReg.(data.HeadMeshRegistry).GetSharedHead("latestHead/up-anon")
+	anonRank, anonActive := anonHead.(data.StatelessHeadLeaseChecker).HeadLeaseRank()
+	require.True(t, anonActive)
+	require.Equal(t, 0, anonRank, "empty Self().ID must normalize to Self().Addr")
+
+	// Single-pod follower-only direct transport reports rank=-1, active=true.
+	soloFoTr, err := direct.New(direct.Options{
+		Self:       discovery.Peer{ID: "solo-fo", Region: "us-east-1", FollowerOnly: true},
+		Listen:     "127.0.0.1:0",
+		Discoverer: discovery.NewStaticDiscoverer(nil),
+	})
+	require.NoError(t, err)
+	soloFoMesh, err := mesh.New(mesh.Options{Transport: soloFoTr, FollowerOnly: true, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, soloFoMesh.Start(ctx))
+	defer soloFoMesh.Close()
+	soloFoReg := mesh.NewSharedStateRegistry(ctx, &lg, soloFoMesh, nil)
+	soloFoHead := soloFoReg.(data.HeadMeshRegistry).GetSharedHead("latestHead/up-fo")
+	foRank, foActive := soloFoHead.(data.StatelessHeadLeaseChecker).HeadLeaseRank()
+	require.True(t, foActive, "single-pod follower-only direct transport must return active=true")
+	require.Equal(t, -1, foRank, "follower-only pod must return rank=-1")
+
+	// 2. 3-pod direct cluster (pod-0, pod-1 eligible; pod-2 follower-only).
+	const n = 3
+	trs := make([]*direct.DirectTransport, n)
+	meshes := make([]*mesh.Mesh, n)
+	discs := make([]*discovery.StaticDiscoverer, n)
+	heads := make([]data.SharedHeadVariable, n)
+
+	for i := 0; i < n; i++ {
+		followerOnly := i == 2
+		discs[i] = discovery.NewStaticDiscoverer(nil)
+		tr, err := direct.New(direct.Options{
+			Self: discovery.Peer{
+				ID:           fmt.Sprintf("rank-pod-%d", i),
+				Region:       "us-east-1",
+				FollowerOnly: followerOnly,
+			},
+			Listen:                  "127.0.0.1:0",
+			Discoverer:              discs[i],
+			CircuitBreakerThreshold: 1,
+			CircuitBreakerCooldown:  time.Minute,
+		})
+		require.NoError(t, err)
+		m, err := mesh.New(mesh.Options{Transport: tr, FollowerOnly: followerOnly, Logger: &lg})
+		require.NoError(t, err)
+		require.NoError(t, m.Start(ctx))
+		trs[i] = tr
+		meshes[i] = m
+		reg := mesh.NewSharedStateRegistry(ctx, &lg, m, nil)
+		heads[i] = reg.(data.HeadMeshRegistry).GetSharedHead("latestHead/up-rank")
+	}
+	t.Cleanup(func() {
+		for _, m := range meshes {
+			_ = m.Close()
+		}
+	})
+
+	all := make([]discovery.Peer, n)
+	for i := 0; i < n; i++ {
+		all[i] = meshes[i].Self()
+	}
+	for i := 0; i < n; i++ {
+		discs[i].Update(all)
+	}
+	for i := 0; i < n; i++ {
+		m := meshes[i]
+		require.Eventually(t, func() bool {
+			return len(m.Peers(transport.ScopeRegion)) == n-1
+		}, 2*time.Second, 5*time.Millisecond)
+	}
+
+	seenRanks := make(map[int]string)
+	for i := 0; i < n; i++ {
+		c := heads[i].(data.StatelessHeadLeaseChecker)
+		r, act := c.HeadLeaseRank()
+		require.True(t, act, "multi-pod direct transport must report active=true")
+		won, err := heads[i].TryAcquireLease(ctx, 15*time.Second)
+		require.NoError(t, err)
+		if i == 2 {
+			require.Equal(t, -1, r, "follower-only pod must have rank -1")
+			require.False(t, won)
+		} else {
+			require.GreaterOrEqual(t, r, 0)
+			require.Less(t, r, 2)
+			require.Equal(t, r == 0, won, "rank 0 must match TryAcquireLease")
+			seenRanks[r] = meshes[i].Self().ID
+		}
+	}
+	require.Len(t, seenRanks, 2, "eligible pods must receive distinct ranks 0 and 1")
+
+	// All 3 pods must agree on PeerLeaseRank for every peer ID.
+	for i := 0; i < n; i++ {
+		c := heads[i].(data.StatelessHeadLeaseChecker)
+		require.Equal(t, 0, c.PeerLeaseRank(seenRanks[0]))
+		require.Equal(t, 1, c.PeerLeaseRank(seenRanks[1]))
+		require.Equal(t, -1, c.PeerLeaseRank("rank-pod-2"))
+		require.Equal(t, -1, c.PeerLeaseRank("unknown-pod"))
+	}
+
+	// Tripping the circuit breaker for rank-0 on rank-1 promotes rank-1 locally to rank 0.
+	rank1Idx := 0
+	if meshes[1].Self().ID == seenRanks[1] {
+		rank1Idx = 1
+	}
+	trs[rank1Idx].Breaker().RecordFailure(seenRanks[0], time.Now())
+	c1 := heads[rank1Idx].(data.StatelessHeadLeaseChecker)
+	r1, act1 := c1.HeadLeaseRank()
+	require.True(t, act1)
+	require.Equal(t, 0, r1, "opening breaker on rank-0 must promote rank-1 to rank 0")
+	require.Equal(t, -1, c1.PeerLeaseRank(seenRanks[0]))
+
+	// 3. Redis transport must return active=false.
+	backend := &memRedisMeshBackend{
+		kv:     make(map[string][]byte),
+		subs:   make(map[string][]chan []byte),
+		leases: make(map[string]string),
+	}
+	rtr, err := redistransport.New(redistransport.Options{
+		Self:    discovery.Peer{ID: "redis-pod", Region: "us-east-1"},
+		Backend: backend,
+	})
+	require.NoError(t, err)
+	rm, err := mesh.New(mesh.Options{Transport: rtr, Logger: &lg})
+	require.NoError(t, err)
+	require.NoError(t, rm.Start(ctx))
+	defer rm.Close()
+
+	rreg := mesh.NewSharedStateRegistry(ctx, &lg, rm, nil)
+	rhead := rreg.(data.HeadMeshRegistry).GetSharedHead("latestHead/up-redis")
+	rr, ract := rhead.(data.StatelessHeadLeaseChecker).HeadLeaseRank()
+	require.False(t, ract, "Redis transport must report active=false")
+	require.Equal(t, -1, rr)
+	require.Equal(t, -1, rhead.(data.StatelessHeadLeaseChecker).PeerLeaseRank("redis-pod"))
+}

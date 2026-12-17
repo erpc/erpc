@@ -15,6 +15,12 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
+	"github.com/erpc/erpc/mesh"
+	"github.com/erpc/erpc/mesh/discovery"
+	"github.com/erpc/erpc/mesh/transport"
+	"github.com/erpc/erpc/mesh/transport/direct"
+	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1337,4 +1343,932 @@ func TestHeadMesh_FollowerFailsOverNearBudgetNotFullExtraInterval(t *testing.T) 
 	assert.Less(t, elapsed, 2*interval,
 		"follower failover took %v (>= 2x interval %v); expected recheck near budget %v",
 		elapsed, 2*interval, interval+fallbackAfter)
+}
+
+type directHeadMeshPod struct {
+	id     string
+	disc   *discovery.StaticDiscoverer
+	tr     *direct.DirectTransport
+	m      *mesh.Mesh
+	up     *meshFakeUpstream
+	poller *EvmStatePoller
+	intake *recordingIntake
+}
+
+func newDirectHeadMeshPod(t *testing.T, podID, clusterKey string, up *meshFakeUpstream, hmCfg *common.HeadMeshConfig) *directHeadMeshPod {
+	t.Helper()
+	ctx := t.Context()
+	lg := zerolog.Nop()
+	disc := discovery.NewStaticDiscoverer(nil)
+	tr, err := direct.New(direct.Options{
+		Self: discovery.Peer{
+			ID:           podID,
+			Region:       "us-east-1",
+			FollowerOnly: hmCfg != nil && hmCfg.IsFollowerOnly(),
+		},
+		Listen:         "127.0.0.1:0",
+		Discoverer:     disc,
+		RequestTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	m, err := mesh.New(mesh.Options{
+		Transport:    tr,
+		FollowerOnly: hmCfg != nil && hmCfg.IsFollowerOnly(),
+		Logger:       &lg,
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.Start(ctx))
+
+	ssCfg := &common.SharedStateConfig{
+		ClusterKey:      clusterKey,
+		FallbackTimeout: common.Duration(2 * time.Second),
+		LockTtl:         common.Duration(5 * time.Second),
+		LockMaxWait:     common.Duration(100 * time.Millisecond),
+		UpdateMaxWait:   common.Duration(50 * time.Millisecond),
+		HeadMesh:        hmCfg,
+	}
+	reg := mesh.NewSharedStateRegistry(ctx, &lg, m, ssCfg)
+	tracker := health.NewTracker(&lg, "test-proj", time.Minute)
+	up.tracker = tracker
+	p := NewEvmStatePoller("test-proj", ctx, &lg, up, tracker, reg)
+	p.stateMu.Lock()
+	p.debounceInterval = 10 * time.Millisecond
+	p.stateMu.Unlock()
+	intake := &recordingIntake{}
+	p.BindIntake(intake)
+	t.Cleanup(func() {
+		p.Wait()
+		_ = m.Close()
+	})
+	return &directHeadMeshPod{
+		id:     podID,
+		disc:   disc,
+		tr:     tr,
+		m:      m,
+		up:     up,
+		poller: p,
+		intake: intake,
+	}
+}
+
+func connectDirectHeadMeshPods(t *testing.T, pods ...*directHeadMeshPod) {
+	t.Helper()
+	all := make([]discovery.Peer, len(pods))
+	for i, pod := range pods {
+		all[i] = pod.m.Self()
+	}
+	for _, pod := range pods {
+		pod.disc.Update(all)
+	}
+	for _, pod := range pods {
+		p := pod
+		require.Eventually(t, func() bool {
+			return len(p.m.Peers(transport.ScopeRegion)) == len(pods)-1
+		}, 2*time.Second, 5*time.Millisecond, "pod %s did not admit all peers", p.id)
+	}
+	// Let bootstrap WatchSharedHead goroutines attach.
+	time.Sleep(35 * time.Millisecond)
+}
+
+func podsByHRWRank(t *testing.T, pods []*directHeadMeshPod) []*directHeadMeshPod {
+	t.Helper()
+	ordered := make([]*directHeadMeshPod, len(pods))
+	for _, pod := range pods {
+		checker, ok := pod.poller.sharedHead.(data.StatelessHeadLeaseChecker)
+		require.True(t, ok)
+		rank, active := checker.HeadLeaseRank()
+		require.True(t, active, "expected stateless HRW ranking to be active on %s", pod.id)
+		require.GreaterOrEqual(t, rank, 0)
+		require.Less(t, rank, len(pods))
+		require.Nil(t, ordered[rank], "duplicate HRW rank %d", rank)
+		ordered[rank] = pod
+	}
+	return ordered
+}
+
+// Regression test for RC1 (eternal role inversion): a follower publishing a
+// Leader:false fallback/settle head before the HRW primary owner's first poll
+// must NEVER trap the leader in tryHeadMeshFresh follower_skip, and must NEVER
+// shift a follower's tryHeadMeshFresh timestamp off the leader's schedule.
+func TestHeadMesh_RoleInversionFollowerPublishDoesNotTrapHRWLeader(t *testing.T) {
+	ctx := t.Context()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "rc1-inversion",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(200 * time.Millisecond),
+	}
+
+	makeUp := func() *meshFakeUpstream {
+		return newMeshFakeUpstream("rc1-up", "https://rc1.example/rpc", 2000)
+	}
+	podA := newDirectHeadMeshPod(t, "rc1-pod-a", "rc1-cluster", makeUp(), hmCfg)
+	podB := newDirectHeadMeshPod(t, "rc1-pod-b", "rc1-cluster", makeUp(), hmCfg)
+	connectDirectHeadMeshPods(t, podA, podB)
+
+	ranked := podsByHRWRank(t, []*directHeadMeshPod{podA, podB})
+	rank0, rank1 := ranked[0], ranked[1]
+
+	// Follower (rank 1) publishes a Leader:false head BEFORE rank 0 has ever polled.
+	settleAns := rank1.poller.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle)
+	require.NoError(t, settleAns.Err)
+	require.Equal(t, common.AskFetched, settleAns.Outcome)
+
+	// Wait until rank 0 receives rank 1's Leader:false head.
+	require.Eventually(t, func() bool {
+		rank0.poller.headMeshMu.RLock()
+		defer rank0.poller.headMeshMu.RUnlock()
+		return !rank0.poller.sharedHeadAt.IsZero()
+	}, 2*time.Second, 5*time.Millisecond)
+
+	rank0.poller.headMeshMu.RLock()
+	require.True(t, rank0.poller.sharedLeaderAt.IsZero(), "non-leader publish must not set sharedLeaderAt")
+	rank0.poller.headMeshMu.RUnlock()
+
+	// Rank 0's first AskPoll within pace of rank 1's publish MUST NOT skip via
+	// tryHeadMeshFresh — it must fetch locally and publish Leader:true.
+	rank0.up.blockNum.Store(2001)
+	ans0 := rank0.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ans0.Err)
+	assert.Equal(t, common.AskFetched, ans0.Outcome, "HRW rank-0 owner must never skip on follower fallback publish")
+	assert.Equal(t, int32(1), rank0.up.latestCalls.Load())
+
+	// Wait until rank 1 receives rank 0's Leader:true head.
+	require.Eventually(t, func() bool {
+		rank1.poller.headMeshMu.RLock()
+		defer rank1.poller.headMeshMu.RUnlock()
+		return !rank1.poller.sharedLeaderAt.IsZero()
+	}, 2*time.Second, 5*time.Millisecond)
+
+	rank1.poller.headMeshMu.RLock()
+	leaderAt := rank1.poller.sharedLeaderAt
+	rank1.poller.headMeshMu.RUnlock()
+
+	// Inject a newer Leader:false head (block 2002) from another peer into rank 1:
+	// tryHeadMeshFresh must stay anchored to leaderAt while still serving block 2002.
+	time.Sleep(25 * time.Millisecond)
+	fallbackSent := time.Now()
+	raw2002 := testHeader(2002, testHash("a", 2002), testHash("a", 2001))
+	rank1.poller.onSharedHead(data.SharedHeadState{
+		Number:    2002,
+		Hash:      testHash("a", 2002),
+		RawHeader: raw2002,
+		SentAt:    fallbackSent.UnixNano(),
+		RecvAt:    fallbackSent.UnixNano(),
+		UpdatedBy: "other-follower",
+		Leader:    false,
+	})
+
+	ans1 := rank1.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ans1.Err)
+	assert.Equal(t, common.AskSharedFresh, ans1.Outcome)
+	assert.True(t, ans1.At.Equal(leaderAt), "tryHeadMeshFresh must return sharedLeaderAt (%v), not non-leader sharedHeadAt (%v)", leaderAt, ans1.At)
+	require.NotNil(t, ans1.Header)
+	assert.Equal(t, uint64(2002), ans1.Header.(SourceHeader).Cursor().Number, "latestSharedHeader must still serve the newest header")
+
+	// Also verify stateful Redis hub: a Leader:false publish before any leader
+	// acquires the lease must not trap the first AskPoll in tryHeadMeshFresh.
+	hub := data.NewInMemoryHeadMeshHub()
+	redisUpA := newMeshFakeUpstream("rc1-redis", "https://rc1-redis.example/rpc", 2100)
+	redisUpB := newMeshFakeUpstream("rc1-redis", "https://rc1-redis.example/rpc", 2100)
+	pRedisA, _ := newHeadMeshTestPoller(t, hub, "redis-a", redisUpA, hmCfg)
+	pRedisB, _ := newHeadMeshTestPoller(t, hub, "redis-b", redisUpB, hmCfg)
+
+	require.NoError(t, pRedisB.Ask(ctx, common.HeadNeedFork, 0, time.Time{}, common.AskSettle).Err)
+	require.Eventually(t, func() bool {
+		pRedisA.headMeshMu.RLock()
+		defer pRedisA.headMeshMu.RUnlock()
+		return !pRedisA.sharedHeadAt.IsZero()
+	}, 2*time.Second, 5*time.Millisecond)
+
+	ansRedisA := pRedisA.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ansRedisA.Err)
+	assert.Equal(t, common.AskFetched, ansRedisA.Outcome, "stateful pod must not skip on non-leader publish before acquiring lease")
+	assert.Equal(t, int32(1), redisUpA.latestCalls.Load())
+}
+
+// Verify that continuous client ReadLatest traffic exceeding leaseTtl keeps
+// publishing Leader:true on both Direct HRW (0-RTT rank check) and Stateful
+// Redis (automatic active-lease renewal inside publishSharedHead).
+func TestHeadMesh_ReadLatestContinuousTrafficPreservesLeaderBit(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("DirectHRW", func(t *testing.T) {
+		en := true
+		const leaseTtl = 120 * time.Millisecond
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "rl-hrw",
+			LeaseTtl:      common.Duration(leaseTtl),
+			FallbackAfter: common.Duration(100 * time.Millisecond),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("rl-hrw-up", "https://rl-hrw.example/rpc", 3000)
+			u.cfg.Evm.StatePollerInterval = common.Duration(60 * time.Millisecond)
+			return u
+		}
+		podA := newDirectHeadMeshPod(t, "rl-pod-a", "rl-cluster", makeUp(), hmCfg)
+		podB := newDirectHeadMeshPod(t, "rl-pod-b", "rl-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, podA, podB)
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{podA, podB})
+		rank0, rank1 := ranked[0], ranked[1]
+
+		// Rank 0 NEVER calls AskPoll/tryHeadMeshLease; it only serves continuous ReadLatest > 2.5*leaseTtl.
+		deadline := time.Now().Add(320 * time.Millisecond)
+		block := uint64(3001)
+		for time.Now().Before(deadline) {
+			raw := testHeader(block, testHash("b", block), testHash("b", block-1))
+			done := rank0.poller.ReadLatest(time.Now())
+			require.NotNil(t, done(raw, false))
+			block++
+			time.Sleep(35 * time.Millisecond)
+		}
+
+		require.Eventually(t, func() bool {
+			rank1.poller.headMeshMu.RLock()
+			defer rank1.poller.headMeshMu.RUnlock()
+			return rank1.poller.sharedLeaderBy == rank0.id && rank1.poller.sharedLeaderRun >= headMeshTrustRun
+		}, 2*time.Second, 5*time.Millisecond, "rank-0 continuous ReadLatest must publish Leader:true without calling tryHeadMeshLease")
+
+		assert.True(t, rank1.poller.HeadMeshCovers(time.Now()))
+		ans1 := rank1.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1.Err)
+		assert.Equal(t, common.AskSharedFresh, ans1.Outcome)
+		assert.Equal(t, int32(0), rank1.up.latestCalls.Load())
+	})
+
+	t.Run("StatefulRedis", func(t *testing.T) {
+		en := true
+		const leaseTtl = 200 * time.Millisecond
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "rl-redis",
+			LeaseTtl:      common.Duration(leaseTtl),
+			FallbackAfter: common.Duration(100 * time.Millisecond),
+		}
+		hub := data.NewInMemoryHeadMeshHub()
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("rl-redis-up", "https://rl-redis.example/rpc", 4000)
+			u.cfg.Evm.StatePollerInterval = common.Duration(60 * time.Millisecond)
+			return u
+		}
+		upLeader, upFollower := makeUp(), makeUp()
+		pLeader, _ := newHeadMeshTestPoller(t, hub, "pod-leader", upLeader, hmCfg)
+		pFollower, inFollower := newHeadMeshTestPoller(t, hub, "pod-follower", upFollower, hmCfg)
+
+		// Initial poll acquires the lease once.
+		ans := pLeader.Ask(ctx, common.HeadNeedHash, 60*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		require.Equal(t, common.AskFetched, ans.Outcome)
+		require.Eventually(t, func() bool {
+			o, ok := inFollower.last()
+			return ok && o.Header.Cursor().Number == 4000
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Serve continuous ReadLatest on pLeader for > 2.4*leaseTtl without ever calling AskPoll again.
+		deadline := time.Now().Add(480 * time.Millisecond)
+		block := uint64(4001)
+		for time.Now().Before(deadline) {
+			raw := testHeader(block, testHash("c", block), testHash("c", block-1))
+			done := pLeader.ReadLatest(time.Now())
+			require.NotNil(t, done(raw, false))
+			block++
+			time.Sleep(35 * time.Millisecond)
+		}
+
+		// Follower ReadLatest must never steal or acquire the lease.
+		followerRaw := testHeader(block, testHash("c", block), testHash("c", block-1))
+		pFollower.ReadLatest(time.Now())(followerRaw, false)
+		time.Sleep(30 * time.Millisecond)
+
+		pLeader.headMeshMu.RLock()
+		leaderLeaseUntil := pLeader.headMeshLeaseUntil
+		pLeader.headMeshMu.RUnlock()
+		assert.True(t, time.Now().Before(leaderLeaseUntil), "active leader lease must have been renewed by publishSharedHead")
+
+		// Hub lease must still be held by pod-leader well past initial 200ms TTL.
+		probe := hub.NewConnector(ctx, nil).(data.HeadMeshConnector)
+		leaseKey := fmt.Sprintf("%s/%s/latestHead/%s", data.HeadMeshSchemaVersion, hmCfg.KeyPrefix, common.UniqueUpstreamKey(upLeader))
+		stolen, err := probe.TryAcquireHeadLease(ctx, leaseKey, "probe-other", time.Nanosecond)
+		require.NoError(t, err)
+		assert.False(t, stolen, "leader lease must remain held in hub across continuous ReadLatest traffic")
+
+		require.Eventually(t, func() bool {
+			pFollower.headMeshMu.RLock()
+			defer pFollower.headMeshMu.RUnlock()
+			return pFollower.sharedLeaderBy == "pod-leader" && pFollower.sharedLeaderRun >= headMeshTrustRun
+		}, 2*time.Second, 5*time.Millisecond)
+		assert.True(t, pFollower.HeadMeshCovers(time.Now()))
+	})
+}
+
+// Verify that when a new peer joins and takes HRW Rank 0, the demoted old Rank 0
+// immediately stops setting Leader:true (even well within leaseTtl) and late
+// in-flight Leader:true messages from the demoted peer cannot ping-pong
+// sharedLeaderRun on followers while still being ingested as data.
+func TestHeadMesh_HRWPeerJoinHandoffDropsLeaderImmediatelyWithoutPingPong(t *testing.T) {
+	ctx := t.Context()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "join-handoff",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(150 * time.Millisecond),
+	}
+
+	makeUp := func() *meshFakeUpstream {
+		u := newMeshFakeUpstream("join-up", "https://join.example/rpc", 5000)
+		u.cfg.Evm.StatePollerInterval = common.Duration(120 * time.Millisecond)
+		return u
+	}
+	pod0 := newDirectHeadMeshPod(t, "join-pod-0", "join-cluster", makeUp(), hmCfg)
+	pod1 := newDirectHeadMeshPod(t, "join-pod-1", "join-cluster", makeUp(), hmCfg)
+	connectDirectHeadMeshPods(t, pod0, pod1)
+
+	ranked2 := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1})
+	oldLeader, observer := ranked2[0], ranked2[1]
+
+	// Old leader builds full trust on observer.
+	for n := int64(5001); n <= 5003; n++ {
+		oldLeader.up.blockNum.Store(n)
+		ans := oldLeader.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		require.Equal(t, common.AskFetched, ans.Outcome)
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		observer.poller.headMeshMu.RLock()
+		defer observer.poller.headMeshMu.RUnlock()
+		return observer.poller.sharedLeaderBy == oldLeader.id && observer.poller.sharedLeaderRun >= headMeshTrustRun
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Deterministically pick a new pod ID that wins HRW Rank 0 over pod0 & pod1.
+	hrwKey := fmt.Sprintf("poller/evm/latest/%s/%s/latestHead/%s",
+		data.HeadMeshSchemaVersion, hmCfg.KeyPrefix, common.UniqueUpstreamKey(oldLeader.up))
+	var newPodID string
+	for i := 0; i < 1000; i++ {
+		cand := fmt.Sprintf("join-pod-new-%d", i)
+		owner, ok := transport.OwnerHRW([]discovery.Peer{
+			{ID: pod0.id, Ready: true},
+			{ID: pod1.id, Ready: true},
+			{ID: cand, Ready: true},
+		}, hrwKey)
+		if ok && owner.ID == cand {
+			newPodID = cand
+			break
+		}
+	}
+	require.NotEmpty(t, newPodID, "expected to find a pod ID hashing to HRW rank 0")
+
+	newLeader := newDirectHeadMeshPod(t, newPodID, "join-cluster", makeUp(), hmCfg)
+	connectDirectHeadMeshPods(t, pod0, pod1, newLeader)
+
+	ranked3 := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, newLeader})
+	require.Equal(t, newLeader.id, ranked3[0].id, "new pod must be HRW rank 0")
+	require.NotEqual(t, oldLeader.id, ranked3[0].id, "old leader must be demoted")
+
+	// Immediately after demotion (well within 15s leaseTtl), oldLeader publishes via ReadLatest:
+	// it must emit Leader:false so observer's sharedLeaderAt does NOT advance.
+	observer.poller.headMeshMu.RLock()
+	leaderAtBefore := observer.poller.sharedLeaderAt
+	observer.poller.headMeshMu.RUnlock()
+
+	time.Sleep(20 * time.Millisecond)
+	raw5004 := testHeader(5004, testHash("d", 5004), testHash("d", 5003))
+	require.NotNil(t, oldLeader.poller.ReadLatest(time.Now())(raw5004, false))
+	require.Eventually(t, func() bool {
+		o, ok := observer.intake.last()
+		return ok && o.Header.Cursor().Number == 5004
+	}, 2*time.Second, 5*time.Millisecond)
+	observer.poller.headMeshMu.RLock()
+	assert.True(t, observer.poller.sharedLeaderAt.Equal(leaderAtBefore),
+		"demoted old rank-0 must immediately drop Leader bit after peer join")
+	observer.poller.headMeshMu.RUnlock()
+
+	// New leader publishes 2 Leader:true heads (5005, 5006).
+	for n := int64(5005); n <= 5006; n++ {
+		newLeader.up.blockNum.Store(n)
+		ans := newLeader.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		require.Equal(t, common.AskFetched, ans.Outcome)
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		observer.poller.headMeshMu.RLock()
+		defer observer.poller.headMeshMu.RUnlock()
+		return observer.poller.sharedLeaderBy == newLeader.id && observer.poller.sharedLeaderRun == 2
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Simulate an in-flight/delayed Leader:true packet from demoted oldLeader
+	// arriving on observer within budget: priority guard must ignore its Leader
+	// bit (preserving newLeader's sharedLeaderRun == 2) while still ingesting block 5007.
+	time.Sleep(10 * time.Millisecond)
+	lateSent := time.Now()
+	raw5007 := testHeader(5007, testHash("d", 5007), testHash("d", 5006))
+	observer.poller.onSharedHead(data.SharedHeadState{
+		Number:    5007,
+		Hash:      testHash("d", 5007),
+		RawHeader: raw5007,
+		SentAt:    lateSent.UnixNano(),
+		RecvAt:    lateSent.UnixNano(),
+		UpdatedBy: oldLeader.id,
+		Leader:    true,
+	})
+	observer.poller.headMeshMu.RLock()
+	assert.Equal(t, newLeader.id, observer.poller.sharedLeaderBy, "lower-priority peer must not steal sharedLeaderBy")
+	assert.Equal(t, 2, observer.poller.sharedLeaderRun, "lower-priority peer must not reset sharedLeaderRun")
+	observer.poller.headMeshMu.RUnlock()
+	obs5007, ok := observer.intake.last()
+	require.True(t, ok)
+	assert.Equal(t, uint64(5007), obs5007.Header.Cursor().Number, "header from ignored lower-priority leader must still be ingested as data")
+
+	// New leader's 3rd head (5008) reaches headMeshTrustRun=3 cleanly without ping-pong.
+	newLeader.up.blockNum.Store(5008)
+	ans5008 := newLeader.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+	require.NoError(t, ans5008.Err)
+	require.Equal(t, common.AskFetched, ans5008.Outcome)
+
+	require.Eventually(t, func() bool {
+		observer.poller.headMeshMu.RLock()
+		obsOK := observer.poller.sharedLeaderBy == newLeader.id && observer.poller.sharedLeaderRun >= headMeshTrustRun
+		observer.poller.headMeshMu.RUnlock()
+		oldLeader.poller.headMeshMu.RLock()
+		oldOK := oldLeader.poller.sharedLeaderBy == newLeader.id && oldLeader.poller.sharedLeaderRun >= headMeshTrustRun
+		oldLeader.poller.headMeshMu.RUnlock()
+		return obsOK && oldOK
+	}, 2*time.Second, 5*time.Millisecond)
+
+	assert.True(t, observer.poller.HeadMeshCovers(time.Now()))
+	assert.True(t, oldLeader.poller.HeadMeshCovers(time.Now()))
+	demotedAns := oldLeader.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, demotedAns.Err)
+	assert.Equal(t, common.AskSharedFresh, demotedAns.Outcome, "demoted old leader must follow new rank-0 immediately")
+}
+
+// Verify deterministic rank-staggered HRW backup promotion on a 3-pod Direct
+// Peer Mesh cluster when Rank 0 goes quiet, non-promotion under tight AskClock
+// while Rank 0 is healthy, Rank 2 following promoted Rank 1 without stale_fallback,
+// and immediate yield when Rank 0 wakes up.
+func TestHeadMesh_DirectHRWBackupPromotionAndImmediateYield(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("QuietRank0PromotesRank1AndYieldsOnWake", func(t *testing.T) {
+		en := true
+		const (
+			interval      = 100 * time.Millisecond
+			fallbackAfter = 80 * time.Millisecond
+			leaseTtl      = time.Second
+		)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "backup-promo",
+			LeaseTtl:      common.Duration(leaseTtl),
+			FallbackAfter: common.Duration(fallbackAfter),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("backup-up", "https://backup.example/rpc", 6000)
+			u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+			return u
+		}
+		pod0 := newDirectHeadMeshPod(t, "bk-pod-0", "bk-cluster", makeUp(), hmCfg)
+		pod1 := newDirectHeadMeshPod(t, "bk-pod-1", "bk-cluster", makeUp(), hmCfg)
+		pod2 := newDirectHeadMeshPod(t, "bk-pod-2", "bk-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, pod0, pod1, pod2)
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, pod2})
+		rank0, rank1, rank2 := ranked[0], ranked[1], ranked[2]
+		pollBudget := rank1.poller.headMeshBudget(rank1.poller.headMeshPace())
+		require.Equal(t, interval+fallbackAfter, pollBudget)
+
+		// Phase 1: Rank 0 polls 3 times -> Rank 1 & Rank 2 trust Rank 0.
+		var lastRank0Sent time.Time
+		for n := int64(6001); n <= 6003; n++ {
+			rank0.up.blockNum.Store(n)
+			ans := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+			require.NoError(t, ans.Err)
+			require.Equal(t, common.AskFetched, ans.Outcome)
+			lastRank0Sent = ans.At
+			time.Sleep(20 * time.Millisecond)
+		}
+		require.Eventually(t, func() bool {
+			return rank1.poller.HeadMeshCovers(time.Now()) && rank2.poller.HeadMeshCovers(time.Now())
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Tight AskClock (pace = cadence = 10ms -> budget = 90ms) while Rank 0 is
+		// within full pollBudget (180ms) must NOT trigger backup promotion.
+		if d := time.Until(lastRank0Sent.Add(105 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		clockAns := rank1.poller.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
+		require.NoError(t, clockAns.Err)
+		assert.Equal(t, common.AskFetched, clockAns.Outcome)
+		rank1.poller.headMeshMu.RLock()
+		assert.Zero(t, rank1.poller.headMeshBackupRank, "AskClock tight cadence must not promote backup while rank-0 is within pollBudget")
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Phase 2: Rank 0 stays silent past pollBudget (180ms), but before pollBudget + 1*fb (260ms).
+		if d := time.Until(lastRank0Sent.Add(pollBudget + 15*time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		// Rank 2's threshold is pollBudget + 1*fb (260ms): must NOT promote yet.
+		rank2.up.blockNum.Store(6004)
+		ans2Early := rank2.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+		require.NoError(t, ans2Early.Err)
+		rank2.poller.headMeshMu.RLock()
+		assert.Zero(t, rank2.poller.headMeshBackupRank, "rank-2 must not promote before pollBudget + (rank-1)*fallbackAfter")
+		rank2.poller.headMeshMu.RUnlock()
+
+		// Rank 1's threshold is pollBudget + 0*fb (180ms): MUST promote now!
+		beforePromo := testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "backup_leader_promoted",
+		))
+		rank1.up.blockNum.Store(6005)
+		ans1Promo := rank1.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1Promo.Err)
+		assert.Equal(t, common.AskFetched, ans1Promo.Outcome)
+
+		rank1.poller.headMeshMu.RLock()
+		assert.Equal(t, 1, rank1.poller.headMeshBackupRank, "rank-1 must promote as active backup leader")
+		assert.True(t, time.Now().Before(rank1.poller.headMeshBackupUntil))
+		rank1.poller.headMeshMu.RUnlock()
+
+		afterPromo := testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "backup_leader_promoted",
+		))
+		assert.Equal(t, beforePromo+1, afterPromo, "backup_leader_promoted metric must increment once")
+
+		// Rank 1 polls 2 more times: renews backup lease without re-promoting, and Rank 2 trusts Rank 1.
+		for n := int64(6006); n <= 6007; n++ {
+			time.Sleep(20 * time.Millisecond)
+			rank1.up.blockNum.Store(n)
+			ans := rank1.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+			require.NoError(t, ans.Err)
+			require.Equal(t, common.AskFetched, ans.Outcome)
+		}
+		assert.Equal(t, afterPromo, testutil.ToFloat64(telemetry.CounterHandle(
+			telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "backup_leader_promoted",
+		)), "renewing an active backup lease must not re-emit backup_leader_promoted")
+
+		require.Eventually(t, func() bool {
+			rank2.poller.headMeshMu.RLock()
+			defer rank2.poller.headMeshMu.RUnlock()
+			return rank2.poller.sharedLeaderBy == rank1.id && rank2.poller.sharedLeaderRun >= headMeshTrustRun
+		}, 2*time.Second, 5*time.Millisecond, "rank-2 must build trust in promoted backup leader rank-1")
+
+		callsBefore := rank2.up.latestCalls.Load()
+		ans2Follow := rank2.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+		require.NoError(t, ans2Follow.Err)
+		assert.Equal(t, common.AskSharedFresh, ans2Follow.Outcome)
+		assert.Equal(t, callsBefore, rank2.up.latestCalls.Load(), "rank-2 must follow promoted rank-1 with zero upstream fetches")
+
+		// Phase 3: Rank 0 wakes up and polls -> Rank 1 yields IMMEDIATELY and Rank 2 transitions back to Rank 0!
+		time.Sleep(20 * time.Millisecond)
+		rank0.up.blockNum.Store(6008)
+		ans0Wake := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans0Wake.Err)
+		assert.Equal(t, common.AskFetched, ans0Wake.Outcome)
+
+		require.Eventually(t, func() bool {
+			rank1.poller.headMeshMu.RLock()
+			yielded := rank1.poller.headMeshBackupRank == 0 && rank1.poller.headMeshBackupUntil.IsZero()
+			rank1.poller.headMeshMu.RUnlock()
+			rank2.poller.headMeshMu.RLock()
+			switched := rank2.poller.sharedLeaderBy == rank0.id
+			rank2.poller.headMeshMu.RUnlock()
+			return yielded && switched
+		}, 2*time.Second, 5*time.Millisecond, "rank-1 must immediately yield backup leadership and rank-2 must switch when rank-0 wakes")
+	})
+
+	t.Run("StartupSilenceStaggersPromotionByRank", func(t *testing.T) {
+		en := true
+		const (
+			interval      = 100 * time.Millisecond
+			fallbackAfter = 60 * time.Millisecond
+		)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "backup-startup",
+			LeaseTtl:      common.Duration(time.Second),
+			FallbackAfter: common.Duration(fallbackAfter),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("backup-start-up", "https://backup-start.example/rpc", 7000)
+			u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+			return u
+		}
+		pod0 := newDirectHeadMeshPod(t, "bks-pod-0", "bks-cluster", makeUp(), hmCfg)
+		pod1 := newDirectHeadMeshPod(t, "bks-pod-1", "bks-cluster", makeUp(), hmCfg)
+		pod2 := newDirectHeadMeshPod(t, "bks-pod-2", "bks-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, pod0, pod1, pod2)
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, pod2})
+		rank1, rank2 := ranked[1], ranked[2]
+		promoBudget := rank1.poller.headMeshBudget(rank1.poller.headMeshBasePace())
+		require.Equal(t, interval+fallbackAfter, promoBudget)
+
+		// First demand Ask initializes lazy headMeshSilenceSince without promoting.
+		ans1Init := rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1Init.Err)
+		ans2Init := rank2.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+		require.NoError(t, ans2Init.Err)
+		rank1.poller.headMeshMu.RLock()
+		assert.Zero(t, rank1.poller.headMeshBackupRank, "first Ask during startup silence must not promote")
+		assert.False(t, rank1.poller.headMeshSilenceSince.IsZero())
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Mid-interval Ask keeps headMeshLastAskAt fresh (within promoBudget) without promoting yet.
+		time.Sleep(interval)
+		require.NoError(t, rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		require.NoError(t, rank2.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		rank1.poller.headMeshMu.RLock()
+		assert.Zero(t, rank1.poller.headMeshBackupRank, "rank-1 must wait full promoBudget before promoting")
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Once elapsed >= promoBudget (160ms) and < promoBudget + fb (220ms):
+		// Rank 2 must NOT promote, Rank 1 MUST promote.
+		time.Sleep(fallbackAfter + 15*time.Millisecond)
+		ans2 := rank2.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans2.Err)
+		rank2.poller.headMeshMu.RLock()
+		assert.Zero(t, rank2.poller.headMeshBackupRank, "rank-2 must wait promoBudget + fallbackAfter on startup silence")
+		rank2.poller.headMeshMu.RUnlock()
+
+		ans1 := rank1.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1.Err)
+		rank1.poller.headMeshMu.RLock()
+		assert.Equal(t, 1, rank1.poller.headMeshBackupRank, "rank-1 must promote after promoBudget on startup silence")
+		rank1.poller.headMeshMu.RUnlock()
+	})
+
+	// P0-1 & P1-4 regression: on slow chains where blockTime >= interval (e.g.
+	// Ethereum bt=12s, interval=10s), backup promotion must use headMeshBasePace
+	// (no +min(bt, interval) dead zone) and Rank 2 must accept Rank 1's promoted
+	// frame using local monotonic sharedLeaderRecvAt against base-pace budget.
+	t.Run("NoDeadZoneWithNonZeroBlockTime", func(t *testing.T) {
+		en := true
+		const (
+			interval      = 100 * time.Millisecond
+			fallbackAfter = 60 * time.Millisecond // promoBudget = 160ms vs old 260ms dead zone
+		)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "backup-bt-nodeadzone",
+			LeaseTtl:      common.Duration(time.Second),
+			FallbackAfter: common.Duration(fallbackAfter),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("bt-up", "https://bt.example/rpc", 7500)
+			u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+			return u
+		}
+		pod0 := newDirectHeadMeshPod(t, "bt-pod-0", "bt-cluster", makeUp(), hmCfg)
+		pod1 := newDirectHeadMeshPod(t, "bt-pod-1", "bt-cluster", makeUp(), hmCfg)
+		pod2 := newDirectHeadMeshPod(t, "bt-pod-2", "bt-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, pod0, pod1, pod2)
+
+		// Seed a 2s network block time (> interval 100ms) so headMeshBasePace() == 100ms
+		// while headMeshPace() == 200ms (mirrors Ethereum interval=10s, bt=12s).
+		for _, pod := range []*directHeadMeshPod{pod0, pod1, pod2} {
+			netID := pod.up.NetworkId()
+			pod.poller.tracker.SampleConfirmedHeaderTime(netID, netID, 100, 1000)
+			pod.poller.tracker.SampleConfirmedHeaderTime(netID, netID, 101, 1002)
+			pod.poller.tracker.SampleConfirmedHeaderTime(netID, netID, 102, 1004)
+			require.Greater(t, pod.poller.tracker.GetNetworkBlockTime(netID), interval)
+			require.Equal(t, interval, pod.poller.headMeshBasePace())
+			require.Equal(t, 2*interval, pod.poller.headMeshPace())
+		}
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, pod2})
+		rank0, rank1, rank2 := ranked[0], ranked[1], ranked[2]
+
+		var lastRank0Sent time.Time
+		for n := int64(7501); n <= 7503; n++ {
+			rank0.up.blockNum.Store(n)
+			ans := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+			require.NoError(t, ans.Err)
+			lastRank0Sent = ans.At
+			time.Sleep(15 * time.Millisecond)
+		}
+		require.Eventually(t, func() bool {
+			return rank1.poller.HeadMeshCovers(time.Now()) && rank2.poller.HeadMeshCovers(time.Now())
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Wait right past interval + fb (160ms), well BEFORE interval + min(bt, interval) + fb (260ms).
+		if d := time.Until(lastRank0Sent.Add(interval + fallbackAfter + 15*time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		rank1.up.blockNum.Store(7504)
+		ans1 := rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1.Err)
+		assert.Equal(t, common.AskFetched, ans1.Outcome)
+
+		rank1.poller.headMeshMu.RLock()
+		assert.Equal(t, 1, rank1.poller.headMeshBackupRank, "rank-1 must promote right at interval+fb with zero min(bt,interval) dead zone")
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Rank 2 must accept Rank 1's promoted Leader:true frame (not ignore it under 260ms budget).
+		require.Eventually(t, func() bool {
+			rank2.poller.headMeshMu.RLock()
+			defer rank2.poller.headMeshMu.RUnlock()
+			return rank2.poller.sharedLeaderBy == rank1.id
+		}, 2*time.Second, 5*time.Millisecond, "rank-2 must accept rank-1's promoted head at interval+fb even with large blockTime")
+	})
+
+	// P0-2 regression: slow-chain rolling deploy join and simultaneous idle-network
+	// wake must not prematurely promote non-rank-0 pods.
+	t.Run("SlowChainRollingDeployAndIdleWakeDoNotPrematurelyPromote", func(t *testing.T) {
+		en := true
+		const (
+			interval      = 300 * time.Millisecond
+			fallbackAfter = 60 * time.Millisecond // promoBudget = 360ms
+		)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "backup-idle-wake",
+			LeaseTtl:      common.Duration(time.Second),
+			FallbackAfter: common.Duration(fallbackAfter),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("idle-up", "https://idle.example/rpc", 7800)
+			u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+			return u
+		}
+		pod0 := newDirectHeadMeshPod(t, "idle-pod-0", "idle-cluster", makeUp(), hmCfg)
+		pod1 := newDirectHeadMeshPod(t, "idle-pod-1", "idle-cluster", makeUp(), hmCfg)
+		pod2 := newDirectHeadMeshPod(t, "idle-pod-2", "idle-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, pod0, pod1, pod2)
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, pod2})
+		rank0, rank1, rank2 := ranked[0], ranked[1], ranked[2]
+
+		// Rolling deploy: wait 2*fb (120ms) after startup (< promoBudget 360ms); rank1 polls once.
+		time.Sleep(2 * fallbackAfter)
+		require.NoError(t, rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		require.NoError(t, rank2.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		rank1.poller.headMeshMu.RLock()
+		assert.Zero(t, rank1.poller.headMeshBackupRank, "rolling-deploy follower must not promote after 2*fb on slow chain")
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Simulate idle network: no Asks for > promoBudget (380ms > 360ms), then all pods wake together.
+		time.Sleep(interval + fallbackAfter + 25*time.Millisecond)
+		require.NoError(t, rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		require.NoError(t, rank2.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		rank1.poller.headMeshMu.RLock()
+		r1Backup := rank1.poller.headMeshBackupRank
+		rank1.poller.headMeshMu.RUnlock()
+		rank2.poller.headMeshMu.RLock()
+		r2Backup := rank2.poller.headMeshBackupRank
+		rank2.poller.headMeshMu.RUnlock()
+		assert.Zero(t, r1Backup, "idle-network wake must reset silence window instead of promoting rank-1")
+		assert.Zero(t, r2Backup, "idle-network wake must reset silence window instead of promoting rank-2")
+
+		// Healthy Rank 0 publishes on wake -> clears headMeshSilenceSince on followers.
+		rank0.up.blockNum.Store(7801)
+		require.NoError(t, rank0.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll).Err)
+		require.Eventually(t, func() bool {
+			rank1.poller.headMeshMu.RLock()
+			defer rank1.poller.headMeshMu.RUnlock()
+			return !rank1.poller.sharedLeaderAt.IsZero() && rank1.poller.headMeshSilenceSince.IsZero()
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+
+	// P1-1 regression: when Rank 0 is silent and promoted Rank 1 fails its
+	// upstream fetch, Rank 1 immediately clears backup leadership instead of
+	// extending headMeshBackupUntil, so Rank 2 promotes and Rank 1 follows Rank 2.
+	t.Run("FailingBackupYieldsAndFollowsHealthyRank2", func(t *testing.T) {
+		en := true
+		const (
+			interval      = 80 * time.Millisecond
+			fallbackAfter = 60 * time.Millisecond // promoBudget = 140ms
+		)
+		hmCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "backup-fail-yield",
+			LeaseTtl:      common.Duration(2 * time.Second),
+			FallbackAfter: common.Duration(fallbackAfter),
+		}
+		makeUp := func() *meshFakeUpstream {
+			u := newMeshFakeUpstream("fail-yield-up", "https://fail-yield.example/rpc", 8100)
+			u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+			return u
+		}
+		pod0 := newDirectHeadMeshPod(t, "fy-pod-0", "fy-cluster", makeUp(), hmCfg)
+		pod1 := newDirectHeadMeshPod(t, "fy-pod-1", "fy-cluster", makeUp(), hmCfg)
+		pod2 := newDirectHeadMeshPod(t, "fy-pod-2", "fy-cluster", makeUp(), hmCfg)
+		connectDirectHeadMeshPods(t, pod0, pod1, pod2)
+
+		ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1, pod2})
+		rank0, rank1, rank2 := ranked[0], ranked[1], ranked[2]
+
+		var lastRank0Sent time.Time
+		for n := int64(8101); n <= 8103; n++ {
+			rank0.up.blockNum.Store(n)
+			ans := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+			require.NoError(t, ans.Err)
+			lastRank0Sent = ans.At
+			time.Sleep(15 * time.Millisecond)
+		}
+		require.Eventually(t, func() bool {
+			return rank1.poller.HeadMeshCovers(time.Now()) && rank2.poller.HeadMeshCovers(time.Now())
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Rank 1's upstream is failing when Rank 0 goes quiet.
+		var upErr error = common.NewErrEndpointTransportFailure(&url.URL{Scheme: "https", Host: "fail-yield.example"}, errors.New("503 unavailable"))
+		rank1.up.failErr.Store(&upErr)
+
+		if d := time.Until(lastRank0Sent.Add(interval + fallbackAfter + 15*time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		ans1Fail := rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+		require.Error(t, ans1Fail.Err)
+
+		// Failed upstream fetch must immediately clear Rank 1's backup leadership.
+		rank1.poller.headMeshMu.RLock()
+		assert.Zero(t, rank1.poller.headMeshBackupRank, "failing backup leader must clear headMeshBackupRank immediately")
+		assert.True(t, rank1.poller.headMeshBackupUntil.IsZero(), "failing backup leader must clear headMeshBackupUntil immediately")
+		rank1.poller.headMeshMu.RUnlock()
+
+		// Past promoBudget + 1*fb, Rank 2 promotes and publishes 3 healthy Leader:true heads.
+		if d := time.Until(lastRank0Sent.Add(interval + 2*fallbackAfter + 15*time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		for n := int64(8104); n <= 8106; n++ {
+			rank2.up.blockNum.Store(n)
+			ans := rank2.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+			require.NoError(t, ans.Err)
+			require.Equal(t, common.AskFetched, ans.Outcome)
+			time.Sleep(15 * time.Millisecond)
+		}
+		rank2.poller.headMeshMu.RLock()
+		assert.Equal(t, 2, rank2.poller.headMeshBackupRank, "rank-2 must promote once rank-1 fails")
+		rank2.poller.headMeshMu.RUnlock()
+
+		// Rank 1 receives Rank 2's 3 healthy heads and follows Rank 2 cleanly.
+		rank1.up.failErr.Store(nil)
+		require.Eventually(t, func() bool {
+			rank1.poller.headMeshMu.RLock()
+			defer rank1.poller.headMeshMu.RUnlock()
+			return rank1.poller.sharedLeaderBy == rank2.id && rank1.poller.sharedLeaderRun >= headMeshTrustRun
+		}, 2*time.Second, 5*time.Millisecond)
+		assert.True(t, rank1.poller.HeadMeshCovers(time.Now()), "yielded rank-1 must follow healthy backup rank-2")
+		callsBefore := rank1.up.latestCalls.Load()
+		ans1Follow := rank1.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+		require.NoError(t, ans1Follow.Err)
+		assert.Equal(t, common.AskSharedFresh, ans1Follow.Outcome)
+		assert.Equal(t, callsBefore, rank1.up.latestCalls.Load())
+	})
+}
+
+// P1-6 regression: when a 2-pod DirectTransport cluster scales down to 1 pod,
+// the lone surviving pod must immediately assume HRW rank 0 instead of skipping
+// on the departed leader's still-fresh sharedLeaderAt.
+func TestHeadMesh_DirectTransportScaleDownToSinglePodLeadsImmediately(t *testing.T) {
+	ctx := t.Context()
+	en := true
+	hmCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "scale-down-1",
+		LeaseTtl:      common.Duration(15 * time.Second),
+		FallbackAfter: common.Duration(200 * time.Millisecond),
+	}
+	makeUp := func() *meshFakeUpstream {
+		return newMeshFakeUpstream("scale-up", "https://scale.example/rpc", 8500)
+	}
+	podA := newDirectHeadMeshPod(t, "scale-pod-a", "scale-cluster", makeUp(), hmCfg)
+	podB := newDirectHeadMeshPod(t, "scale-pod-b", "scale-cluster", makeUp(), hmCfg)
+	connectDirectHeadMeshPods(t, podA, podB)
+
+	ranked := podsByHRWRank(t, []*directHeadMeshPod{podA, podB})
+	rank0, rank1 := ranked[0], ranked[1]
+
+	// Rank 0 establishes full trust on Rank 1.
+	for n := int64(8501); n <= 8503; n++ {
+		rank0.up.blockNum.Store(n)
+		ans := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		time.Sleep(15 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		return rank1.poller.HeadMeshCovers(time.Now())
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Scale down to 1 pod: remove rank0 from rank1's discovery while rank0's
+	// sharedLeaderAt is still well within pace (5s).
+	rank1.disc.Update([]discovery.Peer{rank1.m.Self()})
+	require.Eventually(t, func() bool {
+		return len(rank1.m.Peers(transport.ScopeRegion)) == 0
+	}, 2*time.Second, 5*time.Millisecond)
+
+	r, active := rank1.poller.sharedHead.(data.StatelessHeadLeaseChecker).HeadLeaseRank()
+	assert.True(t, active, "single-pod direct transport must stay stateless active")
+	assert.Equal(t, 0, r, "lone surviving pod must rank 0 immediately")
+	assert.False(t, rank1.poller.HeadMeshCovers(time.Now()), "lone surviving pod must stop following departed leader")
+
+	rank1.up.blockNum.Store(8504)
+	ans := rank1.poller.Ask(ctx, common.HeadNeedHash, 5*time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ans.Err)
+	assert.Equal(t, common.AskFetched, ans.Outcome, "lone surviving pod must fetch locally instead of skipping on departed leader's sharedLeaderAt")
+	assert.Equal(t, int32(1), rank1.up.latestCalls.Load())
 }

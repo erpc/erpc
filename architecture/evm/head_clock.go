@@ -110,10 +110,13 @@ type headClock struct {
 	// ladder: target's sight moves off; predicted is when it was due;
 	// kEarly: the ladder's last rung (S_k) answered below the target;
 	// early: any of its fires did, so the target's next sight brackets
-	// when the block came.
-	ladder, kEarly, early bool
-	predicted             time.Time
-	nextAt, lastFire      time.Time
+	// when the block came; ladderFetched: at least one ladder fire for the
+	// current target completed an actual upstream AskFetched; sharedRetryAfter:
+	// earliest time addTail may fire after a ladder AskSharedFresh answer.
+	ladder, kEarly, early, ladderFetched bool
+	sharedRetryAfter                     time.Time
+	predicted                            time.Time
+	nextAt, lastFire                     time.Time
 	// pace is the active head-clock pacing floor (0 every block), updated each
 	// runClock and plan so addTail and fire honor it consistently.
 	pace time.Duration
@@ -186,11 +189,12 @@ type clockSight struct {
 type clockRung struct {
 	id          string
 	at          time.Time
-	aim         time.Time     // forecast sight time S_k for RTT-subtracted probes; zero otherwise
+	aim         time.Time     // forecast sight time S_k for probes; zero otherwise
 	floor       time.Time     // pacing floor (pace > 0) preserved when rescheduling a probe replacement
 	cadence     time.Duration // max(bt, pace) used consistently across plan, revalidation, and replacement
 	kind        string
 	turn, again bool
+	meshHedged  bool // probe send time is hedged past aim (sk + meshProbeHedgeDelay) instead of aim - rtt
 }
 
 type clockFire struct {
@@ -367,7 +371,10 @@ func (c *headClock) saw(number uint64, at, from time.Time, via HeaderKind, bt ti
 		// A shared early fetch or a proof's held fetch sent before S_k
 		// answered leaves S_k unrun; sent after S_k answered early, it took
 		// the tail's place. A proof's probe takes the whole ladder's.
-		if c.ladder && c.provedFor != c.target && (c.kEarly || c.aheadFor != c.target && c.heldFor != c.target) {
+		// Likewise, a HeaderShared sight on a Head Mesh follower without a
+		// real local ladder fetch (c.kEarly or c.ladderFetched) must not step
+		// c.off/c.aim down, or consecutive shared blocks pin c.off at -0.5.
+		if c.ladder && c.provedFor != c.target && (c.kEarly || (c.aheadFor != c.target && c.heldFor != c.target && (via != HeaderShared || c.ladderFetched))) {
 			switch {
 			case c.arrival && from.After(c.slotAt.Add(bt/4)):
 			case c.arrival && c.kEarly:
@@ -950,7 +957,8 @@ func (c *headClock) planProbe(cands []clockCandidate, sk time.Time, bt, pace tim
 		}
 		return at
 	}
-	pool, until, strictWait := c.budget(cands, clamp(sk), bt, c.busyForPlan)
+	targetAt := clamp(sk)
+	pool, until, strictWait := c.budget(cands, targetAt, bt, c.busyForPlan)
 	if strictWait {
 		return clockRung{
 			at:      clamp(until),
@@ -960,6 +968,17 @@ func (c *headClock) planProbe(cands []clockCandidate, sk time.Time, bt, pace tim
 		}
 	}
 	if cand, ok := c.pickForProbe(pool, bt, pace, c.busyForPlan); ok {
+		if meshCovers(cand.poller, targetAt) {
+			return clockRung{
+				id:         cand.id,
+				at:         clamp(sk.Add(meshProbeHedgeDelay(bt))),
+				aim:        sk,
+				floor:      floor,
+				cadence:    cadence,
+				kind:       "probe",
+				meshHedged: true,
+			}
+		}
 		return clockRung{
 			id:      cand.id,
 			at:      clamp(sk.Add(-c.rttOf(cand.id))),
@@ -974,13 +993,26 @@ func (c *headClock) planProbe(cands []clockCandidate, sk time.Time, bt, pace tim
 		rttPool = cands
 	}
 	rtt := c.bestRTT(rttPool)
+	var chosen *clockCandidate
 	if order := c.byFreshness(rttPool, c.bestHeldWait(rttPool), bt); len(order) > 0 {
+		chosen = &order[0]
 		rtt = c.rttOf(order[0].id)
-		for _, cand := range order {
-			if !c.overCadence(cand.id, cadence) {
-				rtt = c.rttOf(cand.id)
+		for i := range order {
+			if !c.overCadence(order[i].id, cadence) {
+				chosen = &order[i]
+				rtt = c.rttOf(order[i].id)
 				break
 			}
+		}
+	}
+	if chosen != nil && meshCovers(chosen.poller, targetAt) {
+		return clockRung{
+			at:         clamp(sk.Add(meshProbeHedgeDelay(bt))),
+			aim:        sk,
+			floor:      floor,
+			cadence:    cadence,
+			kind:       "probe",
+			meshHedged: true,
 		}
 	}
 	return clockRung{
@@ -1029,7 +1061,7 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 	}
 	var dues []due
 	for _, cand := range cands {
-		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) && !meshCovers(cand.poller, at) {
+		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) && !meshSkipsTurn(cand.poller, at) {
 			dues = append(dues, due{cand, last})
 		}
 	}
@@ -1045,12 +1077,39 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 	return turns, wait
 }
 
-// meshCovers reports whether a regional Head Mesh leader takes poller's
-// turn at at (EvmStatePoller.HeadMeshCovers): its fetch reaches this
-// instance as a shared head, so every pod fetching the turn would repeat it.
+// meshCovers reports whether a regional Head Mesh leader covers poller at at
+// without emitting telemetry side effects (used for probe hedge scheduling).
 func meshCovers(poller common.EvmStatePoller, at time.Time) bool {
 	m, ok := poller.(interface{ HeadMeshCovers(time.Time) bool })
 	return ok && m.HeadMeshCovers(at)
+}
+
+// meshSkipsTurn reports whether a regional Head Mesh leader takes poller's
+// block clock turn at at (dueTurns), recording shadow_clock_skip telemetry on
+// observe-only or side-by-side shadow pollers.
+func meshSkipsTurn(poller common.EvmStatePoller, at time.Time) bool {
+	if m, ok := poller.(interface{ HeadMeshSkipClockTurn(time.Time) bool }); ok {
+		return m.HeadMeshSkipClockTurn(at)
+	}
+	return meshCovers(poller, at)
+}
+
+// meshLastFetch reports the trusted regional Head Mesh leader's newest head
+// send time for poller (EvmStatePoller.HeadMeshLeaderAt), zero when none.
+func meshLastFetch(poller common.EvmStatePoller) time.Time {
+	m, ok := poller.(interface{ HeadMeshLeaderAt() time.Time })
+	if !ok {
+		return time.Time{}
+	}
+	return m.HeadMeshLeaderAt()
+}
+
+// meshProbeHedgeDelay is how long past sk a follower hedges a mesh-covered
+// forecast probe: long enough for the leader's HeaderShared broadcast to land
+// and cancel the probe (skipped_push), short enough to preserve fast-chain
+// freshness if the leader's clock is idle or stalled.
+func meshProbeHedgeDelay(bt time.Duration) time.Duration {
+	return min(max(bt/4, 25*time.Millisecond), 150*time.Millisecond)
 }
 
 // turnsPerBlock is Σ min(1, bt/I) over cands: how many of their turns
@@ -1075,10 +1134,15 @@ func (c *headClock) lastFetch(cand clockCandidate) time.Time {
 	return last
 }
 
-// effectiveLastFetch is the timestamp of cand's last head fetch used for
-// interval budgeting.
+// effectiveLastFetch is the newest head fetch send time covering cand:
+// either cand's last local fetch or a trusted regional Head Mesh leader's
+// last head send time.
 func (c *headClock) effectiveLastFetch(cand clockCandidate) time.Time {
-	return c.lastFetch(cand)
+	last := c.lastFetch(cand)
+	if ml := meshLastFetch(cand.poller); ml.After(last) {
+		last = ml
+	}
+	return last
 }
 
 // strictBlocked reports whether cand's strictStatePollerInterval still
@@ -1451,7 +1515,8 @@ func (t *ChainTracker) plan(cands []clockCandidate, now time.Time, bt, pace time
 	if !c.offSet {
 		c.off, c.offSet = 0.1, true
 	}
-	c.planned, c.ladder, c.kEarly, c.early, c.scheduled, c.arrival = true, false, false, false, true, false
+	c.planned, c.ladder, c.kEarly, c.early, c.ladderFetched, c.scheduled, c.arrival = true, false, false, false, false, true, false
+	c.sharedRetryAfter = time.Time{}
 	c.rungs, c.sent, c.votes, c.aheadNull = nil, nil, nil, nil
 	c.k, c.tails, c.tailsSent, c.tailAt, c.misses, c.lastDone = 1, 0, 0, [2]time.Time{}, 0, time.Time{}
 	if slot, ok := c.arrivalSlot(bt); ok && pace == 0 && !c.pushFed() {
@@ -1710,6 +1775,7 @@ func (t *ChainTracker) climb(cands []clockCandidate, now time.Time, bt time.Dura
 			if len(c.rungs) > 0 {
 				c.rungs[0].at = now
 				c.rungs[0].aim = time.Time{}
+				c.rungs[0].meshHedged = false
 			} else {
 				t.addTail(cands, now, bt, true)
 			}
@@ -1839,6 +1905,9 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 			r.at = floor
 		}
 	}
+	if !hedge && c.sharedRetryAfter.After(r.at) {
+		r.at = c.sharedRetryAfter
+	}
 	c.rungs = append(c.rungs, r)
 }
 
@@ -1913,12 +1982,30 @@ func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Ti
 			// until aim - replacementRTT (respecting any pacing floor) instead of
 			// firing early into an avoidable tail retry.
 			if !r.aim.IsZero() {
-				newAt := r.aim.Add(-c.rttOf(cand.id))
+				targetAt := r.aim
+				if !r.floor.IsZero() && targetAt.Before(r.floor) {
+					targetAt = r.floor
+				}
+				hedged := meshCovers(cand.poller, targetAt)
+				var newAt time.Time
+				if hedged {
+					newAt = r.aim.Add(meshProbeHedgeDelay(bt))
+				} else {
+					newAt = r.aim.Add(-c.rttOf(cand.id))
+				}
 				if !r.floor.IsZero() && newAt.Before(r.floor) {
 					newAt = r.floor
 				}
 				if newAt.After(now) {
-					rescheduled := clockRung{id: cand.id, at: newAt, aim: r.aim, floor: r.floor, cadence: r.cadence, kind: r.kind}
+					rescheduled := clockRung{
+						id:         cand.id,
+						at:         newAt,
+						aim:        r.aim,
+						floor:      r.floor,
+						cadence:    r.cadence,
+						kind:       r.kind,
+						meshHedged: hedged,
+					}
 					c.rungs = append(c.rungs, rescheduled)
 					slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
 					return
@@ -2224,6 +2311,10 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 		c.answered(f.id, sh.h.number, a.At)
 	}
 	current := f.top == c.top()
+	if current && f.ladder() && a.Outcome == common.AskFetched {
+		c.ladderFetched = true
+		c.sharedRetryAfter = time.Time{}
+	}
 	outcome := "failed"
 	switch {
 	case f.kind == "ahead" && errors.Is(a.Err, errHeldNotFound):
@@ -2236,7 +2327,7 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	case a.Err != nil || !ok || sh.h == nil:
 	case sh.h.number > f.top:
 		outcome = "new"
-	case a.Outcome != common.AskFetched && f.ladder() && current && !f.again:
+	case a.Outcome == common.AskInflight && f.ladder() && current && !f.again:
 		c.rungs = slices.Insert(c.rungs, 0, clockRung{id: f.id, at: now, kind: f.kind, turn: f.turn, again: true})
 		t.countFire(f, a, "early")
 		return
@@ -2246,10 +2337,18 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 		outcome = "behind"
 	case f.ladder():
 		outcome = "early"
-		c.kEarly = c.kEarly || f.kind == "probe"
-		c.early = true
+		if a.Outcome == common.AskFetched {
+			c.kEarly = c.kEarly || f.kind == "probe"
+			c.early = true
+		}
 	default:
 		outcome = "same"
+	}
+	if current && f.ladder() && a.Outcome == common.AskSharedFresh && outcome != "new" {
+		bt := t.BlockTime()
+		if at := now.Add(max(meshProbeHedgeDelay(bt), bt/2)); at.After(c.sharedRetryAfter) {
+			c.sharedRetryAfter = at
+		}
 	}
 	if current {
 		c.lastDone = now
