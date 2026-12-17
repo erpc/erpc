@@ -56,5 +56,6 @@ func IsMissingDataError(err error) bool {
 		strings.Contains(txt, "trie does not") ||
 		strings.Contains(txt, "greater than latest") ||
 		strings.Contains(txt, "not currently canonical") ||
-		strings.Contains(txt, "requested data is not available")
+		strings.Contains(txt, "requested data is not available") ||
+		strings.Contains(txt, "error getting block header from triedb")
 }
