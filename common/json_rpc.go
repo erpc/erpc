@@ -2336,11 +2336,13 @@ func TranslateToJsonRpcException(err error) error {
 		// bucket therefore surfaces the retryable verdict, which is the
 		// data-safe answer to hand a client.
 		var (
-			counts      = make(map[ErrorCode]int)   // code -> occurrences
-			firstByCode = make(map[ErrorCode]error) // code -> earliest cause with that code
-			firstAny    error
-			maxCount    int
-			domCode     ErrorCode
+			counts            = make(map[ErrorCode]int)   // code -> occurrences
+			firstByCode       = make(map[ErrorCode]error) // code -> earliest cause with that code
+			firstAny          error
+			firstExecutionErr error
+			firstClientErr    error
+			maxCount          int
+			domCode           ErrorCode
 		)
 		for _, cause := range erx.Errors() {
 			c := DominantCauseCode(cause)
@@ -2355,6 +2357,12 @@ func TranslateToJsonRpcException(err error) error {
 				// most often these errors are not interesting nor significant vs other errors
 				continue
 			}
+			if firstExecutionErr == nil && HasErrorCode(cause, ErrCodeEndpointExecutionException) {
+				firstExecutionErr = cause
+			}
+			if firstClientErr == nil && IsClientError(cause) && !IsExplicitlyRetryableTowardNetwork(cause) {
+				firstClientErr = cause
+			}
 			if _, seen := firstByCode[c]; !seen {
 				firstByCode[c] = cause
 			}
@@ -2367,6 +2375,18 @@ func TranslateToJsonRpcException(err error) error {
 		domErr := firstAny
 		if maxCount > 0 {
 			domErr = firstByCode[domCode]
+			// A node that lacked the block (missing data / block unavailable) never
+			// evaluated the request, so it must not outrank an upstream that did
+			// evaluate it and returned an execution or non-compatibility client
+			// error — regardless of upstream id order or how many lagging peers
+			// missed the block.
+			if hasLinearErrorCode(domErr, ErrCodeEndpointMissingData, ErrCodeUpstreamBlockUnavailable) {
+				if firstExecutionErr != nil {
+					domErr = firstExecutionErr
+				} else if firstClientErr != nil {
+					domErr = firstClientErr
+				}
+			}
 		}
 		if domErr != nil {
 			err = domErr
