@@ -3925,8 +3925,8 @@ type AuthStrategyConfig struct {
 	// Left unset the caller inherits the project-level pattern, so existing
 	// configs are unaffected. The capability is attached to the user by the
 	// strategy that authenticated them, which means it can never be granted by
-	// `trustUserIdHeader` (that path sets only Id — see
-	// NormalizedRequest.SetUserFromTrustedHeader).
+	// `trustUserIdHeader` (that path sets only Id and optional RateLimitBudget —
+	// see NormalizedRequest.SetUserFromTrustedHeaders).
 	AllowClientDirectives *string `yaml:"allowClientDirectives,omitempty" json:"allowClientDirectives,omitempty"`
 
 	Type     AuthType                `yaml:"type" json:"type" tstype:"TsAuthType"`
