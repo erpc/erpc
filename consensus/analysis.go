@@ -607,6 +607,12 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 }
 
 func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, config *config, method string) {
+	if r == nil {
+		return
+	}
+	if r.classifiedConfig == config && r.CachedHash != "" {
+		return
+	}
 	if r.Err != nil {
 		// ErrUpstreamsExhausted means no upstream was reachable — always infrastructure.
 		// Its Cause wraps the shared ErrorsByUpstream map which may contain errors from
@@ -617,6 +623,7 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 			r.CachedResponseType = ResponseTypeInfrastructureError
 			r.CachedHash = "error:exhausted"
 			r.CachedResponseSize = 0
+			r.classifiedConfig = config
 			return
 		}
 
@@ -630,6 +637,7 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 			}
 		}
 		r.CachedResponseSize = 0
+		r.classifiedConfig = config
 		return
 	}
 
@@ -638,6 +646,7 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 	if jr == nil {
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
+		r.classifiedConfig = config
 		return
 	}
 
@@ -656,6 +665,7 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:malformed_broadcast_ack"
 		r.CachedResponseSize = 0
+		r.classifiedConfig = config
 		return
 	}
 
@@ -670,6 +680,7 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
 	}
+	r.classifiedConfig = config
 }
 
 // errorResponseType classifies an error answer that is not
