@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -966,16 +965,10 @@ func (r *JsonRpcResponse) CanonicalHashForMethod(method string, ctx ...context.C
 		defer util.ReturnBuf(writerBuf)
 	}
 
-	var obj interface{}
-	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
+	hash, err := canonicalHashJSONBytes(resultCopy, normalizeQty, nil)
+	if err != nil {
 		return "", err
 	}
-
-	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
-		return "", err
-	}
-	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store the computed hash atomically
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1035,19 +1028,10 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string,
 		defer util.ReturnBuf(writerBuf)
 	}
 
-	var obj interface{}
-	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
+	hash, err := canonicalHashJSONBytes(resultCopy, IsQuantityResultMethod(method), ignoreFields)
+	if err != nil {
 		return "", err
 	}
-
-	// Remove ignored fields before canonicalization
-	obj = removeFieldsByPaths(obj, ignoreFields)
-
-	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, IsQuantityResultMethod(method)); err != nil {
-		return "", err
-	}
-	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store in cache
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1102,7 +1086,7 @@ func canonicalHexString(s string) string {
 // multi-megabyte blocks.
 type canonicalHasher struct {
 	w   io.Writer
-	buf [512]byte
+	buf [4096]byte
 	n   int
 	err error
 }
