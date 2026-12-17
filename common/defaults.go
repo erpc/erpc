@@ -2507,6 +2507,9 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.ShortCircuitFutureBlocks == nil && defaults.Evm.ShortCircuitFutureBlocks != nil {
 				n.Evm.ShortCircuitFutureBlocks = defaults.Evm.ShortCircuitFutureBlocks
 			}
+			if n.Evm.ProbeNullReceipts == nil && defaults.Evm.ProbeNullReceipts != nil {
+				n.Evm.ProbeNullReceipts = defaults.Evm.ProbeNullReceipts
+			}
 			for method, on := range defaults.Evm.LocalAnswers {
 				if _, set := n.Evm.LocalAnswers[method]; !set {
 					if n.Evm.LocalAnswers == nil {
