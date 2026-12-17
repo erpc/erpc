@@ -3634,13 +3634,16 @@ type EvmNetworkConfig struct {
 	ShortCircuitFutureBlocks *bool `yaml:"shortCircuitFutureBlocks,omitempty" json:"shortCircuitFutureBlocks,omitempty"`
 
 	// ProbeNullReceipts checks, on a null eth_getTransactionReceipt, whether the
-	// answering upstream has the transaction mined (one eth_getTransactionByHash
-	// to that upstream). If it does, the receipt exists but this upstream doesn't
-	// hold it (pruned, or not indexed yet), so the null becomes missing data and
-	// the request moves on to other upstreams, up to the fallback tier. The null
-	// is still returned when no upstream has the receipt.
-	// Every null receipt costs one extra upstream request, and clients polling
-	// for pending transactions produce many of them, so it is off by default.
+	// transaction is mined: one eth_getTransactionByHash network request per client
+	// request, routed like any other. If it is mined, the receipt exists and the
+	// upstreams answering null don't hold it (pruned, or not indexed yet), so their
+	// nulls become missing data and the request moves on, up to the fallback tier.
+	// The null is still returned when no upstream has the receipt.
+	// The lookup costs what that eth_getTransactionByHash costs a client: one
+	// upstream request when the first upstream asked knows the transaction, every
+	// primary when none does, plus the network's hedge and retry policy for the
+	// method. Clients polling for pending transactions produce many null receipts,
+	// so it is off by default.
 	// It takes effect only with a failover tier and outside consensus.
 	// DEFAULT: false.
 	ProbeNullReceipts *bool `yaml:"probeNullReceipts,omitempty" json:"probeNullReceipts,omitempty"`
@@ -3733,7 +3736,7 @@ type EvmServedTipConfig struct {
 }
 
 // ProbeNullReceiptsEnabled reports whether a null eth_getTransactionReceipt
-// is checked against the answering upstream's eth_getTransactionByHash.
+// is checked against the network's eth_getTransactionByHash for that hash.
 // Nil-receiver safe.
 func (c *EvmNetworkConfig) ProbeNullReceiptsEnabled() bool {
 	return c != nil && c.ProbeNullReceipts != nil && *c.ProbeNullReceipts
