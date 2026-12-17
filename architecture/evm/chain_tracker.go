@@ -75,8 +75,10 @@ type ChainTracker struct {
 	txHeadAt atomic.Int64
 
 	// held and receipts are read by any goroutine; only the tracker's
-	// goroutine writes them.
+	// goroutine writes them. hashCache retains bounded immutable header
+	// summaries across eviction, out-of-window drops, and async mailbox handoff.
 	held            sync.Map // lowercase hash -> *chainHeader
+	hashCache       *headerHashCache
 	receipts        sync.Map // lowercase block hash -> *heldReceipts
 	txIndex         sync.Map // lowercase tx hash -> lowercase block hash
 	indexTxReceipts atomic.Bool
@@ -607,6 +609,12 @@ func (m *mailbox) take() []trackerMsg {
 }
 
 func newChainTracker(ctx context.Context, n common.Network, window int, backfill time.Duration, selector, groupKey, group string, laneHead func() common.EvmHead, fetch *fetchScheduler) *ChainTracker {
+	var hc *headerHashCache
+	if fetch != nil {
+		hc = &fetch.hashCache
+	} else {
+		hc = &headerHashCache{}
+	}
 	t := &ChainTracker{
 		ctx:           ctx,
 		network:       n,
@@ -616,6 +624,7 @@ func newChainTracker(ctx context.Context, n common.Network, window int, backfill
 		window:        window,
 		backfill:      backfill,
 		fetch:         fetch,
+		hashCache:     hc,
 		mb:            mailbox{wake: make(chan struct{}, 1)},
 		wants:         make(map[uint64]indexer.ReadOpts),
 		reconfirmedAt: make(map[int64]time.Time),
@@ -709,6 +718,7 @@ func (t *ChainTracker) VotersChanged() {
 // it: a backfill of old blocks never grows the mailbox (spec §3).
 func (t *ChainTracker) observeAnswer(upstreamId string, h *chainHeader) {
 	if head := t.state.Load().head(); head != nil && !t.within(head, h) {
+		t.cacheHeader(h)
 		return
 	}
 	t.mb.put(trackerMsg{kind: msgHeader, upstream: upstreamId, vote: voteNone, hdr: h})
@@ -1008,8 +1018,10 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	}
 	if nd == nil {
 		// Rule 1: every vote is held. Answers are held only inside the
-		// window, and never walk.
+		// window, and never walk. Cache an out-of-window answer summary so
+		// repeated blockHash lookups do not re-fetch eth_getBlockByHash.
 		if msg.vote == voteNone && !t.inWindow(h) {
+			t.cacheHeader(h)
 			return
 		}
 		nd = t.hold(h)
@@ -1479,6 +1491,10 @@ func (t *ChainTracker) pendingVote(n *node) bool {
 // again once that tree holds the pins or a Read waits on fill in it (spec
 // §10.1: a cursor held in the other tree waits while fill links it).
 func (t *ChainTracker) drop(n *node, base bool) {
+	// Retain the immutable header summary in hashCache before removing from
+	// t.held so concurrent readers never observe a transient miss on eviction
+	// or replaceOlder.
+	t.cacheHeader(n.h)
 	delete(t.nodes, n.h.hash)
 	delete(t.needs, n.h.hash)
 	t.held.Delete(n.h.hashHex)
@@ -4050,17 +4066,48 @@ func (t *ChainTracker) LogsMayExist(f *logfilter.LogsFilter, from, to int64, w t
 	return LogsNone
 }
 
+// lookupHashCache returns the cached immutable header summary for normalized
+// 66-char lowercase key, or nil if absent.
+func (t *ChainTracker) lookupHashCache(key string) *chainHeader {
+	if t == nil || t.hashCache == nil {
+		return nil
+	}
+	return t.hashCache.lookup(key)
+}
+
+// cacheHeader verifies ch against the network's chain ID (populating the
+// header-format cache) and stores a lightweight, unpinned immutable summary in
+// t.hashCache. Headers whose hash fails recomputation on a verified chain are
+// never cached. Already-cached verified hashes return immediately without
+// re-verifying or allocating.
+func (t *ChainTracker) cacheHeader(ch *chainHeader) {
+	if t == nil || t.hashCache == nil || ch == nil || ch.hashHex == "" {
+		return
+	}
+	if t.hashCache.touchVerified(ch.hashHex) {
+		return
+	}
+	ch.verify(t.chainID())
+	if ch.verified.Load() {
+		t.headersVerified().Store(true)
+	} else if ch.encodable && t.headersVerified().Load() {
+		return
+	}
+	t.hashCache.store(ch.cacheSummary())
+}
+
 // LogsMayExistAt is LogsMayExist for upstream's empty eth_getLogs answer
 // of f by block hash: the header's number, with LogsOld when it reached
-// the view head w or more ago, LogsNone when its bloom proves no log
-// matches, else LogsMaybe. A held header (pinned or not, HeaderByHash) is
-// judged in memory. Any other is looked up once by hash, cache first, from
-// upstream alone, since its empty answer claims the block: then it is old
-// when the pin at its height, or the lowest pin above it, reached the view
-// head w or more ago. A lookup that finds none (a load balancer's block
-// readers can trail the tag its log reads follow) gives LogsMaybe at the
-// block after the head: a hash no tracker holds yet is most likely the
-// newest block. LogsUnheld only with no pin at all.
+// the view head w or more ago (or is historically settled), LogsNone when its
+// bloom proves no log matches, else LogsMaybe. A held or cached header is
+// judged in memory. Any other looks up the header once by hash via a
+// network-wide cheap-first sweep (with upstream appended as fallback if not
+// already in selection order) and caches the immutable summary immediately; if
+// the shared sweep misses without trying upstream (e.g. backoff or concurrent
+// no-fallback headerByHash), it falls back once to upstream directly. A lookup
+// that finds none (a load balancer's block readers can trail the tag its log
+// reads follow) gives LogsMaybe at the block after the head: a hash no tracker
+// holds yet is most likely the newest block. LogsUnheld only with no pin at all.
 func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilter, hash, upstream string, w time.Duration) (int64, LogsVerdict) {
 	key, ok := hashKey(hash)
 	if !ok {
@@ -4069,18 +4116,35 @@ func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilt
 	var ch *chainHeader
 	if h, ok := t.held.Load(key); ok {
 		ch = h.(*chainHeader)
-		if settled(ch, w) {
+		if t.headerLogsOld(ch, t.state.Load(), w) {
+			return int64(ch.number), LogsOld
+		}
+	} else if cached := t.lookupHashCache(key); cached != nil {
+		ch = cached
+		if t.headerLogsOld(ch, t.state.Load(), w) {
 			return int64(ch.number), LogsOld
 		}
 	} else {
-		spec := t.headerSpec(classHead, "eth_getBlockByHash", key, upstream, true)
+		spec := t.headerSpec(classHead, "eth_getBlockByHash", key, "", true)
 		spec.kind = "logs_hash"
+		spec.fallbackUpstream = upstream
 		res := t.fetch.fetch(ctx, t, spec)
-		s := t.state.Load()
 		ch, _ = res.val.(*chainHeader)
+		// If the shared sweep failed or hit backoff without including upstream
+		// (e.g. joined a concurrent headerByHash or hit network-wide backoff),
+		// fall back once to an upstream-scoped fetch so it never collides with
+		// network-wide backoff or misses an orphan held only by upstream.
+		if ch == nil && upstream != "" && ctx.Err() == nil && res.fallback != upstream {
+			fbSpec := t.headerSpec(classHead, "eth_getBlockByHash", key, upstream, true)
+			fbSpec.kind = "logs_hash"
+			res = t.fetch.fetch(ctx, t, fbSpec)
+			ch, _ = res.val.(*chainHeader)
+		}
+		s := t.state.Load()
 		number := int64(-1)
 		if ch != nil {
 			number = int64(ch.number)
+			t.cacheHeader(ch)
 		}
 		t.emitAuxFetch("logs_hash", "eth_getBlockByHash", number, res)
 		if ch == nil {
@@ -4089,16 +4153,68 @@ func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilt
 			}
 			return int64(s.head().number) + 1, LogsMaybe
 		}
-		if len(s.pins) > 0 && ch.number <= s.head().number {
-			if i, _ := position(s.pins, ch.number); settled(s.pins[i], w) {
-				return int64(ch.number), LogsOld
-			}
+		if t.headerLogsOld(ch, s, w) {
+			return int64(ch.number), LogsOld
 		}
 	}
 	if t.provesNoLogs(ch, f.MayMatch) {
 		return int64(ch.number), LogsNone
 	}
 	return int64(ch.number), LogsMaybe
+}
+
+// headerLogsOld reports whether block ch is settled for the logs gate: either
+// its own pin stamp aged past w, or its height/timestamp is historically
+// settled relative to finalizedHead and the current pins.
+func (t *ChainTracker) headerLogsOld(ch *chainHeader, s *feedState, w time.Duration) bool {
+	if settled(ch, w) {
+		return true
+	}
+	return t.numberLogsOld(ch.number, ch.timestamp, s, w)
+}
+
+// numberLogsOld reports whether a block at number (and optional header
+// timestamp, 0 if unknown) is historically settled for the logs gate.
+func (t *ChainTracker) numberLogsOld(number, timestamp uint64, s *feedState, w time.Duration) bool {
+	if fin := t.finalizedHead(); fin > 0 && int64(number) <= fin {
+		return true
+	}
+	if len(s.pins) == 0 || number > s.head().number {
+		return false
+	}
+	i, at := position(s.pins, number)
+	if at {
+		return settled(s.pins[i], w)
+	}
+	if number < s.base {
+		head := s.head()
+		if settled(s.pins[0], w) {
+			return true
+		}
+		bt := t.BlockTime()
+		if t.window > 0 {
+			minBlocks := uint64(t.window)
+			if w > 0 {
+				if wBlocks := uint64(w/max(bt, time.Millisecond)) + 1; wBlocks > minBlocks {
+					minBlocks = wBlocks
+				}
+			}
+			if head.number-number > minBlocks {
+				return true
+			}
+		}
+		if timestamp > 0 && head.timestamp > timestamp {
+			var needSec uint64
+			if need := w + bt; need > 0 {
+				needSec = uint64((need + time.Second - 1) / time.Second)
+			}
+			if head.timestamp-timestamp >= needSec {
+				return true
+			}
+		}
+		return false
+	}
+	return settled(s.pins[i], w)
 }
 
 // settled reports whether h, as a pin, reached the view head w or more
@@ -4237,7 +4353,7 @@ func (t *ChainTracker) settleNow(ctx context.Context, number int64) settleOutcom
 	}
 }
 
-// headerByHash returns the held header for a hash, fetching it on a miss.
+// headerByHash returns the held or cached header for a hash, fetching it on a miss.
 func (t *ChainTracker) headerByHash(ctx context.Context, hash string) (*integrity.Header, bool) {
 	key, ok := hashKey(hash)
 	if !ok {
@@ -4245,6 +4361,9 @@ func (t *ChainTracker) headerByHash(ctx context.Context, hash string) (*integrit
 	}
 	if h, ok := t.HeaderByHash(key); ok {
 		return h, true
+	}
+	if ch := t.lookupHashCache(key); ch != nil && ch.parsed != nil {
+		return ch.parsed, true
 	}
 	h, err := t.fetchHeader(ctx, classHead, "eth_getBlockByHash", key)
 	if err != nil {
@@ -4373,6 +4492,7 @@ func (t *ChainTracker) fetchHeader(ctx context.Context, class fetchClass, method
 	num := int64(-1)
 	if h != nil {
 		num = int64(h.number)
+		t.cacheHeader(h)
 	}
 	t.emitAux(auxKindHeader, method, t.finalityLabel(num), h != nil)
 	if h == nil {
@@ -5039,6 +5159,26 @@ func (t *ChainTracker) HeldNumber(hash string) (int64, bool) {
 	}
 	if h, ok := t.held.Load(key); ok {
 		return int64(h.(*chainHeader).number), true
+	}
+	return 0, false
+}
+
+// KnownNumber is the number of the header with hash that t holds in its active
+// window or retains in its bounded immutable header-summary cache; false when
+// unknown or t is nil. It never fetches.
+func (t *ChainTracker) KnownNumber(hash string) (int64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	key, ok := hashKey(hash)
+	if !ok {
+		return 0, false
+	}
+	if h, ok := t.held.Load(key); ok {
+		return int64(h.(*chainHeader).number), true
+	}
+	if h := t.lookupHashCache(key); h != nil {
+		return int64(h.number), true
 	}
 	return 0, false
 }

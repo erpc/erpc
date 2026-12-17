@@ -1885,7 +1885,7 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			hedge.Reset(n.logsHedgeDelay(v, w))
 		}
 		if late && out == 0 {
-			r, err := probe(ctx, u)
+			r, err := probe(evm.WithLogsProbeReask(ctx), u)
 			if parent.Err() != nil {
 				return canceled()
 			}
@@ -3284,6 +3284,11 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // give puts those after all others (gasShortLast).
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
 	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 {
+		// On eth_getLogs, do not grant optimistic HeadCredit (or wall-clock
+		// thinHolds) to upper.latestBlockMinus: 0 upstreams so 5s-polled
+		// guarded stores are not falsely lifted ahead of true holders (matching
+		// holdsBlock and EvmAwaitRangeHolder, which use uncredited reachedHead).
+		creditGuarded := method != "eth_getLogs"
 		if bn > 0 {
 			head := n.requestHead(ctx, req)
 			var holds func(common.Upstream) bool
@@ -3292,7 +3297,7 @@ func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedReq
 			} else {
 				holds = n.thinHolds(req, head, bn)
 			}
-			front, back := n.splitHolders(upsList, bn, creditCap(head), holds)
+			front, back := n.splitHoldersWithGuardedCredit(upsList, bn, creditCap(head), creditGuarded, holds)
 			upsList = append(front, back...)
 			upsList = n.preferTipLeaderForNearTipGetBlock(upsList, method, bn, head.Leader, head.Latest, holds)
 		} else if req != nil && slices.ContainsFunc(upsList, isHeadUpperBound) {
@@ -3304,6 +3309,9 @@ func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedReq
 			// lagging guarded stores do not run ahead of live peers.
 			head := n.requestHead(ctx, req)
 			credit := creditCap(head)
+			if !creditGuarded {
+				credit = 0
+			}
 			_, effBn := n.extractRequestBlockRefAndNumber(ctx, req)
 			upsList = stablePartition(upsList, func(u common.Upstream) bool {
 				if !isHeadUpperBound(u) {
@@ -3875,6 +3883,22 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			return requestBlockNumber(ctx, effectiveReq) > 0 && !evm.EmptyResultBeyondConfidence(ctx, effectiveReq)
 		}
 
+		// deferredHeadGuards holds behind upper.latestBlockMinus: 0 upstreams
+		// soft-deferred once in favor of a peer holding the block, so they are
+		// still tried before exhausting the sweep if all peers fail.
+		var deferredHeadGuards []common.Upstream
+		var deferredHeadGuardSet map[string]bool
+		pickDeferred := func() (common.Upstream, bool) {
+			for len(deferredHeadGuards) > 0 {
+				du := deferredHeadGuards[0]
+				deferredHeadGuards = deferredHeadGuards[1:]
+				if effectiveReq.ReserveUpstream(du) {
+					return du, true
+				}
+			}
+			return nil, false
+		}
+
 	escalationLoop:
 		for {
 			for loopIteration := 0; loopIteration < maxLoopIterations; loopIteration++ {
@@ -3896,24 +3920,35 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				}
 
 				u, selErr := nextUpstream()
+				fromDeferred := false
 				if selErr != nil {
-					loopSpan.SetAttributes(
-						attribute.Bool("upstreams_exhausted", true),
-						attribute.String("error", selErr.Error()),
-					)
-					loopSpan.End()
-					break
+					if du, ok := pickDeferred(); ok {
+						u, selErr, fromDeferred = du, nil, true
+					} else {
+						loopSpan.SetAttributes(
+							attribute.Bool("upstreams_exhausted", true),
+							attribute.String("error", selErr.Error()),
+						)
+						loopSpan.End()
+						break
+					}
 				}
 
-				if _, seen := attempted[u.Id()]; seen {
-					// Already tried in this execution — MarkUpstreamCompleted freed
-					// it from ConsumedUpstreams (retryable error or empty result) and
-					// UpstreamIdx wrapped around. Release the reservation so the
-					// upstream is available for the next failsafe retry round.
-					effectiveReq.ConsumedUpstreams.Delete(u)
-					loopSpan.SetAttributes(attribute.Bool("duplicate_selection", true))
-					loopSpan.End()
-					break
+				if !fromDeferred {
+					if _, seen := attempted[u.Id()]; seen {
+						// Already tried in this execution — MarkUpstreamCompleted freed
+						// it from ConsumedUpstreams (retryable error or empty result) and
+						// UpstreamIdx wrapped around. Release the reservation and try any
+						// soft-deferred head-guarded upstreams before ending the sweep.
+						effectiveReq.ConsumedUpstreams.Delete(u)
+						if du, ok := pickDeferred(); ok {
+							u, fromDeferred = du, true
+						} else {
+							loopSpan.SetAttributes(attribute.Bool("duplicate_selection", true))
+							loopSpan.End()
+							break
+						}
+					}
 				}
 				// A node short of the gas waits for a fitter one in flight
 				// (gasFit.waits); a consensus slot keeps its participant.
@@ -3987,6 +4022,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					err = e
 				}
 				effectiveReq.MarkUpstreamCompleted(loopCtx, u, r, err)
+				if err != nil && evm.IsSoftHeadGuardSkip(err) && !deferredHeadGuardSet[u.Id()] {
+					if deferredHeadGuardSet == nil {
+						deferredHeadGuardSet = make(map[string]bool, 2)
+					}
+					deferredHeadGuardSet[u.Id()] = true
+					deferredHeadGuards = append(deferredHeadGuards, u)
+					effectiveReq.ErrorsByUpstream.Delete(u)
+					maxLoopIterations++
+					loopSpan.End()
+					continue
+				}
 				if n.cfg.Architecture == common.ArchitectureEvm {
 					if err == nil && r != nil && !r.IsObjectNull(loopCtx) && evm.RequestBlockTag(loopCtx, effectiveReq) == "pending" {
 						// Any valid pending response (including "0x0" nonce/balance) proves
@@ -5356,19 +5402,7 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 // head-guarded upstreams after proved and unbounded upstreams rather than
 // hard-refusing them before an attempt.
 func isHeadUpperBound(u common.Upstream) bool {
-	if u == nil {
-		return false
-	}
-	cfg := u.Config()
-	if cfg == nil || cfg.Evm == nil || cfg.Evm.BlockAvailability == nil {
-		return false
-	}
-	upper := cfg.Evm.BlockAvailability.Upper
-	return upper != nil &&
-		upper.ExactBlock == nil &&
-		upper.EarliestBlockPlus == nil &&
-		upper.LatestBlockMinus != nil &&
-		*upper.LatestBlockMinus == 0
+	return evm.IsHeadUpperBound(u)
 }
 
 // eligibleUpstreamIDsForBoundary derives the block-availability "lane" for a
@@ -6047,16 +6081,104 @@ func (n *Network) partitionUpstreamsByLatestBlock(ups []common.Upstream, bn, cre
 // for block bn (hasHoldProof) and the rest, keeping unproved live-head-guarded
 // upstreams (upper.latestBlockMinus: 0) after unbounded unproved upstreams.
 func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds func(common.Upstream) bool) (front, back []common.Upstream) {
+	return n.splitHoldersWithGuardedCredit(ups, bn, credit, true, holds)
+}
+
+func (n *Network) splitHoldersWithGuardedCredit(ups []common.Upstream, bn, credit int64, creditGuarded bool, holds func(common.Upstream) bool) (front, back []common.Upstream) {
 	front = make([]common.Upstream, 0, len(ups))
 	for _, u := range ups {
-		if n.hasHoldProof(u, bn, credit, holds) {
+		uCredit, uHolds := credit, holds
+		if !creditGuarded && isHeadUpperBound(u) {
+			uCredit, uHolds = 0, nil
+		}
+		if n.hasHoldProof(u, bn, uCredit, uHolds) {
 			front = append(front, u)
 		} else {
 			back = append(back, u)
 		}
 	}
-	back = stablePartition(back, isHeadUpperBound)
-	return front, back
+	if len(back) <= 1 {
+		return front, back
+	}
+	if creditGuarded {
+		back = stablePartition(back, isHeadUpperBound)
+		return front, back
+	}
+	// On eth_getLogs (where optimistic HeadCredit is withheld from
+	// upper.latestBlockMinus: 0 upstreams), evaluate each unproved peer ONCE
+	// into 4 ordered buckets (single-pass O(N), safe under concurrent poller
+	// updates):
+	//   0: unbounded, healthy stale poll (likely caught up since last poll)
+	//   1: unbounded, freshly proven behind / benched / lagging / stalled / push
+	//   2: head-guarded, healthy stale poll
+	//   3: head-guarded, freshly proven behind / benched / lagging / stalled / push
+	// Preserves #1752 strictly: every unbounded peer precedes every guarded peer,
+	// and stalled/benched/lagging peers never jump ahead of healthy peers.
+	bt := n.EvmBlockTime()
+	now := time.Now()
+	var buckets [4][]common.Upstream
+	for _, u := range back {
+		b := 0
+		if isHeadUpperBound(u) {
+			b += 2
+		}
+		if !n.hasHealthyStalePoll(u, bn, bt, now) {
+			b++
+		}
+		buckets[b] = append(buckets[b], u)
+	}
+	ordered := make([]common.Upstream, 0, len(back))
+	for i := range buckets {
+		ordered = append(ordered, buckets[i]...)
+	}
+	return front, ordered
+}
+
+// hasHealthyStalePoll reports whether u is a non-push, non-benched, zero-lag
+// polled upstream whose last head report is at least one block time old (so it
+// may already have imported bn) and not stalled beyond max(2*pollInterval, 30s).
+func (n *Network) hasHealthyStalePoll(u common.Upstream, bn int64, bt time.Duration, now time.Time) bool {
+	if bt <= 0 || u == nil {
+		return false
+	}
+	if n.sources.pushSource(u.Id()) {
+		return false
+	}
+	if n.metricsTracker != nil {
+		if n.metricsTracker.IsHeadBenched(u) {
+			return false
+		}
+		if lag, ok := n.metricsTracker.HeadLag(u); ok && lag > 0 {
+			return false
+		}
+	}
+	eu, ok := u.(common.EvmUpstream)
+	if !ok {
+		return false
+	}
+	sp := eu.EvmStatePoller()
+	if sp == nil || sp.IsObjectNull() {
+		return false
+	}
+	reportAt := sp.LatestReportAt()
+	if reportAt.IsZero() {
+		return false
+	}
+	age := now.Sub(reportAt)
+	if age < bt {
+		return false
+	}
+	maxAge := 30 * time.Second
+	if cfg := u.Config(); cfg != nil && cfg.Evm != nil {
+		if d := cfg.Evm.StatePollerInterval.Duration(); d > 0 && 2*d > maxAge {
+			maxAge = 2 * d
+		}
+	}
+	if age > maxAge {
+		return false
+	}
+	head := n.reachedHead(u, 0)
+	return head > 0 && head < bn
 }
 
 // hasHoldProof reports whether u qualifies for the proved-holder tier for block

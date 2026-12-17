@@ -547,10 +547,18 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		return false, nil, nil
 	}
 
-	// EIP 234: a blockHash filter names one block: nothing to check or split.
+	// EIP 234: a blockHash filter names one block: never split, never rewrite
+	// blockHash, never mutate req.EvmBlockNumber, and never wait on
+	// EvmAwaitRangeHolder. Enforce configured block availability bounds when
+	// the block number is already known in memory (0 RPC calls).
 	blockHash, ok := filter["blockHash"].(string)
 	if ok && blockHash != "" {
 		jrq.RUnlock()
+		if enforceRange {
+			if err := checkBlockHashAvailability(ctx, n, nrq, up, blockHash); err != nil {
+				return true, nil, err
+			}
+		}
 		return false, nil, nil
 	}
 
