@@ -85,6 +85,17 @@ func oracleCanonicalizeValueTo(cw *canonicalHasher, v interface{}) error {
 			cw.writeString("false")
 		}
 		return cw.err
+	case float64:
+		if val == 0 {
+			cw.writeByte('0')
+			return cw.err
+		}
+		b, err := SonicCfg.Marshal(val)
+		if err != nil {
+			return err
+		}
+		cw.writeBytes(b)
+		return cw.err
 	default:
 		b, err := SonicCfg.Marshal(val)
 		if err != nil {
@@ -318,6 +329,7 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 		{name: "root_false", raw: `false`},
 		{name: "root_zero", raw: `0`},
 		{name: "root_neg_zero", raw: `-0`},
+		{name: "root_neg_float_zero", raw: `-0.0`},
 		{name: "root_float_zero", raw: `0.0`},
 		{name: "root_float_int", raw: `1.0`},
 		{name: "root_sci_small", raw: `1e6`},

@@ -681,6 +681,11 @@ func (s *canonicalByteScanner) emitNumber(pos int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if f == 0 {
+		// Normalize -0, -0.0, 0.0, and 0e0 identically to "0" across Sonic and stdlib backends.
+		s.cw.writeByte('0')
+		return end, s.cw.err
+	}
 	b, err := SonicCfg.Marshal(f)
 	if err != nil {
 		return 0, err
