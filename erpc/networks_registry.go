@@ -85,8 +85,14 @@ func NewNetworksRegistry(
 		preparedNetworks:     sync.Map{},
 		aliasToNetworkId:     map[string]aliasEntry{},
 		aliasMu:              &sync.RWMutex{},
-		initializer:          util.NewInitializer(appCtx, &lg, nil),
-		logger:               logger,
+		initializer: util.NewInitializer(appCtx, &lg, &util.InitializerConfig{
+			TaskTimeout:   120 * time.Second,
+			AutoRetry:     true,
+			RetryFactor:   1.5,
+			RetryMinDelay: 3 * time.Second,
+			RetryMaxDelay: 15 * time.Minute,
+		}),
+		logger: logger,
 	}
 	// Eagerly register aliases from statically defined networks so aliasing works immediately
 	if project != nil && project.Config != nil {
@@ -379,6 +385,14 @@ func (nr *NetworksRegistry) buildNetworkBootstrapTask(networkId string) *util.Bo
 					Msg("network initialization ended with zero upstreams")
 			}
 			if err != nil {
+				// ErrNetworkNotSupported means every configured provider and
+				// upstream task for this network has already reached a terminal
+				// state with zero upstreams. Mark the network task fatal so
+				// unsupported or lazy-requested unknown chain IDs do not stay
+				// in the auto-retry loop forever.
+				if common.HasErrorCode(err, common.ErrCodeNetworkNotSupported) {
+					return common.NewTaskFatal(err)
+				}
 				return err
 			}
 			network, err := nr.prepareNetwork(nwCfg)

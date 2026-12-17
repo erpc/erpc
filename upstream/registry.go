@@ -133,8 +133,14 @@ func NewUpstreamsRegistry(
 		networkShadowUpstreams: make(map[string][]*Upstream),
 		upstreamsMu:            &sync.RWMutex{},
 		networkMu:              &sync.Map{},
-		initializer:            util.NewInitializer(appCtx, &lg, nil),
-		onUpstreamRegistered:   onUpstreamRegistered,
+		initializer: util.NewInitializer(appCtx, &lg, &util.InitializerConfig{
+			TaskTimeout:   120 * time.Second,
+			AutoRetry:     true,
+			RetryFactor:   1.5,
+			RetryMinDelay: 3 * time.Second,
+			RetryMaxDelay: 15 * time.Minute,
+		}),
+		onUpstreamRegistered: onUpstreamRegistered,
 	}
 }
 
