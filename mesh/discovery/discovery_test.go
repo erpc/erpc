@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -300,4 +301,18 @@ func TestKubernetesDiscoverer_SkipsSliceWhenNamedPortMissing(t *testing.T) {
 	peers := kFallback.Peers()
 	require.Len(t, peers, 1)
 	require.Equal(t, "10.2.0.10:4090", peers[0].Addr)
+}
+
+func TestKubernetesDiscoverer_DefaultTLSMinVersion13(t *testing.T) {
+	k, err := NewKubernetesDiscoverer(KubernetesOptions{
+		Namespace: "erpc-ns",
+		Service:   "erpc-headless",
+		Token:     "test-sa-token",
+	})
+	require.NoError(t, err)
+	tr, ok := k.client.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, tr.TLSClientConfig)
+	require.Equal(t, uint16(tls.VersionTLS13), tr.TLSClientConfig.MinVersion)
+	require.Empty(t, tr.TLSClientConfig.CurvePreferences)
 }
