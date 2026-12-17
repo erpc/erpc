@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -16,15 +16,17 @@ import (
 )
 
 const (
-	maxCanonicalJSONDepth = 10000
-	maxPooledFieldCap     = 4096
+	// Match native Sonic's nesting depth limit so deeply nested payloads
+	// reject identically across platforms and never overflow the stack.
+	maxCanonicalJSONDepth = 4096
+	maxPooledFieldCap     = 256
+	maxPooledSpanMetaLen  = 256
 )
 
 var errInvalidCanonicalJSON = errors.New("invalid JSON in canonical hash")
 
 // ignoreNode is a compiled tree of dot-separated ignoreFields paths.
-// Wildcards ("*") are pre-merged into sibling explicit children at build time
-// so object-key matching needs a single map lookup with no shadowing bugs.
+// Built in O(paths) with no wildcard expansion.
 type ignoreNode struct {
 	dropAll  bool
 	children map[string]*ignoreNode
@@ -37,14 +39,10 @@ func compileIgnoreTree(paths []string) *ignoreNode {
 	}
 	root := &ignoreNode{}
 	for _, p := range paths {
-		if p == "" {
-			continue
-		}
 		parts := strings.Split(p, ".")
 		cur := root
 		for i, part := range parts {
 			if cur.dropAll {
-				// A broader prefix path already subsumes this extension.
 				break
 			}
 			isLeaf := i == len(parts)-1
@@ -74,54 +72,11 @@ func compileIgnoreTree(paths []string) *ignoreNode {
 			cur = next
 		}
 	}
-	propagateIgnoreWildcards(root)
 	return root
 }
 
-func propagateIgnoreWildcards(n *ignoreNode) {
-	if n == nil || n.dropAll {
-		return
-	}
-	if n.wildcard != nil {
-		propagateIgnoreWildcards(n.wildcard)
-		for k, child := range n.children {
-			n.children[k] = mergeIgnoreNodes(child, n.wildcard)
-		}
-	}
-	for _, child := range n.children {
-		propagateIgnoreWildcards(child)
-	}
-}
-
-func mergeIgnoreNodes(a, b *ignoreNode) *ignoreNode {
-	if a == nil {
-		return b
-	}
-	if b == nil {
-		return a
-	}
-	if a.dropAll || b.dropAll {
-		return &ignoreNode{dropAll: true}
-	}
-	out := &ignoreNode{
-		wildcard: mergeIgnoreNodes(a.wildcard, b.wildcard),
-	}
-	if len(a.children) > 0 || len(b.children) > 0 {
-		out.children = make(map[string]*ignoreNode, len(a.children)+len(b.children))
-		for k, v := range a.children {
-			out.children[k] = v
-		}
-		for k, v := range b.children {
-			if existing, ok := out.children[k]; ok {
-				out.children[k] = mergeIgnoreNodes(existing, v)
-			} else {
-				out.children[k] = v
-			}
-		}
-	}
-	return out
-}
-
+// childForObjectKey mirrors removeFieldsRecursive's precedence: an explicit
+// key entry takes precedence over a sibling wildcard entry.
 func (n *ignoreNode) childForObjectKey(rawKey []byte, decodedKey string, hasEscape bool) *ignoreNode {
 	if n == nil {
 		return nil
@@ -148,47 +103,46 @@ func (n *ignoreNode) childForArrayElement() *ignoreNode {
 	return n.wildcard
 }
 
-type canonicalField struct {
-	keyStart     int // index of first byte inside quotes
-	keyEnd       int // index of closing quote
+type fieldSpan struct {
+	keyStart     int // first byte inside quotes
+	keyEnd       int // closing quote index
 	keyHasEscape bool
 	decodedKey   string
 	valStart     int
-	valEnd       int
 	nonEmpty     bool
 	childIgnore  *ignoreNode
 }
 
-type canonicalCheckField struct {
-	keyStart     int
-	keyEnd       int
-	keyHasEscape bool
-	decodedKey   string
-	nonEmpty     bool
+type containerSpan struct {
+	end      int
+	nonEmpty bool
 }
 
 type canonicalByteScanner struct {
-	data        []byte
-	cw          canonicalHasher
-	fields      []canonicalField
-	checkFields []canonicalCheckField
+	data     []byte
+	cw       canonicalHasher
+	fields   []fieldSpan
+	spanMeta map[int]containerSpan
 }
 
 var canonicalScannerPool = sync.Pool{
 	New: func() any {
 		return &canonicalByteScanner{
-			fields:      make([]canonicalField, 0, 64),
-			checkFields: make([]canonicalCheckField, 0, 64),
+			fields: make([]fieldSpan, 0, 64),
 		}
 	},
 }
 
-func borrowCanonicalScanner(data []byte) *canonicalByteScanner {
+func borrowCanonicalScanner(data []byte, w io.Writer) *canonicalByteScanner {
 	s := canonicalScannerPool.Get().(*canonicalByteScanner)
 	s.data = data
+	s.cw.w = w
+	s.cw.n = 0
+	s.cw.err = nil
 	s.fields = s.fields[:0]
-	s.checkFields = s.checkFields[:0]
-	s.cw = canonicalHasher{}
+	if len(s.spanMeta) > 0 {
+		clear(s.spanMeta)
+	}
 	return s
 }
 
@@ -197,37 +151,44 @@ func returnCanonicalScanner(s *canonicalByteScanner) {
 		return
 	}
 	s.data = nil
-	s.cw = canonicalHasher{}
-	// Clear pointer/string references in used backing capacity before pooling.
-	clear(s.fields[:cap(s.fields)])
-	clear(s.checkFields[:cap(s.checkFields)])
+	s.cw.w = nil
+	s.cw.n = 0
+	s.cw.err = nil
 	if cap(s.fields) > maxPooledFieldCap {
-		s.fields = make([]canonicalField, 0, 64)
+		s.fields = make([]fieldSpan, 0, 64)
 	} else {
+		clear(s.fields[:cap(s.fields)])
 		s.fields = s.fields[:0]
 	}
-	if cap(s.checkFields) > maxPooledFieldCap {
-		s.checkFields = make([]canonicalCheckField, 0, 64)
-	} else {
-		s.checkFields = s.checkFields[:0]
+	if len(s.spanMeta) > maxPooledSpanMetaLen {
+		s.spanMeta = nil
+	} else if len(s.spanMeta) > 0 {
+		clear(s.spanMeta)
 	}
 	canonicalScannerPool.Put(s)
 }
 
 // canonicalHashJSONBytes computes the canonical SHA-256 hex digest directly
-// from raw JSON bytes without unmarshaling into intermediate Go maps/slices.
-// It matches canonicalizeRootTo (+ removeFieldsByPaths) bit-for-bit.
+// from raw JSON bytes without unmarshaling into intermediate Go maps or slices.
 func canonicalHashJSONBytes(raw []byte, normalizeRootQuantity bool, ignoreFields []string) (string, error) {
-	ign := compileIgnoreTree(ignoreFields)
-	s := borrowCanonicalScanner(raw)
-	defer returnCanonicalScanner(s)
-
 	h := sha256.New()
-	s.cw.w = h
+	if err := canonicalizeJSONBytesTo(h, raw, normalizeRootQuantity, ignoreFields); err != nil {
+		return "", err
+	}
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])), nil
+}
+
+// canonicalizeJSONBytesTo streams canonical JSON bytes for raw into w in strict
+// O(N) time by memoizing nested container spans during scanning.
+func canonicalizeJSONBytesTo(w io.Writer, raw []byte, normalizeRootQuantity bool, ignoreFields []string) error {
+	ign := compileIgnoreTree(ignoreFields)
+	s := borrowCanonicalScanner(raw, w)
+	defer returnCanonicalScanner(s)
 
 	pos := skipWS(raw, 0)
 	if pos >= len(raw) {
-		return "", errInvalidCanonicalJSON
+		return errInvalidCanonicalJSON
 	}
 
 	var err error
@@ -237,18 +198,12 @@ func canonicalHashJSONBytes(raw []byte, normalizeRootQuantity bool, ignoreFields
 		pos, err = s.emitValue(pos, ign, 0)
 	}
 	if err != nil {
-		return "", err
+		return err
 	}
-
-	pos = skipWS(raw, pos)
-	if pos != len(raw) {
-		return "", errInvalidCanonicalJSON
+	if skipWS(raw, pos) != len(raw) {
+		return errInvalidCanonicalJSON
 	}
-	if err := s.cw.flush(); err != nil {
-		return "", err
-	}
-	var sum [sha256.Size]byte
-	return hex.EncodeToString(h.Sum(sum[:0])), nil
+	return s.cw.flush()
 }
 
 func skipWS(data []byte, pos int) int {
@@ -264,9 +219,13 @@ func skipWS(data []byte, pos int) int {
 	return pos
 }
 
-// scanString scans a JSON string starting at data[pos] == '"' and returns:
-//   - end: index immediately after the closing '"'
-//   - hasEscape: true if any backslash or non-ASCII byte appeared inside
+func matchLiteral(data []byte, pos int, lit string) bool {
+	return pos+len(lit) <= len(data) && util.B2Str(data[pos:pos+len(lit)]) == lit
+}
+
+// scanString scans a JSON string starting at data[pos] == '"'.
+// Backslashes, control bytes (< 0x20), and non-ASCII bytes (>= 0x80) set
+// hasEscape=true so SonicCfg.Unmarshal decides tolerance and decoding identically.
 func scanString(data []byte, pos int) (end int, hasEscape bool, err error) {
 	n := len(data)
 	if pos >= n || data[pos] != '"' {
@@ -302,10 +261,7 @@ func scanString(data []byte, pos int) (end int, hasEscape bool, err error) {
 			}
 			continue
 		}
-		if c < 0x20 {
-			return 0, false, errInvalidCanonicalJSON
-		}
-		if c >= 0x80 {
+		if c < 0x20 || c >= 0x80 {
 			hasEscape = true
 		}
 		pos++
@@ -317,12 +273,10 @@ func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// scanNumber validates an RFC 8259 JSON number starting at pos and returns
-// its exclusive end index plus whether it is a simple canonical integer
-// (no '.', 'e'/'E', not '-0', at most 15 digits so float64 is exact).
+// scanNumber validates an RFC 8259 JSON number and reports whether it is a
+// canonical integer (no '.', 'e'/'E', not '-0', at most 15 digits so float64 is exact).
 func scanNumber(data []byte, pos int) (end int, plainInt bool, err error) {
 	n := len(data)
-	start := pos
 	if pos >= n {
 		return 0, false, errInvalidCanonicalJSON
 	}
@@ -370,39 +324,16 @@ func scanNumber(data []byte, pos int) (end int, plainInt bool, err error) {
 			pos++
 		}
 	}
-	if pos == start {
-		return 0, false, errInvalidCanonicalJSON
-	}
-	// "-0" is not a plain integer because float64(-0) formats differently or needs parity check.
 	isPlain := !hasFracOrExp && intDigits <= 15 && !(neg && intDigits == 1 && data[intStart] == '0')
 	return pos, isPlain, nil
 }
 
-func isZeroJSONNumber(raw []byte, plainInt bool) (bool, error) {
-	if plainInt {
-		return len(raw) == 1 && raw[0] == '0', nil
-	}
+func parseJSONFloat(raw []byte) (float64, error) {
 	f, err := strconv.ParseFloat(util.B2Str(raw), 64)
 	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-		return false, errInvalidCanonicalJSON
+		return 0, errInvalidCanonicalJSON
 	}
-	return f == 0, nil
-}
-
-func isEmptyishPlainString(raw []byte) bool {
-	if len(raw) == 0 {
-		return true
-	}
-	// Matches isEmptyishValue: lowercase "0x" prefix with empty or all-'0' body.
-	if len(raw) >= 2 && raw[0] == '0' && raw[1] == 'x' {
-		for i := 2; i < len(raw); i++ {
-			if raw[i] != '0' {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return f, nil
 }
 
 func decodeJSONString(rawQuoted []byte) (string, error) {
@@ -413,116 +344,17 @@ func decodeJSONString(rawQuoted []byte) (string, error) {
 	return s, nil
 }
 
-// skipValue advances past one syntactically valid JSON value without emitting.
-func (s *canonicalByteScanner) skipValue(pos int, depth int) (int, error) {
-	if depth > maxCanonicalJSONDepth {
-		return 0, errInvalidCanonicalJSON
+func (s *canonicalByteScanner) recordSpan(pos int, sp containerSpan) {
+	if s.spanMeta == nil {
+		s.spanMeta = make(map[int]containerSpan, 16)
 	}
-	data := s.data
-	pos = skipWS(data, pos)
-	if pos >= len(data) {
-		return 0, errInvalidCanonicalJSON
-	}
-	switch data[pos] {
-	case '"':
-		end, _, err := scanString(data, pos)
-		return end, err
-	case '{':
-		pos = skipWS(data, pos+1)
-		if pos >= len(data) {
-			return 0, errInvalidCanonicalJSON
-		}
-		if data[pos] == '}' {
-			return pos + 1, nil
-		}
-		for {
-			endKey, _, err := scanString(data, pos)
-			if err != nil {
-				return 0, err
-			}
-			pos = skipWS(data, endKey)
-			if pos >= len(data) || data[pos] != ':' {
-				return 0, errInvalidCanonicalJSON
-			}
-			pos, err = s.skipValue(pos+1, depth+1)
-			if err != nil {
-				return 0, err
-			}
-			pos = skipWS(data, pos)
-			if pos >= len(data) {
-				return 0, errInvalidCanonicalJSON
-			}
-			if data[pos] == ',' {
-				pos = skipWS(data, pos+1)
-				continue
-			}
-			if data[pos] == '}' {
-				return pos + 1, nil
-			}
-			return 0, errInvalidCanonicalJSON
-		}
-	case '[':
-		pos = skipWS(data, pos+1)
-		if pos >= len(data) {
-			return 0, errInvalidCanonicalJSON
-		}
-		if data[pos] == ']' {
-			return pos + 1, nil
-		}
-		for {
-			var err error
-			pos, err = s.skipValue(pos, depth+1)
-			if err != nil {
-				return 0, err
-			}
-			pos = skipWS(data, pos)
-			if pos >= len(data) {
-				return 0, errInvalidCanonicalJSON
-			}
-			if data[pos] == ',' {
-				pos = skipWS(data, pos+1)
-				continue
-			}
-			if data[pos] == ']' {
-				return pos + 1, nil
-			}
-			return 0, errInvalidCanonicalJSON
-		}
-	case 't':
-		if pos+4 <= len(data) && data[pos+1] == 'r' && data[pos+2] == 'u' && data[pos+3] == 'e' {
-			return pos + 4, nil
-		}
-		return 0, errInvalidCanonicalJSON
-	case 'f':
-		if pos+5 <= len(data) && data[pos+1] == 'a' && data[pos+2] == 'l' && data[pos+3] == 's' && data[pos+4] == 'e' {
-			return pos + 5, nil
-		}
-		return 0, errInvalidCanonicalJSON
-	case 'n':
-		if pos+4 <= len(data) && data[pos+1] == 'u' && data[pos+2] == 'l' && data[pos+3] == 'l' {
-			return pos + 4, nil
-		}
-		return 0, errInvalidCanonicalJSON
-	default:
-		end, plainInt, err := scanNumber(data, pos)
-		if err != nil {
-			return 0, err
-		}
-		if !plainInt {
-			if _, err := isZeroJSONNumber(data[pos:end], false); err != nil {
-				return 0, err
-			}
-		}
-		return end, nil
-	}
+	s.spanMeta[pos] = sp
 }
 
-// scanValueForObjectField scans one object-field value to find its end index
-// AND determines whether it survives emptyish-field omission under ign.
-func (s *canonicalByteScanner) scanValueForObjectField(pos int, ign *ignoreNode, depth int) (end int, nonEmpty bool, err error) {
-	if depth > maxCanonicalJSONDepth {
-		return 0, false, errInvalidCanonicalJSON
-	}
+// scanValue advances past one JSON value and reports whether it survives
+// emptyish object-field omission under ign (when checkNonEmpty is true).
+// Container spans are memoized in s.spanMeta so nested values are scanned once (strict O(N)).
+func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, checkNonEmpty bool) (end int, nonEmpty bool, err error) {
 	data := s.data
 	pos = skipWS(data, pos)
 	if pos >= len(data) {
@@ -535,29 +367,45 @@ func (s *canonicalByteScanner) scanValueForObjectField(pos int, ign *ignoreNode,
 			return 0, false, err
 		}
 		if !hasEscape {
-			return end, !isEmptyishPlainString(data[pos+1 : end-1]), nil
+			if !checkNonEmpty {
+				return end, false, nil
+			}
+			return end, !isEmptyishString(util.B2Str(data[pos+1 : end-1])), nil
 		}
 		decoded, err := decodeJSONString(data[pos:end])
 		if err != nil {
 			return 0, false, err
 		}
-		return end, !isEmptyishValue(decoded), nil
+		if !checkNonEmpty {
+			return end, false, nil
+		}
+		return end, !isEmptyishString(decoded), nil
+
 	case 'n':
-		if pos+4 <= len(data) && data[pos+1] == 'u' && data[pos+2] == 'l' && data[pos+3] == 'l' {
+		if matchLiteral(data, pos, "null") {
 			return pos + 4, false, nil
 		}
 		return 0, false, errInvalidCanonicalJSON
+
 	case 't':
-		if pos+4 <= len(data) && data[pos+1] == 'r' && data[pos+2] == 'u' && data[pos+3] == 'e' {
+		if matchLiteral(data, pos, "true") {
 			return pos + 4, true, nil
 		}
 		return 0, false, errInvalidCanonicalJSON
+
 	case 'f':
-		if pos+5 <= len(data) && data[pos+1] == 'a' && data[pos+2] == 'l' && data[pos+3] == 's' && data[pos+4] == 'e' {
+		if matchLiteral(data, pos, "false") {
 			return pos + 5, true, nil
 		}
 		return 0, false, errInvalidCanonicalJSON
+
 	case '[':
+		if depth >= maxCanonicalJSONDepth {
+			return 0, false, errInvalidCanonicalJSON
+		}
+		if sp, ok := s.spanMeta[pos]; ok {
+			return sp.end, sp.nonEmpty, nil
+		}
 		p := skipWS(data, pos+1)
 		if p >= len(data) {
 			return 0, false, errInvalidCanonicalJSON
@@ -565,68 +413,93 @@ func (s *canonicalByteScanner) scanValueForObjectField(pos int, ign *ignoreNode,
 		if data[p] == ']' {
 			return p + 1, false, nil
 		}
-		// Any array with >= 1 element is non-empty (matching hasNonEmptyObjectField).
-		end, err := s.skipValue(pos, depth)
+		for {
+			p, _, err = s.scanValue(p, nil, depth+1, false)
+			if err != nil {
+				return 0, false, err
+			}
+			p = skipWS(data, p)
+			if p >= len(data) {
+				return 0, false, errInvalidCanonicalJSON
+			}
+			if data[p] == ',' {
+				p = skipWS(data, p+1)
+				continue
+			}
+			if data[p] == ']' {
+				endArr := p + 1
+				if checkNonEmpty {
+					s.recordSpan(pos, containerSpan{end: endArr, nonEmpty: true})
+				}
+				return endArr, true, nil
+			}
+			return 0, false, errInvalidCanonicalJSON
+		}
+
+	case '{':
+		if depth >= maxCanonicalJSONDepth {
+			return 0, false, errInvalidCanonicalJSON
+		}
+		if checkNonEmpty {
+			if sp, ok := s.spanMeta[pos]; ok {
+				return sp.end, sp.nonEmpty, nil
+			}
+		}
+		base := len(s.fields)
+		endObj, anyNonEmpty, anyEmptyAfterNonEmpty, err := s.scanObjectEntries(pos, ign, depth+1, checkNonEmpty)
 		if err != nil {
+			s.fields = s.fields[:base]
 			return 0, false, err
 		}
-		return end, true, nil
-	case '{':
-		return s.scanObjectNonEmpty(pos, ign, depth+1)
+		if !checkNonEmpty {
+			s.fields = s.fields[:base]
+			return endObj, false, nil
+		}
+		survives := anyNonEmpty
+		if anyNonEmpty && anyEmptyAfterNonEmpty {
+			survives = s.objectHasSurvivingNonEmpty(s.fields[base:])
+		}
+		s.fields = s.fields[:base]
+		s.recordSpan(pos, containerSpan{end: endObj, nonEmpty: survives})
+		return endObj, survives, nil
+
 	default:
 		end, plainInt, err := scanNumber(data, pos)
 		if err != nil {
 			return 0, false, err
 		}
-		isZero, err := isZeroJSONNumber(data[pos:end], plainInt)
+		if plainInt {
+			return end, !(end-pos == 1 && data[pos] == '0'), nil
+		}
+		f, err := parseJSONFloat(data[pos:end])
 		if err != nil {
 			return 0, false, err
 		}
-		return end, !isZero, nil
+		return end, f != 0, nil
 	}
 }
 
-func (s *canonicalByteScanner) checkFieldKeyEqual(a, b canonicalCheckField) bool {
-	if !a.keyHasEscape && !b.keyHasEscape {
-		return bytes.Equal(s.data[a.keyStart:a.keyEnd], s.data[b.keyStart:b.keyEnd])
-	}
-	ka := a.decodedKey
-	if !a.keyHasEscape {
-		ka = util.B2Str(s.data[a.keyStart:a.keyEnd])
-	}
-	kb := b.decodedKey
-	if !b.keyHasEscape {
-		kb = util.B2Str(s.data[b.keyStart:b.keyEnd])
-	}
-	return ka == kb
-}
-
-// scanObjectNonEmpty scans a nested JSON object, reporting its end index and
-// whether at least one surviving (non-ignored, last-duplicate-wins) field is non-empty.
-func (s *canonicalByteScanner) scanObjectNonEmpty(pos int, ign *ignoreNode, depth int) (int, bool, error) {
-	if depth > maxCanonicalJSONDepth {
-		return 0, false, errInvalidCanonicalJSON
-	}
+// scanObjectEntries parses every key:value entry of the object at data[pos] == '{'.
+// When recordFields is true, surviving (non-ignored) entries are appended to s.fields.
+func (s *canonicalByteScanner) scanObjectEntries(
+	pos int,
+	ign *ignoreNode,
+	depth int,
+	recordFields bool,
+) (endObj int, anyNonEmpty bool, anyEmptyAfterNonEmpty bool, err error) {
 	data := s.data
 	pos = skipWS(data, pos+1)
 	if pos >= len(data) {
-		return 0, false, errInvalidCanonicalJSON
+		return 0, false, false, errInvalidCanonicalJSON
 	}
 	if data[pos] == '}' {
-		return pos + 1, false, nil
+		return pos + 1, false, false, nil
 	}
-
-	base := len(s.checkFields)
-	defer func() { s.checkFields = s.checkFields[:base] }()
-
-	anyNonEmpty := false
-	anyEmptyAfterNonEmpty := false
-
 	for {
 		keyQuoteStart := pos
 		keyQuoteEnd, keyHasEscape, err := scanString(data, pos)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		keyStart := keyQuoteStart + 1
 		keyEnd := keyQuoteEnd - 1
@@ -634,27 +507,30 @@ func (s *canonicalByteScanner) scanObjectNonEmpty(pos int, ign *ignoreNode, dept
 		if keyHasEscape {
 			decodedKey, err = decodeJSONString(data[keyQuoteStart:keyQuoteEnd])
 			if err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 		}
 
 		pos = skipWS(data, keyQuoteEnd)
 		if pos >= len(data) || data[pos] != ':' {
-			return 0, false, errInvalidCanonicalJSON
+			return 0, false, false, errInvalidCanonicalJSON
 		}
 		valPos := skipWS(data, pos+1)
 
-		childIgn := ign.childForObjectKey(data[keyStart:keyEnd], decodedKey, keyHasEscape)
-		if childIgn != nil && childIgn.dropAll {
-			endVal, err := s.skipValue(valPos, depth)
+		var childIgn *ignoreNode
+		if recordFields {
+			childIgn = ign.childForObjectKey(data[keyStart:keyEnd], decodedKey, keyHasEscape)
+		}
+		if !recordFields || (childIgn != nil && childIgn.dropAll) {
+			endVal, _, err := s.scanValue(valPos, nil, depth, false)
 			if err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 			pos = endVal
 		} else {
-			endVal, nonEmpty, err := s.scanValueForObjectField(valPos, childIgn, depth)
+			endVal, nonEmpty, err := s.scanValue(valPos, childIgn, depth, true)
 			if err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 			pos = endVal
 			if nonEmpty {
@@ -662,75 +538,78 @@ func (s *canonicalByteScanner) scanObjectNonEmpty(pos int, ign *ignoreNode, dept
 			} else if anyNonEmpty {
 				anyEmptyAfterNonEmpty = true
 			}
-			s.checkFields = append(s.checkFields, canonicalCheckField{
+			s.fields = append(s.fields, fieldSpan{
 				keyStart:     keyStart,
 				keyEnd:       keyEnd,
 				keyHasEscape: keyHasEscape,
 				decodedKey:   decodedKey,
+				valStart:     valPos,
 				nonEmpty:     nonEmpty,
+				childIgnore:  childIgn,
 			})
 		}
 
 		pos = skipWS(data, pos)
 		if pos >= len(data) {
-			return 0, false, errInvalidCanonicalJSON
+			return 0, false, false, errInvalidCanonicalJSON
 		}
 		if data[pos] == ',' {
 			pos = skipWS(data, pos+1)
 			continue
 		}
 		if data[pos] == '}' {
-			endObj := pos + 1
-			if !anyNonEmpty {
-				return endObj, false, nil
-			}
-			if !anyEmptyAfterNonEmpty {
-				return endObj, true, nil
-			}
-			// Rare case: an emptyish field appeared after a non-empty field.
-			// Check whether at least one non-empty field is NOT overwritten by a later duplicate key.
-			cf := s.checkFields[base:]
-			if len(cf) > 32 {
-				lastNonEmpty := make(map[string]bool, len(cf))
-				for i := range cf {
-					if cf[i].keyHasEscape {
-						lastNonEmpty[cf[i].decodedKey] = cf[i].nonEmpty
-					} else {
-						lastNonEmpty[util.B2Str(s.data[cf[i].keyStart:cf[i].keyEnd])] = cf[i].nonEmpty
-					}
-				}
-				for _, v := range lastNonEmpty {
-					if v {
-						return endObj, true, nil
-					}
-				}
-				return endObj, false, nil
-			}
-			for i := 0; i < len(cf); i++ {
-				if !cf[i].nonEmpty {
-					continue
-				}
-				overwritten := false
-				for j := i + 1; j < len(cf); j++ {
-					if s.checkFieldKeyEqual(cf[i], cf[j]) {
-						overwritten = true
-						break
-					}
-				}
-				if !overwritten {
-					return endObj, true, nil
-				}
-			}
-			return endObj, false, nil
+			return pos + 1, anyNonEmpty, anyEmptyAfterNonEmpty, nil
 		}
-		return 0, false, errInvalidCanonicalJSON
+		return 0, false, false, errInvalidCanonicalJSON
 	}
 }
 
-func (s *canonicalByteScanner) emitValue(pos int, ign *ignoreNode, depth int) (int, error) {
-	if depth > maxCanonicalJSONDepth {
-		return 0, errInvalidCanonicalJSON
+func (s *canonicalByteScanner) fieldKeyStr(f fieldSpan) string {
+	if f.keyHasEscape {
+		return f.decodedKey
 	}
+	return util.B2Str(s.data[f.keyStart:f.keyEnd])
+}
+
+func (s *canonicalByteScanner) compareFieldKeys(a, b fieldSpan) int {
+	if !a.keyHasEscape && !b.keyHasEscape {
+		return bytes.Compare(s.data[a.keyStart:a.keyEnd], s.data[b.keyStart:b.keyEnd])
+	}
+	return strings.Compare(s.fieldKeyStr(a), s.fieldKeyStr(b))
+}
+
+func (s *canonicalByteScanner) objectHasSurvivingNonEmpty(fields []fieldSpan) bool {
+	if len(fields) > 32 {
+		lastNonEmpty := make(map[string]bool, len(fields))
+		for i := range fields {
+			lastNonEmpty[s.fieldKeyStr(fields[i])] = fields[i].nonEmpty
+		}
+		for _, v := range lastNonEmpty {
+			if v {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(fields); i++ {
+		if !fields[i].nonEmpty {
+			continue
+		}
+		overwritten := false
+		for j := i + 1; j < len(fields); j++ {
+			if s.compareFieldKeys(fields[i], fields[j]) == 0 {
+				overwritten = true
+				break
+			}
+		}
+		if !overwritten {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *canonicalByteScanner) emitValue(pos int, ign *ignoreNode, depth int) (int, error) {
 	data := s.data
 	pos = skipWS(data, pos)
 	if pos >= len(data) {
@@ -738,25 +617,25 @@ func (s *canonicalByteScanner) emitValue(pos int, ign *ignoreNode, depth int) (i
 	}
 	switch data[pos] {
 	case '{':
-		return s.emitObject(pos, ign, depth+1)
+		return s.emitObject(pos, ign, depth)
 	case '[':
-		return s.emitArray(pos, ign, depth+1)
+		return s.emitArray(pos, ign, depth)
 	case '"':
 		return s.emitString(pos, false)
 	case 't':
-		if pos+4 <= len(data) && data[pos+1] == 'r' && data[pos+2] == 'u' && data[pos+3] == 'e' {
+		if matchLiteral(data, pos, "true") {
 			s.cw.writeString("true")
 			return pos + 4, s.cw.err
 		}
 		return 0, errInvalidCanonicalJSON
 	case 'f':
-		if pos+5 <= len(data) && data[pos+1] == 'a' && data[pos+2] == 'l' && data[pos+3] == 's' && data[pos+4] == 'e' {
+		if matchLiteral(data, pos, "false") {
 			s.cw.writeString("false")
 			return pos + 5, s.cw.err
 		}
 		return 0, errInvalidCanonicalJSON
 	case 'n':
-		if pos+4 <= len(data) && data[pos+1] == 'u' && data[pos+2] == 'l' && data[pos+3] == 'l' {
+		if matchLiteral(data, pos, "null") {
 			s.cw.writeString("null")
 			return pos + 4, s.cw.err
 		}
@@ -772,63 +651,19 @@ func (s *canonicalByteScanner) emitString(pos int, preserveHexWidth bool) (int, 
 	if err != nil {
 		return 0, err
 	}
+	var str string
 	if !hasEscape {
-		raw := data[pos+1 : end-1]
-		if preserveHexWidth {
-			if len(raw) >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
-				allHex := true
-				for i := 2; i < len(raw); i++ {
-					if !isHexDigit(raw[i]) {
-						allHex = false
-						break
-					}
-				}
-				if allHex {
-					s.cw.writeByte('"')
-					s.cw.writeString("0x")
-					for i := 2; i < len(raw); i++ {
-						c := raw[i]
-						if c >= 'A' && c <= 'F' {
-							c += 'a' - 'A'
-						}
-						s.cw.writeByte(c)
-					}
-					s.cw.writeByte('"')
-					return end, s.cw.err
-				}
-			}
-			s.cw.writeBytes(data[pos:end])
-			return end, s.cw.err
+		str = util.B2Str(data[pos+1 : end-1])
+	} else {
+		str, err = decodeJSONString(data[pos:end])
+		if err != nil {
+			return 0, err
 		}
-		if len(raw) >= 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
-			s.cw.writeByte('"')
-			s.cw.writeString("0x")
-			if len(raw) > 2 {
-				i := 2
-				for i < len(raw) && raw[i] == '0' {
-					i++
-				}
-				if i == len(raw) {
-					s.cw.writeByte('0')
-				} else {
-					s.cw.writeBytes(raw[i:])
-				}
-			}
-			s.cw.writeByte('"')
-			return end, s.cw.err
-		}
-		s.cw.writeBytes(data[pos:end])
-		return end, s.cw.err
-	}
-
-	decoded, err := decodeJSONString(data[pos:end])
-	if err != nil {
-		return 0, err
 	}
 	if preserveHexWidth {
-		return end, writePreservedHexWidthStringTo(&s.cw, decoded)
+		return end, writePreservedHexWidthStringTo(&s.cw, str)
 	}
-	return end, writeCanonicalStringTo(&s.cw, decoded)
+	return end, writeCanonicalStringTo(&s.cw, str)
 }
 
 func (s *canonicalByteScanner) emitNumber(pos int) (int, error) {
@@ -842,9 +677,9 @@ func (s *canonicalByteScanner) emitNumber(pos int) (int, error) {
 		s.cw.writeBytes(raw)
 		return end, s.cw.err
 	}
-	f, err := strconv.ParseFloat(util.B2Str(raw), 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-		return 0, errInvalidCanonicalJSON
+	f, err := parseJSONFloat(raw)
+	if err != nil {
+		return 0, err
 	}
 	b, err := SonicCfg.Marshal(f)
 	if err != nil {
@@ -855,6 +690,9 @@ func (s *canonicalByteScanner) emitNumber(pos int) (int, error) {
 }
 
 func (s *canonicalByteScanner) emitArray(pos int, ign *ignoreNode, depth int) (int, error) {
+	if depth >= maxCanonicalJSONDepth {
+		return 0, errInvalidCanonicalJSON
+	}
 	data := s.data
 	pos = skipWS(data, pos+1)
 	if pos >= len(data) {
@@ -873,9 +711,14 @@ func (s *canonicalByteScanner) emitArray(pos int, ign *ignoreNode, depth int) (i
 		}
 		first = false
 		var err error
-		pos, err = s.emitValue(pos, elemIgn, depth)
+		pos, err = s.emitValue(pos, elemIgn, depth+1)
 		if err != nil {
 			return 0, err
+		}
+		// Bound spanMeta memory across large top-level arrays (e.g. block transactions)
+		// because byte offsets strictly advance and earlier elements are never revisited.
+		if depth <= 1 && len(s.spanMeta) > 64 {
+			clear(s.spanMeta)
 		}
 		pos = skipWS(data, pos)
 		if pos >= len(data) {
@@ -893,127 +736,29 @@ func (s *canonicalByteScanner) emitArray(pos int, ign *ignoreNode, depth int) (i
 	}
 }
 
-func (s *canonicalByteScanner) compareFieldKeys(a, b canonicalField) int {
-	if !a.keyHasEscape && !b.keyHasEscape {
-		return bytes.Compare(s.data[a.keyStart:a.keyEnd], s.data[b.keyStart:b.keyEnd])
-	}
-	ka := a.decodedKey
-	if !a.keyHasEscape {
-		ka = util.B2Str(s.data[a.keyStart:a.keyEnd])
-	}
-	kb := b.decodedKey
-	if !b.keyHasEscape {
-		kb = util.B2Str(s.data[b.keyStart:b.keyEnd])
-	}
-	return strings.Compare(ka, kb)
-}
-
-func (s *canonicalByteScanner) sortFieldsStable(fields []canonicalField) {
-	if len(fields) <= 24 {
-		// In-place stable insertion sort: zero allocations, fastest for typical JSON objects.
-		for i := 1; i < len(fields); i++ {
-			cur := fields[i]
-			j := i - 1
-			for j >= 0 && s.compareFieldKeys(fields[j], cur) > 0 {
-				fields[j+1] = fields[j]
-				j--
-			}
-			fields[j+1] = cur
-		}
-		return
-	}
-	slices.SortStableFunc(fields, s.compareFieldKeys)
-}
-
 func (s *canonicalByteScanner) emitObject(pos int, ign *ignoreNode, depth int) (int, error) {
-	data := s.data
-	pos = skipWS(data, pos+1)
-	if pos >= len(data) {
+	if depth >= maxCanonicalJSONDepth {
 		return 0, errInvalidCanonicalJSON
 	}
-	if data[pos] == '}' {
-		s.cw.writeString("{}")
-		return pos + 1, s.cw.err
-	}
-
 	base := len(s.fields)
-	defer func() { s.fields = s.fields[:base] }()
-
-	var endObj int
-	for {
-		keyQuoteStart := pos
-		keyQuoteEnd, keyHasEscape, err := scanString(data, pos)
-		if err != nil {
-			return 0, err
-		}
-		keyStart := keyQuoteStart + 1
-		keyEnd := keyQuoteEnd - 1
-		var decodedKey string
-		if keyHasEscape {
-			decodedKey, err = decodeJSONString(data[keyQuoteStart:keyQuoteEnd])
-			if err != nil {
-				return 0, err
-			}
-		}
-
-		pos = skipWS(data, keyQuoteEnd)
-		if pos >= len(data) || data[pos] != ':' {
-			return 0, errInvalidCanonicalJSON
-		}
-		valPos := skipWS(data, pos+1)
-
-		childIgn := ign.childForObjectKey(data[keyStart:keyEnd], decodedKey, keyHasEscape)
-		if childIgn != nil && childIgn.dropAll {
-			endVal, err := s.skipValue(valPos, depth)
-			if err != nil {
-				return 0, err
-			}
-			pos = endVal
-		} else {
-			endVal, nonEmpty, err := s.scanValueForObjectField(valPos, childIgn, depth)
-			if err != nil {
-				return 0, err
-			}
-			pos = endVal
-			s.fields = append(s.fields, canonicalField{
-				keyStart:     keyStart,
-				keyEnd:       keyEnd,
-				keyHasEscape: keyHasEscape,
-				decodedKey:   decodedKey,
-				valStart:     valPos,
-				valEnd:       endVal,
-				nonEmpty:     nonEmpty,
-				childIgnore:  childIgn,
-			})
-		}
-
-		pos = skipWS(data, pos)
-		if pos >= len(data) {
-			return 0, errInvalidCanonicalJSON
-		}
-		if data[pos] == ',' {
-			pos = skipWS(data, pos+1)
-			continue
-		}
-		if data[pos] == '}' {
-			endObj = pos + 1
-			break
-		}
-		return 0, errInvalidCanonicalJSON
+	endObj, _, _, err := s.scanObjectEntries(pos, ign, depth+1, true)
+	if err != nil {
+		s.fields = s.fields[:base]
+		return 0, err
 	}
 
 	count := len(s.fields) - base
 	if count == 0 {
+		s.fields = s.fields[:base]
 		s.cw.writeString("{}")
 		return endObj, s.cw.err
 	}
 
-	s.sortFieldsStable(s.fields[base : base+count])
+	slices.SortStableFunc(s.fields[base:base+count], s.compareFieldKeys)
 
 	s.cw.writeByte('{')
 	first := true
 	for i := 0; i < count; i++ {
-		// Re-index via s.fields[base+i] because emitting nested objects appends to s.fields.
 		f := s.fields[base+i]
 		// Last-duplicate-wins (matches Go json.Unmarshal into map[string]interface{}).
 		if i+1 < count && s.compareFieldKeys(f, s.fields[base+i+1]) == 0 {
@@ -1028,19 +773,19 @@ func (s *canonicalByteScanner) emitObject(pos int, ign *ignoreNode, depth int) (
 		first = false
 		if !f.keyHasEscape {
 			s.cw.writeByte('"')
-			s.cw.writeBytes(data[f.keyStart:f.keyEnd])
+			s.cw.writeBytes(s.data[f.keyStart:f.keyEnd])
 			s.cw.writeByte('"')
 		} else if err := writeJSONStringTo(&s.cw, f.decodedKey); err != nil {
+			s.fields = s.fields[:base]
 			return 0, err
 		}
 		s.cw.writeByte(':')
-		if _, err := s.emitValue(f.valStart, f.childIgnore, depth); err != nil {
+		if _, err := s.emitValue(f.valStart, f.childIgnore, depth+1); err != nil {
+			s.fields = s.fields[:base]
 			return 0, err
 		}
 	}
+	s.fields = s.fields[:base]
 	s.cw.writeByte('}')
-	if s.cw.err != nil {
-		return 0, fmt.Errorf("canonical hash write failed: %w", s.cw.err)
-	}
-	return endObj, nil
+	return endObj, s.cw.err
 }

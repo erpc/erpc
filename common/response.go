@@ -446,12 +446,6 @@ func (r *NormalizedResponse) WithFinality(f DataFinalityState) *NormalizedRespon
 	return r
 }
 
-// HasParsedJsonRpcResponse reports whether JsonRpcResponse has already been
-// parsed without triggering a blocking body read.
-func (r *NormalizedResponse) HasParsedJsonRpcResponse() bool {
-	return r != nil && r.jsonRpcResponse.Load() != nil
-}
-
 func (r *NormalizedResponse) JsonRpcResponse(ctx ...context.Context) (*JsonRpcResponse, error) {
 	if len(ctx) > 0 {
 		_, span := StartDetailSpan(ctx[0], "Response.ResolveJsonRpc")

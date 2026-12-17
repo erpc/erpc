@@ -1,6 +1,7 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -167,8 +168,41 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 	}
 
 	// Classify and hash all responses first so deduplication can rank them.
+	// When multiple participants return byte-for-byte identical large payloads
+	// (>= 4 KiB) for the same method, reuse the already-validated canonical
+	// hash from the first matching response in this round instead of re-scanning
+	// the same bytes. Classification (resultResponseType, tx broadcast checks,
+	// size) still runs fresh on every response.
+	const rawReuseThreshold = 4096
+	type hashedRaw struct {
+		method string
+		raw    []byte
+		hash   string
+	}
+	var seenRaw []hashedRaw
 	for _, r := range responses {
-		classifyAndHashResponseWithMethod(r, ctx, config, analysis.method)
+		method := resolveResponseMethod(r, ctx, analysis.method)
+		reusedHash := ""
+		if r != nil && r.Err == nil && r.Result != nil && len(seenRaw) > 0 {
+			if jr := resultToJsonRpcResponse(r.Result, ctx); jr != nil {
+				if raw := jr.GetResultBytes(); len(raw) >= rawReuseThreshold {
+					for i := range seenRaw {
+						if seenRaw[i].method == method && len(seenRaw[i].raw) == len(raw) && bytes.Equal(seenRaw[i].raw, raw) {
+							reusedHash = seenRaw[i].hash
+							break
+						}
+					}
+				}
+			}
+		}
+		classifyResponseWithMethod(r, ctx, config, method, reusedHash)
+		if reusedHash == "" && r != nil && r.Err == nil && r.Result != nil && r.CachedHash != "" && r.CachedResponseType != ResponseTypeInfrastructureError {
+			if jr := resultToJsonRpcResponse(r.Result, ctx); jr != nil {
+				if raw := jr.GetResultBytes(); len(raw) >= rawReuseThreshold {
+					seenRaw = append(seenRaw, hashedRaw{method: method, raw: raw, hash: r.CachedHash})
+				}
+			}
+		}
 	}
 
 	// Deduplicate by upstream ID: hedge/retry can reselect an upstream that
@@ -601,18 +635,33 @@ func resultToJsonRpcResponse(result *common.NormalizedResponse, ctx context.Cont
 	return jr
 }
 
-// classifyAndHashResponse computes and caches the response type, hash, and size for a result.
-func classifyAndHashResponse(r *execResult, ctx context.Context, config *config) {
-	classifyAndHashResponseWithMethod(r, ctx, config, "")
+func resolveResponseMethod(r *execResult, ctx context.Context, fallback string) string {
+	if r != nil && r.Result != nil {
+		if req := r.Result.Request(); req != nil {
+			if method, err := req.Method(); err == nil && method != "" {
+				return method
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	if ctx != nil {
+		if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
+			if method, err := originalReq.Method(); err == nil {
+				return method
+			}
+		}
+	}
+	return ""
 }
 
-func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, config *config, method string) {
-	if r == nil {
-		return
-	}
-	if r.classifiedConfig == config && r.CachedHash != "" {
-		return
-	}
+// classifyAndHashResponse computes and caches the response type, hash, and size for a result.
+func classifyAndHashResponse(r *execResult, ctx context.Context, config *config) {
+	classifyResponseWithMethod(r, ctx, config, resolveResponseMethod(r, ctx, ""), "")
+}
+
+func classifyResponseWithMethod(r *execResult, ctx context.Context, config *config, method string, precomputedHash string) {
 	if r.Err != nil {
 		// ErrUpstreamsExhausted means no upstream was reachable — always infrastructure.
 		// Its Cause wraps the shared ErrorsByUpstream map which may contain errors from
@@ -623,7 +672,6 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 			r.CachedResponseType = ResponseTypeInfrastructureError
 			r.CachedHash = "error:exhausted"
 			r.CachedResponseSize = 0
-			r.classifiedConfig = config
 			return
 		}
 
@@ -637,7 +685,6 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 			}
 		}
 		r.CachedResponseSize = 0
-		r.classifiedConfig = config
 		return
 	}
 
@@ -646,17 +693,9 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 	if jr == nil {
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
-		r.classifiedConfig = config
 		return
 	}
 
-	if method == "" {
-		if req := r.Result.Request(); req != nil {
-			method, _ = req.Method()
-		} else if originalReq, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && originalReq != nil {
-			method, _ = originalReq.Method()
-		}
-	}
 	// Exclude malformed transaction broadcast acknowledgments BEFORE canonical
 	// hashing so an oversized hash with a leading zero (e.g. 65 hex digits)
 	// cannot collide with the valid 64-digit hash under quantity normalization,
@@ -665,7 +704,6 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:malformed_broadcast_ack"
 		r.CachedResponseSize = 0
-		r.classifiedConfig = config
 		return
 	}
 
@@ -675,12 +713,16 @@ func classifyAndHashResponseWithMethod(r *execResult, ctx context.Context, confi
 		r.CachedResponseSize = size
 	}
 
+	if precomputedHash != "" {
+		r.CachedHash = precomputedHash
+		return
+	}
+
 	r.CachedHash, _ = resultOrErrorToHash(r, ctx, config)
 	if r.CachedHash == "" {
 		r.CachedResponseType = ResponseTypeInfrastructureError
 		r.CachedHash = "error:generic"
 	}
-	r.classifiedConfig = config
 }
 
 // errorResponseType classifies an error answer that is not

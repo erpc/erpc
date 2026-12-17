@@ -4,13 +4,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// domOracleHash is a test-only reference implementation mirroring the legacy
+// Unmarshal + removeFieldsByPaths + DOM canonicalizeRootTo pipeline. It exists
+// solely to verify bit-for-bit hash parity against canonicalHashJSONBytes.
 func domOracleHash(t *testing.T, raw []byte, normalizeQty bool, ignoreFields []string) (string, error) {
 	t.Helper()
 	var obj interface{}
@@ -18,13 +25,190 @@ func domOracleHash(t *testing.T, raw []byte, normalizeQty bool, ignoreFields []s
 		return "", err
 	}
 	if len(ignoreFields) > 0 {
-		obj = removeFieldsByPaths(obj, ignoreFields)
+		obj = oracleRemoveFieldsByPaths(obj, ignoreFields)
 	}
 	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
+	if err := oracleCanonicalizeRootTo(h, obj, normalizeQty); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func oracleCanonicalizeRootTo(w io.Writer, v interface{}, normalizeRootQuantity bool) error {
+	cw := canonicalHasher{w: w}
+	if !normalizeRootQuantity {
+		if s, ok := v.(string); ok {
+			if err := writePreservedHexWidthStringTo(&cw, s); err != nil {
+				return err
+			}
+			return cw.flush()
+		}
+	}
+	if err := oracleCanonicalizeValueTo(&cw, v); err != nil {
+		return err
+	}
+	return cw.flush()
+}
+
+func oracleCanonicalizeValueTo(cw *canonicalHasher, v interface{}) error {
+	switch val := v.(type) {
+	case nil:
+		cw.writeString("null")
+		return cw.err
+	case map[string]interface{}:
+		wrote, err := oracleCanonicalizeObjectTo(cw, val)
+		if err != nil {
+			return err
+		}
+		if !wrote {
+			cw.writeString("{}")
+		}
+		return cw.err
+	case []interface{}:
+		cw.writeByte('[')
+		for i, item := range val {
+			if i > 0 {
+				cw.writeByte(',')
+			}
+			if err := oracleCanonicalizeValueTo(cw, item); err != nil {
+				return err
+			}
+		}
+		cw.writeByte(']')
+		return cw.err
+	case string:
+		return writeCanonicalStringTo(cw, val)
+	case bool:
+		if val {
+			cw.writeString("true")
+		} else {
+			cw.writeString("false")
+		}
+		return cw.err
+	default:
+		b, err := SonicCfg.Marshal(val)
+		if err != nil {
+			return err
+		}
+		cw.writeBytes(b)
+		return cw.err
+	}
+}
+
+func oracleHasNonEmptyObjectField(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	switch val := v.(type) {
+	case string:
+		return !isEmptyishString(val)
+	case []interface{}:
+		return len(val) > 0
+	case map[string]interface{}:
+		for _, child := range val {
+			if oracleHasNonEmptyObjectField(child) {
+				return true
+			}
+		}
+		return false
+	case float64:
+		return val != 0
+	case bool:
+		return true
+	default:
+		return true
+	}
+}
+
+func oracleCanonicalizeObjectTo(cw *canonicalHasher, val map[string]interface{}) (bool, error) {
+	if len(val) == 0 {
+		return false, nil
+	}
+	keys := make([]string, 0, len(val))
+	for k, vv := range val {
+		if oracleHasNonEmptyObjectField(vv) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	sort.Strings(keys)
+	cw.writeByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			cw.writeByte(',')
+		}
+		if err := writeJSONStringTo(cw, k); err != nil {
+			return false, err
+		}
+		cw.writeByte(':')
+		if err := oracleCanonicalizeValueTo(cw, val[k]); err != nil {
+			return false, err
+		}
+	}
+	cw.writeByte('}')
+	return true, cw.err
+}
+
+func oracleRemoveFieldsByPaths(obj interface{}, paths []string) interface{} {
+	if obj == nil || len(paths) == 0 {
+		return obj
+	}
+	pathTree := make(map[string]interface{})
+	for _, path := range paths {
+		parts := strings.Split(path, ".")
+		current := pathTree
+		for i, part := range parts {
+			if i == len(parts)-1 {
+				current[part] = true
+			} else {
+				if _, exists := current[part]; !exists {
+					current[part] = make(map[string]interface{})
+				}
+				if next, ok := current[part].(map[string]interface{}); ok {
+					current = next
+				}
+			}
+		}
+	}
+	return oracleRemoveFieldsRecursive(obj, pathTree)
+}
+
+func oracleRemoveFieldsRecursive(obj interface{}, pathTree map[string]interface{}) interface{} {
+	switch v := obj.(type) {
+	case map[string]interface{}:
+		result := make(map[string]interface{})
+		for key, value := range v {
+			if pathNode, exists := pathTree[key]; exists {
+				if pathNode == true {
+					continue
+				} else if nestedTree, ok := pathNode.(map[string]interface{}); ok {
+					result[key] = oracleRemoveFieldsRecursive(value, nestedTree)
+				}
+			} else if wildcardTree, exists := pathTree["*"]; exists {
+				if nestedTree, ok := wildcardTree.(map[string]interface{}); ok {
+					result[key] = oracleRemoveFieldsRecursive(value, nestedTree)
+				}
+			} else {
+				result[key] = value
+			}
+		}
+		return result
+	case []interface{}:
+		if wildcardTree, exists := pathTree["*"]; exists {
+			if nestedTree, ok := wildcardTree.(map[string]interface{}); ok {
+				result := make([]interface{}, len(v))
+				for i, item := range v {
+					result[i] = oracleRemoveFieldsRecursive(item, nestedTree)
+				}
+				return result
+			}
+		}
+		return v
+	default:
+		return obj
+	}
 }
 
 func makeBenchSvmBlockBytes(targetBytes int) []byte {
@@ -93,10 +277,28 @@ func makeBenchSvmBlockBytes(targetBytes int) []byte {
 	return raw
 }
 
+func makePrestateTracerObjectBytes(numKeys int) []byte {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := 0; i < numKeys; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if i%3 == 0 {
+			fmt.Fprintf(&b, `"0x%040x":{"balance":"0x0000","nonce":0,"storage":{"0x01":"0x00000000"}}`, i)
+		} else {
+			fmt.Fprintf(&b, `"0x%040x":{"balance":"0x00%x","nonce":%d,"storage":{"0x01":"0x000%x"}}`, i, i+1, i, i+7)
+		}
+	}
+	b.WriteByte('}')
+	return []byte(b.String())
+}
+
 func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 	t.Parallel()
 
 	svmSmall := string(makeBenchSvmBlockBytes(8 * 1024))
+	prestateObj := string(makePrestateTracerObjectBytes(1000))
 	cases := []struct {
 		name   string
 		raw    string
@@ -106,6 +308,8 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 		{name: "evm_logs", raw: ethGetLogsResponse},
 		{name: "evm_logs_ignored", raw: ethGetLogsResponse, ignore: []string{"*.blockNumber", "*.transactionIndex"}},
 		{name: "evm_trace", raw: debugTraceBlockByNumberResponse},
+		{name: "prestate_1000_keys", raw: prestateObj},
+		{name: "prestate_1000_keys_ignored", raw: prestateObj, ignore: []string{"*.nonce"}},
 		{name: "svm_block", raw: svmSmall},
 		{name: "svm_block_ignored_top", raw: svmSmall, ignore: []string{"blockTime", "rewards"}},
 		{name: "svm_block_ignored_nested_wildcard", raw: svmSmall, ignore: []string{"transactions.*.meta.logMessages", "transactions.*.meta.loadedAddresses"}},
@@ -139,6 +343,9 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 		{name: "duplicate_keys_last_wins_null", raw: `{"a":"0x1","b":2,"a":null}`},
 		{name: "duplicate_keys_nested_all_cleared", raw: `{"outer":{"a":"0x1","a":null},"keep":1}`},
 		{name: "duplicate_keys_nested_repopulated", raw: `{"outer":{"a":null,"a":"0x1"},"keep":1}`},
+		{name: "empty_key_ignored", raw: `{"":"drop","keep":"0x1"}`, ignore: []string{""}},
+		{name: "explicit_key_precedence_over_wildcard", raw: `{"meta":{"logs":{"meta":"0x1","keep":"0x2"},"receipt":"0xaaa"},"other":{"receipt":"0xbbb","keep":"0x3"}}`, ignore: []string{"meta.logs.meta", "*.receipt"}},
+		{name: "wildcard_leaf_object", raw: `{"a":"0x1","b":"0x2"}`, ignore: []string{"*"}},
 		{name: "ignore_empties_parent_object", raw: `{"a":{"x":"0x1"}}`, ignore: []string{"a.x"}},
 		{name: "ignore_inside_array_element", raw: `{"arr":[{"x":"0x1"},{"x":"0x2","y":"0x3"}]}`, ignore: []string{"arr.*.x"}},
 		{name: "whitespace_heavy", raw: " \n\t { \r\n \"z\" : [ 1 , \"0x0002\" , { \"q\" : null } ] , \"a\" : false } \t\n "},
@@ -155,6 +362,40 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 				got, gotErr := canonicalHashJSONBytes([]byte(tc.raw), qty, tc.ignore)
 				require.NoError(t, gotErr, "byte scanner failed for qty=%v", qty)
 				assert.Equal(t, want, got, "hash mismatch for %s (qty=%v)", tc.name, qty)
+			}
+		})
+	}
+}
+
+func TestCanonicalHashJSONBytes_ControlByteParityWithSonic(t *testing.T) {
+	t.Parallel()
+
+	// Control bytes (< 0x20) must follow SonicCfg.Unmarshal tolerance identically:
+	// accepted when SonicCfg accepts them (native Sonic ValidateString: false),
+	// rejected when SonicCfg rejects them (e.g. encoding/json fallback).
+	cases := []struct {
+		name   string
+		raw    string
+		ignore []string
+	}{
+		{name: "raw_tab_in_value", raw: "{\"msg\":\"hello\tworld\"}"},
+		{name: "raw_newline_in_value", raw: "{\"msg\":\"line1\nline2\"}"},
+		{name: "raw_tab_in_key", raw: "{\"k\t1\":\"v\"}"},
+		{name: "raw_tab_in_ignored_value", raw: "{\"drop\":\"a\tb\",\"keep\":1}", ignore: []string{"drop"}},
+		{name: "raw_0x01_in_value", raw: "\"a\x01b\""},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			want, wantErr := domOracleHash(t, []byte(tc.raw), false, tc.ignore)
+			got, gotErr := canonicalHashJSONBytes([]byte(tc.raw), false, tc.ignore)
+			if wantErr != nil {
+				assert.Error(t, gotErr, "scanner must reject when SonicCfg rejects (%s)", tc.name)
+			} else {
+				require.NoError(t, gotErr, "scanner must accept when SonicCfg accepts (%s)", tc.name)
+				assert.Equal(t, want, got, "hash mismatch for %s", tc.name)
 			}
 		})
 	}
@@ -182,16 +423,39 @@ func TestCanonicalHashJSONBytes_IgnorePathEdgeCases(t *testing.T) {
 		assert.NotEqual(t, h1a, hDiff, "receipt.blockTimestamp must not be stripped")
 	})
 
-	t.Run("wildcard_alongside_explicit_key_path", func(t *testing.T) {
-		raw1 := []byte(`{"meta":{"logs":{"meta":"0x1","keep":"0x2"},"receipt":"0xaaa"},"other":{"receipt":"0xbbb","keep":"0x3"}}`)
-		raw2 := []byte(`{"meta":{"logs":{"meta":"0x9","keep":"0x2"},"receipt":"0xccc"},"other":{"receipt":"0xddd","keep":"0x3"}}`)
-
-		h1, err := canonicalHashJSONBytes(raw1, false, []string{"meta.logs.meta", "*.receipt"})
-		require.NoError(t, err)
-		h2, err := canonicalHashJSONBytes(raw2, false, []string{"meta.logs.meta", "*.receipt"})
-		require.NoError(t, err)
-		assert.Equal(t, h1, h2, "both explicit path and sibling wildcard must strip")
+	t.Run("many_overlapping_wildcards_linear_compile", func(t *testing.T) {
+		paths := make([]string, 0, 18)
+		for i := 0; i < 18; i++ {
+			prefix := strings.Repeat("*.", i)
+			paths = append(paths, prefix+"a.b")
+		}
+		start := time.Now()
+		tree := compileIgnoreTree(paths)
+		elapsed := time.Since(start)
+		require.NotNil(t, tree)
+		assert.Less(t, elapsed, 50*time.Millisecond, "compileIgnoreTree must stay linear in path count")
 	})
+}
+
+func TestCanonicalHashJSONBytes_LinearTimeDeepNesting(t *testing.T) {
+	t.Parallel()
+
+	// 1,000 nested objects wrapping a 1 MiB string: a naive non-memoized scanner
+	// rescans ~1 GiB (quadratic in depth * size). With spanMeta memoization,
+	// this completes strictly in O(N) time.
+	const depth = 1000
+	payload := strings.Repeat(`{"a":`, depth) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat(`}`, depth)
+
+	start := time.Now()
+	got, err := canonicalHashJSONBytes([]byte(payload), false, nil)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.NotEmpty(t, got)
+	assert.Less(t, elapsed, 2*time.Second, "deeply nested large payload must hash in O(N), took %v", elapsed)
+
+	want, err := domOracleHash(t, []byte(payload), false, nil)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
 }
 
 func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
@@ -211,9 +475,9 @@ func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
 		{name: "trailing_garbage", raw: `{"a": 1} extra`},
 		{name: "leading_zero_number", raw: `01`},
 		{name: "bad_escape", raw: `"\x20"`},
-		{name: "unescaped_control", raw: "\"a\x01b\""},
 		{name: "invalid_inside_ignored_field", raw: `{"a": bad, "b": 1}`, ignore: []string{"a"}},
-		{name: "too_deep", raw: strings.Repeat("[", maxCanonicalJSONDepth+5) + strings.Repeat("]", maxCanonicalJSONDepth+5)},
+		{name: "too_deep_arrays", raw: strings.Repeat("[", maxCanonicalJSONDepth+1) + strings.Repeat("]", maxCanonicalJSONDepth+1)},
+		{name: "too_deep_objects", raw: strings.Repeat(`{"a":`, maxCanonicalJSONDepth+1) + `{}` + strings.Repeat(`}`, maxCanonicalJSONDepth+1)},
 	}
 
 	for _, tc := range badInputs {
@@ -224,6 +488,11 @@ func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
 			assert.Error(t, err, "expected error for %s", tc.name)
 		})
 	}
+
+	// Exact depth maxCanonicalJSONDepth must be accepted.
+	okDeepArr := strings.Repeat("[", maxCanonicalJSONDepth) + strings.Repeat("]", maxCanonicalJSONDepth)
+	_, err := canonicalHashJSONBytes([]byte(okDeepArr), false, nil)
+	assert.NoError(t, err, "depth == maxCanonicalJSONDepth should succeed")
 }
 
 func BenchmarkCanonicalHash_SolanaGetBlock_8MB(b *testing.B) {

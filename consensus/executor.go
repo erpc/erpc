@@ -119,7 +119,6 @@ type execResult struct {
 	CachedHash         string
 	CachedResponseType ResponseType
 	CachedResponseSize int
-	classifiedConfig   *config
 	// Index of the attempt that produced this result
 	Index int
 }
@@ -684,14 +683,9 @@ func (e *executor) runAnalyzer(
 			armTimer(now.Add(maxWaitOnEmpty), maxWaitOnEmpty)
 		}
 		// A non-empty result arms (or tightens) maxWaitOnResult.
-		if maxWaitOnResult > 0 && resp != nil && resp.Err == nil && resp.Result != nil {
-			isNonEmpty := resp.CachedResponseType == ResponseTypeNonEmpty
-			if resp.classifiedConfig != e.config {
-				isNonEmpty = resultResponseType(ctx, resp.Result) == ResponseTypeNonEmpty
-			}
-			if isNonEmpty {
-				armTimer(now.Add(maxWaitOnResult), maxWaitOnResult)
-			}
+		if maxWaitOnResult > 0 && resp != nil && resp.Err == nil &&
+			resp.Result != nil && resultResponseType(ctx, resp.Result) == ResponseTypeNonEmpty {
+			armTimer(now.Add(maxWaitOnResult), maxWaitOnResult)
 		}
 	}
 
@@ -733,7 +727,6 @@ func (e *executor) runAnalyzer(
 		}
 		waitCapped = true
 		idleCapped = true
-		pace.done.Store(true)
 		if !e.config.fireAndForget {
 			cancelAttempts()
 		}
@@ -762,7 +755,6 @@ func (e *executor) runAnalyzer(
 				received++
 			default:
 				waitCapped = true
-				pace.done.Store(true)
 				if !e.config.fireAndForget {
 					cancelAttempts()
 				}
@@ -822,7 +814,6 @@ func (e *executor) runAnalyzer(
 				hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
 			shortCircuited = true
 			shortCircuitReason = reason
-			pace.done.Store(true)
 			stopTiebreakerTimer()
 
 			markWinningParticipants(originalReq, winner, analysis)
@@ -1057,9 +1048,6 @@ type roundPace struct {
 	delivered []atomic.Bool
 	// wake signals that some slot went idle.
 	wake chan struct{}
-	// done is set once the analyzer short-circuits or wait-caps so late
-	// participants skip eager hashing on responses that will be discarded.
-	done atomic.Bool
 }
 
 func newRoundPace(n int) *roundPace {
@@ -1328,28 +1316,13 @@ func (e *executor) executeParticipant(
 		}
 	}
 
-	er := &execResult{
+	pace.delivered[index].Store(true)
+	responseChan <- &execResult{
 		Result:   respObj,
 		Err:      respErr,
 		Upstream: upstream,
 		Index:    index,
 	}
-	// Pre-classify and hash in the participant goroutine when the response is
-	// already materialized (all HTTP/WS/gRPC upstreams parse JsonRpcResponse
-	// before returning) so multi-megabyte payloads hash concurrently instead of
-	// blocking the single analyzer loop. Skip when cancelled, finished, or
-	// holding an unparsed lazy body stream.
-	if ctx.Err() == nil && (pace == nil || !pace.done.Load()) &&
-		(er.Err != nil || (er.Result != nil && er.Result.HasParsedJsonRpcResponse())) {
-		method := ""
-		if req != nil {
-			method, _ = req.Method()
-		}
-		classifyAndHashResponseWithMethod(er, ctx, e.config, method)
-	}
-
-	pace.delivered[index].Store(true)
-	responseChan <- er
 }
 
 // shouldShortCircuit decides if remaining requests can be safely cancelled.
