@@ -355,7 +355,7 @@ func TestBlockClockTarget(t *testing.T) {
 
 	t.Run("an over-cadence due turn is kept as a vote at sight rather than becoming the sole forecast rung", func(t *testing.T) {
 		const chainBT = 100 * time.Millisecond
-		n := newClockNet(t, "evm:clock-due-over-cadence",
+		n := newClockNet(t, "evm:clock-due-over-cadence-alone",
 			laneVoter{id: "vendor-slow-due", interval: chainBT, rtt: 160 * time.Millisecond},
 			laneVoter{id: "vendor-fast-peer", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
 		)
@@ -385,7 +385,53 @@ func TestBlockClockTarget(t *testing.T) {
 		n.mu.Lock()
 		gotFast := n.asks["vendor-fast-peer"] - baseFast
 		n.mu.Unlock()
-		assert.GreaterOrEqual(t, gotFast, 8, "cadence-capable peer must take forecast probes instead of letting 160ms due turn monopolize 100ms lane (fast=%d)", gotFast)
+		assert.GreaterOrEqual(t, gotFast, 8, "with no voter with budget that keeps cadence, the cadence-capable peer must take forecast probes instead of letting the 160ms due turn hold the 100ms lane (fast=%d)", gotFast)
+		var lags []time.Duration
+		for k := startBlock + 2; k <= startBlock+14; k++ {
+			if l, ok := n.lag(k); ok {
+				lags = append(lags, l)
+			}
+		}
+		require.GreaterOrEqual(t, len(lags), 8, "steady-state blocks must be sighted when slow due turn votes at sight: %v", lags)
+		slices.Sort(lags)
+		assert.LessOrEqual(t, lags[len(lags)/2], 2*chainBT, "median sight lag stays bounded when slow due turn votes at sight: %v", lags)
+	})
+
+	t.Run("an over-cadence due turn is kept as a vote at sight, and the voter with budget takes the forecast probes", func(t *testing.T) {
+		const chainBT = 100 * time.Millisecond
+		n := newClockNet(t, "evm:clock-due-over-cadence",
+			laneVoter{id: "vendor-slow-due", interval: chainBT, rtt: 160 * time.Millisecond},
+			laneVoter{id: "vendor-fast-peer", interval: 10 * time.Second, rtt: 15 * time.Millisecond, polled: true},
+			laneVoter{id: "free-fast", interval: chainBT, rtt: 15 * time.Millisecond},
+		)
+		n.realDelay = true
+		n.mintEvery(chainBT)
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			return n.sampledAt() > 0
+		}, 10*time.Second, 10*time.Millisecond)
+		sampled := n.sampledAt()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= sampled+2
+		}, 10*time.Second, 10*time.Millisecond)
+		hStart, ok := n.c.View().Head()
+		require.True(t, ok)
+		startBlock := hStart.Number
+		n.mu.Lock()
+		baseFast, baseFree := n.asks["vendor-fast-peer"], n.asks["free-fast"]
+		n.mu.Unlock()
+		require.Eventually(t, func() bool {
+			n.c.MarkRead()
+			h, ok := n.c.View().Head()
+			return ok && h.Number >= startBlock+15
+		}, 10*time.Second, 15*time.Millisecond)
+		n.mu.Lock()
+		gotFast, gotFree := n.asks["vendor-fast-peer"]-baseFast, n.asks["free-fast"]-baseFree
+		n.mu.Unlock()
+		assert.GreaterOrEqual(t, gotFree, 8, "the cadence-capable voter with budget must take the forecast probes, not the 160ms due turn (free=%d)", gotFree)
+		assert.LessOrEqual(t, gotFast, 2, "the voter polled every 10 s is asked only when no voter with budget is free (fast=%d)", gotFast)
 		var lags []time.Duration
 		for k := startBlock + 2; k <= startBlock+14; k++ {
 			if l, ok := n.lag(k); ok {
@@ -875,7 +921,8 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		probe := c.planProbe(cands, now.Add(bt), bt, 0)
 		assert.Equal(t, "cheap-a", probe.id)
 		assert.Equal(t, now.Add(bt-150*time.Millisecond), probe.at)
-		assert.Equal(t, "cheap-a", c.aheadVoter(cands, bt))
+		ahead, _ := c.aheadVoter(cands, now, bt)
+		assert.Equal(t, "cheap-a", ahead)
 
 		order := c.byFreshness(cands, c.bestHeldWait(cands), bt)
 		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{order[0].id, order[1].id, order[2].id})
@@ -888,7 +935,8 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		picked, ok = c.pick(cands, bt)
 		require.True(t, ok)
 		assert.Equal(t, "cheap-b", picked.id)
-		assert.Equal(t, "cheap-b", c.aheadVoter(cands, bt))
+		ahead, _ = c.aheadVoter(cands, now, bt)
+		assert.Equal(t, "cheap-b", ahead)
 
 		// When both cheap voters are busy, failover reaches expensive-fast.
 		c.voter("cheap-b").out = &clockFire{id: "cheap-b"}
@@ -1133,5 +1181,188 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		stale := tr.staleVoters(cands, cands, bt)
 		require.Len(t, stale, 2)
 		assert.Equal(t, []string{"cheap-a", "cheap-b"}, []string{stale[0].id, stale[1].id})
+	})
+}
+
+// nonFetchClockNet wraps clockNet so tests can return synthetic AskSharedFresh
+// or AskBackoff answers with zero latency (matching in-memory HRW peer mesh
+// follower skips) and count how many times the block clock fires each voter.
+type nonFetchClockNet struct {
+	*clockNet
+	votersOverride func() HashVoters
+	askFn          func(id string, reason common.AskReason) common.HeadAnswer
+}
+
+func (n *nonFetchClockNet) EvmHashVoters(lane string, bt time.Duration) HashVoters {
+	if n.votersOverride != nil {
+		return n.votersOverride()
+	}
+	return n.clockNet.EvmHashVoters(lane, bt)
+}
+
+func (n *nonFetchClockNet) EvmAskHead(_ context.Context, id string, _ common.HeadNeed, _ time.Duration, _ time.Time, reason common.AskReason) common.HeadAnswer {
+	n.mu.Lock()
+	if reason == common.AskClock {
+		n.asks[id]++
+	}
+	n.mu.Unlock()
+	return n.askFn(id, reason)
+}
+
+func newNonFetchClockNet(t *testing.T, id string, votersOverride func() HashVoters, askFn func(string, common.AskReason) common.HeadAnswer, voters ...laneVoter) *nonFetchClockNet {
+	t.Helper()
+	base := &clockNet{servedChain: newServedChain(t, id), rtt: map[string]time.Duration{}, trail: map[string]time.Duration{}, asks: map[string]int{}}
+	for _, v := range voters {
+		var p common.EvmStatePoller = common.NewFakeEvmStatePoller(0, 0)
+		if v.polled {
+			p = justAsked{p}
+		}
+		if v.backoff > 0 {
+			p = backingOff{p, time.Now().Add(v.backoff)}
+		}
+		u := common.NewFakeUpstream(v.id, common.WithEvmStatePoller(p))
+		u.Config().Evm = &common.EvmUpstreamConfig{StatePollerInterval: common.Duration(v.interval)}
+		base.ups = append(base.ups, u)
+		base.rtt[v.id], base.trail[v.id] = v.rtt, v.trail
+	}
+	n := &nonFetchClockNet{clockNet: base, votersOverride: votersOverride, askFn: askFn}
+	n.c = newChainTracker(t.Context(), n, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), n))
+	return n
+}
+
+func TestHeadClock_NoTightSpinOnSharedFreshOrBackoffAnswers(t *testing.T) {
+	t.Run("catch_up fires once per sight on AskSharedFresh with older sharedAt and re-arms on newer sight", func(t *testing.T) {
+		var sharedAt atomic.Int64
+		sharedAt.Store(time.Now().Add(-500 * time.Millisecond).UnixNano())
+		n := newNonFetchClockNet(t, "evm:clock-catchup-nospin", nil, func(string, common.AskReason) common.HeadAnswer {
+			return common.HeadAnswer{
+				Outcome: common.AskSharedFresh,
+				At:      time.Unix(0, sharedAt.Load()),
+			}
+		},
+			laneVoter{id: "a", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+			laneVoter{id: "b", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+			laneVoter{id: "c", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+			laneVoter{id: "jumper", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+		)
+		tr := n.c
+
+		seedAt := time.Now().Add(-2 * time.Second)
+		for k := uint64(1); k <= 5; k++ {
+			h, err := parseChainHeader(testHeader(k, testHash("a", k), testHash("a", k-1)))
+			require.NoError(t, err)
+			for _, id := range []string{"a", "b", "c"} {
+				tr.observeSource(id, h, seedAt, HeaderPolled)
+			}
+		}
+		tr.Sync(t.Context())
+		tr.MarkRead()
+
+		// Jumper votes unlinked block 9 at now (> sharedAt). Catch-up must try
+		// the 2 stale voters once each instead of spinning against in-memory HRW.
+		jh9, err := parseChainHeader(testHeader(9, testHash("b", 9), testHash("b", 8)))
+		require.NoError(t, err)
+		tr.observeSource("jumper", jh9, time.Now(), HeaderPolled)
+		tr.Sync(t.Context())
+
+		time.Sleep(120 * time.Millisecond)
+		n.mu.Lock()
+		totalAfter9 := n.asks["a"] + n.asks["b"] + n.asks["c"]
+		n.mu.Unlock()
+		require.GreaterOrEqual(t, totalAfter9, 2, "expected initial catch_up attempt for sight 9")
+		assert.LessOrEqual(t, totalAfter9, 3, "catch_up must not spin when AskSharedFresh returns an older sharedAt")
+
+		// A newer jumped block (10) sighted strictly after the prior catch_up fire
+		// must re-arm catch_up once more without spinning.
+		time.Sleep(5 * time.Millisecond)
+		jh10, err := parseChainHeader(testHeader(10, testHash("b", 10), testHash("b", 9)))
+		require.NoError(t, err)
+		tr.observeSource("jumper", jh10, time.Now(), HeaderPolled)
+		tr.Sync(t.Context())
+
+		time.Sleep(120 * time.Millisecond)
+		n.mu.Lock()
+		totalAfter10 := n.asks["a"] + n.asks["b"] + n.asks["c"]
+		n.mu.Unlock()
+		assert.Greater(t, totalAfter10, totalAfter9, "a newer sight must re-arm catch_up")
+		assert.LessOrEqual(t, totalAfter10-totalAfter9, 3, "second sight catch_up must fire at most once per needed voter")
+	})
+
+	t.Run("holder and guarantee fire once per sight on AskSharedFresh and AskBackoff", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			outcome common.AskOutcome
+			at      time.Time
+		}{
+			{name: "AskSharedFresh_older_at", outcome: common.AskSharedFresh, at: time.Now().Add(-500 * time.Millisecond)},
+			{name: "AskBackoff_zero_at", outcome: common.AskBackoff, at: time.Time{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				n := newNonFetchClockNet(t, "evm:clock-holder-nospin-"+tc.name, func() HashVoters {
+					return HashVoters{
+						Voters:    []string{"a", "b"},
+						Hash:      []string{"a", "b"},
+						Need:      2,
+						Guarantee: 1,
+						Capping:   []string{"a"},
+					}
+				}, func(string, common.AskReason) common.HeadAnswer {
+					return common.HeadAnswer{Outcome: tc.outcome, At: tc.at}
+				},
+					laneVoter{id: "a", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+					laneVoter{id: "b", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+				)
+				tr := n.c
+
+				seedAt := time.Now().Add(-2 * time.Second)
+				for k := uint64(1); k <= 5; k++ {
+					h, err := parseChainHeader(testHeader(k, testHash("d", k), testHash("d", k-1)))
+					require.NoError(t, err)
+					tr.observeSource("a", h, seedAt, HeaderPolled)
+					tr.observeSource("b", h, seedAt, HeaderPolled)
+				}
+				tr.Sync(t.Context())
+				tr.MarkRead()
+				tr.Sync(t.Context())
+				time.Sleep(50 * time.Millisecond)
+				n.mu.Lock()
+				asksBefore6 := n.asks["a"]
+				n.mu.Unlock()
+				assert.LessOrEqual(t, asksBefore6, 1, "guarantee at sight 5 must fire at most once on %s", tc.outcome)
+
+				// b advances to block 6 while a stays at 5 -> triggers holder/guarantee for a.
+				h6, err := parseChainHeader(testHeader(6, testHash("d", 6), testHash("d", 5)))
+				require.NoError(t, err)
+				tr.observeSource("b", h6, time.Now(), HeaderPolled)
+				tr.Sync(t.Context())
+
+				time.Sleep(120 * time.Millisecond)
+				n.mu.Lock()
+				asksAfter6 := n.asks["a"]
+				n.mu.Unlock()
+				assert.Equal(t, 1, asksAfter6-asksBefore6, "holder/guarantee voter must be tried once per sight on %s", tc.outcome)
+			})
+		}
+	})
+
+	t.Run("cold clock before any sight backs off on AskSharedFresh instead of tight-spinning", func(t *testing.T) {
+		n := newNonFetchClockNet(t, "evm:clock-cold-nospin", nil, func(string, common.AskReason) common.HeadAnswer {
+			return common.HeadAnswer{
+				Outcome: common.AskSharedFresh,
+				At:      time.Now().Add(-200 * time.Millisecond),
+			}
+		},
+			laneVoter{id: "a", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+		)
+		tr := n.c
+
+		tr.MarkRead()
+		tr.Sync(t.Context())
+		time.Sleep(120 * time.Millisecond)
+
+		n.mu.Lock()
+		asksA := n.asks["a"]
+		n.mu.Unlock()
+		assert.Equal(t, 1, asksA, "cold clock must back off after AskSharedFresh instead of tight-spinning")
 	})
 }

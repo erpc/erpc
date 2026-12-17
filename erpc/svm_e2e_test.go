@@ -315,11 +315,11 @@ func TestSvm_Failover(t *testing.T) {
 	assert.Contains(t, string(jrr.GetResultBytes()), "1234")
 }
 
-// TestSvm_SendTransaction_NotRetriedAcrossUpstreams is the double-spend guard.
-// Primary upstream returns an error for sendTransaction; the secondary must
-// NOT be contacted (would result in duplicate broadcast if the first actually
-// propagated).
-func TestSvm_SendTransaction_NotRetriedAcrossUpstreams(t *testing.T) {
+// TestSvm_SendTransaction_FailsOverOnTransientInfraError verifies that signed
+// Solana transaction broadcasts fail over cleanly on transient upstream errors
+// (500 / -32005 Node behind), matching EVM eth_sendRawTransaction symmetry.
+// Genuinely non-idempotent requestAirdrop stays strictly single-dispatch.
+func TestSvm_SendTransaction_FailsOverOnTransientInfraError(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	util.SetupMocksForSvmStatePoller("svm-sendtx-rpc1.localhost", 1000, 990)
@@ -328,7 +328,9 @@ func TestSvm_SendTransaction_NotRetriedAcrossUpstreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Primary: sendTransaction errors out.
+	const validSig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+
+	// Primary: sendTransaction fails with transient -32005 Node behind.
 	gock.New("http://svm-sendtx-rpc1.localhost").
 		Post("").
 		Times(1).
@@ -339,9 +341,7 @@ func TestSvm_SendTransaction_NotRetriedAcrossUpstreams(t *testing.T) {
 		Reply(500).
 		BodyString(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"Node behind"}}`)
 
-	// Secondary: register a sendTransaction mock that would return a
-	// different signature. If the retry guard is broken, the caller would
-	// see this value; if the guard holds, this mock is never consumed.
+	// Secondary: healthy peer accepts the signed transaction.
 	gock.New("http://svm-sendtx-rpc2.localhost").
 		Post("").
 		Persist().
@@ -350,31 +350,21 @@ func TestSvm_SendTransaction_NotRetriedAcrossUpstreams(t *testing.T) {
 				strings.Contains(util.SafeReadBody(r), `"method":"sendTransaction"`)
 		}).
 		Reply(200).
-		BodyString(`{"jsonrpc":"2.0","id":1,"result":"DuplicateBroadcastSignature"}`)
+		BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
 
 	net := setupTestSvmNetwork(t, ctx, []*common.UpstreamConfig{
 		svmUpstreamConfig("rpc1", "svm-sendtx-rpc1.localhost"),
 		svmUpstreamConfig("rpc2", "svm-sendtx-rpc2.localhost"),
 	})
-	// Pin the order so rpc1 is always tried first. The double-spend guard assertion
-	// only holds if we know the "primary" is actually the one receiving the error.
 	net.PinUpstreamOrderForTest("rpc1", "rpc2")
 
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
 	resp, err := svmProjectForward(ctx, net, req)
-	// The guard must surface the primary error OR the primary's error payload,
-	// never the secondary's successful response.
-	if err != nil {
-		assert.NotContains(t, err.Error(), "DuplicateBroadcastSignature",
-			"secondary upstream was called despite double-spend guard")
-	}
-	if resp != nil {
-		jrr, _ := resp.JsonRpcResponse()
-		if jrr != nil {
-			assert.NotContains(t, string(jrr.GetResultBytes()), "DuplicateBroadcastSignature",
-				"secondary upstream result was returned to caller; retry guard failed")
-		}
-	}
+	require.NoError(t, err, "sendTransaction must fail over on transient 500/-32005")
+	require.NotNil(t, resp)
+	jrr, jerr := resp.JsonRpcResponse()
+	require.NoError(t, jerr)
+	assert.Equal(t, fmt.Sprintf("%q", validSig), string(jrr.GetResultBytes()))
 }
 
 // TestSvm_GenesisHashMismatch_FailsBootstrap verifies that an upstream

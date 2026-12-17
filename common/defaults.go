@@ -76,6 +76,11 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.SetDefaults(c.ClusterKey); err != nil {
+			return err
+		}
+	}
 
 	if c.Metrics == nil {
 		c.Metrics = &MetricsConfig{}
@@ -89,6 +94,8 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 			return err
 		}
 	}
+
+	c.ApplyMemoryPurgeKeyDefaults()
 
 	if c.Projects != nil {
 		for _, project := range c.Projects {
@@ -1231,6 +1238,24 @@ func (m *MemoryConnectorConfig) SetDefaults() error {
 	}
 
 	return nil
+}
+
+// ApplyMemoryPurgeKeyDefaults enables key retention on JSON-RPC cache memory
+// connectors only when the admin endpoint allows erpc_purgeCache.
+func (c *Config) ApplyMemoryPurgeKeyDefaults() {
+	if c == nil || c.Database == nil || !c.Admin.AllowsMethod("erpc_purgeCache") {
+		return
+	}
+	for _, cacheCfg := range []*CacheConfig{c.Database.EvmJsonRpcCache, c.Database.SvmJsonRpcCache} {
+		if cacheCfg == nil {
+			continue
+		}
+		for _, conn := range cacheCfg.Connectors {
+			if conn != nil && conn.Memory != nil && (conn.Driver == "" || conn.Driver == DriverMemory) {
+				conn.Memory.RetainKeysForPurge = true
+			}
+		}
+	}
 }
 
 func (r *RedisConnectorConfig) SetDefaults() error {

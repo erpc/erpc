@@ -165,3 +165,40 @@ func CordonClassesOf(tr HealthTracker, up Upstream, method string) []CordonClass
 	}
 	return c.CordonClasses(up, method)
 }
+
+// FilterMethodEligible returns the upstreams expected to serve `method`
+// (ServesMethod), plus the number dropped. The input slice is never mutated —
+// selection-policy slots hand out their cached backing array as read-only —
+// and is returned as-is when nothing is dropped.
+func FilterMethodEligible(ups []Upstream, method string) ([]Upstream, int) {
+	eligible := ups
+	dropped := 0
+	for i, u := range ups {
+		if !ServesMethod(u, method) {
+			if dropped == 0 {
+				// First drop: materialize a fresh slice with the survivors so far.
+				eligible = make([]Upstream, i, len(ups))
+				copy(eligible, ups[:i])
+			}
+			dropped++
+			continue
+		}
+		if dropped > 0 {
+			eligible = append(eligible, u)
+		}
+	}
+	return eligible, dropped
+}
+
+// ServesMethod reports whether u is expected to serve method ("" = any) per
+// its ignoreMethods/allowMethods config (Upstream.ShouldHandleMethod, which is
+// memoized per method). Matcher errors fail open (the upstream stays in) so a
+// malformed pattern degrades to the forward-time skip rather than silently
+// shrinking the pool.
+func ServesMethod(u Upstream, method string) bool {
+	if method == "" {
+		return true
+	}
+	ok, err := u.ShouldHandleMethod(method)
+	return ok || err != nil
+}

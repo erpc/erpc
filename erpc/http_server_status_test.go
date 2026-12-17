@@ -2,6 +2,7 @@ package erpc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -293,4 +294,218 @@ func TestDetermineResponseStatusCode_SvmRequestErrorsAre200(t *testing.T) {
 			require.Equal(t, tc.want, determineResponseStatusCode(body, tc.hint))
 		})
 	}
+}
+
+func missingDataCause(message string) error {
+	return common.NewErrEndpointMissingData(
+		common.NewErrJsonRpcExceptionInternal(
+			-32001,
+			common.JsonRpcErrorMissingData,
+			message,
+			nil,
+			nil,
+		),
+		nil,
+	)
+}
+
+func retryableCapacityCause(message string) error {
+	return common.NewErrEndpointCapacityExceeded(
+		common.NewErrJsonRpcExceptionInternal(
+			-32005,
+			common.JsonRpcErrorCapacityExceeded,
+			message,
+			nil,
+			nil,
+		),
+	)
+}
+
+func newGetLogsByBlockHashRequest(t *testing.T) *common.NormalizedRequest {
+	t.Helper()
+	req := common.NewNormalizedRequest([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}]}`,
+	))
+	req.SetNetwork(&Network{networkId: "evm:8453"})
+	return req
+}
+
+func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable429(t *testing.T) {
+	t.Run("dominant missing data with one retryable 429 sibling answers HTTP 200 and -32014", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a-limited": retryableCapacityCause("rate limited"),
+			"up-b-archive": missingDataCause("block not found: hash 0x0000"),
+			"up-c-archive": missingDataCause("block 0x0000 not found"),
+		}
+		for i := range 20 {
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+			resp, ok := body.(*HttpJsonRpcErrorResponse)
+			require.True(t, ok)
+			errObj := resp.Error.(map[string]interface{})
+			require.EqualValuesf(t, common.JsonRpcErrorMissingData, errObj["code"], "iteration %d", i)
+			require.Containsf(t, errObj["message"], "block not found", "iteration %d", i)
+			require.Equalf(t, http.StatusOK, determineResponseStatusCode(resp),
+				"iteration %d: retryable 429 sibling must not turn dominant missing-data into HTTP 429", i)
+		}
+	})
+
+	t.Run("dominant missing data with one server-side sibling answers HTTP 200 and -32014", func(t *testing.T) {
+		// Wrap every cause in ErrUpstreamRequest (matching production networks.go)
+		// and place the minority server-side upstream alphabetically FIRST to prove
+		// TranslateToJsonRpcException peels ErrUpstreamRequest when tallying dominance.
+		wrap := func(id string, err error) error {
+			return common.NewErrUpstreamRequest(err, common.NewFakeUpstream(id), "evm:8453", "eth_getLogs", time.Millisecond, 1, 0, 0)
+		}
+		causes := map[string]error{
+			"up-a-server":  wrap("up-a-server", serverSideCause("request limit reached")),
+			"up-b-archive": wrap("up-b-archive", missingDataCause("block not found: hash 0x0000")),
+			"up-c-archive": wrap("up-c-archive", missingDataCause("block 0x0000 not found")),
+		}
+		for i := range 20 {
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+			resp, ok := body.(*HttpJsonRpcErrorResponse)
+			require.True(t, ok)
+			errObj := resp.Error.(map[string]interface{})
+			require.EqualValuesf(t, common.JsonRpcErrorMissingData, errObj["code"], "iteration %d", i)
+			require.Containsf(t, errObj["message"], "block not found", "iteration %d", i)
+			require.Equalf(t, http.StatusOK, determineResponseStatusCode(resp), "iteration %d", i)
+		}
+	})
+
+	t.Run("non-retryable 429 still survives alongside missing data", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a": missingDataCause("block not found"),
+			"up-b": missingDataCause("block not found"),
+			"up-c": opStackSenderRateLimitCause(t),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newSendRawTxRequest(t), bundle, bundle, nil)
+		require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(body))
+	})
+
+	t.Run("dominant missing data with one retryable 401 sibling answers HTTP 200", func(t *testing.T) {
+		causes := map[string]error{
+			"up-a": missingDataCause("block not found"),
+			"up-b": missingDataCause("block not found"),
+			"up-c": unauthorizedCause(),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newGetLogsByBlockHashRequest(t), bundle, bundle, nil)
+		require.Equal(t, http.StatusOK, determineResponseStatusCode(body))
+	})
+
+	t.Run("uncorroborated 1-1 SVM permanent miss and retryable 429 preserves HTTP 429 in both ID orders", func(t *testing.T) {
+		svmPermMiss := func() error {
+			err := common.NewErrEndpointMissingData(
+				common.NewErrJsonRpcExceptionInternal(
+					-32009,
+					common.JsonRpcErrorNumber(-32009),
+					"Slot 123 was skipped, or missing in long-term storage",
+					nil,
+					nil,
+				),
+				nil,
+			)
+			err.(*common.ErrEndpointMissingData).WithPermanentMissingData(true)
+			return err
+		}
+		svmTransientMiss := func() error {
+			return common.NewErrEndpointMissingData(
+				common.NewErrJsonRpcExceptionInternal(
+					-32004,
+					common.JsonRpcErrorNumber(-32004),
+					"Block not available for slot 123",
+					nil,
+					nil,
+				),
+				nil,
+			)
+		}
+		newSvmReq := func() *common.NormalizedRequest {
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[123]}`,
+			))
+			req.SetNetwork(&Network{networkId: "svm:mainnet-beta"})
+			return req
+		}
+		for _, tc := range []struct {
+			name   string
+			causes map[string]error
+		}{
+			{
+				name: "missing_upstream_sorts_first",
+				causes: map[string]error{
+					"up-a-miss": svmPermMiss(),
+					"up-b-429":  retryableCapacityCause("rate limited"),
+				},
+			},
+			{
+				name: "throttled_upstream_sorts_first",
+				causes: map[string]error{
+					"up-a-429":  retryableCapacityCause("rate limited"),
+					"up-b-miss": svmPermMiss(),
+				},
+			},
+			{
+				name: "permanent_and_transient_miss_with_429_perm_first",
+				causes: map[string]error{
+					"up-a-perm":      svmPermMiss(),
+					"up-b-transient": svmTransientMiss(),
+					"up-c-429":       retryableCapacityCause("rate limited"),
+				},
+			},
+			{
+				name: "permanent_and_transient_miss_with_429_transient_first",
+				causes: map[string]error{
+					"up-a-transient": svmTransientMiss(),
+					"up-b-perm":      svmPermMiss(),
+					"up-c-429":       retryableCapacityCause("rate limited"),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bundle := wrappedExhaustedBundle(tc.causes)
+				body := buildErrorResponseBody(newSvmReq(), bundle, bundle, nil, common.ArchitectureSvm)
+				require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(body, common.ArchitectureSvm))
+			})
+		}
+
+		t.Run("two_permanent_misses_with_429_corroborate_HTTP_200", func(t *testing.T) {
+			causes := map[string]error{
+				"up-a-429":   retryableCapacityCause("rate limited"),
+				"up-b-perm1": svmPermMiss(),
+				"up-c-perm2": svmPermMiss(),
+			}
+			bundle := wrappedExhaustedBundle(causes)
+			body := buildErrorResponseBody(newSvmReq(), bundle, bundle, nil, common.ArchitectureSvm)
+			require.Equal(t, http.StatusOK, determineResponseStatusCode(body, common.ArchitectureSvm))
+		})
+	})
+
+	t.Run("mixed execution exception and non-retryable sender limit preserves HTTP 429 and billability", func(t *testing.T) {
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(
+				-32000,
+				common.JsonRpcErrorCallException,
+				"execution reverted",
+				nil,
+				nil,
+			),
+		)
+		causes := map[string]error{
+			"up-a-exec":  execErr,
+			"up-b-limit": opStackSenderRateLimitCause(t),
+		}
+		bundle := wrappedExhaustedBundle(causes)
+		body := buildErrorResponseBody(newSendRawTxRequest(t), bundle, bundle, nil)
+		resp, ok := body.(*HttpJsonRpcErrorResponse)
+		require.True(t, ok)
+		errObj := resp.Error.(map[string]interface{})
+		require.Contains(t, errObj["message"], "execution reverted")
+		require.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(resp))
+		require.True(t, isBillableItem(context.Background(), resp),
+			"execution revert must remain billable even when a sibling non-retryable 429 sets HTTP 429")
+	})
 }

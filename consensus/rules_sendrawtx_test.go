@@ -767,3 +767,60 @@ func TestSendRawTransaction_OversizedLeadingZeroHashDoesNotPoisonValidHashGroup(
 	require.NotNil(t, malformedWinner)
 	require.Error(t, malformedWinner.Error, "malformed broadcast acks must not satisfy consensus threshold")
 }
+
+// TestTxBroadcast_DoesNotShortCircuitOnClientErrorWhilePeersRemain verifies
+// that fast client-side rejections (e.g. Solana -32002 lagging blockhash or
+// EVM bad-nonce/underpriced) never short-circuit a tx broadcast to an error
+// while other participants are still in flight, since any single valid
+// signature/hash overrides any number of errors (consensusRules[0]).
+func TestTxBroadcast_DoesNotShortCircuitOnClientErrorWhilePeersRemain(t *testing.T) {
+	u1 := common.NewFakeUpstream("rpc-1")
+	u2 := common.NewFakeUpstream("rpc-2")
+	u3 := common.NewFakeUpstream("rpc-3")
+
+	cfg := &config{
+		maxParticipants:         3,
+		agreementThreshold:      1,
+		disputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+		lowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+		fireAndForget:           true,
+	}
+
+	lg := zerolog.Nop()
+	exec := &executor{consensusPolicy: &consensusPolicy{logger: &lg, config: cfg}}
+
+	clientErr := common.NewErrEndpointClientSideException(
+		common.NewErrJsonRpcExceptionInternal(-32002, common.JsonRpcErrorNumber(-32002), "Blockhash not found", nil, nil),
+	).WithRetryableTowardNetwork(false)
+
+	for _, method := range []string{"sendTransaction", "sendRawTransaction", "eth_sendRawTransaction"} {
+		t.Run(method+"_waits_while_slot_in_flight", func(t *testing.T) {
+			// 2 of 3 slots failed fast with the same ClientSideException;
+			// 1 slot is still in flight (best.Count=2 > remaining=1).
+			partial := analyze(cfg, []*execResult{
+				{Err: clientErr, Upstream: u1, Index: 0},
+				{Err: clientErr, Upstream: u2, Index: 1},
+			})
+			partial.method = method
+			assert.True(t, partial.hasRemaining())
+
+			reason, ok := exec.shouldShortCircuit(nil, partial)
+			assert.False(t, ok, "tx broadcast must not short-circuit to error while a participant is still in flight (got reason=%q)", reason)
+		})
+
+		t.Run(method+"_returns_error_once_all_slots_finish", func(t *testing.T) {
+			complete := analyze(cfg, []*execResult{
+				{Err: clientErr, Upstream: u1, Index: 0},
+				{Err: clientErr, Upstream: u2, Index: 1},
+				{Err: clientErr, Upstream: u3, Index: 2},
+			})
+			complete.method = method
+			assert.False(t, complete.hasRemaining())
+
+			w := winnerOf(cfg, complete)
+			require.NotNil(t, w)
+			require.Error(t, w.Error)
+			assert.True(t, common.HasErrorCode(w.Error, common.ErrCodeEndpointClientSideException))
+		})
+	}
+}

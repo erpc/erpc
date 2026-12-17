@@ -240,7 +240,7 @@ func MergeIntegrityConfig(base, over *IntegrityConfig) *IntegrityConfig {
 		if out.Checks == nil {
 			out.Checks = make(map[string]*IntegrityCheckConfig, len(over.Checks))
 		}
-		out.Checks[id] = c.Copy()
+		out.Checks[id] = MergeIntegrityCheckConfig(out.Checks[id], c)
 	}
 
 	if over.HeaderMode != "" {
@@ -255,6 +255,36 @@ func MergeIntegrityConfig(base, over *IntegrityConfig) *IntegrityConfig {
 			out.Profiles = make(map[string]*IntegritySettings, len(over.Profiles))
 		}
 		out.Profiles[name] = p.Copy()
+	}
+	return out
+}
+
+// MergeIntegrityCheckConfig overlays over onto base field-by-field: Enabled wins
+// when non-nil, OnFailure wins when non-empty, and Params union with over winning
+// per key (so an explicit empty string clears an inherited param). Always returns
+// a fresh deep copy without aliasing either input.
+func MergeIntegrityCheckConfig(base, over *IntegrityCheckConfig) *IntegrityCheckConfig {
+	if base == nil {
+		return over.Copy()
+	}
+	if over == nil {
+		return base.Copy()
+	}
+	out := base.Copy()
+	if over.Enabled != nil {
+		v := *over.Enabled
+		out.Enabled = &v
+	}
+	if over.OnFailure != "" {
+		out.OnFailure = over.OnFailure
+	}
+	if len(over.Params) > 0 {
+		if out.Params == nil {
+			out.Params = make(map[string]string, len(over.Params))
+		}
+		for k, v := range over.Params {
+			out.Params[k] = v
+		}
 	}
 	return out
 }

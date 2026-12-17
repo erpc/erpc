@@ -3431,7 +3431,7 @@ func TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError(t *testin
 		{"eth_getFilterChanges", `{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["0x1"]}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			assert.Empty(t, prj.shadowTargets(nw, tc.method, nw.ShadowUpstreams()),
+			assert.Empty(t, prj.shadowTargets(nw, nil, tc.method, nw.ShadowUpstreams()),
 				"%s is stateful and must never be targeted for shadow mirroring", tc.method)
 
 			req := common.NewNormalizedRequest([]byte(tc.body))
@@ -3444,11 +3444,11 @@ func TestResultPresence_ShadowSkipsStatefulFilterMethodsOnPrimaryError(t *testin
 	}
 }
 
-// TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck
-// verifies that outside consensus, a Solana sendTransaction reply carrying a
-// malformed acknowledgment (short base58) surfaces a terminal validation error
-// without replaying the signed transaction to a second Solana peer.
-func TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck(t *testing.T) {
+// TestResultPresence_SvmBroadcastSweepsOnMalformedAck verifies that Solana
+// sendTransaction matches EVM eth_sendRawTransaction: a malformed broadcast
+// acknowledgment (short base58) is rejected as ErrEndpointContentValidation
+// and sweeps to a healthy peer returning a protocol-valid 64-byte signature.
+func TestResultPresence_SvmBroadcastSweepsOnMalformedAck(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	util.SetupMocksForSvmStatePoller("sol1.localhost", 1000, 990)
@@ -3488,7 +3488,7 @@ func TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck(t *
 	require.NoError(t, err)
 
 	reg, err := NewProjectsRegistry(ctx, &log.Logger, []*common.ProjectConfig{{
-		Id: "svm_single_dispatch_malformed",
+		Id: "svm_sweep_malformed",
 		Networks: []*common.NetworkConfig{{
 			Architecture: common.ArchitectureSvm,
 			Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
@@ -3504,7 +3504,7 @@ func TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck(t *
 	require.NoError(t, err)
 	reg.Bootstrap(ctx)
 
-	prj, err := reg.GetProject("svm_single_dispatch_malformed")
+	prj, err := reg.GetProject("svm_sweep_malformed")
 	require.NoError(t, err)
 	nw, err := prj.GetNetwork(ctx, "svm:mainnet-beta")
 	require.NoError(t, err)
@@ -3512,10 +3512,13 @@ func TestResultPresence_SvmNonConsensusBroadcastSingleDispatchOnMalformedAck(t *
 
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
 	resp, fwdErr := nw.Forward(ctx, req)
-	require.Error(t, fwdErr, "malformed Solana broadcast ack must surface a validation error")
-	assert.Nil(t, resp)
-	assert.Equal(t, int32(1), sol1Calls.Load(), "first Solana upstream must be called once")
-	assert.Equal(t, int32(0), sol2Calls.Load(), "second Solana upstream must NOT be called after dispatched malformed ack")
+	require.NoError(t, fwdErr, "malformed Solana broadcast ack must sweep to healthy peer")
+	require.NotNil(t, resp)
+	jrr, jerr := resp.JsonRpcResponse()
+	require.NoError(t, jerr)
+	assert.Equal(t, `"`+validSig+`"`, string(jrr.GetResultBytes()))
+	assert.Equal(t, int32(1), sol1Calls.Load(), "first Solana upstream must be tried once")
+	assert.Equal(t, int32(1), sol2Calls.Load(), "healthy second Solana upstream must serve the broadcast")
 }
 
 // TestResultPresence_UnsplitRangeScalarPlaceholderSweepsAndNeverCaches verifies

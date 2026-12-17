@@ -361,6 +361,20 @@ func TestAlchemyVendor_GetVendorSpecificErrorIfAny(t *testing.T) {
 		assert.Equal(t, "0x08c379a0", details["data"])
 	})
 
+	t.Run("http 200 code -32011 request limit reached is server-side not capacity", func(t *testing.T) {
+		err, _ := vendorErr(t, v, "eth_getLogs", http.StatusOK, -32011, "request limit reached", "")
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointServerSideException), "got %v", err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded), "must not classify HTTP 200 -32011 as 429 capacity: %v", err)
+		assert.True(t, common.IsRetryableTowardNetwork(err), "must remain retryable toward other upstreams")
+		assert.Equal(t, common.JsonRpcErrorServerSideException, normalizedCode(t, err))
+	})
+
+	t.Run("http 429 code -32011 falls through to generic capacity handling", func(t *testing.T) {
+		err, _ := vendorErr(t, v, "eth_getLogs", http.StatusTooManyRequests, -32011, "request limit reached", "")
+		assert.NoError(t, err, "real HTTP 429 must fall through to generic error normalizer")
+	})
+
 	err, details := vendorErr(t, v, "eth_getLogs", 400, 0, "Must be authenticated!", "d")
 	assert.NoError(t, err, "code 0 is not inspected")
 	assert.NotContains(t, details, "data")

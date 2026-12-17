@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -103,6 +104,44 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 	return cs.For(integrity.GetLogsEmptyGate).Enabled
 }
 
+// LogsGateDeprioritizeTags returns the configured comma-separated upstream tag
+// patterns (integrity.checks.getLogsEmptyGate.params.deprioritizeTags) that
+// logsProbe moves to the back of its peer list so cheaper peers corroborate
+// empty eth_getLogs answers before expensive ones, while keeping tagged peers
+// available as fallbacks if no cheaper peer holds the block or succeeds.
+// Aligns its enabled predicate with LogsGateOn so deprioritization stays active
+// whenever logsProbe runs (including observe/recordOnly modes). Returns nil
+// when unset or getLogsEmptyGate is disabled.
+func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) []string {
+	if n == nil {
+		return nil
+	}
+	var dirs *common.RequestDirectives
+	if req != nil {
+		dirs = req.Directives()
+	}
+	cs, _, _, _ := resolveIntegrity(n, dirs)
+	cfg := cs.For(integrity.GetLogsEmptyGate)
+	if !cfg.Enabled || len(cfg.Params) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(cfg.Params["deprioritizeTags"])
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if tag := strings.TrimSpace(p); tag != "" {
+			out = append(out, tag)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // NullTxLookupOn reports whether req's transaction lookup takes a null from
 // every routed upstream as its answer after a single parallel sweep: enabled
 // by default for by-hash transaction lookups (EVM & SVM) unless RetryPending
@@ -130,6 +169,45 @@ func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
 		}
 	}
 	return true
+}
+
+// NullTxLookupQuorum returns the configured null-corroboration quorum for
+// integrity.checks.nullTxLookup (params.quorum, minimum 2) on mined receipt
+// lookups (eth_getTransactionReceipt), or 0 when unset or disabled (sweep
+// every unique canonical endpoint).
+func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return 0
+	}
+	if req != nil {
+		method, _ := req.Method()
+		if method != "eth_getTransactionReceipt" {
+			return 0
+		}
+	}
+	selector := ""
+	if req != nil {
+		if dirs := req.Directives(); dirs != nil {
+			selector = dirs.IntegritySelector
+		}
+	}
+	s := resolveRequestSettings(n.Config().Integrity, selector)
+	if s == nil {
+		return 0
+	}
+	oc := s.Checks[integrity.NullTxLookup]
+	if oc == nil || (oc.Enabled != nil && !*oc.Enabled) || strings.EqualFold(strings.TrimSpace(oc.OnFailure), "off") || len(oc.Params) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(oc.Params["quorum"])
+	if raw == "" {
+		return 0
+	}
+	q, err := strconv.Atoi(raw)
+	if err != nil || q < 2 {
+		return 0
+	}
+	return q
 }
 
 // trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity
@@ -222,7 +300,7 @@ func overlaySettings(base, over *common.IntegritySettings) {
 		if base.Checks == nil {
 			base.Checks = make(map[string]*common.IntegrityCheckConfig, len(over.Checks))
 		}
-		base.Checks[id] = c.Copy()
+		base.Checks[id] = common.MergeIntegrityCheckConfig(base.Checks[id], c)
 	}
 }
 

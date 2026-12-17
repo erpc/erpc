@@ -24,16 +24,16 @@ func svmUnservable(format string, args ...interface{}) error {
 	return common.NewErrEndpointUnsupported(fmt.Errorf(format, args...))
 }
 
-// svmParams decodes the positional params array.
-func svmParams(jrReq *common.JsonRpcRequest) ([]interface{}, error) {
+// svmParams decodes the attempt's positional wire params array.
+func svmParams(ctx context.Context, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) ([]interface{}, error) {
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
 	var params []interface{}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	return params, nil
@@ -159,7 +159,7 @@ func svmVersionServable(version *string, max *uint32) bool {
 // signature, no transactionIndex, a version the caller did not opt into —
 // falls through to a live upstream rather than rendering null.
 func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +294,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn
 // commitment: Agave reads a rooted time at or below its root and a bank's
 // clock above it, so only a slot the network has finalized is answered here.
 func (c *GenericGrpcBdsClient) handleSvmGetBlockTime(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +351,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlockTime(ctx context.Context, conn *
 // tip or a skip-dense range, so only a list of exactly `limit` ascending slots
 // ending at a finalized slot is that list.
 func (c *GenericGrpcBdsClient) handleSvmGetBlocksWithLimit(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}

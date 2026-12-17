@@ -1008,10 +1008,12 @@ var shortCircuitRules = []shortCircuitRule{
 			if best.Count < a.config.agreementThreshold {
 				return false
 			}
-			// A node-local refusal of a broadcast ("nonce too high" from a node
-			// behind the sender's last mined transaction, "underpriced") does not
-			// bind an outstanding participant, and any acceptance wins.
-			if isTxBroadcastMethod(a.method) && a.hasRemaining() && common.IsRetryableExecutionException(best.RepresentativeError) {
+			// For tx broadcasts, any single valid tx hash/signature overrides any
+			// number of errors (consensusRules[0]). A node-local refusal
+			// ("nonce too high", "underpriced", lagging blockhash, preflight drift)
+			// does not bind an outstanding participant, so never short-circuit to
+			// an error while other broadcast participants are still in flight.
+			if isTxBroadcastMethod(a.method) && a.hasRemaining() {
 				return false
 			}
 			// Don't short-circuit when preferHighestValueFor is configured for this method;
@@ -1031,14 +1033,13 @@ var shortCircuitRules = []shortCircuitRule{
 			if acceptMostCommon && (a.config.preferNonEmpty || a.config.preferLargerResponses) {
 				return false
 			}
-			// When preferLargerResponses is off and remaining slots could still tie
-			// this error quorum (e.g. a 4-participant threshold-2 round where 2
-			// slots returned error A and 2 remaining slots could return error B ->
-			// 2-2 tie disputed by errAtBest > 1), require an unassailable lead just
-			// like unassailable_lead does for results.
-			if !a.config.preferLargerResponses && a.hasRemaining() {
+			if a.hasRemaining() {
 				secondCount := 0
+				validAbove := 0
 				for _, g := range a.getValidGroups() {
+					if g.Count >= a.config.agreementThreshold {
+						validAbove++
+					}
 					if g.Hash == best.Hash {
 						continue
 					}
@@ -1047,7 +1048,16 @@ var shortCircuitRules = []shortCircuitRule{
 					}
 				}
 				remaining := a.config.maxParticipants - a.collectedResponses
-				if best.Count-secondCount <= remaining {
+				if a.config.preferLargerResponses {
+					// Under preferLargerResponses (Rule 14), any second valid group reaching
+					// agreementThreshold changes the outcome to the largest non-empty (or a
+					// dispute when only empty/error groups exist).
+					if validAbove > 1 || secondCount+remaining >= a.config.agreementThreshold {
+						return false
+					}
+				} else if best.Count-secondCount <= remaining {
+					// When preferLargerResponses is off and remaining slots could still tie
+					// this error quorum, require an unassailable lead just like unassailable_lead.
 					return false
 				}
 			}
