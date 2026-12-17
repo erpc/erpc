@@ -144,7 +144,7 @@ func (svmHistoryEvidence) ProbeBlock(ctx context.Context, u common.Upstream, n i
 		return "", nil, false
 	}
 	jrr, err := resp.JsonRpcResponse(ctx)
-	if err != nil || jrr == nil || jrr.Error != nil || jrr.IsResultEmptyish(ctx) {
+	if err != nil || jrr == nil || jrr.Error != nil || jrr.ResultPresence("getBlock", ctx) != common.ResultPresent {
 		return "", nil, false
 	}
 	var blk struct {

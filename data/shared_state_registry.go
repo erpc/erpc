@@ -52,6 +52,22 @@ var ErrUnsupportedAtomicKV = errors.New("shared state backend does not support a
 // MaxTotalSize bounds.
 var ErrSharedStateCapacityExceeded = errors.New("shared state memory capacity exceeded")
 
+// CounterOwnerPersister is optionally implemented by connectors with a single
+// elected KV owner per counter key (e.g. direct P2P mesh). When a remote
+// broadcast is accepted by counter.processNewState on that owner, the owner
+// persists the accepted state into KV so late-joining replicas bootstrap the
+// exact counter state without extra broadcasts or bypassing rollback guards.
+type CounterOwnerPersister interface {
+	IsCounterOwner(key string) bool
+}
+
+// PeerAdmissionNotifier is optionally implemented by peer-mesh connectors so
+// SharedStateRegistry can re-fetch initial counter values once peers complete
+// their identity handshake after startup.
+type PeerAdmissionNotifier interface {
+	OnPeerAdmitted(fn func())
+}
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
 	// GetValue reads a shared record stored under key (scoped to clusterKey).
@@ -190,7 +206,7 @@ func newSharedStateRegistryWithConnector(
 		localKV = newLocalEphemeralStoreWithLimits(maxItems, maxBytes)
 	}
 
-	return &sharedStateRegistry{
+	r := &sharedStateRegistry{
 		appCtx:          appCtx,
 		logger:          lg,
 		clusterKey:      cfg.ClusterKey,
@@ -204,6 +220,25 @@ func newSharedStateRegistryWithConnector(
 		updateMaxWait:   updateMaxWait,
 		initializer:     util.NewInitializer(appCtx, lg, nil),
 	}
+	if notifier, ok := connector.(PeerAdmissionNotifier); ok {
+		notifier.OnPeerAdmitted(r.refreshAllInitialValues)
+	}
+	return r
+}
+
+func (r *sharedStateRegistry) refreshAllInitialValues() {
+	r.variables.Range(func(_, v any) bool {
+		counter, ok := v.(*counterInt64)
+		if !ok || counter == nil {
+			return true
+		}
+		r.refreshes.Go(func() {
+			ctx, cancel := context.WithTimeout(r.appCtx, r.fallbackTimeout)
+			defer cancel()
+			_ = r.fetchInitialValue(ctx, counter)
+		})
+		return true
+	})
 }
 
 func resolveSharedStateInstanceID() string {
@@ -263,32 +298,36 @@ func (r *sharedStateRegistry) buildInitialValueTask(counter *counterInt64) *util
 	return util.NewBootstrapTask(
 		r.getInitialValueTaskName(counter),
 		func(ctx context.Context) error {
-			raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
-			if err != nil {
-				if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
-					r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
-					return nil
-				}
-				r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
-				return err
-			}
-
-			st, ok := parseCounterState(counter.key, raw)
-			if !ok {
-				r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
-				return nil
-			}
-
-			r.logger.Debug().
-				Str("key", counter.key).
-				Int64("value", st.Value).
-				Int64("updatedAt", st.UpdatedAt).
-				Str("updatedBy", st.UpdatedBy).
-				Msg("fetched initial value for counter")
-			counter.processNewState(UpdateSourceInitialFetch, st)
-			return nil
+			return r.fetchInitialValue(ctx, counter)
 		},
 	)
+}
+
+func (r *sharedStateRegistry) fetchInitialValue(ctx context.Context, counter *counterInt64) error {
+	raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
+	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
+			r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
+			return nil
+		}
+		r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
+		return err
+	}
+
+	st, ok := parseCounterState(counter.key, raw)
+	if !ok {
+		r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
+		return nil
+	}
+
+	r.logger.Debug().
+		Str("key", counter.key).
+		Int64("value", st.Value).
+		Int64("updatedAt", st.UpdatedAt).
+		Str("updatedBy", st.UpdatedBy).
+		Msg("fetched initial value for counter")
+	counter.processNewState(UpdateSourceInitialFetch, st)
+	return nil
 }
 
 func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
@@ -339,7 +378,11 @@ func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
 					Int64("updatedAt", newValue.UpdatedAt).
 					Str("updatedBy", newValue.UpdatedBy).
 					Msg("received new value from shared state sync")
-				counter.processNewState(UpdateSourceRemoteSync, newValue)
+				if counter.processNewState(UpdateSourceRemoteSync, newValue) {
+					if owner, ok := r.connector.(CounterOwnerPersister); ok && owner.IsCounterOwner(counter.key) {
+						_, _ = counter.storeRemoteState(counter.localState())
+					}
+				}
 			}
 		}
 	}()

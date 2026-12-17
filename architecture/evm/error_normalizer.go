@@ -83,7 +83,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		var err *common.ErrJsonRpcExceptionExternal
 		if jr != nil && jr.Error != nil {
 			err = jr.Error
-			if ver := getVendorSpecificErrorIfAny(r, nr, jr, details); ver != nil {
+			if ver := getVendorSpecificErrorIfAny(r, nr, jr, upstream, details); ver != nil {
 				return ver
 			}
 		} else {
@@ -124,6 +124,8 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 				msg += " Data: " + fmt.Sprintf("%v", err.Data)
 			}
 		}
+
+		ml := strings.ToLower(msg)
 
 		if epoch, ok := nullRoundEpoch(code, err); ok {
 			md := common.NewErrEndpointMissingData(
@@ -243,6 +245,32 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			)
 		}
 
+		// -38026 (ClientLimitExceededError, e.g. "Client adjustable limit reached"
+		// or "simulation gas limit exceeded"): eth_simulateV1's standard error when
+		// a request exceeds a node-configured limit such as --rpc.gascap. Match the
+		// exact code before broad message heuristics (like "limit exceeded" -> -32005)
+		// while preserving HTTP 402/429 transport handling. Fail over immediately
+		// across upstreams without retrying the refusing upstream or voting in
+		// consensus; on non-consensus forwarding, -38026 is preserved if all refuse.
+		if code == -38026 && r.StatusCode != 402 && r.StatusCode != 429 {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					code,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if se, ok := execErr.(common.StandardError); ok {
+				if base := se.Base(); base != nil {
+					base.WithRetryableTowardNetwork(true)
+					base.WithRetryableTowardUpstream(false)
+				}
+			}
+			return execErr
+		}
+
 		if r.StatusCode == 402 ||
 			strings.Contains(msg, "reached the free tier") ||
 			strings.Contains(msg, "Monthly capacity limit") ||
@@ -275,7 +303,11 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "upgrade your tier") ||
 			strings.Contains(msg, "rate limit") ||
 			strings.Contains(msg, "too many requests") ||
-			strings.Contains(msg, "limit exceeded") {
+			strings.Contains(msg, "limit exceeded") ||
+			// Node/proxy worker-pool saturation (e.g. "failure to submit eth_call
+			// to thread pool: queue size exceeded"): capacity limit, not a server
+			// bug, so throttle-rate tracking and failover apply.
+			strings.Contains(ml, "queue size exceeded") {
 			return common.NewErrEndpointCapacityExceeded(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -498,6 +530,34 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			}
 			return execErr
 		}
+		// The same halts in go-ethereum's wording (core/vm/errors.go). As
+		// server-side exceptions each was asked of every upstream again on
+		// each retry.
+		if strings.Contains(msg, "invalid jump destination") ||
+			strings.Contains(msg, "stack underflow") ||
+			strings.Contains(msg, "stack limit reached") ||
+			strings.Contains(msg, "invalid opcode") ||
+			strings.Contains(msg, "write protection") ||
+			strings.Contains(msg, "return data out of bounds") ||
+			strings.Contains(msg, "max call depth exceeded") {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorEvmReverted,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if nr != nil && nr.Request() != nil {
+				if m, _ := nr.Request().Method(); strings.ToLower(m) == "eth_sendrawtransaction" {
+					if re, ok := execErr.(common.RetryableError); ok {
+						return re.WithRetryableTowardNetwork(true)
+					}
+				}
+			}
+			return execErr
+		}
 
 		//----------------------------------------------------------------
 		// "Duplicate transaction / nonce" errors for eth_sendRawTransaction idempotency
@@ -507,7 +567,6 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// idempotent success but a node-local refusal (see the mempool branch below)
 		//----------------------------------------------------------------
 
-		ml := strings.ToLower(msg)
 		if strings.Contains(ml, "already known") ||
 			strings.Contains(ml, "known transaction") ||
 			strings.Contains(ml, "already imported") ||
@@ -715,7 +774,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "out of gas") ||
 			strings.Contains(msg, "gas too low") ||
 			strings.Contains(msg, "gas required exceeds allowance") ||
-			strings.Contains(msg, "IntrinsicGas") {
+			strings.Contains(msg, "IntrinsicGas") ||
+			// go-ethereum's --rpc.txfeecap: "tx fee (X ether) exceeds the
+			// configured cap (Y ether)". Node configuration, so another
+			// upstream may accept the broadcast; as a server-side exception
+			// one send asked every upstream again on each retry (24 calls).
+			strings.Contains(msg, "exceeds the configured cap") {
 
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
@@ -790,7 +854,14 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// caller saw ErrUpstreamsExhausted instead of the node's reason.
 		//----------------------------------------------------------------
 
-		if strings.Contains(ml, "gas exceeds provider limit") {
+		// revm reports the same class as "…OutOfGas(N)" (BasicOutOfGas,
+		// MemoryOutOfGas, …), e.g. "Failed to call:
+		// InvalidTransaction(BasicOutOfGas(30000000))": the call ran out at
+		// the node's gas budget N, which vendors set differently (30M and 50M
+		// seen on one chain). As a server-side exception one such eth_call or
+		// eth_estimateGas asked every upstream again on each retry: 12-15
+		// calls, 3.6 s.
+		if strings.Contains(ml, "gas exceeds provider limit") || strings.Contains(msg, "OutOfGas(") {
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -846,8 +917,12 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					upstream,
 				)
 			} else {
-				// by default, we retry this type of client-side exception, as the root cause
-				// might be an unsupported method or missing data, that another upstream might support.
+				// The root cause is usually data this upstream lacks or a method it
+				// does not serve ("entity not found" on debug_traceBlockByNumber
+				// from a node that has not traced the block): another upstream
+				// may answer. Ask each upstream once (a client-side error is
+				// never re-asked of the same upstream) rather than stopping once
+				// two upstreams agree, which two nodes missing the same block do.
 				return common.NewErrEndpointClientSideException(
 					common.NewErrJsonRpcExceptionInternal(
 						int(code),
@@ -856,7 +931,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 						nil,
 						details,
 					),
-				)
+				).WithRetryableTowardNetwork(true)
 			}
 		}
 
@@ -889,6 +964,64 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 					details,
 				),
 			)
+		}
+
+		//----------------------------------------------------------------
+		// Plural "are disabled" feature/capability errors
+		//----------------------------------------------------------------
+		// Handled outside the "not found" block so disabled features such as
+		// "Custom tracers are disabled by default" or "State overrides are
+		// disabled" are never misclassified as ErrEndpointMissingData and
+		// never shadow explicit -32601 unsupported errors above.
+		if strings.Contains(ml, " are disabled") || strings.HasPrefix(ml, "are disabled") {
+			if strings.Contains(ml, "tracer") {
+				// Custom/block/transaction tracers disabled on this upstream:
+				// fail over once to peers without marking the whole debug_*
+				// method unsupported (preserving built-in callTracer routing).
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorClientSideException,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(true)
+			}
+			if strings.Contains(ml, "method") || strings.Contains(ml, "module") {
+				return common.NewErrEndpointUnsupported(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorUnsupportedException,
+						err.Message,
+						nil,
+						details,
+					),
+				)
+			}
+			if strings.Contains(ml, "transaction") {
+				// Deterministic chain/node transaction-type rejections such as
+				// "Legacy transactions are disabled" or "Blob transactions are
+				// disabled" must not be retried as missing data or replayed.
+				return common.NewErrEndpointClientSideException(
+					common.NewErrJsonRpcExceptionInternal(
+						int(code),
+						common.JsonRpcErrorInvalidArgument,
+						err.Message,
+						nil,
+						details,
+					),
+				).WithRetryableTowardNetwork(false)
+			}
+			return common.NewErrEndpointClientSideException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorClientSideException,
+					err.Message,
+					nil,
+					details,
+				),
+			).WithRetryableTowardNetwork(true)
 		}
 
 		//----------------------------------------------------------------
@@ -1350,14 +1483,24 @@ func getVendorSpecificErrorIfAny(
 	rp *http.Response,
 	nr *common.NormalizedResponse,
 	jr *common.JsonRpcResponse,
+	upstream common.Upstream,
 	details map[string]interface{},
 ) error {
+	if nr == nil {
+		return nil
+	}
 	req := nr.Request()
 	if req == nil {
 		return nil
 	}
 
-	ups := req.LastUpstream()
+	ups := upstream
+	if ups == nil {
+		ups = nr.Upstream()
+	}
+	if ups == nil {
+		ups = req.LastUpstream()
+	}
 	if ups == nil {
 		return nil
 	}

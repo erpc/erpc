@@ -468,9 +468,12 @@ func TestNetwork_Multiplexer_SkipsNonRetryableWrites(t *testing.T) {
 		inFlightRequests: &sync.Map{},
 	}
 	cases := map[string]bool{
-		"eth_newFilter":   true,
-		"sendTransaction": true,
-		"eth_call":        false,
+		"eth_newFilter":          true,
+		"requestAirdrop":         true,
+		"eth_sendRawTransaction": true,
+		"sendTransaction":        true,
+		"sendRawTransaction":     true,
+		"eth_call":               false,
 	}
 	for method, skip := range cases {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[]}`))

@@ -610,18 +610,27 @@ func TestCovJsonrpcRequest_MarkUpstreamCompleted(t *testing.T) {
 		assert.Same(t, up, again)
 	})
 
-	t.Run("emptyish without parsed json-rpc records missing data", func(t *testing.T) {
+	t.Run("present scalar zero does not record fake missing data", func(t *testing.T) {
 		r := NewNormalizedRequest([]byte(`{"method":"eth_call","id":1}`))
 		r.SetUpstreams([]Upstream{up})
 		_, err := r.NextUpstream()
 		require.NoError(t, err)
-		// A response whose body never parses still exposes a json-rpc error object;
-		// an emptyish result is recorded as missing data.
-		resp := NewNormalizedResponse().WithJsonRpcResponse(MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x"`), nil))
+		resp := NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`"0x"`), nil))
+		r.MarkUpstreamCompleted(ctx, up, resp, nil)
+		_, ok := r.ErrorsByUpstream.Load(up)
+		assert.False(t, ok, "valid scalar zero 0x must not record synthetic ErrEndpointMissingData")
+	})
+
+	t.Run("absent null result records missing data", func(t *testing.T) {
+		r := NewNormalizedRequest([]byte(`{"method":"eth_getBlockByNumber","id":1}`))
+		r.SetUpstreams([]Upstream{up})
+		_, err := r.NextUpstream()
+		require.NoError(t, err)
+		resp := NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
 		r.MarkUpstreamCompleted(ctx, up, resp, nil)
 		v, ok := r.ErrorsByUpstream.Load(up)
 		require.True(t, ok)
 		assert.True(t, HasErrorCode(v.(error), ErrCodeEndpointMissingData))
-		assert.Contains(t, v.(error).Error(), "emptyish")
+		assert.Contains(t, v.(error).Error(), "absent")
 	})
 }

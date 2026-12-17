@@ -1,7 +1,6 @@
 package evm
 
 import (
-	"bytes"
 	"context"
 	"strings"
 	"time"
@@ -59,16 +58,15 @@ func AnswersAtOnce(rq *common.NormalizedRequest) bool {
 	return strings.EqualFold(method, "eth_getBlockByNumber")
 }
 
-// NullTxLookup reports whether rq looks a transaction up by its hash
-// (eth_getTransactionReceipt, eth_getTransactionByHash), whose null from
-// every routed upstream is the answer where integrity enables
-// integrity.NullTxLookup (NullTxLookupOn, spec §6.4 null tx lookup). A block
-// or a mempool may gain it later, which the client's next ask finds; asked
-// again within the request, the same upstreams find it only if it landed
-// during the request.
+// NullTxLookup reports whether rq looks a transaction up by its hash/signature
+// (EVM eth_getTransactionReceipt / eth_getTransactionByHash, SVM
+// getTransaction / getConfirmedTransaction).
 func NullTxLookup(rq *common.NormalizedRequest) bool {
+	if rq == nil {
+		return false
+	}
 	method, _ := rq.Method()
-	return strings.EqualFold(method, "eth_getTransactionReceipt") || strings.EqualFold(method, "eth_getTransactionByHash")
+	return common.IsTxLookupMethod(method)
 }
 
 // ShortCircuitsFuture reports whether a future block on rq gets null with
@@ -85,30 +83,36 @@ func ShortCircuitsFuture(rq *common.NormalizedRequest) bool {
 	return AnswersAtOnce(rq)
 }
 
-// RefusalMiss reports whether result, method's answer for a block above
-// Firm, is a node's miss of that block (spec §6.4): null or nothing, what
-// a node lacking the block answers a lookup by block (the block, its
-// receipts, a transaction in it); for a range query (eth_getLogs,
-// trace_filter), also an empty array, what a node behind the range
-// answers. Any other empty value is the block's answer: eth_call's 0x, a
-// zero balance or nonce, an empty block's [] receipts or traces; a node
-// that lacks the block errors instead. Counted as misses, arc-mainnet's
-// `eth_call`s of 0x at a thin Head took 2-5 attempts each (277
-// thin_missing on image 22).
-func RefusalMiss(method string, result []byte) bool {
-	switch r := bytes.TrimSpace(result); {
-	case len(r) == 0 || bytes.Equal(r, []byte("null")):
+// IsRefusalMiss reports whether a response with presence for method on a block
+// above Firm is a node's miss of that block (spec §6.4): ResultAbsent (null or
+// missing body) for any method, or ResultEmptySet ("[]") for range queries
+// (eth_getLogs, trace_filter) where a node behind the range answers [].
+// ResultPresent (including valid scalar zeros like 0x, 0x0) and block-collection
+// empty arrays (handled separately via HasVerifiedEmptyBlock) are never
+// refusal misses.
+func IsRefusalMiss(method string, presence common.ResultPresence) bool {
+	switch presence {
+	case common.ResultAbsent:
 		return true
-	case bytes.Equal(r, []byte("[]")):
+	case common.ResultEmptySet:
 		return IsRangeQuery(method)
+	default:
+		return false
 	}
-	return false
 }
 
 // IsRangeQuery reports whether method queries a block range (eth_getLogs,
 // trace_filter), whose upstreams the range check admits (spec §6.4 Sites).
 func IsRangeQuery(method string) bool {
 	return method == "eth_getLogs" || isTraceFilterMethod(method)
+}
+
+func isRangeRequest(rq *common.NormalizedRequest) bool {
+	if rq == nil {
+		return true
+	}
+	method, _ := rq.Method()
+	return IsRangeQuery(method)
 }
 
 // DecideHeadRefusal applies the refusal rule to block n on head h of
@@ -120,15 +124,19 @@ func IsRangeQuery(method string) bool {
 // can have made since each counted report, is future at once: no counted
 // upstream can hold it yet, however stale its report, and none is Asked.
 // A report age that is unknown bounds nothing, and until the first block
-// time sample none is known (spec §6.4). With wait, an n in the near future
-// waits for the ceiling to reach it, at most W, as the lane's read ahead,
-// whose one head fetch every such read shares, and is decided again on
-// the ceiling the wait saw: still above it, n is future; Latest stays the
-// request's own (spec §7). Without wait, a near n above a report 1 bt old
-// or older, or at most 2 above the ceiling, is in the band, the cheaper way
-// to be wrong. A band block is the lane's read ahead too, in the background.
-// rq, the request whose block n is, reads the pin once for all its readers
-// (NormalizedRequest.EvmPinned); nil for a range's bound.
+// time sample none is known (spec §6.4). A near n at most 2 above the
+// ceiling on a non-range single-block read enters the band at once — a node
+// can hold such a block before a poll-only instance's report shows it, and a
+// non-AnswersAtOnce miss still sweeps and waits via bandNext instead of
+// short-circuiting to null. With wait, any other near n (range queries, or
+// single-block reads more than 2 above the ceiling) waits for the ceiling to
+// reach it, at most W, as the lane's read ahead, whose one head fetch every
+// such read shares, and is decided again on the ceiling the wait saw: still
+// above it, n is future; Latest stays the request's own (spec §7). Without
+// wait, a near n above a report 1 bt old or older is also in the band, the
+// cheaper way to be wrong. A band block is the lane's read ahead too, in the
+// background. rq, the request whose block n is, reads the pin once for all its
+// readers (NormalizedRequest.EvmPinned); nil for a range's bound.
 func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool, rq *common.NormalizedRequest) *common.HeadRefusal {
 	net, _ := nw.(headRefuser)
 	bt, cold := health.ColdBlockTime, true
@@ -150,9 +158,11 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 		switch {
 		case !nearFuture(h, bt, n, now):
 			v.Rule = common.HeadFuture
-		case !wait && n-h.Ceiling <= 2:
+		case n-h.Ceiling <= 2 && (!wait || !isRangeRequest(rq)):
 			// A node can hold such a block before its report shows it, and
-			// an instance with no push feed reads reports late.
+			// an instance with no push feed reads reports late. Range queries
+			// still wait for the ceiling so a lagging node is never asked for
+			// a partial range.
 			v.Rule = common.HeadBand
 		case wait && net != nil:
 			h.Ceiling, h.OldestReportAt = net.EvmAwaitCeiling(ctx, sel, n)

@@ -53,7 +53,7 @@ func TestCovJsonrpcResponse_NilReceiverAccessors(t *testing.T) {
 	r.MarkIntegrityRejected()
 	assert.False(t, r.IsIntegrityRejected())
 	assert.True(t, r.IsObjectNull(ctx))
-	assert.True(t, r.IsResultEmptyish(ctx), "nil response has no result")
+	assert.Equal(t, ResultAbsent, r.ResultPresence(ctx), "nil response has no result")
 	n, err := r.WriteTo(&bytes.Buffer{})
 	assert.Zero(t, n)
 	assert.ErrorContains(t, err, "unexpected nil response")
@@ -247,7 +247,7 @@ func TestCovJsonrpcResponse_EmptyishAndObjectNull(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := NewNormalizedResponse().WithJsonRpcResponse(tc.jrr)
-			assert.Equal(t, tc.emptyish, r.IsResultEmptyish(ctx))
+			assert.Equal(t, tc.emptyish, r.ResultPresence(ctx) != ResultPresent)
 			assert.Equal(t, tc.objectNull, r.IsObjectNull(ctx))
 			assert.Equal(t, tc.objectNull, r.IsObjectNull())
 		})

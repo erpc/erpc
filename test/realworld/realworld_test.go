@@ -84,6 +84,7 @@ type phaseSpec struct {
 // set the run's wall start at once.
 func catalogue() []phaseSpec {
 	return []phaseSpec{
+		{"c21", 15751, []spec{c21()}},
 		{"c17", 12501, []spec{c17()}},
 		{"p12", 12801, []spec{p12()}},
 		{"head", 9901, []spec{u12(), u14(), u19(), p1(), p5(), p6(), p10()}},

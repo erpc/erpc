@@ -72,7 +72,7 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 		}
 		return common.UpstreamOutcomeServerError
 	}
-	if resp != nil && resp.IsResultEmptyish() {
+	if resp != nil && resp.ResultPresence() != common.ResultPresent {
 		return common.UpstreamOutcomeEmpty
 	}
 	return common.UpstreamOutcomeSuccess
@@ -215,6 +215,14 @@ type Upstream struct {
 	evmMulticall3        *evm.Multicall3Batcher
 	// True after successful chainId detection/validation; enables short-circuit in EvmGetChainId.
 	chainIdValidated atomic.Bool
+	// chainIdUnsupportedLogged: the configured chainId stood in for an
+	// eth_chainId the endpoint does not serve, and that was logged.
+	chainIdUnsupportedLogged atomic.Bool
+	// permanentChainIdFailures counts consecutive unauthorized/billing failures
+	// during eth_chainId detection so revoked keys or suspended accounts stop
+	// retrying once confirmed across multiple attempts, while single-attempt
+	// provider blips still recover.
+	permanentChainIdFailures atomic.Int32
 	// Highest block at which the integrity state probe PROVED this upstream
 	// holds the state trie (0 = never proven). See EvmStateProvenBlock.
 	stateProvenBlock atomic.Int64
@@ -719,9 +727,12 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 		tryForward := func(
 			ctx context.Context,
 			isHedge bool,
+			attempt int,
 		) (resp *common.NormalizedResponse, retErr error) {
 			st := nrq.ExecState()
 			snap := st.Snapshot()
+			upstreamRetries := snap.UpstreamRetries + snap.NetworkRetries
+			upstreamHedges := snap.UpstreamHedges + snap.NetworkHedges
 			attemptStart := time.Now()
 			// Defer the participant record. We capture the named-return
 			// (resp, retErr) at exit so the outcome reflects the actual
@@ -731,7 +742,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					return
 				}
 				outcome := classifyUpstreamOutcome(resp, retErr)
-				reason := deriveSelectionReason(ctx, isHedge, snap.Retries)
+				reason := deriveSelectionReason(ctx, isHedge, upstreamRetries)
 				errCode := ""
 				errDetail := ""
 				if retErr != nil {
@@ -760,8 +771,8 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					Outcome:     outcome,
 					Reason:      reason,
 					IsHedge:     isHedge || isHedgeAttempt,
-					IsRetry:     snap.Retries > 0,
-					AttemptIdx:  snap.Attempts,
+					IsRetry:     upstreamRetries > 0,
+					AttemptIdx:  attempt,
 					ErrorCode:   errCode,
 					ErrorDetail: errDetail,
 					CreditUnits: creditUnits,
@@ -778,7 +789,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					method,
 					string(outcome),
 					boolStr(isHedge || isHedgeAttempt),
-					boolStr(snap.Retries > 0),
+					boolStr(upstreamRetries > 0),
 					finality.String(),
 				).Inc()
 				telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
@@ -844,7 +855,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				u.NetworkLabel(),
 				cfg.Id,
 				method,
-				strconv.Itoa(snap.Attempts),
+				strconv.Itoa(attempt),
 				nrq.CompositeType(),
 				finality.String(),
 				nrq.UserId(),
@@ -1001,13 +1012,22 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					u.NetworkId(),
 					method,
 					time.Since(startTime),
-					snap.Attempts,
-					snap.Retries,
-					snap.Hedges,
+					attempt,
+					upstreamRetries,
+					upstreamHedges,
 				)
 			} else {
-				emptyish := nrs.IsResultEmptyish()
-				if emptyish {
+				presence := nrs.ResultPresence(ctx)
+				telemetry.CounterHandle(telemetry.MetricUpstreamResultPresenceTotal,
+					u.ProjectId,
+					u.VendorName(),
+					u.NetworkLabel(),
+					cfg.Id,
+					method,
+					finality.String(),
+					presence.String(),
+				).Inc()
+				if presence != common.ResultPresent {
 					telemetry.MetricUpstreamEmptyResponseTotal.WithLabelValues(
 						u.ProjectId,
 						u.VendorName(),
@@ -1019,9 +1039,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 						nrq.AgentName(),
 					).Inc()
 				}
-				// Empty responses shouldn't contribute to latency quantiles — fast empty
-				// returns reflect data absence, not superior upstream performance.
-				timer.ObserveDuration(isSuccess && !emptyish)
+				// Absent (null) responses reflect missing data rather than genuine execution
+				// speed, so exclude them from latency quantiles; valid scalar zeros and empty
+				// sets (ResultPresent / ResultEmptySet) are real work and DO update quantiles,
+				// preventing empty-sketch scoring inversions.
+				timer.ObserveDuration(isSuccess && presence != common.ResultAbsent)
 			}
 
 			if isSuccess {
@@ -1461,6 +1483,21 @@ func (u *Upstream) configMethodSupport(method string) (methodSupport, error) {
 	return s, nil
 }
 
+// permanentChainIdFailureThreshold is the number of consecutive authorization
+// or billing failures during eth_chainId bootstrap before the upstream task is
+// marked fatal. Requiring multiple consecutive attempts keeps transient
+// gateway/CDN auth blips recoverable while stopping permanently revoked keys
+// or suspended accounts from hammering upstream endpoints indefinitely.
+const permanentChainIdFailureThreshold = 3
+
+func isPermanentChainIdError(err error) bool {
+	return common.HasErrorCode(
+		err,
+		common.ErrCodeEndpointUnauthorized,
+		common.ErrCodeEndpointBillingIssue,
+	)
+}
+
 func (u *Upstream) detectFeatures(ctx context.Context) error {
 	cfg := u.Config()
 
@@ -1474,19 +1511,39 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 			cfg.Evm = &common.EvmUpstreamConfig{}
 		}
 		nid, err := u.EvmGetChainId(ctx)
+		if err != nil && cfg.Evm.ChainId > 0 && common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			// A send-only endpoint (e.g. a sequencer) refuses eth_chainId; the
+			// configured chain id stands, as no answer contradicts it.
+			if u.chainIdUnsupportedLogged.CompareAndSwap(false, true) {
+				u.logger.Info().Err(err).Int64("chainId", cfg.Evm.ChainId).
+					Msg("upstream does not support eth_chainId, registering it with the configured chainId")
+			}
+			nid, err = strconv.FormatInt(cfg.Evm.ChainId, 10), nil
+		}
 		if err != nil {
-			// RPC / network failure — potentially transient (provider outage,
-			// rate limit during startup, DNS blip). Leave the init error
-			// unwrapped so the Initializer's auto-retry loop can keep trying;
-			// the upstream will self-heal if the provider recovers.
-			return common.NewErrUpstreamClientInitialization(
+			initErr := common.NewErrUpstreamClientInitialization(
 				&common.BaseError{
 					Code:  "ErrUpstreamChainIdDetectionFailed",
 					Cause: err,
 				},
 				u,
 			)
+			if isPermanentChainIdError(err) {
+				if u.permanentChainIdFailures.Add(1) >= permanentChainIdFailureThreshold {
+					// Sustained authorization/billing failure won't self-heal without
+					// operator/key intervention; mark fatal so the Initializer stops
+					// hammering the dead endpoint indefinitely.
+					return common.NewTaskFatal(initErr)
+				}
+			} else {
+				u.permanentChainIdFailures.Store(0)
+			}
+			// Transient RPC/network failure (provider outage, startup rate limit,
+			// DNS blip, or first auth hiccup). Leave unwrapped so the Initializer's
+			// auto-retry loop can self-heal if the provider recovers.
+			return initErr
 		}
+		u.permanentChainIdFailures.Store(0)
 		realChainID, err := strconv.ParseInt(nid, 0, 64)
 		if err != nil {
 			// Upstream returned a non-numeric chainId — won't self-heal on

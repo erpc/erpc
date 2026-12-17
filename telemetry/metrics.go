@@ -42,8 +42,14 @@ var (
 	MetricUpstreamEmptyResponseTotal = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "upstream_request_empty_response_total",
-		Help:      "Total number of empty responses from upstreams.",
+		Help:      "Total number of non-present (empty_set or absent) responses from upstreams.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "user", "agent_name"})
+
+	MetricUpstreamResultPresenceTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "upstream_result_presence_total",
+		Help:      "Total number of successful upstream JSON-RPC responses by semantic ResultPresence (present, empty_set, absent).",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "presence"})
 
 	MetricUpstreamBlockHeadLag = DefineGauge(prometheus.GaugeOpts{
 		Namespace: "erpc",
@@ -193,6 +199,12 @@ var (
 		Help:      "Bytes of subscription notifications received from upstreams, before dedup.",
 	}, []string{"project", "network", "upstream", "kind"})
 
+	MetricUpstreamSubscriptionHeadsSupersededTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "upstream_subscription_heads_superseded_total",
+		Help:      "newHeads pushes dropped before intake: with 64 heads queued for intake, a newer push supersedes the oldest queued one.",
+	}, []string{"project", "network", "upstream"})
+
 	MetricSubscriptionDedupDroppedTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "subscription_dedup_dropped_total",
@@ -319,22 +331,29 @@ var (
 		Help:      "Blocks between the network-wide chain tracker's highest pin and its view's Head.",
 	}, []string{"project", "network"})
 
+	MetricNetworkPollDemand = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "network_poll_demand",
+		Help:      "1 while the network has poll demand on this instance (a client request within pollDemandCooldown, or an open tap), 0 in a quiet spell, when its upstreams' state polls stop.",
+	}, []string{"project", "network"})
+
 	// MetricHeadClockTotal counts a lane's block clock fetches, one per
-	// answer, by kind (rung, probe, retry, vote, catch_up, guarantee,
-	// holder, edge, cold, held: a by-hash answer's block fetched by number,
-	// ahead: the shared early fetch, its block by number) and outcome: new
-	// (a new block), early (a rung's, probe's or retry's answer: the block
-	// was not there yet; an ahead fetch answered null), behind (another
-	// channel brought the block first), same (another kind's answer
-	// brought none), failed, joined (another fetch met the Ask: no fetch),
-	// dropped (answered after a clock reset), and skipped_push (a probe a
-	// push or another local fetch made needless: no fetch). Fetches are
-	// every outcome but joined and skipped_push.
+	// answer, by the upstream asked, kind (rung, probe, retry, vote,
+	// catch_up, guarantee, holder, edge, cold, held: a by-hash answer's
+	// block fetched by number, ahead: the shared early fetch, its block by
+	// number) and outcome: new (a new block), early (a rung's, probe's or
+	// retry's answer: the block was not there yet; an ahead fetch answered
+	// null), behind (another channel brought the block first), same
+	// (another kind's answer brought none), failed, joined (another fetch
+	// met the Ask: no fetch), dropped (answered after a clock reset), and
+	// skipped_push (a probe a push or another local fetch made needless:
+	// no fetch, so no upstream). Fetches are every outcome but joined and
+	// skipped_push.
 	MetricHeadClockTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_clock_total",
-		Help:      "Block clock fetches of a lane's chain tracker, by kind (rung, probe, retry, vote, catch_up, guarantee, holder, edge, cold, held, ahead) and outcome (new, early, behind, same, failed, joined, dropped, skipped_push).",
-	}, []string{"project", "network", "lane", "kind", "outcome"})
+		Help:      "Block clock fetches of a lane's chain tracker, by upstream asked (empty for skipped_push), kind (rung, probe, retry, vote, catch_up, guarantee, holder, edge, cold, held, ahead) and outcome (new, early, behind, same, failed, joined, dropped, skipped_push).",
+	}, []string{"project", "network", "lane", "upstream", "kind", "outcome"})
 
 	MetricHeadViewLagSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
 		Namespace: "erpc",
@@ -1105,21 +1124,84 @@ var (
 		Help:      "Total empty eth_getLogs answers the logs gate judged, by verdict: old (the block reached the view head W or more ago; served unjudged), no (headers prove no matching log: an empty block, a zero bloom, or a bloom that misses the filter once receipts proved the network's blooms; served), maybe_alone (the request may select no other upstream, by routing or use-upstream selector, split pieces included; served unconfirmed), maybe_agreed (another holder answered empty; served), maybe_found (another holder answered logs; served), maybe_reasked (no holder answered within W; the first upstream asked again and its answer served). maybe_agreed, maybe_found and maybe_reasked asked other holders one at a time, the next on an error, a null or the hedge delay. The gate runs only where integrity enables the getLogsEmptyGate check.",
 	}, []string{"project", "network", "verdict"})
 
-	// MetricHeadAskTotal counts every head Ask (spec §6.8, §17) by its
-	// caller and how it was met.
+	// MetricHeadAskTotal counts every head Ask (spec §6.8, §17) by the
+	// upstream asked, its caller and how it was met.
 	MetricHeadAskTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_ask_total",
-		Help:      "Total head Asks, by caller (clock, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, pushed).",
-	}, []string{"project", "network", "reason", "outcome"})
+		Help:      "Total head Asks, by upstream asked, caller (clock, poll, refusal, settle) and outcome (fetched, shared_fresh, inflight, backoff, idle, pushed).",
+	}, []string{"project", "network", "upstream", "reason", "outcome"})
 
 	// MetricHeadMeshEventsTotal tracks Regional Redis Head Mesh broadcasts,
 	// follower ingestions, follower poll skips, and automatic fallbacks.
 	MetricHeadMeshEventsTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "head_mesh_events_total",
-		Help:      "Total regional Redis head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback).",
+		Help:      "Total regional head mesh events by network and event (published, received, follower_skip, stale_fallback, lease_error_fallback, and shadow_* comparison/skip counters).",
 	}, []string{"project", "network", "event"})
+
+	MetricHeadMeshPropagationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "head_mesh_propagation_seconds",
+		Help:      "End-to-end head mesh propagation delay from publisher poll send to peer arrival, labeled by mode (active or shadow).",
+		Buckets:   []float64{0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0},
+	}, []string{"project", "network", "mode"})
+
+	MetricMeshPeersActive = DefineGauge(prometheus.GaugeOpts{
+		Namespace: "erpc",
+		Name:      "mesh_peers_active",
+		Help:      "Current number of ready remote peer mesh instances visible in scope (region or global).",
+	}, []string{"scope"})
+
+	MetricMeshPeerEventsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_peer_events_total",
+		Help:      "Total peer mesh lifecycle and circuit-breaker events (admitted, removed, reprobed, breaker_open, breaker_closed).",
+	}, []string{"event"})
+
+	MetricMeshTransportRequestsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_transport_requests_total",
+		Help:      "Total peer mesh direct transport operations by op (push, handshake, store_get, store_put) and outcome (ok, error, timeout, dropped_queue_full, breaker_open).",
+	}, []string{"op", "outcome"})
+
+	MetricMeshTransportDurationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "mesh_transport_duration_seconds",
+		Help:      "Peer mesh direct transport operation latency in seconds by op and outcome.",
+		Buckets:   []float64{0.00025, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25},
+	}, []string{"op", "outcome"})
+
+	MetricMeshTopicMessagesTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_topic_messages_total",
+		Help:      "Total peer mesh topic push messages by topic, direction (sent, received), and outcome (ok, dropped, error).",
+	}, []string{"topic", "direction", "outcome"})
+
+	MetricMeshStoreRequestsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_store_requests_total",
+		Help:      "Total peer mesh pull-on-miss store requests by namespace, direction (client, server), and outcome (hit, miss, verify_failed, error).",
+	}, []string{"namespace", "direction", "outcome"})
+
+	MetricMeshStoreDurationSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "mesh_store_duration_seconds",
+		Help:      "Peer mesh pull-on-miss store lookup duration in seconds.",
+		Buckets:   []float64{0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05},
+	}, []string{"namespace", "outcome"})
+
+	MetricTrackerHeldAnswerTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "tracker_held_answer_total",
+		Help:      "Total client read requests answered directly from ChainTracker memory or peer mesh store without upstream RPCs.",
+	}, []string{"project", "network", "method", "source"})
+
+	MetricMeshHealthHintsTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "mesh_health_hints_total",
+		Help:      "Total peer mesh upstream health hint events by kind (cordon, head_bench, getlogs_range) and outcome (published, applied, ignored_local_fresh, ignored_quorum).",
+	}, []string{"kind", "outcome"})
 
 	// MetricFinalizedUnderQuorumTotal counts each advance of a lane's
 	// served Finalized that fewer voters attested than the quorum asks of
@@ -1332,6 +1414,12 @@ var (
 		Name:      "shadow_response_error_total",
 		Help:      "Total number of shadow upstream requests that resulted in error.",
 	}, []string{"project", "vendor", "network", "upstream", "category", "error"})
+
+	MetricShadowPresenceTransitionTotal = DefineLabeledCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "shadow_presence_transition_total",
+		Help:      "Total mirrored shadow requests classified by client-visible primary_presence -> shadow_presence (present, empty_set, absent, error) for old-vs-new evaluation.",
+	}, []string{"project", "vendor", "network", "upstream", "category", "finality", "primary_presence", "shadow_presence"})
 
 	// Authentication metrics
 	MetricAuthFailedTotal = DefineLabeledCounter(prometheus.CounterOpts{

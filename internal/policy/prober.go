@@ -267,8 +267,9 @@ func (p *Prober) tryReserveProbe(u common.Upstream, cfg *ProbeConfig) bool {
 		return false
 	}
 
-	// Per-upstream opt-out via routing.probe: off.
-	if cu := u.Config(); cu != nil && cu.Routing != nil && cu.Routing.Probe == common.ProbeModeOff {
+	// Per-upstream opt-out via routing.probe: off, and an upstream that
+	// takes no request of eRPC's own (evm.skipStatePoller).
+	if cu := u.Config(); cu != nil && (cu.Routing != nil && cu.Routing.Probe == common.ProbeModeOff || cu.Evm.StatePollerSkipped()) {
 		telemetry.MetricSelectionProbeSkipped.WithLabelValues(p.networkID, "opt_out").Inc()
 		return false
 	}
@@ -444,10 +445,9 @@ func isProbeUnsafeMethod(method string) bool {
 	if method == "" {
 		return true // unknown method → skip
 	}
-	// SVM write set (bare, unprefixed names): sendTransaction,
-	// sendRawTransaction, requestAirdrop. Mirroring a broadcast is a
-	// duplicate wire send; mirroring requestAirdrop double-airdrops.
-	if svm.IsNonRetryableWriteMethod(method) {
+	// Never mirror any signed transaction broadcast (EVM or SVM) or
+	// non-idempotent SVM write (requestAirdrop) as a background probe.
+	if common.IsTxBroadcastMethod(method) || svm.IsNonRetryableWriteMethod(method) {
 		return true
 	}
 	// Lowercase prefix check — covers eth_sendRawTransaction,

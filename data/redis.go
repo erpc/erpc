@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1200,3 +1201,63 @@ func (r *RedisConnector) scanUnlinkPattern(ctx context.Context, pattern string, 
 	}
 	return matched, deleted, nil
 }
+
+// PublishRaw publishes opaque bytes to a Redis pub/sub channel.
+func (r *RedisConnector) PublishRaw(ctx context.Context, channel string, payload []byte) error {
+	if err := r.checkReady(); err != nil {
+		return err
+	}
+	pctx, cancel := context.WithTimeout(ctx, r.setTimeout)
+	defer cancel()
+	if err := r.client.Load().Publish(pctx, channel, payload).Err(); err != nil {
+		r.markConnectionAsLostIfNecessary(err)
+		return err
+	}
+	return nil
+}
+
+// SubscribeRaw subscribes to a Redis pub/sub channel and delivers raw payload
+// bytes until ctx or the returned cleanup function is called.
+func (r *RedisConnector) SubscribeRaw(ctx context.Context, channel string) (<-chan []byte, func(), error) {
+	if err := r.checkReady(); err != nil {
+		return nil, nil, err
+	}
+	client := r.client.Load()
+	ps := client.Subscribe(ctx, channel)
+	if _, err := ps.Receive(ctx); err != nil {
+		_ = ps.Close()
+		r.markConnectionAsLostIfNecessary(err)
+		return nil, nil, err
+	}
+	out := make(chan []byte, 256)
+	subCtx, cancel := context.WithCancel(ctx)
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			cancel()
+			_ = ps.Close()
+		})
+	}
+	go func() {
+		defer close(out)
+		defer cleanup()
+		ch := ps.Channel()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				payload := []byte(msg.Payload)
+				select {
+				case out <- payload:
+				default:
+				}
+			}
+		}
+	}()
+	return out, cleanup, nil
+}
+

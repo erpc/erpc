@@ -17,7 +17,7 @@ import (
 func TestUpstreamExecutor_InternalRequestsSkipBreaker(t *testing.T) {
 	lg := zerolog.Nop()
 	serverErr := common.NewErrEndpointServerSideException(errors.New("boom"), nil, 500)
-	inner := func(context.Context, bool) (*common.NormalizedResponse, error) { return nil, serverErr }
+	inner := func(context.Context, bool, int) (*common.NormalizedResponse, error) { return nil, serverErr }
 
 	run := func(internal bool) failsafe.State {
 		ex, err := NewUpstreamExecutor(&common.FailsafeConfig{

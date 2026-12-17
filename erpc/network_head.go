@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -47,11 +48,14 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // of req gets that value, so retries, hedges, the cache key and
 // interpolation all see the same Latest. A request naming the finalized
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
-// Finality). A read of latest (evm.ReadsLatest), one naming the finalized
-// tag too, is the block clock's demand (§6.8); the first after W
-// without demand waits for the view to reach the idle edge's fetch,
-// before the cache: a cache hit is pinned to that Head too. A head number
-// never waits. A network-wide client request's
+// Finality). A read of latest (evm.ReadsLatest) is the block clock's
+// demand (§6.8); the first after W without demand waits for the view to
+// reach the idle edge's fetch, before the cache: a cache hit is pinned to
+// that Head too. A head number waits only on the first read after a quiet
+// spell (§6.8 poll demand); the first finalized-tag read after a quiet
+// spell also runs LatestRead alongside refreshFinalized so viewHead does
+// not clamp the fresh finalized height to the pre-spell Latest. A
+// network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
 // seeds, probes) takes the tracker's own Head, so it neither starts the
@@ -66,11 +70,37 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 		req.ApplyDirectiveDefaults(n.cfg.DirectiveDefaults)
 	}
 	s := n.requestScope(ctx, req)
-	if evm.NamesFinalizedTag(ctx, req) {
+	finalized := evm.NamesFinalizedTag(ctx, req)
+	reads, number := evm.ReadsLatest(ctx, n, req)
+	t := n.laneTracker(s.sel)
+	if finalized && t != nil && t.AwaitingWakeHead() {
+		// viewHead clamps Finalized to Latest, so the first finalized read
+		// after a quiet spell needs a fresh Latest head alongside the
+		// finalized refresh; run both concurrently so the total wait is ≤ W.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
+						"wake-latest-read",
+						fmt.Sprintf("project:%s network:%s", n.projectId, n.networkId),
+						common.ErrorFingerprint(rec),
+					).Inc()
+					n.logger.Error().Interface("panic", rec).Str("stack", string(debug.Stack())).
+						Msg("unexpected panic while waiting for wake head")
+				}
+			}()
+			t.LatestRead(ctx, number || !reads)
+		}()
 		n.refreshFinalized(ctx, s.sel)
-	}
-	if reads, number := evm.ReadsLatest(ctx, n, req); reads {
-		if t := n.laneTracker(s.sel); t != nil {
+		wg.Wait()
+	} else {
+		if finalized {
+			n.refreshFinalized(ctx, s.sel)
+		}
+		if reads && t != nil {
 			t.LatestRead(ctx, number)
 		}
 	}
@@ -390,6 +420,20 @@ func (n *Network) startHeads() {
 	})
 }
 
+// upstreamJoined binds ups's state poller to the network's poll demand
+// (spec §6.8), a shadow upstream's too: its polls cost as much. A regular
+// upstream's head counters are then watched (watchHeadCounters).
+func (n *Network) upstreamJoined(ups *upstream.Upstream) {
+	if n.pollDemand != nil {
+		if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
+			p.BindDemand(n.pollDemand)
+		}
+	}
+	if !ups.Config().IsShadow() {
+		n.watchHeadCounters(ups)
+	}
+}
+
 // watchHeadCounters makes every move of ups's head counters, by a poll, a
 // push or another instance, and every change of its chain-identity cordon,
 // which moves it in or out of the ceiling and the voters, mark its lanes
@@ -490,9 +534,9 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	// The latest axis's lag is main's: the ballot's Freshest less the
 	// served Head. A lane without read demand stops its clock while the
 	// polls move the ballot, and its next read fetches a fresh head, so
-	// it lags by nothing a client reads.
+	// it lags by nothing a client reads, nor without poll demand (§6.8).
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.ClockRuns() && n.PollDemandActive() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -640,7 +684,11 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 		if l.gauges == nil {
 			l.gauges = n.bindLaneGauges(l.label)
 		}
-		l.gauges.finalized.observe(tip, pick.Freshest, l.finalized.age())
+		freshest := pick.Freshest
+		if !n.PollDemandActive() {
+			freshest = 0 // no lag without poll demand (§6.8)
+		}
+		l.gauges.finalized.observe(tip, freshest, l.finalized.age())
 	}
 	return tip
 }
@@ -926,8 +974,9 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 		computed, moved := n.headsComputed(), t.CreditMoved()
 		for _, u := range out {
 			var r holdRank
+			proved := n.hasHoldProof(u, bn, credit, nil)
 			switch held, status := t.HoldAt(u.Id(), uint64(bn), retry); {
-			case n.mayHold(u, bn, credit, nil):
+			case proved:
 			case status == evm.HoldKnown:
 				r.at = held
 			case retry:
@@ -935,13 +984,16 @@ func (n *Network) awaitHolder(ctx context.Context, req *common.NormalizedRequest
 			case status == evm.HoldLacked:
 				r.tier = 1
 			}
+			if !proved && isHeadUpperBound(u) {
+				r.tier += 2
+			}
 			rank[u.Id()] = r
 		}
 		slices.SortStableFunc(out, func(a, b common.Upstream) int {
 			return cmp.Or(fit.compare(a, b), rank[a.Id()].compare(rank[b.Id()]))
 		})
 		top := rank[out[0].Id()]
-		if top.tier > 0 {
+		if top.tier == 1 || top.tier >= 3 {
 			return out
 		}
 		due := top.at
@@ -1049,6 +1101,56 @@ func filterHedgeSkipTags(ctx context.Context, ups []common.Upstream) []common.Up
 	return out
 }
 
+// deprioritizeUpstreamsByTags returns a stable reordering of ups with upstreams
+// matching any pattern in tags moved after non-matching upstreams. tags is an
+// unordered set of deferred tag patterns (not a priority ladder): relative
+// selection order is preserved within both the non-matching and matching groups,
+// so operators who want to keep expensive peers ahead of unreliable free peers
+// can defer both (e.g. "tier:expensive, tier:free"). No upstream is dropped, so
+// tagged peers remain available as fallbacks when no cheaper peer holds the
+// block or succeeds. Returns ups unchanged (zero allocation) when tags is empty
+// or reordering would not change the slice.
+func deprioritizeUpstreamsByTags(ups []common.Upstream, tags []string) []common.Upstream {
+	if len(tags) == 0 || len(ups) <= 1 {
+		return ups
+	}
+	firstMatched := -1
+	for i, u := range ups {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			firstMatched = i
+			break
+		}
+	}
+	if firstMatched < 0 {
+		return ups
+	}
+	firstUnmatchedAfter := -1
+	for i := firstMatched + 1; i < len(ups); i++ {
+		if !common.UpstreamMatchesAnyTag(ups[i], tags) {
+			firstUnmatchedAfter = i
+			break
+		}
+	}
+	if firstUnmatchedAfter < 0 {
+		return ups
+	}
+	out := make([]common.Upstream, 0, len(ups))
+	out = append(out, ups[:firstMatched]...)
+	deferred := make([]common.Upstream, 0, len(ups)-firstMatched)
+	// ups[firstMatched:firstUnmatchedAfter] are already known to match tags;
+	// ups[firstUnmatchedAfter] is already known not to match.
+	deferred = append(deferred, ups[firstMatched:firstUnmatchedAfter]...)
+	out = append(out, ups[firstUnmatchedAfter])
+	for _, u := range ups[firstUnmatchedAfter+1:] {
+		if common.UpstreamMatchesAnyTag(u, tags) {
+			deferred = append(deferred, u)
+		} else {
+			out = append(out, u)
+		}
+	}
+	return append(out, deferred...)
+}
+
 func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, sw *bandSweep, u common.Upstream, block int64) func() (common.Upstream, error) {
 	credit := creditCap(n.requestHead(ctx, req))
 	if sw.missed == nil {
@@ -1056,18 +1158,34 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 	}
 	sw.missed[u.Id()] = n.reachedHead(u, credit)
 	selectable := filterHedgeSkipTags(ctx, req.SelectableUpstreams())
+	method, _ := req.Method()
 	fit := callGasFit(ctx, req)
-	skipShort := fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// For eth_call, fit is the exact declared gas, so upstreams short of it
+	// would clamp and return a non-retryable out-of-gas answer. For
+	// eth_simulateV1, fit is only a conservative hint (e.g. a 100M header
+	// override with a 30M call can still run on a 50M node), so order by fit
+	// without excluding a lower-cap holder from the recovery sweep.
+	skipShort := method == "eth_call" && fit != 0 && slices.ContainsFunc(selectable, func(r common.Upstream) bool { return !fit.short(r) })
+	// When an unpinned read began above the lane's ceiling (no counted report
+	// reached block yet), do not spray every untried upstream on a miss: try
+	// only untried upstreams that may hold block (mayHold), else wait in
+	// awaitBandHolder for the first selectable upstream to qualify. Pinned
+	// (Held) blocks already exist and keep the full sweep.
+	refusal := req.HeadRefusal()
+	aboveCeiling := refusal != nil && !refusal.Held && refusal.Ceiling > 0 && block > refusal.Ceiling
 	var next []common.Upstream
 	for _, r := range selectable {
 		if _, seen := attempted[r.Id()]; !seen && !(skipShort && fit.short(r)) {
+			if aboveCeiling && !n.mayHold(r, block, credit, nil) {
+				continue
+			}
 			next = append(next, r)
 		}
 	}
 	if len(next) > 0 {
 		next = n.bandOrder(req, next, block, credit, fit)
 	} else {
-		r := n.awaitBandHolder(ctx, req, selectable, sw, block, credit, fit, skipShort)
+		r := n.awaitBandHolder(ctx, req, selectable, attempted, sw, block, credit, fit, skipShort, aboveCeiling)
 		if r == nil {
 			return nil
 		}
@@ -1079,22 +1197,28 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
-// (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals by round trip (byRoundTrip).
+// (mayHold), then unproved unbounded upstreams before unproved live-head-guarded
+// upstreams (upper.latestBlockMinus: 0), each ordered by when each most likely
+// holds it (ChainTracker.HoldAt), then unmeasured, then only-lacked; equals
+// stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
-	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
 		r := holdRank{tier: 2}
-		if n.mayHold(u, block, credit, nil) {
+		if n.hasHoldProof(u, block, credit, nil) {
 			r = holdRank{tier: 0}
-		} else if t != nil {
-			switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
-			case evm.HoldKnown:
-				r = holdRank{tier: 1, at: held}
-			case evm.HoldLacked:
-				r = holdRank{tier: 3}
+		} else {
+			if t != nil {
+				switch held, status := t.HoldAt(u.Id(), uint64(block), false); status {
+				case evm.HoldKnown:
+					r = holdRank{tier: 1, at: held}
+				case evm.HoldLacked:
+					r = holdRank{tier: 3}
+				}
+			}
+			if isHeadUpperBound(u) {
+				r.tier += 3
 			}
 		}
 		rank[u.Id()] = r
@@ -1107,8 +1231,8 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's
 // Latest after a miss (spec §6.4 band): only the selectable routed upstreams
-// the leg has not tried whose evidence reaches the block (mayHold), fastest
-// first (byRoundTrip); nil with none, and the last answer is the request's.
+// the leg has not tried whose evidence reaches the block (mayHold), in
+// selection order; nil with none, and the last answer is the request's.
 // The first attempt's order can put such a holder behind (a syncing archive,
 // a stale hash vote); an upstream with no evidence of the block is no
 // holder to ask.
@@ -1123,7 +1247,6 @@ func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest
 	if len(next) == 0 {
 		return nil
 	}
-	n.byRoundTrip(next)
 	return reserveFrom(req, next, "no holder left for the band read")
 }
 
@@ -1169,7 +1292,7 @@ func (n *Network) aboveLatestBound(req *common.NormalizedRequest, u common.Upstr
 // sight (ChainTracker.HoldAt, surely). It waits at most W from the leg's
 // first miss, or until ctx ends; nil then. Without a span the wait was a
 // gap in a trace between the miss and the retry.
-func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, sw *bandSweep, block, credit int64, fit gasFit, skipShort bool) common.Upstream {
+func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedRequest, selectable []common.Upstream, attempted map[string]struct{}, sw *bandSweep, block, credit int64, fit gasFit, skipShort, aboveCeiling bool) common.Upstream {
 	start := time.Now()
 	ctx, span := common.StartSpan(ctx, "Network.awaitBandHolder", trace.WithAttributes(attribute.Int64("block", block)))
 	outcome := "timeout"
@@ -1198,10 +1321,22 @@ func (n *Network) awaitBandHolder(ctx context.Context, req *common.NormalizedReq
 			if skipShort && fit.short(u) {
 				continue
 			}
-			// Only an upstream that answered: one the availability gate
-			// skipped would be skipped again.
+			// Only an upstream that answered (or, when aboveCeiling skipped
+			// the upfront sweep, an untried upstream whose own evidence now
+			// reaches block): one the availability gate skipped would be
+			// skipped again.
 			was, missed := sw.missed[u.Id()]
 			if !missed {
+				if !aboveCeiling {
+					continue
+				}
+				if _, seen := attempted[u.Id()]; seen {
+					continue
+				}
+				if n.mayHold(u, block, credit, nil) {
+					outcome = "holder"
+					return u
+				}
 				continue
 			}
 			if head := n.reachedHead(u, credit); head > was && common.EvmHeadReaches(u, head, block) {
@@ -1519,7 +1654,7 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 // byHashBlock is the number of the block resp names when req is of the
 // by-hash family (byHashFamily), else 0.
 func byHashBlock(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) int64 {
-	if resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return 0
 	}
 	jrq, err := req.JsonRpcRequest(ctx)

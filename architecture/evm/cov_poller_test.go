@@ -1095,7 +1095,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		start := time.Now()
 		var clock atomic.Int64
 		p.tracker.SetClockForTest(func() time.Time { return start.Add(time.Duration(clock.Load())) })
-		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle"))
+		idleAsks := promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), p.upstream.Id(), string(common.AskClock), "idle"))
 
 		// Every round Asks the head as the block clock does and polls
 		// finalized; it counts the node's fetches of each.
@@ -1143,7 +1143,7 @@ func TestCovPoller_Ask(t *testing.T) {
 		p.Ask(ctx, common.HeadNeedHash, 0, time.Time{}, common.AskClock)
 		assert.True(t, p.HeadBackingOff(), "the block clock skips it while it waits")
 		assert.Equal(t, AskMaxBackoff.Load(), p.BackedOffCadence(), "the bench reads the idle wait")
-		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), string(common.AskClock), "idle")), idleAsks,
+		assert.Greater(t, promUtil.ToFloat64(telemetry.MetricHeadAskTotal.WithLabelValues("test", p.netLabel(), p.upstream.Id(), string(common.AskClock), "idle")), idleAsks,
 			"the ask metric tells an idle wait from a failure backoff")
 
 		// The node moves again: it is fetched at most one backoff later,
@@ -1937,6 +1937,27 @@ func TestCovPoller_CheckTraceDataProbe(t *testing.T) {
 				"trace_block":                   {},
 				"debug_traceBlockByHash":        {resp: covPollerResult(`null`)},
 				"trace_replayBlockTransactions": {resp: covPollerResult(`[]`)},
+			},
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
+			name:   "scalar placeholder replies do not stop trace probe",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`[{"trace":[]}]`)},
+			},
+			ok:    true,
+			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
+		},
+		{
+			name:   "all scalar placeholders report trace unavailable",
+			header: covPollerBlock(9),
+			answers: map[string]ans{
+				"trace_block":                   {resp: covPollerResult(`"0x"`)},
+				"debug_traceBlockByHash":        {resp: covPollerResult(`"0x0"`)},
+				"trace_replayBlockTransactions": {resp: covPollerResult(`"0x"`)},
 			},
 			calls: []string{"trace_block", "debug_traceBlockByHash", "trace_replayBlockTransactions"},
 		},

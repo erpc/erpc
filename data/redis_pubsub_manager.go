@@ -60,6 +60,18 @@ type headSubscriberChannel struct {
 	closeOnce sync.Once
 }
 
+// headSubscriberBuffer holds a few heads, so a leader's head that a newer
+// fallback head overtook still reaches the subscriber when both land back to
+// back. A full buffer still keeps the newest.
+const headSubscriberBuffer = 4
+
+func newHeadSubscriberChannel() *headSubscriberChannel {
+	return &headSubscriberChannel{
+		ch:   make(chan SharedHeadState, headSubscriberBuffer),
+		done: make(chan struct{}),
+	}
+}
+
 func (sc *headSubscriberChannel) close() {
 	sc.closeOnce.Do(func() { close(sc.done) })
 }
@@ -431,15 +443,13 @@ func (m *RedisPubSubManager) pollAllKeys() {
 		return true
 	})
 
-	if len(keys) == 0 {
-		return
-	}
+	if len(keys) > 0 {
+		m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
 
-	m.logger.Debug().Int("keyCount", len(keys)).Msg("polling counter values")
-
-	for _, key := range keys {
-		if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
-			m.notifySubscribers(key, val)
+		for _, key := range keys {
+			if val, ok, err := m.getCurrentValue(m.appCtx, key); err == nil && ok {
+				m.notifySubscribers(key, val)
+			}
 		}
 	}
 
@@ -528,10 +538,7 @@ func (m *RedisPubSubManager) SubscribeHead(key string) (<-chan SharedHeadState, 
 		}
 	}
 
-	sc := &headSubscriberChannel{
-		ch:   make(chan SharedHeadState, 1),
-		done: make(chan struct{}),
-	}
+	sc := newHeadSubscriberChannel()
 	m.addHeadSubscriber(key, sc)
 
 	go func() {

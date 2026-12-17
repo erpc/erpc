@@ -519,7 +519,7 @@ func TestCovCache_GetEmptyishBehavior(t *testing.T) {
 			}
 			require.NotNil(t, resp)
 			assert.True(t, resp.FromCache())
-			assert.True(t, resp.IsResultEmptyish())
+			assert.NotEqual(t, common.ResultPresent, resp.ResultPresence())
 		})
 	}
 

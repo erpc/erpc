@@ -572,7 +572,7 @@ type covTraceFailingWriter struct{}
 func (covTraceFailingWriter) WriteTo(w io.Writer, trimSides bool) (int64, error) {
 	return 0, errors.New("result stream truncated")
 }
-func (covTraceFailingWriter) IsResultEmptyish() bool                   { return false }
+func (covTraceFailingWriter) IsEmptyArray() bool                       { return false }
 func (covTraceFailingWriter) Size(ctx ...context.Context) (int, error) { return 0, nil }
 
 func TestCovTrace_ExecuteSubRequests_FailureModes(t *testing.T) {
@@ -603,8 +603,10 @@ func TestCovTrace_ExecuteSubRequests_FailureModes(t *testing.T) {
 			wantErr: "trace_filter is not available",
 		},
 		{
-			name:    "result_clone_failure",
-			resp:    func() *common.NormalizedResponse { return common.NewNormalizedResponse().WithJsonRpcResponse(failingClone) },
+			name: "result_clone_failure",
+			resp: func() *common.NormalizedResponse {
+				return common.NewNormalizedResponse().WithJsonRpcResponse(failingClone)
+			},
 			wantErr: "result stream truncated",
 		},
 	}

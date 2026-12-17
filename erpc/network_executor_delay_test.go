@@ -16,9 +16,10 @@ import (
 
 func emptyArrayResponseForDelay(t *testing.T) *common.NormalizedResponse {
 	t.Helper()
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x1"]}`))
 	jrr, err := common.NewJsonRpcResponse(1, []interface{}{}, nil)
 	require.NoError(t, err)
-	return common.NewNormalizedResponse().WithJsonRpcResponse(jrr)
+	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 }
 
 // Empty-result retries reuse the SAME dynamic block-time delay the block-unavailable
@@ -37,7 +38,8 @@ func TestNetworkExecutor_ComputeDelay_EmptyResultUsesDynamicBlockTimeDelay(t *te
 		method:                       "*",
 		dynamicBlockUnavailableDelay: func() time.Duration { return 1600 * time.Millisecond }, // e.g. 2s block × 0.8
 	}
-	got := e.computeDelay(nil, emptyArrayResponseForDelay(t), nil, 0)
+	resp := emptyArrayResponseForDelay(t)
+	got := e.computeDelay(context.Background(), resp.Request(), resp, nil, 0)
 	assert.Equal(t, 1600*time.Millisecond, got,
 		"empty-result delay must reuse the dynamic block-time delay (block-unavailable mechanism)")
 }
@@ -56,7 +58,8 @@ func TestNetworkExecutor_ComputeDelay_EmptyResultFallsBackToFixed(t *testing.T) 
 		method:                       "*",
 		dynamicBlockUnavailableDelay: func() time.Duration { return 0 }, // not warmed up
 	}
-	got := e.computeDelay(nil, emptyArrayResponseForDelay(t), nil, 0)
+	resp := emptyArrayResponseForDelay(t)
+	got := e.computeDelay(context.Background(), resp.Request(), resp, nil, 0)
 	assert.Equal(t, 500*time.Millisecond, got,
 		"with block time unknown, fall back to fixed EmptyResultDelay")
 }
@@ -78,13 +81,14 @@ func TestNetworkExecutor_ShouldRetry_DataUnavailableSharesOneCap(t *testing.T) {
 	md := common.NewErrEndpointMissingData(errors.New("empty"), nil)
 
 	// First attempt (0): retry fires for both.
-	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(nil, nil, bu, 0))
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, md, 0))
+	ctx := context.Background()
+	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(ctx, nil, nil, bu, 0))
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, md, 0))
 
 	// Second attempt (1): the shared cap stops both, even though MaxAttempts=6.
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, bu, 1),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, bu, 1),
 		"block_unavailable must respect EmptyResultMaxAttempts, not MaxAttempts")
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, md, 1),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, md, 1),
 		"missing_data must respect EmptyResultMaxAttempts, not MaxAttempts")
 }
 
@@ -104,12 +108,13 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedAllMissingDataRetries(t *testing.T
 	md2 := common.NewErrEndpointMissingData(errors.New("-32004 upstream 2"), nil)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(md1, md2))
 
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, exhausted, 0),
 		"all-missing ErrUpstreamsExhausted must retry as missing_data")
 
 	// Production: directiveDefaults is nil for Solana, so directives are never set.
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[]}`))
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(req, nil, exhausted, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0),
 		"nil directives must not block all-missing ErrUpstreamsExhausted retry")
 }
 
@@ -126,7 +131,7 @@ func TestNetworkExecutor_ComputeDelay_BlockUnavailableUsesEmptyResultDelay(t *te
 		dynamicBlockUnavailableDelay: func() time.Duration { return 0 }, // not warmed up
 	}
 	bu := common.NewErrUpstreamBlockUnavailable("up1", 100, 99, 50)
-	got := e.computeDelay(nil, nil, bu, 0)
+	got := e.computeDelay(context.Background(), nil, nil, bu, 0)
 	assert.Equal(t, 700*time.Millisecond, got,
 		"block-unavailable fallback now uses the unified EmptyResultDelay")
 }
@@ -153,13 +158,14 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedAllPermanentSkipsIsTerminal(t *tes
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(
 		errors.Join(permMissingData("-32007 up1"), permMissingData("-32007 up2")))
 
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, exhausted, 0),
 		"all-permanent skipped slots must short-circuit despite high EmptyResultMaxAttempts")
 
 	// Production shape: Solana leaves directives nil (directiveDefaults nil), so
 	// the nil-directive path must not resurrect the killed retry either.
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[]}`))
-	assert.Equal(t, "", e.shouldRetryWithReason(req, nil, exhausted, 0),
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0),
 		"nil directives must not revive a retry the permanent short-circuit killed")
 }
 
@@ -176,7 +182,7 @@ func TestNetworkExecutor_ShouldRetry_ExhaustedMixedStillRetries(t *testing.T) {
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(
 		errors.Join(permMissingData("-32007 skipped"), transient))
 
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, exhausted, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(context.Background(), nil, nil, exhausted, 0),
 		"a transient sibling means a wait-retry can still surface the block")
 }
 
@@ -190,11 +196,12 @@ func TestNetworkExecutor_ShouldRetry_SinglePermanentIsTerminal(t *testing.T) {
 	}
 	e := &networkExecutor{cfg: cfg, method: "*"}
 
-	assert.Equal(t, "", e.shouldRetryWithReason(nil, nil, permMissingData("-32009 authoritative skip"), 0),
+	ctx := context.Background()
+	assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, permMissingData("-32009 authoritative skip"), 0),
 		"a single permanent skip surfaces now; no wait-retry can change it")
 
 	transient := common.NewErrEndpointMissingData(errors.New("-32004 not indexed yet"), nil)
-	assert.Equal(t, "missing_data", e.shouldRetryWithReason(nil, nil, transient, 0),
+	assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, nil, nil, transient, 0),
 		"a single transient MissingData must still retry (wait-and-retry may surface it)")
 }
 
@@ -219,8 +226,9 @@ func TestNetworkExecutor_PrunedBlockSkipsDoNotWaitForChain(t *testing.T) {
 	archive := common.NewErrEndpointServerSideException(common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorServerSideException, "archive down", nil, nil), nil, 503)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(pruned("node1"), pruned("node2"), archive))
 
-	assert.Equal(t, "retryable_error", e.shouldRetryWithReason(req, nil, exhausted, 0))
-	assert.Equal(t, time.Duration(0), e.computeDelay(req, nil, exhausted, 0),
+	ctx := context.Background()
+	assert.Equal(t, "retryable_error", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0))
+	assert.Equal(t, time.Duration(0), e.computeDelay(ctx, req, nil, exhausted, 0),
 		"pruned-block skips must not wait for the chain")
 }
 
@@ -241,22 +249,23 @@ func TestNetworkExecutor_LaggingSiblingStillWaitsForChain(t *testing.T) {
 	behind := common.NewErrUpstreamBlockUnavailable("node2", 1001, 1000, 990)
 	exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(pruned, behind))
 
-	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(req, nil, exhausted, 0))
-	assert.Equal(t, 500*time.Millisecond, e.computeDelay(req, nil, exhausted, 0))
+	ctx := context.Background()
+	assert.Equal(t, "block_unavailable", e.shouldRetryWithReason(ctx, req, nil, exhausted, 0))
+	assert.Equal(t, 500*time.Millisecond, e.computeDelay(ctx, req, nil, exhausted, 0))
 }
 
 // End-to-end dispatch verification for PR #1677:
-// 1. Malformed -32602 "invalid argument" (including when an unrelated selector
-//    is "safe") stops upstream retry, network retry, failover sweep, and hedging
-//    at a single upstream call.
-// 2. Specific "invalid params" and generic unrecognized -32602 do not sweep
-//    remaining upstreams when network retry and hedge are disabled, while arity
-//    rejections ("too many arguments", "missing value for required argument")
-//    stay on the generic -32602 retryable path for mixed-signature fleets.
-// 3. Provider-specific block-selector compatibility rejections (EIP-1898 object
-//    selectors, bare 32-byte block hashes, nested eth_getLogs block tags, and
-//    non-allowlisted methods like debug_storageRangeAt) fail over immediately
-//    to a compatible upstream even with no network retry policy.
+//  1. Malformed -32602 "invalid argument" (including when an unrelated selector
+//     is "safe") stops upstream retry, network retry, failover sweep, and hedging
+//     at a single upstream call.
+//  2. Specific "invalid params" and generic unrecognized -32602 do not sweep
+//     remaining upstreams when network retry and hedge are disabled, while arity
+//     rejections ("too many arguments", "missing value for required argument")
+//     stay on the generic -32602 retryable path for mixed-signature fleets.
+//  3. Provider-specific block-selector compatibility rejections (EIP-1898 object
+//     selectors, bare 32-byte block hashes, nested eth_getLogs block tags, and
+//     non-allowlisted methods like debug_storageRangeAt) fail over immediately
+//     to a compatible upstream even with no network retry policy.
 func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 	t.Run("malformed invalid argument stops upstream retry, network retry, and hedge even with safe tag", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1076,37 +1085,90 @@ func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *te
 		assert.Less(t, elapsed, 400*time.Millisecond)
 	})
 
-	t.Run("explicit block-tag compatibility opt-in still sweeps past 2 rejecting upstreams", func(t *testing.T) {
+	// Rejections that only say this upstream lacks the block or tag (a node that
+	// has not indexed or traced it yet) keep sweeping: a third upstream may have it.
+	for _, tc := range []struct {
+		name, message, tag string
+		code               int
+	}{
+		{"explicit block-tag compatibility opt-in", "pending block is not available", "pending", -32602},
+		{"generic not-found answer", "entity not found", "latest", -32000},
+	} {
+		t.Run(tc.name+" still sweeps past 2 rejecting upstreams", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var reject1Calls, reject2Calls, okCalls atomic.Int64
+			reject1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					reject1Calls.Add(1)
+					return nil, &jsonRpcErr{Code: tc.code, Message: tc.message}
+				}
+				return "0x0", nil
+			})
+			reject2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					reject2Calls.Add(1)
+					return nil, &jsonRpcErr{Code: tc.code, Message: tc.message}
+				}
+				return "0x0", nil
+			})
+			okSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					okCalls.Add(1)
+					return "0x1234", nil
+				}
+				return "0x0", nil
+			})
+
+			upCfgs := []*common.UpstreamConfig{
+				{Id: "a-rejects-1", Type: common.UpstreamTypeEvm, Endpoint: reject1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+				{Id: "b-rejects-2", Type: common.UpstreamTypeEvm, Endpoint: reject2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+				{Id: "c-serves", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			}
+			netFailsafe := []*common.FailsafeConfig{{
+				MatchMethod: "eth_call",
+				Retry:       &common.RetryPolicyConfig{MaxAttempts: 4},
+				Hedge:       &common.HedgePolicyConfig{MaxCount: 1, Delay: common.NewStaticDuration(500 * time.Millisecond)},
+			}}
+
+			network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+			req := common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"` + tc.tag + `"]}`))
+			req.SetNetwork(network)
+
+			resp, err := network.Forward(ctx, req)
+			require.NoError(t, err)
+			defer resp.Release()
+			jrr, err := resp.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Equal(t, `"0x1234"`, jrr.GetResultString())
+			assert.Equal(t, int64(1), reject1Calls.Load())
+			assert.Equal(t, int64(1), reject2Calls.Load())
+			assert.Equal(t, int64(1), okCalls.Load())
+		})
+	}
+
+	t.Run("generic not-found answer from every upstream asks each once and does not wait for the hedge timer", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		var reject1Calls, reject2Calls, okCalls atomic.Int64
-		reject1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				reject1Calls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
-			}
-			return "0x0", nil
-		})
-		reject2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				reject2Calls.Add(1)
-				return nil, &jsonRpcErr{Code: -32602, Message: "pending block is not available"}
-			}
-			return "0x0", nil
-		})
-		okSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
-			if method == "eth_call" {
-				okCalls.Add(1)
-				return "0x1234", nil
-			}
-			return "0x0", nil
-		})
-
-		upCfgs := []*common.UpstreamConfig{
-			{Id: "a-no-pending-1", Type: common.UpstreamTypeEvm, Endpoint: reject1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
-			{Id: "b-no-pending-2", Type: common.UpstreamTypeEvm, Endpoint: reject2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
-			{Id: "c-supports-pending", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		calls := make([]*atomic.Int64, 4)
+		upCfgs := make([]*common.UpstreamConfig, 0, len(calls))
+		for i, id := range []string{"a-up1", "b-up2", "c-up3", "d-up4"} {
+			n := &atomic.Int64{}
+			calls[i] = n
+			srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+				if method == "eth_call" {
+					n.Add(1)
+					return nil, &jsonRpcErr{Code: -32000, Message: "entity not found"}
+				}
+				return "0x0", nil
+			})
+			upCfgs = append(upCfgs, &common.UpstreamConfig{
+				Id: id, Type: common.UpstreamTypeEvm, Endpoint: srv.URL,
+				Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+			})
 		}
 		netFailsafe := []*common.FailsafeConfig{{
 			MatchMethod: "eth_call",
@@ -1116,18 +1178,20 @@ func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *te
 
 		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
 		req := common.NewNormalizedRequest([]byte(
-			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"pending"]}`))
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
 		req.SetNetwork(network)
 
+		start := time.Now()
 		resp, err := network.Forward(ctx, req)
-		require.NoError(t, err)
-		defer resp.Release()
-		jrr, err := resp.JsonRpcResponse()
-		require.NoError(t, err)
-		assert.Equal(t, `"0x1234"`, jrr.GetResultString())
-		assert.Equal(t, int64(1), reject1Calls.Load())
-		assert.Equal(t, int64(1), reject2Calls.Load())
-		assert.Equal(t, int64(1), okCalls.Load())
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Nil(t, resp)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointClientSideException), "expected client-side exception, got %v", err)
+		for i, n := range calls {
+			assert.Equal(t, int64(1), n.Load(), "upstream %d asked once", i+1)
+		}
+		assert.Equal(t, 0, req.ExecState().Snapshot().Hedges)
+		assert.Less(t, elapsed, 400*time.Millisecond, "must not wait for the 500ms hedge delay")
 	})
 
 	t.Run("single upstream stops immediately without retrying itself or firing hedges", func(t *testing.T) {

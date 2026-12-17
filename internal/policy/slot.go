@@ -34,6 +34,11 @@ type Slot struct {
 	// it is intentionally NOT emitted as a metric label (boundary is a
 	// decision axis, not a metrics axis — see SelectionPolicyConfig.EvalPerBoundary).
 	boundary string
+	// localSticky marks a capability-subset lane slot (GetOrderedForSubset):
+	// stickyPrimary stays slot-local (never writes the network-wide sticky
+	// register), and the slot does not alter network-wide tip voters, prober
+	// config, or full-pool gauges.
+	localSticky bool
 
 	upstreamsFn func() []common.Upstream
 	cfg         *common.SelectionPolicyConfig
@@ -285,8 +290,12 @@ func (s *Slot) tickOnce() {
 	// short: an eval past it is reported, and its result still replaces the
 	// older cache.
 	stepLogEnabled := s.engine.stepLogEnabled.Load()
+	sticky := s.engine.sticky
+	if s.localSticky {
+		sticky = nil
+	}
 	evalStart := time.Now()
-	evalRes, evalErr := runEval(s.engine.pool, s.cfg, ups, metrics, metricsAcrossMethods, metricsByMethod, evalCtx, stepLogEnabled, s.engine.sticky)
+	evalRes, evalErr := runEval(s.engine.pool, s.cfg, ups, metrics, metricsAcrossMethods, metricsByMethod, evalCtx, stepLogEnabled, sticky)
 	if took := time.Since(evalStart); timeout > 0 && took > timeout {
 		telemetry.MetricSelectionEvalErrorsTotal.WithLabelValues(s.engine.projectID, s.networkLabel, s.method, "timeout").Inc()
 		s.engine.logger.Warn().
@@ -322,7 +331,9 @@ func (s *Slot) tickOnce() {
 		s.mu.Lock()
 		s.appendDecisionLocked(decision)
 		s.mu.Unlock()
-		s.emitMetrics(decision, state)
+		if !s.localSticky {
+			s.emitMetrics(decision, state)
+		}
 		return
 	}
 	s.consecutiveFails = 0
@@ -380,14 +391,16 @@ func (s *Slot) tickOnce() {
 	excludedUps := materializeExcluded(ups, excluded)
 	s.excludedCache.Store(&excludedUps)
 	s.methodBlocks.Store(newMethodBlockIndex(ups, evalRes.MethodBlocks))
-	if len(decision.Diff.Added) > 0 || len(decision.Diff.Removed) > 0 {
+	if !s.localSticky && (len(decision.Diff.Added) > 0 || len(decision.Diff.Removed) > 0) {
 		s.engine.eligibleChanged(s.networkID)
 	}
 
 	// 6b. Reconcile this network's probe subsystem against the
 	// eval-emitted `__probeConfig`. Non-nil → create/update Prober;
 	// nil → tear it down. The engine dedupes across slots.
-	s.engine.reconcileProbeConfig(s.networkID, evalRes.ProbeConfig)
+	if !s.localSticky {
+		s.engine.reconcileProbeConfig(s.networkID, evalRes.ProbeConfig)
+	}
 
 	// 7. Update cross-tick state.
 	s.mu.Lock()
@@ -418,7 +431,9 @@ func (s *Slot) tickOnce() {
 	s.appendDecisionLocked(decision)
 	s.mu.Unlock()
 
-	s.emitMetrics(decision, state)
+	if !s.localSticky {
+		s.emitMetrics(decision, state)
+	}
 	s.emitHeldPositions(ups, heldOrder)
 	s.logStepTrail(decision)
 }

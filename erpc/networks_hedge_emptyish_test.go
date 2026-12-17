@@ -266,8 +266,8 @@ func TestHedge_AllEmptyish_ReturnsEmpty_GetBlockByNumber(t *testing.T) {
 	// what we MUST NOT do is hang or panic.
 	if err == nil {
 		require.NotNil(t, resp)
-		assert.True(t, resp.IsResultEmptyish(),
-			"all-empty hedge must surface an emptyish response when not erroring")
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence(),
+			"all-empty hedge must surface an absent response when not erroring")
 	}
 }
 

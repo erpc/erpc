@@ -29,6 +29,30 @@ func TestGrpcConnectorConfig_Validate_PoolSize(t *testing.T) {
 	})
 }
 
+func TestGrpcConnectorConfig_Validate_GetHeaders(t *testing.T) {
+	t.Run("valid lowercase metadata passes", func(t *testing.T) {
+		require.NoError(t, (&GrpcConnectorConfig{
+			GetHeaders: map[string]string{"x-read-tier": "memory-only", "x_tag.1": "hot"},
+		}).Validate())
+	})
+	t.Run("empty key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"": "v"}}).Validate()
+		require.ErrorContains(t, err, "empty header key")
+	})
+	t.Run("uppercase key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"X-Read-Tier": "memory-only"}}).Validate()
+		require.ErrorContains(t, err, "lowercase ASCII")
+	})
+	t.Run("pseudo-header key is rejected", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{":authority": "bad"}}).Validate()
+		require.ErrorContains(t, err, "must not start with ':'")
+	})
+	t.Run("non-printable value is rejected for non-bin key", func(t *testing.T) {
+		err := (&GrpcConnectorConfig{GetHeaders: map[string]string{"x-read-tier": "hot\nonly"}}).Validate()
+		require.ErrorContains(t, err, "printable ASCII")
+	})
+}
+
 func TestGrpcUpstreamConfig_Validate_PoolSize(t *testing.T) {
 	t.Run("zero (unset) is valid", func(t *testing.T) {
 		require.NoError(t, (&GrpcUpstreamConfig{PoolSize: 0}).Validate(""))
@@ -123,23 +147,31 @@ func TestGrpcUpstreamConfig_Copy_PreservesPoolSize(t *testing.T) {
 }
 
 func TestGrpcConnectorConfig_PoolSize_YAMLRoundTrip(t *testing.T) {
-	t.Run("parses poolSize and forwardUserId from yaml", func(t *testing.T) {
+	t.Run("parses poolSize, forwardUserId, and getHeaders from yaml", func(t *testing.T) {
 		var cfg GrpcConnectorConfig
-		require.NoError(t, yaml.Unmarshal([]byte("poolSize: 12\nforwardUserId: true\n"), &cfg))
+		require.NoError(t, yaml.Unmarshal([]byte("poolSize: 12\nforwardUserId: true\ngetHeaders:\n  x-read-tier: memory-only\n"), &cfg))
 		require.Equal(t, 12, cfg.PoolSize)
 		require.True(t, cfg.ForwardUserId)
+		require.Equal(t, map[string]string{"x-read-tier": "memory-only"}, cfg.GetHeaders)
 	})
-	t.Run("omitempty drops zero poolSize and false forwardUserId", func(t *testing.T) {
+	t.Run("omitempty drops zero poolSize, false forwardUserId, and empty getHeaders", func(t *testing.T) {
 		out, err := yaml.Marshal(GrpcConnectorConfig{})
 		require.NoError(t, err)
 		require.NotContains(t, string(out), "poolSize")
 		require.NotContains(t, string(out), "forwardUserId")
+		require.NotContains(t, string(out), "getHeaders")
 	})
-	t.Run("marshals non-zero poolSize and true forwardUserId", func(t *testing.T) {
-		out, err := yaml.Marshal(GrpcConnectorConfig{PoolSize: 12, ForwardUserId: true})
+	t.Run("marshals non-zero poolSize, true forwardUserId, and non-empty getHeaders", func(t *testing.T) {
+		out, err := yaml.Marshal(GrpcConnectorConfig{
+			PoolSize:      12,
+			ForwardUserId: true,
+			GetHeaders:    map[string]string{"x-read-tier": "memory-only"},
+		})
 		require.NoError(t, err)
 		require.Contains(t, string(out), "poolSize: 12")
 		require.Contains(t, string(out), "forwardUserId: true")
+		require.Contains(t, string(out), "getHeaders:")
+		require.Contains(t, string(out), "x-read-tier: memory-only")
 	})
 }
 

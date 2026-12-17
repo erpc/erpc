@@ -234,7 +234,7 @@ func (n *Network) noteBlockHash(ctx context.Context, req *common.NormalizedReque
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
-	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return
 	}
 	he := common.HistoryEvidenceOfNetworkId(string(common.ArchitectureEvm) + ":")
@@ -360,7 +360,7 @@ func (n *Network) recordEvmRoutingFeedback(ctx context.Context, req *common.Norm
 // Zero value is ready for use.
 type getLogsRangeMemory struct {
 	mu     sync.RWMutex
-	limits map[string]learnedRangeLimit
+	limits map[string]rangeLimitSlot
 }
 
 type learnedRangeLimit struct {
@@ -368,40 +368,95 @@ type learnedRangeLimit struct {
 	until     time.Time
 }
 
+type rangeLimitSlot struct {
+	local  learnedRangeLimit
+	remote learnedRangeLimit
+}
+
+type localRangeLimitSnapshot struct {
+	upstreamId string
+	maxBlocks  int64
+	remaining  time.Duration
+}
+
 func (m *getLogsRangeMemory) learned(upstreamId string, now time.Time) int64 {
 	m.mu.RLock()
-	entry, ok := m.limits[upstreamId]
+	slot, ok := m.limits[upstreamId]
 	m.mu.RUnlock()
-	if !ok || !now.Before(entry.until) {
+	if !ok {
 		return 0
 	}
-	return entry.maxBlocks
+	var best int64
+	if slot.local.maxBlocks > 0 && now.Before(slot.local.until) {
+		best = slot.local.maxBlocks
+	}
+	if slot.remote.maxBlocks > 0 && now.Before(slot.remote.until) {
+		if best == 0 || slot.remote.maxBlocks < best {
+			best = slot.remote.maxBlocks
+		}
+	}
+	return best
 }
 
 func (m *getLogsRangeMemory) noteLimit(upstreamId string, maxBlocks int64, now time.Time) (int64, bool) {
-	if upstreamId == "" || maxBlocks <= 0 {
+	return m.noteLimitWithTTL(upstreamId, maxBlocks, getLogsRangeLimitTTL, true, now)
+}
+
+func (m *getLogsRangeMemory) noteLimitWithTTL(upstreamId string, maxBlocks int64, ttl time.Duration, local bool, now time.Time) (int64, bool) {
+	if upstreamId == "" || maxBlocks <= 0 || ttl <= 0 {
 		return 0, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.limits == nil {
-		m.limits = make(map[string]learnedRangeLimit, 8)
+		m.limits = make(map[string]rangeLimitSlot, 8)
 	}
-	until := now.Add(getLogsRangeLimitTTL)
-	if cur, ok := m.limits[upstreamId]; ok && now.Before(cur.until) {
-		if cur.maxBlocks < maxBlocks {
+	slot := m.limits[upstreamId]
+	until := now.Add(ttl)
+
+	target := &slot.remote
+	if local {
+		target = &slot.local
+	}
+	if target.maxBlocks > 0 && now.Before(target.until) {
+		if target.maxBlocks < maxBlocks {
 			// A looser observation must not refresh or extend an active tighter cap;
 			// letting the tighter cap expire on its original TTL ensures automatic
 			// recovery when a provider raises its limit.
-			return cur.maxBlocks, false
+			return target.maxBlocks, false
 		}
-		if cur.maxBlocks == maxBlocks {
-			m.limits[upstreamId] = learnedRangeLimit{maxBlocks: cur.maxBlocks, until: until}
-			return cur.maxBlocks, false
+		if target.maxBlocks == maxBlocks {
+			nextUntil := until
+			if !local && target.until.Before(nextUntil) {
+				nextUntil = target.until
+			}
+			*target = learnedRangeLimit{maxBlocks: target.maxBlocks, until: nextUntil}
+			m.limits[upstreamId] = slot
+			return target.maxBlocks, false
 		}
 	}
-	m.limits[upstreamId] = learnedRangeLimit{maxBlocks: maxBlocks, until: until}
+	*target = learnedRangeLimit{maxBlocks: maxBlocks, until: until}
+	m.limits[upstreamId] = slot
 	return maxBlocks, true
+}
+
+func (m *getLogsRangeMemory) activeLocalLimits(now time.Time) []localRangeLimitSnapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.limits) == 0 {
+		return nil
+	}
+	out := make([]localRangeLimitSnapshot, 0, len(m.limits))
+	for upID, slot := range m.limits {
+		if slot.local.maxBlocks > 0 && now.Before(slot.local.until) {
+			out = append(out, localRangeLimitSnapshot{
+				upstreamId: upID,
+				maxBlocks:  slot.local.maxBlocks,
+				remaining:  slot.local.until.Sub(now),
+			})
+		}
+	}
+	return out
 }
 
 // LearnedGetLogsMaxRange implements evm.GetLogsRangeMemory.
@@ -417,12 +472,35 @@ func (n *Network) NoteGetLogsRangeLimit(upstreamId string, maxBlocks int64) {
 	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
-	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated && n.logger != nil {
-		n.logger.Debug().
-			Str("network", n.Label()).
-			Str("upstream", upstreamId).
-			Int64("maxBlocks", applied).
-			Dur("ttl", getLogsRangeLimitTTL).
-			Msg("eth_getLogs range memory: learned per-upstream max block range")
+	if applied, updated := n.getLogsMaxRange.noteLimit(upstreamId, maxBlocks, time.Now()); updated {
+		if n.logger != nil {
+			n.logger.Debug().
+				Str("network", n.Label()).
+				Str("upstream", upstreamId).
+				Int64("maxBlocks", applied).
+				Dur("ttl", getLogsRangeLimitTTL).
+				Msg("eth_getLogs range memory: learned per-upstream max block range")
+		}
+		if n.healthHub != nil {
+			if up := findNetworkUpstream(n, upstreamId); up != nil {
+				n.healthHub.PublishRangeLimit(n.projectId, n.networkId, upstreamId, safeUpstreamKey(up), applied, getLogsRangeLimitTTL)
+			}
+		}
 	}
+}
+
+// applyRemoteGetLogsRangeLimit records a deterministic range limit shared by a
+// mesh peer using the configured remote TTL without re-publishing or echoing.
+func (n *Network) applyRemoteGetLogsRangeLimit(upstreamId string, maxBlocks int64, ttl time.Duration) {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return
+	}
+	n.getLogsMaxRange.noteLimitWithTTL(upstreamId, maxBlocks, ttl, false, time.Now())
+}
+
+func (n *Network) localGetLogsRangeLimits(now time.Time) []localRangeLimitSnapshot {
+	if n == nil || n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
+		return nil
+	}
+	return n.getLogsMaxRange.activeLocalLimits(now)
 }

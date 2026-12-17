@@ -680,7 +680,8 @@ func (a *Adapter) countEvent(kind string, raw []byte) {
 }
 
 // maxQueuedHeads bounds the newHeads pushes waiting for intake; past it
-// the oldest goes, as a newer head supersedes it.
+// the oldest goes, as a newer head supersedes it, and is counted
+// (erpc_upstream_subscription_heads_superseded_total).
 const maxQueuedHeads = 64
 
 // headEvent is one entry of Adapter.pushes: a newHeads push's header, or
@@ -703,6 +704,7 @@ func (a *Adapter) handleNewHeads(raw []byte) {
 	if len(a.pushes) >= maxQueuedHeads {
 		if i := slices.IndexFunc(a.pushes, func(e headEvent) bool { return !e.disconnect }); i >= 0 {
 			a.pushes = slices.Delete(a.pushes, i, i+1)
+			telemetry.CounterHandle(telemetry.MetricUpstreamSubscriptionHeadsSupersededTotal, a.projectID, a.networkLabel, a.upstreamID).Inc()
 		}
 	}
 	a.pushes = append(a.pushes, headEvent{raw: outer.Result})
