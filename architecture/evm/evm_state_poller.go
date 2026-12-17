@@ -1252,12 +1252,18 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 	}
 	cadence, now := e.pollCadence(), time.Now()
 	pace = askPace(need, pace, cadence)
+	meshPace := pace
+	if reason == common.AskClock {
+		if minInt := e.headClockMinInterval(); minInt > meshPace {
+			meshPace = minInt
+		}
+	}
 	if need == common.HeadNeedNumber {
 		if at := e.latestBlockShared.ReportAt(); withinPace(at, after, now, pace) {
 			return nil, common.AskSharedFresh, at, true
 		}
 	}
-	if at, ok := e.tryHeadMeshFresh(need, pace, after, now); ok {
+	if at, ok := e.tryHeadMeshFresh(need, meshPace, after, now); ok {
 		return nil, common.AskSharedFresh, at, true
 	}
 	benched := e.headBenched()
@@ -1269,7 +1275,7 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 		if f, outcome, at, inHand, handled := e.headAsk.meetExisting(need, pace, after, now, cadence, benched); handled {
 			return f, outcome, at, inHand
 		}
-		if at, ok := e.tryHeadMeshLease(ctx, pace); ok {
+		if at, ok := e.tryHeadMeshLease(ctx, meshPace); ok {
 			return nil, common.AskSharedFresh, at, true
 		}
 		now = time.Now()

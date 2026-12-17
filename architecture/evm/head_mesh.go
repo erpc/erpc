@@ -63,14 +63,27 @@ func (e *EvmStatePoller) headMeshOpTimeout() time.Duration {
 	return t
 }
 
+// headClockMinInterval returns the network's configured floor on block clock
+// head fetch cadence, or 0 when unset.
+func (e *EvmStatePoller) headClockMinInterval() time.Duration {
+	e.stateMu.RLock()
+	cfg := e.cfg
+	e.stateMu.RUnlock()
+	if cfg != nil && cfg.HeadClockMinInterval > 0 {
+		return cfg.HeadClockMinInterval.Duration()
+	}
+	return 0
+}
+
 // headMeshPace is how far apart the leader's fetches of the upstream lie at
-// most: its poll interval, never below the cadence, and the block a clock
-// turn may land after it (latestPace).
+// most: its poll interval (and any network headClockMinInterval floor), never
+// below the cadence, and the block a clock turn may land after it (latestPace).
 func (e *EvmStatePoller) headMeshPace() time.Duration {
 	pace := e.pollCadence()
 	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
 		pace = max(pace, cfg.Evm.StatePollerInterval.Duration())
 	}
+	pace = max(pace, e.headClockMinInterval())
 	return pace + min(e.tracker.GetNetworkBlockTime(e.upstream.NetworkId()), pace)
 }
 

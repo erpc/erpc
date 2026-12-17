@@ -1624,7 +1624,15 @@ type EvmUpstreamConfig struct {
 	//     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
 	//     head backoff are not applied on demand refreshes.
 	// When 0 (default), finalized polls keep their existing behavior on every path.
-	FinalizedPollerDebounce            Duration                    `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
+	FinalizedPollerDebounce Duration `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
+	// StrictStatePollerInterval enforces StatePollerInterval as a hard budget
+	// ceiling for block clock head fetches on this upstream. When true, the
+	// block clock will not borrow fetches from this upstream ahead of its
+	// StatePollerInterval budget even when no other voter has budget left;
+	// non-strict voters take those fetches first, and if every voter is strict
+	// the clock sleeps until the soonest interval budget refreshes. Nil or
+	// false (default) keeps existing behavior.
+	StrictStatePollerInterval          *bool                       `yaml:"strictStatePollerInterval,omitempty" json:"strictStatePollerInterval,omitempty"`
 	BlockAvailability                  *EvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
 	GetLogsAutoSplittingRangeThreshold int64                       `yaml:"getLogsAutoSplittingRangeThreshold,omitempty" json:"getLogsAutoSplittingRangeThreshold"`
 	// TraceFilterAutoSplittingRangeThreshold proactively splits trace_filter and
@@ -1845,6 +1853,12 @@ func (c *EvmUpstreamConfig) StatePollerSkipped() bool {
 	return c != nil && c.SkipStatePoller != nil && *c.SkipStatePoller
 }
 
+// StatePollerIntervalStrict reports whether strictStatePollerInterval is set:
+// the block clock then treats statePollerInterval as a hard ceiling.
+func (c *EvmUpstreamConfig) StatePollerIntervalStrict() bool {
+	return c != nil && c.StrictStatePollerInterval != nil && *c.StrictStatePollerInterval
+}
+
 func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 	if c == nil {
 		return nil
@@ -1854,6 +1868,10 @@ func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 	*copied = *c
 
 	// Deep copy pointer fields to avoid shared state
+	if c.StrictStatePollerInterval != nil {
+		v := *c.StrictStatePollerInterval
+		copied.StrictStatePollerInterval = &v
+	}
 	if c.BlockAvailability != nil {
 		copied.BlockAvailability = c.BlockAvailability.Copy()
 	}
@@ -3507,10 +3525,16 @@ func (s *SvmUpstreamConfig) Copy() *SvmUpstreamConfig {
 }
 
 type EvmNetworkConfig struct {
-	ChainId                     int64               `yaml:"chainId" json:"chainId"`
-	FallbackFinalityDepth       int64               `yaml:"fallbackFinalityDepth,omitempty" json:"fallbackFinalityDepth"`
-	FallbackStatePollerDebounce Duration            `yaml:"fallbackStatePollerDebounce,omitempty" json:"fallbackStatePollerDebounce" tstype:"Duration"`
-	Integrity                   *EvmIntegrityConfig `yaml:"integrity,omitempty" json:"integrity"`
+	ChainId                     int64    `yaml:"chainId" json:"chainId"`
+	FallbackFinalityDepth       int64    `yaml:"fallbackFinalityDepth,omitempty" json:"fallbackFinalityDepth"`
+	FallbackStatePollerDebounce Duration `yaml:"fallbackStatePollerDebounce,omitempty" json:"fallbackStatePollerDebounce" tstype:"Duration"`
+	// HeadClockMinInterval sets a minimum spacing (floor) between block clock
+	// head fetches on this network. When > 0, the block clock paces fetches to
+	// at most once per HeadClockMinInterval instead of every block time, and
+	// passes that pace to Head Mesh freshness/lease checks. 0 (default) keeps
+	// existing per-block pacing.
+	HeadClockMinInterval Duration            `yaml:"headClockMinInterval,omitempty" json:"headClockMinInterval,omitempty" tstype:"Duration"`
+	Integrity            *EvmIntegrityConfig `yaml:"integrity,omitempty" json:"integrity"`
 
 	// ServedTip configures how the network derives the "latest"/"finalized"
 	// block it advertises to clients (and enforces via block-availability).

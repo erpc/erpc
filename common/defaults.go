@@ -1957,6 +1957,10 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		if u.Evm.FinalizedPollerDebounce == 0 && defaults.Evm.FinalizedPollerDebounce != 0 {
 			u.Evm.FinalizedPollerDebounce = defaults.Evm.FinalizedPollerDebounce
 		}
+		if u.Evm.StrictStatePollerInterval == nil && defaults.Evm.StrictStatePollerInterval != nil {
+			v := *defaults.Evm.StrictStatePollerInterval
+			u.Evm.StrictStatePollerInterval = &v
+		}
 		// Must precede the MaxAvailableRecentBlocks copy below: once that value is
 		// inherited, this upstream is indistinguishable from one that set it itself,
 		// and SetDefaults' legacy back-compat mapping would synthesise a window from
@@ -2304,6 +2308,11 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 		e.SkipStatePoller = &v
 	}
 
+	if e.StrictStatePollerInterval == nil && defaults != nil && defaults.StrictStatePollerInterval != nil {
+		v := *defaults.StrictStatePollerInterval
+		e.StrictStatePollerInterval = &v
+	}
+
 	if e.PinLatestTag == nil && defaults != nil {
 		e.PinLatestTag = defaults.PinLatestTag
 	}
@@ -2427,6 +2436,9 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			}
 			if n.Evm.FallbackStatePollerDebounce == 0 && defaults.Evm.FallbackStatePollerDebounce != 0 {
 				n.Evm.FallbackStatePollerDebounce = defaults.Evm.FallbackStatePollerDebounce
+			}
+			if n.Evm.HeadClockMinInterval == 0 && defaults.Evm.HeadClockMinInterval != 0 {
+				n.Evm.HeadClockMinInterval = defaults.Evm.HeadClockMinInterval
 			}
 			if n.Evm.DynamicBlockTimeDebounceMultiplier == nil && defaults.Evm.DynamicBlockTimeDebounceMultiplier != nil {
 				n.Evm.DynamicBlockTimeDebounceMultiplier = defaults.Evm.DynamicBlockTimeDebounceMultiplier
