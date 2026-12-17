@@ -498,7 +498,7 @@ func TestCanonicalHashJSONBytes_LinearTimeDeepNesting(t *testing.T) {
 	})
 
 	// Alternating array/object nesting ([{"a": x 1000 wrapping 1 MiB) exercises
-	// spanMeta memoization across checkNonEmpty=false array scans.
+	// spanMeta memoization across scanModeObjField array scans.
 	t.Run("alternating_array_object", func(t *testing.T) {
 		t.Parallel()
 		const levels = 1000
@@ -514,6 +514,30 @@ func TestCanonicalHashJSONBytes_LinearTimeDeepNesting(t *testing.T) {
 		want, err := domOracleHash(t, []byte(payload), false, nil)
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
+	})
+
+	// Deep pure nested arrays ({"x": [[[[[[[[ [1], [1], ... ]]]]]]]]}) must not
+	// bloat spanMeta with array-element spans that emitArray never queries.
+	t.Run("deep_nested_pure_arrays_bounded_span_meta", func(t *testing.T) {
+		t.Parallel()
+		const count = 50000
+		var b strings.Builder
+		b.WriteString(`{"x":` + strings.Repeat(`[`, 9))
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`[1]`)
+		}
+		b.WriteString(strings.Repeat(`]`, 9) + `}`)
+		raw := []byte(b.String())
+
+		s := borrowCanonicalScanner(raw, io.Discard)
+		defer returnCanonicalScanner(s)
+		_, err := s.emitValue(0, nil, 0)
+		require.NoError(t, err)
+		require.NoError(t, s.cw.flush())
+		assert.LessOrEqual(t, len(s.spanMeta), 2, "array-element spans must not inflate spanMeta")
 	})
 }
 

@@ -351,10 +351,20 @@ func (s *canonicalByteScanner) recordSpan(pos int, sp containerSpan) {
 	s.spanMeta[pos] = sp
 }
 
+type scanMode uint8
+
+const (
+	scanModeIgnore    scanMode = iota // inside a dropAll ignored subtree: validate only, never memoize
+	scanModeArrayElem                 // element inside an array: validate only, never memoize array spans
+	scanModeObjField                  // object field inside an array scan: memoize deep (>=8) array spans for O(N) alternating nesting
+	scanModeCheck                     // active object field: check emptyishness and memoize container spans
+)
+
 // scanValue advances past one JSON value and reports whether it survives
-// emptyish object-field omission under ign (when checkNonEmpty is true).
+// emptyish object-field omission under ign (when mode == scanModeCheck).
 // Container spans are memoized in s.spanMeta so nested values are scanned once (strict O(N)).
-func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, checkNonEmpty bool) (end int, nonEmpty bool, err error) {
+func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, mode scanMode) (end int, nonEmpty bool, err error) {
+	checkNonEmpty := mode == scanModeCheck
 	data := s.data
 	pos = skipWS(data, pos)
 	if pos >= len(data) {
@@ -413,8 +423,12 @@ func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, ch
 		if data[p] == ']' {
 			return p + 1, false, nil
 		}
+		elemMode := scanModeArrayElem
+		if mode == scanModeIgnore {
+			elemMode = scanModeIgnore
+		}
 		for {
-			p, _, err = s.scanValue(p, nil, depth+1, false)
+			p, _, err = s.scanValue(p, nil, depth+1, elemMode)
 			if err != nil {
 				return 0, false, err
 			}
@@ -428,7 +442,11 @@ func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, ch
 			}
 			if data[p] == ']' {
 				endArr := p + 1
-				if checkNonEmpty || depth >= 8 || endArr-pos >= 1024 {
+				// Only array-valued object fields are ever re-queried by emitObject.
+				// Memoizing deep (>=8) object-field arrays guarantees O(N) on alternating
+				// array/object nesting without inflating spanMeta on deep pure arrays or
+				// shallow root-object arrays.
+				if checkNonEmpty || (mode == scanModeObjField && depth >= 8) {
 					s.recordSpan(pos, containerSpan{end: endArr, nonEmpty: true})
 				}
 				return endArr, true, nil
@@ -446,7 +464,7 @@ func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, ch
 			}
 		}
 		base := len(s.fields)
-		endObj, anyNonEmpty, anyEmptyAfterNonEmpty, err := s.scanObjectEntries(pos, ign, depth+1, checkNonEmpty)
+		endObj, anyNonEmpty, anyEmptyAfterNonEmpty, err := s.scanObjectEntries(pos, ign, depth+1, checkNonEmpty, mode == scanModeIgnore)
 		if err != nil {
 			s.fields = s.fields[:base]
 			return 0, false, err
@@ -486,6 +504,7 @@ func (s *canonicalByteScanner) scanObjectEntries(
 	ign *ignoreNode,
 	depth int,
 	recordFields bool,
+	ignored bool,
 ) (endObj int, anyNonEmpty bool, anyEmptyAfterNonEmpty bool, err error) {
 	data := s.data
 	pos = skipWS(data, pos+1)
@@ -521,14 +540,20 @@ func (s *canonicalByteScanner) scanObjectEntries(
 		if recordFields {
 			childIgn = ign.childForObjectKey(data[keyStart:keyEnd], decodedKey, keyHasEscape)
 		}
-		if !recordFields || (childIgn != nil && childIgn.dropAll) {
-			endVal, _, err := s.scanValue(valPos, nil, depth, false)
+		if ignored || (childIgn != nil && childIgn.dropAll) {
+			endVal, _, err := s.scanValue(valPos, nil, depth, scanModeIgnore)
+			if err != nil {
+				return 0, false, false, err
+			}
+			pos = endVal
+		} else if !recordFields {
+			endVal, _, err := s.scanValue(valPos, nil, depth, scanModeObjField)
 			if err != nil {
 				return 0, false, false, err
 			}
 			pos = endVal
 		} else {
-			endVal, nonEmpty, err := s.scanValue(valPos, childIgn, depth, true)
+			endVal, nonEmpty, err := s.scanValue(valPos, childIgn, depth, scanModeCheck)
 			if err != nil {
 				return 0, false, false, err
 			}
@@ -752,7 +777,7 @@ func (s *canonicalByteScanner) emitObject(pos int, ign *ignoreNode, depth int) (
 		return 0, errInvalidCanonicalJSON
 	}
 	base := len(s.fields)
-	endObj, _, _, err := s.scanObjectEntries(pos, ign, depth+1, true)
+	endObj, _, _, err := s.scanObjectEntries(pos, ign, depth+1, true, false)
 	if err != nil {
 		s.fields = s.fields[:base]
 		return 0, err

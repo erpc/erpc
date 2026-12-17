@@ -181,9 +181,6 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 	}
 	var seenRaw []hashedRaw
 	for _, r := range responses {
-		if r == nil {
-			continue
-		}
 		method := resolveResponseMethod(r, ctx, analysis.method)
 		var raw []byte
 		if r.Err == nil && r.Result != nil {
