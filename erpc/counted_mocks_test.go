@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
@@ -13,14 +14,21 @@ import (
 // mockCountedMethod answers one method on one host with a fixed JSON-RPC result.
 // Calls are counted by countCalls (a Filter can run more than once per request).
 func mockCountedMethod(host, method, resultJSON string) {
+	mockCountedReply(host, method, 0, 200, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, resultJSON))
+}
+
+// mockCountedReply answers one method on one host with a fixed HTTP status and
+// body, after delay.
+func mockCountedReply(host, method string, delay time.Duration, status int, body string) {
 	gock.New("http://" + host).
 		Post("").
 		Persist().
 		Filter(func(r *http.Request) bool {
 			return strings.Contains(util.SafeReadBody(r), `"`+method+`"`)
 		}).
-		Reply(200).
-		JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%s}`, resultJSON)))
+		Reply(status).
+		Delay(delay).
+		JSON([]byte(body))
 }
 
 // countCalls counts the requests gock served, per "host method".
