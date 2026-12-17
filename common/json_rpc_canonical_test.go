@@ -310,6 +310,26 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 
 	svmSmall := string(makeBenchSvmBlockBytes(8 * 1024))
 	prestateObj := string(makePrestateTracerObjectBytes(1000))
+
+	// Wide (>32-field) nested objects exercising objectHasSurvivingNonEmpty's map branch.
+	var wideCleared, wideSurviving strings.Builder
+	wideCleared.WriteString(`{"nested":{`)
+	wideSurviving.WriteString(`{"nested":{`)
+	for i := 0; i < 40; i++ {
+		if i > 0 {
+			wideCleared.WriteByte(',')
+			wideSurviving.WriteByte(',')
+		}
+		fmt.Fprintf(&wideCleared, `"k%02d":"0x%x","k%02d":null`, i, i+1, i)
+		if i == 39 {
+			fmt.Fprintf(&wideSurviving, `"k%02d":"0x%x"`, i, i+1)
+		} else {
+			fmt.Fprintf(&wideSurviving, `"k%02d":"0x%x","k%02d":0`, i, i+1, i)
+		}
+	}
+	wideCleared.WriteString(`},"keep":1}`)
+	wideSurviving.WriteString(`},"keep":1}`)
+
 	cases := []struct {
 		name   string
 		raw    string
@@ -355,6 +375,11 @@ func TestCanonicalHashJSONBytes_ExactParityWithDOMOracle(t *testing.T) {
 		{name: "duplicate_keys_last_wins_null", raw: `{"a":"0x1","b":2,"a":null}`},
 		{name: "duplicate_keys_nested_all_cleared", raw: `{"outer":{"a":"0x1","a":null},"keep":1}`},
 		{name: "duplicate_keys_nested_repopulated", raw: `{"outer":{"a":null,"a":"0x1"},"keep":1}`},
+		{name: "duplicate_keys_wide_over_32_all_cleared", raw: wideCleared.String()},
+		{name: "duplicate_keys_wide_over_32_surviving", raw: wideSurviving.String()},
+		{name: "duplicate_keys_escaped_overwrites_unescaped", raw: `{"outer":{"a":"0x1","\u0061":null},"keep":1}`},
+		{name: "duplicate_keys_unescaped_overwrites_escaped", raw: `{"outer":{"\u0061":"0x1","a":null},"keep":1}`},
+		{name: "escaped_key_matches_ignore_field", raw: `{"\u0062lockTime":123456,"keep":"0x1"}`, ignore: []string{"blockTime"}},
 		{name: "empty_key_ignored", raw: `{"":"drop","keep":"0x1"}`, ignore: []string{""}},
 		{name: "explicit_key_precedence_over_wildcard", raw: `{"meta":{"logs":{"meta":"0x1","keep":"0x2"},"receipt":"0xaaa"},"other":{"receipt":"0xbbb","keep":"0x3"}}`, ignore: []string{"meta.logs.meta", "*.receipt"}},
 		{name: "wildcard_leaf_object", raw: `{"a":"0x1","b":"0x2"}`, ignore: []string{"*"}},
@@ -455,19 +480,41 @@ func TestCanonicalHashJSONBytes_LinearTimeDeepNesting(t *testing.T) {
 	// 1,000 nested objects wrapping a 1 MiB string: a naive non-memoized scanner
 	// rescans ~1 GiB (quadratic in depth * size). With spanMeta memoization,
 	// this completes strictly in O(N) time.
-	const depth = 1000
-	payload := strings.Repeat(`{"a":`, depth) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat(`}`, depth)
+	t.Run("nested_objects", func(t *testing.T) {
+		t.Parallel()
+		const depth = 1000
+		payload := strings.Repeat(`{"a":`, depth) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat(`}`, depth)
 
-	start := time.Now()
-	got, err := canonicalHashJSONBytes([]byte(payload), false, nil)
-	elapsed := time.Since(start)
-	require.NoError(t, err)
-	assert.NotEmpty(t, got)
-	assert.Less(t, elapsed, 2*time.Second, "deeply nested large payload must hash in O(N), took %v", elapsed)
+		start := time.Now()
+		got, err := canonicalHashJSONBytes([]byte(payload), false, nil)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.NotEmpty(t, got)
+		assert.Less(t, elapsed, 2*time.Second, "deeply nested large payload must hash in O(N), took %v", elapsed)
 
-	want, err := domOracleHash(t, []byte(payload), false, nil)
-	require.NoError(t, err)
-	assert.Equal(t, want, got)
+		want, err := domOracleHash(t, []byte(payload), false, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	// Alternating array/object nesting ([{"a": x 1000 wrapping 1 MiB) exercises
+	// spanMeta memoization across checkNonEmpty=false array scans.
+	t.Run("alternating_array_object", func(t *testing.T) {
+		t.Parallel()
+		const levels = 1000
+		payload := strings.Repeat(`[{"a":`, levels) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat(`}]`, levels)
+
+		start := time.Now()
+		got, err := canonicalHashJSONBytes([]byte(payload), false, nil)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.NotEmpty(t, got)
+		assert.Less(t, elapsed, 2*time.Second, "alternating array/object nesting must hash in O(N), took %v", elapsed)
+
+		want, err := domOracleHash(t, []byte(payload), false, nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
 }
 
 func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
@@ -489,7 +536,7 @@ func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
 		{name: "bad_escape", raw: `"\x20"`},
 		{name: "invalid_inside_ignored_field", raw: `{"a": bad, "b": 1}`, ignore: []string{"a"}},
 		{name: "too_deep_arrays", raw: strings.Repeat("[", maxCanonicalJSONDepth+1) + strings.Repeat("]", maxCanonicalJSONDepth+1)},
-		{name: "too_deep_objects", raw: strings.Repeat(`{"a":`, maxCanonicalJSONDepth+1) + `{}` + strings.Repeat(`}`, maxCanonicalJSONDepth+1)},
+		{name: "too_deep_objects", raw: strings.Repeat(`{"a":`, maxCanonicalJSONDepth) + `{}` + strings.Repeat(`}`, maxCanonicalJSONDepth)},
 	}
 
 	for _, tc := range badInputs {
@@ -501,10 +548,14 @@ func TestCanonicalHashJSONBytes_InvalidJSONErrors(t *testing.T) {
 		})
 	}
 
-	// Exact depth maxCanonicalJSONDepth must be accepted.
+	// Exact depth maxCanonicalJSONDepth must be accepted for both arrays and objects.
 	okDeepArr := strings.Repeat("[", maxCanonicalJSONDepth) + strings.Repeat("]", maxCanonicalJSONDepth)
 	_, err := canonicalHashJSONBytes([]byte(okDeepArr), false, nil)
-	assert.NoError(t, err, "depth == maxCanonicalJSONDepth should succeed")
+	assert.NoError(t, err, "array depth == maxCanonicalJSONDepth should succeed")
+
+	okDeepObj := strings.Repeat(`{"a":`, maxCanonicalJSONDepth-1) + `{}` + strings.Repeat(`}`, maxCanonicalJSONDepth-1)
+	_, err = canonicalHashJSONBytes([]byte(okDeepObj), false, nil)
+	assert.NoError(t, err, "object depth == maxCanonicalJSONDepth should succeed")
 }
 
 func BenchmarkCanonicalHash_SolanaGetBlock_8MB(b *testing.B) {

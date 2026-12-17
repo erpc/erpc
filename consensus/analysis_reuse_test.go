@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -96,6 +97,26 @@ func makeRawJsonRpcNormalizedResponse(req *common.NormalizedRequest, rawResult [
 	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr)
 }
 
+type testResultByteWriter struct {
+	data []byte
+}
+
+func (w *testResultByteWriter) WriteTo(dst io.Writer, _ bool) (int64, error) {
+	n, err := dst.Write(w.data)
+	return int64(n), err
+}
+
+func (w *testResultByteWriter) IsEmptyArray() bool { return false }
+func (w *testResultByteWriter) Size(_ ...context.Context) (int, error) {
+	return len(w.data), nil
+}
+
+func makeWriterJsonRpcNormalizedResponse(req *common.NormalizedRequest, rawResult []byte) *common.NormalizedResponse {
+	jr, _ := common.NewJsonRpcResponseFromBytes([]byte("1"), nil, nil)
+	jr.SetResultWriter(&testResultByteWriter{data: rawResult})
+	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jr)
+}
+
 func TestConsensusAnalysis_IdenticalRawBytesHashReuse(t *testing.T) {
 	t.Parallel()
 
@@ -141,6 +162,40 @@ func TestConsensusAnalysis_IdenticalRawBytesHashReuse(t *testing.T) {
 		analysis := newConsensusAnalysis(&lg, ctx, cfg, responses)
 		require.Equal(t, 2, analysis.validParticipants)
 		assert.Equal(t, responses[0].CachedHash, responses[1].CachedHash)
+	})
+
+	t.Run("identical large payloads with ignoreFields reuse ignored-field hash", func(t *testing.T) {
+		cfg := &config{
+			maxParticipants:    3,
+			agreementThreshold: 2,
+			ignoreFields:       map[string][]string{"getBlock": {"blockTime", "rewards"}},
+		}
+		responses := []*execResult{
+			{Result: makeRawJsonRpcNormalizedResponse(req, rawA), Index: 0},
+			{Result: makeRawJsonRpcNormalizedResponse(req, cloneBytes(rawA)), Index: 1},
+			{Result: makeRawJsonRpcNormalizedResponse(req, rawBDiffBlockTime), Index: 2},
+		}
+		analysis := newConsensusAnalysis(&lg, ctx, cfg, responses)
+		require.Equal(t, 3, analysis.validParticipants)
+		assert.Equal(t, responses[0].CachedHash, responses[1].CachedHash)
+		assert.Equal(t, responses[0].CachedHash, responses[2].CachedHash)
+	})
+
+	t.Run("resultWriter-backed response mixed with raw-byte responses reaches consensus", func(t *testing.T) {
+		cfg := &config{
+			maxParticipants:    3,
+			agreementThreshold: 2,
+		}
+		responses := []*execResult{
+			{Result: makeWriterJsonRpcNormalizedResponse(req, cloneBytes(rawA)), Index: 0},
+			{Result: makeRawJsonRpcNormalizedResponse(req, cloneBytes(rawA)), Index: 1},
+			{Result: makeRawJsonRpcNormalizedResponse(req, cloneBytes(rawA)), Index: 2},
+		}
+		analysis := newConsensusAnalysis(&lg, ctx, cfg, responses)
+		require.Equal(t, 3, analysis.validParticipants)
+		assert.Equal(t, responses[0].CachedHash, responses[1].CachedHash)
+		assert.Equal(t, responses[1].CachedHash, responses[2].CachedHash)
+		assert.Equal(t, len(rawA), responses[0].CachedResponseSize)
 	})
 
 	t.Run("invalid large JSON is never cached as reusable", func(t *testing.T) {

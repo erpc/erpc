@@ -428,7 +428,7 @@ func (s *canonicalByteScanner) scanValue(pos int, ign *ignoreNode, depth int, ch
 			}
 			if data[p] == ']' {
 				endArr := p + 1
-				if checkNonEmpty {
+				if checkNonEmpty || depth >= 8 || endArr-pos >= 1024 {
 					s.recordSpan(pos, containerSpan{end: endArr, nonEmpty: true})
 				}
 				return endArr, true, nil
@@ -722,8 +722,14 @@ func (s *canonicalByteScanner) emitArray(pos int, ign *ignoreNode, depth int) (i
 		}
 		// Bound spanMeta memory across large top-level arrays (e.g. block transactions)
 		// because byte offsets strictly advance and earlier elements are never revisited.
+		// Drop the map rather than clearing when it exceeded maxPooledSpanMetaLen so
+		// oversized bucket tables are not retained in canonicalScannerPool.
 		if depth <= 1 && len(s.spanMeta) > 64 {
-			clear(s.spanMeta)
+			if len(s.spanMeta) > maxPooledSpanMetaLen {
+				s.spanMeta = nil
+			} else {
+				clear(s.spanMeta)
+			}
 		}
 		pos = skipWS(data, pos)
 		if pos >= len(data) {

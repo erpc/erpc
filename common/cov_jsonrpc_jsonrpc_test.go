@@ -519,7 +519,7 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 	assert.Error(t, canonicalizeJSONBytesTo(&bytes.Buffer{}, []byte(`{bad`), true, nil))
 	assert.Error(t, canonicalizeJSONBytesTo(&bytes.Buffer{}, []byte(`[1,`), true, nil))
 
-	// Writer failures propagate from structural writes.
+	// Writer failures propagate from structural writes and mid-stream flushes (>4 KiB buffer).
 	inputs := []string{
 		`{"a":"1","b":"2"}`,
 		`["1","2"]`,
@@ -530,6 +530,17 @@ func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 		w := &covJsonrpcFailWriter{failAt: 1}
 		err := canonicalizeJSONBytesTo(w, []byte(in), true, nil)
 		assert.ErrorIs(t, err, errCovJsonrpcWrite, "%s", in)
+	}
+
+	largeVal := strings.Repeat("a", 5000)
+	largeInputs := []string{
+		`{"a":"` + largeVal + `","b":"` + largeVal + `"}`,
+		`["` + largeVal + `","` + largeVal + `"]`,
+	}
+	for _, in := range largeInputs {
+		w := &covJsonrpcFailWriter{failAt: 2}
+		err := canonicalizeJSONBytesTo(w, []byte(in), true, nil)
+		assert.ErrorIs(t, err, errCovJsonrpcWrite, "mid-stream failAt=2 len=%d", len(in))
 	}
 }
 

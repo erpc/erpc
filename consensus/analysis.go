@@ -181,27 +181,28 @@ func newConsensusAnalysis(lg *zerolog.Logger, ctx context.Context, config *confi
 	}
 	var seenRaw []hashedRaw
 	for _, r := range responses {
+		if r == nil {
+			continue
+		}
 		method := resolveResponseMethod(r, ctx, analysis.method)
-		reusedHash := ""
-		if r != nil && r.Err == nil && r.Result != nil && len(seenRaw) > 0 {
+		var raw []byte
+		if r.Err == nil && r.Result != nil {
 			if jr := resultToJsonRpcResponse(r.Result, ctx); jr != nil {
-				if raw := jr.GetResultBytes(); len(raw) >= rawReuseThreshold {
-					for i := range seenRaw {
-						if seenRaw[i].method == method && len(seenRaw[i].raw) == len(raw) && bytes.Equal(seenRaw[i].raw, raw) {
-							reusedHash = seenRaw[i].hash
-							break
-						}
-					}
+				raw = jr.GetResultBytes()
+			}
+		}
+		reusedHash := ""
+		if len(raw) >= rawReuseThreshold && len(seenRaw) > 0 {
+			for i := range seenRaw {
+				if seenRaw[i].method == method && len(seenRaw[i].raw) == len(raw) && bytes.Equal(seenRaw[i].raw, raw) {
+					reusedHash = seenRaw[i].hash
+					break
 				}
 			}
 		}
 		classifyResponseWithMethod(r, ctx, config, method, reusedHash)
-		if reusedHash == "" && r != nil && r.Err == nil && r.Result != nil && r.CachedHash != "" && r.CachedResponseType != ResponseTypeInfrastructureError {
-			if jr := resultToJsonRpcResponse(r.Result, ctx); jr != nil {
-				if raw := jr.GetResultBytes(); len(raw) >= rawReuseThreshold {
-					seenRaw = append(seenRaw, hashedRaw{method: method, raw: raw, hash: r.CachedHash})
-				}
-			}
+		if reusedHash == "" && len(raw) >= rawReuseThreshold && r.CachedHash != "" && r.CachedResponseType != ResponseTypeInfrastructureError {
+			seenRaw = append(seenRaw, hashedRaw{method: method, raw: raw, hash: r.CachedHash})
 		}
 	}
 
