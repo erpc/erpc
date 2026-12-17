@@ -201,7 +201,13 @@ func (p *PostgreSQLConnector) connectTask(ctx context.Context, cfg *common.Postg
 	config.MinConns = p.minConns
 	config.MaxConns = p.maxConns
 	config.MaxConnLifetime = 5 * time.Hour
+	if cfg.MaxConnLifetime > 0 {
+		config.MaxConnLifetime = cfg.MaxConnLifetime.Duration()
+	}
 	config.MaxConnIdleTime = 30 * time.Minute
+	if cfg.MaxConnIdleTime > 0 {
+		config.MaxConnIdleTime = cfg.MaxConnIdleTime.Duration()
+	}
 
 	if iam := cfg.IAMAuth; iam != nil && iam.Enabled {
 		sess, err := createAWSSession(iam.Auth, iam.Region)
