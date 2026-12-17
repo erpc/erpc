@@ -108,12 +108,12 @@ func TestSvm_V2Scan_OneCursorAcrossVendors(t *testing.T) {
 	// scan walks every page. Without withContext the upstream order alternates
 	// and every page asks for slot 995. With it the order stays put and each
 	// page asks for the slot the previous page was read at.
-	scan := func(method string, withContext bool, params func(cfg map[string]interface{}) []interface{}) []string {
+	scan := func(method string, limit int, withContext bool, params func(cfg map[string]interface{}) []interface{}) []string {
 		var got []string
 		var cursor *string
 		var slot int64
-		for page := range 2 * len(keys) {
-			cfg := map[string]interface{}{"encoding": "base64", "limit": 2}
+		for page := range 2*len(keys) + 2 {
+			cfg := map[string]interface{}{"encoding": "base64", "limit": limit}
 			switch {
 			case withContext:
 				net.PinUpstreamOrderForTest("fresh", "after", "from")
@@ -175,11 +175,12 @@ func TestSvm_V2Scan_OneCursorAcrossVendors(t *testing.T) {
 	gpaParams := func(cfg map[string]interface{}) []interface{} {
 		return []interface{}{tokenProgram, cfg}
 	}
-	assert.Equal(t, want, scan(gpa, false, gpaParams), "%s: each account once, in key order", gpa)
+	assert.Equal(t, want, scan(gpa, 2, false, gpaParams), "%s: each account once, in key order", gpa)
 	assert.Positive(t, served[after].Load(), "the after-key vendor served pages")
 	assert.Positive(t, served[from].Load(), "the from-key vendor served pages")
+	assert.Equal(t, want, scan(gpa, 1, false, gpaParams), "%s limit=1: advances one account per page without stalling on rewound cursor", gpa)
 
-	assert.Equal(t, want, scan(tabo, false, func(cfg map[string]interface{}) []interface{} {
+	assert.Equal(t, want, scan(tabo, 2, false, func(cfg map[string]interface{}) []interface{} {
 		return []interface{}{"5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", map[string]interface{}{"programId": tokenProgram}, cfg}
 	}), "%s: each account once, in key order", tabo)
 	assert.Positive(t, freshCalls.Load(), "the fresher vendor is still asked first")
@@ -189,7 +190,7 @@ func TestSvm_V2Scan_OneCursorAcrossVendors(t *testing.T) {
 	// newest slot, so the next page, which needs 1010, goes to it and not to
 	// the fresher vendor.
 	asked := freshCalls.Load()
-	assert.Equal(t, want, scan(gpa, true, gpaParams), "%s withContext: each account once, in key order", gpa)
+	assert.Equal(t, want, scan(gpa, 2, true, gpaParams), "%s withContext: each account once, in key order", gpa)
 	assert.Equal(t, asked+1, freshCalls.Load(), "only the first page, which needs no slot, asks the fresher vendor")
 }
 
@@ -209,6 +210,7 @@ func scanVendorPage(t *testing.T, keys [][]byte, startsAfterKey bool, reqBody st
 	var cfg struct {
 		PaginationKey *string `json:"paginationKey"`
 		WithContext   bool    `json:"withContext"`
+		Limit         int     `json:"limit"`
 	}
 	require.NoError(t, json.Unmarshal(req.Params[cfgIdx], &cfg))
 	start := 0
@@ -219,7 +221,11 @@ func scanVendorPage(t *testing.T, keys [][]byte, startsAfterKey bool, reqBody st
 			return c > 0 || (c == 0 && !startsAfterKey)
 		})
 	}
-	end := min(start+2, len(keys))
+	pageSize := 2
+	if cfg.Limit > 0 {
+		pageSize = cfg.Limit
+	}
+	end := min(start+pageSize, len(keys))
 	type account struct {
 		Pubkey  string                 `json:"pubkey"`
 		Account map[string]interface{} `json:"account"`
