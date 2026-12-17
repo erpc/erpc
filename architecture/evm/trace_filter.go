@@ -484,6 +484,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 		concurrency = cfg.Evm.TraceFilterSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
+	netSem := getNetworkSplitSemaphore(n, "trace_filter", concurrency)
 
 	recordFailure := func(method string, err error) {
 		telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitFailure,
@@ -497,11 +498,17 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 	}
 
 	for idx, sr := range subRequests {
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(ctx, semaphore, netSem)
+		if slotErr != nil {
+			mu.Lock()
+			recordFailure(sr.method, slotErr)
+			mu.Unlock()
+			break
+		}
 		wg.Add(1)
-		semaphore <- struct{}{}
-		go func(req traceFilterSubRequest, i int) {
+		go func(req traceFilterSubRequest, i int, runCtx context.Context, release func()) {
 			defer wg.Done()
-			defer func() { <-semaphore }()
+			defer release()
 
 			srq, err := BuildTraceFilterRequest(req.method, req.fromBlock, req.toBlock, req.fromAddress, req.toAddress)
 			logger.Debug().
@@ -523,7 +530,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			sbnrq.SetParentRequestId(r.ID())
 			sbnrq.CopyHttpContextFrom(r)
 
-			rs, re := n.Forward(ctx, sbnrq)
+			rs, re := n.Forward(runCtx, sbnrq)
 			if re != nil {
 				mu.Lock()
 				recordFailure(req.method, re)
@@ -587,7 +594,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			fromCacheSr[i] = rs.FromCache()
 			mu.Unlock()
 			rs.Release()
-		}(sr, idx)
+		}(sr, idx, slotCtx, releaseSlot)
 	}
 	wg.Wait()
 

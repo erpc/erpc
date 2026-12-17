@@ -29,6 +29,14 @@ type Network interface {
 	GetFinality(ctx context.Context, req *NormalizedRequest, resp *NormalizedResponse) DataFinalityState
 }
 
+// RateLimitBudgetResolver is an optional interface implemented by networks
+// backed by a rate-limiter registry so architecture hooks can inspect
+// budget-scoped request policies (such as getLogsMaxAllowedRange) in O(1)
+// without importing the upstream package.
+type RateLimitBudgetResolver interface {
+	GetRateLimitBudgetConfig(budgetId string) *RateLimitBudgetConfig
+}
+
 // EvmNetwork is the EVM-specific view of a Network. Callers read the head
 // through EvmHeadOf, which type-asserts and degrades to the zero Head.
 type EvmNetwork interface {

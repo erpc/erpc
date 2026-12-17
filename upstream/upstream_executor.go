@@ -255,7 +255,7 @@ func (e *upstreamExecutor) shouldRetry(req *common.NormalizedRequest, _ *common.
 		return false
 	}
 	if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
-		return common.IsRetryableExecutionException(err)
+		return common.IsRetryableExecutionException(err) && !common.IsExplicitlyNonRetryableTowardUpstream(err)
 	}
 	if req != nil {
 		if m, _ := req.Method(); m != "" && (evm.IsNonRetryableWriteMethod(m) || svm.IsNonRetryableWriteMethod(m)) {

@@ -220,8 +220,17 @@ const (
 // that authenticates callers *in front of* erpc (e.g. an API gateway) attribute
 // erpc's per-user metrics and logs without erpc performing auth itself. erpc
 // does NOT validate the value — the gateway is trusted to set it and to strip
-// any client-supplied copy. See [NormalizedRequest.SetUserFromTrustedHeader].
+// any client-supplied copy. See [NormalizedRequest.SetUserFromTrustedHeaders].
 const HeaderUserId = "X-ERPC-User-Id"
+
+// HeaderRateLimitBudget is the optional request header erpc reads as the
+// caller's rate-limit budget ID when a project enables
+// ProjectConfig.TrustUserIdHeader and no auth strategy resolved a user. It lets
+// a trusted front-door proxy forward a caller's budget name so budget-scoped
+// request policies (such as per-budget getLogsMaxAllowedRange overrides) apply
+// without duplicating user lists in YAML. erpc does NOT validate the value —
+// the proxy must strip any client-supplied copy.
+const HeaderRateLimitBudget = "X-ERPC-Rate-Limit-Budget"
 
 const (
 	queryDirectiveRetryEmpty                 = "retry-empty"
@@ -417,6 +426,11 @@ type NormalizedRequest struct {
 	// escalatedToFallbacks makes the per-request fallback escape happen at
 	// most once across retries and hedges.
 	escalatedToFallbacks atomic.Bool
+	// nullTxSettled records that nullSweep has corroborated a null transaction
+	// lookup (either by reaching the configured quorum of tip-synced full-history
+	// endpoints, or by exhausting every unique canonical endpoint without
+	// transient peer errors).
+	nullTxSettled atomic.Bool
 
 	lastValidResponse         atomic.Pointer[NormalizedResponse]
 	integrityCaught           atomic.Bool  // an integrity check rejected a response during this request
@@ -437,6 +451,10 @@ type NormalizedRequest struct {
 	// by evm.PinLatestTag (WithWireParams) without altering parsed params, so
 	// error-path shadow mirroring can reuse the actual attempted wire pin.
 	evmWirePinHeight atomic.Int64
+	// svmScanPageLimit records the target normalized page length when
+	// projectPreForward_scanCursor rewinds paginationKey on a limit-bearing
+	// V2 scan request (0 when no trim cap applies).
+	svmScanPageLimit atomic.Int64
 	// headRefusal is the refusal rule's verdict for its block (spec §6.4).
 	headRefusal atomic.Pointer[HeadRefusal]
 	// evmPinned is whether the view pinned its block when first asked
@@ -530,23 +548,34 @@ func (r *NormalizedRequest) SetUser(user *User) {
 }
 
 // SetUserFromTrustedHeader assigns the request's user identity from a value
-// supplied by a trusted upstream (the [HeaderUserId] header), for deployments
-// that authenticate callers in front of erpc and want per-user metrics/logs
-// without erpc doing auth. It is a no-op when value is empty (after trimming)
-// or when an auth strategy already resolved a user — auth always wins. Only the
-// Id is set; no rate-limit budget is attached, so this never enables user-level
-// rate limiting. erpc does not validate value; gate it behind
-// ProjectConfig.TrustUserIdHeader and only trust the header from a proxy that
-// strips any client-supplied copy.
+// supplied by a trusted upstream (the [HeaderUserId] header). Equivalent to
+// SetUserFromTrustedHeaders(value, "").
 func (r *NormalizedRequest) SetUserFromTrustedHeader(value string) {
+	r.SetUserFromTrustedHeaders(value, "")
+}
+
+// SetUserFromTrustedHeaders assigns the request's user identity and optional
+// rate-limit budget ID from values supplied by a trusted upstream
+// ([HeaderUserId] and [HeaderRateLimitBudget]), for deployments that
+// authenticate callers in front of erpc without erpc doing auth. It is a no-op
+// when both values are empty (after trimming) or when an auth strategy already
+// resolved a user — auth always wins. Strategy capabilities (such as
+// AllowClientDirectives) are never set here. erpc does not validate these
+// values; gate behind ProjectConfig.TrustUserIdHeader and only trust headers
+// from a proxy that strips any client-supplied copy.
+func (r *NormalizedRequest) SetUserFromTrustedHeaders(userId, rateLimitBudget string) {
 	if r == nil || r.User() != nil {
 		return
 	}
-	value = strings.TrimSpace(value)
-	if value == "" {
+	userId = strings.TrimSpace(userId)
+	rateLimitBudget = strings.TrimSpace(rateLimitBudget)
+	if userId == "" && rateLimitBudget == "" {
 		return
 	}
-	r.user.Store(&User{Id: value})
+	r.user.Store(&User{
+		Id:              userId,
+		RateLimitBudget: rateLimitBudget,
+	})
 }
 
 func (r *NormalizedRequest) User() *User {
@@ -1534,6 +1563,20 @@ func (r *NormalizedRequest) SetParentRequestId(parentId interface{}) {
 	r.parentRequestId.Store(parentId)
 }
 
+func (r *NormalizedRequest) SvmScanPageLimit() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.svmScanPageLimit.Load()
+}
+
+func (r *NormalizedRequest) SetSvmScanPageLimit(limit int64) {
+	if r == nil || limit < 0 {
+		return
+	}
+	r.svmScanPageLimit.Store(limit)
+}
+
 func (r *NormalizedRequest) Finality(ctx context.Context) DataFinalityState {
 	if r == nil {
 		return DataFinalityStateUnknown
@@ -1689,6 +1732,15 @@ func (r *NormalizedRequest) MarkEscalatedToFallbacks() bool {
 		return false
 	}
 	return r.escalatedToFallbacks.CompareAndSwap(false, true)
+}
+
+// EscalatedToFallbacks reports whether this request has already escalated to
+// the fallback tier.
+func (r *NormalizedRequest) EscalatedToFallbacks() bool {
+	if r == nil {
+		return false
+	}
+	return r.escalatedToFallbacks.Load()
 }
 
 // NetworkUpstreams returns a snapshot of the network-registry list (cordon-
@@ -2088,6 +2140,74 @@ func (r *NormalizedRequest) EveryUpstreamAnsweredEmpty() bool {
 		}
 	}
 	return selectable > 0
+}
+
+// MarkNullTxSettled marks this request's null transaction lookup as settled so
+// hedge and retry wrappers stop without waiting for skipped duplicates or
+// remaining unqueried upstreams.
+func (r *NormalizedRequest) MarkNullTxSettled() {
+	if r != nil {
+		r.nullTxSettled.Store(true)
+	}
+}
+
+// NullTxSettled reports whether nullSweep has already corroborated and settled
+// a null transaction lookup for this request.
+func (r *NormalizedRequest) NullTxSettled() bool {
+	return r != nil && r.nullTxSettled.Load()
+}
+
+// EveryCanonicalUpstreamAnsweredEmpty reports whether every selectable upstream
+// either answered empty/permanently itself or shares a canonical key (as
+// produced by keyFn) with a selectable upstream that explicitly answered empty
+// (ErrCodeEndpointMissingData). A transient error, an arbitrary non-retryable
+// error (such as ErrEndpointUnsupported or ErrEndpointUnauthorized) on a twin,
+// or an upstream still in flight on a distinct canonical endpoint does not
+// cover unanswered twins.
+func (r *NormalizedRequest) EveryCanonicalUpstreamAnsweredEmpty(keyFn func(Upstream) string) bool {
+	if r == nil {
+		return false
+	}
+	if keyFn == nil {
+		return r.EveryUpstreamAnsweredEmpty()
+	}
+	r.upstreamMutex.Lock()
+	defer r.upstreamMutex.Unlock()
+
+	selectable := 0
+	var emptyKeys map[string]struct{}
+	var unanswered []Upstream
+	for _, upstream := range r.upstreamList {
+		if !r.matchesUseUpstreamLocked(upstream) {
+			continue
+		}
+		selectable++
+		stored, ok := r.ErrorsByUpstream.Load(upstream)
+		if !ok {
+			unanswered = append(unanswered, upstream)
+			continue
+		}
+		err, _ := stored.(error)
+		isEmpty := HasErrorCode(err, ErrCodeEndpointMissingData)
+		if err == nil || (!isEmpty && IsRetryableTowardsUpstream(err)) {
+			return false
+		}
+		if isEmpty {
+			if emptyKeys == nil {
+				emptyKeys = make(map[string]struct{})
+			}
+			emptyKeys[keyFn(upstream)] = struct{}{}
+		}
+	}
+	if selectable == 0 {
+		return false
+	}
+	for _, upstream := range unanswered {
+		if _, covered := emptyKeys[keyFn(upstream)]; !covered {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *NormalizedRequest) MarkUpstreamCompleted(ctx context.Context, upstream Upstream, resp *NormalizedResponse, err error) {

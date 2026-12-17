@@ -26,11 +26,12 @@ type RequestInput struct {
 	AuthPayload  *auth.AuthPayload
 	ClientIP     string
 	UserAgent    string
-	// TrustedUserId is the raw X-ERPC-User-Id header/metadata value extracted at
-	// the transport. It is applied as the user identity only when the project
-	// sets TrustUserIdHeader and auth resolved no user (see
-	// NormalizedRequest.SetUserFromTrustedHeader).
-	TrustedUserId string
+	// TrustedUserId and TrustedRateLimitBudget are the raw X-ERPC-User-Id and
+	// X-ERPC-Rate-Limit-Budget header/metadata values extracted at the transport.
+	// They are applied only when the project sets TrustUserIdHeader and auth
+	// resolved no user (see NormalizedRequest.SetUserFromTrustedHeaders).
+	TrustedUserId          string
+	TrustedRateLimitBudget string
 }
 
 func NewRequestProcessor(erpc *ERPC, logger *zerolog.Logger) *RequestProcessor {
@@ -60,7 +61,7 @@ func (rp *RequestProcessor) ProcessUnary(
 	}
 	nq.SetUser(user)
 	if project.Config != nil && project.Config.TrustUserIdHeader {
-		nq.SetUserFromTrustedHeader(input.TrustedUserId)
+		nq.SetUserFromTrustedHeaders(input.TrustedUserId, input.TrustedRateLimitBudget)
 	}
 
 	networkID := fmt.Sprintf("%s:%s", input.Architecture, input.ChainId)
@@ -125,7 +126,7 @@ func (rp *RequestProcessor) ProcessQueryStream(
 	}
 	nq.SetUser(user)
 	if project.Config != nil && project.Config.TrustUserIdHeader {
-		nq.SetUserFromTrustedHeader(input.TrustedUserId)
+		nq.SetUserFromTrustedHeaders(input.TrustedUserId, input.TrustedRateLimitBudget)
 	}
 
 	network, err := project.GetNetwork(ctx, networkID)
@@ -141,6 +142,13 @@ func (rp *RequestProcessor) ProcessQueryStream(
 		lg.Debug().Err(err).Msgf("query stream rate limited")
 		common.SetTraceSpanError(span, err)
 		return err
+	}
+	if network.cfg != nil {
+		if err := network.acquireRateLimitPermit(ctx, nq); err != nil {
+			lg.Debug().Err(err).Msgf("query stream network rate limited")
+			common.SetTraceSpanError(span, err)
+			return err
+		}
 	}
 
 	executor := NewEvmQueryExecutor(network, &lg)

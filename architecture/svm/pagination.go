@@ -3,6 +3,8 @@ package svm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +12,11 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
 )
+
+// svmScanMaxLimit is the hard upper bound enforced by standard Solana V2 scan
+// providers (Helius, Alchemy: 1..10000). Rewinding paginationKey must never
+// push limit past this ceiling or providers reject page 2 with -32602.
+const svmScanMaxLimit int64 = 10000
 
 // The V2 scan methods page through accounts in pubkey order (32 bytes,
 // big-endian), and providers disagree on what the cursor means:
@@ -68,10 +75,51 @@ func projectPreForward_scanCursor(ctx context.Context, r *common.NormalizedReque
 	}
 	if prev, ok := predPubkey(key); ok {
 		cfg["paginationKey"] = encodePubkey(prev)
+		if limit, ok := scanConfigLimit(cfg["limit"]); ok {
+			if limit < svmScanMaxLimit {
+				// Widen by one to leave room for a leading pred(key) account on
+				// inclusive providers; normalizeScanPage trims any unconsumed
+				// extra account on exclusive providers so both dialects return
+				// the caller's exact limit and limit=1 never stalls.
+				cfg["limit"] = limit + 1
+				r.SetSvmScanPageLimit(limit)
+			} else {
+				// At or above the provider ceiling (e.g. 10000), keep wire limit
+				// untouched so providers never reject limit+1 with -32602, and
+				// trim exclusive pages to limit-1 so both dialects still match.
+				r.SetSvmScanPageLimit(limit - 1)
+			}
+		}
 	} else {
 		delete(cfg, "paginationKey")
 	}
 	rpcReq.InvalidateCacheHash()
+}
+
+func scanConfigLimit(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if u, err := strconv.ParseInt(n.String(), 10, 64); err == nil && u > 0 {
+			return u, true
+		}
+	case float64:
+		if n >= 1 && n == math.Trunc(n) && n < float64(math.MaxInt64) {
+			return int64(n), true
+		}
+	case int64:
+		if n > 0 {
+			return n, true
+		}
+	case int:
+		if n > 0 {
+			return int64(n), true
+		}
+	case uint64:
+		if n > 0 && n <= math.MaxInt64 {
+			return int64(n), true
+		}
+	}
+	return 0, false
 }
 
 // upstreamPostForward_scanCursor rewrites one upstream's page to the cursor
@@ -86,7 +134,7 @@ func upstreamPostForward_scanCursor(ctx context.Context, req *common.NormalizedR
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return
 	}
-	result := normalizeScanResult(jrr.GetResultBytes(), sentScanCursor(ctx, req, idx))
+	result := normalizeScanResult(jrr.GetResultBytes(), sentScanCursor(ctx, req, idx), req.SvmScanPageLimit())
 	if result == nil {
 		return
 	}
@@ -119,13 +167,13 @@ func sentScanCursor(ctx context.Context, req *common.NormalizedRequest, idx int)
 // normalizeScanResult returns the result with its page rewritten, or nil when
 // the page needs no change or is not a V2 page. The page is the result itself,
 // or its "value" when the caller asked withContext.
-func normalizeScanResult(result []byte, sent string) []byte {
+func normalizeScanResult(result []byte, sent string, pageLimit int64) []byte {
 	var outer map[string]sonic.NoCopyRawMessage
 	if common.SonicCfg.Unmarshal(result, &outer) != nil {
 		return nil
 	}
 	if list := scanPageList(outer); list != "" {
-		if !normalizeScanPage(outer, list, sent) {
+		if !normalizeScanPage(outer, list, sent, pageLimit) {
 			return nil
 		}
 		return encodeRawObject(outer)
@@ -138,7 +186,7 @@ func normalizeScanResult(result []byte, sent string) []byte {
 	if common.SonicCfg.Unmarshal(value, &page) != nil {
 		return nil
 	}
-	if list := scanPageList(page); list == "" || !normalizeScanPage(page, list, sent) {
+	if list := scanPageList(page); list == "" || !normalizeScanPage(page, list, sent, pageLimit) {
 		return nil
 	}
 	encoded := encodeRawObject(page)
@@ -168,12 +216,13 @@ func scanPageList(page map[string]sonic.NoCopyRawMessage) string {
 // account stays: a provider that answers after the key then names the last
 // account its filter rejected, and a page that starts at that account rejects
 // it again.
-func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string) bool {
+func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string, pageLimit int64) bool {
 	var accounts []sonic.NoCopyRawMessage
 	if common.SonicCfg.Unmarshal(page[list], &accounts) != nil {
 		return false
 	}
 	changed := false
+	droppedSent := false
 	if sent != "" && len(accounts) > 0 && accountPubkey(accounts[0]) == sent {
 		accounts = accounts[1:]
 		page[list] = encodeRawArray(accounts)
@@ -183,9 +232,44 @@ func normalizeScanPage(page map[string]sonic.NoCopyRawMessage, list, sent string
 			page["count"] = strconv.AppendInt(nil, count-1, 10)
 		}
 		changed = true
+		droppedSent = true
+	}
+	if pageLimit > 0 && int64(len(accounts)) > pageLimit {
+		if lastKey, ok := decodePubkey(accountPubkey(accounts[pageLimit-1])); ok {
+			accounts = accounts[:pageLimit]
+			page[list] = encodeRawArray(accounts)
+			if _, ok := page["count"]; ok {
+				page["count"] = strconv.AppendInt(nil, pageLimit, 10)
+			}
+			if succ, ok := succPubkey(lastKey); ok {
+				page["paginationKey"] = strconv.AppendQuote(nil, encodePubkey(succ))
+			} else {
+				page["paginationKey"] = sonic.NoCopyRawMessage("null")
+			}
+			return true
+		}
 	}
 	var next *string
-	if common.SonicCfg.Unmarshal(page["paginationKey"], &next) != nil || next == nil || len(accounts) == 0 {
+	if common.SonicCfg.Unmarshal(page["paginationKey"], &next) != nil || next == nil {
+		return changed
+	}
+	if len(accounts) == 0 {
+		// When the only returned account was the rewound pred(cursor) itself and
+		// the provider echoed sent or succ(sent) (the cursor the caller asked for),
+		// no accounts exist at or after that cursor; clear paginationKey to null so
+		// callers never loop on an identical empty page.
+		if droppedSent {
+			if *next == sent {
+				page["paginationKey"] = sonic.NoCopyRawMessage("null")
+				return true
+			}
+			if sentKey, ok := decodePubkey(sent); ok {
+				if succ, ok := succPubkey(sentKey); ok && *next == encodePubkey(succ) {
+					page["paginationKey"] = sonic.NoCopyRawMessage("null")
+					return true
+				}
+			}
+		}
 		return changed
 	}
 	if *next != accountPubkey(accounts[len(accounts)-1]) {

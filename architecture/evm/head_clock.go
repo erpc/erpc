@@ -132,6 +132,10 @@ type headClock struct {
 	edgeTo   uint64
 	edgeBy   time.Time
 	edgeDone bool
+	// coldRetryAt delays the next cold clock fire (before any sight) after a
+	// non-fetched answer such as AskSharedFresh or AskBackoff so an in-memory
+	// peer-mesh lease check cannot tight-spin the tracker goroutine.
+	coldRetryAt time.Time
 	// proven is the highest block shown to exist above the top sight, by a
 	// by-hash answer (Proven) or the cache's head (Sighted), at provenAt;
 	// provenBy the voter it prefers for the probe, provenHeld when that
@@ -187,8 +191,9 @@ type clockRung struct {
 }
 
 type clockFire struct {
-	id   string
-	sent time.Time
+	id    string
+	sent  time.Time
+	after time.Time
 	// top is the clock's top sight when it was sent: an answer above it
 	// is a new block.
 	top uint64
@@ -1249,6 +1254,10 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if waiting || len(c.sights) == 0 {
+		if !waiting && now.Before(c.coldRetryAt) {
+			c.nextAt = c.coldRetryAt
+			return
+		}
 		cand, ok := c.pick(cands, bt)
 		if !ok {
 			// A hedged edge fetch is still the edge's answer: on a lane
@@ -1936,11 +1945,11 @@ func (c *headClock) bestRTT(cands []clockCandidate) time.Duration {
 // block was seen meets it.
 func (t *ChainTracker) fire(id string, now time.Time, kind string) *clockFire {
 	c := &t.clock
-	f := &clockFire{id: id, sent: now, top: c.top(), kind: kind}
 	after := c.taken[id]
 	if n := len(c.sights); n > 0 && c.sights[n-1].at.After(after) {
 		after = c.sights[n-1].at
 	}
+	f := &clockFire{id: id, sent: now, after: after, top: c.top(), kind: kind}
 	c.lastFire = now
 	seq := c.seq
 	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskClock, func(a common.HeadAnswer) { t.clockAnswered(seq, f, a) }) {
@@ -1977,15 +1986,32 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	// block read's, its block says nothing of what the voter lacked, and
 	// the voter's next head fetch owes it nothing.
 	held := f.kind == "held" || f.kind == "ahead"
-	if !a.At.IsZero() && !held {
-		if a.At.After(c.taken[f.id]) {
-			c.taken[f.id] = a.At
+	if !held {
+		takenAt := a.At
+		// When a head Ask did not start or join a local fetch (AskSharedFresh,
+		// AskBackoff, AskPushed, or a zero-timestamp failure), a.At may be zero
+		// or older than the sight that triggered this fire. Advance taken to at
+		// least max(f.sent, f.after) so once-per-sight triggers (catch_up,
+		// guarantee, holder) do not tight-spin against zero-I/O lease checks.
+		if a.Outcome == common.AskSharedFresh || a.Outcome == common.AskBackoff || a.Outcome == common.AskPushed || a.At.IsZero() {
+			if f.sent.After(takenAt) {
+				takenAt = f.sent
+			}
+			if f.after.After(takenAt) {
+				takenAt = f.after
+			}
 		}
-		if a.Outcome == common.AskFetched && a.Err == nil {
+		if !takenAt.IsZero() && takenAt.After(c.taken[f.id]) {
+			c.taken[f.id] = takenAt
+		}
+		if !a.At.IsZero() && a.Outcome == common.AskFetched && a.Err == nil {
 			c.sampleRTT(f.id, now.Sub(a.At))
 		}
 	}
 	sh, ok := a.Header.(SourceHeader)
+	if f.kind == "cold" && a.Outcome != common.AskFetched && (a.Err != nil || !ok || sh.h == nil) {
+		c.coldRetryAt = now.Add(min(t.BlockTime(), t.W()))
+	}
 	if edge {
 		// The edge waits for the view to reach what its fetch brought:
 		// a jump over blocks the pins lack reaches it only once linked.

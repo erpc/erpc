@@ -59,10 +59,10 @@ func TestHandleProjectPreForward_UnknownClusterFallsThrough(t *testing.T) {
 	}
 }
 
-func TestHandleUpstreamPostForward_SendTransactionError_IsMarkedNonRetryable(t *testing.T) {
+func TestHandleUpstreamPostForward_RequestAirdropError_IsMarkedNonRetryable(t *testing.T) {
 	t.Parallel()
 	net := &fakeNetwork{cfg: &common.NetworkConfig{Architecture: common.ArchitectureSvm}}
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"requestAirdrop","params":["pubkey",1000]}`))
 	h := &SvmArchitectureHandler{}
 
 	upstreamErr := common.NewErrEndpointServerSideException(nil, nil, 500)
@@ -71,7 +71,7 @@ func TestHandleUpstreamPostForward_SendTransactionError_IsMarkedNonRetryable(t *
 		t.Fatal("expected error to propagate")
 	}
 	if common.IsRetryableTowardNetwork(err) {
-		t.Fatalf("sendTransaction error must be non-retryable toward network, got %T: %v", err, err)
+		t.Fatalf("requestAirdrop error must be non-retryable toward network, got %T: %v", err, err)
 	}
 }
 

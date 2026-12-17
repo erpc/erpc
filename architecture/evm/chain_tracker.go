@@ -76,8 +76,11 @@ type ChainTracker struct {
 
 	// held and receipts are read by any goroutine; only the tracker's
 	// goroutine writes them.
-	held     sync.Map // lowercase hash -> *chainHeader
-	receipts sync.Map // lowercase block hash -> *heldReceipts
+	held            sync.Map // lowercase hash -> *chainHeader
+	receipts        sync.Map // lowercase block hash -> *heldReceipts
+	txIndex         sync.Map // lowercase tx hash -> lowercase block hash
+	indexTxReceipts atomic.Bool
+	receiptHub      atomic.Pointer[ReceiptMeshHub]
 	// anchors are the finalized narrow anchors, read by any goroutine.
 	// Integrity records them on the request path under anchorMu, never
 	// through the mailbox, so a burst of them never grows it (spec §3);
@@ -275,8 +278,9 @@ type ChainTracker struct {
 }
 
 type receiptsEntry struct {
-	key    string
-	number int64 // -1 when the receipts name none
+	key      string
+	number   int64 // -1 when the receipts name none
+	txHashes []string
 }
 
 type node struct {
@@ -986,11 +990,20 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// A header verifies when any held copy of its hash does; record the exact
 	// copy whose hash recomputed so verified field checks (such as saysEmpty)
 	// read that authentic copy rather than an earlier unverified copy's fields.
-	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
-		if h.verify(t.chainID()); h.verified.Load() {
-			nd.h.verifiedCopy.Store(h)
-			nd.h.verified.Store(true)
-			t.headersVerified().Store(true)
+	// Also upgrade a verified copy that arrived without transactions (e.g. from
+	// eth_subscribe("newHeads")) once a locally fetched verified copy carrying
+	// RawTransactions arrives for the same block hash.
+	if nd != nil && nd.h != h && !bytes.Equal(nd.h.raw, h.raw) {
+		cur := nd.h.verifiedCopy.Load()
+		needsVerify := !nd.h.verified.Load()
+		needsTxs := cur != nil && cur.parsed != nil && len(cur.parsed.RawTransactions) == 0 &&
+			h.parsed != nil && len(h.parsed.RawTransactions) > 0
+		if needsVerify || needsTxs {
+			if h.verify(t.chainID()); h.verified.Load() {
+				nd.h.verifiedCopy.Store(h)
+				nd.h.verified.Store(true)
+				t.headersVerified().Store(true)
+			}
 		}
 	}
 	if nd == nil {
@@ -4254,14 +4267,37 @@ func (t *ChainTracker) headerByNumber(ctx context.Context, number int64, blockRe
 }
 
 // receiptsByHash returns a block's receipts for a client check, fetching
-// them on a miss; the read is the demand that prefetches receipts at pin
-// time. number is the block's number when the caller knows it, else -1.
+// them on a miss; reads within the tracker's reorg window are the demand
+// that prefetches receipts at pin time. Historical reads outside the
+// window (classFill) cannot benefit from tip prefetching and do not arm
+// it. number is the block's number when the caller knows it, else -1.
 func (t *ChainTracker) receiptsByHash(ctx context.Context, blockHash string, number int64) ([]integrity.Receipt, bool) {
-	t.receiptsReadAt.Store(time.Now().UnixNano())
 	if r, ok := t.CachedReceipts(blockHash); ok {
+		t.receiptsReadAt.Store(time.Now().UnixNano())
 		return r, true
 	}
+	if t.demandsTipReceipts(blockHash, number) {
+		t.receiptsReadAt.Store(time.Now().UnixNano())
+	}
 	return t.resolveReceipts(ctx, blockHash, number)
+}
+
+// demandsTipReceipts reports whether a receipts lookup targets a block
+// within the tracker's reorg window, where pin-time prefetching can serve
+// subsequent client checks. Unknown hashes not held by the tracker
+// (number < 0 with no held header) and heights older than head - window
+// resolve as classFill and do not arm tip prefetching.
+func (t *ChainTracker) demandsTipReceipts(blockHash string, number int64) bool {
+	var hash [32]byte
+	if decodeHex32(blockHash, &hash) {
+		if h := t.heldHeader(hash); h != nil {
+			number = int64(h.number)
+		}
+	}
+	if number < 0 {
+		return false
+	}
+	return t.fetchClassAt(number, classTipReceipts) == classTipReceipts
 }
 
 // fetchClassAt is near for a height within the window below the head, or
@@ -4411,7 +4447,7 @@ func (t *ChainTracker) resolveReceipts(ctx context.Context, blockHash string, nu
 		// The sweep asked every upstream, and each failed the block.
 	case h != nil && ctx.Err() == nil:
 		r = t.refetchedReceipts(ctx, h)
-		ok = r != nil
+		ok = r != nil && !r.fromLogs
 	case errors.Is(res.err, errFetchBackoff):
 		return nil, false
 	}

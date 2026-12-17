@@ -127,14 +127,13 @@ func (e *networkExecutor) HasConsensus() bool {
 // through to the standard retry+hedge path; retry, hedge, breaker and timeout
 // still apply.
 //
-// A single-dispatch write (requestAirdrop) must never enter consensus: the
-// executor spawns maxParticipants slots in parallel, each drawing a
-// DISTINCT upstream, so one client call would mint once per participant and
-// then report a dispute over the signatures it just created. Falling
-// through to retry(hedge(sweep)) keeps the single-dispatch guard that the
-// hedge gate and the SVM post-forward write guard already enforce.
-// Tx broadcasts stay consensus-eligible on purpose — consensus
-// short-circuits them to the first valid signature.
+// A non-idempotent write (e.g. SVM requestAirdrop, EVM eth_sendTransaction and
+// stateful filter creation) must never enter consensus: the executor spawns
+// maxParticipants slots in parallel, each drawing a DISTINCT upstream, so one
+// client call would trigger duplicate side-effects and then dispute the
+// distinct results it produced. Signed tx broadcasts (eth_sendRawTransaction,
+// sendTransaction, sendRawTransaction) stay consensus-eligible on purpose —
+// consensus short-circuits them to the first valid tx hash or signature.
 func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
 	if !e.HasConsensus() || e.consensus == nil {
 		return false
@@ -143,7 +142,7 @@ func (e *networkExecutor) runsConsensus(req *common.NormalizedRequest) bool {
 		if rds := req.Directives(); rds != nil && rds.SkipConsensus {
 			return false
 		}
-		if m, err := req.Method(); err == nil && svm.IsSingleDispatchWriteMethod(m) {
+		if m, err := req.Method(); err == nil && (evm.IsNonRetryableWriteMethod(m) || svm.IsNonRetryableWriteMethod(m)) {
 			return false
 		}
 	}
@@ -686,22 +685,25 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 			if common.IsPermanentlyMissingData(err) {
 				return ""
 			}
+			// Respect RetryEmpty=false universally (including consensus slots)
+			// so tip-polling MissingData (-32004) does not waste retry rounds
+			// or wrap in ErrFailsafeRetryExceeded when RetryEmpty is disabled.
+			if req != nil {
+				if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
+					return ""
+				}
+			}
 			// On non-consensus sweeps every upstream was already tried once:
 			// skip delayed re-sweeps when finalized (except SVM -32014 indexing-
-			// in-progress) or RetryEmpty=false.
-			// In a consensus slot (oneUpstreamOnly), allow rotating to another
-			// upstream on transient MissingData regardless of RetryEmpty.
+			// in-progress). In a consensus slot (oneUpstreamOnly) with
+			// RetryEmpty=true, allow rotating to another upstream on transient
+			// MissingData even when finalized.
 			if !e.runsConsensus(req) {
 				indexingInProgress := req != nil && req.Network() != nil &&
 					req.Network().Architecture() == common.ArchitectureSvm &&
 					svm.IsBlockStatusNotAvailableYet(err)
 				if isFinalized && !indexingInProgress {
 					return ""
-				}
-				if req != nil {
-					if rds := req.Directives(); rds != nil && !rds.RetryEmpty {
-						return ""
-					}
 				}
 			}
 			if e.dataUnavailableCapReached(attempt) {
@@ -972,6 +974,7 @@ func (e *networkExecutor) runHedge(
 	}
 	release := func(r *common.NormalizedResponse) {
 		if r != nil {
+			req.ClearLastValidResponseIf(r)
 			r.Release()
 		}
 	}
@@ -1008,10 +1011,10 @@ func (e *networkExecutor) runHedge(
 			if nr, _ := r.(*common.NormalizedResponse); err == nil && nr != nil {
 				// A non-nil response reaching StopWhenIdle was declined by keep()
 				// (e.g. an inconclusive null-tx-lookup where another upstream
-				// transiently errored). Keep the scheduled recovery hedge unless
-				// every upstream answered empty or an outer retry is guaranteed
-				// to take over.
-				if !req.EveryUpstreamAnsweredEmpty() &&
+				// transiently errored or NullTxLookupOn is false). Keep the
+				// scheduled recovery hedge unless answeredNull settled the
+				// lookup or an outer retry is guaranteed to take over.
+				if !answeredNull(req, consensusSlot) &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nr, nil, attempt) == "") {
 					return false
 				}
@@ -1020,9 +1023,12 @@ func (e *networkExecutor) runHedge(
 			if uxe, ok := err.(*common.ErrUpstreamsExhausted); ok && len(uxe.Upstreams()) > 0 {
 				// For retryable exhausted sweeps (e.g. a fast transient 503), only
 				// skip the scheduled recovery hedge when an outer retry attempt is
-				// guaranteed to take over; non-retryable exhausted sweeps can exit
-				// immediately.
+				// guaranteed to take over or every selectable upstream (plus any
+				// tried fallback and untried fallback escape candidates) has
+				// already failed permanently; non-retryable exhausted sweeps can
+				// exit immediately.
 				if common.IsRetryableTowardNetwork(err) &&
+					!allUpstreamsExhaustedPermanently(ctx, req, uxe) &&
 					(!hasMoreRetries || e.shouldRetryWithReason(ctx, req, nil, err, attempt) == "") {
 					return false
 				}
@@ -1055,5 +1061,51 @@ func (e *networkExecutor) runHedge(
 // Held for the hedge, every null waited a hedge delay and a second sweep for
 // a transaction that a block or mempool rarely brought within it.
 func answeredNull(req *common.NormalizedRequest, consensusSlot bool) bool {
-	return !consensusSlot && req.EveryUpstreamAnsweredEmpty() && evm.NullTxLookupOn(req.Network(), req)
+	return !consensusSlot && (req.NullTxSettled() || req.EveryUpstreamAnsweredEmpty()) && evm.NullTxLookupOn(req.Network(), req)
+}
+
+func allUpstreamsExhaustedPermanently(ctx context.Context, req *common.NormalizedRequest, uxe *common.ErrUpstreamsExhausted) bool {
+	if !req.AllUpstreamsFailedPermanently() {
+		return false
+	}
+	if uxe != nil {
+		for _, ue := range uxe.Errors() {
+			if ue == nil {
+				continue
+			}
+			permanent := !common.IsRetryableTowardsUpstream(ue) ||
+				common.HasErrorCode(ue, common.ErrCodeEndpointClientSideException) ||
+				common.IsPermanentlyMissingData(ue)
+			if !permanent {
+				return false
+			}
+		}
+	}
+	return !hasUntriedFallbackEscape(ctx, req)
+}
+
+func hasUntriedFallbackEscape(ctx context.Context, req *common.NormalizedRequest) bool {
+	if req == nil || req.EscalatedToFallbacks() {
+		return false
+	}
+	net, ok := req.Network().(*Network)
+	if !ok || net == nil || net.upstreamsRegistry == nil {
+		return false
+	}
+	method, _ := req.Method()
+	var selector string
+	if d := req.Directives(); d != nil {
+		selector = d.UseUpstream
+	}
+	for _, fb := range net.upstreamsRegistry.GetFallbackEscapeUpstreams(ctx, net.networkId, method, req.Finality(ctx)) {
+		if selector != "" {
+			if matches, _ := common.UpstreamMatchesSelector(selector, fb); !matches {
+				continue
+			}
+		}
+		if _, tried := req.ErrorsByUpstream.Load(fb); !tried {
+			return true
+		}
+	}
+	return false
 }

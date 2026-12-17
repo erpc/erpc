@@ -814,6 +814,17 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 			Msg("caching the response")
 	}
 
+	// Reverse-index companions are only queried when a fresh lookup resolves
+	// blockRef == "*" (e.g. tx-hash lookups or eth_blockNumber) while the
+	// response refines the stored partition to a concrete block. Concrete
+	// block/tag requests always read ConnectorMainIndex directly.
+	needsReverseIndex := false
+	if blockRef != "*" {
+		if reqBlockRef, _, reqRefErr := extractRefFromJsonRpcRequest(ctx, req, rpcReq); reqRefErr == nil && reqBlockRef == "*" {
+			needsReverseIndex = true
+		}
+	}
+
 	wg := sync.WaitGroup{}
 	errs := []error{}
 	errsMu := sync.Mutex{}
@@ -913,7 +924,10 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 
 			ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, errors.New("evm json-rpc cache driver timeout during set"))
 			defer cancel()
-			setCtx := data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			setCtx := ctx
+			if needsReverseIndex {
+				setCtx = data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			}
 			err = connector.Set(setCtx, pk, rk, valueToStore, storageTTL)
 			if err != nil {
 				errsMu.Lock()
@@ -1260,6 +1274,119 @@ func (c *EvmJsonRpcCache) LogsHead(ctx context.Context, req *common.NormalizedRe
 		}
 	}
 	return head, found
+}
+
+func isRangeStoreConnector(conn data.Connector) bool {
+	if conn == nil {
+		return false
+	}
+	if ro, ok := conn.(data.ReadOnlyConnector); ok && ro.ReadOnly() {
+		return true
+	}
+	for {
+		u, ok := conn.(interface{ Unwrap() data.Connector })
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == nil || next == conn {
+			break
+		}
+		conn = next
+	}
+	_, ok := conn.(data.CacheHeadReporter)
+	return ok
+}
+
+// LogsSplitSkipCacheRead returns the SkipCacheRead directive value for
+// upstream-pinned eth_getLogs split pieces. Read-only / head-reporting range
+// stores already served any covered prefix before upstream splitting, so
+// re-querying them per piece only amplifies cache misses. Exact-key writable
+// caches (memory, redis, etc.) remain readable so previously cached sub-ranges
+// can still hit.
+func (c *EvmJsonRpcCache) LogsSplitSkipCacheRead(ctx context.Context, req *common.NormalizedRequest) string {
+	existing := ""
+	if dirs := req.Directives(); dirs != nil {
+		existing = dirs.SkipCacheRead
+	}
+	if strings.EqualFold(existing, "true") {
+		return existing
+	}
+	rpcReq, err := req.JsonRpcRequest(ctx)
+	if err != nil || rpcReq == nil {
+		return existing
+	}
+	rpcReq.RLock()
+	method := rpcReq.Method
+	params := rpcReq.Params
+	rpcReq.RUnlock()
+
+	allFinalities := [...]common.DataFinalityState{
+		common.DataFinalityStateFinalized,
+		common.DataFinalityStateUnfinalized,
+		common.DataFinalityStateUnknown,
+		common.DataFinalityStateRealtime,
+	}
+	useUpstream := useUpstreamSelector(req)
+	seen := make(map[data.Connector]struct{})
+	seenSkipId := make(map[string]struct{})
+	var skipIds []string
+	hasRangeStore := false
+	hasWritable := false
+
+	for _, policy := range c.policies {
+		conn := policy.GetConnector()
+		if conn == nil {
+			continue
+		}
+		if _, dup := seen[conn]; dup {
+			continue
+		}
+		connId := conn.Id()
+		if req.ShouldSkipCacheRead(connId) {
+			continue
+		}
+		if eligible, _ := policy.MatchesUpstreamSelector(useUpstream); !eligible {
+			continue
+		}
+		matched := false
+		for _, finality := range allFinalities {
+			ok, merr := policy.MatchesForGet(req.NetworkId(), method, params, finality)
+			if merr == nil && ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		seen[conn] = struct{}{}
+		if isRangeStoreConnector(conn) {
+			hasRangeStore = true
+			if connId != "" {
+				if _, dup := seenSkipId[connId]; !dup {
+					seenSkipId[connId] = struct{}{}
+					skipIds = append(skipIds, connId)
+				}
+			}
+		} else {
+			hasWritable = true
+		}
+	}
+
+	if !hasRangeStore {
+		return existing
+	}
+	if !hasWritable {
+		return "true"
+	}
+	if len(skipIds) == 0 {
+		return existing
+	}
+	if existing != "" && !strings.EqualFold(existing, "false") {
+		return existing + "|" + strings.Join(skipIds, "|")
+	}
+	return strings.Join(skipIds, "|")
 }
 
 func (c *EvmJsonRpcCache) doGet(ctx context.Context, connector data.Connector, req *common.NormalizedRequest, rpcReq *common.JsonRpcRequest) (*common.JsonRpcResponse, error) {

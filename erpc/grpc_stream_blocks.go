@@ -176,7 +176,7 @@ func (gs *GrpcServer) openBlockStream(ctx context.Context, input *RequestInput) 
 	}
 	nq.SetUser(user)
 	if project.Config != nil && project.Config.TrustUserIdHeader {
-		nq.SetUserFromTrustedHeader(input.TrustedUserId)
+		nq.SetUserFromTrustedHeaders(input.TrustedUserId, input.TrustedRateLimitBudget)
 	}
 	nw, err := project.GetNetwork(ctx, input.Architecture+":"+input.ChainId)
 	if err != nil {

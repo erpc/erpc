@@ -396,11 +396,17 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 	}
 	user, err := project.AuthenticateConsumer(requestCtx, nq, method, ap)
 	if err != nil {
+		if canonicalQueryMethod(method) != "" {
+			err = queryJsonRpcError(err)
+		}
 		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 	nq.SetUser(user)
 	if project.Config.TrustUserIdHeader && nq.User() == nil {
-		nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
+		nq.SetUserFromTrustedHeaders(
+			headers.Get(common.HeaderUserId),
+			headers.Get(common.HeaderRateLimitBudget),
+		)
 	}
 
 	if err := project.CheckMethodAllowed(wsc.networkId, nq, method, headers, queryArgs); err != nil {

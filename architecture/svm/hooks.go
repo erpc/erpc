@@ -1218,13 +1218,13 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	poller.SuggestLatestSlot(slot)
 }
 
-// upstreamPostForward_nonRetryableWrite marks errors from SVM write methods as
-// non-retryable across upstreams. The method set is IsNonRetryableWriteMethod:
-// sendTransaction / sendRawTransaction, where a retry against a second upstream
-// can double-broadcast once the original tx propagates through the cluster; and
-// requestAirdrop, which is genuinely non-idempotent — it MINTS per call, so a
-// failover after an effective first attempt mints twice.
-// EVM has an analogous guard for eth_sendRawTransaction.
+// upstreamPostForward_nonRetryableWrite marks errors from genuinely
+// non-idempotent SVM write methods as non-retryable across upstreams. The
+// method set is IsNonRetryableWriteMethod (requestAirdrop, which MINTS per
+// call so a failover after an effective first attempt mints twice). Signed
+// transaction broadcasts (sendTransaction / sendRawTransaction) are handled
+// idempotently via upstreamPostForward_sendTransaction, matching EVM's
+// eth_sendRawTransaction.
 //
 // We always wrap as ClientSideException (not just flip retryableTowardNetwork on
 // the original error) because the network-level upstream loop bails out on

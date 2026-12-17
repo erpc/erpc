@@ -119,6 +119,7 @@ func Init(
 	// 3) Initialize eRPC
 	//
 	logger.Info().Msg("initializing eRPC core")
+	cfg.ApplyMemoryPurgeKeyDefaults()
 	var evmJsonRpcCache *evm.EvmJsonRpcCache
 	var svmJsonRpcCache *svm.SvmJsonRpcCache
 	var sharedState data.SharedStateRegistry
