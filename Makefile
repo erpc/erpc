@@ -97,17 +97,22 @@ test-fast:
 	@# SHARD_CHAOS isolates the chain feed chaos test: 11 seeds of a live
 	@# 200 ms chain, ~3.5 min by design (up to 150 block times a seed), a third
 	@# of the catch-all's 10m budget on its own. SHARD_CHAIN_TRACKER holds the
-	@# chain tracker's network-level groups (~4 min together): the catch-all
-	@# then runs ~6.5 min, inside its budget with a loaded runner's headroom.
+	@# chain tracker's network-level groups (~6.5 min together). SHARD_SVM and
+	@# SHARD_VIRTUAL_FILTERS isolate the growing Solana (~1.6 min) and virtual
+	@# filter (~1.9 min) integration suites (and SHARD_INTEGRITY takes
+	@# TestResultPresence_, ~0.8 min) so the catch-all stays ~7 min, inside its
+	@# 10m budget with loaded-runner headroom.
 	@bash -c '\
 	  SHARD_CONSENSUS="^(TestConsensusPolicy$$|TestConsensusGoroutine|TestConsensusSelectsLargest|TestInterpolation_)"; \
 	  SHARD_NETWORK="^(TestNetwork_Forward$$|TestNetwork_(SelectionScenarios|InFlightRequests|SkippingUpstreams|EvmGetLogs|ThunderingHerd|HighestFinalizedBlockNumber|HighestLatestBlockNumber|CacheEmptyBehavior|BatchRequests|SingleRequestErrors|CapacityExceededErrors|TraceExecutionTimeout|Multiplexer|SendRawTransaction))"; \
 	  SHARD_HTTPSERVER="^TestHttpServer_"; \
-	  SHARD_INTEGRITY="^(TestNetworkRetry_|TestNetworkForward_|TestNetworkIntegrity_|TestHedgeConsensus_|TestEmptyResultAcceptShortCircuit$$|TestNetworkFailsafe_|TestNetworksBootstrap_|TestNetworkAvailability_|TestNetwork_Forward_InfiniteLoopWithAllUpstreamsSkipping$$|TestNetwork_HedgePolicy)"; \
+	  SHARD_INTEGRITY="^(TestNetworkRetry_|TestNetworkForward_|TestNetworkIntegrity_|TestHedgeConsensus_|TestEmptyResultAcceptShortCircuit$$|TestNetworkFailsafe_|TestNetworksBootstrap_|TestNetworkAvailability_|TestNetwork_Forward_InfiniteLoopWithAllUpstreamsSkipping$$|TestNetwork_HedgePolicy|TestResultPresence_)"; \
 	  SHARD_CONTAINER_CACHE="^TestEvmJsonRpcCache_(DynamoDB|Redis)$$"; \
 	  SHARD_CHAOS="^TestChainFeed_ConvergesUnderFaults$$"; \
 	  SHARD_CHAIN_TRACKER="^(TestServedTip|TestNetworkIntake_|TestNetworkCacheHead_|TestForward_|TestWebSocket_)"; \
-	  SKIP_ALL="$$SHARD_CONSENSUS|$$SHARD_NETWORK|$$SHARD_HTTPSERVER|$$SHARD_INTEGRITY|$$SHARD_CONTAINER_CACHE|$$SHARD_CHAOS|$$SHARD_CHAIN_TRACKER|^TestConsensusPolicy_DSL|^TestHttp_"; \
+	  SHARD_SVM="^TestSvm_"; \
+	  SHARD_VIRTUAL_FILTERS="^TestVirtualFilters_"; \
+	  SKIP_ALL="$$SHARD_CONSENSUS|$$SHARD_NETWORK|$$SHARD_HTTPSERVER|$$SHARD_INTEGRITY|$$SHARD_CONTAINER_CACHE|$$SHARD_CHAOS|$$SHARD_CHAIN_TRACKER|$$SHARD_SVM|$$SHARD_VIRTUAL_FILTERS|^TestConsensusPolicy_DSL|^TestHttp_"; \
 	  pids=(); \
 	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_CONSENSUS" -test.parallel 4 $(call cover_bin,erpc-consensus) & pids+=($$!); \
 	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_NETWORK" $(call cover_bin,erpc-network) & pids+=($$!); \
@@ -116,6 +121,8 @@ test-fast:
 	  /tmp/erpc.test -test.v -test.timeout 15m -test.run "$$SHARD_CONTAINER_CACHE" $(call cover_bin,erpc-container-cache) & pids+=($$!); \
 	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_CHAOS" $(call cover_bin,erpc-chaos) & pids+=($$!); \
 	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_CHAIN_TRACKER" $(call cover_bin,erpc-chain-tracker) & pids+=($$!); \
+	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_SVM" $(call cover_bin,erpc-svm) & pids+=($$!); \
+	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_VIRTUAL_FILTERS" $(call cover_bin,erpc-virtual-filters) & pids+=($$!); \
 	  /tmp/erpc.test -test.v -test.timeout 10m -test.skip "$$SKIP_ALL" $(call cover_bin,erpc-rest) & pids+=($$!); \
 	  fail=0; for pid in "$${pids[@]}"; do wait "$$pid" || fail=1; done; \
 	  exit $$fail'
