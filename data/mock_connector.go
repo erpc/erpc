@@ -62,8 +62,8 @@ func (m *MockConnector) List(ctx context.Context, index string, limit int, pagin
 }
 
 // Lock mocks the Lock method of the Connector interface
-func (m *MockConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
-	args := m.Called(ctx, key, ttl)
+func (m *MockConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
+	args := m.Called(ctx, key, ttl, wait)
 	var a0 DistributedLock = nil
 	a0, _ = args.Get(0).(DistributedLock)
 	a1 := args.Error(1)

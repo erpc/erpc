@@ -712,35 +712,8 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					return
 				}
 
-				shouldHandleMethod, err := isMethodAllowed(project, method)
-				if err != nil {
-					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, &common.TRUE)
-					common.EndRequestSpan(requestCtx, nil, err)
-					return
-				}
-
-				if !shouldHandleMethod {
-					jsonrpcVersion := "2.0"
-					var reqId interface{}
-					if jrr, _ := nq.JsonRpcRequest(); jrr != nil {
-						jsonrpcVersion = jrr.JSONRPC
-						reqId = jrr.ResponseID(isSvmRequest(nq, common.NetworkArchitecture(architecture)))
-					}
-					responses[index] = &HttpJsonRpcErrorResponse{
-						Jsonrpc: jsonrpcVersion,
-						Id:      reqId,
-						Error: map[string]interface{}{
-							"code":    int(common.JsonRpcErrorUnsupportedException),
-							"message": fmt.Sprintf("method not supported: %s", method),
-						},
-						Cause:   nil,
-						Request: nq,
-					}
-					common.EndRequestSpan(requestCtx, nil, nil)
-					return
-				}
-
 				var ap *auth.AuthPayload
+				var err error
 
 				if project != nil {
 					ap, err = auth.NewPayloadFromHttp(method, r.RemoteAddr, headers, queryArgs)
@@ -763,6 +736,9 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 				} else {
 					user, err := project.AuthenticateConsumer(requestCtx, nq, method, ap)
 					if err != nil {
+						if canonicalQueryMethod(method) != "" {
+							err = queryJsonRpcError(err)
+						}
 						responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails, common.NetworkArchitecture(architecture))
 						common.EndRequestSpan(requestCtx, nil, err)
 						return
@@ -774,12 +750,15 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 				}
 
 				// Trusted upstream identity: when auth resolved no user and the
-				// project opts in, take the user id from the X-ERPC-User-Id header
-				// (set by a trusted gateway that already authenticated the caller)
-				// so per-user metrics/logs stay attributed without erpc doing auth.
+				// project opts in, take the user id and optional rate-limit budget
+				// from the trusted gateway headers so per-user telemetry and
+				// budget-scoped request policies apply without erpc doing auth.
 				if project != nil && project.Config != nil && project.Config.TrustUserIdHeader && nq.User() == nil {
-					nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
-					if user := nq.User(); user != nil {
+					nq.SetUserFromTrustedHeaders(
+						headers.Get(common.HeaderUserId),
+						headers.Get(common.HeaderRateLimitBudget),
+					)
+					if user := nq.User(); user != nil && user.Id != "" {
 						rlg = rlg.With().Str("userId", user.Id).Logger()
 					}
 				}
@@ -865,6 +844,12 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 					responses[index] = processErrorBody(&rlg, &startedAt, nq, common.NewErrInvalidRequest(fmt.Errorf(
 						"architecture and chain must be provided in URL (for example /<project>/evm/42161) or in request body (for example \"networkId\":\"evm:42161\") or configureed via domain aliasing",
 					)), s.serverCfg.IncludeErrorDetails)
+					common.EndRequestSpan(requestCtx, nil, err)
+					return
+				}
+
+				if err := project.CheckMethodAllowed(networkId, nq, method, headers, queryArgs); err != nil {
+					responses[index] = processErrorBody(&rlg, &startedAt, nq, err, s.serverCfg.IncludeErrorDetails)
 					common.EndRequestSpan(requestCtx, nil, err)
 					return
 				}
@@ -1906,6 +1891,66 @@ func determineResponseStatusCode(res interface{}, architectureHint ...common.Net
 	return http.StatusOK
 }
 
+// statusCauseForBundle chooses the error tree that determineResponseStatusCode inspects.
+// When TranslateToJsonRpcException collapses an exhausted bundle to a generic
+// infrastructure failure (5xx, timeout, transport error), keeping the unpruned bundle
+// preserves a transport status sibling (429 capacity, 401 unauthorized) dropped by the
+// keep-one prune. When the prune elects a specific application verdict (missing data,
+// execution revert, client error, too large, unsupported), a retryable 429 or 401 on
+// a minority upstream must not override that verdict with HTTP 429/401; only
+// non-retryable transport limits (such as a sequencer-wide sender rate limit) survive.
+// Non-execution application verdicts require a strict majority of non-skipped
+// upstream causes so an uncorroborated tie (e.g. one missing-data / SVM permanent
+// miss and one retryable 429) preserves HTTP 429 backpressure regardless of upstream
+// ID sort order.
+func statusCauseForBundle(origErr, pruned error) error {
+	ex := common.FindUpstreamsExhausted(origErr)
+	if ex == nil {
+		return origErr
+	}
+	verdictCode := common.DominantCauseCode(pruned)
+	switch verdictCode {
+	case common.ErrCodeEndpointMissingData,
+		common.ErrCodeEndpointExecutionException,
+		common.ErrCodeEndpointClientSideException,
+		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointUnsupported:
+	default:
+		return origErr
+	}
+	activeVotes := 0
+	verdictVotes := 0
+	prunedPermanent := verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(pruned)
+	for _, cause := range ex.Errors() {
+		if !common.IsRetryableTowardNetwork(cause) &&
+			common.HasErrorCode(
+				cause,
+				common.ErrCodeEndpointCapacityExceeded,
+				common.ErrCodeEndpointUnauthorized,
+			) {
+			// Return the full origErr bundle (not just cause) so both HTTP
+			// status (429/401) and billability (e.g. sibling execution revert)
+			// see the complete set of upstream outcomes.
+			return origErr
+		}
+		c := common.DominantCauseCode(cause)
+		if c == common.ErrCodeUpstreamRequestSkipped {
+			continue
+		}
+		activeVotes++
+		if c == verdictCode {
+			if verdictCode == common.ErrCodeEndpointMissingData && common.IsPermanentlyMissingData(cause) != prunedPermanent {
+				continue
+			}
+			verdictVotes++
+		}
+	}
+	if verdictCode != common.ErrCodeEndpointExecutionException && verdictVotes*2 <= activeVotes {
+		return origErr
+	}
+	return pruned
+}
+
 type HttpJsonRpcErrorResponse struct {
 	Jsonrpc string      `json:"jsonrpc"`
 	Id      interface{} `json:"id"`
@@ -1961,6 +2006,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeEndpointResponseTooLarge,
 			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
+			common.ErrCodeProjectMethodIgnored,
 		) {
 			logger.Debug().Err(err).Object("request", nq).Object("response", respMarshaler).Msg("forward request errored with client-side exception")
 		} else if errors.Is(err, context.Canceled) {
@@ -1989,15 +2035,15 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 // ("networkId"), so a batch spanning networks is held to each network's own
 // limit. Requests whose network does not resolve fail on their own later.
 func clientBatchCapError(ctx context.Context, project *PreparedProject, requests []json.RawMessage, architecture, chainId string) (common.NetworkArchitecture, error) {
+	if !projectHasClientBatchCap(project.Config) {
+		return "", nil
+	}
 	if architecture != "" && chainId != "" {
 		nw, err := project.GetNetwork(ctx, architecture+":"+chainId)
 		if err != nil {
 			return "", nil
 		}
 		return networkBatchCapError(nw, len(requests))
-	}
-	if !projectHasClientBatchCap(project.Config) {
-		return "", nil
 	}
 	byHint := make(map[string]int)
 	for _, raw := range requests {
@@ -2065,6 +2111,10 @@ func isSvmRequest(nq *common.NormalizedRequest, architectureHint ...common.Netwo
 
 // buildErrorResponseBody constructs the error response without logging.
 func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, includeErrorDetails *bool, architectureHint ...common.NetworkArchitecture) interface{} {
+	// Keep the intact pre-prune bundle for HTTP status selection before execution
+	// error extraction or single-cause unwrapping narrows err for the response body.
+	bundleErr := err
+
 	// This is a special attempt to extract execution errors first (e.g. execution reverted):
 	exe := &common.ErrEndpointExecutionException{}
 	if errors.As(err, &exe) {
@@ -2098,8 +2148,8 @@ func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, in
 	// is marked WithRetryableTowardNetwork(false) to stop futile sequencer failover
 	// — orderCauses then sorts it last and the strict-greater scan drops it. Losing
 	// that 429 makes clients resubmit the transaction instead of backing off.
-	causeForStatus := err
 	err = common.TranslateToJsonRpcException(err)
+	causeForStatus := statusCauseForBundle(bundleErr, err)
 	var jsonrpcVersion string = "2.0"
 	var reqId interface{} = nil
 	var method string = ""
@@ -2778,40 +2828,5 @@ func applyRequestDirectives(project *PreparedProject, nw *Network, nq *common.No
 // rules prevent the given method from being handled.
 // DenyMethods is evaluated first; AllowMethods can re-admit a method that was denied.
 func isAdminMethodBlocked(cfg *common.AdminConfig, method string) (bool, error) {
-	blocked := false
-	for _, pattern := range cfg.DenyMethods {
-		match, err := common.WildcardMatch(pattern, method)
-		if err != nil {
-			return false, err
-		}
-		if match {
-			blocked = true
-			break
-		}
-	}
-	if blocked {
-		for _, pattern := range cfg.AllowMethods {
-			match, err := common.WildcardMatch(pattern, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	if len(cfg.AllowMethods) > 0 {
-		for _, pattern := range cfg.AllowMethods {
-			match, err := common.WildcardMatch(pattern, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	return false, nil
+	return cfg.IsMethodBlocked(method)
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
@@ -276,7 +277,14 @@ func TestMulticall3Packing(t *testing.T) {
 			newCall(mc3TestEcho, "latest"), newCall(mc3TestEcho, "latest"),
 			newCall(mc3TestRevert, "latest"), newCall(mc3TestEmpty, "latest"), newCall(mc3TestSender, "latest"),
 		}
+		answered := map[string]string{"project": "test_project", "upstream": "vendor", "category": "eth_call"}
+		tries, triesSum := histogramTotals(telemetry.MetricNetworkAnswerDuration, answered)
 		answers := sendAll(calls)
+		// 5 packed answers plus the empty and sender calls sent alone; the
+		// revert errs. Each packed call's try holds its wait for the pack.
+		tries2, triesSum2 := histogramTotals(telemetry.MetricNetworkAnswerDuration, answered)
+		assert.Equal(t, tries+7, tries2, "every answered call, packed or alone, times its try")
+		assert.GreaterOrEqual(t, triesSum2-triesSum, 5*0.2, "packed tries include the wait for the pack")
 
 		assertEchoed(t, calls, answers)
 		assert.Equal(t, "", answers[5].Result)

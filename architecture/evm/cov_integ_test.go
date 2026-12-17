@@ -327,6 +327,99 @@ func TestCovInteg_HasVerifiedEmptyBlock(t *testing.T) {
 		r.SetNetwork(net2)
 		assert.False(t, HasVerifiedEmptyBlock(r))
 	})
+
+	t.Run("forged empty copy followed by authentic non-empty copy with same hash is not proof", func(t *testing.T) {
+		net3 := &covIntegGroupNet{newCovIntegNet("cov-integ-forged-empty", nil, nil)}
+		ct := StartChainTrackers(ctx, net3)
+
+		// Authentic non-empty block header whose hash recomputes.
+		authHdr := &gethtypes.Header{
+			ParentHash:  gethcommon.Hash{0x40, 0xff},
+			UncleHash:   gethtypes.EmptyUncleHash,
+			TxHash:      gethcommon.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111"),
+			ReceiptHash: gethtypes.EmptyReceiptsHash,
+			Difficulty:  big.NewInt(0),
+			Number:      big.NewInt(0x40),
+			GasLimit:    30_000_000,
+			GasUsed:     0x5208,
+			Time:        1_700_000_040,
+			BaseFee:     big.NewInt(7),
+		}
+		authRaw, err := authHdr.MarshalJSON()
+		require.NoError(t, err)
+
+		// Forged copy claiming the exact same hash but advertising empty
+		// transactionsRoot and zero gasUsed.
+		var forgedMap map[string]any
+		require.NoError(t, json.Unmarshal(authRaw, &forgedMap))
+		forgedMap["transactionsRoot"] = integrity.EmptyTrieRoot
+		forgedMap["gasUsed"] = "0x0"
+		forgedRaw, err := json.Marshal(forgedMap)
+		require.NoError(t, err)
+
+		// Pin the forged copy first, then observe the authentic copy with the same hash.
+		ct.Observe("spoof", forgedRaw, true)
+		ct.Sync(context.Background())
+		ct.Observe("honest", authRaw, true)
+		ct.Sync(context.Background())
+
+		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_getRawReceipts","params":["0x40"]}`))
+		r.SetNetwork(net3)
+		assert.False(t, HasVerifiedEmptyBlock(r),
+			"verifying a non-empty copy with the same hash must NOT certify an earlier forged empty copy's fields")
+	})
+
+	t.Run("incomplete copy followed by authentic empty copy with same hash is proof", func(t *testing.T) {
+		net4 := &covIntegGroupNet{newCovIntegNet("cov-integ-verified-empty-upgrade", nil, nil)}
+		ct := StartChainTrackers(ctx, net4)
+
+		authEmptyRaw := covIntegEmptyHeader(t, 0x41, 0)
+		// First copy claims the same hash but omits gasUsed so it fails hash recomputation and saysEmpty.
+		var incompleteMap map[string]any
+		require.NoError(t, json.Unmarshal(authEmptyRaw, &incompleteMap))
+		incompleteMap["gasUsed"] = "0x5208"
+		incompleteRaw, err := json.Marshal(incompleteMap)
+		require.NoError(t, err)
+
+		ct.Observe("bad", incompleteRaw, true)
+		ct.Sync(context.Background())
+		ct.Observe("good", authEmptyRaw, true)
+		ct.Sync(context.Background())
+
+		r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_getRawReceipts","params":["0x41"]}`))
+		r.SetNetwork(net4)
+		assert.True(t, HasVerifiedEmptyBlock(r),
+			"an authentic verified empty copy arriving second should prove the block empty")
+	})
+
+	t.Run("debug_traceBlockByHash matches exact 32-byte pinned hash and rejects short hex", func(t *testing.T) {
+		net5 := &covIntegGroupNet{newCovIntegNet("cov-integ-byhash-empty", nil, nil)}
+		ct := StartChainTrackers(ctx, net5)
+
+		emptyRaw := covIntegEmptyHeader(t, 0x42, 0)
+		var hdrMap map[string]any
+		require.NoError(t, json.Unmarshal(emptyRaw, &hdrMap))
+		blockHash, _ := hdrMap["hash"].(string)
+		require.Len(t, blockHash, 66)
+
+		ct.Observe("a", emptyRaw, true)
+		ct.Sync(context.Background())
+
+		// Exact pinned 32-byte hash proves the block empty.
+		reqMatch := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["%s"]}`, blockHash)))
+		reqMatch.SetNetwork(net5)
+		assert.True(t, HasVerifiedEmptyBlock(reqMatch))
+
+		// Different 32-byte hash is not pinned -> false.
+		reqWrongHash := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["0x2222222222222222222222222222222222222222222222222222222222222222"]}`))
+		reqWrongHash.SetNetwork(net5)
+		assert.False(t, HasVerifiedEmptyBlock(reqWrongHash))
+
+		// Short height-like hex passed to debug_traceBlockByHash must NEVER match pinAt(0x42).
+		reqShortHex := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"debug_traceBlockByHash","params":["0x42"]}`))
+		reqShortHex.SetNetwork(net5)
+		assert.False(t, HasVerifiedEmptyBlock(reqShortHex))
+	})
 }
 
 func TestCovInteg_ChainTrackerOf(t *testing.T) {
@@ -492,12 +585,14 @@ func TestCovInteg_StateProber(t *testing.T) {
 			ignore  bool
 			want    probeOutcome
 			forward bool
+			latch   bool
 		}{
 			{name: "match", sc: script{callRes: atHead}, want: probeMatch, forward: true},
-			{name: "eth_call excluded by config", ignore: true, want: probeUnknown},
+			{name: "eth_call excluded by config", ignore: true, want: probeUnknown, latch: true},
 			{name: "transport error", sc: script{callErr: errors.New("dial tcp: i/o timeout")}, want: probeUnknown, forward: true},
+			{name: "endpoint-unsupported error latches", sc: script{callErr: common.NewErrEndpointUnsupported(errors.New("nope"))}, want: probeUnknown, forward: true, latch: true},
 			{name: "nil response", sc: script{callNil: true}, want: probeUnknown, forward: true},
-			{name: "no returndata", sc: script{callRes: `"0x"`}, want: probeUnknown, forward: true},
+			{name: "no returndata", sc: script{callRes: `"0x"`}, want: probeUnknown, forward: true, latch: true},
 			{name: "unparseable returndata", sc: script{callRes: `"0xzz"`}, want: probeUnknown, forward: true},
 		}
 		for _, tc := range cases {
@@ -510,6 +605,17 @@ func TestCovInteg_StateProber(t *testing.T) {
 				p := mkProber(net, 0)
 				assert.Equal(t, tc.want, p.probeContext(ctx, u, head))
 				assert.Equal(t, tc.forward, net.callCount() > 0)
+				assert.Equal(t, tc.latch, p.contextsOff("u1"))
+				if tc.latch {
+					calls := net.callCount()
+					assert.Equal(t, probeUnknown, p.probeContext(ctx, u, head), "latched upstream is not re-probed")
+					assert.Equal(t, calls, net.callCount())
+					p.contextOff.Store("u1", time.Now().Add(-time.Second))
+					assert.Equal(t, probeUnknown, p.probeContext(ctx, u, head), "expired backoff probes again")
+					if tc.forward {
+						assert.Greater(t, net.callCount(), calls)
+					}
+				}
 			})
 		}
 	})
@@ -606,7 +712,7 @@ func TestCovInteg_StateProber(t *testing.T) {
 		assert.Equal(t, head, u.proven.Load())
 	})
 
-	t.Run("latest probe without returndata is no evidence", func(t *testing.T) {
+	t.Run("latest probe without returndata is no evidence and backs off", func(t *testing.T) {
 		u := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(head, head-10)))
 		fleet := mkNet("cov-integ-sp-latest", &script{callRes: `"0x"`}, u)
 		fleet.cfg = &common.NetworkConfig{Methods: &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
@@ -619,6 +725,69 @@ func TestCovInteg_StateProber(t *testing.T) {
 		assert.True(t, fleet.lastDirs().SkipInterpolation, "the probe sends latest as the tag")
 		assert.Equal(t, tagNoEvidence, p.tagHead("u1", head, time.Now()).state)
 		assert.Zero(t, fakeTrackerOf(t, u).MisbehaviorCount)
+		assert.True(t, p.latestsOff("u1"), "empty returndata latches latest probe off")
+
+		// While backed off, probeTagStates skips the upstream without sending.
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		assert.Equal(t, 2, fleet.callCount())
+
+		// Once expired, probeLatest sends again (Multicall3 already decided -> +1 call).
+		p.latestOff.Store("u1", time.Now().Add(-time.Second))
+		p.probeLatest(ctx, u)
+		assert.Equal(t, 3, fleet.callCount())
+	})
+
+	t.Run("latest probe honors configured stateProbe interval above tagStateProbeFloor", func(t *testing.T) {
+		u := common.NewFakeUpstream("u1", common.WithEvmStatePoller(common.NewFakeEvmStatePoller(head, head-10)))
+		fleet := mkNet("cov-integ-sp-interval", &script{callRes: atHead}, u)
+		fleet.cfg = &common.NetworkConfig{Methods: &common.MethodsConfig{Definitions: map[string]*common.CacheMethodConfig{
+			"eth_call": {TranslateLatestTag: util.BoolPtr(false)},
+		}}}
+		net := &covIntegFleetHeadNet{covIntegFleetNet: fleet, latest: head}
+		p := mkProber(net, 10*time.Second)
+
+		waitIdle := func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				p.tagMu.Lock()
+				defer p.tagMu.Unlock()
+				return len(p.tagInflight) == 0
+			}, 5*time.Second, time.Millisecond)
+		}
+
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		first := fleet.callCount()
+		require.Positive(t, first)
+
+		// 3s > tagStateProbeFloor (2s), but < configured interval (10s): must not re-probe.
+		p.tagMu.Lock()
+		p.tagSent["u1"] = time.Now().Add(-3 * time.Second)
+		p.tagMu.Unlock()
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		assert.Equal(t, first, fleet.callCount(), "latest probe must wait for stateProbe.interval, not only 2s tagStateProbeFloor")
+
+		// 11s > configured interval (10s): due again.
+		p.tagMu.Lock()
+		p.tagSent["u1"] = time.Now().Add(-11 * time.Second)
+		p.tagMu.Unlock()
+		p.latestChanged()
+		p.probeTagStates(ctx)
+		waitIdle()
+		assert.Greater(t, fleet.callCount(), first, "latest probe fires once stateProbe.interval elapses")
+
+		// Readmission window also tracks tagFloor() + W (not 2s + W).
+		_, w := p.tagTiming()
+		t0 := time.Now()
+		p.recordTagSample("u1", head-100, t0)
+		assert.Equal(t, tagStale, p.tagHead("u1", head, t0.Add(tagStateProbeFloor+w+time.Second)).state,
+			"still stale before configured interval + W elapses")
+		assert.Equal(t, tagNoEvidence, p.tagHead("u1", head, t0.Add(10*time.Second+w+time.Second)).state,
+			"readmits once configured interval + W elapses without stale evidence")
 	})
 
 	t.Run("latest probe with the Head unknown sends nothing", func(t *testing.T) {
@@ -755,6 +924,20 @@ func TestCovInteg_StartStateProber(t *testing.T) {
 	require.NotNil(t, p2)
 	assert.Equal(t, stateProbeMinInterval, p2.interval)
 	assert.False(t, p2.pinnedProbes, "without follow and stateProbe only the latest probe runs")
+
+	net3 := newCovIntegNet("cov-integ-start-latest-interval", &common.NetworkConfig{
+		Integrity: &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{
+			StateProbe: &common.IntegrityStateProbeConfig{
+				Enabled:  util.BoolPtr(true),
+				Interval: common.Duration(10 * time.Second),
+			},
+		}},
+	}, nil)
+	startStateProber(ctx, net3, v1, nil)
+	p3 := stateProberFor(net3)
+	require.NotNil(t, p3)
+	assert.Equal(t, 10*time.Second, p3.interval, "stateProbe.interval applies to latest probes even when follow is off")
+	assert.False(t, p3.pinnedProbes)
 
 	twin := newCovIntegNet("cov-integ-start", cfg, nil)
 	startStateProber(ctx, twin, v2, nil)

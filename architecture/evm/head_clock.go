@@ -87,20 +87,22 @@ type headClock struct {
 	target  uint64
 	planned bool
 	// rungs are target's fires not sent yet, by send time; sent the ones
-	// sent; votes the due voters that take no rung (laggards), which may
-	// vote at target's sight. k is the ladder's rung count; sk its last
-	// rung's sight; tails the tail rungs added, tailsSent those sent;
-	// delta the rungs' spacing; misses the fires past the tail of a lane
-	// the ladder does not run, which double the delay up to W; lastDone
-	// when the last fire answered or was hedged. held are the due turns a
-	// cache-fed lane's sight holds until each voter likely holds the block
-	// (vote), by send time.
+	// sent and still in flight (dropped in clockAnswered); votes the due
+	// voters that take no rung (laggards), which may vote at target's sight.
+	// k is the ladder's rung count; sk its last rung's sight; tails the tail
+	// rungs added, tailsSent those sent; tailAt the send times of target's
+	// first two tail fires (byFirstTail); delta the rungs' spacing; misses
+	// the fires past the tail of a lane the ladder does not run, which double
+	// the delay up to W; lastDone when the last fire answered or was hedged.
+	// held are the due turns a cache-fed lane's sight holds until each
+	// voter likely holds the block (vote), by send time.
 	rungs     []clockRung
 	sent      []*clockFire
 	votes     []string
 	held      []clockRung
 	k, tails  int
 	tailsSent int
+	tailAt    [2]time.Time
 	sk        time.Time
 	delta     time.Duration
 	misses    int
@@ -113,7 +115,8 @@ type headClock struct {
 	predicted             time.Time
 	nextAt, lastFire      time.Time
 	// scheduled: target's last rung was not sent when a sight brought
-	// target, which the next run counts as skipped_push.
+	// target, which the next run counts as skipped_push; a held or ahead
+	// fetch that took the rungs' place sent the target's fetch.
 	scheduled bool
 	skips     int
 	ups       map[string]*clockVoter
@@ -129,6 +132,10 @@ type headClock struct {
 	edgeTo   uint64
 	edgeBy   time.Time
 	edgeDone bool
+	// coldRetryAt delays the next cold clock fire (before any sight) after a
+	// non-fetched answer such as AskSharedFresh or AskBackoff so an in-memory
+	// peer-mesh lease check cannot tight-spin the tracker goroutine.
+	coldRetryAt time.Time
 	// proven is the highest block shown to exist above the top sight, by a
 	// by-hash answer (Proven) or the cache's head (Sighted), at provenAt;
 	// provenBy the voter it prefers for the probe, provenHeld when that
@@ -169,19 +176,24 @@ type clockSight struct {
 }
 
 // clockRung is one of the target's fires not sent yet: to voter id, ""
-// for the fastest free voter at its send, at at, of kind (clockFire).
+// for the first free voter in freshness-then-selection order at its send,
+// at at, of kind (clockFire).
 // turn: the voter's turn, which votes at the target's sight if not sent
 // by then; again: a refire after a joined answer, once per rung.
 type clockRung struct {
 	id          string
 	at          time.Time
+	aim         time.Time     // forecast sight time S_k for RTT-subtracted probes; zero otherwise
+	floor       time.Time     // pacing floor (pace > 0) preserved when rescheduling a probe replacement
+	cadence     time.Duration // max(bt, pace) used consistently across plan, revalidation, and replacement
 	kind        string
 	turn, again bool
 }
 
 type clockFire struct {
-	id   string
-	sent time.Time
+	id    string
+	sent  time.Time
+	after time.Time
 	// top is the clock's top sight when it was sent: an answer above it
 	// is a new block.
 	top uint64
@@ -276,6 +288,15 @@ func (v *clockVoter) holdAfter() (time.Duration, bool) {
 	return d, held
 }
 
+// measured reports whether a current hold bound of v saw it hold a block:
+// only then does its held wait rank it for a rung. A lack alone, which a
+// held read's miss gives a voter the clock never fetched, gave it a low
+// held wait ahead of a measured holder.
+func (v *clockVoter) measured() bool {
+	_, held := v.holdAfter()
+	return held
+}
+
 // heldWait is how long after a block's first sight v most likely holds it,
 // for a held block's attempts (spec §6.4 held): of its current bounds, the
 // shortest held bound at or past its longest lack, else that lack, 0 with
@@ -310,10 +331,11 @@ func (c *headClock) reset() {
 // up 32 when it did and the block's evidence was taken by the first tail
 // rung's send (byFirstTail), and not at all when a later fetch, poll or
 // push brought it: a late proposal, a missed slot or a halt says nothing
-// of the arrival spread; nor when a proof's probe took the ladder's place
-// (proveTarget), which fired off its rungs. A time bound of half a block
-// after the predicted sight left out most early last rungs on a 0.25 s
-// chain, whose first tail answers a gap and a round trip after S_k:
+// of the arrival spread; nor when a proof's probe or held fetch took the
+// ladder's place (proveTarget), which fired off its rungs. A time bound
+// of half a block after the predicted sight left out most early last
+// rungs on a 0.25 s chain, whose first tail answers a gap and a round
+// trip after S_k:
 // P20-flash, 8.5% of the blocks' probes early, 1.053 head fetches per
 // block. A sight a block or more after its predicted sight comes that
 // many slots later: the slots between were missed. bt is the sampled
@@ -339,8 +361,10 @@ func (c *headClock) saw(number uint64, at, from time.Time, via HeaderKind, bt ti
 		if c.scheduled {
 			c.skips++
 		}
-		// A shared early fetch sent before S_k answered leaves S_k unrun.
-		if c.ladder && c.provedFor != c.target && (c.aheadFor != c.target || c.kEarly) {
+		// A shared early fetch or a proof's held fetch sent before S_k
+		// answered leaves S_k unrun; sent after S_k answered early, it took
+		// the tail's place. A proof's probe takes the whole ladder's.
+		if c.ladder && c.provedFor != c.target && (c.kEarly || c.aheadFor != c.target && c.heldFor != c.target) {
 			switch {
 			case c.arrival && from.After(c.slotAt.Add(bt/4)):
 			case c.arrival && c.kEarly:
@@ -428,17 +452,13 @@ func (c *headClock) confirmed(number uint64, at, from time.Time, via HeaderKind,
 func (c *headClock) byFirstTail(from time.Time) bool {
 	// The first tail's own answer counts: its fetch is sent a few µs after
 	// the fire's time, so the bound is the next tail's send.
-	first := true
-	for _, f := range c.sent {
-		if f.kind != "retry" {
-			continue
-		}
-		if !first {
-			return from.Before(f.sent)
-		}
-		first = false
-	}
-	return true
+	return c.tailAt[1].IsZero() || from.Before(c.tailAt[1])
+}
+
+// hasUnhedgedFire reports whether an in-flight ladder fire has not yet
+// passed its hedge deadline.
+func (c *headClock) hasUnhedgedFire() bool {
+	return slices.ContainsFunc(c.sent, func(f *clockFire) bool { return !f.hedged })
 }
 
 // answered takes voter id's fetch sent at sent that answered number: a
@@ -712,24 +732,260 @@ func (t *ChainTracker) clockCandidates() []clockCandidate {
 	return out
 }
 
-// fastest is the candidate with the lowest score, round trip plus held
-// wait, and no clock fetch in flight: each millisecond of a slower
-// one adds to the served age. ok false with none.
-func (c *headClock) fastest(cands []clockCandidate) (clockCandidate, bool) {
-	var best clockCandidate
-	ok := false
-	for _, cand := range cands {
-		if !c.busy(cand.id) && (!ok || c.score(cand.id) < c.score(best.id)) {
-			best, ok = cand, true
-		}
+// heldWaitOf returns id's measured held wait and whether it has hold
+// bounds.
+func (c *headClock) heldWaitOf(id string) (time.Duration, bool) {
+	v := c.ups[id]
+	if v == nil || len(v.bounds) == 0 {
+		return 0, false
 	}
-	return best, ok
+	return v.heldWait(), true
 }
 
-// byScore sorts cands by score, fastest first.
-func (c *headClock) byScore(cands []clockCandidate) []clockCandidate {
-	out := slices.Clone(cands)
-	slices.SortStableFunc(out, func(a, b clockCandidate) int { return cmp.Compare(c.score(a.id), c.score(b.id)) })
+// bestHeldWait is the lowest held wait among cands that held a block
+// (measured), -1 with none.
+func (c *headClock) bestHeldWait(cands []clockCandidate) time.Duration {
+	best := time.Duration(-1)
+	for _, cand := range cands {
+		if v := c.ups[cand.id]; v != nil && v.measured() {
+			if w := v.heldWait(); best < 0 || w < best {
+				best = w
+			}
+		}
+	}
+	return best
+}
+
+// byFreshness returns subset (assumed in selection order) with
+// non-trailing voters first in selection order, followed by trailing
+// voters (measured held wait > best + bt/4) ordered by held wait
+// ascending with ties in selection order.
+func (c *headClock) byFreshness(subset []clockCandidate, best, bt time.Duration) []clockCandidate {
+	out := slices.Clone(subset)
+	if best < 0 || len(out) <= 1 {
+		return out
+	}
+	cutoff := best + bt/4
+	slices.SortStableFunc(out, func(a, b clockCandidate) int {
+		wa, ma := c.heldWaitOf(a.id)
+		wb, mb := c.heldWaitOf(b.id)
+		ta := ma && wa > cutoff
+		tb := mb && wb > cutoff
+		switch {
+		case ta != tb:
+			if !ta {
+				return -1
+			}
+			return 1
+		case ta:
+			return cmp.Compare(wa, wb)
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
+// pick returns the first free candidate in freshness-then-selection order:
+// non-trailing voters preserve the configured selection policy order,
+// while voters whose measured held wait trails bestHeldWait by more than
+// bt/4 fall behind them (ordered by held wait ascending, ties in selection
+// order). ok false with none.
+func (c *headClock) pick(cands []clockCandidate, bt time.Duration) (clockCandidate, bool) {
+	best := c.bestHeldWait(cands)
+	cutoff := best + bt/4
+	var fallback clockCandidate
+	hasFallback := false
+	var fallbackWait time.Duration
+	for _, cand := range cands {
+		if c.busy(cand.id) {
+			continue
+		}
+		w, measured := c.heldWaitOf(cand.id)
+		if best < 0 || !measured || w <= cutoff {
+			return cand, true
+		}
+		if !hasFallback || w < fallbackWait {
+			fallback, hasFallback, fallbackWait = cand, true, w
+		}
+	}
+	return fallback, hasFallback
+}
+
+// busyForPlan reports whether voter id has a clock fetch in flight that is
+// genuinely occupied at or above the current top block (for example a vote
+// just launched at sight N). A fetch sent when top was N-1 that just delivered
+// block N via observeSource before clockAnswered unwinds has out.top < c.top()
+// and is not busy for planning target N+1.
+func (c *headClock) busyForPlan(id string) bool {
+	v := c.ups[id]
+	return v != nil && v.out != nil && v.out.top >= c.top()
+}
+
+// pickForProbe picks the voter for a forecast probe aiming to sight a block at
+// sk. Among eligible fresh voters (held wait within bt/4 of bestHeldWait), it
+// preserves selection order among voters whose measured RTT can sustain the
+// lane cadence (rtt < max(bt, pace)). Unmeasured voters stay eligible so they
+// are probed and measured. If no fresh voter can sustain the cadence, it picks
+// the lowest-RTT fresh voter (ties in selection order), and finally falls back
+// to the least-trailing eligible voter.
+func (c *headClock) pickForProbe(cands []clockCandidate, bt, pace time.Duration, busy func(string) bool) (clockCandidate, bool) {
+	if bt <= 0 {
+		return c.pick(cands, bt)
+	}
+	best := c.bestHeldWait(cands)
+	cutoff := best + bt/4
+	cadence := max(bt, pace)
+
+	var (
+		fastestFresh clockCandidate
+		hasFastest   bool
+		fastestRTT   time.Duration
+		fallback     clockCandidate
+		hasFallback  bool
+		fallbackWait time.Duration
+	)
+	for _, cand := range cands {
+		if busy(cand.id) {
+			continue
+		}
+		w, measured := c.heldWaitOf(cand.id)
+		if best >= 0 && measured && w > cutoff {
+			if !hasFallback || w < fallbackWait {
+				fallback, hasFallback, fallbackWait = cand, true, w
+			}
+			continue
+		}
+		v := c.ups[cand.id]
+		rttMeasured := v != nil && v.samples > 0
+		rtt := c.rttOf(cand.id)
+		if !rttMeasured || rtt < cadence {
+			return cand, true
+		}
+		if !hasFastest || rtt < fastestRTT {
+			fastestFresh, hasFastest, fastestRTT = cand, true, rtt
+		}
+	}
+	if hasFastest {
+		return fastestFresh, true
+	}
+	return fallback, hasFallback
+}
+
+// overCadence reports whether voter id has a measured RTT at or above cadence.
+func (c *headClock) overCadence(id string, cadence time.Duration) bool {
+	if cadence <= 0 {
+		return false
+	}
+	v := c.ups[id]
+	return v != nil && v.samples > 0 && v.rtt >= cadence
+}
+
+// hasCadenceCapableFresh reports whether at least one fresh candidate in cands
+// (held wait within bt/4 of best) is unmeasured or has measured RTT < cadence.
+func (c *headClock) hasCadenceCapableFresh(cands []clockCandidate, best, bt, cadence time.Duration) bool {
+	cutoff := best + bt/4
+	for _, cand := range cands {
+		if w, measured := c.heldWaitOf(cand.id); best >= 0 && measured && w > cutoff {
+			continue
+		}
+		if !c.overCadence(cand.id, cadence) {
+			return true
+		}
+	}
+	return false
+}
+
+// probeVoterEligible reports whether a planned non-turn forecast probe voter
+// still satisfies the freshness and cadence invariants at fire time.
+func (c *headClock) probeVoterEligible(id string, cands []clockCandidate, bt, cadence time.Duration) bool {
+	if id == "" || c.busy(id) || !slices.ContainsFunc(cands, func(cand clockCandidate) bool { return cand.id == id }) {
+		return false
+	}
+	best := c.bestHeldWait(cands)
+	if best >= 0 {
+		if w, measured := c.heldWaitOf(id); measured && w > best+bt/4 {
+			return false
+		}
+	}
+	limit := max(bt, cadence)
+	if c.overCadence(id, limit) {
+		// Still eligible only if no free fresh voter can sustain limit.
+		for _, cand := range cands {
+			if cand.id == id || c.busy(cand.id) {
+				continue
+			}
+			if w, measured := c.heldWaitOf(cand.id); best >= 0 && measured && w > best+bt/4 {
+				continue
+			}
+			if !c.overCadence(cand.id, limit) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// planProbe selects the voter and send time for a forecast probe aiming to
+// sight a block at sk, among the voters whose budget leaves a fetch at sk
+// (budget). When a free voter is selected, its id is bound to the
+// returned rung so fireRung keeps the send time tied to that voter (and
+// recalculates the send time if it must replace the voter). When every voter is
+// busy at planning time, id is left empty and the send time uses the best
+// cadence-capable fresh voter's RTT so fireRung picks and reschedules cleanly.
+func (c *headClock) planProbe(cands []clockCandidate, sk time.Time, bt, pace time.Duration) clockRung {
+	var floor time.Time
+	if pace > 0 {
+		floor = c.lastFire.Add(pace)
+	}
+	cadence := max(bt, pace)
+	clamp := func(at time.Time) time.Time {
+		if !floor.IsZero() && at.Before(floor) {
+			return floor
+		}
+		return at
+	}
+	pool, _ := c.budget(cands, sk, bt, c.busyForPlan)
+	if cand, ok := c.pickForProbe(pool, bt, pace, c.busyForPlan); ok {
+		return clockRung{
+			id:      cand.id,
+			at:      clamp(sk.Add(-c.rttOf(cand.id))),
+			aim:     sk,
+			floor:   floor,
+			cadence: cadence,
+			kind:    "probe",
+		}
+	}
+	rtt := c.bestRTT(cands)
+	if order := c.byFreshness(cands, c.bestHeldWait(cands), bt); len(order) > 0 {
+		rtt = c.rttOf(order[0].id)
+		for _, cand := range order {
+			if !c.overCadence(cand.id, cadence) {
+				rtt = c.rttOf(cand.id)
+				break
+			}
+		}
+	}
+	return clockRung{
+		at:      clamp(sk.Add(-rtt)),
+		aim:     sk,
+		floor:   floor,
+		cadence: cadence,
+		kind:    "probe",
+	}
+}
+
+// inSelectionOrder returns subset ordered as its members appear in cands.
+func inSelectionOrder(cands, subset []clockCandidate) []clockCandidate {
+	if len(subset) <= 1 {
+		return subset
+	}
+	out := make([]clockCandidate, 0, len(subset))
+	for _, cand := range cands {
+		if slices.ContainsFunc(subset, func(s clockCandidate) bool { return s.id == cand.id }) {
+			out = append(out, cand)
+		}
+	}
 	return out
 }
 
@@ -741,8 +997,9 @@ func (c *headClock) busy(id string) bool {
 }
 
 // dueTurns are the candidates whose turn is due by at (spec §6.8): each
-// is polled, and its last local fetch, the clock's included, was sent
-// its interval or more before at. At most ceil(Σ min(1, bt/I)) of them
+// is polled, its last local fetch, the clock's included, was sent its
+// interval or more before at, and no regional Head Mesh leader takes the
+// turn for this instance (meshCovers). At most ceil(Σ min(1, bt/I)) of them
 // a block, the lane's turns per block, the longest waiting first; wait
 // are the due voters past them, which wait a block, as their polls'
 // extra block allows: a block where two turns of a 0.28-a-block lane
@@ -755,7 +1012,7 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 	}
 	var dues []due
 	for _, cand := range cands {
-		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) {
+		if last := c.lastFetch(cand); cand.interval > 0 && !last.Add(cand.interval).After(at) && !meshCovers(cand.poller, at) {
 			dues = append(dues, due{cand, last})
 		}
 	}
@@ -769,6 +1026,14 @@ func (c *headClock) dueTurns(cands []clockCandidate, at time.Time, bt time.Durat
 		}
 	}
 	return turns, wait
+}
+
+// meshCovers reports whether a regional Head Mesh leader takes poller's
+// turn at at (EvmStatePoller.HeadMeshCovers): its fetch reaches this
+// instance as a shared head, so every pod fetching the turn would repeat it.
+func meshCovers(poller common.EvmStatePoller, at time.Time) bool {
+	m, ok := poller.(interface{ HeadMeshCovers(time.Time) bool })
+	return ok && m.HeadMeshCovers(at)
 }
 
 // turnsPerBlock is Σ min(1, bt/I) over cands: how many of their turns
@@ -793,18 +1058,66 @@ func (c *headClock) lastFetch(cand clockCandidate) time.Time {
 	return last
 }
 
-// score is id's expected first sight after a fire: its round trip plus
-// its held wait (clockVoter.heldWait). An EMA of its lower bounds alone
-// (votes at the sight, 0-30 ms) missed a 200 ms lag, so a trailing
-// vendor's turn took the block's probe, answered early and sampled
-// nothing to correct it (P20-pair: 130 of 145 early probes to vendors
-// c-g, 1.035-1.085 head fetches per block).
-func (c *headClock) score(id string) time.Duration {
-	s := c.rttOf(id)
-	if v := c.ups[id]; v != nil {
-		s += v.heldWait()
+// budget narrows cands to the voters whose statePollerInterval leaves
+// them a fetch at at: their last local fetch, the clock's included, went
+// that interval less a block or more before at (as a turn lands up to a
+// block after it is due), or they set none, and whose measured held wait,
+// if any, is within a block of the lowest. A voter polled once a block or
+// more often always has budget. A fetch the clock may send to any voter
+// (a probe, a tail rung, the shared early fetch) goes to one of them
+// while one is free and one keeps the lane's cadence (its round trip is
+// under a block, overCadence). Else it waits until a clock fetch out to
+// such a voter that keeps the cadence should have answered, or at the
+// latest until that fetch's hedge (until): that answer is the block's
+// sight, at no new fetch. Else it goes to any of cands as before. A held
+// wait at most a block over the lowest and a round trip under a block
+// keep the view within about 2 blocks of the first sight. With 2 blocks
+// of held wait allowed, a free Arbitrum node 2.1 blocks behind took
+// fetches and 11% of reads trailed main by 3 blocks or more; a 160 ms
+// voter alone on a 100 ms lane, one fetch a round trip, trailed by up to
+// 3.2 blocks. The interval is what the operator pays for a voter's head:
+// with a fresh cutoff of bt/4 and no budget, an Arbitrum vendor polled
+// every 10 s took 0.22 probes and retries a second while a free node
+// polled every 100 ms trailed it by 0.3 blocks.
+func (c *headClock) budget(cands []clockCandidate, at time.Time, bt time.Duration, busy func(string) bool) (pool []clockCandidate, until time.Time) {
+	best := c.bestHeldWait(cands)
+	near := func(id string) bool {
+		w, measured := c.heldWaitOf(id)
+		return best < 0 || !measured || w <= best+bt
 	}
-	return s
+	usable, keeps := false, false
+	for _, cand := range cands {
+		if cand.interval > 0 && c.lastFetch(cand).Add(cand.interval).After(at.Add(bt)) || !near(cand.id) {
+			continue
+		}
+		pool = append(pool, cand)
+		usable = usable || !busy(cand.id)
+		keeps = keeps || !c.overCadence(cand.id, bt)
+	}
+	if usable && keeps {
+		return pool, time.Time{}
+	}
+	for _, cand := range cands {
+		v := c.ups[cand.id]
+		if v == nil || v.out == nil || !near(cand.id) || c.overCadence(cand.id, bt) {
+			continue
+		}
+		hedge := v.out.sent.Add(c.hedgeAfter(cand.id, bt))
+		if !at.Before(hedge) {
+			continue
+		}
+		due := v.out.sent.Add(c.rttOf(cand.id))
+		if !due.After(at) {
+			due = hedge
+		}
+		if until.IsZero() || due.Before(until) {
+			until = due
+		}
+	}
+	if !until.IsZero() {
+		return nil, until
+	}
+	return cands, time.Time{}
 }
 
 // clockDemand reports whether the clock runs, and the fastest pace its
@@ -838,12 +1151,15 @@ func (t *ChainTracker) readDemand() time.Duration { return 2 * t.W() }
 // then the next fire is its hedge. An idle edge whose fetch is out or due
 // fires at once and not as a rung; once answered, the clock runs as usual
 // while the edge waits for the view. A target a by-hash answer proved
-// takes its probe at once (proveTarget).
+// takes its probe at once (proveTarget). With demand, a run that set no
+// next fire looks again a block later, at most W: with every voter
+// backing off it lays none, and nothing else woke the tracker until the
+// next poll's vote, 30 s by default.
 func (t *ChainTracker) runClock() {
 	c := &t.clock
 	defer t.publishCredit()
 	if c.skips > 0 {
-		telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), "probe", "skipped_push").Add(float64(c.skips))
+		telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), "", "probe", "skipped_push").Add(float64(c.skips))
 		c.skips = 0
 	}
 	now, bt := time.Now(), t.BlockTime()
@@ -853,7 +1169,14 @@ func (t *ChainTracker) runClock() {
 			c.edgeDone = true
 		}
 	}
+	if t.headVoted {
+		t.headVoted = false
+		if edge == nil {
+			t.headReportedAt.Store(now.UnixNano())
+		}
+	}
 	if edge != nil && c.edgeDone {
+		t.headReportedAt.Store(now.UnixNano())
 		close(*edge)
 		t.edge.Store(nil)
 		edge, c.edge, c.edgeDone, c.edgeTo, c.edgeBy = nil, nil, false, 0, time.Time{}
@@ -865,6 +1188,16 @@ func (t *ChainTracker) runClock() {
 		c.scheduled, c.planned, c.ladder, c.rungs, c.votes, c.held = false, false, false, nil, nil, nil
 		return
 	}
+	defer func() {
+		if c.out != nil && !c.out.hedged {
+			if at := c.out.sent.Add(c.hedgeAfter(c.out.id, bt)); c.nextAt.IsZero() || at.Before(c.nextAt) {
+				c.nextAt = at
+			}
+		}
+		if c.nextAt.IsZero() {
+			c.nextAt = now.Add(min(bt, t.W()))
+		}
+	}()
 	var cands []clockCandidate
 	if target := c.top() + 1; target != c.target {
 		cands = t.clockCandidates()
@@ -886,7 +1219,7 @@ func (t *ChainTracker) runClock() {
 		cands = t.clockCandidates()
 	}
 	free := slices.DeleteFunc(slices.Clone(cands), func(cand clockCandidate) bool { return c.busy(cand.id) })
-	if stale := t.staleVoters(free); len(stale) > 0 {
+	if stale := t.staleVoters(free, cands, bt); len(stale) > 0 {
 		// All at once: each answer moves one vote, and the jumped tree takes
 		// the pins only with more votes than the older one (rule 4), so one
 		// after another costs a round trip each.
@@ -921,7 +1254,11 @@ func (t *ChainTracker) runClock() {
 		}
 	}
 	if waiting || len(c.sights) == 0 {
-		cand, ok := c.fastest(cands)
+		if !waiting && now.Before(c.coldRetryAt) {
+			c.nextAt = c.coldRetryAt
+			return
+		}
+		cand, ok := c.pick(cands, bt)
 		if !ok {
 			// A hedged edge fetch is still the edge's answer: on a lane
 			// whose every voter it holds busy, ending the edge here served
@@ -940,14 +1277,14 @@ func (t *ChainTracker) runClock() {
 		c.out = t.fire(cand.id, now, kind)
 		if waiting {
 			c.edge = c.out
-			for _, id := range t.edgeVoters(cands, cand.id) {
+			for _, id := range t.edgeVoters(cands, cand.id, bt) {
 				t.fire(id, now, "edge")
 			}
 		}
 		return
 	}
 	if !c.planned {
-		t.plan(cands, bt, pace)
+		t.plan(cands, now, bt, pace)
 	}
 	t.proveTarget(cands, now, bt)
 	wake := t.aheadProbe(cands, now, bt)
@@ -965,21 +1302,21 @@ func (t *ChainTracker) runClock() {
 // fire, and takes no turns.
 // Else the ladder: each voter whose turn is due by the last rung's sight
 // S_k = P + off·bt takes one turn, a rung when it has hold bounds and its
-// score is within bt/4 of the fastest such voter's, else a vote at the
-// target's sight, which measures it: a voter with no measured hold gets
-// no credit (P20-pair: 5 of 146 trailing turns took rungs unmeasured).
-// The k rungs, fastest first, sight at S_k − (k−j)·Δ, Δ the span from
+// held wait is within bt/4 of the lowest measured held wait, else a vote
+// at the target's sight, which measures it: a voter with no measured hold
+// gets no credit (P20-pair: 5 of 146 trailing turns took rungs unmeasured).
+// The k rungs, in selection order, sight at S_k − (k−j)·Δ, Δ the span from
 // the fit's earliest residual to S_k over k, each sent its voter's round
-// trip before. With no rung due, the fastest voter fetches at S_k: the
-// block's one fetch.
-func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
+// trip before. With no rung due, the first fresh voter in selection order
+// fetches at S_k (sent its own round trip before): the block's one fetch.
+func (t *ChainTracker) plan(cands []clockCandidate, now time.Time, bt, pace time.Duration) {
 	c := &t.clock
 	if !c.offSet {
 		c.off, c.offSet = 0.1, true
 	}
 	c.planned, c.ladder, c.kEarly, c.early, c.scheduled, c.arrival = true, false, false, false, true, false
 	c.rungs, c.sent, c.votes, c.aheadNull = nil, nil, nil, nil
-	c.k, c.tails, c.tailsSent, c.misses, c.lastDone = 1, 0, 0, 0, time.Time{}
+	c.k, c.tails, c.tailsSent, c.tailAt, c.misses, c.lastDone = 1, 0, 0, [2]time.Time{}, 0, time.Time{}
 	if slot, ok := c.arrivalSlot(bt); ok && pace == 0 && !c.pushFed() {
 		// A header's timestamp sets this plan: one more than a slot off this
 		// instance's clock (a skewed node, a slot long past) plans by the fit.
@@ -987,7 +1324,7 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 			c.aim, c.aimSet = bt/10, true
 		}
 		if sk := time.Unix(int64(c.tsTop), 0).Add(slot + c.aim); abs(time.Until(sk)) <= slot {
-			t.planArrival(cands, bt, sk)
+			t.planArrival(cands, now, bt, sk)
 			return
 		}
 	}
@@ -996,16 +1333,17 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	c.sk = sk
 	_, phase := c.phase(bt)
 	c.delta = max(sk.Sub(p.Add(phase[0]-phase[len(phase)/2])), 0)
-	at := sk.Add(-c.bestRTT(cands))
 	cached := c.pushFed() && c.pushCached
-	if c.pushFed() && !cached {
-		at = p.Add(c.pushLate(bt))
-	}
 	if pace > 0 {
-		if p := c.lastFire.Add(pace); at.Before(p) {
-			at = p
+		if c.pushFed() && !cached {
+			at := p.Add(c.pushLate(bt))
+			if floor := c.lastFire.Add(pace); at.Before(floor) {
+				at = floor
+			}
+			c.rungs = []clockRung{{at: at, kind: "probe"}}
+			return
 		}
-		c.rungs = []clockRung{{at: at, kind: "probe"}}
+		c.rungs = []clockRung{c.planProbe(cands, sk, bt, pace)}
 		return
 	}
 	if cached {
@@ -1014,17 +1352,18 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	}
 	if c.pushFed() {
 		c.predicted = p
-		c.rungs = []clockRung{{at: at, kind: "probe"}}
+		c.rungs = []clockRung{{at: p.Add(c.pushLate(bt)), kind: "probe"}}
 		return
 	}
-	best := c.bestScore(cands)
+	best := c.bestHeldWait(cands)
 	due, wait := c.dueTurns(cands, sk, bt)
 	for _, cand := range wait {
 		cand.poller.ClockTurn(sk.Add(bt))
 	}
+	hasCadencePeer := c.hasCadenceCapableFresh(cands, best, bt, bt)
 	var turns []clockCandidate
-	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+	for _, cand := range inSelectionOrder(cands, due) {
+		if v := c.ups[cand.id]; v != nil && v.measured() && v.heldWait() <= best+bt/4 && (!hasCadencePeer || !c.overCadence(cand.id, bt)) {
 			turns = append(turns, cand)
 		} else {
 			c.votes = append(c.votes, cand.id)
@@ -1033,11 +1372,17 @@ func (t *ChainTracker) plan(cands []clockCandidate, bt, pace time.Duration) {
 	}
 	c.ladder, c.predicted = true, p
 	if len(turns) == 0 {
-		c.rungs = []clockRung{{at: at, kind: "probe"}}
+		c.rungs = []clockRung{c.planProbe(cands, sk, bt, 0)}
 		return
 	}
+	c.delta /= time.Duration(len(turns))
+	c.layRungs(turns, sk)
+}
+
+// layRungs lays one rung per due turn aiming to sight the block at sk and
+// preceding delta steps, sorted by send time so climb fires each on time.
+func (c *headClock) layRungs(turns []clockCandidate, sk time.Time) {
 	c.k = len(turns)
-	c.delta /= time.Duration(c.k)
 	for j, cand := range turns {
 		r := clockRung{id: cand.id, at: sk.Add(-time.Duration(c.k-1-j)*c.delta - c.rttOf(cand.id)), kind: "rung", turn: true}
 		if j == c.k-1 {
@@ -1063,12 +1408,16 @@ func (c *headClock) arrivalSlot(bt time.Duration) (time.Duration, bool) {
 
 // planArrival lays the target's fires on a slot chain (arrivalSlot), to
 // sight it at sk, aim after the target's slot timestamp: the due turns as
-// rungs a step (delta, max(2 RTT, bt/40)) apart, the voter likeliest to
-// hold it first (byScore) last, as the probe; with no turn due, that
-// voter's one probe. When every fire answers below the target, retries
-// follow a step apart, at most a block's worth of turns of them, within a
-// quarter block after sk (addTail), then at the lane's turn rate.
-func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk time.Time) {
+// rungs a step (delta, max(2 RTT, bt/40)) apart, the first fresh voter in
+// selection order (byFreshness) last, as the probe; with no turn due, that
+// voter's one probe. The rungs go by send time: each is sent its voter's
+// round trip before its sight, so a later rung to a voter further away
+// may go before an earlier one, and climb, which fires from the first,
+// held it until the earlier one's time.
+// When every fire answers below the target, retries follow a step apart,
+// at most a block's worth of turns of them, within a quarter block after
+// sk (addTail), then at the lane's turn rate.
+func (t *ChainTracker) planArrival(cands []clockCandidate, now time.Time, bt time.Duration, sk time.Time) {
 	c := &t.clock
 	c.arrival, c.ladder, c.sk, c.slotAt, c.predicted = true, true, sk, sk, sk
 	c.delta = max(2*c.bestRTT(cands), bt/40)
@@ -1076,32 +1425,34 @@ func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk 
 	for _, cand := range wait {
 		cand.poller.ClockTurn(sk.Add(bt))
 	}
-	turns := c.byScore(due)
+	best := c.bestHeldWait(cands)
+	hasCadencePeer := c.hasCadenceCapableFresh(cands, best, bt, bt)
+	var turns []clockCandidate
+	for _, cand := range c.byFreshness(inSelectionOrder(cands, due), best, bt) {
+		if hasCadencePeer && c.overCadence(cand.id, bt) {
+			c.votes = append(c.votes, cand.id)
+			cand.poller.ClockTurn(sk)
+			continue
+		}
+		turns = append(turns, cand)
+	}
 	if len(turns) == 0 {
-		if order := c.byScore(cands); len(order) > 0 {
-			c.rungs = []clockRung{{id: order[0].id, at: sk.Add(-c.rttOf(order[0].id)), kind: "probe"}}
+		if len(cands) > 0 {
+			c.rungs = []clockRung{c.planProbe(cands, sk, bt, 0)}
 		}
 		return
 	}
 	slices.Reverse(turns)
-	c.k = len(turns)
-	for j, cand := range turns {
-		r := clockRung{id: cand.id, at: sk.Add(-time.Duration(c.k-1-j)*c.delta - c.rttOf(cand.id)), kind: "rung", turn: true}
-		if j == c.k-1 {
-			r.kind = "probe"
-		}
-		c.rungs = append(c.rungs, r)
-		cand.poller.ClockTurn(r.at)
-	}
+	c.layRungs(turns, sk)
 }
 
 // cachedProbe lays a cache-fed lane's fire for the target, predicted at
 // p: the cache's poll brings each block free, so the clock spends only a
-// turn its voters' intervals pay for. A due turn whose voter scores
-// within bt/4 of the fastest measured voter is the block's probe, sent to
-// sight it at S_k, sk, as a ladder's last rung; it moves the offset, so it
-// walks to where 3% of probes answer early, and the vendors' copy comes
-// first where the cache
+// turn its voters' intervals pay for. A due turn whose held wait is within
+// bt/4 of the lowest measured held wait (in selection order) is the block's
+// probe, sent to sight it at S_k, sk, as a ladder's last rung; it moves the
+// offset, so it walks to where 3% of probes answer early, and the vendors'
+// copy comes first where the cache
 // trails them (optimism: 76% of first-quarter reads got the block before,
 // main 48%, while the probe waited a block past the cache's predicted
 // sight). With no such turn, one fire a push allowance after p, which the
@@ -1112,10 +1463,11 @@ func (t *ChainTracker) planArrival(cands []clockCandidate, bt time.Duration, sk 
 func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt time.Duration) {
 	c := &t.clock
 	c.predicted = p
-	best := c.bestScore(cands)
+	best := c.bestHeldWait(cands)
+	hasCadencePeer := c.hasCadenceCapableFresh(cands, best, bt, bt)
 	due, _ := c.dueTurns(cands, sk, bt)
-	for _, cand := range c.byScore(due) {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 && c.score(cand.id) <= best+bt/4 {
+	for _, cand := range inSelectionOrder(cands, due) {
+		if v := c.ups[cand.id]; v != nil && v.measured() && v.heldWait() <= best+bt/4 && (!hasCadencePeer || !c.overCadence(cand.id, bt)) {
 			r := clockRung{id: cand.id, at: sk.Add(-c.rttOf(cand.id)), kind: "probe", turn: true}
 			c.ladder, c.rungs = true, []clockRung{r}
 			cand.poller.ClockTurn(r.at)
@@ -1123,20 +1475,6 @@ func (t *ChainTracker) cachedProbe(cands []clockCandidate, p, sk time.Time, bt t
 		}
 	}
 	c.rungs = []clockRung{{at: p.Add(c.pushLate(bt)), kind: "probe"}}
-}
-
-// bestScore is the lowest score among cands with hold bounds, -1 with
-// none.
-func (c *headClock) bestScore(cands []clockCandidate) time.Duration {
-	best := time.Duration(-1)
-	for _, cand := range cands {
-		if v := c.ups[cand.id]; v != nil && len(v.bounds) > 0 {
-			if s := c.score(cand.id); best < 0 || s < best {
-				best = s
-			}
-		}
-	}
-	return best
 }
 
 // vote sends, at the target's first sight, the turns its ladder left
@@ -1226,17 +1564,18 @@ func (t *ChainTracker) sendHeld(cands []clockCandidate, now time.Time) []clockCa
 func (t *ChainTracker) climb(cands []clockCandidate, now time.Time, bt time.Duration) {
 	c := &t.clock
 	for _, f := range c.sent {
-		if !f.done && !f.hedged && !now.Before(f.sent.Add(c.hedgeAfter(f.id, bt))) {
+		if !f.hedged && !now.Before(f.sent.Add(c.hedgeAfter(f.id, bt))) {
 			f.hedged, c.lastDone = true, now
 			if len(c.rungs) > 0 {
 				c.rungs[0].at = now
+				c.rungs[0].aim = time.Time{}
 			} else {
 				t.addTail(cands, now, bt, true)
 			}
 		}
 	}
 	idle := func() bool {
-		return len(c.rungs) == 0 && !slices.ContainsFunc(c.sent, func(f *clockFire) bool { return !f.done && !f.hedged })
+		return len(c.rungs) == 0 && !c.hasUnhedgedFire()
 	}
 	// Twice: a fire skipped now (a turn whose voter left) leaves the
 	// ladder idle, and only a tail rung wakes the clock again.
@@ -1247,22 +1586,23 @@ func (t *ChainTracker) climb(cands []clockCandidate, now time.Time, bt time.Dura
 		for len(c.rungs) > 0 && !c.rungs[0].at.After(now) {
 			r := c.rungs[0]
 			c.rungs = c.rungs[1:]
-			t.fireRung(cands, r, now)
+			t.fireRung(cands, r, now, bt)
 		}
 	}
 	if len(c.rungs) > 0 {
 		c.nextAt = c.rungs[0].at
 	}
 	for _, f := range c.sent {
-		if at := f.sent.Add(c.hedgeAfter(f.id, bt)); !f.done && !f.hedged && (c.nextAt.IsZero() || at.Before(c.nextAt)) {
+		if at := f.sent.Add(c.hedgeAfter(f.id, bt)); !f.hedged && (c.nextAt.IsZero() || at.Before(c.nextAt)) {
 			c.nextAt = at
 		}
 	}
 }
 
 // addTail adds the target's next fire after the ladder brought no block:
-// a tail rung (retry) to the next voter in score order, at the last
-// answer plus its explicit statePollerDebounce (#790), else plus
+// a tail rung (retry) to the next voter with budget (budget) in
+// freshness-then-selection order,
+// at the last answer plus its explicit statePollerDebounce (#790), else plus
 // max(2 RTT, min(Δ, bt/10)). While the ladder runs, tail rungs follow
 // until the block comes, from the second on at the lane's turn rate from
 // S_k, one every bt / max(1, Σ min(1, bt/I)): the turns its intervals pay
@@ -1270,22 +1610,24 @@ func (t *ChainTracker) climb(cands []clockCandidate, now time.Time, bt time.Dura
 // seen within a turn of its arrival; and never sooner than that after the
 // last fire, so a schedule a stall left behind (a clock that stopped and
 // resumed on the same target) does not catch up at the gap: 3 voters took
-// 53 fetches in a 2 s wait of a 0.1 s chain. Else, after k of them, one to the
-// fastest voter at the last fire plus bt doubled per miss, at most W; on
-// a lane the cache's poll feeds, that one from the first tail: the block
-// comes by that poll. A hedge's goes now. After a null answer to the
-// shared early fetch the next fire is that fetch once more (aheadNull),
-// by number, at the gap and no sooner than the null voter's held wait
-// after its fetch, to the voter likeliest to hold the target then
-// (fireRung): a tail rung asks the tag, which a vendor's head readers
-// answer below the block while its block readers serve it (§19 P23-slow).
+// 53 fetches in a 2 s wait of a 0.1 s chain. Else, after k of them, one to
+// the first fresh voter in selection order at the last fire plus bt doubled
+// per miss, at most W; on a lane the cache's poll feeds, that one from the
+// first tail: the block comes by that poll. A hedge's goes now. After a
+// null answer to the shared early fetch the next fire is that fetch once
+// more (aheadNull), by number, at the gap and no sooner than the null
+// voter's held wait after its fetch, to the first free voter in
+// freshness-then-selection order (fireRung): a tail rung asks the tag,
+// which a vendor's head readers answer below the block while its block
+// readers serve it (§19 P23-slow).
 func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Duration, hedge bool) {
 	c := &t.clock
+	best := c.bestHeldWait(cands)
 	if f := c.aheadNull; f != nil && len(cands) > 0 {
 		c.aheadNull = nil
 		r := clockRung{at: now, kind: "ahead", again: true}
 		if !hedge {
-			cand := c.byScore(cands)[0]
+			cand := c.byFreshness(cands, best, bt)[0]
 			if i := slices.IndexFunc(cands, func(cand clockCandidate) bool { return cand.id == f.id }); i >= 0 {
 				cand = cands[i]
 			}
@@ -1298,7 +1640,15 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 		return
 	}
 	r := clockRung{kind: "retry", at: now}
-	if order := c.byScore(cands); !(c.pushFed() && c.pushCached) && (c.ladder || c.tails < c.k) && len(order) > 0 {
+	// While budget waits for a fetch out, the tail still takes its place in
+	// freshness-then-selection order: fireRung holds it until then, and no
+	// voter's poll is told of a turn the clock may not send it.
+	pool, until := c.budget(cands, now, bt, c.busy)
+	if len(pool) == 0 {
+		pool = cands
+	}
+	told := until.IsZero()
+	if order := c.byFreshness(pool, best, bt); !(c.pushFed() && c.pushCached) && (c.ladder || c.tails < c.k) && len(order) > 0 {
 		cand := order[c.tails%len(order)]
 		c.tails++
 		r.id = cand.id
@@ -1308,7 +1658,9 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 			case c.arrival && c.ladder && c.tails <= max(1, int(math.Ceil(turnsPerBlock(cands, bt)-1e-9))) &&
 				c.lastDone.Add(c.delta).Sub(c.slotAt) < bt/4:
 				r.at = c.lastDone.Add(c.delta)
-				cand.poller.ClockTurn(r.at)
+				if told {
+					cand.poller.ClockTurn(r.at)
+				}
 			case c.ladder && c.tails > 1:
 				per := time.Duration(float64(bt) / max(1, turnsPerBlock(cands, bt)))
 				if paid := c.sk.Add(time.Duration(c.tails-1) * per); paid.After(r.at) && !c.arrival {
@@ -1317,7 +1669,9 @@ func (t *ChainTracker) addTail(cands []clockCandidate, now time.Time, bt time.Du
 				if paced := c.lastFire.Add(per); paced.After(r.at) {
 					r.at = paced
 				}
-				cand.poller.ClockTurn(r.at)
+				if told {
+					cand.poller.ClockTurn(r.at)
+				}
 			}
 		}
 	} else {
@@ -1340,29 +1694,78 @@ func (c *headClock) tailGap(cands []clockCandidate, cand clockCandidate, bt time
 
 // fireRung sends r. A turn whose voter left the candidates or has a
 // clock fetch in flight is skipped: that fetch is its turn. Any other
-// fire goes to the fastest free voter instead. A shared early fetch
-// goes to the free voter likeliest to hold the target (score), and not
-// at all once a proof of the target came: its held fetch or proof probe
-// is the target's one fetch.
-func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Time) {
+// fire goes to a voter whose budget leaves it a fetch now (budget): its
+// own while it still does, else the first free one in
+// freshness-then-selection order; while budget waits for a fetch out, r
+// waits too, at the time budget names. A shared early fetch goes to that
+// same first free voter, and not at all once a proof of the target came:
+// its held fetch or proof probe is the target's one fetch.
+func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Time, bt time.Duration) {
 	c := &t.clock
-	if r.kind == "probe" {
-		c.scheduled = false
+	pool := cands
+	if !r.turn {
+		var until time.Time
+		if pool, until = c.budget(cands, now, bt, c.busy); !until.IsZero() {
+			r.at = until
+			c.rungs = append(c.rungs, r)
+			slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
+			return
+		}
 	}
 	var f *clockFire
 	if r.kind == "ahead" {
-		if id := c.aheadVoter(cands); id != "" && !c.provedTarget() {
-			f = t.fireAhead(id, now)
+		if cand, ok := c.pick(pool, bt); ok && !c.provedTarget() {
+			f = t.fireAhead(cand.id, now)
 		}
 	} else {
 		id := r.id
-		if id == "" || c.busy(id) || !slices.ContainsFunc(cands, func(cand clockCandidate) bool { return cand.id == id }) {
-			cand, ok := c.fastest(cands)
-			if r.turn || !ok {
+		cadence := max(bt, r.cadence)
+		needReplace := id == "" || c.busy(id) || !slices.ContainsFunc(pool, func(cand clockCandidate) bool { return cand.id == id })
+		if !needReplace && !r.turn && !r.aim.IsZero() && !c.probeVoterEligible(id, pool, bt, cadence) {
+			needReplace = true
+		}
+		if needReplace {
+			if r.turn {
+				if r.kind == "probe" {
+					c.scheduled = false
+				}
 				c.lastDone = now
 				return
 			}
+			var cand clockCandidate
+			var ok bool
+			if !r.aim.IsZero() {
+				cand, ok = c.pickForProbe(pool, bt, cadence, c.busy)
+			} else {
+				cand, ok = c.pick(pool, bt)
+			}
+			if !ok {
+				if r.kind == "probe" {
+					c.scheduled = false
+				}
+				c.lastDone = now
+				return
+			}
+			// Keep a forecast probe's send time tied to the voter that fires it:
+			// if the replacement has a shorter RTT than the planned voter, wait
+			// until aim - replacementRTT (respecting any pacing floor) instead of
+			// firing early into an avoidable tail retry.
+			if !r.aim.IsZero() {
+				newAt := r.aim.Add(-c.rttOf(cand.id))
+				if !r.floor.IsZero() && newAt.Before(r.floor) {
+					newAt = r.floor
+				}
+				if newAt.After(now) {
+					rescheduled := clockRung{id: cand.id, at: newAt, aim: r.aim, floor: r.floor, cadence: r.cadence, kind: r.kind}
+					c.rungs = append(c.rungs, rescheduled)
+					slices.SortStableFunc(c.rungs, func(a, b clockRung) int { return a.at.Compare(b.at) })
+					return
+				}
+			}
 			id = cand.id
+		}
+		if r.kind == "probe" {
+			c.scheduled = false
 		}
 		f = t.fire(id, now, r.kind)
 	}
@@ -1374,25 +1777,39 @@ func (t *ChainTracker) fireRung(cands []clockCandidate, r clockRung, now time.Ti
 	if r.kind == "retry" && !r.again {
 		c.tailsSent++
 	}
+	switch {
+	case r.kind != "retry":
+	case c.tailAt[0].IsZero():
+		c.tailAt[0] = now
+	case c.tailAt[1].IsZero():
+		c.tailAt[1] = now
+	}
 	c.sent = append(c.sent, f)
 }
 
 // edgeVoters are the voters an idle edge's fetch to first is sent beside:
-// the next fastest by round trip plus held wait, so q voters answer at
+// the next voters in freshness-then-selection order, so q voters answer at
 // once. After an idle W the top sight is blocks old and the edge's answer
 // jumps over blocks the pins lack: one vote on it is a root of its own
 // that the older votes outweigh, so q answers link it in one round trip,
 // not one after another (spec §6.8 catch-up).
-func (t *ChainTracker) edgeVoters(cands []clockCandidate, first string) []string {
+func (t *ChainTracker) edgeVoters(cands []clockCandidate, first string, bt time.Duration) []string {
 	c := &t.clock
-	var ids []string
-	for _, cand := range cands {
-		if cand.id != first {
-			ids = append(ids, cand.id)
+	want := max(t.voters.Need, 1) - 1
+	if want <= 0 {
+		return nil
+	}
+	ids := make([]string, 0, want)
+	for _, cand := range c.byFreshness(cands, c.bestHeldWait(cands), bt) {
+		if cand.id == first || c.busy(cand.id) {
+			continue
+		}
+		ids = append(ids, cand.id)
+		if len(ids) == want {
+			break
 		}
 	}
-	slices.SortFunc(ids, func(a, b string) int { return cmp.Compare(c.score(a), c.score(b)) })
-	return ids[:min(len(ids), max(t.voters.Need, 1)-1)]
+	return ids
 }
 
 // staleVoters are the voters the clock fetches now because a counted vote
@@ -1403,8 +1820,8 @@ func (t *ChainTracker) edgeVoters(cands []clockCandidate, first string) []string
 // and whose last fetch the clock took was sent before that vote was
 // sighted, as many as the jumped tree lacks to outvote the pins' tree if
 // each answer moves a vote; each voter is fetched once per such vote.
-// The fastest go first.
-func (t *ChainTracker) staleVoters(cands []clockCandidate) []clockCandidate {
+// Non-trailing voters in selection order go first.
+func (t *ChainTracker) staleVoters(cands, allCands []clockCandidate, bt time.Duration) []clockCandidate {
 	head := t.head()
 	if head == nil {
 		return nil
@@ -1444,7 +1861,7 @@ func (t *ChainTracker) staleVoters(cands []clockCandidate) []clockCandidate {
 			out = append(out, cand)
 		}
 	}
-	out = t.clock.byScore(out)
+	out = t.clock.byFreshness(out, t.clock.bestHeldWait(allCands), bt)
 	return out[:min(len(out), lacks)]
 }
 
@@ -1528,11 +1945,11 @@ func (c *headClock) bestRTT(cands []clockCandidate) time.Duration {
 // block was seen meets it.
 func (t *ChainTracker) fire(id string, now time.Time, kind string) *clockFire {
 	c := &t.clock
-	f := &clockFire{id: id, sent: now, top: c.top(), kind: kind}
 	after := c.taken[id]
 	if n := len(c.sights); n > 0 && c.sights[n-1].at.After(after) {
 		after = c.sights[n-1].at
 	}
+	f := &clockFire{id: id, sent: now, after: after, top: c.top(), kind: kind}
 	c.lastFire = now
 	seq := c.seq
 	if !t.askHead(id, common.HeadNeedHash, 0, after, common.AskClock, func(a common.HeadAnswer) { t.clockAnswered(seq, f, a) }) {
@@ -1556,6 +1973,7 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 		return
 	}
 	f.done = true
+	c.sent = slices.DeleteFunc(c.sent, func(x *clockFire) bool { return x == f })
 	if f == c.out {
 		c.out = nil
 	}
@@ -1568,15 +1986,32 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	// block read's, its block says nothing of what the voter lacked, and
 	// the voter's next head fetch owes it nothing.
 	held := f.kind == "held" || f.kind == "ahead"
-	if !a.At.IsZero() && !held {
-		if a.At.After(c.taken[f.id]) {
-			c.taken[f.id] = a.At
+	if !held {
+		takenAt := a.At
+		// When a head Ask did not start or join a local fetch (AskSharedFresh,
+		// AskBackoff, AskPushed, or a zero-timestamp failure), a.At may be zero
+		// or older than the sight that triggered this fire. Advance taken to at
+		// least max(f.sent, f.after) so once-per-sight triggers (catch_up,
+		// guarantee, holder) do not tight-spin against zero-I/O lease checks.
+		if a.Outcome == common.AskSharedFresh || a.Outcome == common.AskBackoff || a.Outcome == common.AskPushed || a.At.IsZero() {
+			if f.sent.After(takenAt) {
+				takenAt = f.sent
+			}
+			if f.after.After(takenAt) {
+				takenAt = f.after
+			}
 		}
-		if a.Outcome == common.AskFetched && a.Err == nil {
+		if !takenAt.IsZero() && takenAt.After(c.taken[f.id]) {
+			c.taken[f.id] = takenAt
+		}
+		if !a.At.IsZero() && a.Outcome == common.AskFetched && a.Err == nil {
 			c.sampleRTT(f.id, now.Sub(a.At))
 		}
 	}
 	sh, ok := a.Header.(SourceHeader)
+	if f.kind == "cold" && a.Outcome != common.AskFetched && (a.Err != nil || !ok || sh.h == nil) {
+		c.coldRetryAt = now.Add(min(t.BlockTime(), t.W()))
+	}
 	if edge {
 		// The edge waits for the view to reach what its fetch brought:
 		// a jump over blocks the pins lack reaches it only once linked.
@@ -1623,13 +2058,13 @@ func (t *ChainTracker) clockAnswered(seq uint64, f *clockFire, a common.HeadAnsw
 	t.countFire(f, a, outcome)
 }
 
-// countFire counts fire f's answer by kind and outcome; an Ask another
-// fetch met is joined: it fetched nothing.
+// countFire counts fire f's answer by its voter, kind and outcome; an Ask
+// another fetch met is joined: it fetched nothing.
 func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome string) {
 	if a.Outcome != common.AskFetched {
 		outcome = "joined"
 	}
-	telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), f.kind, outcome).Inc()
+	telemetry.CounterHandle(telemetry.MetricHeadClockTotal, t.projectId(), t.networkLabel(), t.laneLabel(), f.id, f.kind, outcome).Inc()
 }
 
 // LatestRead marks a read of the lane's latest (spec §6.8 demand): for
@@ -1637,9 +2072,11 @@ func (t *ChainTracker) countFire(f *clockFire, a common.HeadAnswer, outcome stri
 // the idle edge, which fetches heads at once; every tag read of that edge
 // waits for the view to reach the fetched head, at most W or until ctx
 // ends, so none serves a Head older than it; with no pins yet nothing
-// waits, and tags pass through (§7). A head number (number) never waits:
-// it answers from the view at once, as the old image answered from its
-// pollers, and the edge's fetch moves the view for the next read (§7).
+// waits, and tags pass through (§7). A head number (number) answers from
+// the view at once, as the old image answered from its pollers, and the
+// edge's fetch moves the view for the next read (§7); after a quiet spell
+// it waits like a tag until a non-held head report or an idle edge has
+// completed since the wake (§6.8 poll demand).
 func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	now := time.Now()
 	prev := t.latestReadAt.Swap(now.UnixNano())
@@ -1653,7 +2090,10 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 			edge = t.edge.Load()
 		}
 	}
-	if number || edge == nil || t.state.Load().viewHead() == nil {
+	if edge == nil || t.state.Load().viewHead() == nil {
+		return
+	}
+	if number && !t.AwaitingWakeHead() {
 		return
 	}
 	w := time.NewTimer(t.W())
@@ -1663,6 +2103,21 @@ func (t *ChainTracker) LatestRead(ctx context.Context, number bool) {
 	case <-ctx.Done():
 	case <-w.C:
 	}
+}
+
+// AwaitingWakeHead reports whether the network woke from a quiet spell and
+// no non-held head report or idle edge has completed since the wake (§6.8
+// poll demand).
+func (t *ChainTracker) AwaitingWakeHead() bool {
+	woke := t.pollDemandWokeAt()
+	return woke > 0 && t.headReportedAt.Load() < woke
+}
+
+func (t *ChainTracker) pollDemandWokeAt() int64 {
+	if n, ok := t.network.(interface{ PollDemandWokeAt() int64 }); ok {
+		return n.PollDemandWokeAt()
+	}
+	return 0
 }
 
 // MarkRead marks a read that needs the lane's view to move, a lane tap's
@@ -1772,31 +2227,16 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 		c.proven, c.provenBy, c.provenHeld = 0, "", false
 		return
 	}
-	if slices.ContainsFunc(c.sent, func(f *clockFire) bool { return !f.done && !f.hedged }) {
+	if c.hasUnhedgedFire() {
 		return
 	}
 	candidate := func(id string) bool {
 		return id != "" && slices.ContainsFunc(cands, func(cand clockCandidate) bool { return cand.id == id })
 	}
 	free := func(id string) bool { return candidate(id) && !c.busy(id) }
-	// A held fetch that failed or found no block leaves the proof to the
-	// head probe below: else the block waited for the tail, an explicit
-	// debounce's hour away.
-	if c.provenHeld && candidate(c.provenBy) && c.heldFor != c.target {
-		if f := t.fireBlock(c.provenBy, "held", c.proven, now); f != nil {
-			var turns []string
-			for _, rr := range c.rungs {
-				if rr.turn && rr.id != c.provenBy {
-					turns = append(turns, rr.id)
-				}
-			}
-			c.votes = slices.DeleteFunc(append(c.votes, turns...), func(id string) bool { return id == c.provenBy })
-			c.rungs, c.sent, c.heldFor = nil, append(c.sent, f), c.target
-			return
-		}
-	}
 	if c.pushFed() && c.pushCached {
-		// The cache's poll brings the block; the planned turn's probe
+		// The cache's poll brings the block, so a proof replaces nothing,
+		// with a held fetch neither (§6.8): the planned turn's probe
 		// keeps the time its offset corrects, and goes now only when its
 		// voter proved the block, which it then holds. Sent at a turn's
 		// held wait after a vendor's receipt proved the block, 16-21% of
@@ -1808,22 +2248,27 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 		c.proven, c.provenBy, c.provenHeld = 0, "", false
 		return
 	}
-	var rungTurns []string
-	for _, rr := range c.rungs {
-		if rr.turn {
-			rungTurns = append(rungTurns, rr.id)
+	// A held fetch that failed or found no block leaves the proof to the
+	// head probe below: else the block waited for the tail, an explicit
+	// debounce's hour away.
+	if c.provenHeld && candidate(c.provenBy) && c.heldFor != c.target {
+		if f := t.fireBlock(c.provenBy, "held", c.proven, now); f != nil {
+			c.moveRungTurns(c.provenBy)
+			c.rungs, c.sent, c.heldFor, c.scheduled = nil, append(c.sent, f), c.target, false
+			return
 		}
 	}
 	r := clockRung{at: now, kind: "probe"}
 	prover := free(c.provenBy)
 	if prover {
 		r.id = c.provenBy
-		r.turn = slices.Contains(rungTurns, r.id) || slices.Contains(c.votes, r.id)
+		r.turn = slices.ContainsFunc(c.rungs, func(rr clockRung) bool { return rr.turn && rr.id == r.id }) || slices.Contains(c.votes, r.id)
 	}
 	if !r.turn {
 		var best clockRung
-		for _, id := range rungTurns {
-			if !free(id) {
+		for _, cand := range cands {
+			id := cand.id
+			if !free(id) || !slices.ContainsFunc(c.rungs, func(rr clockRung) bool { return rr.turn && rr.id == id }) {
 				continue
 			}
 			if at := c.provenAt.Add(c.voter(id).heldWait()); best.id == "" || at.Before(best.at) {
@@ -1838,8 +2283,19 @@ func (t *ChainTracker) proveTarget(cands []clockCandidate, now time.Time, bt tim
 		}
 	}
 	c.proven, c.provenBy, c.provenHeld, c.provedFor = 0, "", false, c.target
-	c.votes = slices.DeleteFunc(append(c.votes, rungTurns...), func(id string) bool { return id == r.id })
+	c.moveRungTurns(r.id)
 	c.rungs = []clockRung{r}
+}
+
+// moveRungTurns moves every planned rung turn except exceptID into c.votes
+// (dropping exceptID from c.votes too), when a single fetch replaces the ladder.
+func (c *headClock) moveRungTurns(exceptID string) {
+	for _, rr := range c.rungs {
+		if rr.turn && rr.id != exceptID {
+			c.votes = append(c.votes, rr.id)
+		}
+	}
+	c.votes = slices.DeleteFunc(c.votes, func(id string) bool { return id == exceptID })
 }
 
 // fireBlock sends the clock's block fetch of kind to voter id: block
@@ -1916,28 +2372,22 @@ func (t *ChainTracker) aheadProbe(cands []clockCandidate, now time.Time, bt time
 	if now.Before(p) {
 		return p
 	}
-	if slices.ContainsFunc(c.sent, func(f *clockFire) bool { return !f.done && !f.hedged }) {
+	if c.hasUnhedgedFire() {
 		return time.Time{}
 	}
 	if len(c.rungs) > 0 && !c.rungs[0].at.After(now.Add(bt/4)) {
 		return time.Time{}
 	}
-	id := c.aheadVoter(cands)
+	id, until := c.aheadVoter(cands, now, bt)
 	if id == "" {
-		return time.Time{}
+		return until
 	}
 	f := t.fireAhead(id, now)
 	if f == nil {
 		return time.Time{}
 	}
-	var turns []string
-	for _, rr := range c.rungs {
-		if rr.turn && rr.id != id {
-			turns = append(turns, rr.id)
-		}
-	}
-	c.votes = slices.DeleteFunc(append(c.votes, turns...), func(v string) bool { return v == id })
-	c.rungs, c.sent, c.aheadFor, c.sk = nil, append(c.sent, f), c.target, now
+	c.moveRungTurns(id)
+	c.rungs, c.sent, c.aheadFor, c.sk, c.scheduled = nil, append(c.sent, f), c.target, now, false
 	return time.Time{}
 }
 
@@ -1956,15 +2406,15 @@ func (t *ChainTracker) readAheadStale(now time.Time) bool {
 	return t.readAheadAt.CompareAndSwap(at, 0)
 }
 
-// aheadVoter is the free voter of cands likeliest to hold the target
-// first (score), "" with none.
-func (c *headClock) aheadVoter(cands []clockCandidate) string {
-	for _, cand := range c.byScore(cands) {
-		if !c.busy(cand.id) {
-			return cand.id
-		}
+// aheadVoter is the first free voter of cands whose budget leaves it a
+// fetch at now (budget), in freshness-then-selection order; "" with none,
+// with the time to look again while budget waits for a fetch out.
+func (c *headClock) aheadVoter(cands []clockCandidate, now time.Time, bt time.Duration) (string, time.Time) {
+	pool, until := c.budget(cands, now, bt, c.busy)
+	if cand, ok := c.pick(pool, bt); ok {
+		return cand.id, time.Time{}
 	}
-	return ""
+	return "", until
 }
 
 // provedTarget reports whether a proof of the target came (Proven,
@@ -1986,58 +2436,68 @@ func (c *headClock) aheadSpread(bt time.Duration) time.Duration {
 	return min(dev[(9*len(dev)+9)/10-1], bt/2)
 }
 
-// holdCredit is what the clock published for readers on other goroutines:
-// its recent first sights, how long after a first sight each voter with
-// hold bounds holds the block (holdAfter), and how long a held block's
-// attempt waits for each (heldWait); sure, the holdAfter of each voter
-// whose bounds fill the window (clockFit), which a miss's retry reads:
-// 1-7 bounds undercut a vendor's lag in a pod's first seconds
-// (P21-avax). moved is closed when the next publish replaces it, so a
-// held block's wait wakes on new hold evidence.
-type holdCredit struct {
-	sights            []clockSight
-	after, wait, sure map[string]time.Duration
-	moved             chan struct{}
+// voterHold is the published hold summary of one upstream with at least one
+// hold bound: wait is its heldWait; when held is true, after is its holdAfter,
+// and sure is true once its bounds fill the clockFit window (1-7 bounds
+// undercut a vendor's lag in a pod's first seconds, P21-avax).
+type voterHold struct {
+	wait, after time.Duration
+	held, sure  bool
 }
 
-// publishCredit publishes the clock's sights and its voters' hold waits
+func (v *clockVoter) holdSummary() (voterHold, bool) {
+	if len(v.bounds) == 0 {
+		return voterHold{}, false
+	}
+	after, held := v.holdAfter()
+	return voterHold{
+		wait:  v.heldWait(),
+		after: after,
+		held:  held,
+		sure:  held && len(v.bounds) == clockFit,
+	}, true
+}
+
+// holdCredit is what the clock published for readers on other goroutines:
+// its recent first sights and each bounded upstream's hold summary. moved is
+// closed when the next publish replaces it, so a held block's wait wakes on
+// new hold evidence.
+type holdCredit struct {
+	sights []clockSight
+	ups    map[string]voterHold
+	moved  chan struct{}
+}
+
+// publishCredit publishes the clock's sights and its upstreams' hold waits
 // when any moved since the last publish.
 func (t *ChainTracker) publishCredit() {
 	c := &t.clock
-	if p := t.credit.Load(); p != nil && slices.Equal(p.sights, c.sights) && len(p.wait) == len(c.ups) {
-		same, known, full := true, 0, 0
+	old := t.credit.Load()
+	if old != nil && slices.Equal(old.sights, c.sights) {
+		same, count := true, 0
 		for id, v := range c.ups {
-			d, ok := v.holdAfter()
-			if ok {
-				known++
+			h, ok := v.holdSummary()
+			if !ok {
+				continue
 			}
-			sure, isSure := p.sure[id]
-			if isSure {
-				full++
-			}
-			wait, voted := p.wait[id]
-			if was, had := p.after[id]; !voted || had != ok || ok && was != d || wait != v.heldWait() ||
-				isSure != (ok && len(v.bounds) == clockFit) || isSure && sure != d {
+			count++
+			if prev, had := old.ups[id]; !had || prev != h {
 				same = false
 				break
 			}
 		}
-		if same && known == len(p.after) && full == len(p.sure) {
+		if same && count == len(old.ups) {
 			return
 		}
 	}
-	p := &holdCredit{sights: slices.Clone(c.sights), after: make(map[string]time.Duration, len(c.ups)),
-		wait: make(map[string]time.Duration, len(c.ups)), sure: make(map[string]time.Duration, len(c.ups)), moved: make(chan struct{})}
+	next := make(map[string]voterHold, len(c.ups))
 	for id, v := range c.ups {
-		p.wait[id] = v.heldWait()
-		if d, ok := v.holdAfter(); ok {
-			p.after[id] = d
-			if len(v.bounds) == clockFit {
-				p.sure[id] = d
-			}
+		if h, ok := v.holdSummary(); ok {
+			next[id] = h
 		}
 	}
-	old := t.credit.Swap(p)
+	p := &holdCredit{sights: slices.Clone(c.sights), ups: next, moved: make(chan struct{})}
+	old = t.credit.Swap(p)
 	if old != nil {
 		close(old.moved)
 	}
@@ -2050,23 +2510,31 @@ func (t *ChainTracker) publishCredit() {
 // it uses the vec directly; a cached handle would outlive its deletion.
 func (t *ChainTracker) exportCredit(old, p *holdCredit) {
 	project, network, lane := t.projectId(), t.networkLabel(), t.laneLabel()
-	export := func(bound string, now map[string]time.Duration, was map[string]time.Duration) {
-		for id, d := range now {
+	setOrDelete := func(id, bound string, d time.Duration, ok, had bool) {
+		switch {
+		case ok:
 			telemetry.MetricHeadHoldWaitSeconds.WithLabelValues(project, network, lane, id, bound).Set(d.Seconds())
-		}
-		for id := range was {
-			if _, ok := now[id]; !ok {
-				telemetry.MetricHeadHoldWaitSeconds.DeleteLabelValues(project, network, lane, id, bound)
-			}
+		case had:
+			telemetry.MetricHeadHoldWaitSeconds.DeleteLabelValues(project, network, lane, id, bound)
 		}
 	}
-	var was holdCredit
+	var prev map[string]voterHold
 	if old != nil {
-		was = *old
+		prev = old.ups
 	}
-	export("after", p.after, was.after)
-	export("wait", p.wait, was.wait)
-	export("sure", p.sure, was.sure)
+	for id, h := range p.ups {
+		was, had := prev[id]
+		setOrDelete(id, "wait", h.wait, true, had)
+		setOrDelete(id, "after", h.after, h.held, was.held)
+		setOrDelete(id, "sure", h.after, h.sure, was.sure)
+	}
+	for id, was := range prev {
+		if _, ok := p.ups[id]; !ok {
+			setOrDelete(id, "wait", 0, false, true)
+			setOrDelete(id, "after", 0, false, was.held)
+			setOrDelete(id, "sure", 0, false, was.sure)
+		}
+	}
 }
 
 // CreditMoved is closed at the next publish of hold evidence (holdCredit),
@@ -2117,49 +2585,66 @@ func (p *holdCredit) sightsOf() []clockSight {
 // holdsLikely reports whether s's first sight was taken at least id's
 // hold wait before now; false while id has no hold bounds.
 func (p *holdCredit) holdsLikely(id string, s clockSight, now time.Time) bool {
-	after, ok := p.after[id]
-	return ok && now.Sub(s.from) >= after
+	h := p.ups[id]
+	return h.held && now.Sub(s.from) >= h.after
 }
 
-// HeldAt is when voter id holds block n, for a Held request's attempts
-// (spec §6.4 held): n's first sight plus id's held wait (clockVoter.
-// heldWait), when it most likely holds it; with surely, plus its longest
-// hold bound (holdAfter), past which no bound saw it lack a block, read
-// only once its bounds fill the window (holdCredit.sure). False when n is
-// not among the recent sights, or id has no such bound: no evidence says
-// when it holds a block.
-func (t *ChainTracker) HeldAt(id string, n uint64, surely bool) (time.Time, bool) {
+// HoldStatus classifies what the clock's hold bounds say about an upstream
+// for a recent block (HoldAt).
+type HoldStatus uint8
+
+const (
+	// HoldUnknown: no hold bounds yet, no full window (when surely is set),
+	// or the block is not among the recent sights.
+	HoldUnknown HoldStatus = iota
+	// HoldKnown: the returned time is when the upstream likely (or surely)
+	// holds the block.
+	HoldKnown
+	// HoldLacked: every current hold bound saw the upstream lack a block
+	// (measured, never seen holding one yet).
+	HoldLacked
+)
+
+// HoldAt estimates when upstream id holds block n, for Held and sweep
+// attempts (spec §6.4): n's first sight plus id's heldWait, or with surely
+// plus its holdAfter once its bounds fill the clockFit window.
+func (t *ChainTracker) HoldAt(id string, n uint64, surely bool) (time.Time, HoldStatus) {
 	p := t.credit.Load()
 	if p == nil {
-		return time.Time{}, false
+		return time.Time{}, HoldUnknown
 	}
-	after, held := p.after[id]
+	h, bounded := p.ups[id]
+	if !bounded {
+		return time.Time{}, HoldUnknown
+	}
+	if !h.held {
+		return time.Time{}, HoldLacked
+	}
+	wait := h.wait
 	if surely {
-		after, held = p.sure[id]
-	} else {
-		after = p.wait[id]
-	}
-	if !held {
-		return time.Time{}, false
+		if !h.sure {
+			return time.Time{}, HoldUnknown
+		}
+		wait = h.after
 	}
 	for _, s := range p.sights {
 		if s.number == n {
-			return s.from.Add(after), true
+			return s.from.Add(wait), HoldKnown
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, HoldUnknown
 }
 
-// ObserveHold takes a request's answer from voter id for block n, sent at
-// sent, that served it (held) or lacked it (spec §6.4 held): a hold bound
-// of id, how long after n's first sight it held n or still lacked it, as
-// a clock fetch's answer is. Free evidence: no fetch is sent for it.
+// ObserveHold takes a request's answer from upstream id for block n, sent
+// at sent, that served it (held) or lacked it (spec §6.4 held): a hold
+// bound of id, how long after n's first sight it held n or still lacked
+// it, as a clock fetch's answer is. Free evidence: no fetch is sent for
+// it. Any upstream a held read tried is measured, a voter or not: dropped,
+// a non-voter stayed one with no bound, which goes first on every held
+// read, and missed on every block (OnlyLacked).
 func (t *ChainTracker) ObserveHold(id string, n uint64, sent time.Time, held bool) {
 	t.mb.put(trackerMsg{kind: msgCall, fn: func() {
 		c := &t.clock
-		if c.ups[id] == nil {
-			return
-		}
 		for _, s := range c.sights {
 			if s.number == n {
 				c.bound(id, max(sent.Sub(s.from), 0), held)

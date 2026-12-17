@@ -31,8 +31,8 @@ func init() {
 // This is a simple transfer transaction - the hash is deterministic based on the content
 const sampleSignedTx = "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
 
-// Expected tx hash for the sample legacy transaction
-const expectedTxHash = "0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55f0ef7be5c61c8d"
+// Expected tx hash for the sample legacy transaction (keccak256 of sampleSignedTx)
+const expectedTxHash = "0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"
 
 // Sample signed EIP-1559 (type-2) transaction for testing typed transaction support
 // This is a type-2 transaction which uses maxFeePerGas and maxPriorityFeePerGas
@@ -1759,11 +1759,9 @@ func TestNetwork_SendRawTransaction_NetworkPostForwardIntegration(t *testing.T) 
 		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
-		// Use the EIP-1559 fixture: its expectedEIP1559TxHash constant is the
-		// actual keccak256 of sampleEIP1559SignedTx. (The legacy sampleSignedTx
-		// + expectedTxHash pair is broken — see review finding P-1.) We need a
-		// fixture whose constant matches reality because the new postForward
-		// cross-checks the returned hash against the locally-derived hash.
+		// Use the EIP-1559 fixture whose expectedEIP1559TxHash matches the
+		// actual keccak256 of sampleEIP1559SignedTx so the postForward
+		// cross-check verifies the returned hash against the locally-derived hash.
 		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["` + sampleEIP1559SignedTx + `"]}`)
 
 		// Every retry attempt to rpc1 returns HTTP 500. Persisted so all

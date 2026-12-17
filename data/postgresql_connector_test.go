@@ -285,7 +285,7 @@ func TestPostgreSQLConnector_Unlock(t *testing.T) {
 	uri := sharedPostgresURI(t)
 	ctx, c := newReadyPgConnector(t, pgConnectorConfig(uri, newPgTable("pg_unlock")))
 
-	lock, err := c.Lock(ctx, "k", time.Second)
+	lock, err := c.Lock(ctx, "k", time.Second, 0)
 	require.NoError(t, err)
 	require.NoError(t, lock.Unlock(ctx))
 	// A second unlock has no transaction to commit.
@@ -545,7 +545,7 @@ func TestPostgreSQLConnector_InitFailures(t *testing.T) {
 		assert.ErrorIs(t, c.Set(ctx, "pk", "rk", nil, nil), ErrConnectorNotReady)
 		_, err = c.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 		assert.ErrorIs(t, err, ErrConnectorNotReady)
-		_, err = c.Lock(ctx, "k", time.Second)
+		_, err = c.Lock(ctx, "k", time.Second, 0)
 		assert.ErrorIs(t, err, ErrConnectorNotReady)
 		assert.ErrorIs(t, c.Delete(ctx, "pk", "rk"), ErrConnectorNotReady)
 		_, _, err = c.List(ctx, ConnectorMainIndex, 1, "")

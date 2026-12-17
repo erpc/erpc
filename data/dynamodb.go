@@ -588,7 +588,7 @@ func (d *DynamoDBConnector) Get(ctx context.Context, index, partitionKey, rangeK
 	return value, nil
 }
 
-func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	ctx, span := common.StartSpan(ctx, "DynamoDBConnector.Lock",
 		trace.WithAttributes(
 			attribute.String("lock_key", key),
@@ -606,7 +606,8 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 	lockKey := fmt.Sprintf("%s:lock", key)
 
 	// The 'ttl' parameter defines how long the lock will be held if acquired.
-	// The overall acquisition timeout is governed by the parent 'ctx'.
+	// Retries stop once 'wait' has passed; 'ctx' bounds each attempt and the call.
+	giveUp := time.Now().Add(wait)
 
 	for {
 		// Check if the parent context is already done (e.g., request cancelled or timed out)
@@ -658,7 +659,9 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 			}, nil
 		}
 
-		// If an error occurred, check if it's a known AWS error we should retry on
+		// A held lock, or a store asking to slow down (throttling, a transient
+		// server error), is retried until wait: the SDK retries nothing at the
+		// default maxRetries 0. Any other error ends the call at once.
 		retryableError := false
 		if aerr, ok := err.(awserr.Error); ok {
 			switch aerr.Code() {
@@ -667,19 +670,20 @@ func (d *DynamoDBConnector) Lock(ctx context.Context, key string, ttl time.Durat
 					Msg("lock currently held or contention, will retry")
 				retryableError = true
 			case dynamodb.ErrCodeProvisionedThroughputExceededException,
-				dynamodb.ErrCodeInternalServerError,    // Often retryable for DynamoDB
-				dynamodb.ErrCodeLimitExceededException: // Covers various limits, potentially including some throttling
+				dynamodb.ErrCodeInternalServerError,
+				dynamodb.ErrCodeLimitExceededException:
 				d.logger.Warn().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
 					Dur("retryInterval", d.lockRetryInterval).
 					Msg("DynamoDB capacity/limit/server error during lock acquisition, will retry")
 				retryableError = true
-			default:
-				// Non-retryable AWS error for lock acquisition logic
-				d.logger.Error().Err(aerr).Str("lockKey", lockKey).Str("errorCode", aerr.Code()).
-					Msg("non-retryable AWS error during lock acquisition attempt")
 			}
 		}
 
+		if retryableError && time.Now().Add(d.lockRetryInterval).After(giveUp) {
+			wrappedErr := fmt.Errorf("failed to acquire lock for key '%s' within %v: %w", key, wait, err)
+			common.SetTraceSpanError(span, wrappedErr)
+			return nil, wrappedErr
+		}
 		if retryableError {
 			// Wait for d.lockRetryInterval before retrying, but also respect parent context cancellation.
 			select {

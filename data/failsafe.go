@@ -211,6 +211,11 @@ func (f *FailsafeConnector) Id() string {
 	return f.wrapped.Id()
 }
 
+// Unwrap returns the underlying connector wrapped by this FailsafeConnector.
+func (f *FailsafeConnector) Unwrap() Connector {
+	return f.wrapped
+}
+
 // CacheLatestBlock forwards to the wrapped connector when it is head-aware, so the realtime cache
 // age guard and the network's cache head keep working through the failsafe wrapper.
 func (f *FailsafeConnector) CacheLatestBlock(networkId string) (int64, int64, bool) {
@@ -337,8 +342,8 @@ func (f *FailsafeConnector) List(ctx context.Context, index string, limit int, p
 	return f.wrapped.List(ctx, index, limit, paginationToken)
 }
 
-func (f *FailsafeConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
-	return f.wrapped.Lock(ctx, key, ttl)
+func (f *FailsafeConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
+	return f.wrapped.Lock(ctx, key, ttl, wait)
 }
 
 func (f *FailsafeConnector) WatchCounterInt64(ctx context.Context, key string) (<-chan CounterInt64State, func(), error) {

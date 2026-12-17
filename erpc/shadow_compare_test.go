@@ -152,30 +152,38 @@ func (h *shadowCmpHits) last() string {
 }
 
 // shadowCmpMock answers every `method` call to `host` with `reply` (a JSON-RPC
-// envelope) and records the request bodies. The mock is built whole before it
-// is registered: gock.New registers first, and its Persist then writes a field
-// the running state pollers' requests read.
+// envelope) and records the request bodies.
 func shadowCmpMock(host, method, reply string) *shadowCmpHits {
 	h := &shadowCmpHits{}
+	gockWhole("http://"+host, func(req *gock.Request) {
+		req.Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != host {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, `"`+method+`"`) {
+					return false
+				}
+				h.mu.Lock()
+				h.bodies = append(h.bodies, body)
+				h.mu.Unlock()
+				return true
+			}).
+			Reply(200).JSON([]byte(reply))
+	})
+	return h
+}
+
+// gockWhole registers the mock that build sets up on a request to uri once
+// build returns: gock.New registers first, and its Persist and Filter then
+// write fields that a running network's requests read.
+func gockWhole(uri string, build func(*gock.Request)) {
+	gock.Intercept()
 	req, res := gock.NewRequest(), gock.NewResponse()
 	mock := gock.NewMock(req, res)
-	req.URL("http://" + host).Post("").Persist().
-		Filter(func(r *http.Request) bool {
-			if r.URL.Host != host {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			if !strings.Contains(body, `"`+method+`"`) {
-				return false
-			}
-			h.mu.Lock()
-			h.bodies = append(h.bodies, body)
-			h.mu.Unlock()
-			return true
-		})
-	res.Status(200).JSON([]byte(reply))
+	build(req.URL(uri))
 	gock.Register(mock)
-	return h
 }
 
 // shadowCmpCount sums the counter series of c whose labels include every pair in match.
@@ -348,19 +356,47 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 			method:        "shadowcmp_emptyshadow",
 			params:        `[]`,
 			primary:       `{"jsonrpc":"2.0","id":1,"result":"0x10"}`,
-			shadow:        `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			shadow:        `{"jsonrpc":"2.0","id":1,"result":null}`,
 			wantIgn:       shadowCmpOutcome{mismatch: 1},
 			wantPlain:     shadowCmpOutcome{mismatch: 1},
 			mismatchLabel: map[string]string{"emptyish": "true", "larger": "false"},
 		},
 		{
-			name:      "BothEmptyishWithDifferentBytesAreIdentical",
+			name:          "ScalarZeroShadowAgainstNonZeroPrimaryNotEmptyish",
+			method:        "shadowcmp_zeroshadow",
+			params:        `[]`,
+			primary:       `{"jsonrpc":"2.0","id":1,"result":"0x10"}`,
+			shadow:        `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			wantIgn:       shadowCmpOutcome{mismatch: 1},
+			wantPlain:     shadowCmpOutcome{mismatch: 1},
+			mismatchLabel: map[string]string{"emptyish": "false", "larger": "false"},
+		},
+		{
+			name:      "DifferentEmptyShapesNowMismatch",
 			method:    "shadowcmp_bothempty",
 			params:    `[]`,
 			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
 			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x"}`,
+			wantIgn:   shadowCmpOutcome{mismatch: 1},
+			wantPlain: shadowCmpOutcome{mismatch: 1},
+		},
+		{
+			name:      "CanonicalZeroHexVariantsAreIdentical",
+			method:    "eth_getBalance",
+			params:    `["0x0000000000000000000000000000000000000001","0x1"]`,
+			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x0"}`,
+			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x0000"}`,
 			wantIgn:   shadowCmpOutcome{identical: 1},
 			wantPlain: shadowCmpOutcome{identical: 1},
+		},
+		{
+			name:      "DistinctZeroWidthDataMismatches",
+			method:    "eth_getCode",
+			params:    `["0x0000000000000000000000000000000000000001","0x1"]`,
+			primary:   `{"jsonrpc":"2.0","id":1,"result":"0x00"}`,
+			shadow:    `{"jsonrpc":"2.0","id":1,"result":"0x0000"}`,
+			wantIgn:   shadowCmpOutcome{mismatch: 1},
+			wantPlain: shadowCmpOutcome{mismatch: 1},
 		},
 		{
 			name:      "IgnoredFieldDifferenceOnlyMatchesWhenConfigured",
@@ -388,7 +424,7 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 			shadow:        `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x"}}`,
 			wantIgn:       shadowCmpOutcome{mismatch: 1},
 			wantPlain:     shadowCmpOutcome{mismatch: 1},
-			mismatchLabel: map[string]string{"finality": "n/a", "emptyish": "false", "larger": "false"},
+			mismatchLabel: map[string]string{"finality": "realtime", "emptyish": "false", "larger": "false"},
 		},
 	}
 
@@ -430,11 +466,19 @@ func TestShadowCompare_ForwardPath(t *testing.T) {
 // TestShadowCompare_SkipConditions mirrors a concrete-height eth_getBalance
 // through shadowTargets and executeShadowRequests, the path Forward takes.
 // Only the control shadow may be sent the request; the ignored-method,
-// zero-sample-rate and invalid-pattern shadows are no targets, and the
-// out-of-range one is skipped before any goroutine is spawned.
+// zero-sample-rate, invalid-pattern and broadcast-only shadows are no
+// targets, and the out-of-range one is skipped before any goroutine is
+// spawned. A transaction broadcast then reaches only the shadow that asks for
+// broadcasts (shadow.txBroadcasts), never the control shadow.
 func TestShadowCompare_SkipConditions(t *testing.T) {
 	zero := 0.0
-	f := newShadowCmpFixture(t, "shadowcmp_skip", nil,
+	skipPoller := true
+	// The broadcast-only shadow is polled for nothing, but bootstrap still asks
+	// its chain id; no state-poller mock covers rpc6.
+	answerChainId := func(*common.UpstreamConfig, *common.NetworkConfig) {
+		shadowCmpMock("rpc6.localhost", "eth_chainId", `{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)
+	}
+	f := newShadowCmpFixture(t, "shadowcmp_skip", answerChainId,
 		&common.UpstreamConfig{
 			Id:            "shadowcmp-skip-ignored",
 			Endpoint:      "http://rpc2.localhost",
@@ -459,6 +503,14 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 			Id:       "shadowcmp-skip-control",
 			Endpoint: "http://rpc7.localhost",
 		},
+		&common.UpstreamConfig{
+			Id:            "shadowcmp-skip-txbroadcast",
+			Endpoint:      "http://rpc6.localhost",
+			Evm:           &common.EvmUpstreamConfig{SkipStatePoller: &skipPoller},
+			IgnoreMethods: []string{"*"},
+			AllowMethods:  []string{"eth_sendRawTransaction"},
+			Shadow:        &common.ShadowUpstreamConfig{TxBroadcasts: true},
+		},
 	)
 	control := f.shadowUpstream(t, "shadowcmp-skip-control")
 	shadowCmpWaitHead(t, control, 0x33338888)
@@ -471,6 +523,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 		"shadowcmp-skip-sampled":    shadowCmpMock("rpc3.localhost", method, reply),
 		"shadowcmp-skip-recent":     shadowCmpMock("rpc4.localhost", method, reply),
 		"shadowcmp-skip-badpattern": shadowCmpMock("rpc5.localhost", method, reply),
+		"shadowcmp-skip-txbroadcast": shadowCmpMock("rpc6.localhost", method, reply),
 	}
 	controlHits := shadowCmpMock("rpc7.localhost", method, reply)
 
@@ -483,7 +536,7 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 	resp := shadowCmpResponse(f.network,
 		`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1"]}`,
 		`"0x64"`, "")
-	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(method, f.network.ShadowUpstreams()), resp)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, resp.Request(), method, f.network.ShadowUpstreams()), resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 
 	shadowCmpAwait(t, "shadowcmp-skip-control", method, beforeControl, shadowCmpOutcome{identical: 1})
 	assert.Equal(t, 1, controlHits.count(), "control shadow is sent the request once")
@@ -491,6 +544,167 @@ func TestShadowCompare_SkipConditions(t *testing.T) {
 		assert.Equal(t, 0, hits.count(), "%s must not be sent the request", id)
 		assert.Equal(t, before[id], shadowCmpOutcomes(id, method), "%s records no outcome", id)
 	}
+
+	const send = "eth_sendRawTransaction"
+	const txHash = `"0x13c62105bdc5c15eb6825beb8d50b93fc0e89d0a1aaf73fd368cc20e064e8d42"`
+	sendReply := `{"jsonrpc":"2.0","id":1,"result":` + txHash + `}`
+	broadcastHits := shadowCmpMock("rpc6.localhost", send, sendReply)
+	controlSendHits := shadowCmpMock("rpc7.localhost", send, sendReply)
+	beforeBroadcast := shadowCmpOutcomes("shadowcmp-skip-txbroadcast", send)
+	beforeControlSend := shadowCmpOutcomes("shadowcmp-skip-control", send)
+
+	// An explicit UseUpstream selector excluding the broadcast shadow must make zero shadow sends.
+	pinnedResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	pinnedResp.Request().SetDirectives(&common.RequestDirectives{UseUpstream: "primary-only"})
+	assert.Empty(t, f.prj.shadowTargets(f.network, pinnedResp.Request(), send, f.network.ShadowUpstreams()), "pinned send excluding broadcast shadow picks no shadow targets")
+	assert.Equal(t, 0, broadcastHits.count(), "pinned send must not dispatch to excluded broadcast shadow")
+
+	// Failed primary sends (JSON-RPC error or primary transport error) must not be forwarded to broadcast shadows.
+	errSendResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		"", `{"code":-32000,"message":"insufficient funds"}`)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, errSendResp.Request(), send, f.network.ShadowUpstreams()), errSendResp.Request(), errSendResp, nil, common.DataFinalityStateUnknown)
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, errSendResp.Request(), send, f.network.ShadowUpstreams()), errSendResp.Request(), nil, errors.New("primary unavailable"), common.DataFinalityStateUnknown)
+	assert.Equal(t, 0, broadcastHits.count(), "failed primary sends must not dispatch to broadcast shadows")
+
+	// Unpinned send reaches the broadcast shadow once and skips non-broadcast shadows.
+	sendResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	f.prj.executeShadowRequests(f.ctx, f.network, f.prj.shadowTargets(f.network, sendResp.Request(), send, f.network.ShadowUpstreams()), sendResp.Request(), sendResp, nil, common.DataFinalityStateUnknown)
+
+	shadowCmpAwait(t, "shadowcmp-skip-txbroadcast", send, beforeBroadcast, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 1, broadcastHits.count(), "the broadcast shadow is sent the transaction once")
+	assert.Equal(t, 0, controlSendHits.count(), "a shadow without txBroadcasts is never sent a transaction")
+	assert.Equal(t, beforeControlSend, shadowCmpOutcomes("shadowcmp-skip-control", send), "the control shadow records no broadcast outcome")
+
+	// An explicit UseUpstream selector matching the broadcast shadow still dispatches.
+	matchingResp := shadowCmpResponse(f.network,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"]}`,
+		txHash, "")
+	matchingResp.Request().SetDirectives(&common.RequestDirectives{UseUpstream: "shadowcmp-skip-txbroadcast"})
+	assert.Len(t, f.prj.shadowTargets(f.network, matchingResp.Request(), send, f.network.ShadowUpstreams()), 1, "pinned send matching broadcast shadow keeps that target")
+}
+
+// TestShadowCompare_TxBroadcastForwardPath drives PreparedProject.Forward end-to-end
+// for eth_sendRawTransaction with a txBroadcasts shadow sharing a tag with the primary:
+// a primary-only UseUpstream pin excludes the shadow, primary JSON-RPC and HTTP errors
+// after dispatch send zero shadow copies, and both a shared-tag pin and an unpinned
+// accepted send dispatch once to the shadow.
+func TestShadowCompare_TxBroadcastForwardPath(t *testing.T) {
+	skipPoller := true
+	const sharedTag = "tx-send-pool"
+	const shadowId = "shadowcmp-txfwd-builder"
+	tweak := func(primary *common.UpstreamConfig, network *common.NetworkConfig) {
+		primary.Tags = []string{sharedTag}
+		shadowCmpMock("rpc6.localhost", "eth_chainId", `{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)
+	}
+	f := newShadowCmpFixture(t, "shadowcmp_txfwd", tweak,
+		&common.UpstreamConfig{
+			Id:            shadowId,
+			Endpoint:      "http://rpc6.localhost",
+			Tags:          []string{sharedTag},
+			Evm:           &common.EvmUpstreamConfig{SkipStatePoller: &skipPoller},
+			IgnoreMethods: []string{"*"},
+			AllowMethods:  []string{"eth_sendRawTransaction"},
+			Shadow:        &common.ShadowUpstreamConfig{TxBroadcasts: true},
+		},
+	)
+
+	const send = "eth_sendRawTransaction"
+	const rawTx = "0x02f86b01808477359400850ba43b740082520894a945795deeb15285ede344e5a879befbb66422868080c080a025b76172bf96df79d1b1ee384429fa2c5427d7721b98204c37b15268d7beac63a07bdf55da1629431667b7afced8a52450af2104c5b06a920fac583e2006538269"
+	const txHash = `"0x13c62105bdc5c15eb6825beb8d50b93fc0e89d0a1aaf73fd368cc20e064e8d42"`
+	okReply := `{"jsonrpc":"2.0","id":1,"result":` + txHash + `}`
+	rpcErrReply := `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds"}}`
+
+	broadcastHits := shadowCmpMock("rpc6.localhost", send, okReply)
+
+	newSendReq := func(tx string, useUpstream string) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"%s","params":["%s"]}`, send, tx)))
+		if useUpstream != "" {
+			req.SetDirectives(&common.RequestDirectives{UseUpstream: useUpstream})
+		}
+		return req
+	}
+
+	// Route primary responses by unique rawTx marker so each case runs against a fresh mock reply.
+	mockPrimaryTx := func(marker string, status int, reply string) *shadowCmpHits {
+		h := &shadowCmpHits{}
+		gockWhole("http://rpc1.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "rpc1.localhost" {
+						return false
+					}
+					body := util.SafeReadBody(r)
+					if !strings.Contains(body, `"`+send+`"`) || !strings.Contains(body, marker) {
+						return false
+					}
+					h.mu.Lock()
+					h.bodies = append(h.bodies, body)
+					h.mu.Unlock()
+					return true
+				}).
+				Reply(status).JSON([]byte(reply))
+		})
+		return h
+	}
+
+	txPinnedExcluded := rawTx[:len(rawTx)-2] + "01"
+	txPrimaryRpcErr := rawTx[:len(rawTx)-2] + "02"
+	txPrimaryHttpErr := rawTx[:len(rawTx)-2] + "03"
+	txPinnedShared := rawTx[:len(rawTx)-2] + "04"
+	txUnpinned := rawTx[:len(rawTx)-2] + "05"
+
+	mockPrimaryTx(txPinnedExcluded, 200, okReply)
+	mockPrimaryTx(txPrimaryRpcErr, 200, rpcErrReply)
+	mockPrimaryTx(txPrimaryHttpErr, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal server error"}}`)
+	mockPrimaryTx(txPinnedShared, 200, okReply)
+	mockPrimaryTx(txUnpinned, 200, okReply)
+
+	// 1. Primary-only UseUpstream selector excludes the shadow even when primary succeeds.
+	resp, err := f.prj.Forward(f.ctx, util.EvmNetworkId(123), newSendReq(txPinnedExcluded, "rpc1"))
+	require.NoError(t, err)
+	jrr, err := resp.JsonRpcResponse(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, txHash, jrr.GetResultString())
+
+	// 2. Primary JSON-RPC error after dispatch must not trigger the broadcast shadow.
+	_, err = f.prj.Forward(f.ctx, util.EvmNetworkId(123), newSendReq(txPrimaryRpcErr, ""))
+	require.Error(t, err)
+
+	// 3. Primary HTTP 500 server error after dispatch must not trigger the broadcast shadow.
+	_, err = f.prj.Forward(f.ctx, util.EvmNetworkId(123), newSendReq(txPrimaryHttpErr, ""))
+	require.Error(t, err)
+
+	require.Never(t, func() bool {
+		return broadcastHits.count() > 0
+	}, 150*time.Millisecond, 10*time.Millisecond, "excluded pin and failed primary sends must not reach broadcast shadow")
+
+	// 4. Shared-tag UseUpstream selector matching both primary and shadow dispatches once to the shadow.
+	beforeShared := shadowCmpOutcomes(shadowId, send)
+	resp, err = f.prj.Forward(f.ctx, util.EvmNetworkId(123), newSendReq(txPinnedShared, sharedTag))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, txHash, jrr.GetResultString())
+	shadowCmpAwait(t, shadowId, send, beforeShared, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 1, broadcastHits.count(), "shared-tag pin dispatches once to broadcast shadow")
+	assert.Contains(t, broadcastHits.last(), txPinnedShared)
+
+	// 5. Unpinned accepted send dispatches once more to the broadcast shadow.
+	beforeUnpinned := shadowCmpOutcomes(shadowId, send)
+	resp, err = f.prj.Forward(f.ctx, util.EvmNetworkId(123), newSendReq(txUnpinned, ""))
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, txHash, jrr.GetResultString())
+	shadowCmpAwait(t, shadowId, send, beforeUnpinned, shadowCmpOutcome{identical: 1})
+	assert.Equal(t, 2, broadcastHits.count(), "unpinned accepted send dispatches once to broadcast shadow")
+	assert.Contains(t, broadcastHits.last(), txUnpinned)
 }
 
 // shadowCmpWriter is a result writer whose Size fails or panics.
@@ -500,7 +714,7 @@ type shadowCmpWriter struct {
 }
 
 func (w *shadowCmpWriter) WriteTo(io.Writer, bool) (int64, error) { return 0, nil }
-func (w *shadowCmpWriter) IsResultEmptyish() bool                   { return false }
+func (w *shadowCmpWriter) IsEmptyArray() bool                     { return false }
 func (w *shadowCmpWriter) Size(...context.Context) (int, error) {
 	if w.panicMsg != "" {
 		panic(w.panicMsg)
@@ -553,7 +767,11 @@ func TestShadowCompare_EarlyReturns(t *testing.T) {
 			beforePanic := shadowCmpCount(telemetry.MetricUnexpectedPanicTotal, panicSel)
 
 			require.NotPanics(t, func() {
-				f.prj.executeShadowRequests(f.ctx, f.network, tc.shadows, tc.resp)
+				var req *common.NormalizedRequest
+				if tc.resp != nil {
+					req = tc.resp.Request()
+				}
+				f.prj.executeShadowRequests(f.ctx, f.network, tc.shadows, req, tc.resp, nil, common.DataFinalityStateUnknown)
 			})
 
 			assert.Equal(t, 0, hits.count(), "no shadow request is sent")
@@ -588,7 +806,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		resp := shadowCmpResponse(f.network,
 			`{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"}]}`,
 			"", `{"code":3,"message":"execution reverted"}`)
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{identical: 1})
 	})
 
@@ -601,7 +819,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 			before := shadowCmpOutcomes(upsId, method)
 			resp := shadowCmpResponse(f.network,
 				fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"%s","params":[]}`, method), "", "")
-			f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+			f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 			shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{mismatch: 1})
 		})
 	}
@@ -615,7 +833,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(`"0x7"`), nil))
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, method, before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, hits.last(), `"0xabc"`, "shadow receives the marshalled params")
 	})
@@ -636,7 +854,8 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 
 	t.Run("PinBlockTagUsesPrimaryBlockNumber", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, pinResp(0x1234))
+		pr := pinResp(0x1234)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, pr.Request(), pr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x1234"`, "latest is pinned to the primary's block number")
 		assert.NotContains(t, pinHits.last(), `"latest"`)
@@ -662,14 +881,16 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 
 	t.Run("PinBlockTagFallsBackToRequestLatest", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, headResp(&common.RequestDirectives{RetryEmpty: true}))
+		hr := headResp(&common.RequestDirectives{RetryEmpty: true})
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, hr.Request(), hr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x2000"`, "latest is pinned to the request's Latest, the number the primary was sent")
 	})
 
 	t.Run("PinBlockTagUsesServingUpstreamHeadWhenTagReachedIt", func(t *testing.T) {
 		before := shadowCmpOutcomes(upsId, "eth_getBalance")
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, headResp(&common.RequestDirectives{RetryEmpty: true, SkipInterpolation: true}))
+		hr := headResp(&common.RequestDirectives{RetryEmpty: true, SkipInterpolation: true})
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, hr.Request(), hr, nil, common.DataFinalityStateUnknown)
 		shadowCmpAwait(t, upsId, "eth_getBalance", before, shadowCmpOutcome{identical: 1})
 		assert.Contains(t, pinHits.last(), `"0x11118888"`, "skip-interpolation sent the tag as is: latest is pinned to the serving upstream's head")
 	})
@@ -682,7 +903,7 @@ func TestShadowCompare_DirectVerdicts(t *testing.T) {
 		req.SetNetwork(f.network)
 		resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(
 			common.MustNewJsonRpcResponseFromBytes([]byte("1"), []byte(`"0x1"`), nil))
-		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp)
+		f.prj.executeShadowRequests(f.ctx, f.network, shadows, resp.Request(), resp, nil, common.DataFinalityStateUnknown)
 		// The clone fails inside the mirror goroutine; give it time to run.
 		require.Never(t, func() bool { return hits.count() > 0 }, 300*time.Millisecond, 20*time.Millisecond)
 		assert.Equal(t, before, shadowCmpOutcomes(upsId, ""), "no outcome is recorded")

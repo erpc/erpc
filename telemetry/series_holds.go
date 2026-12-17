@@ -13,11 +13,10 @@ type seriesHolds struct {
 	n  map[string]int
 }
 
-// newSeriesHolds returns the holds for a Vec projected onto activeIdx, or nil
-// when nothing is projected away: then every tuple is its own series and needs
-// no count.
-func newSeriesHolds(activeIdx []int, schema []string) *seriesHolds {
-	if len(activeIdx) == len(schema) {
+// newSeriesHolds returns the holds for a Vec under proj, or nil when proj is
+// the identity: then every tuple is its own series and needs no count.
+func newSeriesHolds(proj *projection) *seriesHolds {
+	if proj.identity {
 		return nil
 	}
 	return &seriesHolds{n: make(map[string]int)}

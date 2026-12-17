@@ -230,6 +230,10 @@ type TrackedMetrics struct {
 	// snapshots these gens so a delayed same-pod clear cannot remove a class
 	// cordoned after the recovery was issued.
 	cordonGen [3]atomic.Uint64
+	// cordonSeq is a per-class monotonic transition sequence bumped under
+	// cordonMu on BOTH Cordon and Uncordon so peer-mesh receivers can order
+	// concurrent active snapshots against retractions from the same sender.
+	cordonSeq [3]atomic.Uint64
 	// cordonSetAtMs is unix-millis when each class bit was last set. Fleet
 	// recovery epochs compare against this so a delayed peer OnValue cannot
 	// clear a class cordoned after the admin recovery was published.
@@ -467,6 +471,41 @@ type Tracker struct {
 
 	// now is the clock of the head bench state machine.
 	now func() time.Time
+
+	// lastSuccessMs stores per-upstreamId *atomic.Int64 unix-millis of the most
+	// recent local successful request so peer mesh health hints can never
+	// override fresh local proof of health.
+	lastSuccessMs sync.Map
+
+	// cordonHooks receive edge-triggered notifications on availability and
+	// punishment cordon transitions (invoked outside tm.cordonMu).
+	cordonHooksMu sync.RWMutex
+	cordonHooks   []CordonHook
+
+	// localSuccessHooks receive lock-free notifications when a local request
+	// succeeds on an upstream (stored via copy-on-write atomic pointer so the
+	// hot path avoids locking).
+	localSuccessMu    sync.Mutex
+	localSuccessHooks atomic.Pointer[[]LocalSuccessHook]
+}
+
+// CordonHook observes local cordon/uncordon state transitions.
+// seq is the per-(upstream, method, class) monotonic transition counter bumped
+// under tm.cordonMu on every Cordon and Uncordon.
+type CordonHook func(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64, seq uint64)
+
+// LocalSuccessHook observes local request successes recorded on an upstream.
+type LocalSuccessHook func(upstreamId string, nowMs int64)
+
+// ActiveCordonSnapshot captures one active local cordon for periodic mesh broadcast.
+type ActiveCordonSnapshot struct {
+	UpstreamId  string
+	UpstreamKey string
+	Method      string
+	Class       common.CordonClass
+	Reason      string
+	SetAtMs     int64
+	Seq         uint64
 }
 
 // urdoKey uniquely identifies a MetricUpstreamRequestDuration time series.
@@ -1157,7 +1196,6 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 	// lookup sees the same cordon flags.
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
 	// Set only this class's bit. Or returns the mask BEFORE the set, so
 	// prev==0 is the empty→non-empty transition. A repeated cordon of the
 	// same class (or another class while already cordoned) is idempotent for
@@ -1172,16 +1210,20 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 		// is not cleared by UncordonClassesAtMostGens as if it predated it.
 		idx, _ = cordonClassIndex(common.CordonClassOperator)
 	}
+	nowMs := time.Now().UnixMilli()
 	tm.cordonGen[idx].Add(1)
-	tm.cordonSetAtMs[idx].Store(time.Now().UnixMilli())
+	seq := tm.cordonSeq[idx].Add(1)
+	tm.cordonSetAtMs[idx].Store(nowMs)
 	if prev == 0 {
-		tm.CordonedAtMs.Store(time.Now().UnixMilli())
+		tm.CordonedAtMs.Store(nowMs)
 		telemetry.MetricUpstreamCordonEventTotal.WithLabelValues(
 			t.projectId, upstream.NetworkId(), upstream.Id(), "cordon",
 		).Inc()
 	}
 
 	t.getCordonedGauge(upstream, method, reason).Set(1)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs, seq)
 }
 
 // CordonGens returns the current per-class cordon generations for the
@@ -1205,9 +1247,13 @@ func (t *Tracker) CordonGens(upstream common.Upstream, method string) [3]uint64 
 // lifted — not for a newer punishment that survived the snapshot.
 func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, reason string, maxGens [3]uint64) []common.CordonClass {
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
-	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
+	type clearedEvent struct {
+		class common.CordonClass
+		seq   uint64
+	}
+	var events []clearedEvent
 	var cleared []common.CordonClass
+	tm.cordonMu.Lock()
 	for _, class := range []common.CordonClass{
 		common.CordonClassOperator,
 		common.CordonClassPunishment,
@@ -1223,8 +1269,16 @@ func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, re
 		if tm.CordonMask.Load()&cordonBit(class) == 0 {
 			continue
 		}
-		t.uncordonLocked(upstream, method, reason, class, tm)
+		seq := t.uncordonLocked(upstream, method, reason, class, tm)
 		cleared = append(cleared, class)
+		events = append(events, clearedEvent{class: class, seq: seq})
+	}
+	tm.cordonMu.Unlock()
+	if len(events) > 0 {
+		nowMs := time.Now().UnixMilli()
+		for _, ev := range events {
+			t.fireCordonHooks(upstream, method, ev.class, false, reason, nowMs, ev.seq)
+		}
 	}
 	return cleared
 }
@@ -1250,12 +1304,14 @@ func (t *Tracker) UncordonClass(upstream common.Upstream, method string, reason 
 		return
 	}
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
-	t.uncordonLocked(upstream, method, reason, class, tm)
+	seq := t.uncordonLocked(upstream, method, reason, class, tm)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli(), seq)
 }
 
 // uncordonLocked clears one class bit. Caller must hold tm.cordonMu.
-func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) {
+// Returns the bumped per-class transition sequence.
+func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) uint64 {
 	// Clear only this class's bit and leave the others (feature §4.5). And
 	// returns the mask BEFORE the clear; the entry returns to "not cordoned"
 	// only when this clear empties the mask (prev held the bit and nothing
@@ -1267,7 +1323,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// fail OPEN. Unknown/future-class uncordons are therefore a no-op.
 	bit, known := cordonClassBits[class]
 	if !known {
-		return
+		return 0
 	}
 	prev := tm.CordonMask.And(^bit)
 	nowEmpty := prev != 0 && prev&^bit == 0
@@ -1275,12 +1331,14 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// on a partial uncordon where other class bits remain. Using the stored
 	// cordon reason (not the uncordon reason arg) keeps the label set correct.
 	clearedReason := ""
+	var seq uint64
 	if idx, ok := cordonClassIndex(class); ok {
 		if r, ok := tm.cordonReasons[idx].Load().(string); ok {
 			clearedReason = r
 		}
 		tm.cordonReasons[idx].Store("")
 		tm.cordonSetAtMs[idx].Store(0)
+		seq = tm.cordonSeq[idx].Add(1)
 	}
 	if clearedReason != "" {
 		t.getCordonedGauge(upstream, method, clearedReason).Set(0)
@@ -1305,6 +1363,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 		// cleared.
 		tm.LastCordonedReason.Store(tm.reasonForMask(prev &^ bit))
 	}
+	return seq
 }
 
 // cordonMaskFor returns the union of the wildcard ("*") and exact-method
@@ -1406,6 +1465,9 @@ func (t *Tracker) RecordUpstreamDuration(up common.Upstream, method string, d ti
 		// throttling) stay out so an upstream that's failing fast
 		// doesn't get crowned "fastest in the pool".
 		nowMs := time.Now().UnixMilli()
+		if up != nil {
+			t.recordLocalSuccessMs(up.Id(), nowMs)
+		}
 		for _, k := range t.getUpsKeys(up, method, finality) {
 			tm := t.getUpsMetrics(k)
 			tm.ResponseQuantiles.Add(sec)
@@ -1908,6 +1970,50 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 		}
 	}
 	return max(period, debounce)
+}
+
+// HeadReportGrace is the bounded jitter margin (20% of period, capped at 2s)
+// shared between headReport lag credit and poll-demand wake stagger so normal
+// HTTP RTT, wake stagger, and Head Mesh failover (default fallbackAfter=2s)
+// do not trigger false lag exclusions on fast chains.
+func HeadReportGrace(period time.Duration) time.Duration {
+	if period <= 0 {
+		return 0
+	}
+	return min(2*time.Second, period/5)
+}
+
+// headReportCreditPeriod is how long headReport.presumed keeps crediting
+// network progress between latest reports: one pollPeriod plus HeadReportGrace,
+// so a stopped poller still accrues lag quickly rather than waiting for headBench.
+func headReportCreditPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	return period + HeadReportGrace(period)
+}
+
+// finalizedPollPeriod is how often an upstream's finalized block is fetched:
+// at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
+// poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
+// statePollerInterval, plus HeadReportGrace(pollPeriod) for RTT, wake stagger,
+// and Head Mesh follower offset. Because a periodic pass runs independently of
+// when the last finalized attempt completed (or of an off-phase demand
+// refresh), the first pass after an attempt may arrive before the effective
+// periodic debounce elapses and skip; effective + interval + grace bounds the
+// wait until the next eligible pass.
+func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	base := pollPeriod(ups, blockTime)
+	period := base
+	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
+		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
+			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
+				period = max(period, effective+interval)
+			} else {
+				period = max(period, effective)
+			}
+		}
+	}
+	return period + HeadReportGrace(base)
 }
 
 // headReport is an upstream's last head report on one axis: when it came and
@@ -2486,6 +2592,19 @@ func (t *Tracker) SetLatestBlockNumber(upstream common.Upstream, blockNumber int
 	t.setLatestBlockNumber(upstream, blockNumber, blockTimestamp, false)
 }
 
+// ResumeHeads ends networkId's behind streaks when its heads resume after a
+// quiet spell, in which nothing polled them (spec §6.8 poll demand): a
+// streak that began before the spell is no evidence its upstream stalled,
+// and would bench it the moment a peer's first report lands.
+func (t *Tracker) ResumeHeads(networkId string) {
+	ntwMeta := t.getMetadata(metadataKey{nil, networkId})
+	ntwMeta.headMu.Lock()
+	defer ntwMeta.headMu.Unlock()
+	for _, u := range ntwMeta.reporters {
+		u.meta.headBehindSince = time.Time{}
+	}
+}
+
 // RewindLatestBlockNumber lowers upstream's head to blockNumber, a
 // hash-proven rollback write (spec §14), whatever the drop: the
 // tolerance SetLatestBlockNumber keeps for lagging reports does not apply,
@@ -2646,7 +2765,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	lagHead := func(ups common.Upstream, meta *NetworkMetadata) int64 {
 		h := meta.evmLatestBlockNumber.Load()
 		if !meta.headBenched.Load() {
-			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
+			return meta.headReport.presumed(h, ntwBn, now, headReportCreditPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
 			return min(h, meta.headBenchRef)
@@ -2991,7 +3110,7 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 			if meta.headBenched.Load() {
 				return f
 			}
-			return meta.finalizedReport.presumed(f, ntwVal, now, pollPeriod(ups, blockTime))
+			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, blockTime))
 		},
 		func(tm *TrackedMetrics, lag int64) { tm.FinalizationLag.Store(lag) },
 		t.getFinalizationLagGauge,

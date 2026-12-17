@@ -272,20 +272,21 @@ func TestRace_TwoParticipants_BothCompleteBeforeCancel_ThresholdTwo(t *testing.T
 
 // ===== SCENARIO C: N=2, threshold=1 — short-circuit + late arrival ========
 
-// TestRace_TwoParticipants_ShortCircuit_LateArrivalReleased verifies that
-// when N=2, threshold=1, the first response triggers short-circuit and the
-// second (late) response is properly handled. A naive implementation might:
+// TestRace_ShortCircuit_LateArrivalReleased verifies that when N=3,
+// threshold=2, two agreeing responses trigger an unassailable short-circuit
+// (lead 2 > 1 remaining) and the third (late) response is properly handled.
+// A naive implementation might:
 //  1. Never Release() the late response → memory leak, or
 //  2. Try to add it to the frozen analysis → panic/data corruption.
 //
 // We verify the caller gets a winner promptly and the late participant
 // completes without panicking.
-func TestRace_TwoParticipants_ShortCircuit_LateArrivalReleased(t *testing.T) {
+func TestRace_ShortCircuit_LateArrivalReleased(t *testing.T) {
 	logger := zerolog.New(zerolog.NewTestWriter(t))
 
 	pol := NewConsensusPolicyBuilder().
-		WithMaxParticipants(2).
-		WithAgreementThreshold(1).
+		WithMaxParticipants(3).
+		WithAgreementThreshold(2).
 		WithLogger(&logger).
 		Build()
 
@@ -299,7 +300,7 @@ func TestRace_TwoParticipants_ShortCircuit_LateArrivalReleased(t *testing.T) {
 	start := time.Now()
 	resp, err := pol.Run(ctx, req, func(_ context.Context, _ *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 		n := callCount.Add(1)
-		if n == 1 {
+		if n <= 2 {
 			return validResponse(), nil
 		}
 		<-slowRelease
@@ -310,7 +311,7 @@ func TestRace_TwoParticipants_ShortCircuit_LateArrivalReleased(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Less(t, elapsed, 500*time.Millisecond,
-		"N=2/threshold=1: short-circuit should fire after first response")
+		"N=3/threshold=2: short-circuit should fire after two agreeing responses")
 
 	close(slowRelease)
 

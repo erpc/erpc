@@ -45,6 +45,7 @@ type Config struct {
 	HealthCheck  *HealthCheckConfig `yaml:"healthCheck,omitempty" json:"healthCheck"`
 	Admin        *AdminConfig       `yaml:"admin,omitempty" json:"admin"`
 	Database     *DatabaseConfig    `yaml:"database,omitempty" json:"database"`
+	Mesh         *MeshConfig        `yaml:"mesh,omitempty" json:"mesh,omitempty"`
 	Projects     []*ProjectConfig   `yaml:"projects,omitempty" json:"projects"`
 	RateLimiters *RateLimiterConfig `yaml:"rateLimiters,omitempty" json:"rateLimiters"`
 	Metrics      *MetricsConfig     `yaml:"metrics,omitempty" json:"metrics"`
@@ -294,6 +295,59 @@ type AdminConfig struct {
 	DenyMethods  []string    `yaml:"denyMethods,omitempty" json:"denyMethods,omitempty"`
 }
 
+// IsMethodBlocked reports whether DenyMethods/AllowMethods block the given admin method.
+// DenyMethods is evaluated first; AllowMethods can re-admit a denied method.
+func (a *AdminConfig) IsMethodBlocked(method string) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	blocked := false
+	for _, pattern := range a.DenyMethods {
+		match, err := WildcardMatch(pattern, method)
+		if err != nil {
+			return false, err
+		}
+		if match {
+			blocked = true
+			break
+		}
+	}
+	if blocked {
+		for _, pattern := range a.AllowMethods {
+			match, err := WildcardMatch(pattern, method)
+			if err != nil {
+				return false, err
+			}
+			if match {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if len(a.AllowMethods) > 0 {
+		for _, pattern := range a.AllowMethods {
+			match, err := WildcardMatch(pattern, method)
+			if err != nil {
+				return false, err
+			}
+			if match {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// AllowsMethod reports whether admin is enabled with auth and permits the given method.
+func (a *AdminConfig) AllowsMethod(method string) bool {
+	if a == nil || a.Auth == nil {
+		return false
+	}
+	blocked, err := a.IsMethodBlocked(method)
+	return err == nil && !blocked
+}
+
 type AliasingConfig struct {
 	Rules []*AliasingRuleConfig `yaml:"rules" json:"rules"`
 }
@@ -316,18 +370,91 @@ type SharedStateConfig struct {
 	ClusterKey string `yaml:"clusterKey,omitempty" json:"clusterKey"`
 	// Connector contains the storage driver configuration (redis, postgresql, dynamodb, memory)
 	Connector *ConnectorConfig `yaml:"connector,omitempty" json:"connector"`
-	// FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+	// FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
 	// It is a seconds-scale network timeout and NOT a foreground latency budget.
 	FallbackTimeout Duration `yaml:"fallbackTimeout,omitempty" json:"fallbackTimeout" tstype:"Duration"`
 	// LockTtl is the expiration for the distributed lock key in the backing store.
 	// Should comfortably exceed the expected duration of remote writes.
 	LockTtl Duration `yaml:"lockTtl,omitempty" json:"lockTtl" tstype:"Duration"`
-	// LockMaxWait caps how long the foreground path will wait to acquire the lock
-	// before proceeding locally and deferring the remote write to background.
+	// LockMaxWait caps how long a background counter push waits for a lock another
+	// instance holds (retrying every lockRetryInterval) before it relies on its publish.
 	LockMaxWait Duration `yaml:"lockMaxWait,omitempty" json:"lockMaxWait" tstype:"Duration"`
 	// UpdateMaxWait caps how long the foreground path will spend computing a new value
 	// (e.g., polling latest block) before returning the current local value.
 	UpdateMaxWait Duration `yaml:"updateMaxWait,omitempty" json:"updateMaxWait" tstype:"Duration"`
+	// HeadMesh enables regional Redis head sharing and single-leader polling across
+	// replicas so N pods share 1 upstream latest-block poll per interval.
+	HeadMesh *HeadMeshConfig `yaml:"headMesh,omitempty" json:"headMesh,omitempty"`
+}
+
+type HeadMeshConfig struct {
+	// Enabled turns on shared EVM latest-header pub/sub and single-pod poller leases.
+	// Defaults to false so deployments opt in explicitly.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// KeyPrefix overrides the Redis namespace prefix for head mesh keys and pub/sub
+	// channels (defaults to sharedState.clusterKey). Setting a shared regional prefix
+	// lets co-located deployments (e.g. Edge + Internal) share polled headers for
+	// identical upstream endpoints.
+	KeyPrefix string `yaml:"keyPrefix,omitempty" json:"keyPrefix,omitempty"`
+	// LeaseTtl is the TTL of the single-pod leader lease per upstream key.
+	// Defaults to 15s (minimum 2s).
+	LeaseTtl Duration `yaml:"leaseTtl,omitempty" json:"leaseTtl,omitempty" tstype:"Duration"`
+	// FallbackAfter is the maximum staleness past an upstream's expected poll pace
+	// before a follower automatically falls back to local HTTP polling.
+	// Defaults to 2s (minimum 500ms).
+	FallbackAfter Duration `yaml:"fallbackAfter,omitempty" json:"fallbackAfter,omitempty" tstype:"Duration"`
+	// FollowerOnly disables leader election and publishing on this deployment so
+	// pods only consume peer-published headers, falling back to local polling when
+	// no fresh shared header arrives within FallbackAfter.
+	FollowerOnly *bool `yaml:"followerOnly,omitempty" json:"followerOnly,omitempty"`
+	// ObserveOnly enables shadow sampling: pods receive, validate, and count
+	// peer updates (shadow_follower_skip) without skipping local upstream polls.
+	ObserveOnly *bool `yaml:"observeOnly,omitempty" json:"observeOnly,omitempty"`
+	// Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+	EvmLatest    *bool `yaml:"evmLatest,omitempty" json:"evmLatest,omitempty"`
+	EvmFinalized *bool `yaml:"evmFinalized,omitempty" json:"evmFinalized,omitempty"`
+	SvmSlots     *bool `yaml:"svmSlots,omitempty" json:"svmSlots,omitempty"`
+	// Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+	EvmFinalizedObserveOnly *bool `yaml:"evmFinalizedObserveOnly,omitempty" json:"evmFinalizedObserveOnly,omitempty"`
+	SvmSlotsObserveOnly     *bool `yaml:"svmSlotsObserveOnly,omitempty" json:"svmSlotsObserveOnly,omitempty"`
+}
+
+func (h *HeadMeshConfig) IsEnabled() bool {
+	return h != nil && h.Enabled != nil && *h.Enabled
+}
+
+func (h *HeadMeshConfig) IsFollowerOnly() bool {
+	return h != nil && h.FollowerOnly != nil && *h.FollowerOnly
+}
+
+func (h *HeadMeshConfig) IsObserveOnly() bool {
+	return h != nil && h.ObserveOnly != nil && *h.ObserveOnly
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedObserveOnly() bool {
+	if h != nil && h.EvmFinalizedObserveOnly != nil {
+		return *h.EvmFinalizedObserveOnly
+	}
+	return h.IsObserveOnly()
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsObserveOnly() bool {
+	if h != nil && h.SvmSlotsObserveOnly != nil {
+		return *h.SvmSlotsObserveOnly
+	}
+	return h.IsObserveOnly()
+}
+
+func (h *HeadMeshConfig) IsEvmLatestEnabled() bool {
+	return h.IsEnabled() && (h.EvmLatest == nil || *h.EvmLatest)
+}
+
+func (h *HeadMeshConfig) IsEvmFinalizedEnabled() bool {
+	return h.IsEnabled() && h.EvmFinalized != nil && *h.EvmFinalized
+}
+
+func (h *HeadMeshConfig) IsSvmSlotsEnabled() bool {
+	return h.IsEnabled() && h.SvmSlots != nil && *h.SvmSlots
 }
 
 // CachingStrategy controls write-side admission when combined with a response
@@ -470,12 +597,32 @@ type GrpcConnectorConfig struct {
 	// connection watches it on every resolved address and sends requests only
 	// to addresses reporting SERVING. Empty (default) disables health checking.
 	HealthCheckService string `yaml:"healthCheckService,omitempty" json:"healthCheckService"`
+
+	// ForwardUserId attaches the request's resolved user id as outgoing
+	// x-erpc-user-id gRPC metadata on every call (unary, streaming, and cache
+	// reads), unless grpc.headers pins that key. The id comes from whichever
+	// auth strategy resolved the caller (client IP or CIDR under network auth,
+	// wallet address under siwe, JWT sub, database user id, secret id) or from
+	// trustUserIdHeader. Enable only for trusted internal BDS backends; default
+	// false prevents leaking caller identities to third-party providers.
+	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
+
+	// GetHeaders are optional gRPC metadata key/value pairs attached only on
+	// cache Get() calls — never on bootstrap eth_chainId probes or background
+	// head polls (earliest/latest/finalized). Use for per-read hints (such as
+	// memory-only read tiers or cache routing tags) that must not affect chain
+	// discovery or head tracking. Keys must be lowercase per gRPC metadata
+	// rules; keys pinned in grpc.headers take precedence on collision.
+	GetHeaders map[string]string `yaml:"getHeaders,omitempty" json:"getHeaders,omitempty"`
 }
 
 type MemoryConnectorConfig struct {
 	MaxItems     int    `yaml:"maxItems" json:"maxItems"`
 	MaxTotalSize string `yaml:"maxTotalSize" json:"maxTotalSize"`
 	EmitMetrics  *bool  `yaml:"emitMetrics,omitempty" json:"emitMetrics,omitempty"`
+	// RetainKeysForPurge is derived from admin config so memory cache connectors
+	// only pay per-entry key bytes when admin erpc_purgeCache is enabled.
+	RetainKeysForPurge bool `yaml:"-" json:"-"`
 }
 
 type MockConnectorConfig struct {
@@ -679,15 +826,18 @@ type ProjectConfig struct {
 	RateLimitBudget  string            `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
 	// Configure user agent tracking at the project level
 	UserAgentMode UserAgentTrackingMode `yaml:"userAgentMode,omitempty" json:"userAgentMode"`
-	// TrustUserIdHeader makes erpc read the caller's user identity from the
-	// X-ERPC-User-Id request header (see common.HeaderUserId) and use it for the
-	// `user` metric/log label — but only when no auth strategy resolved a user
-	// (auth wins) and only for attribution (no rate-limit budget is derived).
-	// This is for deployments that authenticate callers in front of erpc (e.g. a
-	// gateway) and want per-user erpc telemetry without erpc performing auth.
-	// erpc does NOT validate the header, so enable this ONLY when erpc is reachable
-	// solely by a trusted proxy that sets the header and strips any client copy —
-	// otherwise callers can spoof their own attribution. Default false.
+	// TrustUserIdHeader makes erpc read the caller's user identity from
+	// X-ERPC-User-Id (see common.HeaderUserId) and optional rate-limit budget ID
+	// from X-ERPC-Rate-Limit-Budget (see common.HeaderRateLimitBudget) — but only
+	// when no auth strategy resolved a user (auth wins). This is for deployments
+	// that authenticate callers in front of erpc (e.g. an API gateway) and want
+	// per-user telemetry and budget-scoped request policies (such as
+	// getLogsMaxAllowedRange) without erpc performing auth itself. Setting the
+	// budget via header does not enable eRPC auth rate limiting unless an auth
+	// strategy is configured, and never grants strategy capabilities such as
+	// allowClientDirectives. erpc does NOT validate these headers, so enable this
+	// ONLY when erpc is reachable solely by a trusted proxy that sets them and
+	// strips any client copy. Default false.
 	TrustUserIdHeader     bool     `yaml:"trustUserIdHeader,omitempty" json:"trustUserIdHeader"`
 	ForwardHeaders        []string `yaml:"forwardHeaders,omitempty" json:"forwardHeaders"`
 	AllowClientDirectives *string  `yaml:"allowClientDirectives,omitempty" json:"allowClientDirectives"`
@@ -791,15 +941,18 @@ type FailoverConfig struct {
 	// OnDefaultsExhausted tries upstreams not tagged `tier:fallback` first and
 	// advances to the fallback tier within the same request only once every
 	// other upstream failed with an error retryable toward the network.
+	// Defaults to true when omitted (no-op if no upstream is tagged
+	// `tier:fallback`); set to false to disable per-request fallback escape.
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
 }
 
-// Enabled reports whether any failover behaviour is configured.
+// Enabled reports whether per-request fallback-tier escape is active.
+// Defaults to true when unset; explicit false disables it.
 func (f *FailoverConfig) Enabled() bool {
-	if f == nil {
-		return false
+	if f == nil || f.OnDefaultsExhausted == nil {
+		return true
 	}
-	return f.OnDefaultsExhausted != nil && *f.OnDefaultsExhausted
+	return *f.OnDefaultsExhausted
 }
 
 // UnmarshalYAML provides backward compatibility for old single failsafe object format
@@ -1275,6 +1428,15 @@ type ShadowUpstreamConfig struct {
 	// visibly large multicalls) diverges by construction and reports a mismatch that says nothing
 	// about correctness. Default false: the shadow is sent the primary's params as they are.
 	PinBlockTag bool `yaml:"pinBlockTag,omitempty" json:"pinBlockTag,omitempty"`
+	// TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
+	// Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+	// successful result (no primary error and no JSON-RPC error) and the shadow matches any
+	// explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+	// client. It suits a destination whose acceptance proves nothing, such as a block builder
+	// that acknowledges transactions it can never include: joined to the network, it would answer
+	// first and hide every real rejection.
+	// Default false: broadcasts are never mirrored.
+	TxBroadcasts bool `yaml:"txBroadcasts,omitempty" json:"txBroadcasts,omitempty"`
 }
 
 // Deprecated: UpstreamIntegrityConfig is a non-functional legacy stub (never
@@ -1426,6 +1588,9 @@ type GrpcUpstreamConfig struct {
 
 	// HealthCheckService: see GrpcConnectorConfig.HealthCheckService.
 	HealthCheckService string `yaml:"healthCheckService,omitempty" json:"healthCheckService"`
+
+	// ForwardUserId: see GrpcConnectorConfig.ForwardUserId.
+	ForwardUserId bool `yaml:"forwardUserId,omitempty" json:"forwardUserId"`
 }
 
 func (c *GrpcUpstreamConfig) Copy() *GrpcUpstreamConfig {
@@ -1452,7 +1617,20 @@ type EvmUpstreamConfig struct {
 	// observed block time; until that is known, the network-level
 	// FallbackStatePollerDebounce when set, else 0.7s (the 1s cold block
 	// time × dynamicBlockTimeDebounceMultiplier).
-	StatePollerDebounce                Duration                    `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
+	StatePollerDebounce Duration `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
+	// FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
+	// block polls for this upstream. Precedence depends on the path:
+	//   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
+	//     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+	//     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
+	//     head backoff still wins.
+	//   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
+	//     max(pollCadence, finalizedPollerDebounce).
+	//   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
+	//     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
+	//     head backoff are not applied on demand refreshes.
+	// When 0 (default), finalized polls keep their existing behavior on every path.
+	FinalizedPollerDebounce            Duration                    `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
 	BlockAvailability                  *EvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
 	GetLogsAutoSplittingRangeThreshold int64                       `yaml:"getLogsAutoSplittingRangeThreshold,omitempty" json:"getLogsAutoSplittingRangeThreshold"`
 	// TraceFilterAutoSplittingRangeThreshold proactively splits trace_filter and
@@ -1465,6 +1643,14 @@ type EvmUpstreamConfig struct {
 	// Use for nodes that always return a syncing object (e.g. Pharos/Antora) where the response is
 	// misleading and causes circuit breaker false positives.
 	SkipSyncingCheck *bool `yaml:"skipSyncingCheck,omitempty" json:"skipSyncingCheck"`
+	// SkipStatePoller stops every request eRPC sends this upstream on its
+	// own (latest/finalized/eth_syncing polls, earliest-block probes, block
+	// clock head asks, selection-policy shadow probes), e.g. a fallback that
+	// bills every request or a send-only endpoint. The upstream then has no
+	// known block and casts no head vote; block-availability treats it as
+	// unknown, so it stays selectable. Heads pushed by a WebSocket
+	// subscription are still accepted.
+	SkipStatePoller *bool `yaml:"skipStatePoller,omitempty" json:"skipStatePoller"`
 	// HeadLagToleranceBlocks lets the block-availability gate send requests pinned up to N blocks
 	// ABOVE this upstream's observed head instead of rerouting them as stale. Useful for upstreams
 	// that follow the chain tightly but become able to serve a new block a moment after it is
@@ -1534,7 +1720,7 @@ type EvmMulticall3Config struct {
 }
 
 // EvmQueryShimConfig lets an upstream serve the sub-requests (eth_getBlockByNumber,
-// eth_getBlockReceipts, eth_getLogs, trace_block / debug_traceBlockByNumber) the
+// eth_getBlockReceipts, eth_getLogs, debug_traceBlockByNumber) the
 // eth_query* executor issues when no native QueryService upstream answers. The
 // sub-requests go through the network like any request; the budget bounds the
 // work of one MIP-16 page.
@@ -1659,6 +1845,12 @@ func (c *EvmAvailabilityBoundConfig) Moves() bool {
 	return c.LatestBlockMinus != nil || (c.EarliestBlockPlus != nil && c.UpdateRate > 0)
 }
 
+// StatePollerSkipped reports whether skipStatePoller is set: eRPC then sends
+// the upstream no request of its own (polls, head asks, probes).
+func (c *EvmUpstreamConfig) StatePollerSkipped() bool {
+	return c != nil && c.SkipStatePoller != nil && *c.SkipStatePoller
+}
+
 func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 	if c == nil {
 		return nil
@@ -1678,6 +1870,10 @@ func (c *EvmUpstreamConfig) Copy() *EvmUpstreamConfig {
 	if c.SkipSyncingCheck != nil {
 		v := *c.SkipSyncingCheck
 		copied.SkipSyncingCheck = &v
+	}
+	if c.SkipStatePoller != nil {
+		v := *c.SkipStatePoller
+		copied.SkipStatePoller = &v
 	}
 	if c.PinLatestTag != nil {
 		v := *c.PinLatestTag
@@ -1816,11 +2012,15 @@ type RetryPolicyConfig struct {
 	BackoffMaxDelay Duration `yaml:"backoffMaxDelay,omitempty" json:"backoffMaxDelay" tstype:"Duration"`
 	BackoffFactor   float32  `yaml:"backoffFactor,omitempty" json:"backoffFactor"`
 	Jitter          Duration `yaml:"jitter,omitempty" json:"jitter" tstype:"Duration"`
-	// EmptyResultAccept lists methods for which an empty/null result is considered valid
-	// and should NOT be retried (e.g. eth_getLogs, eth_call where empty is a legitimate response).
+	// EmptyResultAccept lists methods for which an absent (`null`) or unverified
+	// empty-set (`[]`) result should be accepted immediately without sweeping or
+	// retrying. Valid scalar zeros ("0x0", "0x", 0, false), range-query empty
+	// sets ("[]"), and verified empty blocks are already accepted automatically
+	// via ResultPresence classification and do not need to be listed here.
 	EmptyResultAccept []string `yaml:"emptyResultAccept,omitempty" json:"emptyResultAccept"`
-	// @deprecated: use EmptyResultAccept instead.
-	EmptyResultIgnore []string `yaml:"emptyResultIgnore,omitempty" json:"emptyResultIgnore"`
+	// Deprecated: use EmptyResultAccept instead. Retained as a yaml-only key for
+	// config compatibility; SetDefaults migrates it into EmptyResultAccept.
+	EmptyResultIgnore []string `yaml:"emptyResultIgnore,omitempty" json:"-"`
 	// EmptyResultMaxAttempts limits total attempts when retries are triggered due to empty responses.
 	EmptyResultMaxAttempts int `yaml:"emptyResultMaxAttempts,omitempty" json:"emptyResultMaxAttempts"`
 	// EmptyResultDelay is the fixed fallback delay before retrying when the requested
@@ -1939,6 +2139,21 @@ func (c *TimeoutPolicyConfig) applyLegacySiblings(quantile float64, minD, maxD D
 	if c.Duration == nil {
 		c.Duration = &AdaptiveDuration{}
 	}
+	// In the legacy flat timeout form (`duration: 30s, quantile: 0.8,
+	// minDuration: 3s, maxDuration: 30s`), scalar `duration` was a cold-start
+	// fallback rather than an additive base: warm timeouts resolved to
+	// clamp(quantile, minDuration, maxDuration). Unmarshaling scalar `duration`
+	// populates `Base`, which AdaptiveDuration.Resolve adds to the quantile
+	// (`Base + pQ`) and silently pins every legacy quantile timeout at `Max`
+	// whenever `duration >= maxDuration`. Clear `Base` when folding a legacy
+	// sibling `quantile` onto a scalar-only `Duration`, and keep the scalar as
+	// `Max` if `maxDuration` was omitted.
+	if quantile > 0 && c.Duration.Base > 0 && c.Duration.Quantile == 0 && c.Duration.Min == 0 && c.Duration.Max == 0 {
+		if maxD == 0 {
+			maxD = c.Duration.Base
+		}
+		c.Duration.Base = 0
+	}
 	if c.Duration.Quantile == 0 {
 		c.Duration.Quantile = quantile
 	}
@@ -1960,15 +2175,41 @@ func (c *TimeoutPolicyConfig) applyLegacySiblings(quantile float64, minD, maxD D
 type HedgePolicyConfig struct {
 	Delay    *AdaptiveDuration `yaml:"delay,omitempty" json:"delay,omitempty" tstype:"Duration | AdaptiveDuration"`
 	MaxCount int               `yaml:"maxCount" json:"maxCount"`
+	// SkipTags excludes upstreams carrying any matching tag (exact or glob, e.g.
+	// "tier:expensive") from speculative hedge attempts (idx > 0). Primary and
+	// failover attempts are unaffected, so expensive upstreams remain available
+	// for genuine failover while speculative latency hedges stay on cheaper tiers.
+	SkipTags []string `yaml:"skipTags,omitempty" json:"skipTags,omitempty"`
+	// SkipOnRetry, when true, skips hedging on network retry attempts
+	// (attempt > 0). Attempt 0 still hedges for tail-latency protection while
+	// retries run directly without multiplying load by retries × (1 + maxCount).
+	SkipOnRetry    bool `yaml:"skipOnRetry,omitempty" json:"skipOnRetry,omitempty"`
+	skipOnRetrySet bool `yaml:"-" json:"-"`
+	// StopOnFastFailure, when true, ends the hedge race immediately on a
+	// non-consensus sweep when all in-flight attempts finish (pending == 0)
+	// before the next hedge timer fires, returning straight to the outer retry
+	// policy instead of sleeping for hedgeDelay to run a duplicate full sweep.
+	StopOnFastFailure    bool `yaml:"stopOnFastFailure,omitempty" json:"stopOnFastFailure,omitempty"`
+	stopOnFastFailureSet bool `yaml:"-" json:"-"`
 }
 
 func (c *HedgePolicyConfig) Copy() *HedgePolicyConfig {
 	if c == nil {
 		return nil
 	}
+	var skipTags []string
+	if c.SkipTags != nil {
+		skipTags = make([]string, len(c.SkipTags))
+		copy(skipTags, c.SkipTags)
+	}
 	return &HedgePolicyConfig{
-		Delay:    c.Delay.Copy(),
-		MaxCount: c.MaxCount,
+		Delay:                c.Delay.Copy(),
+		MaxCount:             c.MaxCount,
+		SkipTags:             skipTags,
+		SkipOnRetry:          c.SkipOnRetry,
+		skipOnRetrySet:       c.skipOnRetrySet,
+		StopOnFastFailure:    c.StopOnFastFailure,
+		stopOnFastFailureSet: c.stopOnFastFailureSet,
 	}
 }
 
@@ -1977,11 +2218,14 @@ func (c *HedgePolicyConfig) Copy() *HedgePolicyConfig {
 // quantile/minDelay/maxDelay fields — siblings fold into Delay.
 func (c *HedgePolicyConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	type legacy struct {
-		Delay    *AdaptiveDuration `yaml:"delay,omitempty"`
-		MaxCount int               `yaml:"maxCount,omitempty"`
-		Quantile float64           `yaml:"quantile,omitempty"`
-		MinDelay Duration          `yaml:"minDelay,omitempty"`
-		MaxDelay Duration          `yaml:"maxDelay,omitempty"`
+		Delay             *AdaptiveDuration `yaml:"delay,omitempty"`
+		MaxCount          int               `yaml:"maxCount,omitempty"`
+		SkipTags          []string          `yaml:"skipTags,omitempty"`
+		SkipOnRetry       *bool             `yaml:"skipOnRetry,omitempty"`
+		StopOnFastFailure *bool             `yaml:"stopOnFastFailure,omitempty"`
+		Quantile          float64           `yaml:"quantile,omitempty"`
+		MinDelay          Duration          `yaml:"minDelay,omitempty"`
+		MaxDelay          Duration          `yaml:"maxDelay,omitempty"`
 	}
 	var raw legacy
 	if err := unmarshal(&raw); err != nil {
@@ -1989,6 +2233,15 @@ func (c *HedgePolicyConfig) UnmarshalYAML(unmarshal func(interface{}) error) err
 	}
 	c.Delay = raw.Delay
 	c.MaxCount = raw.MaxCount
+	c.SkipTags = raw.SkipTags
+	if raw.SkipOnRetry != nil {
+		c.SkipOnRetry = *raw.SkipOnRetry
+		c.skipOnRetrySet = true
+	}
+	if raw.StopOnFastFailure != nil {
+		c.StopOnFastFailure = *raw.StopOnFastFailure
+		c.stopOnFastFailureSet = true
+	}
 	c.applyLegacySiblings(raw.Quantile, raw.MinDelay, raw.MaxDelay)
 	return nil
 }
@@ -1999,11 +2252,14 @@ func (c *HedgePolicyConfig) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	type legacy struct {
-		Delay    *AdaptiveDuration `json:"delay,omitempty"`
-		MaxCount int               `json:"maxCount,omitempty"`
-		Quantile float64           `json:"quantile,omitempty"`
-		MinDelay json.RawMessage   `json:"minDelay,omitempty"`
-		MaxDelay json.RawMessage   `json:"maxDelay,omitempty"`
+		Delay             *AdaptiveDuration `json:"delay,omitempty"`
+		MaxCount          int               `json:"maxCount,omitempty"`
+		SkipTags          []string          `json:"skipTags,omitempty"`
+		SkipOnRetry       *bool             `json:"skipOnRetry,omitempty"`
+		StopOnFastFailure *bool             `json:"stopOnFastFailure,omitempty"`
+		Quantile          float64           `json:"quantile,omitempty"`
+		MinDelay          json.RawMessage   `json:"minDelay,omitempty"`
+		MaxDelay          json.RawMessage   `json:"maxDelay,omitempty"`
 	}
 	var raw legacy
 	if err := SonicCfg.Unmarshal(data, &raw); err != nil {
@@ -2019,8 +2275,58 @@ func (c *HedgePolicyConfig) UnmarshalJSON(data []byte) error {
 	}
 	c.Delay = raw.Delay
 	c.MaxCount = raw.MaxCount
+	c.SkipTags = raw.SkipTags
+	if raw.SkipOnRetry != nil {
+		c.SkipOnRetry = *raw.SkipOnRetry
+		c.skipOnRetrySet = true
+	}
+	if raw.StopOnFastFailure != nil {
+		c.StopOnFastFailure = *raw.StopOnFastFailure
+		c.stopOnFastFailureSet = true
+	}
 	c.applyLegacySiblings(raw.Quantile, minD, maxD)
 	return nil
+}
+
+// hedgePolicyWire is the presence-aware serialization form used by MarshalYAML
+// and MarshalJSON so explicit overrides (skipTags: [], skipOnRetry: false,
+// stopOnFastFailure: false) survive config dumps and reloads without
+// re-inheriting nonzero defaults.
+type hedgePolicyWire struct {
+	Delay             *AdaptiveDuration `yaml:"delay,omitempty" json:"delay,omitempty"`
+	MaxCount          int               `yaml:"maxCount" json:"maxCount"`
+	SkipTags          *[]string         `yaml:"skipTags,omitempty" json:"skipTags,omitempty"`
+	SkipOnRetry       *bool             `yaml:"skipOnRetry,omitempty" json:"skipOnRetry,omitempty"`
+	StopOnFastFailure *bool             `yaml:"stopOnFastFailure,omitempty" json:"stopOnFastFailure,omitempty"`
+}
+
+func (c HedgePolicyConfig) toWire() hedgePolicyWire {
+	w := hedgePolicyWire{
+		Delay:    c.Delay,
+		MaxCount: c.MaxCount,
+	}
+	if c.SkipTags != nil {
+		cp := make([]string, len(c.SkipTags))
+		copy(cp, c.SkipTags)
+		w.SkipTags = &cp
+	}
+	if c.SkipOnRetry || c.skipOnRetrySet {
+		v := c.SkipOnRetry
+		w.SkipOnRetry = &v
+	}
+	if c.StopOnFastFailure || c.stopOnFastFailureSet {
+		v := c.StopOnFastFailure
+		w.StopOnFastFailure = &v
+	}
+	return w
+}
+
+func (c HedgePolicyConfig) MarshalYAML() (interface{}, error) {
+	return c.toWire(), nil
+}
+
+func (c HedgePolicyConfig) MarshalJSON() ([]byte, error) {
+	return SonicCfg.Marshal(c.toWire())
 }
 
 func (c *HedgePolicyConfig) applyLegacySiblings(quantile float64, minD, maxD Duration) {
@@ -2095,6 +2401,27 @@ type ConsensusPolicyConfig struct {
 	// fireAndForgetSet is true when YAML or JSON contained the key, including
 	// an explicit false. A Go composite literal does not set it.
 	fireAndForgetSet bool `yaml:"-" json:"-"`
+
+	// LazyParticipants, when true on a K-of-N policy (maxParticipants > agreementThreshold),
+	// launches only the minimum initial wave required for a strictly unassailable quorum
+	// (max(agreementThreshold, floor(maxParticipants/2) + 1, promotedRequiredParticipants))
+	// and holds remaining tiebreaker slots in reserve. Reserve slots are launched
+	// immediately when the initial wave cannot short-circuit (upstream failure,
+	// empty response, disagreement, composition dispute) or when TiebreakerDelay
+	// (or half of an armed wait cap) elapses while waiting on a slow participant.
+	// Automatically falls back to eager dispatch when fireAndForget,
+	// preferLargerResponses, preferHighestValueFor, tx broadcast, or
+	// requiredParticipants with minAgreement > 0 applies.
+	// Default is false (eager dispatch of all maxParticipants).
+	LazyParticipants    bool `yaml:"lazyParticipants,omitempty" json:"lazyParticipants,omitempty"`
+	lazyParticipantsSet bool `yaml:"-" json:"-"`
+
+	// TiebreakerDelay caps how long a lazyParticipants round waits before launching
+	// a reserve tiebreaker slot when the initial wave has not yet short-circuited
+	// (protecting tail latency against a stalled initial-wave upstream). Accepts a
+	// duration scalar ("50ms") or an AdaptiveDuration object ({base, quantile, min, max}).
+	// Ignored when LazyParticipants is false.
+	TiebreakerDelay *AdaptiveDuration `yaml:"tiebreakerDelay,omitempty" json:"tiebreakerDelay,omitempty" tstype:"Duration | AdaptiveDuration"`
 
 	// MaxWaitOnResult caps how long consensus waits for additional participants
 	// AFTER at least one non-empty response has arrived. Use this to bound
@@ -2211,7 +2538,11 @@ type ConsensusRequiredParticipant struct {
 	// distinct tag-matching participants returned ErrEndpointMissingData and
 	// no matching participant returned data. Sibling errors do not block the
 	// count; a matching successful result holds the quota so disagreement
-	// cannot be waived away. Default false = the quota is never waived (strict).
+	// cannot be waived away. When no non-empty group meets threshold, releasing
+	// the quota also lets a lone at-threshold permanent MissingData group (e.g.
+	// archive skip -32009) win over waived transient abstainers (e.g. pruned
+	// internals -32001) without weakening the permanence split for unwaived
+	// peers. Default false = the quota is never waived (strict).
 	WaiveAgreementOnMissingData bool `yaml:"waiveAgreementOnMissingData,omitempty" json:"waiveAgreementOnMissingData,omitempty"`
 	// WaiveAgreementOnEmptyOutsideRetention, when true, waives this entry's
 	// MinAgreement quota for a round in which at least MinAgreement distinct
@@ -2262,6 +2593,7 @@ func (c *ConsensusPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*c = ConsensusPolicyConfig(raw)
 	c.fireAndForgetSet = yamlMapHasKey(value, "fireAndForget")
+	c.lazyParticipantsSet = yamlMapHasKey(value, "lazyParticipants")
 	return nil
 }
 
@@ -2277,7 +2609,8 @@ func consensusPolicyRejectUnknownFields(value *yaml.Node) error {
 		"lowParticipantsBehavior": true, "preferNonEmpty": true, "preferLargerResponses": true,
 		"preferHighestValueFor": true, "ignoreFields": true, "punishMisbehavior": true,
 		"misbehaviorsDestination": true, "requiredParticipants": true, "blockEvidenceFields": true,
-		"fireAndForget": true, "maxWaitOnResult": true, "maxWaitOnEmpty": true,
+		"fireAndForget": true, "lazyParticipants": true, "tiebreakerDelay": true,
+		"maxWaitOnResult": true, "maxWaitOnEmpty": true,
 		"disputeLogLevel": true, "customPolicy": true, "policies": true, "extends": true,
 		"cacheableResponses": true,
 	}
@@ -2316,6 +2649,7 @@ func (c *ConsensusPolicyConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	_, c.fireAndForgetSet = keys["fireAndForget"]
+	_, c.lazyParticipantsSet = keys["lazyParticipants"]
 	return nil
 }
 
@@ -2360,6 +2694,7 @@ func (c *ConsensusPolicyConfig) Copy() *ConsensusPolicyConfig {
 
 	copied.MaxWaitOnResult = c.MaxWaitOnResult.Copy()
 	copied.MaxWaitOnEmpty = c.MaxWaitOnEmpty.Copy()
+	copied.TiebreakerDelay = c.TiebreakerDelay.Copy()
 
 	if c.PreferNonEmpty != nil {
 		v := *c.PreferNonEmpty
@@ -2500,12 +2835,71 @@ type RateLimiterConfig struct {
 
 type RateLimitBudgetConfig struct {
 	Id    string                 `yaml:"id" json:"id"`
-	Rules []*RateLimitRuleConfig `yaml:"rules" json:"rules" tstype:"RateLimitRuleConfig[]"`
+	Rules []*RateLimitRuleConfig `yaml:"rules,omitempty" json:"rules,omitempty" tstype:"RateLimitRuleConfig[]"`
 	// CreditUnits prices methods for this budget's countMode: credit rules. "*"
 	// is the fallback, an unpriced method costs 1, and a method priced 0 is
 	// exempt. An upstream on rateLimitCountMode: credit prices from its vendor
 	// instead and may not combine the two.
 	CreditUnits map[string]int64 `yaml:"creditUnits,omitempty" json:"creditUnits,omitempty"`
+	// GetLogsMaxAllowedRange, when > 0, overrides evm.getLogsMaxAllowedRange for
+	// requests whose user is assigned to this budget across all EVM networks
+	// unless a more specific entry in GetLogsMaxAllowedRangeByNetwork matches.
+	GetLogsMaxAllowedRange int64 `yaml:"getLogsMaxAllowedRange,omitempty" json:"getLogsMaxAllowedRange,omitempty"`
+	// GetLogsMaxAllowedRangeByNetwork overrides evm.getLogsMaxAllowedRange for
+	// specific EVM networks (keyed by network ID, network alias, or wildcard
+	// pattern such as "evm:1" or "evm:*") for requests whose user is assigned to
+	// this budget. Exact network ID matches win over exact alias matches, which
+	// win over wildcard patterns; among multiple matching wildcards the smallest
+	// positive limit wins.
+	GetLogsMaxAllowedRangeByNetwork map[string]int64 `yaml:"getLogsMaxAllowedRangeByNetwork,omitempty" json:"getLogsMaxAllowedRangeByNetwork,omitempty"`
+}
+
+// ResolveGetLogsMaxAllowedRange returns the effective eth_getLogs block-range
+// limit configured on this budget for the given network (by canonical ID and
+// optional alias/label), or 0 when the budget defines no override for it.
+func (b *RateLimitBudgetConfig) ResolveGetLogsMaxAllowedRange(networkId, networkLabel string) int64 {
+	if b == nil {
+		return 0
+	}
+	if len(b.GetLogsMaxAllowedRangeByNetwork) > 0 {
+		if networkId != "" {
+			if v, ok := b.GetLogsMaxAllowedRangeByNetwork[networkId]; ok && v > 0 {
+				return v
+			}
+		}
+		if networkLabel != "" && networkLabel != networkId {
+			if v, ok := b.GetLogsMaxAllowedRangeByNetwork[networkLabel]; ok && v > 0 {
+				return v
+			}
+		}
+		var wildcardLimit int64
+		for pattern, v := range b.GetLogsMaxAllowedRangeByNetwork {
+			if v <= 0 || !strings.Contains(pattern, "*") {
+				continue
+			}
+			matched := false
+			if networkId != "" {
+				if m, err := WildcardMatch(pattern, networkId); err == nil && m {
+					matched = true
+				}
+			}
+			if !matched && networkLabel != "" && networkLabel != networkId {
+				if m, err := WildcardMatch(pattern, networkLabel); err == nil && m {
+					matched = true
+				}
+			}
+			if matched && (wildcardLimit == 0 || v < wildcardLimit) {
+				wildcardLimit = v
+			}
+		}
+		if wildcardLimit > 0 {
+			return wildcardLimit
+		}
+	}
+	if b.GetLogsMaxAllowedRange > 0 {
+		return b.GetLogsMaxAllowedRange
+	}
+	return 0
 }
 
 type RateLimitRuleConfig struct {
@@ -2749,6 +3143,10 @@ type NetworkConfig struct {
 	// there or 0 means no limit. Reading stops as soon as the limit is crossed
 	// so oversized responses cannot exhaust proxy memory.
 	MaxResponseBytes *int64 `yaml:"maxResponseBytes,omitempty" json:"maxResponseBytes"`
+	// PollDemandCooldown is how long the network's upstreams keep their state
+	// polls after its last client request on this instance (spec §6.8 poll
+	// demand).
+	PollDemandCooldown Duration `yaml:"pollDemandCooldown,omitempty" json:"pollDemandCooldown" tstype:"Duration"`
 }
 
 // StaticResponseConfig declares a canned JSON-RPC response for a specific
@@ -2925,7 +3323,7 @@ func (d *DirectiveDefaultsConfig) UnmarshalYAML(unmarshal func(interface{}) erro
 
 func (d *DirectiveDefaultsConfig) UnmarshalJSON(data []byte) error {
 	type raw DirectiveDefaultsConfig
-	if err := sonic.Unmarshal(data, (*raw)(d)); err != nil {
+	if err := SonicCfg.Unmarshal(data, (*raw)(d)); err != nil {
 		return err
 	}
 	if d.SkipCacheRead != nil {
@@ -2972,6 +3370,14 @@ type SvmNetworkConfig struct {
 	// availability windows by that gap. Plain bool: unset and false are the
 	// same (poll), matching the opt-in skip framing.
 	SkipProcessedSlotProbe bool `yaml:"skipProcessedSlotProbe,omitempty" json:"skipProcessedSlotProbe,omitempty"`
+
+	// IdempotentTransactionBroadcast enables idempotency handling for SVM
+	// sendTransaction / sendRawTransaction. When enabled (default), preflight
+	// AlreadyProcessed rejections are converted into synthetic success responses
+	// carrying the signed transaction's first base58 signature so broadcast
+	// fan-out and client retries remain idempotent.
+	// Set to false to disable this behavior and return raw upstream errors.
+	IdempotentTransactionBroadcast *bool `yaml:"idempotentTransactionBroadcast,omitempty" json:"idempotentTransactionBroadcast,omitempty"`
 
 	// MaxFinalizedSlotLag bounds how many slots an upstream's FinalizedSlot may
 	// trail the pool's highest FinalizedSlot before it is excluded from
@@ -3028,6 +3434,12 @@ type SvmUpstreamConfig struct {
 	// every upstream and anchors a firstAvailableSlotPlus bound, mirroring EVM's
 	// earliestBlockPlus. Unknown floor = unbounded.
 	BlockAvailability *SvmBlockAvailabilityConfig `yaml:"blockAvailability,omitempty" json:"blockAvailability"`
+	// SkipStatePoller turns off background polling (getSlot, getHealth,
+	// getMaxShredInsertSlot, the first-available-slot probe) for this
+	// upstream, e.g. a fallback that bills every request. The upstream then
+	// has no known slot, which the slot filters treat as unknown, so it stays
+	// selectable. Genesis-hash validation (checkGenesisHash) still runs.
+	SkipStatePoller *bool `yaml:"skipStatePoller,omitempty" json:"skipStatePoller"`
 }
 
 // SvmBlockAvailabilityConfig is the per-upstream declared slot window.
@@ -3109,6 +3521,10 @@ func (s *SvmUpstreamConfig) Copy() *SvmUpstreamConfig {
 	if s.BlockAvailability != nil {
 		out.BlockAvailability = s.BlockAvailability.Copy()
 	}
+	if s.SkipStatePoller != nil {
+		v := *s.SkipStatePoller
+		out.SkipStatePoller = &v
+	}
 	return &out
 }
 
@@ -3178,12 +3594,9 @@ type EvmNetworkConfig struct {
 	// Default: 128 blocks.
 	MaxRetryableBlockDistance *int64 `yaml:"maxRetryableBlockDistance,omitempty" json:"maxRetryableBlockDistance,omitempty"`
 
-	// MarkEmptyAsErrorMethods lists methods for which an empty/null result from an upstream
-	// should be treated as a "missing data" error, triggering retry on other upstreams.
-	// This is useful for point-lookups (blocks, transactions, receipts, traces) where an
-	// empty result likely means the upstream hasn't indexed that data yet.
-	// Default includes common point-lookup methods like eth_getBlockByNumber, eth_getTransactionByHash, etc.
-	MarkEmptyAsErrorMethods []string `yaml:"markEmptyAsErrorMethods,omitempty" json:"markEmptyAsErrorMethods,omitempty"`
+	// Deprecated: replaced by ResultPresence classification. Retained as a yaml-only
+	// key so existing configs keep loading; SetDefaults warns and ignores it.
+	MarkEmptyAsErrorMethods []string `yaml:"markEmptyAsErrorMethods,omitempty" json:"-"`
 
 	// LocalAnswers turns off eRPC's own answer for a method on this network:
 	// `{net_peerCount: false}` routes net_peerCount to the upstreams. Every
@@ -3221,10 +3634,10 @@ type EvmNetworkConfig struct {
 	IdempotentTransactionBroadcast *bool `yaml:"idempotentTransactionBroadcast,omitempty" json:"idempotentTransactionBroadcast,omitempty"`
 
 	// EmptyResultConfidence sets how confirmed a concrete numeric block must be for an
-	// empty/null point-lookup result to be treated as retryable missing-data, versus a
-	// truthful "not yet produced/confirmed" empty returned without retrying. Applies to
-	// MarkEmptyAsErrorMethods when the RetryEmpty directive is on; tags and block-hash
-	// lookups never qualify, and it fails open when the head is unknown.
+	// absent/unverified-empty point-lookup result to be treated as retryable missing-data,
+	// versus a truthful "not yet produced/confirmed" empty returned without retrying.
+	// Applies when the RetryEmpty directive is on; tags and block-hash lookups never
+	// qualify, and it fails open when the head is unknown.
 	//   - blockHead (default): retry empties for blocks at/below the latest head; a
 	//     block above the head isn't produced yet → return the empty truthfully.
 	//   - finalizedBlock: stricter — only retry empties for blocks at/below the
@@ -3753,6 +4166,14 @@ type MetricsCustomizationConfig struct {
 type MetricLabelCustomizationConfig struct {
 	Subject string                    `yaml:"subject" json:"subject"`
 	Action  MetricCustomizationAction `yaml:"action" json:"action" tstype:"'keep' | 'drop'"`
+
+	// When applies the rule only to series whose value of each named label is
+	// one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+	// Values are matched exactly against the label's full value, before any
+	// rule drops it, so a key may name a dropped label. A label some series keep
+	// stays on the family; series that drop it carry it as "" and collapse
+	// together as an unconditional drop collapses them.
+	When map[string][]string `yaml:"when,omitempty" json:"when,omitempty"`
 }
 
 // TelemetryOptions maps the metrics config onto what the telemetry manager
@@ -3787,6 +4208,7 @@ func (m *MetricsConfig) TelemetryOptions() *telemetry.Options {
 			tc.Labels = append(tc.Labels, telemetry.LabelCustomization{
 				Subject: l.Subject,
 				Action:  string(l.Action),
+				When:    l.When,
 			})
 		}
 		o.Customizations = append(o.Customizations, tc)

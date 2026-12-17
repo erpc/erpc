@@ -314,14 +314,14 @@ func TestDynamoDBConnector_GetSimpleValueShapes(t *testing.T) {
 func TestDynamoDBConnector_LockErrors(t *testing.T) {
 	ctx, c := newReadyDynamoConnector(t, ddbConnectorConfig(sharedDynamoEndpoint(t)))
 
-	lock, err := c.Lock(ctx, "k", time.Minute)
+	lock, err := c.Lock(ctx, "k", time.Minute, 0)
 	require.NoError(t, err)
 	assert.False(t, lock.IsNil())
 
 	t.Run("already cancelled context fails before trying", func(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err := c.Lock(cctx, "other", time.Minute)
+		_, err := c.Lock(cctx, "other", time.Minute, 0)
 		require.ErrorContains(t, err, "cancelled or timed out")
 	})
 
@@ -329,7 +329,7 @@ func TestDynamoDBConnector_LockErrors(t *testing.T) {
 		dctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, err := c.Lock(dctx, "k", time.Minute)
+		_, err := c.Lock(dctx, "k", time.Minute, time.Minute)
 		// The deadline lands either between retries or inside a PutItem
 		// attempt; both surface as a lock failure for this key, promptly.
 		require.ErrorContains(t, err, "for key 'k'")
@@ -347,7 +347,7 @@ func TestDynamoDBConnector_LockErrors(t *testing.T) {
 			logger: c.logger, writeClient: c.writeClient, table: "no_such_table_" + cfg.Table,
 			partitionKeyName: "pk", rangeKeyName: "rk", setTimeout: time.Second, lockRetryInterval: time.Millisecond,
 		}
-		_, err := broken.Lock(ctx, "k", time.Second)
+		_, err := broken.Lock(ctx, "k", time.Second, 0)
 		require.ErrorContains(t, err, "failed to acquire lock for key 'k' during attempt")
 
 		dl := &dynamoLock{connector: broken, lockKey: "k:lock"}
@@ -448,7 +448,7 @@ func TestDynamoDBConnector_InitFailures(t *testing.T) {
 		assert.ErrorContains(t, bare.Set(ctx, "pk", "rk", nil, nil), "not initialized")
 		_, err := bare.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 		assert.ErrorContains(t, err, "not initialized")
-		_, err = bare.Lock(ctx, "k", time.Second)
+		_, err = bare.Lock(ctx, "k", time.Second, 0)
 		assert.ErrorContains(t, err, "not initialized")
 		assert.ErrorContains(t, bare.Delete(ctx, "pk", "rk"), "not initialized")
 		_, _, err = bare.List(ctx, ConnectorMainIndex, 1, "")

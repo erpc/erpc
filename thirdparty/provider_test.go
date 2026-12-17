@@ -136,18 +136,18 @@ func TestProviderOverrideMostSpecificWins(t *testing.T) {
 	// Run it many times: a map-order-dependent implementation fails this
 	// probabilistically, which is exactly how the bug hid in production.
 	for i := 0; i < 200; i++ {
-		got, err := p.buildBaseUpstreamConfig("evm:42161")
+		got, err := p.BaseUpstreamConfig("evm:42161")
 		assert.NoError(t, err)
 		assert.Equal(t, "arbitrum-only", got.RateLimitBudget,
 			"exact pattern must beat evm:* and evm:1* every time")
 	}
 	for i := 0; i < 200; i++ {
-		got, err := p.buildBaseUpstreamConfig("evm:1")
+		got, err := p.BaseUpstreamConfig("evm:1")
 		assert.NoError(t, err)
 		assert.Equal(t, "prefix", got.RateLimitBudget,
 			"the longer literal prefix must beat the bare wildcard every time")
 	}
-	got, err := p.buildBaseUpstreamConfig("evm:999")
+	got, err := p.BaseUpstreamConfig("evm:999")
 	assert.NoError(t, err)
 	assert.Equal(t, "shared", got.RateLimitBudget, "the wildcard still applies when nothing more specific matches")
 	assert.Equal(t, []string{"tier:expensive"}, got.Tags)
@@ -214,10 +214,10 @@ func TestProvider_GenerateUpstreamConfigs(t *testing.T) {
 	})
 }
 
-func TestProvider_buildBaseUpstreamConfig(t *testing.T) {
+func TestProvider_BaseUpstreamConfig(t *testing.T) {
 	t.Run("non-evm network gets no evm block and N/A chain id", func(t *testing.T) {
 		p := &Provider{config: &common.ProviderConfig{Id: "p", Vendor: "v", UpstreamIdTemplate: "<PROVIDER>-<EVM_CHAIN_ID>-<NETWORK>"}}
-		got, err := p.buildBaseUpstreamConfig("solana:mainnet")
+		got, err := p.BaseUpstreamConfig("solana:mainnet")
 		require.NoError(t, err)
 		assert.Equal(t, "p-N/A-solana:mainnet", got.Id)
 		assert.Equal(t, "v", got.VendorName)
@@ -233,7 +233,7 @@ func TestProvider_buildBaseUpstreamConfig(t *testing.T) {
 			config:           &common.ProviderConfig{Id: "p", Vendor: "v", Overrides: map[string]*common.UpstreamConfig{"evm:1": override}},
 			upstreamDefaults: defaults,
 		}
-		got, err := p.buildBaseUpstreamConfig("evm:1")
+		got, err := p.BaseUpstreamConfig("evm:1")
 		require.NoError(t, err)
 		assert.Equal(t, "b", got.RateLimitBudget)
 		assert.Equal(t, int64(1), got.Evm.ChainId)
@@ -242,7 +242,7 @@ func TestProvider_buildBaseUpstreamConfig(t *testing.T) {
 		assert.Nil(t, override.Evm, "the provider's override must not be mutated")
 
 		override.Evm = &common.EvmUpstreamConfig{GetLogsAutoSplittingRangeThreshold: 1000}
-		got, err = p.buildBaseUpstreamConfig("evm:1")
+		got, err = p.BaseUpstreamConfig("evm:1")
 		require.NoError(t, err)
 		assert.Equal(t, int64(1000), got.Evm.GetLogsAutoSplittingRangeThreshold, "an override's own threshold wins")
 	})
@@ -251,7 +251,7 @@ func TestProvider_buildBaseUpstreamConfig(t *testing.T) {
 		p := &Provider{config: &common.ProviderConfig{Id: "p", Vendor: "v", Overrides: map[string]*common.UpstreamConfig{
 			"(evm:1": {RateLimitBudget: "broken"},
 		}}}
-		got, err := p.buildBaseUpstreamConfig("evm:1")
+		got, err := p.BaseUpstreamConfig("evm:1")
 		require.NoError(t, err)
 		assert.Empty(t, got.RateLimitBudget)
 	})
@@ -262,7 +262,7 @@ func TestProvider_buildBaseUpstreamConfig(t *testing.T) {
 			"evm:*1": {RateLimitBudget: "star-one"},
 		}}}
 		for range 50 {
-			got, err := p.buildBaseUpstreamConfig("evm:1")
+			got, err := p.BaseUpstreamConfig("evm:1")
 			require.NoError(t, err)
 			assert.Equal(t, "star-one", got.RateLimitBudget)
 		}

@@ -404,6 +404,9 @@ func TestEarliestDetection_SchedulerHandlesPeriodicUpdates(t *testing.T) {
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
+	// The test's requests reach Forward, not a client entry: give the
+	// network the poll demand a client request would (spec §6.8).
+	network.pollDemand.Request()
 
 	forward := func(block string) error {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["` + block + `",false]}`))

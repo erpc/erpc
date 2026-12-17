@@ -128,10 +128,9 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		network := setupTestNetworkWithRetryConfig(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       3,
-				Delay:             common.Duration(50 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(200 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      3,
+				Delay:            common.Duration(50 * time.Millisecond),
+				EmptyResultDelay: common.Duration(200 * time.Millisecond),
 			},
 		)
 
@@ -148,7 +147,8 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(), "result should be empty_set")
 
 		t.Logf("rpc1=%d  rpc2=%d  elapsed=%v", rpc1Calls.Load(), rpc2Calls.Load(), elapsed)
 		assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 should be called exactly once")
@@ -197,10 +197,9 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		network := setupTestNetworkWithRetryConfig(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       3,
-				Delay:             common.Duration(50 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(200 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      3,
+				Delay:            common.Duration(50 * time.Millisecond),
+				EmptyResultDelay: common.Duration(200 * time.Millisecond),
 			},
 		)
 
@@ -217,7 +216,8 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, `"0x"`, jrr.GetResultString())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(), "eth_call 0x is ResultPresent")
 
 		t.Logf("rpc1=%d  rpc2=%d  elapsed=%v", rpc1Calls.Load(), rpc2Calls.Load(), elapsed)
 		assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 should be called exactly once")
@@ -270,10 +270,9 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		network := setupTestNetworkWithRetryConfig(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       2,
-				Delay:             common.Duration(10 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(10 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      2,
+				Delay:            common.Duration(10 * time.Millisecond),
+				EmptyResultDelay: common.Duration(10 * time.Millisecond),
 			},
 		)
 
@@ -333,10 +332,9 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		network := setupTestNetworkWithRetryConfig(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       3,
-				Delay:             common.Duration(50 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(200 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      3,
+				Delay:            common.Duration(50 * time.Millisecond),
+				EmptyResultDelay: common.Duration(200 * time.Millisecond),
 			},
 		)
 
@@ -353,7 +351,8 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.False(t, jrr.IsResultEmptyish(), "result should not be emptyish")
+		assert.Equal(t, `"0xde0b6b3a7640000"`, jrr.GetResultString())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		t.Logf("rpc1=%d  rpc2=%d  elapsed=%v", rpc1Calls.Load(), rpc2Calls.Load(), elapsed)
 		assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 should be called exactly once")
@@ -423,7 +422,8 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, common.ResultEmptySet, resp.ResultPresence())
 
 		t.Logf("rpc1=%d  rpc2=%d  elapsed=%v", rpc1Calls.Load(), rpc2Calls.Load(), elapsed)
 		assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 should be called exactly once")
@@ -431,20 +431,19 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		assert.Less(t, elapsed, 500*time.Millisecond, "should return immediately")
 	})
 
-	t.Run("ExplicitEmptyAcceptList_OverridesDefaults_BothUpstreamsTried", func(t *testing.T) {
+	t.Run("ExplicitAcceptList_IsAdditive_AcceptsUnverifiedBlockReceipts", func(t *testing.T) {
 		util.ResetGock()
 		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		var rpc1Calls, rpc2Calls atomic.Int32
 
-		// eth_getLogs is in the DEFAULT accept list, but the user explicitly
-		// sets EmptyResultAccept to an empty array — meaning "accept nothing".
-		// Both upstreams must be tried (no short-circuit).
+		// eth_getBlockReceipts [] is not proven empty by default, so it sweeps;
+		// adding it to retry.emptyResultAccept explicitly accepts it on the first call.
 		gock.New("http://rpc1.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(r), "eth_getLogs")
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts")
 			}).
 			Persist().
 			Reply(200).
@@ -458,7 +457,7 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
-				return strings.Contains(util.SafeReadBody(r), "eth_getLogs")
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockReceipts")
 			}).
 			Persist().
 			Reply(200).
@@ -478,11 +477,11 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 				MaxAttempts:       2,
 				Delay:             common.Duration(10 * time.Millisecond),
 				EmptyResultDelay:  common.Duration(10 * time.Millisecond),
-				EmptyResultAccept: []string{},
+				EmptyResultAccept: []string{"eth_getBlockReceipts"},
 			},
 		)
 
-		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x100"}]}`)
+		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x1234"]}`)
 		req := common.NewNormalizedRequest(requestBytes)
 		req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
 
@@ -490,13 +489,23 @@ func TestEmptyResultAcceptShortCircuit(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 
-		t.Logf("rpc1=%d  rpc2=%d", rpc1Calls.Load(), rpc2Calls.Load())
-		assert.GreaterOrEqual(t, rpc1Calls.Load(), int32(1), "rpc1 should be called")
-		assert.GreaterOrEqual(t, rpc2Calls.Load(), int32(1), "rpc2 should also be called — empty accept list overrides defaults")
+		assert.Equal(t, int32(1), rpc1Calls.Load(), "rpc1 should be called once")
+		assert.Equal(t, int32(0), rpc2Calls.Load(), "rpc2 should not be called — additive accept list short-circuits")
 	})
 }
 
+// A chain whose header format eRPC reproduces proves an empty block by its
+// hash; one whose format it cannot reproduce (Flow EVM) stays unaccepted by
+// default and trusts the pinned header's transactionsRoot and gasUsed when
+// integrity.trustUnverifiedEmptyBlockHeaders is true.
 func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
+	t.Run("HashRecomputes_Default", func(t *testing.T) { followedEmptyBlock(t, true, false) })
+	t.Run("HashRecomputes_TrustUnverifiedEnabled", func(t *testing.T) { followedEmptyBlock(t, true, true) })
+	t.Run("FormatUnreproducible_Default", func(t *testing.T) { followedEmptyBlock(t, false, false) })
+	t.Run("FormatUnreproducible_TrustUnverifiedEnabled", func(t *testing.T) { followedEmptyBlock(t, false, true) })
+}
+
+func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	fillFetches := func() float64 {
@@ -517,11 +526,18 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	var latestNum atomic.Int64
 	latestNum.Store(0x3e8)
 	// Headers carry no transactions array, as source headers do: only
-	// transactionsRoot and gasUsed prove a block empty, and only in a header
-	// whose hash recomputes. Blocks are held as first answered, so each case
-	// is its own height: 0x3e8 the empty-trie root, 0x3e9 no root, 0x3ea a
-	// root with one transaction, 0x3eb the empty-trie root in a header whose
-	// hash does not recompute.
+	// transactionsRoot == EmptyTrieRoot and gasUsed == 0 prove a block empty,
+	// and only in a header whose hash recomputes or, when
+	// integrity.trustUnverifiedEmptyBlockHeaders is true on an opaque chain
+	// (!headersVerified), on those pinned fields alone.
+	// Heights:
+	//   0x3e7, 0x3e8: empty-trie root, gasUsed=0
+	//   0x3e9: missing transactionsRoot
+	//   0x3ea: non-empty transactionsRoot (1 tx)
+	//   0x3eb: hash mismatch where other headers verify
+	//   0x3ec: unencodable header (unknown field) where other headers verify
+	//   0x3ed: empty-trie root with nonzero gasUsed (must not prove empty!)
+	//   0x3ee: empty-trie root with missing gasUsed (must not prove empty!)
 	headers := make(map[int64]string)
 	hashes := make(map[int64]gethcommon.Hash)
 	var parent gethcommon.Hash
@@ -532,15 +548,24 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		if n == 0x3ea {
 			h.TxHash = gethcommon.HexToHash("0x" + strings.Repeat("ab", 32))
 		}
+		if n == 0x3ed {
+			h.GasUsed = 21000
+		}
 		raw, err := h.MarshalJSON()
 		require.NoError(t, err)
 		var fields map[string]any
 		require.NoError(t, json.Unmarshal(raw, &fields))
-		switch n {
-		case 0x3e9:
+		if n == 0x3e9 {
 			delete(fields, "transactionsRoot")
-		case 0x3eb:
+		}
+		if n == 0x3ee {
+			delete(fields, "gasUsed")
+		}
+		if !recomputes || n == 0x3eb {
 			fields["extraData"] = "0x01"
+		}
+		if n == 0x3ec {
+			fields["unknownOpaqueField"] = "0x1"
 		}
 		raw, err = json.Marshal(fields)
 		require.NoError(t, err)
@@ -557,6 +582,7 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		n, _ := common.HexToInt64(m[1])
 		return n
 	}
+	headerDelay := map[string]time.Duration{"http://rpc1.localhost": 0, "http://rpc2.localhost": 5 * time.Millisecond}
 	for _, host := range []string{"http://rpc1.localhost", "http://rpc2.localhost"} {
 		gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).Reply(200).BodyString(`{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)
 		gock.New(host).Post("").Persist().Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_syncing") }).Reply(200).BodyString(`{"jsonrpc":"2.0","id":1,"result":false}`)
@@ -568,12 +594,13 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 			if n < 0 {
 				n = latestNum.Load()
 			}
-			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + headers[n] + `}`))
+			header, ok := headers[n]
+			if !ok {
+				header = "null"
+			}
+			r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + header + `}`))
 			return r
-		}).BodyString(`{}`)
-		// A block with transactions answers them; an empty one, or rpc1 for
-		// any block, answers an empty array. Receipts come as nodes send
-		// them, traces padded with whitespace.
+		}).BodyString(`{}`).Delay(headerDelay[host])
 		for method, full := range map[string]string{
 			"debug_traceBlockByNumber": `[{"result":{"type":"CALL","gasUsed":"0x0"}}]`,
 			"eth_getBlockReceipts":     `[{"transactionHash":"0x` + strings.Repeat("cd", 32) + `","status":"0x1","logs":[]}]`,
@@ -583,11 +610,16 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 					calls[method].Add(1)
 				}
 				result := full
-				if empty.Load() && (blockRef(util.SafeReadBody(r.Request)) != 0x3ea || host == "http://rpc1.localhost") {
+				ref := blockRef(util.SafeReadBody(r.Request))
+				if empty.Load() && ((ref != 0x3ea && ref != 0x3ed) || host == "http://rpc1.localhost") {
 					result = "[]"
 					if method == "debug_traceBlockByNumber" {
 						result = "[" + strings.Repeat(" ", 128) + "]"
 					}
+				} else if ref == 0x3ed && method == "debug_traceBlockByNumber" {
+					// 0x3ed commits 21000 gas in its header, so rpc2 returns a matching trace
+					// while rpc1's empty array must not short-circuit.
+					result = `[{"result":{"type":"CALL","gasUsed":"0x5208"}}]`
 				}
 				r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
 				return r
@@ -596,16 +628,25 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}, Integrity: &common.IntegrityConfig{IntegritySettings: common.IntegritySettings{Checks: map[string]*common.IntegrityCheckConfig{"traceBlockGasReconciliation": {Enabled: util.BoolPtr(true)}}, Follow: &common.IntegrityFollowConfig{Enabled: util.BoolPtr(true)}}}, Failsafe: []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond)}, Hedge: &common.HedgePolicyConfig{Delay: common.NewStaticDuration(250 * time.Millisecond), MaxCount: 1}}}}
+	integCfg := &common.IntegrityConfig{
+		IntegritySettings: common.IntegritySettings{
+			Checks: map[string]*common.IntegrityCheckConfig{"traceBlockGasReconciliation": {Enabled: util.BoolPtr(true)}},
+			Follow: &common.IntegrityFollowConfig{Enabled: util.BoolPtr(true)},
+		},
+	}
+	if trustUnverified {
+		integCfg.TrustUnverifiedEmptyBlockHeaders = util.BoolPtr(true)
+	}
+	cfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}, Integrity: integCfg, Failsafe: []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond)}, Hedge: &common.HedgePolicyConfig{Delay: common.NewStaticDuration(250 * time.Millisecond), MaxCount: 1}}}}
 	ups := []*common.UpstreamConfig{{Type: common.UpstreamTypeEvm, Id: "rpc1", Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}}, {Type: common.UpstreamTypeEvm, Id: "rpc2", Endpoint: "http://rpc2.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}}}
 	require.NoError(t, cfg.SetDefaults(ups, nil))
 	n := setupTestNetwork(t, ctx, ups, cfg)
 	n.PinUpstreamOrderForTest("rpc1", "rpc2")
-	// As the networks registry does: the reconciler binds each poller to
-	// intake, so its hashed latest answers are the votes the view forms on.
 	n.sources.start(ctx)
-	// The project calls it for a client request; the follow tap starts there.
 	evm.ClientRequested(n)
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		require.NoError(t, u.EvmStatePoller().Poll(ctx))
+	}
 	request := func(method, ref string) *common.NormalizedRequest {
 		params := fmt.Sprintf(`["%s"]`, ref)
 		if method == "debug_traceBlockByNumber" {
@@ -616,14 +657,6 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		r.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
 		return r
 	}
-	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
-	warm := trace("0x3e8")
-	resp, err := n.Forward(ctx, warm)
-	require.NoError(t, err)
-	resp.Release()
-	require.Eventually(t, func() bool { return evm.HasVerifiedEmptyBlock(warm) }, 2*time.Second, 10*time.Millisecond)
-	// Fill holds the pinned chain reorgWindow blocks below the head and
-	// stops there: no resumable tap is open.
 	tracker := evm.ChainTrackerOf(ctx, n, "")
 	window := int64(tracker.ReorgWindow())
 	require.Eventually(t, func() bool {
@@ -635,7 +668,28 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 	from, _, _ := tracker.FollowedRange()
 	require.Equal(t, 0x3e8-window, from, "fill stops reorgWindow blocks below the head")
 	require.Equal(t, fills, fillFetches(), "no fill fetch below reorgWindow")
+	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
+	warm := trace("0x3e8")
+	resp, err := n.Forward(ctx, warm)
+	require.NoError(t, err)
+	resp.Release()
 	empty.Store(true)
+	if !recomputes && !trustUnverified {
+		// Without integrity.trustUnverifiedEmptyBlockHeaders, opaque headers
+		// are not trusted as empty-block proof and normal retries still run.
+		for method, counter := range calls {
+			req := request(method, "0x3e8")
+			require.False(t, evm.HasVerifiedEmptyBlock(req), "opaque header must not verify without trustUnverifiedEmptyBlockHeaders")
+			before := counter.Load()
+			resp, err = n.Forward(fctx(ctx), req)
+			require.NoError(t, err)
+			resp.Release()
+			require.Greater(t, counter.Load()-before, int32(1), "default opaque %s must retry", method)
+		}
+		return
+	}
+	require.True(t, evm.HasVerifiedEmptyBlock(warm))
+	require.True(t, evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3e7")))
 	// 0x3e8 and 0x3e7 are pinned with no transactions, so their empty
 	// traces and receipts are the answer; latest is a tag and 0x100 lies
 	// below the window, so neither is proven.
@@ -661,8 +715,6 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 			t.Logf("method=%s ref=%s calls=%d numberedBlockCalls=%d elapsed=%v", method, ref, got, numberedBlockCalls.Load()-beforeBlock, time.Since(start))
 		}
 	}
-	// With no source, the follow tap's demand makes the tracker ask for
-	// latest each block time: the pins follow the network head.
 	latestNum.Store(0x3ea)
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
 		u.EvmStatePoller().SuggestLatestBlock(0x3ea, time.Now())
@@ -680,7 +732,6 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		require.NoError(t, err)
 		resp.Release()
 		require.Greater(t, counter.Load()-beforeMissing, int32(1), method)
-		t.Logf("method=%s no transactionsRoot calls=%d", method, counter.Load()-beforeMissing)
 		beforeNonempty := counter.Load()
 		resp, err = n.Forward(fctx(ctx), request(method, "0x3ea"))
 		require.False(t, evm.HasVerifiedEmptyBlock(request(method, "0x3ea")), "a transactionsRoot of one transaction proves the block is not empty")
@@ -690,54 +741,64 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		require.Contains(t, jrr.GetResultString(), marker[method], "rpc1's empty array is no answer for a block with a transaction")
 		resp.Release()
 		require.Equal(t, int32(2), counter.Load()-beforeNonempty, method)
-		t.Logf("method=%s known nonempty calls=%d", method, counter.Load()-beforeNonempty)
 	}
-	latestNum.Store(0x3eb)
+	// Advance through 0x3ed so 0x3eb (hash mismatch), 0x3ec (unencodable),
+	// and 0x3ed (nonzero gasUsed) are pinned. (0x3ee, missing gasUsed, is
+	// pinned after the gRPC StreamBlocks check below because StreamBlocks
+	// rejects headers missing gasUsed and closes the resumable tap.)
+	latestNum.Store(0x3ed)
 	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
-		u.EvmStatePoller().SuggestLatestBlock(0x3eb, time.Now())
+		u.EvmStatePoller().SuggestLatestBlock(0x3ed, time.Now())
 	}
 	require.Eventually(t, func() bool {
-		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3eb)
+		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3ed)
 		return ok
 	}, 15*time.Second, 10*time.Millisecond)
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		require.NoError(t, u.EvmStatePoller().Poll(ctx))
+	}
+	// Nonzero gasUsed (0x3ed) never proves a block empty, even on opaque chains
+	// with trustUnverifiedEmptyBlockHeaders enabled.
 	for method, counter := range calls {
-		forged := request(method, "0x3eb")
-		require.False(t, evm.HasVerifiedEmptyBlock(forged), "an empty-trie root in a header whose hash does not recompute proves nothing")
-		beforeForged := counter.Load()
-		resp, err = n.Forward(fctx(ctx), forged)
+		badGas := request(method, "0x3ed")
+		require.False(t, evm.HasVerifiedEmptyBlock(badGas), "header 0x3ed with nonzero gasUsed must not prove empty")
+		before := counter.Load()
+		resp, err = n.Forward(fctx(ctx), badGas)
 		require.NoError(t, err)
 		resp.Release()
-		require.Greater(t, counter.Load()-beforeForged, int32(1), "the empty %s answer is not trusted on that header's word", method)
-		t.Logf("method=%s non-recomputing header calls=%d", method, counter.Load()-beforeForged)
+		require.Greater(t, counter.Load()-before, int32(1), "must sweep %s 0x3ed", method)
 	}
+	if recomputes {
+		// Once any header on the network has verified, neither a hash mismatch
+		// (0x3eb) nor an unencodable header copy (0x3ec) proves a block empty,
+		// even if trustUnverifiedEmptyBlockHeaders is enabled.
+		for _, ref := range []string{"0x3eb", "0x3ec"} {
+			for method, counter := range calls {
+				untrusted := request(method, ref)
+				require.False(t, evm.HasVerifiedEmptyBlock(untrusted), "verifiable network must reject %s (trustUnverified=%v)", ref, trustUnverified)
+				before := counter.Load()
+				resp, err = n.Forward(fctx(ctx), untrusted)
+				require.NoError(t, err)
+				resp.Release()
+				require.Greater(t, counter.Load()-before, int32(1), "verifiable network must sweep %s %s", method, ref)
+			}
+		}
+		if trustUnverified {
+			return
+		}
+	}
+	// Setting retry.emptyResultAccept explicitly is purely additive and never
+	// disables HasVerifiedEmptyBlock proof on proven-empty blocks.
 	for _, tc := range []struct {
-		name    string
-		list    []string
-		inherit bool
-		accept  bool
+		name string
+		list []string
 	}{
-		{"replacedDefault", []string{}, false, false},
-		{"default", nil, false, true},
-		{"inheritedDefault", nil, true, true},
-		{"explicitEmpty", []string{}, false, false},
-		{"inheritedEmpty", []string{}, true, false},
-		{"explicitOther", []string{"eth_call"}, false, false},
-		{"inheritedOther", []string{"eth_call"}, true, false},
-		{"explicitTrace", []string{"debug_traceBlockByNumber"}, false, true},
-		{"inheritedTrace", []string{"debug_traceBlockByNumber"}, true, true},
+		{"explicitEmpty", []string{}},
+		{"explicitOther", []string{"eth_call"}},
+		{"explicitTrace", []string{"debug_traceBlockByNumber"}},
+		{"nilDefault", nil},
 	} {
 		policy := &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond), EmptyResultAccept: tc.list}
-		require.NoError(t, policy.SetDefaults(nil))
-		if tc.name == "replacedDefault" {
-			policy = &common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultDelay: common.Duration(250 * time.Millisecond)}
-			require.NoError(t, policy.SetDefaults(nil))
-			policy.EmptyResultAccept = tc.list
-		}
-		if tc.inherit {
-			child := &common.RetryPolicyConfig{}
-			require.NoError(t, child.SetDefaults(policy.Copy()))
-			policy = child
-		}
 		require.NoError(t, policy.SetDefaults(nil))
 		for _, executor := range n.failsafeExecutors {
 			if executor.cfg == nil || executor.cfg.Retry == nil {
@@ -745,21 +806,12 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 			}
 			executor.cfg.Retry = policy.Copy()
 			executor.emptyResultAccept = policy.EmptyResultAccept
-			if executor.emptyResultAccept == nil {
-				executor.emptyResultAccept = common.DefaultEmptyResultAccept()
-			}
 		}
 		before := traceCalls.Load()
 		resp, err = n.Forward(fctx(ctx), trace("0x3e8"))
 		require.NoError(t, err)
 		resp.Release()
-		got := traceCalls.Load() - before
-		if tc.accept {
-			require.Equal(t, int32(1), got)
-		} else {
-			require.Greater(t, got, int32(1))
-		}
-		t.Logf("policy=%s traceCalls=%d", tc.name, got)
+		require.Equal(t, int32(1), traceCalls.Load()-before, "policy=%s must keep HasVerifiedEmptyBlock active", tc.name)
 	}
 	// The heads since moved the window's top only: one fill fetch per
 	// block of reorgWindow over the whole flow.
@@ -791,4 +843,24 @@ func TestEmptyResultAcceptFollowedEmptyBlock(t *testing.T) {
 		return ok && from == int64(tip.Number)-300
 	}, 10*time.Second, 10*time.Millisecond, "an open resumable tap fills down to maxBackfill")
 	stopStream()
+
+	// Missing gasUsed (0x3ee) also never proves a block empty, even on opaque
+	// chains with trustUnverifiedEmptyBlockHeaders enabled.
+	latestNum.Store(0x3ee)
+	for _, u := range n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId) {
+		u.EvmStatePoller().SuggestLatestBlock(0x3ee, time.Now())
+	}
+	require.Eventually(t, func() bool {
+		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3ee)
+		return ok
+	}, 15*time.Second, 10*time.Millisecond)
+	for method, counter := range calls {
+		missingGas := request(method, "0x3ee")
+		require.False(t, evm.HasVerifiedEmptyBlock(missingGas), "header 0x3ee with missing gasUsed must not prove empty")
+		before := counter.Load()
+		resp, err = n.Forward(fctx(ctx), missingGas)
+		require.NoError(t, err)
+		resp.Release()
+		require.Greater(t, counter.Load()-before, int32(1), "must sweep %s 0x3ee", method)
+	}
 }

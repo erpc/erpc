@@ -24,17 +24,17 @@ type LabeledHistogram struct {
 
 	// state holds the Vec and its matching label projection as one immutable
 	// value, swapped atomically by rebuildInPlace so a concurrent reader never
-	// pairs a Vec with the wrong activeIdx.
+	// pairs a Vec with the wrong projection.
 	state atomic.Pointer[histogramState]
 }
 
 // histogramState is the mutable set a rebuild replaces: the underlying Vec, the
-// schema→retained-position projection that matches its label set, and the
-// holds on its projected series (nil when nothing is projected away).
+// projection that matches its label set, and the holds on its projected series
+// (nil when the projection is the identity).
 type histogramState struct {
-	activeIdx []int
-	vec       *prometheus.HistogramVec
-	holds     *seriesHolds
+	proj  *projection
+	vec   *prometheus.HistogramVec
+	holds *seriesHolds
 }
 
 // NewLabeledHistogram creates a HistogramVec under the current policy without
@@ -52,19 +52,15 @@ func NewLabeledHistogram(opts prometheus.HistogramOpts, schema []string) *Labele
 	return lh
 }
 
-// buildHistogramState resolves the retained label positions under the current
-// policy and builds a Vec projected onto them, using the buckets in opts.
+// buildHistogramState resolves the label projection under the current policy
+// and builds a Vec projected onto it, using the buckets in opts.
 func buildHistogramState(opts prometheus.HistogramOpts, schema []string) *histogramState {
 	family := familyName(opts.Namespace, opts.Subsystem, opts.Name)
-	idx := currentPolicy().labelIndices(family, kindHistogram, schema)
-	active := make([]string, len(idx))
-	for i, j := range idx {
-		active[i] = schema[j]
-	}
+	proj := currentPolicy().projectionFor(family, kindHistogram, schema)
 	return &histogramState{
-		activeIdx: idx,
-		vec:       prometheus.NewHistogramVec(opts, active),
-		holds:     newSeriesHolds(idx, schema),
+		proj:  proj,
+		vec:   prometheus.NewHistogramVec(opts, proj.labels(schema)),
+		holds: newSeriesHolds(proj),
 	}
 }
 
@@ -87,7 +83,7 @@ func (lh *LabeledHistogram) rebuildInPlace(buckets []float64, explicit bool) {
 func (lh *LabeledHistogram) Describe(ch chan<- *prometheus.Desc) { lh.state.Load().vec.Describe(ch) }
 func (lh *LabeledHistogram) Collect(ch chan<- prometheus.Metric) { lh.state.Load().vec.Collect(ch) }
 
-// WithLabelValues accepts values for the FULL schema and filters internally to
+// WithLabelValues accepts values for the FULL schema and projects them onto
 // the labels the current policy retains. Panics on length mismatch to
 // surface miswired call sites immediately.
 func (lh *LabeledHistogram) WithLabelValues(vals ...string) prometheus.Observer {
@@ -96,10 +92,7 @@ func (lh *LabeledHistogram) WithLabelValues(vals ...string) prometheus.Observer 
 			lh.metricName, len(lh.schema), lh.schema, len(vals)))
 	}
 	st := lh.state.Load()
-	if len(st.activeIdx) == len(lh.schema) {
-		return st.vec.WithLabelValues(vals...)
-	}
-	return st.vec.WithLabelValues(project(vals, st.activeIdx)...)
+	return st.vec.WithLabelValues(st.proj.apply(vals)...)
 }
 
 // Reset removes every series, and with them every hold.
@@ -121,7 +114,7 @@ func (lh *LabeledHistogram) AcquireLabelValues(vals ...string) prometheus.Observ
 	if st.holds == nil {
 		return st.vec.WithLabelValues(vals...)
 	}
-	return acquireSeries(st.holds, project(vals, st.activeIdx), st.vec.WithLabelValues)
+	return acquireSeries(st.holds, st.proj.apply(vals), st.vec.WithLabelValues)
 }
 
 // DeleteLabelValues releases the FULL-schema tuple vals, in the same schema
@@ -145,21 +138,17 @@ func (lh *LabeledHistogram) DeleteLabelValues(vals ...string) bool {
 	if st.holds == nil {
 		return st.vec.DeleteLabelValues(vals...)
 	}
-	return st.holds.release(project(vals, st.activeIdx), st.vec.DeleteLabelValues)
+	return st.holds.release(st.proj.apply(vals), st.vec.DeleteLabelValues)
 }
 
-// ActiveLabelValues projects full-schema values down to the retained subset.
-// Useful for callers that want to key their own caches on the effective
-// (post-filter) labels so multiple full-label tuples that resolve to the same
-// underlying series share a single cache entry.
+// ActiveLabelValues projects full-schema values onto the values the underlying
+// Vec takes. Useful for callers that want to key their own caches on the
+// effective (post-projection) labels so multiple full-label tuples that resolve
+// to the same underlying series share a single cache entry.
 func (lh *LabeledHistogram) ActiveLabelValues(vals []string) []string {
 	if len(vals) != len(lh.schema) {
 		panic(fmt.Sprintf("labeled_histogram: %s expected %d label values (%v), got %d",
 			lh.metricName, len(lh.schema), lh.schema, len(vals)))
 	}
-	st := lh.state.Load()
-	if len(st.activeIdx) == len(lh.schema) {
-		return vals
-	}
-	return project(vals, st.activeIdx)
+	return lh.state.Load().proj.apply(vals)
 }

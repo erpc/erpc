@@ -17,7 +17,7 @@ import (
 // of returning a client error a node would not have returned.
 
 func (c *GenericGrpcBdsClient) handleTraceBlock(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := snapshotParams(jrReq)
+	params, err := snapshotParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (c *GenericGrpcBdsClient) handleTraceBlock(ctx context.Context, conn *bdsCo
 // handleParityTraceBlock maps trace_block. Its one param is a block number,
 // a tag, or a 32-byte block hash (Erigon and reth accept a hash).
 func (c *GenericGrpcBdsClient) handleParityTraceBlock(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := snapshotParams(jrReq)
+	params, err := snapshotParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func (c *GenericGrpcBdsClient) handleParityTraceBlock(ctx context.Context, conn 
 }
 
 func (c *GenericGrpcBdsClient) handleTraceTransaction(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := snapshotParams(jrReq)
+	params, err := snapshotParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (c *GenericGrpcBdsClient) handleTraceTransaction(ctx context.Context, conn 
 }
 
 func (c *GenericGrpcBdsClient) handleGetBalance(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := snapshotParams(jrReq)
+	params, err := snapshotParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -210,17 +210,18 @@ func traceOptions(params []interface{}, i int) (*evm.TraceOptions, error) {
 	return opts, nil
 }
 
-// snapshotParams deep-copies the params, as the other handlers do, so a
-// concurrent rewrite of the shared request cannot race the mapping.
-func snapshotParams(jrReq *common.JsonRpcRequest) ([]interface{}, error) {
+// snapshotParams deep-copies the attempt's wire params (common.WireParams),
+// as the other handlers do, so a concurrent rewrite of the shared request
+// cannot race the mapping.
+func snapshotParams(ctx context.Context, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) ([]interface{}, error) {
 	jrReq.RLock()
-	b, err := sonic.Marshal(jrReq.Params)
+	b, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
 	var params []interface{}
-	if err := sonic.Unmarshal(b, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(b, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	return params, nil

@@ -223,11 +223,12 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 	return false, nil, nil
 }
 
-// networkPostForward_trace_filter performs reactive splitting when an upstream
+// networkPostForward_trace_filter normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive splitting when an upstream
 // returns a range-too-large error for a trace_filter/arbtrace_filter request.
 func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.TraceFilterSplitOnError == nil || !*ncfg.Evm.TraceFilterSplitOnError {
@@ -359,24 +360,6 @@ func upstreamPreForward_trace_filter(ctx context.Context, n common.Network, u co
 	return false, nil, nil
 }
 
-// upstreamPostForward_trace_filter normalizes emptyish results (e.g. `null`)
-// into `[]`. Some upstreams return `null` when no traces match, which breaks
-// consumers that decode the result as an array.
-func upstreamPostForward_trace_filter(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.trace_filter", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
-}
-
 // traceFilterSubRequest captures the parameters needed to construct a split
 // trace_filter/arbtrace_filter sub-request.
 type traceFilterSubRequest struct {
@@ -501,6 +484,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 		concurrency = cfg.Evm.TraceFilterSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
+	netSem := getNetworkSplitSemaphore(n, "trace_filter", concurrency)
 
 	recordFailure := func(method string, err error) {
 		telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitFailure,
@@ -514,11 +498,17 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 	}
 
 	for idx, sr := range subRequests {
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(ctx, semaphore, netSem)
+		if slotErr != nil {
+			mu.Lock()
+			recordFailure(sr.method, slotErr)
+			mu.Unlock()
+			break
+		}
 		wg.Add(1)
-		semaphore <- struct{}{}
-		go func(req traceFilterSubRequest, i int) {
+		go func(req traceFilterSubRequest, i int, runCtx context.Context, release func()) {
 			defer wg.Done()
-			defer func() { <-semaphore }()
+			defer release()
 
 			srq, err := BuildTraceFilterRequest(req.method, req.fromBlock, req.toBlock, req.fromAddress, req.toAddress)
 			logger.Debug().
@@ -540,7 +530,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			sbnrq.SetParentRequestId(r.ID())
 			sbnrq.CopyHttpContextFrom(r)
 
-			rs, re := n.Forward(ctx, sbnrq)
+			rs, re := n.Forward(runCtx, sbnrq)
 			if re != nil {
 				mu.Lock()
 				recordFailure(req.method, re)
@@ -573,6 +563,18 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 				return
 			}
 
+			// Validate array shape before counting this split child as successful:
+			// preserve intentional JSON null compatibility, while rejecting any
+			// malformed non-array or missing result (e.g. `"0x"`, `{}`, `""`,
+			// `123`, or omitted result) instead of serving a partial range.
+			if !jrr.IsArrayResult() && !jrr.IsNullResult() {
+				mu.Lock()
+				recordFailure(req.method, fmt.Errorf("unexpected non-array %s split result: %s", req.method, jrr.GetResultString()))
+				mu.Unlock()
+				rs.Release()
+				return
+			}
+
 			mu.Lock()
 			telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitSuccess,
 				n.ProjectId(),
@@ -592,7 +594,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			fromCacheSr[i] = rs.FromCache()
 			mu.Unlock()
 			rs.Release()
-		}(sr, idx)
+		}(sr, idx, slotCtx, releaseSlot)
 	}
 	wg.Wait()
 

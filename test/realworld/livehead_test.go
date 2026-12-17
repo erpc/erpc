@@ -1018,14 +1018,12 @@ func p20Asym() spec {
 }
 
 // P20-asym-slow: P20-asym with the cache on and the selection policy
-// ranking vendor-g, the slowest, first, as the shadow's base-sepolia
-// policy ranks vendors 63-158 ms away above one 9 ms away. A latest read
-// that misses the cache seed at a fresh Head reads the Head's block, which
-// every holder serves, so it goes to the holder the clock measured
-// fastest: the new image's latest-read latency p90 within P19's p90 slack
-// of vendor-a's round trip; as P20-asym, served age within P19's slacks
-// of the old image's, which reads vendor-g, at most p20AsymFetchBound
-// head fetches per new block.
+// ranking vendor-g, the slowest, first. A latest read that misses the
+// cache seed at a fresh Head reads the Head's block in selection order
+// among holders (vendor-g first, not jumping ahead to faster vendor-a),
+// while served age and latency stay within P19's slacks of the old
+// image's (which also reads vendor-g), at most p20AsymFetchBound head
+// fetches per new block and no more upstream requests.
 func p20AsymSlow() spec {
 	sp := p20Asym()
 	sp.name = "P20-asym-slow"
@@ -1039,23 +1037,121 @@ func p20AsymSlow() spec {
 		s.judgeAgeLatency(&b, reads, imgs, from, to)
 		s.judgeFetches(&b, "over the run", all, p20AsymFetchBound)
 		s.judgeRequests(&b, all)
-		bound := p20FastRTT + p19P90Slack
-		for i, rd := range reads {
-			if rd.name != viewLatest {
+		// Verify directly that an uncached numbered-head client read routes to
+		// policy-first http-g when both http-g and faster http-a hold the head.
+		// Using full=true isolates the client read from tracker head fetches
+		// (which always send full=false) and from the aggregate checks above.
+		for _, p := range s.h.pods {
+			if p.old {
 				continue
 			}
-			var took []time.Duration
-			for _, im := range imgs[i] {
-				if s.h.pods[im.pod].old {
+			dialUncached := func(sel string) *rpc.Client {
+				opts := []rpc.ClientOption{
+					rpc.WithHTTPClient(p.httpc),
+					rpc.WithHeader("X-ERPC-Skip-Cache-Read", "true"),
+				}
+				if sel != "" {
+					opts = append(opts,
+						rpc.WithHeader("X-ERPC-Use-Upstream", sel),
+						rpc.WithHeader("X-ERPC-Skip-Interpolation", "true"),
+					)
+				}
+				c, err := rpc.DialOptions(s.ctx, p.httpURL(s.project, s.chain.ID()), opts...)
+				if err != nil {
+					s.t.Fatal(err)
+				}
+				return c
+			}
+			c := dialUncached("")
+			defer c.Close()
+			warmG := dialUncached(s.upstream("http-g"))
+			defer warmG.Close()
+			warmA := dialUncached(s.upstream("http-a"))
+			defer warmA.Close()
+
+			probed := false
+			for range 5 {
+				var bn hexutil.Uint64
+				if err := s.call(p.idx, &bn, "eth_blockNumber"); err != nil {
+					s.violate(s.name, "pod-%d: eth_blockNumber before numbered head routing check: %v", p.idx+1, err)
+					probed = true
+					break
+				}
+				head := uint64(bn)
+				if head == 0 || s.vendors["http-g"].Head().Number < head || s.vendors["http-a"].Head().Number < head {
+					s.blocks(1)
 					continue
 				}
-				im.mu.Lock()
-				took = append(took, im.took...)
-				im.mu.Unlock()
+				// Ensure pod p holds verified head evidence at head for both http-g
+				// and http-a (full=false so NumberCalls(..., true, ...) counts
+				// only the unpinned full=true client read below). Retry setup
+				// unless both warm-ups return >= head AND pod p's per-upstream
+				// head metrics reflect >= head while the lane head stays steady.
+				warmOK := true
+				for _, wc := range []*rpc.Client{warmG, warmA} {
+					var hdr struct {
+						Number hexutil.Uint64 `json:"number"`
+					}
+					wctx, wcancel := context.WithTimeout(s.ctx, httpCheckWait)
+					werr := wc.CallContext(wctx, &hdr, "eth_getBlockByNumber", "latest", false)
+					wcancel()
+					if werr != nil || uint64(hdr.Number) < head {
+						warmOK = false
+						break
+					}
+				}
+				if !warmOK {
+					continue
+				}
+				bothHeld := false
+				for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(scrapeEvery) {
+					vG, okG := s.metric(p.idx, "erpc_upstream_latest_block_number", map[string]string{"upstream": s.upstream("http-g")})
+					vA, okA := s.metric(p.idx, "erpc_upstream_latest_block_number", map[string]string{"upstream": s.upstream("http-a")})
+					if okG && okA && vG >= float64(head) && vA >= float64(head) {
+						bothHeld = true
+						break
+					}
+				}
+				if !bothHeld {
+					continue
+				}
+				var bnAfter hexutil.Uint64
+				if err := s.call(p.idx, &bnAfter, "eth_blockNumber"); err != nil || uint64(bnAfter) != head {
+					continue
+				}
+				from := time.Now()
+				var raw json.RawMessage
+				ctx, cancel := context.WithTimeout(s.ctx, httpCheckWait)
+				callErr := c.CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.EncodeUint64(head), true)
+				cancel()
+				to := time.Now()
+				if callErr != nil {
+					s.violate(s.name, "pod-%d: uncached numbered head read eth_getBlockByNumber(%d, true): %v", p.idx+1, head, callErr)
+					probed = true
+					break
+				}
+				// Verify the lane head did not advance during the probe; if it
+				// moved, retry so the routing check only judges requests that
+				// targeted the pod's current head at routing time.
+				var bnPost hexutil.Uint64
+				if err := s.call(p.idx, &bnPost, "eth_blockNumber"); err != nil || uint64(bnPost) != head {
+					continue
+				}
+				if canon := s.chain.CanonAt(head); canon != nil && answerHash(raw, nil) != canon.Hash.Hex() {
+					s.violate(s.name, "pod-%d: uncached numbered head read eth_getBlockByNumber(%d, true) returned %s, want %s", p.idx+1, head, answerHash(raw, nil), canon.Hash.Hex())
+				}
+				gotG := s.vendors["http-g"].NumberCalls(head, true, from, to)
+				gotA := s.vendors["http-a"].NumberCalls(head, true, from, to)
+				gotAll := s.dispatches(head, true, from, to)
+				fmt.Fprintf(&b, "pod-%d uncached numbered head read at %d (full=true): http-g=%d http-a=%d total=%d\n", p.idx+1, head, gotG, gotA, gotAll)
+				if gotG == 0 || gotAll != gotG {
+					s.violate(s.name, "pod-%d: uncached numbered head read at %d routed to http-g=%d http-a=%d total=%d (expected only policy-first http-g)", p.idx+1, head, gotG, gotA, gotAll)
+				}
+				probed = true
+				break
 			}
-			slices.Sort(took)
-			if p90 := pctl(took, 90); p90 > bound {
-				s.violate(s.name, "%s", s.h.host.verdict(from, to, fmt.Sprintf("new image %s latency p90 %s, above vendor-a's round trip + P19's p90 slack, %s", rd.name, p90, bound)))
+			if !probed {
+				s.violate("harness", "pod-%d: could not complete uncached numbered head routing check while head stayed steady", p.idx+1)
 			}
 		}
 		s.logf("%s", b.String())
@@ -1114,7 +1210,7 @@ func p20Zora() spec {
 // block p20ZoraLagBlocks blocks late, as unichain-testnet's flashblocks
 // vendor (61 ms, the fastest) stood 5 blocks behind the Head. Its fresh
 // reports show it behind, so latest reads go to the vendors holding the
-// Head, fastest first; read first, its answer below the Head made each
+// Head, in selection order; read first, its answer below the Head made each
 // read a second call by number. Same bounds as P20-zora.
 func p20ZoraLag() spec {
 	ups := append(slices.Clone(p20ZoraUps), freshUp{"http-e", "vendor-e", 2 * time.Millisecond, 10 * time.Second, 0, p20ZoraLagBlocks * p20AsymBlockTime})

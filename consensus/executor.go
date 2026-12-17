@@ -154,8 +154,11 @@ func (e *executor) Run(
 	// upstream (req.UpstreamIdx is still 0), so the reorder takes effect.
 	// Best-effort: shortfalls fall through to lowParticipantsBehavior /
 	// agreementThreshold like organic low participation.
+	promotedCount := 0
 	if len(e.config.requiredParticipants) > 0 {
-		if reordered := reorderForParticipantQuota(originalReq.Upstreams(), e.config.requiredParticipants); len(reordered) > 0 {
+		var reordered []common.Upstream
+		reordered, promotedCount = reorderForParticipantQuotaWithCount(originalReq.Upstreams(), e.config.requiredParticipants)
+		if len(reordered) > 0 {
 			originalReq.SetUpstreams(reordered)
 		}
 	}
@@ -193,6 +196,7 @@ func (e *executor) Run(
 		in,
 		startTime,
 		consensusSpan,
+		promotedCount,
 	)
 	if out == nil {
 		return nil, nil
@@ -220,6 +224,7 @@ func (e *executor) executeConsensus(
 	in inner,
 	startTime time.Time,
 	consensusSpan trace.Span,
+	promotedCount int,
 ) *slotResult {
 	ctx, collectionSpan := common.StartDetailSpan(ctx, "Consensus.CollectResponses")
 	// NOTE: collectionSpan.End() is owned by runAnalyzer (in its deferred
@@ -253,20 +258,18 @@ func (e *executor) executeConsensus(
 		}
 	}()
 
-	// Spawn only as many participants as configured by policy
+	// Spawn only as many participants as configured by policy. In lazyParticipants
+	// mode, launch the minimum initial wave that can reach an unassailable quorum
+	// and hold reserve tiebreaker slots until a failure, empty result, dispute, or
+	// tiebreakerDelay requires them.
 	maxToSpawn := e.maxParticipants
 	if maxToSpawn <= 0 {
 		maxToSpawn = 1
 	}
-	// Record on the request's ExecState that THIS request went through
-	// the consensus executor and how many participants we spawned. Read
-	// downstream by diagnostic surfaces (admin endpoints, response
-	// headers, the simulator's lifecycle drawer) so operators can tell
-	// "this request was a consensus race" from "this was a hedge race"
-	// — the two look similar in the per-attempt log otherwise.
-	if st := originalReq.ExecState(); st != nil {
-		st.ConsensusSlots.Add(int32(maxToSpawn))
-	}
+	method, _ := originalReq.Method()
+	initialWave := e.computeInitialParticipants(maxToSpawn, method, promotedCount)
+	lazyMode := initialWave < maxToSpawn
+
 	responseChan := make(chan *execResult, maxToSpawn)
 	pace := newRoundPace(maxToSpawn)
 	// Per-slot cancellable child contexts let us cancel losers explicitly.
@@ -275,15 +278,23 @@ func (e *executor) executeConsensus(
 	// AND has the request bound for downstream helpers that read
 	// common.RequestContextKey.
 	attemptCancels := make([]context.CancelFunc, maxToSpawn)
-	for i := 0; i < maxToSpawn; i++ {
+	spawnSlot := func(idx int) {
+		// Record on the request's ExecState how many participants actually ran
+		// (read by X-ERPC-Consensus-Slots and diagnostic surfaces).
+		if st := originalReq.ExecState(); st != nil {
+			st.ConsensusSlots.Add(1)
+		}
 		slotCtx := context.WithValue(cancellableCtx, common.RequestContextKey, originalReq)
 		// Mark the slot so upstream attempts made under it are attributed to
 		// consensus fan-out (Reason = consensus_slot) in the attempt log,
 		// the X-ERPC-Upstreams trace, and erpc_upstream_selection_total.
 		slotCtx = common.WithConsensusSlot(slotCtx)
-		slotCtx = common.WithSlotPace(slotCtx, pace.slots[i])
-		slotCtx, attemptCancels[i] = context.WithCancel(slotCtx)
-		go e.executeParticipant(slotCtx, lg, labels, in, originalReq, i, responseChan, pace)
+		slotCtx = common.WithSlotPace(slotCtx, pace.slots[idx])
+		slotCtx, attemptCancels[idx] = context.WithCancel(slotCtx)
+		go e.executeParticipant(slotCtx, lg, labels, in, originalReq, idx, responseChan, pace)
+	}
+	for i := 0; i < initialWave; i++ {
+		spawnSlot(i)
 	}
 
 	// outcomeCh is buffered so the analyzer can signal the caller and
@@ -301,8 +312,9 @@ func (e *executor) executeConsensus(
 	// a closed file.
 	inflightAnalyzers.add()
 	go e.runAnalyzer(
-		ctx, lg, originalReq, labels,
-		responseChan, attemptCancels, maxToSpawn, cancelRemaining,
+		ctx, cancellableCtx, lg, originalReq, labels,
+		responseChan, attemptCancels, initialWave, maxToSpawn, lazyMode,
+		spawnSlot, cancelRemaining,
 		outcomeCh, analyzerDone, collectionSpan, pace,
 	)
 
@@ -397,12 +409,16 @@ func (e *executor) handleCallerAbandoned(
 // panic handler preserves this invariant.
 func (e *executor) runAnalyzer(
 	ctx context.Context,
+	roundCtx context.Context,
 	lg *zerolog.Logger,
 	originalReq *common.NormalizedRequest,
 	labels metricsLabels,
 	responseChan <-chan *execResult,
 	attemptCancels []context.CancelFunc,
+	initialSpawned int,
 	maxToSpawn int,
+	lazyMode bool,
+	spawnSlot func(idx int),
 	cancelRemaining func(),
 	outcomeCh chan<- consensusOutcome,
 	analyzerDone chan<- struct{},
@@ -460,14 +476,113 @@ func (e *executor) runAnalyzer(
 	// arm-timer logic treats 0 as "no cap".
 	maxWaitOnResult := e.config.maxWaitOnResult.ResolveForRequest(originalReq)
 	maxWaitOnEmpty := e.config.maxWaitOnEmpty.ResolveForRequest(originalReq)
+	tiebreakerDelay := e.config.tiebreakerDelay.ResolveForRequest(originalReq)
+	spawned := initialSpawned
+
+	var waitDeadline time.Time
+	var waitCapBudget time.Duration
+	var waitTimer *time.Timer
+	var tiebreakerDeadline time.Time
+	var tiebreakerTimer *time.Timer
+	stopTiebreakerTimer := func() {
+		if tiebreakerTimer != nil {
+			if !tiebreakerTimer.Stop() {
+				select {
+				case <-tiebreakerTimer.C:
+				default:
+				}
+			}
+			tiebreakerTimer = nil
+		}
+		tiebreakerDeadline = time.Time{}
+	}
+	armTiebreaker := func(d time.Time) {
+		if !lazyMode || spawned >= maxToSpawn || d.IsZero() {
+			return
+		}
+		if !tiebreakerDeadline.IsZero() && !d.Before(tiebreakerDeadline) {
+			return
+		}
+		tiebreakerDeadline = d
+		remaining := time.Until(tiebreakerDeadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+		if tiebreakerTimer == nil {
+			tiebreakerTimer = time.NewTimer(remaining)
+		} else {
+			if !tiebreakerTimer.Stop() {
+				select {
+				case <-tiebreakerTimer.C:
+				default:
+				}
+			}
+			tiebreakerTimer.Reset(remaining)
+		}
+	}
+	tiebreakerTimerC := func() <-chan time.Time {
+		if tiebreakerTimer == nil {
+			return nil
+		}
+		return tiebreakerTimer.C
+	}
+	// extendWaitCapForReserve preserves the full vote budget of whichever wait
+	// cap armed waitDeadline when a lazy reserve slot launches, so an agreeing
+	// reserve with normal latency (< active cap) does not miss the cap and turn
+	// an eager quorum into low-participants, while never switching to a longer
+	// secondary cap (e.g. extending a 40ms maxWaitOnEmpty cap to 200ms maxWaitOnResult).
+	extendWaitCapForReserve := func() {
+		if waitDeadline.IsZero() || waitCapBudget <= 0 {
+			return
+		}
+		extended := time.Now().Add(waitCapBudget)
+		if !extended.After(waitDeadline) {
+			return
+		}
+		waitDeadline = extended
+		remaining := time.Until(waitDeadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+		if waitTimer == nil {
+			waitTimer = time.NewTimer(remaining)
+		} else {
+			if !waitTimer.Stop() {
+				select {
+				case <-waitTimer.C:
+				default:
+				}
+			}
+			waitTimer.Reset(remaining)
+		}
+	}
+	spawnReserve := func() bool {
+		if spawned >= maxToSpawn || roundCtx.Err() != nil {
+			return false
+		}
+		spawnSlot(spawned)
+		spawned++
+		extendWaitCapForReserve()
+		if spawned >= maxToSpawn {
+			stopTiebreakerTimer()
+		}
+		return true
+	}
+	if lazyMode && spawned < maxToSpawn && tiebreakerDelay > 0 {
+		armTiebreaker(time.Now().Add(tiebreakerDelay))
+	}
 
 	// waitDeadline tracks the earliest of:
 	//   - first-response-ever  + maxWaitOnEmpty   (only set when > 0)
 	//   - first-non-empty-resp + maxWaitOnResult  (only set when > 0)
 	// A zero value means "no cap, wait for every participant".
-	var waitDeadline time.Time
-	var waitTimer *time.Timer
-	armTimer := func(d time.Time) {
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
+		}
+		stopTiebreakerTimer()
+	}()
+	armTimer := func(d time.Time, budget time.Duration) {
 		if d.IsZero() {
 			return
 		}
@@ -475,6 +590,7 @@ func (e *executor) runAnalyzer(
 			return
 		}
 		waitDeadline = d
+		waitCapBudget = budget
 		remaining := time.Until(waitDeadline)
 		if remaining < 0 {
 			remaining = 0
@@ -501,6 +617,27 @@ func (e *executor) runAnalyzer(
 		if maxWaitOnEmpty <= 0 && maxWaitOnResult <= 0 {
 			return
 		}
+		// Tx broadcasts short-circuit immediately on the first valid tx
+		// hash/signature (sendrawtx_first_success). Transient infrastructure
+		// failures (429/503/500/timeouts/-32005/unsupported/missing-data) and
+		// malformed acks carry no signal about tx validity and must never arm
+		// maxWaitOnEmpty to cut off slower broadcasters. Genuine deterministic
+		// client/nonce/execution rejections still arm maxWaitOnEmpty so invalid
+		// transactions stay latency-bounded across wide fan-out sets while
+		// giving peers until the cap to accept on mempool/nonce/blockhash skew.
+		if isTxBroadcastMethod(labels.method) {
+			if resp == nil || resp.Err == nil {
+				return
+			}
+			isTxRejection := common.HasErrorCode(
+				resp.Err,
+				common.ErrCodeEndpointClientSideException,
+				common.ErrCodeEndpointNonceException,
+			) || isConsensusValidError(resp.Err)
+			if !isTxRejection {
+				return
+			}
+		}
 		// Results that never reached an upstream (config-static skips like
 		// ignored methods or shadow upstreams, and empty-cursor outcomes —
 		// see isNoAttemptResult) are produced locally in microseconds and
@@ -512,7 +649,11 @@ func (e *executor) runAnalyzer(
 		// participants are still in flight. The collection loop still
 		// counts these results toward maxToSpawn, so rounds where every
 		// participant skips terminate immediately without any cap.
-		if isNoAttemptResult(resp) {
+		// Local pre-execution refusals (-38026 ClientLimitExceededError) also
+		// return in milliseconds before executing EVM gas and carry no signal
+		// about how long a higher-cap participant needs to run the simulation;
+		// arming maxWaitOnEmpty off them would cancel a capable node mid-run.
+		if isNoAttemptResult(resp) || (resp != nil && isClientLimitExceededError(resp.Err)) {
 			return
 		}
 		// The caps mean "a usable answer is in hand; stragglers get this
@@ -539,12 +680,12 @@ func (e *executor) runAnalyzer(
 		now := time.Now()
 		// First response from an actual upstream attempt arms maxWaitOnEmpty.
 		if maxWaitOnEmpty > 0 && waitDeadline.IsZero() {
-			armTimer(now.Add(maxWaitOnEmpty))
+			armTimer(now.Add(maxWaitOnEmpty), maxWaitOnEmpty)
 		}
 		// A non-empty result arms (or tightens) maxWaitOnResult.
 		if maxWaitOnResult > 0 && resp != nil && resp.Err == nil &&
-			resp.Result != nil && !resp.Result.IsResultEmptyish(ctx) {
-			armTimer(now.Add(maxWaitOnResult))
+			resp.Result != nil && resultResponseType(ctx, resp.Result) == ResponseTypeNonEmpty {
+			armTimer(now.Add(maxWaitOnResult), maxWaitOnResult)
 		}
 	}
 
@@ -559,9 +700,30 @@ func (e *executor) runAnalyzer(
 	// idleCapped marks a round the wait cap ended before it fired: every
 	// slot still out was idle past the cap, so none could answer in time.
 	idleCapped := false
+	// capFired marks an expired wait cap. The loop then takes the replies
+	// already delivered and stops once none is left: select picks at random
+	// among ready cases, so the timer can beat a reply that arrived while
+	// the loop analysed an earlier one.
+	capFired := false
 	endIfIdle := func(received int) bool {
-		if shortCircuited || !pace.idleThrough(waitDeadline, received) {
+		if shortCircuited || capFired || !pace.idleThrough(waitDeadline, received, spawned) {
 			return false
+		}
+		// If every currently-spawned slot still out is sleeping past waitDeadline
+		// and reserve tiebreaker slots exist, wake a reserve slot instead of
+		// ending the round prematurely.
+		if lazyMode && spawned < maxToSpawn {
+			if spawnReserve() {
+				if spawned < maxToSpawn {
+					if tiebreakerDelay > 0 {
+						armTiebreaker(time.Now().Add(tiebreakerDelay))
+					}
+					if !waitDeadline.IsZero() {
+						armTiebreaker(time.Now().Add(time.Until(waitDeadline) / 2))
+					}
+				}
+				return false
+			}
 		}
 		waitCapped = true
 		idleCapped = true
@@ -571,22 +733,53 @@ func (e *executor) runAnalyzer(
 		return true
 	}
 
-	// Collect responses. Every participant is guaranteed to write exactly
+	syncTiebreakerWithWaitDeadline := func() {
+		if !lazyMode || spawned >= maxToSpawn || waitDeadline.IsZero() {
+			return
+		}
+		rem := time.Until(waitDeadline)
+		if rem <= 0 {
+			return
+		}
+		armTiebreaker(time.Now().Add(rem / 2))
+	}
+
+	// Collect responses. Every spawned participant is guaranteed to write exactly
 	// once to responseChan (see executeParticipant: all exit paths + panic
 	// recovery write; channel is buffered to maxToSpawn so writes never block).
-	for received := 0; received < maxToSpawn; {
+	for received := 0; received < spawned; {
 		var resp *execResult
-		select {
-		case resp = <-responseChan:
-			received++
-		case <-timerC():
-			// Wait cap fired — resolve with what we have.
-			waitCapped = true
-			if !e.config.fireAndForget {
-				cancelAttempts()
+		if capFired {
+			select {
+			case resp = <-responseChan:
+				received++
+			default:
+				waitCapped = true
+				if !e.config.fireAndForget {
+					cancelAttempts()
+				}
 			}
-		case <-pace.wake:
-			endIfIdle(received)
+		} else {
+			select {
+			case resp = <-responseChan:
+				received++
+			case <-timerC():
+				capFired = true
+				stopTiebreakerTimer()
+			case <-tiebreakerTimerC():
+				tiebreakerTimer = nil
+				tiebreakerDeadline = time.Time{}
+				if !shortCircuited && spawned < maxToSpawn {
+					if spawnReserve() && spawned < maxToSpawn {
+						if tiebreakerDelay > 0 {
+							armTiebreaker(time.Now().Add(tiebreakerDelay))
+						}
+						syncTiebreakerWithWaitDeadline()
+					}
+				}
+			case <-pace.wake:
+				endIfIdle(received)
+			}
 		}
 		if waitCapped {
 			break
@@ -614,9 +807,14 @@ func (e *executor) runAnalyzer(
 		analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
-		if reason, ok := e.shouldShortCircuit(winner, analysis); ok {
+		if reason, ok := e.shouldShortCircuit(winner, analysis); ok &&
+			(!lazyMode ||
+				(reason != "unassailable_lead" && reason != "consensus_error_threshold") ||
+				(reason == "unassailable_lead" && spawned >= maxToSpawn) ||
+				hasStrictLeadOverRemaining(analysis, maxToSpawn)) {
 			shortCircuited = true
 			shortCircuitReason = reason
+			stopTiebreakerTimer()
 
 			markWinningParticipants(originalReq, winner, analysis)
 			// Release caller immediately. The winner won't change even if
@@ -626,10 +824,20 @@ func (e *executor) runAnalyzer(
 			if e.config.fireAndForget {
 				lg.Debug().
 					Str("reason", reason).
-					Int("remaining", maxToSpawn-received).
+					Int("remaining", spawned-received).
 					Msg("fire-and-forget mode: remaining requests complete in background")
 			} else {
 				cancelAttempts()
+			}
+		} else if lazyMode && !capFired && spawned < maxToSpawn {
+			target := e.neededParticipants(analysis, received, spawned, maxToSpawn)
+			for spawned < target {
+				if !spawnReserve() {
+					break
+				}
+			}
+			if spawned < maxToSpawn {
+				syncTiebreakerWithWaitDeadline()
 			}
 		}
 		// A slot may have gone idle before this response armed the cap.
@@ -640,6 +848,7 @@ func (e *executor) runAnalyzer(
 	if waitTimer != nil {
 		waitTimer.Stop()
 	}
+	stopTiebreakerTimer()
 
 	// All participants accounted for, or wait-cap returned early with a
 	// partial bag. If no short-circuit already released the caller,
@@ -670,6 +879,8 @@ func (e *executor) runAnalyzer(
 		attribute.Bool("short_circuited", shortCircuited),
 		attribute.Bool("wait_capped", waitCapped),
 		attribute.Bool("idle_capped", idleCapped),
+		attribute.Bool("lazy_participants", lazyMode),
+		attribute.Int("participants.spawned", spawned),
 		attribute.Int("responses.collected", len(responses)),
 	)
 
@@ -709,7 +920,7 @@ func (e *executor) runAnalyzer(
 		// was idle past the cap, so the round ended before the cap fired).
 		trigger := "empty"
 		for _, r := range responses {
-			if r != nil && r.Err == nil && r.Result != nil && !r.Result.IsResultEmptyish(ctx) {
+			if r != nil && r.Err == nil && r.Result != nil && resultResponseType(ctx, r.Result) == ResponseTypeNonEmpty {
 				trigger = "result"
 				break
 			}
@@ -858,21 +1069,181 @@ func newRoundPace(n int) *roundPace {
 // falls before deadline, the cap never fires: the round returns what it holds
 // instead of a timeout error, since no slot could answer before either. A zero
 // deadline means no cap is armed: the round waits for every slot.
-func (p *roundPace) idleThrough(deadline time.Time, received int) bool {
+func (p *roundPace) idleThrough(deadline time.Time, received int, spawned int) bool {
 	if deadline.IsZero() {
 		return false
 	}
+	if spawned > len(p.slots) {
+		spawned = len(p.slots)
+	}
 	delivered := 0
-	for i, s := range p.slots {
+	for i := 0; i < spawned; i++ {
 		if p.delivered[i].Load() {
 			delivered++
 			continue
 		}
-		if !s.IdleThrough(deadline) {
+		if !p.slots[i].IdleThrough(deadline) {
 			return false
 		}
 	}
-	return delivered == received && delivered < len(p.slots)
+	return delivered == received && delivered < spawned
+}
+
+// hasStrictLeadOverRemaining reports whether the leading non-empty valid group
+// holds a STRICT lead over every other valid group plus all remaining
+// uncollected participants (lead > maxToSpawn - collected). Required before
+// skipping unspawned lazy reserves so an even-N split quorum (e.g. A/A vs B/B
+// in 2-of-4) cannot be silently suppressed.
+func hasStrictLeadOverRemaining(a *consensusAnalysis, maxToSpawn int) bool {
+	if a == nil {
+		return false
+	}
+	best := a.getBestByCount()
+	if best == nil || (best.ResponseType != ResponseTypeNonEmpty && best.ResponseType != ResponseTypeConsensusError) {
+		return false
+	}
+	secondCount := 0
+	for _, g := range a.getValidGroups() {
+		if g.Hash == best.Hash {
+			continue
+		}
+		if g.Count > secondCount {
+			secondCount = g.Count
+		}
+	}
+	remaining := maxToSpawn - a.collectedResponses
+	return best.Count-secondCount > remaining
+}
+
+// computeInitialParticipants returns the number of consensus participant slots
+// to launch at t=0. When lazyParticipants is disabled or short-circuiting /
+// wait-cap arming depends on full composition (fireAndForget,
+// preferLargerResponses, tx broadcasts, preferHighestValueFor on this method,
+// or requiredParticipants with minAgreement > 0), it returns maxToSpawn (eager).
+// Otherwise it returns the smallest wave that can satisfy agreementThreshold,
+// achieve a STRICT majority over all unspawned reserves (2*W > maxToSpawn, so
+// an even-N split quorum can never be suppressed), and include all promoted
+// participation-only requiredParticipants upfront.
+func (e *executor) computeInitialParticipants(maxToSpawn int, method string, promotedCount int) int {
+	if !e.config.lazyParticipants || maxToSpawn <= 1 {
+		return maxToSpawn
+	}
+	if e.config.fireAndForget || e.config.preferLargerResponses || isTxBroadcastMethod(method) {
+		return maxToSpawn
+	}
+	if _, ok := methodFields(e.config.preferHighestValueFor, method); ok {
+		return maxToSpawn
+	}
+	if anyAgreementQuota(e.config.requiredParticipants) {
+		return maxToSpawn
+	}
+	threshold := e.config.agreementThreshold
+	if threshold < 1 {
+		threshold = 1
+	}
+	initial := threshold
+	if strictMajorityMin := maxToSpawn/2 + 1; strictMajorityMin > initial {
+		initial = strictMajorityMin
+	}
+	if promotedCount > initial {
+		initial = promotedCount
+	}
+	if initial >= maxToSpawn {
+		return maxToSpawn
+	}
+	return initial
+}
+
+// neededParticipants computes the minimum total spawned participant count
+// needed for the round to still reach a strictly unassailable quorum (or
+// advance after the current wave finishes without short-circuiting). Never
+// shrinks below spawned and never exceeds maxToSpawn.
+func (e *executor) neededParticipants(analysis *consensusAnalysis, received, spawned, maxToSpawn int) int {
+	target := spawned
+	if received >= spawned && spawned < maxToSpawn {
+		target = spawned + 1
+	}
+	if analysis == nil {
+		if target > maxToSpawn {
+			return maxToSpawn
+		}
+		return target
+	}
+
+	threshold := e.config.agreementThreshold
+	if threshold < 1 {
+		threshold = 1
+	}
+
+	var bestNonEmptyGroup *responseGroup
+	for _, g := range analysis.getValidGroups() {
+		if g.ResponseType == ResponseTypeNonEmpty && (bestNonEmptyGroup == nil || g.Count > bestNonEmptyGroup.Count) {
+			bestNonEmptyGroup = g
+		}
+	}
+	bestNonEmpty := 0
+	if bestNonEmptyGroup != nil {
+		bestNonEmpty = bestNonEmptyGroup.Count
+	}
+	secondOtherForNonEmpty := 0
+	for _, g := range analysis.getValidGroups() {
+		if bestNonEmptyGroup != nil && g.Hash == bestNonEmptyGroup.Hash {
+			continue
+		}
+		if g.Count > secondOtherForNonEmpty {
+			secondOtherForNonEmpty = g.Count
+		}
+	}
+
+	needThreshold := received + max(threshold-bestNonEmpty, 0)
+	// Require strict lead over all remaining unspawned slots:
+	// (bestNonEmpty + spawned - received) - secondOther > maxToSpawn - spawned
+	// <=> 2*spawned > maxToSpawn + received + secondOther - bestNonEmpty
+	needLead := (maxToSpawn+received+secondOtherForNonEmpty-bestNonEmpty)/2 + 1
+	need := max(needThreshold, needLead)
+
+	acceptMostCommon := e.config.disputeBehavior == common.ConsensusDisputeBehaviorAcceptMostCommonValidResult ||
+		e.config.lowParticipantsBehavior == common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult
+	canShortCircuitErr := !(acceptMostCommon && (e.config.preferNonEmpty || e.config.preferLargerResponses))
+	if canShortCircuitErr {
+		var bestErrGroup *responseGroup
+		for _, g := range analysis.getValidGroups() {
+			if g.ResponseType == ResponseTypeConsensusError && (bestErrGroup == nil || g.Count > bestErrGroup.Count) {
+				bestErrGroup = g
+			}
+		}
+		// Only let an actual observed consensus-error group reduce the
+		// replacement target; a hypothetical error quorum (bestErr == 0) must
+		// not postpone recovering from an infrastructure failure, and the
+		// error group must also achieve a strict lead over unspawned reserves
+		// so reserves that could outvote it (e.g. E/E/A + A/A) are never skipped.
+		if bestErrGroup != nil && bestErrGroup.Count > 0 {
+			bestErr := bestErrGroup.Count
+			secondOtherForErr := 0
+			for _, g := range analysis.getValidGroups() {
+				if g.Hash == bestErrGroup.Hash {
+					continue
+				}
+				if g.Count > secondOtherForErr {
+					secondOtherForErr = g.Count
+				}
+			}
+			needErrThreshold := received + max(threshold-bestErr, 0)
+			needErrLead := (maxToSpawn+received+secondOtherForErr-bestErr)/2 + 1
+			needErr := max(needErrThreshold, needErrLead)
+			if needErr < need {
+				need = needErr
+			}
+		}
+	}
+
+	if need > target {
+		target = need
+	}
+	if target > maxToSpawn {
+		target = maxToSpawn
+	}
+	return target
 }
 
 // executeParticipant runs a single upstream request within a goroutine.
@@ -1104,6 +1475,15 @@ func (e *executor) enforceWinnerComposition(ctx context.Context, lg *zerolog.Log
 			return winner
 		}
 	}
+	// If the count-winner failed composition and is itself a MissingData
+	// abstention group (e.g. 3 pruned internals outnumbering 2 archives
+	// agreeing on a block or on missingdata:permanent), let the waiver
+	// promote the lone unblocked winner before failing composition.
+	if groupIsMissingDataAbstention(g) {
+		if promoted := e.promoteAbstentionWinner(ctx, lg, analysis); promoted != nil {
+			return promoted
+		}
+	}
 	// A quota tag matching zero participants in the ENTIRE round (not just
 	// the winning group) means the config is structurally unable to ever
 	// satisfy the quota right now — a typo'd tag or every tagged upstream
@@ -1158,29 +1538,34 @@ func (e *executor) enforceWinnerComposition(ctx context.Context, lg *zerolog.Log
 	}
 }
 
-// promoteAbstentionWinner rescues a synthesized dispute (no backing group)
-// when opted-in abstainers are the sole reason no winner emerged. The rules
-// engine synthesizes ErrConsensusDispute when a non-empty group ties with an
-// equally-sized empty or ConsensusError (MissingData) group at
-// agreementThreshold — the default mixed-node shape (e.g. 2 empty/MissingData
-// internals tying 2 agreeing archives). That dispute never reaches
-// enforceWinnerComposition's waiver machinery because groupOf(winner) is nil,
-// so the waivers could never fire on the exact case they were built for.
+// promoteAbstentionWinner rescues a synthesized dispute (no backing group) or
+// a composition-failing MissingData abstention majority when opted-in
+// abstainers are the sole reason no winner emerged. The rules engine
+// synthesizes ErrConsensusDispute when a lone winner ties an equally-sized
+// empty or ConsensusError (MissingData) group at agreementThreshold — the
+// default mixed-node shape (e.g. 2 empty/MissingData internals tying 2
+// agreeing archives returning either a block or missingdata:permanent). That
+// dispute never reaches enforceWinnerComposition's backed-group waiver path
+// because groupOf(winner) is nil.
 //
 // It returns a promoted winner only when EVERY guard passes:
 //   - opt-in present (empty-outside-retention and/or MissingData), so configs
 //     without either waiver are completely unaffected;
-//   - exactly ONE non-empty group meets agreementThreshold — two disagreeing
-//     non-empty groups at threshold is a real dispute, so keep it;
-//   - the waiver fires for that candidate (waivedQuotas), which reuses the same
-//     round-complete + block-proof + minAgreement-empty/MissingData guards, so
-//     mid-round or without proof this returns nil and the dispute stays
-//     provisional;
-//   - releasing the waived quotas makes the candidate satisfy composition.
+//   - if any non-empty group meets agreementThreshold: exactly ONE non-empty
+//     group meets it (two disagreeing non-empty groups is a real dispute),
+//     waivedQuotas fires for it, every competing at-threshold group is a
+//     covered abstention, and releasing waived quotas satisfies composition;
+//   - otherwise, when waiveAgreementOnMissingData is opted in and NO non-empty
+//     group meets threshold: a lone permanent-MissingData group meets
+//     threshold, missingDataWaivedQuotas fires (round-complete, no matching
+//     non-empty vote), every competing at-threshold group is a MissingData
+//     abstention whose unwaived members fall below threshold (so unwaived
+//     external permanence ties still dispute), and releasing waived quotas
+//     satisfies composition.
 //
-// On success the candidate's own quotas are recorded as waived and its largest
-// result becomes the winner. Otherwise it returns nil and the caller keeps the
-// provisional dispute unchanged.
+// On success the candidate's waived quotas are recorded and its largest result
+// (or permanent representative error) becomes the winner. Otherwise it returns
+// nil and the caller keeps the dispute unchanged.
 func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logger, analysis *consensusAnalysis) *slotResult {
 	if !anyEmptyOutsideRetentionOptIn(e.config.requiredParticipants) &&
 		!anyMissingDataWaiverOptIn(e.config.requiredParticipants) {
@@ -1199,10 +1584,31 @@ func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logg
 		cand = g
 	}
 	if cand == nil {
-		return nil
+		return e.promotePermanentMissingDataWinner(lg, analysis)
 	}
 	reasons := e.waivedQuotas(ctx, analysis, cand)
 	if len(reasons) == 0 {
+		// When waiveAgreementOnMissingData is opted in, rules.go synthesizes
+		// ErrConsensusDispute on a NonEmpty-vs-MissingData tie so this path
+		// can decide it. If the lone NonEmpty candidate ALREADY strictly
+		// satisfies every requiredParticipants quota (no waiver needed — e.g.
+		// moving-tip lag where 1 internal + 1 external have the finalized
+		// block while 1 internal + 1 external return transient -32004),
+		// promote it once the round is complete and every competing
+		// at-threshold group is transient MissingData (never permanent
+		// MissingData, Empty, or execution revert).
+		if anyMissingDataWaiverOptIn(e.config.requiredParticipants) &&
+			!analysis.hasRemaining() &&
+			competingAtThresholdGroupsAreTransientMissingData(analysis, cand, e.config.agreementThreshold) {
+			agreeing := e.agreeingResults(analysis, cand)
+			if resultsSatisfyAgreementQuotas(agreeing, e.config.requiredParticipants) {
+				lg.Debug().
+					Str("hash", cand.Hash).
+					Int("count", cand.Count).
+					Msg("promoted lone quota-satisfying non-empty group over tied transient missing-data abstention")
+				return &slotResult{Result: cand.LargestResult}
+			}
+		}
 		e.logEmptyWaiverUnproven(ctx, lg, analysis, cand)
 		return nil
 	}
@@ -1227,6 +1633,137 @@ func (e *executor) promoteAbstentionWinner(ctx context.Context, lg *zerolog.Logg
 		Int("count", cand.Count).
 		Msg("promoted lone non-empty group over proven-outside-retention empty abstention")
 	return &slotResult{Result: cand.LargestResult}
+}
+
+// promotePermanentMissingDataWinner promotes a lone at-threshold
+// missingdata:permanent group when no non-empty group meets threshold and the
+// MissingData waiver releases the competing transient abstainers (e.g. 2 pruned
+// internals returning -32001 tying 2 archives returning -32009 on a skipped
+// Solana slot). Keeping the permanence hash split preserves 3-vs-1 transient
+// majorities, prevents pruned internals + 1 bad archive from outvoting a
+// healthy archive, and keeps unwaived permanence ties disputing.
+func (e *executor) promotePermanentMissingDataWinner(lg *zerolog.Logger, analysis *consensusAnalysis) *slotResult {
+	if !anyMissingDataWaiverOptIn(e.config.requiredParticipants) {
+		return nil
+	}
+	var permCand *responseGroup
+	for _, g := range analysis.groups {
+		if g == nil || g.ResponseType != ResponseTypeConsensusError || g.Count < e.config.agreementThreshold {
+			continue
+		}
+		if !groupIsPermanentMissingData(g) {
+			continue
+		}
+		if permCand != nil {
+			return nil
+		}
+		permCand = g
+	}
+	if permCand == nil || permCand.RepresentativeError == nil {
+		return nil
+	}
+	waived := missingDataWaivedQuotas(analysis, e.config.requiredParticipants)
+	if len(waived) == 0 {
+		return nil
+	}
+	reasons := make(map[*common.ConsensusRequiredParticipant]string, len(waived))
+	for req := range waived {
+		reasons[req] = waiverReasonMissingData
+	}
+	if !competingAtThresholdGroupsCoveredByWaiver(analysis, permCand, e.config.agreementThreshold, reasons) {
+		return nil
+	}
+	// A competing transient MissingData group may only be cleared when removing
+	// waived-tag abstainers drops it below threshold; unwaived peers disagreeing
+	// on permanence (e.g. 2 externals -32004 vs 2 externals -32009) must still
+	// dispute.
+	if !competingMissingDataGroupsWaivedBelowThreshold(analysis, permCand, e.config.agreementThreshold, waived) {
+		return nil
+	}
+	agreeing := e.agreeingResults(analysis, permCand)
+	if !resultsSatisfyAgreementQuotasExcept(agreeing, e.config.requiredParticipants, waived) {
+		return nil
+	}
+	e.recordCompositionWaivers(lg, analysis, agreeing, reasons)
+	lg.Debug().
+		Str("hash", permCand.Hash).
+		Int("count", permCand.Count).
+		Msg("promoted permanent missing-data group over waived transient missing-data abstention")
+	return &slotResult{Error: permCand.RepresentativeError}
+}
+
+func groupIsPermanentMissingData(g *responseGroup) bool {
+	if g == nil || len(g.Results) == 0 {
+		return false
+	}
+	for _, r := range g.Results {
+		if r == nil || r.Err == nil || !common.IsPermanentlyMissingData(r.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+func groupIsTransientMissingData(g *responseGroup) bool {
+	if g == nil || len(g.Results) == 0 {
+		return false
+	}
+	for _, r := range g.Results {
+		if r == nil || r.Err == nil || !common.HasErrorCode(r.Err, common.ErrCodeEndpointMissingData) || common.IsPermanentlyMissingData(r.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+func competingAtThresholdGroupsAreTransientMissingData(
+	analysis *consensusAnalysis,
+	cand *responseGroup,
+	threshold int,
+) bool {
+	for _, g := range analysis.groups {
+		if g == nil || g == cand || g.Count < threshold {
+			continue
+		}
+		if g.ResponseType != ResponseTypeConsensusError || !groupIsTransientMissingData(g) {
+			return false
+		}
+	}
+	return true
+}
+
+func competingMissingDataGroupsWaivedBelowThreshold(
+	analysis *consensusAnalysis,
+	cand *responseGroup,
+	threshold int,
+	waived map[*common.ConsensusRequiredParticipant]struct{},
+) bool {
+	for _, g := range analysis.groups {
+		if g == nil || g == cand || g.Count < threshold {
+			continue
+		}
+		unwaived := 0
+		for _, r := range g.Results {
+			if r == nil || r.Upstream == nil {
+				unwaived++
+				continue
+			}
+			matchedWaived := false
+			for req := range waived {
+				if upstreamMatchesTag(r.Upstream, req.Tag) {
+					matchedWaived = true
+					break
+				}
+			}
+			if !matchedWaived {
+				unwaived++
+			}
+		}
+		if unwaived >= threshold {
+			return false
+		}
+	}
+	return true
 }
 
 // competingAtThresholdGroupsCoveredByWaiver reports whether every response
@@ -1845,6 +2382,10 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 				}
 			}
 		}
+	} else if winner != nil && winner.Error != nil {
+		// Resolve error winners (including promoted permanent missing-data groups)
+		// to their backing group rather than falling back to map-order count ties.
+		consensusGroup = analysis.groupOf(winner)
 	}
 
 	// If no consensus group found from winner result, use the best group by count
@@ -1904,13 +2445,13 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 
 						// Only do extra checks/logs if we actually log
 						if shouldLog {
-							// Debug: Log if we have a mismatch between empty response and non-empty type
-							if group.ResponseType == ResponseTypeNonEmpty && jrr.IsResultEmptyish() {
+							// Debug: Log if we have a mismatch between absent result and non-empty type
+							if group.ResponseType == ResponseTypeNonEmpty && result.Result.ResultPresence() == common.ResultAbsent {
 								lg.Warn().
 									Str("upstream", upstreamId).
 									Str("responseType", group.ResponseType.String()).
 									RawJSON("result", responseBody).
-									Msg("WARN: Response marked as non_empty but IsResultEmptyish returns true")
+									Msg("WARN: Response marked as non_empty but ResultPresence is absent")
 							}
 						}
 					} else {
@@ -2128,11 +2669,8 @@ func (e *executor) buildMisbehaviorRecord(labels metricsLabels, req *common.Norm
 		if wr, ok := any(winner.Result).(*common.NormalizedResponse); ok && wr != nil {
 			if jrr, err := wr.JsonRpcResponse(); err == nil && jrr != nil {
 				size, _ := jrr.Size()
-				hash, _ := jrr.CanonicalHash()
-				rtype := ResponseTypeNonEmpty
-				if jrr.IsResultEmptyish() || wr.IsResultEmptyish() {
-					rtype = ResponseTypeEmpty
-				}
+				hash, _ := jrr.CanonicalHashForMethod(analysis.method)
+				rtype := resultResponseType(context.Background(), wr)
 				win = winnerSnapshot{
 					ResponseType: rtype.String(),
 					Hash:         hash,

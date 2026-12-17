@@ -16,6 +16,8 @@ import (
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
 	"github.com/erpc/erpc/internal/policy"
+	"github.com/erpc/erpc/mesh"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
@@ -30,6 +32,11 @@ type NetworksRegistry struct {
 	svmJsonRpcCache      *svm.SvmJsonRpcCache
 	rateLimitersRegistry *upstream.RateLimitersRegistry
 	policyEngine         *policy.Engine
+	peerMesh             *mesh.Mesh
+	meshCfg              *common.MeshConfig
+	receiptHub           *evm.ReceiptMeshHub
+	demandHub            *DemandMeshHub
+	healthHub            *HealthMeshHub
 	preparedNetworks     sync.Map // map[string]*Network
 	aliasToNetworkId     map[string]aliasEntry
 	aliasMu              *sync.RWMutex
@@ -78,8 +85,14 @@ func NewNetworksRegistry(
 		preparedNetworks:     sync.Map{},
 		aliasToNetworkId:     map[string]aliasEntry{},
 		aliasMu:              &sync.RWMutex{},
-		initializer:          util.NewInitializer(appCtx, &lg, nil),
-		logger:               logger,
+		initializer: util.NewInitializer(appCtx, &lg, &util.InitializerConfig{
+			TaskTimeout:   120 * time.Second,
+			AutoRetry:     true,
+			RetryFactor:   1.5,
+			RetryMinDelay: 3 * time.Second,
+			RetryMaxDelay: 15 * time.Minute,
+		}),
+		logger: logger,
 	}
 	// Eagerly register aliases from statically defined networks so aliasing works immediately
 	if project != nil && project.Config != nil {
@@ -97,6 +110,22 @@ func NewNetworksRegistry(
 		project.cfgMu.RUnlock()
 	}
 	return r
+}
+
+// AttachPeerMesh binds the peer mesh and hubs onto all existing and
+// future networks in this registry.
+func (nr *NetworksRegistry) AttachPeerMesh(m *mesh.Mesh, cfg *common.MeshConfig, receiptHub *evm.ReceiptMeshHub, demandHub *DemandMeshHub, healthHub *HealthMeshHub) {
+	if nr == nil {
+		return
+	}
+	nr.peerMesh = m
+	nr.meshCfg = cfg
+	nr.receiptHub = receiptHub
+	nr.demandHub = demandHub
+	nr.healthHub = healthHub
+	for _, n := range nr.GetNetworks() {
+		n.AttachPeerMesh(m, cfg, receiptHub, demandHub, healthHub)
+	}
 }
 
 func NewNetwork(
@@ -207,9 +236,6 @@ func NewNetwork(
 	if policyEngine != nil {
 		policyEngine.OnEligibleChanged(network.networkId, network.headsChanged)
 	}
-	if upstreamsRegistry != nil {
-		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.watchHeadCounters)
-	}
 
 	if nwCfg.Architecture == "" {
 		nwCfg.Architecture = common.ArchitectureEvm
@@ -223,13 +249,23 @@ func NewNetwork(
 	}
 
 	if nwCfg.Architecture == common.ArchitectureEvm {
+		network.pollDemand = common.NewPollDemand(nwCfg.PollDemandCooldown.Duration(), network.pollDemandChanged)
+		telemetry.MetricNetworkPollDemand.WithLabelValues(projectId, network.Label()).Set(0)
+	}
+	if upstreamsRegistry != nil {
+		upstreamsRegistry.OnNetworkUpstream(network.networkId, network.upstreamJoined)
+	}
+
+	if nwCfg.Architecture == common.ArchitectureEvm {
 		// Intake, sources and taps first: trackers read their voters from
 		// intake from their first message on, and intake reaches the sources.
 		network.intake = newNetworkIntake(network)
 		network.sources = newSourceReconciler(network)
 		network.taps = indexer.NewTaps(network.logger, projectId, func(string) {
+			network.pollDemand.Hold(func() bool { return len(network.taps.Demand(network.Label())) > 0 })
 			network.sources.demandChanged()
 			evm.DemandChanged(network)
+			network.notifyLocalTapDemand()
 		})
 		network.mempool = mempool.New(projectId, network.Label())
 		network.chainTracker = evm.StartChainTrackers(appCtx, network)
@@ -256,6 +292,22 @@ func (nr *NetworksRegistry) Bootstrap(appCtx context.Context) {
 			nr.logger.Info().Interface("status", nr.initializer.Status()).Msg("networks bootstrap completed")
 		}
 	})
+}
+
+// GetPreparedNetwork returns an already-bootstrapped network without triggering
+// lazy initialization. Returns nil when the network has not been prepared.
+func (nr *NetworksRegistry) GetPreparedNetwork(networkId string) *Network {
+	if pn, ok := nr.preparedNetworks.Load(networkId); ok {
+		return pn.(*Network)
+	}
+	canonicalId, ok := util.CanonicalNetworkId(networkId)
+	if !ok {
+		return nil
+	}
+	if pn, ok := nr.preparedNetworks.Load(canonicalId); ok {
+		return pn.(*Network)
+	}
+	return nil
 }
 
 func (nr *NetworksRegistry) GetNetwork(ctx context.Context, networkId string) (*Network, error) {
@@ -333,6 +385,14 @@ func (nr *NetworksRegistry) buildNetworkBootstrapTask(networkId string) *util.Bo
 					Msg("network initialization ended with zero upstreams")
 			}
 			if err != nil {
+				// ErrNetworkNotSupported means every configured provider and
+				// upstream task for this network has already reached a terminal
+				// state with zero upstreams. Mark the network task fatal so
+				// unsupported or lazy-requested unknown chain IDs do not stay
+				// in the auto-retry loop forever.
+				if common.HasErrorCode(err, common.ErrCodeNetworkNotSupported) {
+					return common.NewTaskFatal(err)
+				}
 				return err
 			}
 			network, err := nr.prepareNetwork(nwCfg)
@@ -392,6 +452,9 @@ func (nr *NetworksRegistry) prepareNetwork(nwCfg *common.NetworkConfig) (*Networ
 		if nr.svmJsonRpcCache != nil {
 			network.cacheDal = nr.svmJsonRpcCache.WithProjectId(nr.project.Config.Id)
 		}
+	}
+	if nr.peerMesh != nil || nr.receiptHub != nil || nr.demandHub != nil || nr.healthHub != nil || nr.meshCfg != nil {
+		network.AttachPeerMesh(nr.peerMesh, nr.meshCfg, nr.receiptHub, nr.demandHub, nr.healthHub)
 	}
 	// Register alias for lazy-created networks to support alias-based routing
 	if nwCfg.Alias != "" {

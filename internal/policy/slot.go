@@ -34,6 +34,11 @@ type Slot struct {
 	// it is intentionally NOT emitted as a metric label (boundary is a
 	// decision axis, not a metrics axis — see SelectionPolicyConfig.EvalPerBoundary).
 	boundary string
+	// localSticky marks a capability-subset lane slot (GetOrderedForSubset):
+	// stickyPrimary stays slot-local (never writes the network-wide sticky
+	// register), and the slot does not alter network-wide tip voters, prober
+	// config, or full-pool gauges.
+	localSticky bool
 
 	upstreamsFn func() []common.Upstream
 	cfg         *common.SelectionPolicyConfig
@@ -285,8 +290,12 @@ func (s *Slot) tickOnce() {
 	// short: an eval past it is reported, and its result still replaces the
 	// older cache.
 	stepLogEnabled := s.engine.stepLogEnabled.Load()
+	sticky := s.engine.sticky
+	if s.localSticky {
+		sticky = nil
+	}
 	evalStart := time.Now()
-	evalRes, evalErr := runEval(s.engine.pool, s.cfg, ups, metrics, metricsAcrossMethods, metricsByMethod, evalCtx, stepLogEnabled, s.engine.sticky)
+	evalRes, evalErr := runEval(s.engine.pool, s.cfg, ups, metrics, metricsAcrossMethods, metricsByMethod, evalCtx, stepLogEnabled, sticky)
 	if took := time.Since(evalStart); timeout > 0 && took > timeout {
 		telemetry.MetricSelectionEvalErrorsTotal.WithLabelValues(s.engine.projectID, s.networkLabel, s.method, "timeout").Inc()
 		s.engine.logger.Warn().
@@ -322,7 +331,9 @@ func (s *Slot) tickOnce() {
 		s.mu.Lock()
 		s.appendDecisionLocked(decision)
 		s.mu.Unlock()
-		s.emitMetrics(decision, state)
+		if !s.localSticky {
+			s.emitMetrics(decision, state)
+		}
 		return
 	}
 	s.consecutiveFails = 0
@@ -380,14 +391,16 @@ func (s *Slot) tickOnce() {
 	excludedUps := materializeExcluded(ups, excluded)
 	s.excludedCache.Store(&excludedUps)
 	s.methodBlocks.Store(newMethodBlockIndex(ups, evalRes.MethodBlocks))
-	if len(decision.Diff.Added) > 0 || len(decision.Diff.Removed) > 0 {
+	if !s.localSticky && (len(decision.Diff.Added) > 0 || len(decision.Diff.Removed) > 0) {
 		s.engine.eligibleChanged(s.networkID)
 	}
 
 	// 6b. Reconcile this network's probe subsystem against the
 	// eval-emitted `__probeConfig`. Non-nil → create/update Prober;
 	// nil → tear it down. The engine dedupes across slots.
-	s.engine.reconcileProbeConfig(s.networkID, evalRes.ProbeConfig)
+	if !s.localSticky {
+		s.engine.reconcileProbeConfig(s.networkID, evalRes.ProbeConfig)
+	}
 
 	// 7. Update cross-tick state.
 	s.mu.Lock()
@@ -418,7 +431,9 @@ func (s *Slot) tickOnce() {
 	s.appendDecisionLocked(decision)
 	s.mu.Unlock()
 
-	s.emitMetrics(decision, state)
+	if !s.localSticky {
+		s.emitMetrics(decision, state)
+	}
 	s.emitHeldPositions(ups, heldOrder)
 	s.logStepTrail(decision)
 }
@@ -850,7 +865,9 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 	} else {
 		acrossMethods = make(map[string]UpstreamMetrics, len(ups))
 		for _, u := range ups {
-			acrossMethods[u.Id()] = readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			across := readUpstreamMetrics(tr, u, "*", common.DataFinalityStateAll)
+			acrossMethods[u.Id()] = across
+			local[u.Id()] = withUpstreamLag(local[u.Id()], across)
 		}
 	}
 	byMethod = make(map[string]map[string]UpstreamMetrics, len(ups))
@@ -866,7 +883,7 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 			if m == "*" || tm == nil {
 				continue
 			}
-			um := convertTrackedMetrics(tr, u, m, tm)
+			um := withUpstreamLag(convertTrackedMetrics(tr, u, m, tm), acrossMethods[u.Id()])
 			if um.RequestsTotal == 0 {
 				continue
 			}
@@ -875,6 +892,17 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 		byMethod[u.Id()] = perMethod
 	}
 	return local, acrossMethods, byMethod
+}
+
+// withUpstreamLag copies the four lag fields of across, the {*, All}
+// bucket, into um. Lag is a property of the upstream, and the tracker
+// writes it to {*, All} for every upstream; other buckets get it only when
+// the (upstream, method) index holds their key, so a per-finality bucket
+// would read 0 for an upstream that is far behind.
+func withUpstreamLag(um, across UpstreamMetrics) UpstreamMetrics {
+	um.BlockHeadLag, um.FinalizationLag = across.BlockHeadLag, across.FinalizationLag
+	um.BlockHeadLagSeconds, um.FinalizationLagSeconds = across.BlockHeadLagSeconds, across.FinalizationLagSeconds
+	return um
 }
 
 // parseFinality maps a slot's string finality (the canonical

@@ -35,6 +35,22 @@ import (
 // unaffected.
 const CounterValueSchemaVersion = "v2"
 
+// CounterOwnerPersister is optionally implemented by connectors with a single
+// elected KV owner per counter key (e.g. direct P2P mesh). When a remote
+// broadcast is accepted by counter.processNewState on that owner, the owner
+// persists the accepted state into KV so late-joining replicas bootstrap the
+// exact counter state without extra broadcasts or bypassing rollback guards.
+type CounterOwnerPersister interface {
+	IsCounterOwner(key string) bool
+}
+
+// PeerAdmissionNotifier is optionally implemented by peer-mesh connectors so
+// SharedStateRegistry can re-fetch initial counter values once peers complete
+// their identity handshake after startup.
+type PeerAdmissionNotifier interface {
+	OnPeerAdmitted(fn func())
+}
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
 	GetLockTtl() time.Duration
@@ -53,6 +69,8 @@ type sharedStateRegistry struct {
 	instanceId      string
 	connector       Connector
 	variables       sync.Map // map[string]*counterInt64
+	headVariables   sync.Map // map[string]*sharedHeadVariable
+	headMesh        *common.HeadMeshConfig
 	fallbackTimeout time.Duration
 	lockTtl         time.Duration
 	lockMaxWait     time.Duration
@@ -76,13 +94,40 @@ func NewSharedStateRegistry(
 		return nil, fmt.Errorf("failed to create connector: %w", err)
 	}
 
+	instanceId := resolveSharedStateInstanceID()
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector), nil
+}
+
+// NewSharedStateRegistryWithConnector constructs a SharedStateRegistry using a
+// caller-supplied Connector and instanceId (used by multi-pod tests).
+func NewSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	logger *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) SharedStateRegistry {
+	lg := logger.With().Str("component", "sharedState").Logger()
+	if instanceId == "" {
+		instanceId = resolveSharedStateInstanceID()
+	}
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector)
+}
+
+func newSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	lg *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) *sharedStateRegistry {
 	fallbackTimeout := cfg.FallbackTimeout.Duration()
 	if fallbackTimeout <= 0 {
 		fallbackTimeout = 3 * time.Second
 	}
 	lockTtl := cfg.LockTtl.Duration()
 	if lockTtl <= 0 {
-		lockTtl = 4 * time.Second
+		lockTtl = 2*fallbackTimeout + time.Second
 	}
 	lockMaxWait := cfg.LockMaxWait.Duration()
 	if lockMaxWait <= 0 {
@@ -93,20 +138,45 @@ func NewSharedStateRegistry(
 		updateMaxWait = 50 * time.Millisecond
 	}
 
-	instanceId := resolveSharedStateInstanceID()
+	var headMesh *common.HeadMeshConfig
+	if cfg.HeadMesh != nil {
+		cp := *cfg.HeadMesh
+		cp.SetDefaults(cfg.ClusterKey)
+		headMesh = &cp
+	}
 
-	return &sharedStateRegistry{
+	r := &sharedStateRegistry{
 		appCtx:          appCtx,
-		logger:          &lg,
+		logger:          lg,
 		clusterKey:      cfg.ClusterKey,
 		instanceId:      instanceId,
 		connector:       connector,
+		headMesh:        headMesh,
 		fallbackTimeout: fallbackTimeout,
 		lockTtl:         lockTtl,
 		lockMaxWait:     lockMaxWait,
 		updateMaxWait:   updateMaxWait,
-		initializer:     util.NewInitializer(appCtx, &lg, nil),
-	}, nil
+		initializer:     util.NewInitializer(appCtx, lg, nil),
+	}
+	if notifier, ok := connector.(PeerAdmissionNotifier); ok {
+		notifier.OnPeerAdmitted(r.refreshAllInitialValues)
+	}
+	return r
+}
+
+func (r *sharedStateRegistry) refreshAllInitialValues() {
+	r.variables.Range(func(_, v any) bool {
+		counter, ok := v.(*counterInt64)
+		if !ok || counter == nil {
+			return true
+		}
+		r.refreshes.Go(func() {
+			ctx, cancel := context.WithTimeout(r.appCtx, r.fallbackTimeout)
+			defer cancel()
+			_ = r.fetchInitialValue(ctx, counter)
+		})
+		return true
+	})
 }
 
 func resolveSharedStateInstanceID() string {
@@ -166,32 +236,36 @@ func (r *sharedStateRegistry) buildInitialValueTask(counter *counterInt64) *util
 	return util.NewBootstrapTask(
 		r.getInitialValueTaskName(counter),
 		func(ctx context.Context) error {
-			raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
-			if err != nil {
-				if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
-					r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
-					return nil
-				}
-				r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
-				return err
-			}
-
-			st, ok := parseCounterState(counter.key, raw)
-			if !ok {
-				r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
-				return nil
-			}
-
-			r.logger.Debug().
-				Str("key", counter.key).
-				Int64("value", st.Value).
-				Int64("updatedAt", st.UpdatedAt).
-				Str("updatedBy", st.UpdatedBy).
-				Msg("fetched initial value for counter")
-			counter.processNewState(UpdateSourceInitialFetch, st)
-			return nil
+			return r.fetchInitialValue(ctx, counter)
 		},
 	)
+}
+
+func (r *sharedStateRegistry) fetchInitialValue(ctx context.Context, counter *counterInt64) error {
+	raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
+	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
+			r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
+			return nil
+		}
+		r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
+		return err
+	}
+
+	st, ok := parseCounterState(counter.key, raw)
+	if !ok {
+		r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
+		return nil
+	}
+
+	r.logger.Debug().
+		Str("key", counter.key).
+		Int64("value", st.Value).
+		Int64("updatedAt", st.UpdatedAt).
+		Str("updatedBy", st.UpdatedBy).
+		Msg("fetched initial value for counter")
+	counter.processNewState(UpdateSourceInitialFetch, st)
+	return nil
 }
 
 func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
@@ -242,7 +316,11 @@ func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
 					Int64("updatedAt", newValue.UpdatedAt).
 					Str("updatedBy", newValue.UpdatedBy).
 					Msg("received new value from shared state sync")
-				counter.processNewState(UpdateSourceRemoteSync, newValue)
+				if counter.processNewState(UpdateSourceRemoteSync, newValue) {
+					if owner, ok := r.connector.(CounterOwnerPersister); ok && owner.IsCounterOwner(counter.key) {
+						_, _ = counter.storeRemoteState(counter.localState())
+					}
+				}
 			}
 		}
 	}()
@@ -286,4 +364,35 @@ func (r *sharedStateRegistry) GetFallbackTimeout() time.Duration {
 // before it goes on with the value it has.
 func (r *sharedStateRegistry) GetUpdateMaxWait() time.Duration {
 	return r.updateMaxWait
+}
+
+var _ HeadMeshRegistry = (*sharedStateRegistry)(nil)
+
+func (r *sharedStateRegistry) HeadMeshConfig() *common.HeadMeshConfig {
+	return r.headMesh
+}
+
+func (r *sharedStateRegistry) HeadMeshInstanceID() string {
+	return r.instanceId
+}
+
+func (r *sharedStateRegistry) GetSharedHead(key string) SharedHeadVariable {
+	if r.headMesh == nil || !r.headMesh.IsEnabled() {
+		return nil
+	}
+	hmc, ok := r.connector.(HeadMeshConnector)
+	if !ok {
+		return nil
+	}
+	prefix := r.headMesh.KeyPrefix
+	if prefix == "" {
+		prefix = r.clusterKey
+	}
+	fkey := fmt.Sprintf("%s/%s/%s", HeadMeshSchemaVersion, prefix, key)
+	val, loaded := r.headVariables.LoadOrStore(fkey, newSharedHeadVariable(r, hmc, fkey))
+	v := val.(*sharedHeadVariable)
+	if !loaded {
+		v.startWatch()
+	}
+	return v
 }

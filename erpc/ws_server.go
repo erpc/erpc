@@ -386,13 +386,6 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 		common.EndRequestSpan(requestCtx, nil, nil)
 		return nil, notification, nil
 	}
-	allowed, err := isMethodAllowed(project, method)
-	if err != nil {
-		return fail(err, &common.TRUE), notification, nil
-	}
-	if !allowed {
-		return unsupported(fmt.Sprintf("method not supported: %s", method)), notification, nil
-	}
 	if inBatch && IsSubscriptionMethod(method) {
 		return unsupported("subscription methods (eth_subscribe, eth_unsubscribe) are not supported in batch requests"), notification, nil
 	}
@@ -403,11 +396,21 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 	}
 	user, err := project.AuthenticateConsumer(requestCtx, nq, method, ap)
 	if err != nil {
+		if canonicalQueryMethod(method) != "" {
+			err = queryJsonRpcError(err)
+		}
 		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 	nq.SetUser(user)
 	if project.Config.TrustUserIdHeader && nq.User() == nil {
-		nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
+		nq.SetUserFromTrustedHeaders(
+			headers.Get(common.HeaderUserId),
+			headers.Get(common.HeaderRateLimitBudget),
+		)
+	}
+
+	if err := project.CheckMethodAllowed(wsc.networkId, nq, method, headers, queryArgs); err != nil {
+		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 
 	nw, err := project.GetNetwork(requestCtx, wsc.networkId)
