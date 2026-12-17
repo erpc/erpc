@@ -199,6 +199,12 @@ var (
 		Help:      "Bytes of subscription notifications received from upstreams, before dedup.",
 	}, []string{"project", "network", "upstream", "kind"})
 
+	MetricUpstreamSubscriptionHeadsSupersededTotal = DefineCounter(prometheus.CounterOpts{
+		Namespace: "erpc",
+		Name:      "upstream_subscription_heads_superseded_total",
+		Help:      "newHeads pushes dropped before intake: with 64 heads queued for intake, a newer push supersedes the oldest queued one.",
+	}, []string{"project", "network", "upstream"})
+
 	MetricSubscriptionDedupDroppedTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "subscription_dedup_dropped_total",
