@@ -948,7 +948,8 @@ type FailoverConfig struct {
 	// subscribes again once no primary streams. Saves a provider that bills
 	// each notification its stream while the primaries are healthy; the
 	// fallback's head then comes from its polls, so the confirmed head is
-	// corroborated by the primaries alone. Requires onDefaultsExhausted.
+	// corroborated by the primaries alone. Refused with
+	// onDefaultsExhausted: false.
 	OnDemandFallbackHeads *bool `yaml:"onDemandFallbackHeads,omitempty" json:"onDemandFallbackHeads"`
 }
 
@@ -962,16 +963,19 @@ func (f *FailoverConfig) Enabled() bool {
 }
 
 // FallbackHeadsOnDemand reports whether fallback-tier newHeads are held
-// while a primary source leads (OnDemandFallbackHeads).
+// while a primary source leads (OnDemandFallbackHeads). Off when unset.
 func (f *FailoverConfig) FallbackHeadsOnDemand() bool {
-	return f.Enabled() && f.OnDemandFallbackHeads != nil && *f.OnDemandFallbackHeads
+	if f == nil || f.OnDemandFallbackHeads == nil {
+		return false
+	}
+	return *f.OnDemandFallbackHeads && f.Enabled()
 }
 
-// Validate refuses onDemandFallbackHeads without onDefaultsExhausted: there
-// is no fallback tier to hold then.
+// Validate refuses onDemandFallbackHeads with onDefaultsExhausted: false:
+// the hold rides on fallback-tier admission, which that turns off.
 func (f *FailoverConfig) Validate(path string) error {
 	if f != nil && f.OnDemandFallbackHeads != nil && *f.OnDemandFallbackHeads && !f.Enabled() {
-		return fmt.Errorf("%s.onDemandFallbackHeads requires %s.onDefaultsExhausted: true", path, path)
+		return fmt.Errorf("%s.onDemandFallbackHeads cannot be combined with %s.onDefaultsExhausted: false", path, path)
 	}
 	return nil
 }
