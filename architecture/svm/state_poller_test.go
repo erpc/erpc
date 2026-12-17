@@ -1633,3 +1633,53 @@ func TestSvmStatePoller_ConcurrentBootstrap_StartsExactlyOneLoop(t *testing.T) {
 	require.Eventually(t, func() bool { return p.loopsRunning.Load() == 0 },
 		2*time.Second, 5*time.Millisecond, "appCtx cancellation must stop the surviving loop")
 }
+
+func TestSvmStatePoller_RefreshFinalized(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SkipsWhenFreshAndFetchesWhenStale", func(t *testing.T) {
+		t.Parallel()
+		up := newScriptedUpstream()
+		up.script("getSlot:processed", []byte(`10060`))
+		up.script("getSlot:finalized", []byte(`10000`))
+		up.script("getMaxShredInsertSlot", []byte(`10060`))
+
+		p := newPollerWithUpstream(t, up)
+		p.SetDebounceInterval(time.Hour)
+		require.NoError(t, p.Poll(context.Background()))
+		require.Equal(t, int64(10000), p.FinalizedSlot())
+		require.Equal(t, 1, up.callCount("getSlot:finalized"))
+
+		// Fresh within maxAge: no extra RPC.
+		up.script("getSlot:finalized", []byte(`11500`))
+		require.False(t, p.RefreshFinalized(context.Background(), time.Hour))
+		require.Equal(t, int64(10000), p.FinalizedSlot())
+		require.Equal(t, 1, up.callCount("getSlot:finalized"))
+
+		// Once older than maxAge, RefreshFinalized fetches getSlot(finalized)
+		// directly even while periodic Poll is debounced for 1h.
+		time.Sleep(40 * time.Millisecond)
+		require.True(t, p.RefreshFinalized(context.Background(), 20*time.Millisecond))
+		require.Equal(t, int64(11500), p.FinalizedSlot())
+		require.Equal(t, 2, up.callCount("getSlot:finalized"))
+
+		// Immediately calling again within maxAge is a no-op.
+		require.False(t, p.RefreshFinalized(context.Background(), time.Second))
+		require.Equal(t, 2, up.callCount("getSlot:finalized"))
+	})
+
+	t.Run("HonorsSkipStatePoller", func(t *testing.T) {
+		t.Parallel()
+		up := newScriptedUpstream()
+		skip := true
+		up.cfg = &common.UpstreamConfig{
+			Id:  "skip-upstream",
+			Svm: &common.SvmUpstreamConfig{SkipStatePoller: &skip},
+		}
+		up.script("getSlot:finalized", []byte(`11500`))
+
+		p := newPollerWithUpstream(t, up)
+		require.False(t, p.RefreshFinalized(context.Background(), time.Millisecond))
+		require.Zero(t, up.callCount("getSlot:finalized"))
+	})
+}

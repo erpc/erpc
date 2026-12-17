@@ -622,6 +622,37 @@ func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.Norm
 	return e.upstream.Forward(ctx, req, true, false)
 }
 
+// RefreshFinalized polls getSlot(finalized) when the stored finalized slot was
+// reported more than maxAge ago (or joins an in-flight refresh) and waits until
+// it finishes or ctx ends — mirroring EvmStatePoller.RefreshFinalized. The
+// underlying RPC runs on the shared counter's app context so a cancelled caller
+// does not abort a refresh other waiters joined.
+func (e *SvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
+	if e.IsObjectNull() || e.finalizedSlotShared == nil {
+		return false
+	}
+	if cfg := e.upstream.Config(); cfg != nil && cfg.Svm != nil && cfg.Svm.SkipStatePoller != nil && *cfg.Svm.SkipStatePoller {
+		return false
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultPollInterval
+	}
+	if !e.finalizedSlotShared.IsStale(maxAge) {
+		return false
+	}
+	e.finalizedSlotShared.UpdateIfStale(ctx, maxAge, func(fetchCtx context.Context) (int64, error) {
+		slot, _ := e.fetchSlot(fetchCtx, reqGetSlotFinalized)
+		if slot <= 0 {
+			return 0, fmt.Errorf("svm finalized slot refresh returned no slot")
+		}
+		if e.skipProcessed.Load() {
+			e.suggestLatestSlot(slot)
+		}
+		return slot, nil
+	})
+	return true
+}
+
 func (e *SvmStatePoller) LatestSlot() int64 {
 	return e.latestSlotShared.GetValue()
 }
@@ -630,11 +661,10 @@ func (e *SvmStatePoller) FinalizedSlot() int64 {
 	return e.finalizedSlotShared.GetValue()
 }
 
-func (e *SvmStatePoller) LatestObservedAt() time.Time {
-	return e.latestSlotShared.ReportAt()
-}
-
 func (e *SvmStatePoller) FinalizedObservedAt() time.Time {
+	if e.IsObjectNull() || e.finalizedSlotShared == nil {
+		return time.Time{}
+	}
 	return e.finalizedSlotShared.ReportAt()
 }
 

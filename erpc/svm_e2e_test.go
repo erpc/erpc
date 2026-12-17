@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1273,7 +1274,7 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 			"getSlot(finalized) must advance with live slot while preserving the observed 32-slot indexing lag")
 	})
 
-	t.Run("MultiUpstream_IdleBackupsDoNotPinTip", func(t *testing.T) {
+	t.Run("MultiUpstream_IdleBackupsRefreshedOnDemand", func(t *testing.T) {
 		const (
 			busyHost  = "svm-longdebounce-busy.localhost"
 			idleHost1 = "svm-longdebounce-idle1.localhost"
@@ -1283,11 +1284,76 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		t.Cleanup(util.ResetGock)
 
 		// All three upstreams boot at finalized=10000, shred=10060 (0 indexing lag).
-		// After boot, only busyHost serves traffic (pinned via use-upstream) and
-		// advances to 11500 while idleHost1 and idleHost2 receive no polls or traffic.
+		// After boot, the chain advances to 11500 on all three nodes, but only
+		// busyHost receives client traffic (pinned via use-upstream) while idle1
+		// and idle2 sit under the 1h debounce.
+		var idleRefreshes atomic.Int32
+		setupCountedIdleHost := func(host string, bootFinalized, liveFinalized int64) {
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), "getGenesisHash")
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":"` + util.SolanaMainnetBetaGenesisHash + `"}`)
+
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"processed"`)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10060}`)
+
+			gock.New("http://" + host).
+				Post("").
+				Times(1).
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"finalized"`)
+				}).
+				Reply(200).
+				BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, bootFinalized))
+
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"finalized"`) {
+						idleRefreshes.Add(1)
+						return true
+					}
+					return false
+				}).
+				Reply(200).
+				BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, liveFinalized))
+
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), "getMaxShredInsertSlot")
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10060}`)
+
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), `"method":"getBlocksWithLimit"`)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":[0]}`)
+		}
+
 		setupLongDebounceHost(busyHost, 10_060, 10_000, 10_060, 11_500)
-		setupLongDebounceHost(idleHost1, 10_060, 10_000, 10_060, 10_000)
-		setupLongDebounceHost(idleHost2, 10_060, 10_000, 10_060, 10_000)
+		setupCountedIdleHost(idleHost1, 10_000, 11_500)
+		setupCountedIdleHost(idleHost2, 10_000, 11_500)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1315,9 +1381,9 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 			return true
 		}, 2*time.Second, 10*time.Millisecond, "all three upstreams must finish boot poll")
 
-		// Narrow the freshness window so the idle backups' boot observations age
-		// out quickly while busy's live response lands fresh at time.Now().
-		net.svmTipWindowOverride = 50 * time.Millisecond
+		// Narrow the refresh window so idle backups' boot observations are stale
+		// when busy's live response lands at 11500.
+		net.svmRefreshWindowOverride = 50 * time.Millisecond
 		time.Sleep(80 * time.Millisecond)
 
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`))
@@ -1327,18 +1393,19 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		jrr, err := slotResp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Equal(t, "11500", string(jrr.GetResultBytes()),
-			"stale idle backups must not pin the majority median when the busy upstream returns live slot 11500")
-		assert.Equal(t, int64(10_000), net.SvmHighestFinalizedSlot(ctx),
-			"strict all-voter majority (IsSlotProvenRooted) must stay at 10000 while only one upstream advanced")
+			"on-demand finalized refresh must corroborate 11500 under strict majority")
+		assert.Equal(t, int64(11_500), net.SvmHighestFinalizedSlot(ctx),
+			"strict all-voter majority (SvmHighestFinalizedSlot) must advance to 11500 once a backup corroborates it")
+		assert.Equal(t, int32(1), idleRefreshes.Load(),
+			"only the minimum number of idle backups needed for 2/3 majority (1 of 2) should be refreshed")
 
-		// No backward regression: once idle1 and idle2 advance to 12000 and age
-		// out, a lagging busy response (11500) must still be upgraded to 12000.
+		// No backward regression: once idle1 and idle2 advance to 12000, a lagging
+		// busy response (11500) must still be upgraded to 12000.
 		for _, u := range upsReg.GetNetworkUpstreams(ctx, util.SvmNetworkId("", "mainnet-beta")) {
 			if u.Id() == "idle1" || u.Id() == "idle2" {
 				u.SvmStatePoller().SuggestFinalizedSlot(12_000)
 			}
 		}
-		time.Sleep(80 * time.Millisecond)
 
 		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"getSlot","params":[{"commitment":"finalized"}]}`))
 		req2.SetDirectives(&common.RequestDirectives{UseUpstream: "busy"})
@@ -1347,20 +1414,21 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		jrr2, err := slotResp2.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Equal(t, "12000", string(jrr2.GetResultBytes()),
-			"a lone lagging upstream must not pull getSlot(finalized) backwards below the prior majority 12000")
+			"a lagging upstream must not pull getSlot(finalized) backwards below the majority 12000")
 	})
 
-	t.Run("MultiUpstream_FreshPoolStillCapsRogueUpstream", func(t *testing.T) {
+	t.Run("MultiUpstream_RogueUpstreamCappedEvenUnderLongDebounce", func(t *testing.T) {
 		const (
-			rogueHost   = "svm-fresh-rogue.localhost"
-			honestHost1 = "svm-fresh-honest1.localhost"
-			honestHost2 = "svm-fresh-honest2.localhost"
+			rogueHost   = "svm-longdebounce-rogue.localhost"
+			honestHost1 = "svm-longdebounce-honest1.localhost"
+			honestHost2 = "svm-longdebounce-honest2.localhost"
 		)
 		util.ResetGock()
 		t.Cleanup(util.ResetGock)
 
-		// All three upstreams are freshly polled at 10000; then the rogue upstream
-		// returns an inflated 999999 while honestHost1 and honestHost2 remain fresh.
+		// Under a 1h debounce, rogue claims 999999 while honest backups remain at
+		// 10000. On-demand refresh wakes honest backups; they answer 10000 and
+		// strict majority still caps rogue to 10000.
 		setupLongDebounceHost(rogueHost, 10_060, 10_000, 10_060, 999_999)
 		setupLongDebounceHost(honestHost1, 10_060, 10_000, 10_060, 10_000)
 		setupLongDebounceHost(honestHost2, 10_060, 10_000, 10_060, 10_000)
@@ -1373,7 +1441,122 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 			Svm: &common.SvmNetworkConfig{
 				Cluster:             "mainnet-beta",
 				Commitment:          "finalized",
-				StatePollerDebounce: common.Duration(400 * time.Millisecond),
+				StatePollerDebounce: common.Duration(time.Hour),
+			},
+		}, []*common.UpstreamConfig{
+			svmUpstreamConfig("rogue", rogueHost),
+			svmUpstreamConfig("honest1", honestHost1),
+			svmUpstreamConfig("honest2", honestHost2),
+		})
+
+		require.Eventually(t, func() bool {
+			for _, u := range upsReg.GetNetworkUpstreams(ctx, util.SvmNetworkId("", "mainnet-beta")) {
+				sp := u.SvmStatePoller()
+				if sp == nil || sp.IsObjectNull() || sp.FinalizedSlot() != 10_000 {
+					return false
+				}
+			}
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+
+		net.svmRefreshWindowOverride = 50 * time.Millisecond
+		time.Sleep(80 * time.Millisecond)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`))
+		req.SetDirectives(&common.RequestDirectives{UseUpstream: "rogue"})
+		slotResp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err)
+		jrr, err := slotResp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, "10000", string(jrr.GetResultBytes()),
+			"even under a 1h debounce, a lone rogue upstream must be capped by the corroborated majority")
+		assert.Equal(t, int64(10_000), net.SvmHighestFinalizedSlot(ctx))
+	})
+
+	t.Run("MultiUpstream_FreshPoolCapsRogueWithoutExtraPolls", func(t *testing.T) {
+		const (
+			rogueHost   = "svm-fresh-rogue.localhost"
+			honestHost1 = "svm-fresh-honest1.localhost"
+			honestHost2 = "svm-fresh-honest2.localhost"
+		)
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		// All three upstreams are freshly polled at 10000 (within the 2s freshness
+		// window); rogue returns 999999. Honest peers are fresh so zero extra
+		// refresh polls fire and strict majority caps rogue to 10000.
+		var extraHonestPolls atomic.Int32
+		setupFreshHonestHost := func(host string) {
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), "getGenesisHash")
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":"` + util.SolanaMainnetBetaGenesisHash + `"}`)
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"processed"`)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10060}`)
+			gock.New("http://" + host).
+				Post("").
+				Times(1).
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"finalized"`)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10000}`)
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					if r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `"finalized"`) {
+						extraHonestPolls.Add(1)
+						return true
+					}
+					return false
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10000}`)
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), "getMaxShredInsertSlot")
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":10060}`)
+			gock.New("http://" + host).
+				Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), `"method":"getBlocksWithLimit"`)
+				}).
+				Reply(200).
+				BodyString(`{"jsonrpc":"2.0","id":1,"result":[0]}`)
+		}
+
+		setupLongDebounceHost(rogueHost, 10_060, 10_000, 10_060, 999_999)
+		setupFreshHonestHost(honestHost1)
+		setupFreshHonestHost(honestHost2)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		net, upsReg := setupTestSvmNetworkFromConfig(t, ctx, &common.NetworkConfig{
+			Architecture: common.ArchitectureSvm,
+			Svm: &common.SvmNetworkConfig{
+				Cluster:             "mainnet-beta",
+				Commitment:          "finalized",
+				StatePollerDebounce: common.Duration(time.Hour),
 			},
 		}, []*common.UpstreamConfig{
 			svmUpstreamConfig("rogue", rogueHost),
@@ -1398,7 +1581,9 @@ func TestSvm_GetSlot_LongDebounce_AdvancesWithLiveUpstream(t *testing.T) {
 		jrr, err := slotResp.JsonRpcResponse()
 		require.NoError(t, err)
 		assert.Equal(t, "10000", string(jrr.GetResultBytes()),
-			"in a freshly polled pool, a lone rogue upstream must still be capped by the fresh majority")
+			"in a freshly polled pool, a lone rogue upstream must be capped by the majority")
+		assert.Equal(t, int32(0), extraHonestPolls.Load(),
+			"fresh peers within FreshnessWindow must not be re-polled on demand")
 	})
 }
 

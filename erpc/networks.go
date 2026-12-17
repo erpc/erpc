@@ -116,9 +116,9 @@ type Network struct {
 	tipMethods   atomic.Pointer[tipMethods]
 	tipMethodsMu sync.Mutex
 
-	// svmTipWindowOverride narrows svmTipFreshnessWindow in tests; zero in
-	// production (uses svmMaxTipFreshnessWindow).
-	svmTipWindowOverride time.Duration
+	// svmRefreshWindowOverride narrows the on-demand finalized refresh freshness
+	// window in tests; zero in production (uses health.FreshnessWindow(svm.DefaultPollInterval)).
+	svmRefreshWindowOverride time.Duration
 
 	// headWake wakes the head loop to compute the dirty lanes
 	// (refreshDirtyHeads); headPass is closed and replaced after each
@@ -2365,29 +2365,11 @@ func learnedRegressionTolerance(l *servedTipLane) int64 {
 	return t
 }
 
-// svmMaxTipFreshnessWindow caps how old an upstream's slot observation may be
-// and still vote as fresh in the SVM served-tip majority. Short debounces keep
-// debounce + FreshnessWindow(400ms) so poll jitter never drops an active peer;
-// long debounces (e.g. 1h) cap here so idle backups age out instead of pinning
-// busy upstreams to the boot slot.
-const svmMaxTipFreshnessWindow = 5 * time.Second
-
-func (n *Network) svmTipFreshnessWindow() time.Duration {
-	if n.svmTipWindowOverride > 0 {
-		return n.svmTipWindowOverride
+func (n *Network) svmFinalizedRefreshWindow() time.Duration {
+	if n.svmRefreshWindowOverride > 0 {
+		return n.svmRefreshWindowOverride
 	}
-	var debounce time.Duration
-	if n.cfg != nil && n.cfg.Svm != nil {
-		debounce = n.cfg.Svm.StatePollerDebounce.Duration()
-	}
-	if debounce <= 0 {
-		debounce = svm.DefaultPollInterval
-	}
-	w := debounce + health.FreshnessWindow(svm.DefaultPollInterval)
-	if w > svmMaxTipFreshnessWindow {
-		return svmMaxTipFreshnessWindow
-	}
-	return w
+	return health.FreshnessWindow(svm.DefaultPollInterval)
 }
 
 // SvmHighestLatestSlot returns the strict all-voter majority latest slot
@@ -2396,46 +2378,127 @@ func (n *Network) svmTipFreshnessWindow() time.Duration {
 func (n *Network) SvmHighestLatestSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestLatestSlot")
 	defer span.End()
-	all, _ := n.gatherSvmTipInputs(ctx, false)
-	tip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
+	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, false), common.ServedTipQuorumMajority).Tip
 	span.SetAttributes(attribute.Int64("highest_latest_slot", tip))
 	return tip
 }
 
 // SvmHighestFinalizedSlot returns the strict all-voter majority finalized slot
-// across SVM upstreams. Used by IsSlotProvenRooted (retry permanence) where
-// failing closed on stale backups is safer than trusting a lone fresh voter.
+// across SVM upstreams. Used by networkPostForward_getSlot, IsSlotProvenRooted,
+// and the slot-lag consensus filter — mirroring EVM's strict PickServedTip
+// majority quorum.
 func (n *Network) SvmHighestFinalizedSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestFinalizedSlot")
 	defer span.End()
-	all, _ := n.gatherSvmTipInputs(ctx, true)
-	tip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
+	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, true), common.ServedTipQuorumMajority).Tip
 	span.SetAttributes(attribute.Int64("highest_finalized_slot", tip))
 	return tip
 }
 
-// SvmAdvertisedFinalizedSlot returns max(freshMajority, allMajority) for
-// getSlot(finalized) advertising: when active upstreams hold observations
-// within svmTipFreshnessWindow while idle backups hold stale snapshots from a
-// long statePollerDebounce, the fresh voters advance getSlot(finalized)
-// instead of letting the stale majority freeze it. Keeping allMajority as a
-// floor ensures a lone lagging upstream cannot pull the tip backwards after a
-// quiet spell. In a freshly polled pool every active peer votes in fresh, so a
-// lone rogue upstream is still capped; under a long debounce where only one
-// upstream serves traffic, that sole fresh voter drives getSlot(finalized).
-func (n *Network) SvmAdvertisedFinalizedSlot(ctx context.Context) int64 {
-	_, span := common.StartDetailSpan(ctx, "Network.SvmAdvertisedFinalizedSlot")
+// SvmRefreshFinalized wakes enough stale SVM peers on demand (mirroring EVM's
+// refreshFinalized / pollFinalized stepRound) to corroborate observedSlot under
+// the strict all-voter majority. Called when a live getSlot(finalized) answer
+// exceeds SvmHighestFinalizedSlot:
+//   - Freshly polled peers (observed within FreshnessWindow(400ms) = 2s) are
+//     not re-polled, so short-debounce pools pay zero extra RPCs and a lone
+//     rogue upstream cannot trigger polling or inflate the tip.
+//   - Under a long statePollerDebounce (e.g. 1h) where idle backups hold stale
+//     startup snapshots, only the minimum number of peers needed to reach
+//     strict majority are polled (fastest RTT first, bounded by W, single-flight
+//     deduped per poller via CounterInt64.UpdateIfStale). Honest peers advance
+//     the corroborated majority; if a rogue upstream claims a bogus slot, the
+//     refreshed backups still cap it at the true majority.
+func (n *Network) SvmRefreshFinalized(ctx context.Context, observedSlot int64) {
+	if observedSlot <= 0 {
+		return
+	}
+	ctx, span := common.StartDetailSpan(ctx, "Network.SvmRefreshFinalized",
+		trace.WithAttributes(attribute.Int64("observed_slot", observedSlot)),
+	)
 	defer span.End()
-	all, fresh := n.gatherSvmTipInputs(ctx, true)
-	allTip := common.PickServedTip(all, common.ServedTipQuorumMajority).Tip
-	tip := allTip
-	if len(fresh) > 0 {
-		if freshTip := common.PickServedTip(fresh, common.ServedTipQuorumMajority).Tip; freshTip > tip {
-			tip = freshTip
+
+	upstreams := n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId)
+	if len(upstreams) <= 1 {
+		return
+	}
+
+	w := n.svmFinalizedRefreshWindow()
+	now := time.Now()
+	type voter struct {
+		u  common.Upstream
+		sp common.SvmStatePoller
+	}
+	var total, already int
+	below := make([]voter, 0, len(upstreams))
+	for _, u := range upstreams {
+		sp := u.SvmStatePoller()
+		if sp == nil || sp.IsObjectNull() {
+			continue
+		}
+		slot := sp.FinalizedSlot()
+		if slot <= 0 {
+			continue
+		}
+		total++
+		if slot >= observedSlot {
+			already++
+			continue
+		}
+		observedAt := sp.FinalizedObservedAt()
+		if observedAt.IsZero() || now.Sub(observedAt) >= w {
+			below = append(below, voter{u: u, sp: sp})
 		}
 	}
-	span.SetAttributes(attribute.Int64("advertised_finalized_slot", tip))
-	return tip
+	if total <= 1 || len(below) == 0 {
+		return
+	}
+	lacks := common.ServedTipQuorumMajority.Of(total) - already
+	if lacks <= 0 {
+		return
+	}
+
+	slices.SortFunc(below, func(a, b voter) int {
+		return cmp.Compare(n.finalizedRoundTripOf(a.u.Id()), n.finalizedRoundTripOf(b.u.Id()))
+	})
+
+	refreshCtx, cancel := context.WithTimeout(ctx, w)
+	defer cancel()
+
+	var next atomic.Int32
+	var wg sync.WaitGroup
+	workers := min(lacks, len(below))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
+						"svm-finalized-refresh",
+						fmt.Sprintf("project:%s network:%s", n.projectId, n.networkId),
+						common.ErrorFingerprint(rec),
+					).Inc()
+					n.logger.Error().Interface("panic", rec).Str("stack", string(debug.Stack())).
+						Msg("unexpected panic while refreshing svm finalized slot")
+				}
+			}()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(below) {
+					return
+				}
+				v := below[i]
+				sent := time.Now()
+				if v.sp.RefreshFinalized(refreshCtx, w) {
+					n.finalizedRoundTrip(v.u.Id(), time.Since(sent))
+					if v.sp.FinalizedSlot() >= observedSlot {
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // SvmHighestFinalizedSlotMax returns the MAX finalized root across SVM
@@ -2555,37 +2618,28 @@ func (n *Network) SvmFinalizedIndexingLag(ctx context.Context) (int64, bool) {
 	return minLag, known
 }
 
-// gatherSvmTipInputs collects all positive slot observations and the subset
-// whose report timestamp is within svmTipFreshnessWindow.
-func (n *Network) gatherSvmTipInputs(ctx context.Context, useFinalized bool) (all, fresh []int64) {
+// gatherSvmTipInputs collects slot values from SVM state pollers for
+// majority-tip computation via common.PickServedTip.
+func (n *Network) gatherSvmTipInputs(ctx context.Context, useFinalized bool) []int64 {
 	upstreams := n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId)
-	all = make([]int64, 0, len(upstreams))
-	fresh = make([]int64, 0, len(upstreams))
-	now := time.Now()
-	window := n.svmTipFreshnessWindow()
+	out := make([]int64, 0, len(upstreams))
 	for _, u := range upstreams {
 		sp := u.SvmStatePoller()
 		if sp == nil || sp.IsObjectNull() {
 			continue
 		}
 		var slot int64
-		var observedAt time.Time
 		if useFinalized {
 			slot = sp.FinalizedSlot()
-			observedAt = sp.FinalizedObservedAt()
 		} else {
 			slot = sp.LatestSlot()
-			observedAt = sp.LatestObservedAt()
 		}
 		if slot <= 0 {
 			continue
 		}
-		all = append(all, slot)
-		if !observedAt.IsZero() && now.Sub(observedAt) <= window {
-			fresh = append(fresh, slot)
-		}
+		out = append(out, slot)
 	}
-	return all, fresh
+	return out
 }
 
 // guaranteedFloor returns the lowest majority served tip across every

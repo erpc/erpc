@@ -619,21 +619,21 @@ type recordingSvmPoller struct {
 	floorKnown             bool
 }
 
-func (r *recordingSvmPoller) Bootstrap(context.Context) error     { return nil }
-func (r *recordingSvmPoller) IsObjectNull() bool                  { return false }
-func (r *recordingSvmPoller) Poll(context.Context) error          { return nil }
-func (r *recordingSvmPoller) LatestSlot() int64                   { return 0 }
-func (r *recordingSvmPoller) FinalizedSlot() int64                { return 0 }
-func (r *recordingSvmPoller) LatestObservedAt() time.Time         { return time.Time{} }
-func (r *recordingSvmPoller) FinalizedObservedAt() time.Time      { return time.Time{} }
-func (r *recordingSvmPoller) ShredInsertSlot() int64              { return 0 }
-func (r *recordingSvmPoller) MaxShredInsertSlotLag() int64        { return 0 }
-func (r *recordingSvmPoller) FinalizedIndexingLag() (int64, bool) { return 0, false }
-func (r *recordingSvmPoller) IsHealthy() bool                     { return true }
-func (r *recordingSvmPoller) SuggestLatestSlot(slot int64)        { r.lastSuggested = slot }
-func (r *recordingSvmPoller) SuggestFinalizedSlot(slot int64)     { r.lastFinalizedSuggested = slot }
-func (r *recordingSvmPoller) SetDebounceInterval(time.Duration)   {}
-func (r *recordingSvmPoller) SetSkipProcessedSlotProbe(bool)      {}
+func (r *recordingSvmPoller) Bootstrap(context.Context) error                      { return nil }
+func (r *recordingSvmPoller) IsObjectNull() bool                                   { return false }
+func (r *recordingSvmPoller) Poll(context.Context) error                           { return nil }
+func (r *recordingSvmPoller) LatestSlot() int64                                    { return 0 }
+func (r *recordingSvmPoller) FinalizedSlot() int64                                 { return 0 }
+func (r *recordingSvmPoller) RefreshFinalized(context.Context, time.Duration) bool { return false }
+func (r *recordingSvmPoller) FinalizedObservedAt() time.Time                       { return time.Time{} }
+func (r *recordingSvmPoller) ShredInsertSlot() int64                               { return 0 }
+func (r *recordingSvmPoller) MaxShredInsertSlotLag() int64                         { return 0 }
+func (r *recordingSvmPoller) FinalizedIndexingLag() (int64, bool)                  { return 0, false }
+func (r *recordingSvmPoller) IsHealthy() bool                                      { return true }
+func (r *recordingSvmPoller) SuggestLatestSlot(slot int64)                         { r.lastSuggested = slot }
+func (r *recordingSvmPoller) SuggestFinalizedSlot(slot int64)                      { r.lastFinalizedSuggested = slot }
+func (r *recordingSvmPoller) SetDebounceInterval(time.Duration)                    {}
+func (r *recordingSvmPoller) SetSkipProcessedSlotProbe(bool)                       {}
 func (r *recordingSvmPoller) FirstAvailableSlot() (int64, bool) {
 	return r.floor, r.floorKnown
 }

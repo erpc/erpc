@@ -281,12 +281,11 @@ type SvmNetwork interface {
 	Network
 	SvmHighestLatestSlot(ctx context.Context) int64
 	SvmHighestFinalizedSlot(ctx context.Context) int64
-	// SvmAdvertisedFinalizedSlot is the finalized tip advertised by
-	// networkPostForward_getSlot: max(freshMajority, allMajority) so idle
-	// backups under a long statePollerDebounce cannot freeze live getSlot
-	// answers, while SvmHighestFinalizedSlot keeps the strict all-voter
-	// majority required by IsSlotProvenRooted.
-	SvmAdvertisedFinalizedSlot(ctx context.Context) int64
+	// SvmRefreshFinalized wakes enough stale SVM peers on demand (mirroring
+	// EVM's refreshFinalized / pollFinalized stepRound) to corroborate
+	// observedSlot under the strict all-voter majority when a live
+	// getSlot(finalized) response exceeds SvmHighestFinalizedSlot.
+	SvmRefreshFinalized(ctx context.Context, observedSlot int64)
 	// SvmHighestFinalizedSlotMax is the finalized root of the MOST-ADVANCED
 	// upstream, where SvmHighestFinalizedSlot is the majority tip. Rejection
 	// gates (the getBlock availability guard) need this one: they must not null

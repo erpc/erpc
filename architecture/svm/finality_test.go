@@ -25,16 +25,16 @@ type fakeNetwork struct {
 	enforceBlockAvailability *bool
 }
 
-func (f *fakeNetwork) Id() string                                       { return "svm:mainnet-beta" }
-func (f *fakeNetwork) Label() string                                    { return "" }
-func (f *fakeNetwork) ProjectId() string                                { return "test" }
-func (f *fakeNetwork) Architecture() common.NetworkArchitecture         { return common.ArchitectureSvm }
-func (f *fakeNetwork) Config() *common.NetworkConfig                    { return f.cfg }
-func (f *fakeNetwork) Logger() *zerolog.Logger                          { l := zerolog.Nop(); return &l }
-func (f *fakeNetwork) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
-func (f *fakeNetwork) SvmHighestLatestSlot(context.Context) int64       { return f.latestSlot }
-func (f *fakeNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return f.finalizedSlot }
-func (f *fakeNetwork) SvmAdvertisedFinalizedSlot(context.Context) int64 { return f.finalizedSlot }
+func (f *fakeNetwork) Id() string                                    { return "svm:mainnet-beta" }
+func (f *fakeNetwork) Label() string                                 { return "" }
+func (f *fakeNetwork) ProjectId() string                             { return "test" }
+func (f *fakeNetwork) Architecture() common.NetworkArchitecture      { return common.ArchitectureSvm }
+func (f *fakeNetwork) Config() *common.NetworkConfig                 { return f.cfg }
+func (f *fakeNetwork) Logger() *zerolog.Logger                       { l := zerolog.Nop(); return &l }
+func (f *fakeNetwork) GetMethodMetrics(string) common.TrackedMetrics { return nil }
+func (f *fakeNetwork) SvmHighestLatestSlot(context.Context) int64    { return f.latestSlot }
+func (f *fakeNetwork) SvmHighestFinalizedSlot(context.Context) int64 { return f.finalizedSlot }
+func (f *fakeNetwork) SvmRefreshFinalized(context.Context, int64)    {}
 func (f *fakeNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 {
 	if f.finalizedSlotMax != 0 {
 		return f.finalizedSlotMax

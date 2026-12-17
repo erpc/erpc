@@ -44,10 +44,13 @@ type SvmStatePoller interface {
 	SetSkipProcessedSlotProbe(v bool)
 
 	Poll(ctx context.Context) error
+	// RefreshFinalized polls getSlot(finalized) when the stored finalized slot
+	// was observed more than maxAge ago (or joins an in-flight refresh) and
+	// waits until it completes or ctx ends — mirroring EvmStatePoller.RefreshFinalized.
+	RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool)
 
 	LatestSlot() int64
 	FinalizedSlot() int64
-	LatestObservedAt() time.Time
 	FinalizedObservedAt() time.Time
 	ShredInsertSlot() int64
 	MaxShredInsertSlotLag() int64

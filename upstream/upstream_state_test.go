@@ -143,10 +143,12 @@ func (m *mockSvmStatePollerWiring) SetSkipProcessedSlotProbe(v bool) {
 	m.skipProcessed = v
 	m.setSkipCalls++
 }
-func (m *mockSvmStatePollerWiring) Poll(ctx context.Context) error      { return nil }
-func (m *mockSvmStatePollerWiring) LatestSlot() int64                   { return 0 }
-func (m *mockSvmStatePollerWiring) FinalizedSlot() int64                { return 0 }
-func (m *mockSvmStatePollerWiring) LatestObservedAt() time.Time         { return time.Time{} }
+func (m *mockSvmStatePollerWiring) Poll(ctx context.Context) error { return nil }
+func (m *mockSvmStatePollerWiring) LatestSlot() int64              { return 0 }
+func (m *mockSvmStatePollerWiring) FinalizedSlot() int64           { return 0 }
+func (m *mockSvmStatePollerWiring) RefreshFinalized(context.Context, time.Duration) bool {
+	return false
+}
 func (m *mockSvmStatePollerWiring) FinalizedObservedAt() time.Time      { return time.Time{} }
 func (m *mockSvmStatePollerWiring) ShredInsertSlot() int64              { return 0 }
 func (m *mockSvmStatePollerWiring) MaxShredInsertSlotLag() int64        { return 0 }
