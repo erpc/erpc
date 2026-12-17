@@ -2255,6 +2255,24 @@ func hasLinearErrorCode(err error, codes ...ErrorCode) bool {
 	return false
 }
 
+// isLinearClientError mirrors IsClientError without descending into nested
+// multi-error bundles, matching hasLinearErrorCode / findUpstreamsExhausted.
+func isLinearClientError(err error) bool {
+	return hasLinearErrorCode(
+		err,
+		ErrCodeEndpointClientSideException,
+		ErrCodeJsonRpcRequestUnmarshal,
+		ErrCodeInvalidRequest,
+		ErrCodeGetLogsExceededMaxAllowedRange,
+		ErrCodeGetLogsExceededMaxAllowedAddresses,
+		ErrCodeGetLogsExceededMaxAllowedTopics,
+		ErrCodeGetLogsExceededMaxAllowedResponseSize,
+		ErrCodeSubscriptionNotFound,
+		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeProjectMethodIgnored,
+	)
+}
+
 // isBlockUnavailableVerdict reports whether "this block is outside the served
 // window" is the answer for the WHOLE request, rather than something one upstream
 // happened to say.
@@ -2357,10 +2375,10 @@ func TranslateToJsonRpcException(err error) error {
 				// most often these errors are not interesting nor significant vs other errors
 				continue
 			}
-			if firstExecutionErr == nil && HasErrorCode(cause, ErrCodeEndpointExecutionException) {
+			if firstExecutionErr == nil && hasLinearErrorCode(cause, ErrCodeEndpointExecutionException) && !IsExplicitlyRetryableTowardNetwork(cause) {
 				firstExecutionErr = cause
 			}
-			if firstClientErr == nil && IsClientError(cause) && !IsExplicitlyRetryableTowardNetwork(cause) {
+			if firstClientErr == nil && isLinearClientError(cause) && !IsExplicitlyRetryableTowardNetwork(cause) {
 				firstClientErr = cause
 			}
 			if _, seen := firstByCode[c]; !seen {

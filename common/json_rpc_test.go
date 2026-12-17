@@ -1101,6 +1101,36 @@ func TestTranslateToJsonRpcException_EvaluatedVerdictBeatsMissingData(t *testing
 			require.EqualValues(t, JsonRpcErrorEvmReverted, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
 		}
 	})
+
+	t.Run("explicitly-retryable execution exception does not override missing data", func(t *testing.T) {
+		retryableExec := NewErrEndpointExecutionException(
+			NewErrJsonRpcExceptionInternal(-32000, JsonRpcErrorCallException, "nonce too high", nil, nil),
+		).(RetryableError).WithRetryableTowardNetwork(true)
+		causes := map[string]error{
+			"aaa-lagging": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-stale":   retryableExec,
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging", "zzz-stale"}, causes)
+			require.EqualValues(t, JsonRpcErrorMissingData, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+
+	t.Run("nested multi-error containing client/execution error does not hijack missing data", func(t *testing.T) {
+		nestedFanOut := NewErrEndpointServerSideException(
+			errors.Join(serverSideCause(t, -32603), clientErr(nil), executionErr()),
+			nil, 500,
+		)
+		causes := map[string]error{
+			"aaa-lagging-1": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"bbb-lagging-2": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-fanout":    nestedFanOut,
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging-1", "bbb-lagging-2", "zzz-fanout"}, causes)
+			require.EqualValues(t, JsonRpcErrorMissingData, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
 }
 
 // TestJsonRpcRequest_UnmarshalID_NumericPrecision pins the contract that a
