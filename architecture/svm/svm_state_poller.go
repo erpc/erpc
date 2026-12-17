@@ -563,40 +563,37 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	if shredSlot > 0 {
 		e.shredInsertSlot.Store(shredSlot)
 		if polledFinalized > 0 {
-			var idxLag int64
-			if polledFinalized > shredSlot {
-				idxLag = polledFinalized - shredSlot
+			if fin := e.FinalizedSlot(); fin > 0 {
+				var idxLag int64
+				if fin > shredSlot {
+					idxLag = fin - shredSlot
+				}
+				e.finalizedIndexingLag.Store(idxLag)
+				e.finalizedIndexingLagKnown.Store(true)
 			}
-			e.finalizedIndexingLag.Store(idxLag)
-			e.finalizedIndexingLagKnown.Store(true)
 		}
-		var latestForLag int64
-		switch {
-		case polledLatest > 0:
-			latestForLag = polledLatest
-		case meshSkipProc:
-			latestForLag = e.LatestSlot()
-		}
-		if latestForLag > 0 {
-			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
-			// structurally >= the replayed (processed) slot, so ingestion lag is
-			// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
-			// That subtraction IS the silent-stale detector: shreds keep arriving
-			// while replay stalls, so the watermark runs away from the processed
-			// slot while the node still answers its state probes "ok". Subtracting the
-			// other way inverts it — a degraded node then yields a negative
-			// number that clamps to zero and the detector can never fire.
-			lag := shredSlot - latestForLag
-			if lag < 0 {
-				// A watermark BEHIND the processed slot is structurally
-				// impossible on one node, so this is a skewed pair of samples:
-				// the processed slot came from a later traffic suggestion, or a
-				// shared-state peer wrote a higher slot for this upstream. Skew
-				// is not evidence of ingestion lag — report none rather than
-				// invent a positive lag out of sampling noise.
-				lag = 0
+		if polledLatest > 0 || meshSkipProc {
+			if latest := e.LatestSlot(); latest > 0 {
+				// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
+				// structurally >= the replayed (processed) slot, so ingestion lag is
+				// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
+				// That subtraction IS the silent-stale detector: shreds keep arriving
+				// while replay stalls, so the watermark runs away from the processed
+				// slot while the node still answers its state probes "ok". Subtracting the
+				// other way inverts it — a degraded node then yields a negative
+				// number that clamps to zero and the detector can never fire.
+				lag := shredSlot - latest
+				if lag < 0 {
+					// A watermark BEHIND the processed slot is structurally
+					// impossible on one node, so this is a skewed pair of samples:
+					// the processed slot came from a later traffic suggestion, or a
+					// shared-state peer wrote a higher slot for this upstream. Skew
+					// is not evidence of ingestion lag — report none rather than
+					// invent a positive lag out of sampling noise.
+					lag = 0
+				}
+				e.maxShredInsertSlotLag.Store(lag)
 			}
-			e.maxShredInsertSlotLag.Store(lag)
 		}
 	}
 
