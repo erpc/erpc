@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
 	"github.com/prometheus/client_golang/prometheus"
@@ -699,16 +700,16 @@ func TestUpstream_TimeoutPolicy(t *testing.T) {
 
 // testutilCounterValue returns the total number of observations across all
 // label combinations of the MetricNetworkTimeoutDurationSeconds histogram.
-// Used to verify the histogram emits regardless of label values.
+// Gathers directly from the collector via an isolated registry so the helper
+// does not depend on global DefaultRegisterer initialization order.
 func testutilCounterValue(t *testing.T) uint64 {
 	t.Helper()
-	mfs, err := prometheus.DefaultGatherer.Gather()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(telemetry.MetricNetworkTimeoutDurationSeconds))
+	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	var total uint64
 	for _, mf := range mfs {
-		if mf.GetName() != "erpc_network_timeout_duration_seconds" {
-			continue
-		}
 		for _, m := range mf.GetMetric() {
 			if h := m.GetHistogram(); h != nil {
 				total += h.GetSampleCount()
@@ -748,15 +749,16 @@ func setupTestNetworkWithUpstreamTimeoutPolicy(t *testing.T, ctx context.Context
 
 // timeoutFiredCounterValue returns the total MetricNetworkTimeoutFiredTotal
 // count for the given scope label across all other label combinations.
+// Gathers directly from the collector via an isolated registry because tests
+// do not call telemetry.Configure (counters stay unregistered on DefaultRegisterer).
 func timeoutFiredCounterValue(t *testing.T, scope string) uint64 {
 	t.Helper()
-	mfs, err := prometheus.DefaultGatherer.Gather()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(telemetry.MetricNetworkTimeoutFiredTotal))
+	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	var total uint64
 	for _, mf := range mfs {
-		if mf.GetName() != "erpc_network_timeout_fired_total" {
-			continue
-		}
 		for _, m := range mf.GetMetric() {
 			var mScope string
 			for _, lp := range m.GetLabel() {
