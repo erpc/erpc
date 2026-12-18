@@ -85,13 +85,16 @@ func projectPreForward_trace_filter(ctx context.Context, n common.Network, nq *c
 		jrq.RUnlock()
 		return false, nil, nil
 	}
-	fbStr, _ := filter["fromBlock"].(string)
-	tbStr, _ := filter["toBlock"].(string)
+	fbStr := rangeBound(filter, "fromBlock")
+	tbStr := rangeBound(filter, "toBlock")
 	jrq.RUnlock()
 
-	// Reuse the getLogs tag resolver since trace_filter uses the same fromBlock/toBlock semantics.
-	_, fromBlock := resolveBlockTagForGetLogs(ctx, n, fbStr)
-	_, toBlock := resolveBlockTagForGetLogs(ctx, n, tbStr)
+	// Reuse the getLogs tag resolver since trace_filter uses the same
+	// fromBlock/toBlock semantics, on the Head the request takes from its
+	// lane, as projectPreForward_eth_getLogs does.
+	headCtx := context.WithValue(ctx, common.RequestContextKey, nq)
+	_, fromBlock := resolveBlockTagForGetLogs(headCtx, n, fbStr)
+	_, toBlock := resolveBlockTagForGetLogs(headCtx, n, tbStr)
 
 	if fromBlock > 0 && toBlock >= fromBlock {
 		rangeSize := float64(toBlock - fromBlock + 1)
@@ -145,8 +148,9 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 		return false, nil, nil
 	}
 
-	fbStr, _ := filter["fromBlock"].(string)
-	tbStr, _ := filter["toBlock"].(string)
+	fbStr := rangeBound(filter, "fromBlock")
+	tbStr := rangeBound(filter, "toBlock")
+	sentAsTag := rangeSentAsTag(filter)
 	jrq.RUnlock()
 
 	// If either block can't be resolved to a number, pass through to upstream
@@ -186,7 +190,7 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 		}
 	}
 
-	if requestRange > 0 && effectiveThreshold > 0 && requestRange > effectiveThreshold {
+	if !sentAsTag && requestRange > 0 && effectiveThreshold > 0 && requestRange > effectiveThreshold {
 		subRequests := make([]traceFilterSubRequest, 0)
 		sb := fromBlock
 		for sb <= toBlock {
@@ -211,7 +215,7 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 			return true, nil, err
 		}
 
-		nrs := common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(mergedResponse).SetFromCache(fromCache)
+		nrs := common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(mergedResponse).SetFromCache(fromCache).SetSource(common.SourceSplit)
 		nrq.SetLastValidResponse(ctx, nrs)
 		return true, nrs, nil
 	}
@@ -219,11 +223,12 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 	return false, nil, nil
 }
 
-// networkPostForward_trace_filter performs reactive splitting when an upstream
+// networkPostForward_trace_filter normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive splitting when an upstream
 // returns a range-too-large error for a trace_filter/arbtrace_filter request.
 func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.TraceFilterSplitOnError == nil || !*ncfg.Evm.TraceFilterSplitOnError {
@@ -264,12 +269,19 @@ func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *
 	}
 	merged, fromCache, err := executeTraceFilterSubRequests(ctx, n, rq, subs, skipCacheRead)
 	if err != nil {
+		var respTooLarge *common.ErrEndpointResponseTooLarge
+		if errors.As(err, &respTooLarge) {
+			if rs != nil {
+				rs.Release()
+			}
+			return nil, respTooLarge
+		}
 		return rs, re
 	}
 	if rs != nil {
 		rs.Release()
 	}
-	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetSource(common.SourceSplit), nil
 }
 
 // upstreamPreForward_trace_filter performs block range availability checking
@@ -347,30 +359,12 @@ func upstreamPreForward_trace_filter(ctx context.Context, n common.Network, u co
 		)
 	}
 
-	if err := CheckBlockRangeAvailability(ctx, up, method, fromBlock, toBlock); err != nil {
+	if err := CheckBlockRangeAvailability(ctx, n, nrq, up, method, fromBlock, toBlock); err != nil {
 		return true, nil, err
 	}
 
 	// Continue with the original forward flow
 	return false, nil, nil
-}
-
-// upstreamPostForward_trace_filter normalizes emptyish results (e.g. `null`)
-// into `[]`. Some upstreams return `null` when no traces match, which breaks
-// consumers that decode the result as an array.
-func upstreamPostForward_trace_filter(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.trace_filter", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
 }
 
 // traceFilterSubRequest captures the parameters needed to construct a split
@@ -497,6 +491,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 		concurrency = cfg.Evm.TraceFilterSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
+	netSem := getNetworkSplitSemaphore(n, "trace_filter", concurrency)
 
 	recordFailure := func(method string, err error) {
 		telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitFailure,
@@ -510,11 +505,17 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 	}
 
 	for idx, sr := range subRequests {
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(ctx, semaphore, netSem)
+		if slotErr != nil {
+			mu.Lock()
+			recordFailure(sr.method, slotErr)
+			mu.Unlock()
+			break
+		}
 		wg.Add(1)
-		semaphore <- struct{}{}
-		go func(req traceFilterSubRequest, i int) {
+		go func(req traceFilterSubRequest, i int, runCtx context.Context, release func()) {
 			defer wg.Done()
-			defer func() { <-semaphore }()
+			defer release()
 
 			srq, err := BuildTraceFilterRequest(req.method, req.fromBlock, req.toBlock, req.fromAddress, req.toAddress)
 			logger.Debug().
@@ -536,7 +537,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			sbnrq.SetParentRequestId(r.ID())
 			sbnrq.CopyHttpContextFrom(r)
 
-			rs, re := n.Forward(ctx, sbnrq)
+			rs, re := n.Forward(runCtx, sbnrq)
 			if re != nil {
 				mu.Lock()
 				recordFailure(req.method, re)
@@ -569,6 +570,18 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 				return
 			}
 
+			// Validate array shape before counting this split child as successful:
+			// preserve intentional JSON null compatibility, while rejecting any
+			// malformed non-array or missing result (e.g. `"0x"`, `{}`, `""`,
+			// `123`, or omitted result) instead of serving a partial range.
+			if !jrr.IsArrayResult() && !jrr.IsNullResult() {
+				mu.Lock()
+				recordFailure(req.method, fmt.Errorf("unexpected non-array %s split result: %s", req.method, jrr.GetResultString()))
+				mu.Unlock()
+				rs.Release()
+				return
+			}
+
 			mu.Lock()
 			telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitSuccess,
 				n.ProjectId(),
@@ -588,7 +601,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			fromCacheSr[i] = rs.FromCache()
 			mu.Unlock()
 			rs.Release()
-		}(sr, idx)
+		}(sr, idx, slotCtx, releaseSlot)
 	}
 	wg.Wait()
 

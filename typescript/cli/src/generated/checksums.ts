@@ -2,9 +2,9 @@
 import type { Checksums } from "../types";
 
 export const CHECKSUMS: Checksums = {
-  "darwin_x86_64": "2de30cb095360affe40f9912d8913320fd2abef644e4e19d7f415f048b50c5ea",
-  "darwin_arm64": "a7fca0c940a6b9de2ab6fbe283c60a5f3e3338fe1966782529397e31cfd54e4b",
-  "linux_x86_64": "38d55f229e264f062c1e66cb605749bdd2533a09f478362ebc773e5deaed66a2",
-  "linux_arm64": "07881b26ebeb5aad92491d76cd689515672d21b3c05e6b33ee6aeafdf2752797",
-  "windows_x86_64": "47a00e5eeba1ef7a026c95443ea6c7f8f745834d3db19427acc28443823afd2d"
+  "darwin_x86_64": "c735b5ca231d4acdd04c0cf6648f3f57585f6943de274400c2cb0b01dca33c84",
+  "darwin_arm64": "c8ea3164da20a77de5a2a960a57a571a40ed78aba2bfe5fabab45295130eae1c",
+  "linux_x86_64": "e5915b25bf394f97d6677670b782bb93f377dbc2a6f2cfe6828dcfc5a4742a68",
+  "linux_arm64": "4acbf3b773091ca754c742ca40234cc17e1268aee3fd511f9f9b26e59d897d3a",
+  "windows_x86_64": "3c3ea34184334a19ae9c8dc2a2318baa830b29ca8fa3c75cdcf2ba442dcb04aa"
 };

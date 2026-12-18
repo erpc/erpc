@@ -49,14 +49,14 @@ func TestTryUpdate_LocalThenBackgroundPush(t *testing.T) {
 	// Background reconcile acquires lock, reads remote (not found), sets and publishes current value 10
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/my", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/my", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/my", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/my", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
 	c.On("PublishCounterInt64", mock.Anything, "test/my", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/my", ignoreRollbackOf: 1024}
-	val := ctr.TryUpdate(context.Background(), 10)
+	val := ctr.TryUpdate(context.Background(), 10, time.Now())
 	assert.Equal(t, int64(10), val)
 
 	// Give background time to run
@@ -77,14 +77,14 @@ func TestTryUpdateIfStale_UpdateFnBudgetExceeded(t *testing.T) {
 	// Background reconcile will acquire the lock once and push the final value 999
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/stale", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/stale", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/stale", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/stale", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
 	c.On("PublishCounterInt64", mock.Anything, "test/stale", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/stale", ignoreRollbackOf: 1024}
-	ctr.value.Store(1)
+	ctr.storeValue(1)
 
 	start := time.Now()
 	val, err := ctr.TryUpdateIfStale(context.Background(), 1*time.Millisecond, func(ctx context.Context) (int64, error) {
@@ -119,15 +119,15 @@ func TestBackgroundReconcileUsesMax(t *testing.T) {
 	// Background: acquire lock, remote higher 15, then push 15
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/recon", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/recon", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/recon", "value", nil).
 		Return([]byte(`{"v":15,"t":9999999999999,"b":"test"}`), nil).Once()
 	// best-effort publish local snapshot
 	c.On("PublishCounterInt64", mock.Anything, "test/recon", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/recon", ignoreRollbackOf: 1024}
-	ctr.value.Store(5)
-	val := ctr.TryUpdate(context.Background(), 10)
+	ctr.storeValue(5)
+	val := ctr.TryUpdate(context.Background(), 10, time.Now())
 	assert.Equal(t, int64(10), val)
 
 	assert.Eventually(t, func() bool { return ctr.GetValue() == int64(15) }, 500*time.Millisecond, 10*time.Millisecond)
@@ -146,7 +146,7 @@ func TestTryUpdate_RemoteAhead_IsAdoptedInBackground(t *testing.T) {
 
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/fg", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/fg", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	// remote ahead at 20
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/fg", "value", nil).
 		Return([]byte(`{"v":20,"t":9999999999999,"b":"test"}`), nil).Once()
@@ -154,8 +154,8 @@ func TestTryUpdate_RemoteAhead_IsAdoptedInBackground(t *testing.T) {
 	c.On("PublishCounterInt64", mock.Anything, "test/fg", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/fg", ignoreRollbackOf: 1024}
-	ctr.value.Store(5)
-	val := ctr.TryUpdate(context.Background(), 10)
+	ctr.storeValue(5)
+	val := ctr.TryUpdate(context.Background(), 10, time.Now())
 	assert.Equal(t, int64(10), val)
 	assert.Eventually(t, func() bool { return ctr.GetValue() == int64(20) }, 500*time.Millisecond, 10*time.Millisecond)
 	c.AssertExpectations(t)
@@ -174,14 +174,14 @@ func TestTryUpdateIfStale_SlowFn_BackgroundPush(t *testing.T) {
 	// Background will acquire lock and push resulting value 77
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/slow", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/slow", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/slow", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/slow", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
 	c.On("PublishCounterInt64", mock.Anything, "test/slow", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/slow", ignoreRollbackOf: 1024}
-	ctr.value.Store(1)
+	ctr.storeValue(1)
 
 	start := time.Now()
 	val, err := ctr.TryUpdateIfStale(context.Background(), 1*time.Millisecond, func(ctx context.Context) (int64, error) {
@@ -213,18 +213,18 @@ func TestBackgroundPushIsDeduped(t *testing.T) {
 	// Only one background reconcile should run (deduped): acquire lock once and push once
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Once()
-	c.On("Lock", mock.Anything, "test/dedupe", mock.Anything).Return(lock, nil).Once()
+	c.On("Lock", mock.Anything, "test/dedupe", mock.Anything, mock.Anything).Return(lock, nil).Once()
 	c.On("Get", mock.Anything, ConnectorMainIndex, "test/dedupe", "value", nil).Return([]byte(""), errors.New("not found")).Once()
 	c.On("Set", mock.Anything, "test/dedupe", "value", mock.Anything, mock.Anything).Return(nil).Once()
 	// publish can happen multiple times (best-effort publish + publish-after-Set)
 	c.On("PublishCounterInt64", mock.Anything, "test/dedupe", mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/dedupe", ignoreRollbackOf: 1024}
-	ctr.value.Store(5)
+	ctr.storeValue(5)
 
 	// Two quick updates that will schedule background push; dedupe should ensure a single remote write
-	ctr.TryUpdate(context.Background(), 20)
-	ctr.TryUpdate(context.Background(), 20)
+	ctr.TryUpdate(context.Background(), 20, time.Now())
+	ctr.TryUpdate(context.Background(), 20, time.Now())
 
 	time.Sleep(200 * time.Millisecond)
 	assert.Equal(t, int64(20), ctr.GetValue())
@@ -248,13 +248,13 @@ func TestContinueAsyncRefresh_DoesNotLeakOnStuckWorker(t *testing.T) {
 	// Background reconcile paths may fire; allow but don't require them.
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Maybe()
-	c.On("Lock", mock.Anything, mock.Anything, mock.Anything).Return(lock, nil).Maybe()
+	c.On("Lock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(lock, nil).Maybe()
 	c.On("Get", mock.Anything, ConnectorMainIndex, mock.Anything, "value", nil).Return([]byte(""), errors.New("not found")).Maybe()
 	c.On("Set", mock.Anything, mock.Anything, "value", mock.Anything, mock.Anything).Return(nil).Maybe()
 	c.On("PublishCounterInt64", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	ctr := &counterInt64{registry: r, key: "test/stuck", ignoreRollbackOf: 1024}
-	ctr.value.Store(1)
+	ctr.storeValue(1)
 
 	// Worker that ignores its context and only unblocks when we say so.
 	release := make(chan struct{})

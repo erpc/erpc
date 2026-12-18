@@ -1,6 +1,7 @@
 package svm
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -63,7 +64,32 @@ const (
 	svmCodeEpochRewardsPeriodActive   = -32017 // EpochRewardsPeriodActive: epoch-global condition, identical on every node
 	svmCodeSlotNotEpochBoundary       = -32018 // SlotNotEpochBoundary: caller-supplied slot invalid for this query
 	svmCodeLongTermStorageUnreachable = -32019 // LongTermStorageUnreachable: this node's bigtable backend is down
+	svmCodeFilterTxNotFound           = -32020 // FilterTransactionNotFound: getSignaturesForAddress `before`/`until` signature unknown to this node (agave 4.1+; older nodes answer an empty page)
 )
+
+// IsBlockStatusNotAvailableYet reports whether err (or any cause inside an
+// ErrUpstreamsExhausted) carries Solana's explicit indexing-in-progress error
+// code (-32014 BlockStatusNotAvailableYet). Agave checks a transaction-history
+// write watermark separately from block rooting, so even an already-rooted slot
+// can briefly return -32014 while history is still flushing and should retain
+// catch-up retries and delay.
+func IsBlockStatusNotAvailableYet(err error) bool {
+	if err == nil {
+		return false
+	}
+	causes := []error{err}
+	var ue *common.ErrUpstreamsExhausted
+	if errors.As(err, &ue) {
+		causes = ue.Errors()
+	}
+	for _, c := range causes {
+		var jre *common.ErrJsonRpcExceptionInternal
+		if errors.As(c, &jre) && jre.OriginalCode() == svmCodeBlockStatusNotAvail {
+			return true
+		}
+	}
+	return false
+}
 
 func (e *JsonRpcErrorExtractor) Extract(
 	resp *http.Response,
@@ -289,7 +315,7 @@ func (e *JsonRpcErrorExtractor) Extract(
 	//   -32012: scan aborted by rooted-slot movement — transient, another node
 	//           (or a plain retry) succeeds.
 	//   -32016: node hasn't reached the request's minContextSlot; a fresher
-	//           upstream satisfies it (selection also pre-filters on this).
+	//           upstream satisfies it (selection tries trailing upstreams last).
 	//           Also reaches the client natively — clients back off on this one
 	//           rather than treating it as a hard failure.
 	//   -32019: this node's long-term storage backend is unreachable.
@@ -299,14 +325,35 @@ func (e *JsonRpcErrorExtractor) Extract(
 			details, resp.StatusCode,
 		)
 
+	// --- Transaction signature verification failure (-32003) ------------------
+	//
+	// Agave assigns -32003 to TransactionSignatureVerificationFailure, which
+	// can only occur on transaction-submission/simulation methods. Some RPC
+	// caching proxies reuse -32003 for proxy-local cache outages (e.g. "Cache
+	// not available for: getProgramAccounts") on read methods; treating those
+	// as non-retryable client errors aborts failover to healthy upstreams.
+	case svmCodeTxSignatureVerifyFailure:
+		method := ""
+		if nr != nil && nr.Request() != nil {
+			method, _ = nr.Request().Method()
+		}
+		if (method != "" && !isSvmTransactionMethod(method)) || strings.Contains(strings.ToLower(msg), "cache not available") {
+			return common.NewErrEndpointServerSideException(
+				common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorServerSideException), msg, nil, details),
+				details, resp.StatusCode,
+			)
+		}
+		wrapped := common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorClientSideException), msg, nil, details)
+		return common.NewErrEndpointClientSideException(wrapped).WithRetryableTowardNetwork(false)
+
 	// --- Client-side errors — do NOT retry across upstreams -------------------
 	//
 	// The request itself is the problem; every upstream answers identically.
-	//   -32002/-32003/-32006/-32013: the transaction content is invalid
-	//     (preflight, signature verification, precompile verification, signature
-	//     length). -32002 in particular MUST keep its native code and data: the
-	//     data is an RpcSimulateTransactionResult and @solana/web3.js only
-	//     raises SendTransactionError (with .logs) when it sees code -32002.
+	//   -32002/-32006/-32013: the transaction content is invalid (preflight,
+	//     precompile verification, signature length). -32002 in particular MUST
+	//     keep its native code and data: the data is an RpcSimulateTransactionResult
+	//     and @solana/web3.js only raises SendTransactionError (with .logs) when
+	//     it sees code -32002.
 	//   -32015: caller omitted/undersized maxSupportedTransactionVersion — a
 	//     versioned transaction is present regardless of which node answers.
 	//   -32018: caller-supplied slot is not an epoch boundary.
@@ -315,7 +362,7 @@ func (e *JsonRpcErrorExtractor) Extract(
 	//     already understands.
 	// WithRetryableTowardNetwork(false) scopes the opt-out to SVM only — EVM
 	// ClientSideException still retries (its default).
-	case svmCodeSendTxPreflightFailure, svmCodeTxSignatureVerifyFailure,
+	case svmCodeSendTxPreflightFailure,
 		svmCodeTxPrecompileVerifyFailure, svmCodeTxSignatureLenMismatch,
 		svmCodeUnsupportedTxVersion, svmCodeSlotNotEpochBoundary,
 		svmCodeInvalidRequest, svmCodeInvalidParams:
@@ -325,17 +372,38 @@ func (e *JsonRpcErrorExtractor) Extract(
 	// --- Unparseable upstream response ----------------------------------------
 	//
 	// -32700 is NOT the caller's fault here and must not sit with the client
-	// errors above. eRPC serializes the outbound request itself, so a parse
-	// error never means "the caller sent bad JSON" — it means eRPC could not
-	// parse what THIS upstream sent back (the parse layer synthesizes -32700 for
-	// any unparseable body). That is an upstream fault, so it stays retryable
-	// and the request can fail over to a healthy node. The failing-status case
-	// is intercepted earlier and classified from the status instead.
+	// errors above. eRPC rebuilds the outbound body itself, so it is valid
+	// JSON, and the one member it copies from the caller that a Solana node
+	// may fail to parse, the id, is screened first: a negative integer id is
+	// answered locally (projectPreForward_negativeId), and any id above the
+	// int64 range reaches the upstream as a random int64. So an upstream
+	// -32700 means that node failed to read a request others can read, or
+	// eRPC could not parse what THIS upstream sent back (the parse layer
+	// synthesizes -32700 for any unparseable body). Both are upstream faults,
+	// so it stays retryable and the request can fail over to a healthy node.
+	// The failing-status case is intercepted earlier and classified from the
+	// status instead.
 	case svmCodeParseError:
 		return common.NewErrEndpointServerSideException(
 			common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorServerSideException), msg, nil, details),
 			details, resp.StatusCode,
 		)
+
+	// --- History cursor unknown to this upstream (sweep once) ------------------
+	//
+	// -32020 on getSignaturesForAddress: this upstream does not know the
+	// `before`/`until` signature (agave 4.1+; older agave answers an empty page
+	// there). It is the upstream's own history verdict, like a page that ends at its floor:
+	// another upstream may hold the signature, so it stays retryable across
+	// upstreams, and it is permanent, so no hedge leg or retry asks this
+	// upstream again within the request. Other methods take the unknown-code
+	// default below.
+	case svmCodeFilterTxNotFound:
+		if nr != nil && nr.Request() != nil {
+			if method, _ := nr.Request().Method(); method == "getSignaturesForAddress" {
+				return newSweptSkipMissingData(code, msg, details, upstream)
+			}
+		}
 
 	// --- Chain-state condition (non-retryable, not the caller's fault) --------
 	//
@@ -404,6 +472,15 @@ func (e *JsonRpcErrorExtractor) Extract(
 	)
 }
 
+// isSvmTransactionMethod reports whether method submits or simulates a signed
+// Solana transaction, the only methods where Agave's -32003
+// TransactionSignatureVerificationFailure can legitimately occur.
+func isSvmTransactionMethod(method string) bool {
+	return strings.EqualFold(method, "sendTransaction") ||
+		strings.EqualFold(method, "sendRawTransaction") ||
+		strings.EqualFold(method, "simulateTransaction")
+}
+
 // isRateLimitMessage covers vendor-specific rate-limit wording that arrives in
 // the generic -32000 bucket rather than as an HTTP 429.
 func isRateLimitMessage(lowerMsg string) bool {
@@ -427,13 +504,14 @@ func isRateLimitMessage(lowerMsg string) bool {
 	return false
 }
 
-// newSweptSkipMissingData builds a MissingData error for a slot the node reports
-// as skipped, lost to a ledger jump (-32007), or absent from its long-term
-// storage (-32009). It stays retryable across
-// upstreams (the default) — a ledger jump is node-local, so another provider may
-// still hold the slot and the sweep tries them all — but is marked permanent: a
-// skipped slot never materializes, so once every provider has been tried the
-// network layer must not run a time-delayed re-sweep. The raw code reaches the
+// newSweptSkipMissingData builds a MissingData error for an answer that holds
+// for this upstream only and never changes by waiting: a slot the node reports
+// as skipped, lost to a ledger jump (-32007), absent from its long-term storage
+// (-32009), or a history cursor it does not know (-32020). It stays retryable
+// across upstreams (the default) — another provider may still hold the data
+// and the sweep tries them all — but is marked permanent: waiting changes
+// nothing, so no hedge leg or retry asks the same upstream again and the
+// network layer does not run a time-delayed re-sweep. The raw code reaches the
 // caller.
 func newSweptSkipMissingData(code int, msg string, details map[string]interface{}, upstream common.Upstream) error {
 	err := common.NewErrEndpointMissingData(

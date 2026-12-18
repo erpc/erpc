@@ -2,13 +2,16 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
@@ -35,10 +38,67 @@ import (
 // unaffected.
 const CounterValueSchemaVersion = "v2"
 
+// ErrLockFenceLost is returned by CompareAndSetValue when the caller's
+// distributed lock lease expired or was acquired by another holder before commit.
+var ErrLockFenceLost = errors.New("distributed lock lease lost before commit")
+
+// ErrUnsupportedAtomicKV is returned when TouchValue or CompareAndSetValue is
+// invoked against a shared-state connector that does not implement atomic
+// expiry renewal or lock-fenced compare-and-set.
+var ErrUnsupportedAtomicKV = errors.New("shared state backend does not support atomic expiry renewal or lock-fenced compare-and-set")
+
+// ErrSharedStateCapacityExceeded is returned by the in-memory shared-state KV
+// store when inserting or growing a record would exceed configured MaxItems or
+// MaxTotalSize bounds.
+var ErrSharedStateCapacityExceeded = errors.New("shared state memory capacity exceeded")
+
+// CounterOwnerPersister is optionally implemented by connectors with a single
+// elected KV owner per counter key (e.g. direct P2P mesh). When a remote
+// broadcast is accepted by counter.processNewState on that owner, the owner
+// persists the accepted state into KV so late-joining replicas bootstrap the
+// exact counter state without extra broadcasts or bypassing rollback guards.
+type CounterOwnerPersister interface {
+	IsCounterOwner(key string) bool
+}
+
+// PeerAdmissionNotifier is optionally implemented by peer-mesh connectors so
+// SharedStateRegistry can re-fetch initial counter values once peers complete
+// their identity handshake after startup.
+type PeerAdmissionNotifier interface {
+	OnPeerAdmitted(fn func())
+}
+
 type SharedStateRegistry interface {
 	GetCounterInt64(key string, ignoreRollbackOf int64) CounterInt64SharedVariable
+	// GetValue reads a shared record stored under key (scoped to clusterKey).
+	// Returns common.ErrCodeRecordNotFound when missing or expired.
+	GetValue(ctx context.Context, key string) ([]byte, error)
+	// SetValue stores value under key (scoped to clusterKey) with an optional TTL.
+	SetValue(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// TouchValue atomically renews key's TTL if and only if key currently exists.
+	// It never modifies the stored value and never recreates a deleted key.
+	TouchValue(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	// CompareAndSetValue atomically replaces key's value with newValue (and ttl)
+	// only when the current stored bytes equal expectedOld and, if lock is non-nil,
+	// lock is still held by this caller. Returns (false, ErrLockFenceLost) when the
+	// lock lease was lost, or (false, nil) when the record was deleted or modified.
+	CompareAndSetValue(ctx context.Context, key string, expectedOld, newValue []byte, ttl time.Duration, lock DistributedLock) (bool, error)
+	// CompareAndDeleteValue atomically deletes key only when the current stored
+	// bytes equal expectedOld and, if lock is non-nil, lock is still held by this
+	// caller. Returns (false, ErrLockFenceLost) when the lock lease was lost, or
+	// (false, nil) when the record was already deleted or modified.
+	CompareAndDeleteValue(ctx context.Context, key string, expectedOld []byte, lock DistributedLock) (bool, error)
+	// DeleteValue removes key (scoped to clusterKey). Deleting an absent key returns nil.
+	DeleteValue(ctx context.Context, key string) error
+	// LockKey acquires a distributed lock for key (scoped to clusterKey).
+	LockKey(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error)
 	GetLockTtl() time.Duration
 	GetFallbackTimeout() time.Duration
+	GetUpdateMaxWait() time.Duration
+	// Wait waits, once appCtx ended, until no counter refresh runs (each
+	// runs its caller's fetch, at most its fallback timeout); none starts
+	// after.
+	Wait()
 }
 
 type sharedStateRegistry struct {
@@ -47,12 +107,20 @@ type sharedStateRegistry struct {
 	clusterKey      string
 	instanceId      string
 	connector       Connector
+	localKV         *localEphemeralStore
 	variables       sync.Map // map[string]*counterInt64
+	headVariables   sync.Map // map[string]*sharedHeadVariable
+	headMesh        *common.HeadMeshConfig
 	fallbackTimeout time.Duration
 	lockTtl         time.Duration
 	lockMaxWait     time.Duration
 	updateMaxWait   time.Duration
 	initializer     *util.Initializer
+	refreshes       util.Goroutines
+}
+
+func (r *sharedStateRegistry) Wait() {
+	r.refreshes.Wait()
 }
 
 func NewSharedStateRegistry(
@@ -66,13 +134,40 @@ func NewSharedStateRegistry(
 		return nil, fmt.Errorf("failed to create connector: %w", err)
 	}
 
+	instanceId := resolveSharedStateInstanceID()
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector), nil
+}
+
+// NewSharedStateRegistryWithConnector constructs a SharedStateRegistry using a
+// caller-supplied Connector and instanceId (used by multi-pod tests).
+func NewSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	logger *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) SharedStateRegistry {
+	lg := logger.With().Str("component", "sharedState").Logger()
+	if instanceId == "" {
+		instanceId = resolveSharedStateInstanceID()
+	}
+	return newSharedStateRegistryWithConnector(appCtx, &lg, cfg, instanceId, connector)
+}
+
+func newSharedStateRegistryWithConnector(
+	appCtx context.Context,
+	lg *zerolog.Logger,
+	cfg *common.SharedStateConfig,
+	instanceId string,
+	connector Connector,
+) *sharedStateRegistry {
 	fallbackTimeout := cfg.FallbackTimeout.Duration()
 	if fallbackTimeout <= 0 {
 		fallbackTimeout = 3 * time.Second
 	}
 	lockTtl := cfg.LockTtl.Duration()
 	if lockTtl <= 0 {
-		lockTtl = 4 * time.Second
+		lockTtl = 2*fallbackTimeout + time.Second
 	}
 	lockMaxWait := cfg.LockMaxWait.Duration()
 	if lockMaxWait <= 0 {
@@ -83,20 +178,67 @@ func NewSharedStateRegistry(
 		updateMaxWait = 50 * time.Millisecond
 	}
 
-	instanceId := resolveSharedStateInstanceID()
+	var headMesh *common.HeadMeshConfig
+	if cfg.HeadMesh != nil {
+		cp := *cfg.HeadMesh
+		cp.SetDefaults(cfg.ClusterKey)
+		headMesh = &cp
+	}
 
-	return &sharedStateRegistry{
+	var localKV *localEphemeralStore
+	if cfg != nil && cfg.Connector != nil && cfg.Connector.Driver == common.DriverMemory {
+		maxItems := defaultLocalKVMaxItems
+		maxBytes := defaultLocalKVMaxBytes
+		if cfg.Connector.Memory != nil {
+			if cfg.Connector.Memory.MaxItems > 0 {
+				maxItems = cfg.Connector.Memory.MaxItems
+			}
+			if cfg.Connector.Memory.MaxTotalSize != "" {
+				if parsed, perr := humanize.ParseBytes(cfg.Connector.Memory.MaxTotalSize); perr == nil && parsed > 0 {
+					if parsed > uint64(math.MaxInt64) {
+						maxBytes = math.MaxInt64
+					} else {
+						maxBytes = int64(parsed)
+					}
+				}
+			}
+		}
+		localKV = newLocalEphemeralStoreWithLimits(maxItems, maxBytes)
+	}
+
+	r := &sharedStateRegistry{
 		appCtx:          appCtx,
-		logger:          &lg,
+		logger:          lg,
 		clusterKey:      cfg.ClusterKey,
 		instanceId:      instanceId,
 		connector:       connector,
+		localKV:         localKV,
+		headMesh:        headMesh,
 		fallbackTimeout: fallbackTimeout,
 		lockTtl:         lockTtl,
 		lockMaxWait:     lockMaxWait,
 		updateMaxWait:   updateMaxWait,
-		initializer:     util.NewInitializer(appCtx, &lg, nil),
-	}, nil
+		initializer:     util.NewInitializer(appCtx, lg, nil),
+	}
+	if notifier, ok := connector.(PeerAdmissionNotifier); ok {
+		notifier.OnPeerAdmitted(r.refreshAllInitialValues)
+	}
+	return r
+}
+
+func (r *sharedStateRegistry) refreshAllInitialValues() {
+	r.variables.Range(func(_, v any) bool {
+		counter, ok := v.(*counterInt64)
+		if !ok || counter == nil {
+			return true
+		}
+		r.refreshes.Go(func() {
+			ctx, cancel := context.WithTimeout(r.appCtx, r.fallbackTimeout)
+			defer cancel()
+			_ = r.fetchInitialValue(ctx, counter)
+		})
+		return true
+	})
 }
 
 func resolveSharedStateInstanceID() string {
@@ -156,33 +298,36 @@ func (r *sharedStateRegistry) buildInitialValueTask(counter *counterInt64) *util
 	return util.NewBootstrapTask(
 		r.getInitialValueTaskName(counter),
 		func(ctx context.Context) error {
-			raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
-			if err != nil {
-				if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
-					r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
-					return nil
-				}
-				r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
-				return err
-			}
-
-			var st CounterInt64State
-			if err := common.SonicCfg.Unmarshal(raw, &st); err != nil || st.UpdatedAt <= 0 {
-				// No backward compatibility: treat parse errors as missing
-				r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
-				return nil
-			}
-
-			r.logger.Debug().
-				Str("key", counter.key).
-				Int64("value", st.Value).
-				Int64("updatedAt", st.UpdatedAt).
-				Str("updatedBy", st.UpdatedBy).
-				Msg("fetched initial value for counter")
-			counter.processNewState(UpdateSourceInitialFetch, st)
-			return nil
+			return r.fetchInitialValue(ctx, counter)
 		},
 	)
+}
+
+func (r *sharedStateRegistry) fetchInitialValue(ctx context.Context, counter *counterInt64) error {
+	raw, err := r.connector.Get(ctx, ConnectorMainIndex, counter.key, "value", nil)
+	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
+			r.logger.Debug().Str("key", counter.key).Msg("no remote initial value found for counter")
+			return nil
+		}
+		r.logger.Error().Err(err).Str("key", counter.key).Msg("failed to fetch initial value for counter")
+		return err
+	}
+
+	st, ok := parseCounterState(counter.key, raw)
+	if !ok {
+		r.logger.Debug().Str("key", counter.key).Msg("initial counter value is not a valid JSON state; treating as missing")
+		return nil
+	}
+
+	r.logger.Debug().
+		Str("key", counter.key).
+		Int64("value", st.Value).
+		Int64("updatedAt", st.UpdatedAt).
+		Str("updatedBy", st.UpdatedBy).
+		Msg("fetched initial value for counter")
+	counter.processNewState(UpdateSourceInitialFetch, st)
+	return nil
 }
 
 func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
@@ -233,7 +378,11 @@ func (r *sharedStateRegistry) initCounterSync(counter *counterInt64) error {
 					Int64("updatedAt", newValue.UpdatedAt).
 					Str("updatedBy", newValue.UpdatedBy).
 					Msg("received new value from shared state sync")
-				counter.processNewState(UpdateSourceRemoteSync, newValue)
+				if counter.processNewState(UpdateSourceRemoteSync, newValue) {
+					if owner, ok := r.connector.(CounterOwnerPersister); ok && owner.IsCounterOwner(counter.key) {
+						_, _ = counter.storeRemoteState(counter.localState())
+					}
+				}
 			}
 		}
 	}()
@@ -271,4 +420,41 @@ func (r *sharedStateRegistry) GetLockTtl() time.Duration {
 
 func (r *sharedStateRegistry) GetFallbackTimeout() time.Duration {
 	return r.fallbackTimeout
+}
+
+// GetUpdateMaxWait is how long a foreground caller waits for a refresh
+// before it goes on with the value it has.
+func (r *sharedStateRegistry) GetUpdateMaxWait() time.Duration {
+	return r.updateMaxWait
+}
+
+var _ HeadMeshRegistry = (*sharedStateRegistry)(nil)
+
+func (r *sharedStateRegistry) HeadMeshConfig() *common.HeadMeshConfig {
+	return r.headMesh
+}
+
+func (r *sharedStateRegistry) HeadMeshInstanceID() string {
+	return r.instanceId
+}
+
+func (r *sharedStateRegistry) GetSharedHead(key string) SharedHeadVariable {
+	if r.headMesh == nil || !r.headMesh.IsEnabled() {
+		return nil
+	}
+	hmc, ok := r.connector.(HeadMeshConnector)
+	if !ok {
+		return nil
+	}
+	prefix := r.headMesh.KeyPrefix
+	if prefix == "" {
+		prefix = r.clusterKey
+	}
+	fkey := fmt.Sprintf("%s/%s/%s", HeadMeshSchemaVersion, prefix, key)
+	val, loaded := r.headVariables.LoadOrStore(fkey, newSharedHeadVariable(r, hmc, fkey))
+	v := val.(*sharedHeadVariable)
+	if !loaded {
+		v.startWatch()
+	}
+	return v
 }

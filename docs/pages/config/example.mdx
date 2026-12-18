@@ -691,7 +691,7 @@ erpc dump --config erpc.yaml --format json
 
 `dump` resolves the effective selection policies (including TypeScript `evalFunc` sentinels back to their source) and prints the complete config as YAML or JSON.
 
-**Defaults cascade.** `SetDefaults` fills every nil/zero field after decode — no field is silently undefined at runtime. If `projects` is empty after loading, a synthetic `main` project with `repository` + `envio` providers is injected automatically. <SourceLink file="common/defaults.go" lines="49-176" />
+**Defaults cascade.** `SetDefaults` fills every nil/zero field after decode — no field is silently undefined at runtime. If `projects` is empty after loading, a synthetic `main` project with a `repository` provider is injected automatically. <SourceLink file="common/defaults.go" lines="49-176" />
 
 ### Per-section documentation map
 
@@ -728,7 +728,7 @@ erpc dump --config erpc.yaml --format json
 - `SetDefaults` fills every nil/zero field after decode — no field is silently undefined at runtime. <SourceLink file="common/defaults.go" lines="49-176" />
 - `Validate` runs after `SetDefaults` and returns an error if any invariant is violated; `erpc validate` exposes the full report. <SourceLink file="common/validation.go" lines="15" />
 - TypeScript configs are bundled by embedded esbuild (no Node.js required) and evaluated in sobek; `process.env` is pre-populated from `os.Environ()`. <SourceLink file="common/config.go" lines="2686" />
-- If `projects` is empty after loading, a synthetic `main` project with `repository` + `envio` providers is injected automatically. <SourceLink file="common/defaults.go" lines="100-167" />
+- If `projects` is empty after loading, a synthetic `main` project with a `repository` provider is injected automatically. <SourceLink file="common/defaults.go" lines="100-167" />
 
 ### Worked examples
 
@@ -881,7 +881,7 @@ pipeline, env-var semantics, validate/dump tooling — applies to whichever form
 | `metrics.counterLabelOverrides` | map | nil | **Deprecated** — use `metrics.customizations`. Per-metric label keep-list for counters; key is metric name without `erpc_` prefix. |
 
 **Default project synthesis.** When `projects` is empty, `SetDefaults` injects a synthetic `main` project (<SourceLink file="common/defaults.go" lines="100-167" />) with:
-- `repository` and `envio` providers
+- a `repository` provider (id `public`)
 - An aliasing rule so `/evm/<chainId>` resolves without a project prefix
 - Network defaults: `evm.getLogsMaxAllowedRange=30_000`, `getLogsSplitOnError=true`, integrity enforcement enabled
 - Network-level failsafe: retry(maxAttempts=5), timeout(120s), hedge(p70 quantile, maxCount=2)
@@ -1076,7 +1076,7 @@ const upstreamFailsafe: FailsafeConfig[] = [
     matchMethod: "eth_getLogs|eth_getBlockReceipts",
     // Heavy range queries routinely take seconds — floor of 2s prevents premature
     // upstream-level timeouts that burn network-level retry budget on subgraph backfills.
-    timeout: { duration: "15s", quantile: 0.9, minDuration: "2s", maxDuration: "15s" } as any,
+    timeout: { duration: { quantile: 0.9, min: "2s", max: "15s" } },
     // Hedge and retry are null at upstream scope — handled at network scope instead.
     hedge: null,
     retry: null,
@@ -1085,13 +1085,13 @@ const upstreamFailsafe: FailsafeConfig[] = [
     matchMethod: "eth_call",
     // eth_call latency is bimodal (cache hit ~5ms, heavy simulation ~10s).
     // Adaptive timeout tracks actual p80 so fast calls aren't capped at the ceiling.
-    timeout: { duration: "20s", quantile: 0.8, minDuration: "500ms", maxDuration: "20s" } as any,
+    timeout: { duration: { quantile: 0.8, min: "500ms", max: "20s" } },
     hedge: null,
     retry: null,
   },
   {
     matchMethod: "*",
-    timeout: { duration: "60s", quantile: 0.8, minDuration: "500ms", maxDuration: "60s" } as any,
+    timeout: { duration: { quantile: 0.8, min: "500ms", max: "60s" } },
     hedge: null,
     retry: null,
   },

@@ -196,11 +196,12 @@ func (p *Prober) onRequest(ctx context.Context, req *common.NormalizedRequest) {
 		return
 	}
 
-	method, methErr := req.Method()
-	if methErr != nil || method == "" {
+	jrq, jrqErr := req.JsonRpcRequest(ctx)
+	if jrqErr != nil || jrq == nil || jrq.Method == "" {
 		telemetry.MetricSelectionProbeSkipped.WithLabelValues(p.networkID, "no_method").Inc()
 		return
 	}
+	method := jrq.Method
 
 	// Write-method gate — never mirror state-mutating calls. eRPC has
 	// the methods directives system but no central "is mutating"
@@ -221,8 +222,24 @@ func (p *Prober) onRequest(ctx context.Context, req *common.NormalizedRequest) {
 			continue
 		}
 		p.wg.Add(1)
-		go p.mirror(req, u, cfg) // #nosec G118 -- probe runs independently; must not be cancelled by the originating request
+		go p.mirror(probeRequest(req, jrq), u, cfg) // #nosec G118 -- probe runs independently; must not be cancelled by the originating request
 	}
+}
+
+// probeRequest copies the client's request for one mirror. Forward records
+// its outcome on the request it is given (the last valid response, the
+// last upstream), and the client's request reads those when its own
+// upstreams fail: a mirror forwarding the client's request itself hands
+// the excluded upstream's answer to the client.
+func probeRequest(req *common.NormalizedRequest, jrq *common.JsonRpcRequest) *common.NormalizedRequest {
+	probe := common.NewNormalizedRequestFromJsonRpcRequest(jrq.Clone())
+	if dirs := req.Directives(); dirs != nil {
+		probe.SetDirectives(dirs.Clone())
+	}
+	probe.CopyHttpContextFrom(req)
+	probe.SetAgentName(common.AgentNameProbe)
+	probe.SetNetwork(req.Network())
+	return probe
 }
 
 // tryReserveProbe runs every gate AND — if all pass — atomically
@@ -250,8 +267,9 @@ func (p *Prober) tryReserveProbe(u common.Upstream, cfg *ProbeConfig) bool {
 		return false
 	}
 
-	// Per-upstream opt-out via routing.probe: off.
-	if cu := u.Config(); cu != nil && cu.Routing != nil && cu.Routing.Probe == common.ProbeModeOff {
+	// Per-upstream opt-out via routing.probe: off, and an upstream that
+	// takes no request of eRPC's own (evm.skipStatePoller).
+	if cu := u.Config(); cu != nil && (cu.Routing != nil && cu.Routing.Probe == common.ProbeModeOff || cu.Evm.StatePollerSkipped()) {
 		telemetry.MetricSelectionProbeSkipped.WithLabelValues(p.networkID, "opt_out").Inc()
 		return false
 	}
@@ -427,10 +445,9 @@ func isProbeUnsafeMethod(method string) bool {
 	if method == "" {
 		return true // unknown method → skip
 	}
-	// SVM write set (bare, unprefixed names): sendTransaction,
-	// sendRawTransaction, requestAirdrop. Mirroring a broadcast is a
-	// duplicate wire send; mirroring requestAirdrop double-airdrops.
-	if svm.IsNonRetryableWriteMethod(method) {
+	// Never mirror any signed transaction broadcast (EVM or SVM) or
+	// non-idempotent SVM write (requestAirdrop) as a background probe.
+	if common.IsTxBroadcastMethod(method) || svm.IsNonRetryableWriteMethod(method) {
 		return true
 	}
 	// Lowercase prefix check — covers eth_sendRawTransaction,

@@ -168,7 +168,7 @@ func TestLabeledCounter_NoPolicyRetainsFullSchema(t *testing.T) {
 
 // rebuildInPlace publishes a fresh Vec while readers may be mid-call. The swap
 // goes through a single atomic store, so a concurrent WithLabelValues/Collect
-// sees either the old state or the new one — never the torn vec/activeIdx pair
+// sees either the old state or the new one — never the torn vec/projection pair
 // the un-synchronized field writes used to produce. Meaningful only under -race.
 func TestLabeledCounter_RebuildRaceFreeUnderConcurrentReads(t *testing.T) {
 	lc := newTestLabeledCounter(t, "test_lc_race_total", []string{"network", "agent_name"}, dropLabel("agent_name"))
