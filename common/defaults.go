@@ -1957,6 +1957,10 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		if u.Evm.FinalizedPollerDebounce == 0 && defaults.Evm.FinalizedPollerDebounce != 0 {
 			u.Evm.FinalizedPollerDebounce = defaults.Evm.FinalizedPollerDebounce
 		}
+		if u.Evm.StrictStatePollerInterval == nil && defaults.Evm.StrictStatePollerInterval != nil {
+			v := *defaults.Evm.StrictStatePollerInterval
+			u.Evm.StrictStatePollerInterval = &v
+		}
 		// Must precede the MaxAvailableRecentBlocks copy below: once that value is
 		// inherited, this upstream is indistinguishable from one that set it itself,
 		// and SetDefaults' legacy back-compat mapping would synthesise a window from
@@ -2304,6 +2308,11 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 		e.SkipStatePoller = &v
 	}
 
+	if e.StrictStatePollerInterval == nil && defaults != nil && defaults.StrictStatePollerInterval != nil {
+		v := *defaults.StrictStatePollerInterval
+		e.StrictStatePollerInterval = &v
+	}
+
 	if e.PinLatestTag == nil && defaults != nil {
 		e.PinLatestTag = defaults.PinLatestTag
 	}
@@ -2432,6 +2441,9 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.FallbackStatePollerDebounce == 0 && defaults.Evm.FallbackStatePollerDebounce != 0 {
 				n.Evm.FallbackStatePollerDebounce = defaults.Evm.FallbackStatePollerDebounce
 			}
+			if n.Evm.HeadClockMinInterval == 0 && defaults.Evm.HeadClockMinInterval != 0 {
+				n.Evm.HeadClockMinInterval = defaults.Evm.HeadClockMinInterval
+			}
 			if n.Evm.DynamicBlockTimeDebounceMultiplier == nil && defaults.Evm.DynamicBlockTimeDebounceMultiplier != nil {
 				n.Evm.DynamicBlockTimeDebounceMultiplier = defaults.Evm.DynamicBlockTimeDebounceMultiplier
 			}
@@ -2481,6 +2493,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.ChainTracker == nil && defaults.Evm.ChainTracker != nil {
 				cp := *defaults.Evm.ChainTracker
 				n.Evm.ChainTracker = &cp
+			}
+			if n.Evm.VirtualFilters == nil && defaults.Evm.VirtualFilters != nil {
+				cp := *defaults.Evm.VirtualFilters
+				n.Evm.VirtualFilters = &cp
 			}
 			if n.Evm.SafeBlockSource == "" {
 				n.Evm.SafeBlockSource = defaults.Evm.SafeBlockSource
@@ -2744,6 +2760,13 @@ func (s *SvmNetworkConfig) SetDefaults() error {
 	return nil
 }
 
+// Default bounds for eRPC-managed EVM virtual filters.
+const (
+	DefaultVirtualFilterTtl          = 5 * time.Minute
+	DefaultVirtualFilterMaxBlockSpan = int64(1000)
+	DefaultVirtualFilterReorgWindow  = 32
+)
+
 // SetDefaults fills the reorg window (32 blocks) and maxBackfill (5m).
 func (c *EvmChainTrackerConfig) SetDefaults() {
 	if c.ReorgWindow == 0 {
@@ -2751,6 +2774,21 @@ func (c *EvmChainTrackerConfig) SetDefaults() {
 	}
 	if c.MaxBackfill == 0 {
 		c.MaxBackfill = Duration(5 * time.Minute)
+	}
+}
+
+// SetDefaults fills virtual-filter bounds. ReorgWindow stays 0 when unset so
+// networks inheriting virtualFilters from networkDefaults automatically adopt
+// their own evm.chainTracker.reorgWindow (falling back to 32 at runtime).
+func (c *EvmVirtualFiltersConfig) SetDefaults() {
+	if c.Ttl == 0 {
+		c.Ttl = Duration(DefaultVirtualFilterTtl)
+	}
+	if c.MaxBlockSpan == 0 {
+		c.MaxBlockSpan = DefaultVirtualFilterMaxBlockSpan
+	}
+	if c.FollowCacheHead == nil {
+		c.FollowCacheHead = util.BoolPtr(true)
 	}
 }
 
@@ -2786,6 +2824,11 @@ func (e *EvmNetworkConfig) SetDefaults() error {
 		e.ChainTracker = &cp
 	}
 	e.ChainTracker.SetDefaults()
+	if e.VirtualFilters != nil {
+		cp := *e.VirtualFilters
+		cp.SetDefaults()
+		e.VirtualFilters = &cp
+	}
 	if e.Integrity == nil {
 		e.Integrity = &EvmIntegrityConfig{}
 	}

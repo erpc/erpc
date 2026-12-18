@@ -9,11 +9,14 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic/ast"
+	"github.com/bytedance/sonic/encoder"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
@@ -63,6 +66,11 @@ type GenericHttpJsonRpcClient struct {
 	// without receiving bytes after headers arrive. Defaults to
 	// defaultBodyIdleTimeout; overridden only in tests.
 	bodyIdleTimeout time.Duration
+
+	// maxResponseBytes stores the network-level maxResponseBytes cap propagated
+	// via Upstream.SetNetworkConfig so internal requests without a bound network
+	// (e.g. state pollers sharing an HTTP batch) still enforce the cap.
+	maxResponseBytes atomic.Int64
 }
 
 // defaultBodyIdleTimeout aborts an upstream HTTP response body when no bytes
@@ -215,6 +223,25 @@ func (c *GenericHttpJsonRpcClient) GetType() ClientType {
 	return ClientTypeHttpJsonRpc
 }
 
+// SetMaxResponseBytes seeds the fallback per-response byte cap from the
+// network configuration so internal requests whose req.Network() is nil
+// (such as state pollers sharing an HTTP batch) still observe the cap.
+func (c *GenericHttpJsonRpcClient) SetMaxResponseBytes(limit int64) {
+	c.maxResponseBytes.Store(limit)
+}
+
+func (c *GenericHttpJsonRpcClient) maxResponseBytesFor(req *common.NormalizedRequest) int64 {
+	if req != nil {
+		if nw := req.Network(); nw != nil {
+			return nw.Config().MaxResponseBytesLimit()
+		}
+	}
+	if c != nil {
+		return c.maxResponseBytes.Load()
+	}
+	return 0
+}
+
 func (c *GenericHttpJsonRpcClient) SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	if !c.supportsBatch {
 		return c.sendSingleRequest(ctx, req)
@@ -242,7 +269,7 @@ func (c *GenericHttpJsonRpcClient) SendRequest(ctx context.Context, req *common.
 		err:      errChan,
 	}
 
-	c.queueRequest(jrReq.ID, bReq)
+	c.queueRequest(normalizeBatchRequestID(jrReq.ID), bReq)
 
 	select {
 	case response := <-responseChan:
@@ -573,19 +600,29 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 	requests map[interface{}]*batchRequest,
 	resp *http.Response,
 ) {
-	batchMaxBytes := batchMaxResponseBytes(requests)
+	batchMaxBytes := c.batchMaxResponseBytes(requests)
 	bodyBytes, cleanup, err := c.readResponseBody(reqCtx, cancelReq, resp, int(resp.ContentLength), batchMaxBytes)
 	if err != nil {
 		if errors.Is(err, errBodyReadIdleTimeout) || errors.Is(context.Cause(reqCtx), errBodyReadIdleTimeout) {
 			err = common.NewErrEndpointRequestTimeout(time.Since(reqStartTime), errBodyReadIdleTimeout)
-		} else if len(requests) > 1 && common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
-			// When a multi-request batch crosses the combined read cap before
-			// per-item parsing, we cannot attribute the oversized payload to a
-			// specific caller. Deliver a plain-cause retryable transport failure
-			// (do not nest ErrEndpointResponseTooLarge as a StandardError cause,
-			// which would keep IsClientError=true and IsRetryableTowardNetwork=false)
-			// so innocent bystanders in the same batch retry cleanly.
-			err = common.NewErrEndpointTransportFailure(c.Url, errors.New(err.Error()))
+		} else if common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
+			if len(requests) == 1 {
+				// Re-emit with the single caller's exact configured limit rather
+				// than the framing-padded batch read cap.
+				for _, req := range requests {
+					if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 {
+						err = common.NewErrEndpointResponseTooLarge(reqMax)
+					}
+				}
+			} else {
+				// When a multi-request batch crosses the combined read cap before
+				// per-item parsing, we cannot attribute the oversized payload to a
+				// specific caller. Wrap plain ErrSharedResponseLimitExceeded in a
+				// retryable transport failure (never nesting ErrEndpointResponseTooLarge
+				// as a StandardError cause) so bystanders retry cleanly without
+				// penalizing upstream health or circuit breakers.
+				err = common.NewErrEndpointTransportFailure(c.Url, common.ErrSharedResponseLimitExceeded)
+			}
 		}
 		for _, req := range requests {
 			req.err <- err
@@ -596,7 +633,7 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		defer cleanup()
 	}
 
-	bodyStr := string(bodyBytes)
+	bodyStr := util.B2Str(bodyBytes)
 	searcher := ast.NewSearcher(bodyStr)
 	searcher.CopyReturn = false
 	searcher.ConcurrentRead = false
@@ -610,7 +647,12 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		}
 	}
 
-	rootNode, err := searcher.GetByPath()
+	var rootNode ast.Node
+	if valid, _ := encoder.Valid(bodyBytes); !valid {
+		err = common.NewErrUpstreamMalformedResponse(fmt.Errorf("malformed JSON batch response"), c.upstream)
+	} else {
+		rootNode, err = searcher.GetByPath()
+	}
 	if err != nil {
 		jrResp := &common.JsonRpcResponse{}
 		err = jrResp.ParseError(bodyStr)
@@ -646,47 +688,46 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			return
 		}
 		for _, elemNode := range arrNodes {
-			var id interface{}
 			rawElem, _ := elemNode.Raw()
-			jrResp, err := getJsonRpcResponseFromNode(elemNode)
-			if jrResp != nil {
-				id = jrResp.ID()
-			}
+			idNode := elemNode.GetByPath("id")
+			rawID, _ := idNode.Raw()
+			id := parseRawBatchID(rawID)
 			if id == nil {
 				c.logger.Warn().Msgf("unexpected response received without ID: %s", bodyStr)
-			} else if req, ok := requests[id]; ok {
-				if reqMax := maxResponseBytesForRequest(req.request); reqMax > 0 && int64(len(rawElem)) > reqMax {
-					if jrResp != nil {
-						jrResp.Free()
-					}
-					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
-					delete(requests, id)
-					continue
-				}
-				nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
-				if err != nil {
-					// Defensive: although err is from getJsonRpcResponseFromNode, release nr just in case
-					nr.Release()
-					req.err <- err
-				} else {
-					// If this specific request's context is already canceled, don't deliver the response.
-					if cause := context.Cause(req.ctx); cause != nil {
-						nr.Release()
-						req.err <- cause
-					} else {
-						err := c.normalizeJsonRpcError(resp, nr)
-						if err != nil {
-							nr.Release()
-							req.err <- err
-						} else {
-							req.response <- nr
-						}
-					}
-				}
-				delete(requests, id)
-			} else {
-				c.logger.Warn().Msgf("unexpected response received with ID: %s", id)
+				continue
 			}
+			req, ok := requests[id]
+			if !ok {
+				c.logger.Warn().Msgf("unexpected response received with ID: %v", id)
+				continue
+			}
+			if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 && int64(len(rawElem)) > reqMax {
+				req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+				delete(requests, id)
+				continue
+			}
+			jrResp, err := getJsonRpcResponseFromNode(elemNode)
+			nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
+			if err != nil {
+				// Defensive: although err is from getJsonRpcResponseFromNode, release nr just in case
+				nr.Release()
+				req.err <- err
+			} else {
+				// If this specific request's context is already canceled, don't deliver the response.
+				if cause := context.Cause(req.ctx); cause != nil {
+					nr.Release()
+					req.err <- cause
+				} else {
+					err := c.normalizeJsonRpcError(resp, nr)
+					if err != nil {
+						nr.Release()
+						req.err <- err
+					} else {
+						req.response <- nr
+					}
+				}
+			}
+			delete(requests, id)
 		}
 		// Handle any remaining requests that didn't receive a response
 		anyMissingId := false
@@ -698,7 +739,41 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			c.logger.Error().Str("response", string(bodyBytes)).Msgf("some requests did not receive a response (matching ID)")
 		}
 	} else if rootNode.TypeSafe() == ast.V_OBJECT {
-		// Single object response
+		// Single object response: route an addressed object only to its matching
+		// caller (with per-item cap enforcement) and fan out only a genuine
+		// batch-wide error object using independent clones.
+		idNode := rootNode.GetByPath("id")
+		rawID, _ := idNode.Raw()
+		id := parseRawBatchID(rawID)
+		if id != nil {
+			if req, ok := requests[id]; ok {
+				if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 && int64(len(bodyBytes)) > reqMax {
+					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+				} else {
+					jrResp, err := getJsonRpcResponseFromNode(rootNode)
+					if err != nil {
+						req.err <- err
+					} else {
+						nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
+						if cause := context.Cause(req.ctx); cause != nil {
+							nr.Release()
+							req.err <- cause
+						} else if err := c.normalizeJsonRpcError(resp, nr); err != nil {
+							nr.Release()
+							req.err <- err
+						} else {
+							req.response <- nr
+						}
+					}
+				}
+				delete(requests, id)
+				for _, other := range requests {
+					other.err <- fmt.Errorf("no response received for request ID: %v", other.request.ID())
+				}
+				return
+			}
+		}
+
 		jrResp, err := getJsonRpcResponseFromNode(rootNode)
 		if err != nil {
 			for _, req := range requests {
@@ -706,20 +781,30 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			}
 			return
 		}
+		defer jrResp.Free()
+		if jrResp.Error == nil {
+			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response without matching request ID"), c.upstream)
+			for _, req := range requests {
+				req.err <- malformed
+			}
+			return
+		}
 		for _, req := range requests {
-			nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
-			// Respect per-request cancellation
 			if cause := context.Cause(req.ctx); cause != nil {
-				nr.Release()
 				req.err <- cause
+				continue
+			}
+			cloned, cerr := jrResp.Clone()
+			if cerr != nil {
+				req.err <- cerr
+				continue
+			}
+			nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(cloned)
+			if err := c.normalizeJsonRpcError(resp, nr); err != nil {
+				nr.Release()
+				req.err <- err
 			} else {
-				err := c.normalizeJsonRpcError(resp, nr)
-				if err != nil {
-					nr.Release()
-					req.err <- err
-				} else {
-					req.response <- nr
-				}
+				req.response <- nr
 			}
 		}
 	} else {
@@ -860,7 +945,7 @@ func (c *GenericHttpJsonRpcClient) sendSingleRequest(ctx context.Context, req *c
 	// DO NOT close resp.Body here - it will be closed by NormalizedResponse after reading
 
 	var bodyReader io.ReadCloser = newIdleTimeoutReadCloser(resp.Body, c.bodyIdleTimeout, reqCtx, cancelReq)
-	maxBytes := maxResponseBytesForRequest(req)
+	maxBytes := c.maxResponseBytesFor(req)
 	if maxBytes > 0 && resp.Header.Get("Content-Encoding") == "" && resp.ContentLength > maxBytes {
 		_ = bodyReader.Close()
 		tooLargeErr := common.NewErrEndpointResponseTooLarge(maxBytes)
@@ -1027,39 +1112,86 @@ func (c *GenericHttpJsonRpcClient) readResponseBody(
 	return util.ReadAll(reader, expectedSize)
 }
 
-func maxResponseBytesForRequest(req *common.NormalizedRequest) int64 {
-	if req == nil {
-		return 0
+// normalizeBatchRequestID canonicalizes numeric request IDs to int64 so
+// map lookups match parseRawBatchID without float64 precision loss.
+func normalizeBatchRequestID(id interface{}) interface{} {
+	switch v := id.(type) {
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	case uint:
+		if uint64(v) <= math.MaxInt64 {
+			return int64(v)
+		}
+		return v
+	case uint32:
+		return int64(v)
+	case uint64:
+		if v <= math.MaxInt64 {
+			return int64(v)
+		}
+		return v
+	case float64:
+		if math.Trunc(v) == v && v >= math.MinInt64 && v <= float64(1<<53) {
+			return int64(v)
+		}
+		return v
+	default:
+		return id
 	}
-	nw := req.Network()
-	if nw == nil {
-		return 0
+}
+
+// parseRawBatchID parses a JSON-RPC response "id" token without losing 64-bit
+// integer precision through float64.
+func parseRawBatchID(rawID string) interface{} {
+	trimmed := strings.TrimSpace(rawID)
+	if trimmed == "" || trimmed == "null" {
+		return nil
 	}
-	return nw.Config().MaxResponseBytesLimit()
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		if idInt, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return idInt
+		}
+		if idUint, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+			return idUint
+		}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := common.SonicCfg.UnmarshalFromString(trimmed, &s); err == nil {
+			return s
+		}
+		return nil
+	}
+	return nil
 }
 
 // batchMaxResponseBytes returns the combined decompressed byte cap for a batch
-// response when every request in the batch carries a cap (plus JSON array
-// framing bytes `[`, `]`, and separating commas so N exact-cap items fit), or 0
-// if any request is uncapped.
-func batchMaxResponseBytes(requests map[interface{}]*batchRequest) int64 {
+// response when every request in the batch carries a cap (plus a small JSON
+// array framing and whitespace allowance so N exact-cap items with spaces or a
+// trailing newline still fit), or 0 if any request is uncapped.
+func (c *GenericHttpJsonRpcClient) batchMaxResponseBytes(requests map[interface{}]*batchRequest) int64 {
 	if len(requests) == 0 {
 		return 0
 	}
 	var total int64
 	for _, br := range requests {
-		capBytes := maxResponseBytesForRequest(br.request)
+		capBytes := c.maxResponseBytesFor(br.request)
 		if capBytes <= 0 {
 			return 0
 		}
 		if capBytes > math.MaxInt64-total {
-			return 0
+			return math.MaxInt64
 		}
 		total += capBytes
 	}
-	framing := int64(len(requests)) + 1 // '[' + ']' + (N-1) commas
+	framing := int64(len(requests))*4 + 16
 	if framing > math.MaxInt64-total {
-		return 0
+		return math.MaxInt64
 	}
 	return total + framing
 }
@@ -1078,9 +1210,13 @@ func (l *limitedResponseReadCloser) Read(p []byte) (int, error) {
 	if l.exceeded {
 		return 0, common.NewErrEndpointResponseTooLarge(l.maxBytes)
 	}
-	rem := l.maxBytes - l.read + 1
-	if int64(len(p)) > rem {
-		p = p[:rem]
+	rem := l.maxBytes - l.read
+	if rem < 0 {
+		l.exceeded = true
+		return 0, common.NewErrEndpointResponseTooLarge(l.maxBytes)
+	}
+	if rem < math.MaxInt64 && int64(len(p)) > rem+1 {
+		p = p[:rem+1]
 	}
 	n, err := l.rc.Read(p)
 	l.read += int64(n)

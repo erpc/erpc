@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -20,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic/ast"
 	"github.com/bytedance/sonic/encoder"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
@@ -112,10 +112,15 @@ type WsJsonRpcClient struct {
 	// caller's id is restored on the response.
 	wireIDCounter atomic.Uint64
 
-	// maxReadBytes caches the network's maxResponseBytes cap so readLoop and
-	// connect can enforce gorilla's conn.SetReadLimit before buffering an
-	// oversized frame (covering both RPC replies and subscription notifications).
+	// maxReadBytes caches the network's maxResponseBytes cap so readLoop
+	// bounds every WebSocket frame (including frame #1 and subscription-only
+	// connections) without buffering unbounded payloads.
 	maxReadBytes atomic.Int64
+
+	// abandonedEpoch records the connection epoch when any pending request
+	// was canceled or timed out before a reply arrived, so an unattributed
+	// read-limit teardown on that epoch cannot blame an unrelated caller.
+	abandonedEpoch atomic.Uint64
 }
 
 // WsSubscription ties an eth_subscribe or eth_unsubscribe request to the
@@ -149,6 +154,7 @@ type wsPending struct {
 	// unsubscribed instead of leaked.
 	sub       *WsSubscription
 	abandoned bool
+	maxBytes  int64
 }
 
 type wsPendingResult struct {
@@ -211,6 +217,22 @@ func NewWsJsonRpcClient(
 
 func (c *WsJsonRpcClient) GetType() ClientType {
 	return ClientTypeWsJsonRpc
+}
+
+// SetMaxResponseBytes seeds the connection-level WebSocket frame read cap
+// from the network configuration before the first request or subscription
+// runs, bounding frame #1 and subscription-only connections immediately.
+func (c *WsJsonRpcClient) SetMaxResponseBytes(limit int64) {
+	c.maxReadBytes.Store(limit)
+}
+
+func (c *WsJsonRpcClient) maxResponseBytesFor(req *common.NormalizedRequest) int64 {
+	if req != nil {
+		if nw := req.Network(); nw != nil {
+			return nw.Config().MaxResponseBytesLimit()
+		}
+	}
+	return c.maxReadBytes.Load()
 }
 
 func (c *WsJsonRpcClient) IsConnected() bool {
@@ -284,7 +306,11 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		)
 	}
 
-	pending := &wsPending{ch: make(chan *wsPendingResult, 1)}
+	reqMaxBytes := c.maxResponseBytesFor(req)
+	pending := &wsPending{
+		ch:       make(chan *wsPendingResult, 1),
+		maxBytes: reqMaxBytes,
+	}
 	var unsubscribe *WsSubscription
 	if method == "eth_subscribe" || method == "eth_unsubscribe" {
 		sub, _ := ctx.Value(wsSubscriptionCtxKey{}).(*WsSubscription)
@@ -325,8 +351,8 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		return nil, err
 	}
 
-	if maxBytes := maxResponseBytesForRequest(req); maxBytes > 0 {
-		c.maxReadBytes.Store(maxBytes)
+	if reqMaxBytes > 0 {
+		c.maxReadBytes.Store(reqMaxBytes)
 	}
 
 	if err := c.writeToConn(conn, websocket.TextMessage, requestBody); err != nil {
@@ -373,8 +399,8 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 		common.SetTraceSpanError(span, result.err)
 		return nil, result.err
 	}
-	if maxBytes := maxResponseBytesForRequest(req); maxBytes > 0 && int64(len(result.message)) > maxBytes {
-		tooLargeErr := common.NewErrEndpointResponseTooLarge(maxBytes)
+	if reqMaxBytes > 0 && int64(len(result.message)) > reqMaxBytes {
+		tooLargeErr := common.NewErrEndpointResponseTooLarge(reqMaxBytes)
 		common.SetTraceSpanError(span, tooLargeErr)
 		return nil, tooLargeErr
 	}
@@ -401,6 +427,9 @@ func (c *WsJsonRpcClient) abandonPending(idKey string) bool {
 	defer c.pendingMu.Unlock()
 	p, ok := c.pending[idKey]
 	if ok {
+		if ep := c.epoch.Load(); ep != 0 {
+			c.abandonedEpoch.Store(ep)
+		}
 		if p.sub != nil {
 			p.abandoned = true
 		} else {
@@ -453,10 +482,9 @@ func (c *WsJsonRpcClient) connect() error {
 	}
 
 	// Every pong (here) and data frame (in readLoop) extends the liveness
-	// deadline and disarms a probe.
-	if limit := c.maxReadBytes.Load(); limit > 0 {
-		conn.SetReadLimit(limit)
-	}
+	// deadline and disarms a probe. Frame size caps are enforced by
+	// readMessageBounded after NextReader returns so frame #1 observes late
+	// updates and oversized frames still expose a small prefix for attribution.
 	_ = conn.SetReadDeadline(time.Now().Add(c.pongWait))
 	conn.SetPongHandler(func(string) error {
 		c.probing.CompareAndSwap(conn, nil)
@@ -483,7 +511,7 @@ func (c *WsJsonRpcClient) connect() error {
 
 // teardownConn closes conn, marks the client disconnected, fails every
 // request pending on it and drops its subscription handlers.
-func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error) {
+func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitPrefix []byte, epoch uint64) {
 	c.connMu.Lock()
 	c.conn = nil
 	c.epoch.Store(0)
@@ -502,19 +530,53 @@ func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error) {
 	clear(c.subHandlers)
 	c.subHandlersMu.Unlock()
 	c.setConnectedMetric()
-	// When multiple concurrent requests or active subscriptions share the
-	// WebSocket connection and the frame read limit trips, we cannot identify
-	// which caller or notification caused the oversized frame before gorilla
-	// closes the connection. Deliver a plain-cause retryable transport failure
-	// (do not nest ErrEndpointResponseTooLarge as a StandardError cause, which
-	// would keep IsClientError=true and IsRetryableTowardNetwork=false) so
-	// innocent concurrent callers retry cleanly.
-	deliverErr := cause
-	if (len(pending) > 1 || hadSubs) && common.HasErrorCode(cause, common.ErrCodeEndpointResponseTooLarge) {
-		deliverErr = common.NewErrEndpointTransportFailure(c.Url, errors.New(cause.Error()))
+
+	if common.HasErrorCode(cause, common.ErrCodeEndpointResponseTooLarge) {
+		sharedErr := common.NewErrEndpointTransportFailure(c.Url, common.ErrSharedResponseLimitExceeded)
+		var attributedID string
+		isSubNotification := false
+		if len(limitPrefix) > 0 {
+			if env, ok := scanWsTopLevel(limitPrefix, true); ok {
+				if env.methodCount == 1 && unquoteJSONString(env.methodRaw) == "eth_subscription" {
+					isSubNotification = true
+				}
+				if !isSubNotification && env.idCount == 1 {
+					if idKey, isNull, valid := parseExactWsIDKey(env.idRaw); valid && !isNull {
+						attributedID = idKey
+					}
+				}
+			}
+		}
+		hadAbandoned := epoch != 0 && c.abandonedEpoch.Load() == epoch
+
+		if attributedID != "" {
+			for k, p := range pending {
+				if k == attributedID && !p.abandoned {
+					p.ch <- &wsPendingResult{err: cause}
+				} else {
+					p.ch <- &wsPendingResult{err: sharedErr}
+				}
+			}
+			return
+		}
+		if !isSubNotification && !hadSubs && !hadAbandoned && len(pending) == 1 {
+			for _, p := range pending {
+				if !p.abandoned {
+					p.ch <- &wsPendingResult{err: cause}
+				} else {
+					p.ch <- &wsPendingResult{err: sharedErr}
+				}
+			}
+			return
+		}
+		for _, p := range pending {
+			p.ch <- &wsPendingResult{err: sharedErr}
+		}
+		return
 	}
+
 	for _, p := range pending {
-		p.ch <- &wsPendingResult{err: deliverErr}
+		p.ch <- &wsPendingResult{err: cause}
 	}
 }
 
@@ -572,37 +634,40 @@ func (c *WsJsonRpcClient) readLoop() {
 			continue
 		}
 
-		limit := c.maxReadBytes.Load()
-		if limit > 0 {
-			conn.SetReadLimit(limit)
+		message, exceededLimit, limitPrefix, err := c.readMessageBounded(conn)
+		if exceededLimit > 0 {
+			if c.appCtx.Err() != nil {
+				return
+			}
+			c.logger.Warn().Int64("maxResponseBytes", exceededLimit).Msg("websocket frame exceeded maxResponseBytes read limit, reconnecting")
+			// The upstream peer is healthy and eRPC closed the socket intentionally
+			// due to the local response cap; keep reconnect backoff at minimum so
+			// repeated oversized client queries cannot escalate into a 30s outage.
+			backoff = wsReconnectMin
+			c.teardownConn(conn, common.NewErrEndpointResponseTooLarge(exceededLimit), limitPrefix, epoch)
+			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
+			continue
 		}
-		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if c.appCtx.Err() != nil {
 				return
 			}
-			var teardownErr error
-			if errors.Is(err, websocket.ErrReadLimit) && limit > 0 {
-				c.logger.Warn().Int64("maxResponseBytes", limit).Msg("websocket frame exceeded maxResponseBytes read limit, reconnecting")
-				teardownErr = common.NewErrEndpointResponseTooLarge(limit)
+			var netErr net.Error
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				c.logger.Info().Msg("websocket connection closed normally")
+			} else if errors.As(err, &netErr) && netErr.Timeout() {
+				c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
+					Msg("websocket peer silent beyond liveness deadline, reconnecting")
 			} else {
-				var netErr net.Error
-				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-					c.logger.Info().Msg("websocket connection closed normally")
-				} else if errors.As(err, &netErr) && netErr.Timeout() {
-					c.logger.Warn().Err(err).Dur("pongWait", c.pongWait).
-						Msg("websocket peer silent beyond liveness deadline, reconnecting")
-				} else {
-					c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
-				}
-				teardownErr = common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err))
+				c.logger.Warn().Err(err).Msg("websocket read error, will reconnect")
 			}
+			teardownErr := common.NewErrEndpointTransportFailure(c.Url, fmt.Errorf("websocket connection lost: %w", err))
 			// Only a connection that outlived a liveness window resets the
 			// backoff; one dropped right after the handshake keeps growing it.
 			if time.Since(connectedAt) >= c.pongWait {
 				backoff = wsReconnectMin
 			}
-			c.teardownConn(conn, teardownErr)
+			c.teardownConn(conn, teardownErr, nil, epoch)
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}
@@ -653,50 +718,54 @@ func (c *WsJsonRpcClient) recoverPanic(scope string) {
 
 // handleMessage dispatches one frame read from connection epoch.
 //
-// Envelope routing locates only the small routing keys (id, method, and params
-// or subscription result when needed) instead of unmarshalling the whole frame
-// into a struct: sonic's arm64 struct decoder (optdec) builds a full DOM tree
-// even for json.RawMessage fields, allocating 9-13x on large eth_getLogs frames.
+// Envelope routing scans only top-level keys (id, method, params, result) in a
+// single zero-allocation pass instead of unmarshalling the whole frame into a
+// struct: sonic's arm64 struct decoder (optdec) builds a full DOM tree even for
+// json.RawMessage fields, allocating 9-13x on large eth_getLogs frames.
 func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 	defer c.recoverPanic("ws-upstream-message")
 	if !isValidJSONObject(message) {
 		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
 		return
 	}
-	src := util.B2Str(message)
-
-	idRaw, err := wsRawMember(src, "id")
-	if err != nil {
-		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+	env, ok := scanWsTopLevel(message, false)
+	if !ok || env.idCount > 1 {
+		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
 		return
 	}
-	var id interface{}
-	if len(idRaw) > 0 {
-		if err := common.SonicCfg.UnmarshalFromString(idRaw, &id); err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+
+	if env.idCount == 1 {
+		idKey, isNull, validID := parseExactWsIDKey(env.idRaw)
+		if !validID {
+			c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
 			return
 		}
-	}
+		if !isNull {
+			c.pendingMu.Lock()
+			p, ok := c.pending[idKey]
+			delete(c.pending, idKey)
+			abandoned := ok && p.abandoned
+			c.pendingMu.Unlock()
 
-	if id != nil {
-		idKey := normalizeIDKey(id)
-
-		c.pendingMu.Lock()
-		p, ok := c.pending[idKey]
-		delete(c.pending, idKey)
-		abandoned := ok && p.abandoned
-		c.pendingMu.Unlock()
-
-		if !ok {
-			c.logger.Debug().Str("id", idKey).Msg("received response for unknown request ID")
-			return
-		}
-		if p.sub != nil {
-			if resultRaw, rerr := wsRawMember(src, "result"); rerr == nil && len(resultRaw) > 0 {
-				var subID string
-				if common.SonicCfg.UnmarshalFromString(resultRaw, &subID) == nil && subID != "" {
+			if !ok {
+				c.logger.Debug().Str("id", idKey).Msg("received response for unknown request ID")
+				return
+			}
+			if p.maxBytes > 0 && int64(len(message)) > p.maxBytes {
+				if p.sub != nil && len(env.resultRaw) > 0 {
+					if subID := unquoteJSONString(env.resultRaw); subID != "" {
+						go c.UnsubscribeOrphan(strings.Clone(subID), epoch)
+					}
+				}
+				if !abandoned {
+					p.ch <- &wsPendingResult{err: common.NewErrEndpointResponseTooLarge(p.maxBytes)}
+				}
+				return
+			}
+			if p.sub != nil && len(env.resultRaw) > 0 {
+				if subID := unquoteJSONString(env.resultRaw); subID != "" {
 					if abandoned {
-						go c.UnsubscribeOrphan(subID, epoch)
+						go c.UnsubscribeOrphan(strings.Clone(subID), epoch)
 						return
 					}
 					// The id outlives the frame it was decoded from.
@@ -709,40 +778,114 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 					p.sub.ID, p.sub.Epoch = subID, epoch
 				}
 			}
+			if !abandoned {
+				p.ch <- &wsPendingResult{message: message}
+			}
+			return
 		}
-		if !abandoned {
-			p.ch <- &wsPendingResult{message: message}
-		}
-		return
 	}
 
-	methodRaw, err := wsRawMember(src, "method")
-	if err != nil {
-		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
-		return
-	}
-	var method string
-	if len(methodRaw) > 0 {
-		if err := common.SonicCfg.UnmarshalFromString(methodRaw, &method); err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+	if env.methodCount == 1 {
+		method := unquoteJSONString(env.methodRaw)
+		if method != "" {
+			var params []byte
+			if len(env.paramsRaw) > 0 {
+				params = append([]byte(nil), env.paramsRaw...)
+			}
+			c.handleNotification(method, params, epoch)
 			return
 		}
-	}
-	if method != "" {
-		paramsRaw, err := wsRawMember(src, "params")
-		if err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
-			return
-		}
-		var params []byte
-		if len(paramsRaw) > 0 {
-			params = []byte(paramsRaw)
-		}
-		c.handleNotification(method, params, epoch)
-		return
 	}
 
 	c.logger.Debug().Str("raw", string(message)).Msg("received unhandled websocket message")
+}
+
+func (c *WsJsonRpcClient) readMessageBounded(conn *websocket.Conn) ([]byte, int64, []byte, error) {
+	_, r, err := conn.NextReader()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	limit := c.maxReadBytes.Load()
+	msg, prefix, exceeded, err := readBoundedMessage(r, limit)
+	if exceeded {
+		return nil, limit, prefix, nil
+	}
+	return msg, 0, nil, err
+}
+
+// readBoundedMessage reads a WebSocket message from r, stopping as soon as
+// more than limit bytes are read. When limit is exceeded, exceeded is true and
+// prefix holds up to the first 4 KiB of the message for envelope attribution.
+func readBoundedMessage(r io.Reader, limit int64) (msg []byte, prefix []byte, exceeded bool, err error) {
+	if limit <= 0 {
+		msg, err = io.ReadAll(r)
+		return msg, nil, false, err
+	}
+	maxAlloc := limit
+	if maxAlloc < math.MaxInt64 {
+		maxAlloc++
+	}
+	const maxIntVal = int64(math.MaxInt)
+	if maxAlloc > maxIntVal {
+		maxAlloc = maxIntVal
+	}
+
+	const initCap = 512
+	capHint := initCap
+	if int64(capHint) > maxAlloc {
+		capHint = int(maxAlloc)
+	}
+	buf := make([]byte, 0, capHint)
+	var total int64
+	var scratch [32 * 1024]byte
+
+	for {
+		rem := limit - total
+		if rem < 0 {
+			break
+		}
+		toRead := len(scratch)
+		if rem < int64(toRead) {
+			toRead = int(rem) + 1
+		}
+		n, rerr := r.Read(scratch[:toRead])
+		if n > 0 {
+			total += int64(n)
+			if total > limit {
+				const maxPrefix = 4096
+				pLen := len(buf)
+				if pLen > maxPrefix {
+					pLen = maxPrefix
+				}
+				prefix = make([]byte, 0, min(maxPrefix, pLen+n))
+				prefix = append(prefix, buf[:pLen]...)
+				if need := maxPrefix - len(prefix); need > 0 {
+					prefix = append(prefix, scratch[:min(need, n)]...)
+				}
+				return nil, prefix, true, nil
+			}
+			if cap(buf)-len(buf) < n {
+				newCap := cap(buf) * 2
+				if newCap < len(buf)+n {
+					newCap = len(buf) + n
+				}
+				if int64(newCap) > maxAlloc {
+					newCap = int(maxAlloc)
+				}
+				grown := make([]byte, len(buf), newCap)
+				copy(grown, buf)
+				buf = grown
+			}
+			buf = append(buf, scratch[:n]...)
+		}
+		if rerr == io.EOF {
+			return buf, nil, false, nil
+		}
+		if rerr != nil {
+			return nil, nil, false, rerr
+		}
+	}
+	return nil, nil, true, nil
 }
 
 func isValidJSONObject(data []byte) bool {
@@ -753,17 +896,240 @@ func isValidJSONObject(data []byte) bool {
 	return len(trimmed) > 0 && trimmed[0] == '{'
 }
 
-func wsRawMember(src, key string) (string, error) {
-	s := ast.NewSearcher(src)
-	s.ValidateJSON = false
-	n, err := s.GetByPath(key)
-	if err == ast.ErrNotExist {
-		return "", nil
+type wsEnvelope struct {
+	idRaw       []byte
+	idCount     int
+	methodRaw   []byte
+	methodCount int
+	paramsRaw   []byte
+	resultRaw   []byte
+}
+
+// scanWsTopLevel extracts top-level routing fields from a JSON object in a
+// single zero-allocation pass. When allowTruncated is true (prefix of an
+// oversized frame), scanning stops at the first incomplete value and returns
+// only fields that were completely read before truncation.
+func scanWsTopLevel(data []byte, allowTruncated bool) (wsEnvelope, bool) {
+	var env wsEnvelope
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return env, false
 	}
-	if err != nil {
-		return "", err
+	i++
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) {
+			return env, allowTruncated
+		}
+		if data[i] == '}' {
+			return env, true
+		}
+		if data[i] != '"' {
+			return env, allowTruncated
+		}
+		keyStart := i
+		keyEnd := skipJSONString(data, i)
+		if keyEnd < 0 {
+			return env, allowTruncated
+		}
+		rawKey := data[keyStart:keyEnd]
+		i = skipJSONSpace(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return env, allowTruncated
+		}
+		i = skipJSONSpace(data, i+1)
+		if i >= len(data) {
+			return env, allowTruncated
+		}
+		valStart := i
+		valEnd := skipJSONValue(data, valStart, allowTruncated)
+		if valEnd < 0 {
+			return env, allowTruncated
+		}
+		val := data[valStart:valEnd]
+		switch matchWsTopLevelKey(rawKey) {
+		case "id":
+			env.idCount++
+			env.idRaw = val
+		case "method":
+			env.methodCount++
+			env.methodRaw = val
+		case "params":
+			env.paramsRaw = val
+		case "result":
+			env.resultRaw = val
+		}
+		i = skipJSONSpace(data, valEnd)
+		if i >= len(data) {
+			return env, allowTruncated
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] == '}' {
+			return env, true
+		}
+		return env, allowTruncated
 	}
-	return n.Raw()
+}
+
+func matchWsTopLevelKey(rawKey []byte) string {
+	if len(rawKey) < 2 {
+		return ""
+	}
+	inner := rawKey[1 : len(rawKey)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		switch string(inner) {
+		case "id":
+			return "id"
+		case "method":
+			return "method"
+		case "params":
+			return "params"
+		case "result":
+			return "result"
+		default:
+			return ""
+		}
+	}
+	var unescaped string
+	if err := common.SonicCfg.Unmarshal(rawKey, &unescaped); err != nil {
+		return ""
+	}
+	return unescaped
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipJSONString(data []byte, i int) int {
+	if i >= len(data) || data[i] != '"' {
+		return -1
+	}
+	i++
+	for i < len(data) {
+		b := data[i]
+		if b == '\\' {
+			i += 2
+			if i > len(data) {
+				return -1
+			}
+			continue
+		}
+		if b == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return -1
+}
+
+func skipJSONValue(data []byte, i int, allowTruncated bool) int {
+	if i >= len(data) {
+		return -1
+	}
+	switch data[i] {
+	case '"':
+		return skipJSONString(data, i)
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(data) && depth > 0 {
+			switch data[i] {
+			case '"':
+				i = skipJSONString(data, i)
+				if i < 0 {
+					return -1
+				}
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+			default:
+				i++
+			}
+		}
+		if depth != 0 {
+			return -1
+		}
+		return i
+	default:
+		start := i
+		for i < len(data) {
+			switch data[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				if i == start {
+					return -1
+				}
+				return i
+			default:
+				i++
+			}
+		}
+		// In a truncated prefix, a primitive touching EOF may be cut mid-token.
+		if allowTruncated {
+			return -1
+		}
+		if i == start {
+			return -1
+		}
+		return i
+	}
+}
+
+// parseExactWsIDKey converts a raw JSON "id" token into a pending-map key
+// without float64 rounding or precision loss. Fractional numbers (e.g. 1.2)
+// and non-scalar tokens are rejected.
+func parseExactWsIDKey(rawID []byte) (idKey string, isNull bool, ok bool) {
+	trimmed := bytes.TrimSpace(rawID)
+	if len(trimmed) == 0 {
+		return "", false, false
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return "", true, true
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := common.SonicCfg.Unmarshal(trimmed, &s); err != nil {
+			return "", false, false
+		}
+		return s, false, true
+	}
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		s := util.B2Str(trimmed)
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return strconv.FormatUint(u, 10), false, true
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return strconv.FormatInt(n, 10), false, true
+		}
+		return "", false, false
+	}
+	return "", false, false
+}
+
+func unquoteJSONString(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := common.SonicCfg.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return s
 }
 
 func (c *WsJsonRpcClient) handleNotification(method string, params []byte, epoch uint64) {
@@ -883,24 +1249,6 @@ func (c *WsJsonRpcClient) pingLoop() {
 	}
 }
 
-// normalizeIDKey converts a decoded JSON-RPC id to the key used in pending.
-// Numeric ids decode as float64, which %v would print in scientific
-// notation.
-func normalizeIDKey(id interface{}) string {
-	switch v := id.(type) {
-	case float64:
-		return fmt.Sprintf("%.0f", v)
-	case int:
-		return fmt.Sprintf("%d", v)
-	case int64:
-		return fmt.Sprintf("%d", v)
-	case string:
-		return v
-	default:
-		return fmt.Sprintf("%v", v)
-	}
-}
-
 func (c *WsJsonRpcClient) shutdown() {
 	c.connMu.Lock()
 	conn := c.conn
@@ -913,7 +1261,7 @@ func (c *WsJsonRpcClient) shutdown() {
 			time.Now().Add(wsWriteWait),
 		)
 	}
-	c.teardownConn(conn, common.NewErrEndpointRequestCanceled(fmt.Errorf("websocket client shutting down")))
+	c.teardownConn(conn, common.NewErrEndpointRequestCanceled(fmt.Errorf("websocket client shutting down")), nil, 0)
 	// readLoop fires no callbacks once the app context is done, so the
 	// connection shutdown drops is reported here: its subscriptions died too.
 	if conn != nil {

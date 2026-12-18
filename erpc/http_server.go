@@ -1909,6 +1909,11 @@ func statusCauseForBundle(origErr, pruned error) error {
 		return origErr
 	}
 	verdictCode := common.DominantCauseCode(pruned)
+	if verdictCode == common.ErrCodeJsonRpcExceptionInternal {
+		if se, ok := pruned.(common.StandardError); ok && se.GetCause() != nil {
+			verdictCode = common.DominantCauseCode(se.GetCause())
+		}
+	}
 	switch verdictCode {
 	case common.ErrCodeEndpointMissingData,
 		common.ErrCodeEndpointExecutionException,

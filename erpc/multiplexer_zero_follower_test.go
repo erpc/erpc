@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/erpc/erpc/common"
 	"github.com/stretchr/testify/assert"
@@ -87,6 +88,55 @@ func TestMultiplexer_WithFollowerClonesAndDelivers(t *testing.T) {
 	n.cleanupMultiplexer(mlx)
 	_, stillPresent := n.inFlightRequests.Load(hash)
 	assert.False(t, stillPresent)
+}
+
+func TestMultiplexer_CanceledFollowersSkipClone(t *testing.T) {
+	ctx := context.Background()
+	n := &Network{inFlightRequests: &sync.Map{}}
+
+	const payloadSize = 4 * 1024 * 1024 // 4 MiB
+	bigResult := bytes.Repeat([]byte("a"), payloadSize)
+	bigResult[0] = '"'
+	bigResult[len(bigResult)-1] = '"'
+
+	jrr, err := common.NewJsonRpcResponseFromBytes([]byte("1"), bigResult, nil)
+	require.NoError(t, err)
+	resp := common.NewNormalizedResponse().WithJsonRpcResponse(jrr)
+
+	hash := "canceled-follower-hash"
+	mlx := NewMultiplexer(hash)
+	n.inFlightRequests.Store(hash, mlx)
+
+	// Register a real follower and wait in waitForMultiplexResult, then cancel it.
+	mlx.mu.Lock()
+	mlx.followers++
+	mlx.copyWg.Add(1)
+	mlx.mu.Unlock()
+
+	followerCtx, cancelFollower := context.WithCancel(ctx)
+	followerReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{}]}`))
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.waitForMultiplexResult(followerCtx, mlx, followerReq, time.Now())
+		done <- err
+	}()
+	cancelFollower()
+	require.ErrorIs(t, <-done, context.Canceled)
+
+	// With the only follower canceled before Close, closeMultiplexer must skip cloning.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	n.closeMultiplexer(ctx, mlx, resp, nil)
+	runtime.ReadMemStats(&after)
+
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("canceled-follower Close allocated %d bytes for %d-byte response", allocated, payloadSize)
+	assert.Less(t, allocated, uint64(256*1024), "Close after all followers canceled must skip cloning")
+	mlx.mu.RLock()
+	assert.True(t, mlx.closed)
+	assert.Nil(t, mlx.resp)
+	mlx.mu.RUnlock()
+	n.cleanupMultiplexer(mlx)
 }
 
 func TestMultiplexer_ConcurrentZeroFollowerRace(t *testing.T) {

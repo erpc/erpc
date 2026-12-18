@@ -67,7 +67,7 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeTransportError
 		case common.HasErrorCode(err, common.ErrCodeEndpointServerSideException):
 			return common.UpstreamOutcomeServerError
-		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException):
+		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException, common.ErrCodeEndpointResponseTooLarge):
 			return common.UpstreamOutcomeClientError
 		}
 		return common.UpstreamOutcomeServerError
@@ -552,6 +552,9 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		}
 		u.svmStatePoller.SetDebounceInterval(debounce)
 		u.svmStatePoller.SetSkipProcessedSlotProbe(cfg.Svm.SkipProcessedSlotProbe)
+	}
+	if setter, ok := u.Client.(interface{ SetMaxResponseBytes(int64) }); ok {
+		setter.SetMaxResponseBytes(cfg.MaxResponseBytesLimit())
 	}
 	// Always set networkId from the provided config
 	nid := cfg.NetworkId()

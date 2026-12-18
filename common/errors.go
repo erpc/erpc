@@ -579,6 +579,14 @@ func (e *ErrEndpointResponseTooLarge) ErrorStatusCode() int {
 	return http.StatusRequestEntityTooLarge
 }
 
+// ErrSharedResponseLimitExceeded is wrapped as the plain cause of an
+// ErrEndpointTransportFailure when a shared upstream response (multi-item HTTP
+// batch or WebSocket connection) crosses maxResponseBytes before the oversized
+// payload can be attributed to one caller. Because it is a plain error (not a
+// StandardError), callers still retry cleanly while upstream health tracking
+// and circuit breakers ignore it instead of penalizing a healthy upstream.
+var ErrSharedResponseLimitExceeded = errors.New("shared upstream response exceeded maxResponseBytes")
+
 type ErrInvalidUrlPath struct{ BaseError }
 
 const ErrCodeInvalidUrlPath ErrorCode = "ErrInvalidUrlPath"
@@ -2295,7 +2303,7 @@ const ErrCodeEndpointTransportFailure = "ErrEndpointTransportFailure"
 
 var NewErrEndpointTransportFailure = func(url *url.URL, cause error) error {
 	if cause != nil {
-		if _, ok := cause.(StandardError); !ok {
+		if _, ok := cause.(StandardError); !ok && !errors.Is(cause, ErrSharedResponseLimitExceeded) {
 			cause = errors.New(strings.ReplaceAll(cause.Error(), url.String(), ""))
 		}
 	}
@@ -3078,6 +3086,7 @@ func IsClientError(err error) bool {
 		ErrCodeEndpointResponseTooLarge,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeFilterNotFound,
 		ErrCodeProjectMethodIgnored,
 	))
 }
@@ -3449,6 +3458,28 @@ var NewErrSubscriptionNotFound = func(subId string) error {
 
 func (e *ErrSubscriptionNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
+}
+
+type ErrFilterNotFound struct{ BaseError }
+
+const ErrCodeFilterNotFound ErrorCode = "ErrFilterNotFound"
+
+var NewErrFilterNotFound = func(filterId string) error {
+	return &ErrFilterNotFound{
+		BaseError{
+			Code:    ErrCodeFilterNotFound,
+			Message: "filter not found",
+			Details: map[string]interface{}{
+				"filterId": filterId,
+			},
+		},
+	}
+}
+
+// ErrorStatusCode returns 200 OK so standard JSON-RPC HTTP clients parse the
+// -32000 "filter not found" error and recreate expired filters.
+func (e *ErrFilterNotFound) ErrorStatusCode() int {
+	return http.StatusOK
 }
 
 type ErrNoSubscriptionSource struct{ BaseError }

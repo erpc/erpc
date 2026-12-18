@@ -439,6 +439,11 @@ func (p *PreparedProject) dispatchShadow(
 	err error,
 	finality common.DataFinalityState,
 ) {
+	// Skip eRPC-managed virtual filter methods because shadows would create
+	// unrelated filter IDs and cannot be meaningfully compared on polls or uninstalls.
+	if network.isVirtualFilterMethod(method) {
+		return
+	}
 	shadows := p.shadowTargets(network, nq, method, network.ShadowUpstreams())
 	if len(shadows) == 0 {
 		return

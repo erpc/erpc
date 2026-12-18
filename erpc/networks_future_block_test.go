@@ -2194,7 +2194,7 @@ func TestForward_ByHash_AboveLatestServedAsReturned(t *testing.T) {
 	require.Eventually(t, func() bool { return servedHead(own, ctx).Finalized == 90 }, 2*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(100), servedHead(own, ctx).Latest)
 	own.cacheDal = headCache.WithProjectId("test")
-	own.cacheHead = headCache.CacheHead(own.networkId, own.EvmBlockTime)
+	own.setCacheHead(headCache.CacheHead(own.networkId, own.EvmBlockTime))
 	require.NotNil(t, own.cacheHead, "the BDS connector's realtime policy makes the cache head")
 	require.Eventually(t, func() bool { return own.cacheHead.Server() == bdsHost }, 5*time.Second, 20*time.Millisecond, "the connector reads the BDS server")
 	require.Equal(t, "hq9", own.cacheVoter(""), "hq9 names the cache's server")

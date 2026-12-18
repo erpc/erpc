@@ -1303,8 +1303,57 @@ func TestSvmStatePoller_ColdPoller_DoesNotCordon(t *testing.T) {
 
 	require.Zero(t, p.ShredInsertSlot(), "no shred observation should have landed")
 	require.Zero(t, p.MaxShredInsertSlotLag())
+	lag, known := p.FinalizedIndexingLag()
+	require.False(t, known, "unobserved shred watermark must report unknown indexing lag")
+	require.Zero(t, lag)
 	require.True(t, p.IsHealthy(), "a missing shred signal must not read as unhealthy")
 	require.Empty(t, up.cordons(), "a poller with no shred observation must never cordon")
+}
+
+func TestSvmStatePoller_FinalizedIndexingLag(t *testing.T) {
+	t.Parallel()
+	up := newScriptedUpstream()
+
+	// Healthy node: shred watermark leads finalized slot → observed lag is 0.
+	up.script("getSlot:processed", []byte(`10060`))
+	up.script("getSlot:finalized", []byte(`10000`))
+	up.script("getMaxShredInsertSlot", []byte(`10060`))
+
+	p := newPollerWithUpstream(t, up)
+	lag, known := p.FinalizedIndexingLag()
+	require.False(t, known)
+	require.Zero(t, lag)
+
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag, "healthy node with shred >= finalized must record 0 indexing lag")
+	require.False(t, p.FinalizedObservedAt().IsZero())
+
+	// Traffic advances finalized past the old boot shred slot without a poll:
+	// the recorded relative lag remains 0 instead of inflating against boot shred.
+	p.SuggestFinalizedSlot(11500)
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag)
+
+	// Next poll sees indexer trailing finalized by 32 slots → lag becomes 32.
+	up.script("getSlot:processed", []byte(`12060`))
+	up.script("getSlot:finalized", []byte(`12000`))
+	up.script("getMaxShredInsertSlot", []byte(`11968`))
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Equal(t, int64(32), lag)
+
+	// Indexer catches back up → lag drops back to 0.
+	up.script("getSlot:processed", []byte(`13060`))
+	up.script("getSlot:finalized", []byte(`13000`))
+	up.script("getMaxShredInsertSlot", []byte(`13050`))
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Zero(t, lag)
 }
 
 // TestSvmStatePoller_Bootstrap_StartsAtMostOneLoop guards the ticker-goroutine
@@ -1583,4 +1632,156 @@ func TestSvmStatePoller_ConcurrentBootstrap_StartsExactlyOneLoop(t *testing.T) {
 	cancel()
 	require.Eventually(t, func() bool { return p.loopsRunning.Load() == 0 },
 		2*time.Second, 5*time.Millisecond, "appCtx cancellation must stop the surviving loop")
+}
+
+func TestSvmStatePoller_RefreshFinalized(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SkipsWhenFreshAndFetchesWhenStale", func(t *testing.T) {
+		t.Parallel()
+		up := newScriptedUpstream()
+		up.script("getSlot:processed", []byte(`10060`))
+		up.script("getSlot:finalized", []byte(`10000`))
+		up.script("getMaxShredInsertSlot", []byte(`10060`))
+
+		p := newPollerWithUpstream(t, up)
+		p.SetDebounceInterval(time.Hour)
+		require.NoError(t, p.Poll(context.Background()))
+		require.Equal(t, int64(10000), p.FinalizedSlot())
+		require.Equal(t, 1, up.callCount("getSlot:finalized"))
+
+		// Fresh within maxAge: no extra RPC.
+		up.script("getSlot:finalized", []byte(`11500`))
+		require.False(t, p.RefreshFinalized(context.Background(), time.Hour))
+		require.Equal(t, int64(10000), p.FinalizedSlot())
+		require.Equal(t, 1, up.callCount("getSlot:finalized"))
+
+		// Once older than maxAge, RefreshFinalized fetches getSlot(finalized)
+		// directly even while periodic Poll is debounced for 1h.
+		time.Sleep(40 * time.Millisecond)
+		require.True(t, p.RefreshFinalized(context.Background(), 20*time.Millisecond))
+		require.Equal(t, int64(11500), p.FinalizedSlot())
+		require.Equal(t, 2, up.callCount("getSlot:finalized"))
+
+		// Immediately calling again within maxAge is a no-op.
+		require.False(t, p.RefreshFinalized(context.Background(), time.Second))
+		require.Equal(t, 2, up.callCount("getSlot:finalized"))
+	})
+
+	t.Run("HonorsSkipStatePoller", func(t *testing.T) {
+		t.Parallel()
+		up := newScriptedUpstream()
+		skip := true
+		up.cfg = &common.UpstreamConfig{
+			Id:  "skip-upstream",
+			Svm: &common.SvmUpstreamConfig{SkipStatePoller: &skip},
+		}
+		up.script("getSlot:finalized", []byte(`11500`))
+
+		p := newPollerWithUpstream(t, up)
+		require.False(t, p.RefreshFinalized(context.Background(), time.Millisecond))
+		require.Zero(t, up.callCount("getSlot:finalized"))
+	})
+}
+
+func TestSvmStatePoller_Poll_TrafficGate_CappedUnderLongDebounce(t *testing.T) {
+	t.Parallel()
+	up := newScriptedUpstream()
+	up.script("getSlot:processed", []byte(`10060`))
+	up.script("getSlot:finalized", []byte(`10000`))
+	up.script("getMaxShredInsertSlot", []byte(`10060`))
+
+	p := newPollerWithUpstream(t, up)
+	p.SetDebounceInterval(time.Hour)
+	require.NoError(t, p.Poll(context.Background()))
+	require.True(t, p.IsHealthy())
+	require.Empty(t, up.cordons())
+
+	// Traffic arrived shortly after boot, then went idle until the next 1h
+	// poll tick: external stamps are 58m old (< 1h debounce, > 2s gate cap).
+	p.SuggestLatestSlot(10100)
+	p.SuggestFinalizedSlot(10040)
+	staleTrafficMs := time.Now().Add(-58 * time.Minute).UnixMilli()
+	p.lastExternalLatestAt.Store(staleTrafficMs)
+	p.lastExternalFinalizedAt.Store(staleTrafficMs)
+	p.lastPollAt.Store(time.Now().Add(-2 * time.Hour).UnixMilli())
+
+	// Chain advanced by ~16,000 slots in the meantime.
+	up.script("getSlot:processed", []byte(`26060`))
+	up.script("getSlot:finalized", []byte(`26000`))
+	up.script("getMaxShredInsertSlot", []byte(`26060`))
+
+	require.NoError(t, p.Poll(context.Background()))
+	require.Equal(t, 2, up.callCount("getSlot:processed"), "stale traffic under 1h debounce must not skip getSlot(processed)")
+	require.Equal(t, 2, up.callCount("getSlot:finalized"), "stale traffic under 1h debounce must not skip getSlot(finalized)")
+	require.Equal(t, int64(26060), p.LatestSlot())
+	require.Equal(t, int64(26000), p.FinalizedSlot())
+	require.Zero(t, p.MaxShredInsertSlotLag(), "paired same-tick probes must not invent shred lag")
+	require.True(t, p.IsHealthy())
+	require.Empty(t, up.cordons())
+}
+
+func TestSvmStatePoller_Poll_SkippedTickDoesNotSkewPairedLags(t *testing.T) {
+	t.Parallel()
+	up := newScriptedUpstream()
+	// Boot poll observes 32-slot finalized indexing lag and 0 shred-insert lag.
+	up.script("getSlot:processed", []byte(`10100`))
+	up.script("getSlot:finalized", []byte(`10064`))
+	up.script("getMaxShredInsertSlot", []byte(`10032`))
+
+	p := newPollerWithUpstream(t, up)
+	p.SetDebounceInterval(200 * time.Millisecond)
+	require.NoError(t, p.Poll(context.Background()))
+	lag, known := p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Equal(t, int64(32), lag)
+	require.Zero(t, p.MaxShredInsertSlotLag())
+
+	// Next tick: fresh external traffic skips getSlot, while shred watermark
+	// jumps ahead of the traffic-fed slot. Paired lag metrics must stay intact
+	// and never false-cordon or zero finalizedIndexingLag.
+	p.lastPollAt.Store(time.Now().Add(-time.Second).UnixMilli())
+	p.SuggestLatestSlot(10200)
+	p.SuggestFinalizedSlot(10168)
+	up.script("getMaxShredInsertSlot", []byte(`10600`))
+
+	require.NoError(t, p.Poll(context.Background()))
+	require.Equal(t, 1, up.callCount("getSlot:processed"), "fresh traffic within 200ms should skip getSlot(processed)")
+	require.Equal(t, 1, up.callCount("getSlot:finalized"), "fresh traffic within 200ms should skip getSlot(finalized)")
+	require.Equal(t, 2, up.callCount("getMaxShredInsertSlot"))
+	require.Equal(t, int64(10600), p.ShredInsertSlot())
+	require.Zero(t, p.MaxShredInsertSlotLag(), "skipped tick must not compare fresh shredSlot against traffic-fed latestSlot")
+	require.True(t, p.IsHealthy())
+	require.Empty(t, up.cordons())
+
+	lag, known = p.FinalizedIndexingLag()
+	require.True(t, known)
+	require.Equal(t, int64(32), lag, "skipped tick must not zero finalizedIndexingLag from skewed samples")
+}
+
+func TestSvmStatePoller_Poll_FailedSlotProbeDoesNotSkewPairedLags(t *testing.T) {
+	t.Parallel()
+	up := newScriptedUpstream()
+	up.script("getSlot:processed", []byte(`10000`))
+	up.script("getSlot:finalized", []byte(`9968`))
+	up.script("getMaxShredInsertSlot", []byte(`10000`))
+
+	p := newPollerWithUpstream(t, up)
+	p.SetDebounceInterval(time.Hour)
+	require.NoError(t, p.Poll(context.Background()))
+	require.Zero(t, p.MaxShredInsertSlotLag())
+	require.True(t, p.IsHealthy())
+
+	// Next full poll: getSlot probes fail transiently while getMaxShredInsertSlot
+	// succeeds at a much higher slot. Unpaired shredSlot must not false-cordon.
+	p.lastPollAt.Store(time.Now().Add(-2 * time.Hour).UnixMilli())
+	up.scriptError("getSlot:processed", -32005, "node busy")
+	up.scriptError("getSlot:finalized", -32005, "node busy")
+	up.script("getMaxShredInsertSlot", []byte(`15000`))
+
+	require.NoError(t, p.Poll(context.Background()))
+	require.Equal(t, int64(15000), p.ShredInsertSlot())
+	require.Zero(t, p.MaxShredInsertSlotLag(), "failed getSlot probe must not compare fresh shredSlot against stale LatestSlot")
+	require.True(t, p.IsHealthy())
+	require.Empty(t, up.cordons())
 }

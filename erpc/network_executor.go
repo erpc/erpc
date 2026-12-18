@@ -366,6 +366,14 @@ func (e *networkExecutor) runRetry(
 			retryReason = e.shouldRetryWithReason(ctx, req, resp, err, attempt)
 		}
 		if attempt+1 >= maxAttempts || retryReason == "" {
+			if err != nil && common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
+				if bestResp != nil {
+					req.ClearLastValidResponseIf(bestResp)
+					bestResp.Release()
+					bestResp = nil
+				}
+				return nil, err
+			}
 			if err != nil && retriesAttempted > 0 {
 				if bestResp != nil {
 					return bestResp, nil

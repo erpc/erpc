@@ -214,7 +214,8 @@ func otherVendorsFirst(ups []common.Upstream, vendor string) {
 }
 
 // trackerUpstreams is the named upstream, or the selection order narrowed to
-// the request's use-upstream selector; only upstreams that serve method.
+// the request's use-upstream selector (plus an optional fallback upstream from
+// ctx appended at the end if not already present); only upstreams that serve method.
 func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRequest, method, upstreamId string) []common.Upstream {
 	var ups []common.Upstream
 	if upstreamId != "" {
@@ -231,7 +232,12 @@ func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRe
 	if d := req.Directives(); d != nil && upstreamId == "" {
 		sel = d.UseUpstream
 	}
-	out := make([]common.Upstream, 0, len(ups))
+	fallbackId := ""
+	if upstreamId == "" {
+		fallbackId = evm.TrackerFallbackUpstream(ctx)
+	}
+	hasFallback := false
+	out := make([]common.Upstream, 0, len(ups)+1)
 	for _, u := range ups {
 		if ok, _ := u.ShouldHandleMethod(method); !ok {
 			continue
@@ -241,7 +247,27 @@ func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRe
 				continue
 			}
 		}
+		if fallbackId != "" && u.Id() == fallbackId {
+			hasFallback = true
+		}
 		out = append(out, u)
+	}
+	if fallbackId != "" && !hasFallback {
+		for _, u := range n.AllUpstreams() {
+			if u.Id() != fallbackId {
+				continue
+			}
+			if ok, _ := u.ShouldHandleMethod(method); !ok {
+				break
+			}
+			if sel != "" {
+				if ok, _ := common.UpstreamMatchesSelector(sel, u); !ok {
+					break
+				}
+			}
+			out = append(out, u)
+			break
+		}
 	}
 	return out
 }

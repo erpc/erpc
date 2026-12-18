@@ -76,6 +76,15 @@ func (a *CacheHead) fresh(now time.Time) (int64, bool) {
 	return number, ok && realtimeAdmits(a.ttl(), timestamp, now)
 }
 
+// FreshHead reports the cache's newest block while the realtime policy's age
+// guard still admits it. Nil-safe.
+func (a *CacheHead) FreshHead() (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	return a.fresh(time.Now())
+}
+
 // Clamp returns the latest block to serve for tip, the computed latest, given
 // served, the latest last served: the cache's head while the policy's age
 // guard would serve it and it is below tip. Never below served, so latest

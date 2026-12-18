@@ -60,6 +60,9 @@ func (c *Config) Validate() error {
 	} else {
 		return fmt.Errorf("projects config is required")
 	}
+	if err := c.validateVirtualFiltersBackend(); err != nil {
+		return err
+	}
 	if c.RateLimiters != nil {
 		if err := c.RateLimiters.Validate(); err != nil {
 			return err
@@ -73,6 +76,42 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *Config) validateVirtualFiltersBackend() error {
+	enabled := false
+	for _, p := range c.Projects {
+		if p == nil {
+			continue
+		}
+		if p.NetworkDefaults != nil && p.NetworkDefaults.Evm != nil && p.NetworkDefaults.Evm.VirtualFilters != nil && p.NetworkDefaults.Evm.VirtualFilters.Enabled {
+			enabled = true
+			break
+		}
+		for _, n := range p.Networks {
+			if n != nil && n.Evm != nil && n.Evm.VirtualFilters != nil && n.Evm.VirtualFilters.Enabled {
+				enabled = true
+				break
+			}
+		}
+		if enabled {
+			break
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	if c.Database == nil || c.Database.SharedState == nil || c.Database.SharedState.Connector == nil {
+		return nil
+	}
+	driver := c.Database.SharedState.Connector.Driver
+	if driver == "" || driver == DriverMemory || driver == DriverRedis {
+		return nil
+	}
+	return fmt.Errorf(
+		"evm.virtualFilters requires database.sharedState.connector.driver to be 'memory' or 'redis' (got %q): atomic TTL renewal and lock-fenced CAS are not supported on other backends",
+		driver,
+	)
 }
 
 func (s *ServerConfig) Validate() error {
@@ -2063,6 +2102,14 @@ func (n *NetworkDefaults) Validate() error {
 	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
 		return fmt.Errorf("networkDefaults.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
 	}
+	if n.Evm != nil {
+		if err := n.Evm.VirtualFilters.Validate("networkDefaults.evm.virtualFilters"); err != nil {
+			return err
+		}
+		if n.Evm.HeadClockMinInterval.Duration() < 0 {
+			return fmt.Errorf("networkDefaults.evm.headClockMinInterval must be greater than or equal to 0")
+		}
+	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
 
@@ -2107,6 +2154,9 @@ func (e *EvmNetworkConfig) Validate() error {
 	if e.GetLogsMaxAllowedRange == 0 {
 		return fmt.Errorf("network.*.evm.getLogsMaxAllowedRange must be greater than 0")
 	}
+	if e.HeadClockMinInterval.Duration() < 0 {
+		return fmt.Errorf("network.*.evm.headClockMinInterval must be greater than or equal to 0")
+	}
 	for method := range e.LocalAnswers {
 		if !slices.Contains(LocalAnswerMethods(), method) {
 			return fmt.Errorf("network.*.evm.localAnswers.%s: eRPC has no local answer for this method; one of %v", method, LocalAnswerMethods())
@@ -2141,10 +2191,29 @@ func (e *EvmNetworkConfig) Validate() error {
 			return fmt.Errorf("network.*.evm.chainTracker.maxBackfill must be >= 0")
 		}
 	}
+	if err := e.VirtualFilters.Validate("network.*.evm.virtualFilters"); err != nil {
+		return err
+	}
 	if e.SafeBlockSource != "" {
 		if err := ValidatePattern(e.SafeBlockSource); err != nil {
 			return fmt.Errorf("network.*.evm.safeBlockSource has invalid selector %q: %w", e.SafeBlockSource, err)
 		}
+	}
+	return nil
+}
+
+func (vf *EvmVirtualFiltersConfig) Validate(prefix string) error {
+	if vf == nil {
+		return nil
+	}
+	if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
+		return fmt.Errorf("%s.ttl must be >= 1s", prefix)
+	}
+	if vf.MaxBlockSpan < 0 {
+		return fmt.Errorf("%s.maxBlockSpan must be >= 0", prefix)
+	}
+	if vf.ReorgWindow < 0 {
+		return fmt.Errorf("%s.reorgWindow must be >= 0", prefix)
 	}
 	return nil
 }

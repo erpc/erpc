@@ -95,6 +95,10 @@ type EvmStatePoller struct {
 	// at a tick with demand. Nil until the upstream joins a network, when
 	// they poll at every tick.
 	demand atomic.Pointer[common.PollDemand]
+	// pausedEpoch is d.WokeAt()+1 while pollLoop is parked waiting for demand,
+	// 0 otherwise. Comparing against d.Active() and d.WokeAt() clears the paused
+	// view immediately when a wake runs, before pollLoop unblocks.
+	pausedEpoch atomic.Int64
 	// bg runs every goroutine of the poller: its loop, Ask fetches,
 	// verifications and probes. Wait waits for them once appCtx ended.
 	bg util.Goroutines
@@ -297,6 +301,7 @@ func NewEvmStatePoller(
 	})
 	if tracker != nil {
 		tracker.SetFetchCadence(up, e.BackedOffCadence)
+		tracker.SetPollPaused(up, e.PollingPaused)
 	}
 	e.initHeadMesh(sharedState)
 
@@ -373,6 +378,19 @@ func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
 	e.demand.Store(d)
 }
 
+// PollingPaused reports whether this poller's head poll loop is currently
+// parked waiting for network poll demand (spec §6.8). Checking both d.Active()
+// and d.WokeAt() clears the paused view as soon as a wake begins, even before
+// the poller goroutine resumes.
+func (e *EvmStatePoller) PollingPaused() bool {
+	ep := e.pausedEpoch.Load()
+	if ep == 0 {
+		return false
+	}
+	d := e.demand.Load()
+	return d != nil && !d.Active() && d.WokeAt()+1 == ep
+}
+
 func randDuration(maxD time.Duration) time.Duration {
 	if maxD <= 0 {
 		return 0
@@ -390,29 +408,57 @@ func wakeJitter(interval time.Duration) time.Duration {
 // demandWait waits for timer to fire while the network has poll demand, or for
 // the wake that pays an owed tick (spec §6.8 poll demand). It returns ok=false
 // once appCtx ended; woke is true when a quiet spell just ended. Whenever ok is
-// true, timer has already fired and its channel is drained.
-func (e *EvmStatePoller) demandWait(timer *time.Timer) (ok, woke bool) {
+// true, timer has already fired and its channel is drained. When trackPause is
+// true (the head poll loop), it records the quiet-spell pause so the health
+// tracker does not accrue false lag or bench the upstream against peers that
+// still push heads while the network is quiet.
+func (e *EvmStatePoller) demandWait(timer *time.Timer, trackPause bool) (ok, woke bool) {
 	// woken is set while a tick is owed: the wake that pays it closes it.
 	var woken <-chan struct{}
 	for {
 		select {
 		case <-e.appCtx.Done():
+			if trackPause {
+				e.pausedEpoch.Store(0)
+			}
 			return false, false
 		case <-timer.C:
 			// The network binds demand after the loop starts (the
 			// upstream bootstraps before it joins): read it at the tick.
 			d := e.demand.Load()
-			if d == nil || d.Tick(time.Now()) {
+			if d == nil {
+				return true, false
+			}
+			// Read WokeAt before Tick so any concurrent wake advances WokeAt
+			// past wokeAt before ResumeHeads runs, ensuring PollingPaused
+			// returns false immediately.
+			wokeAt := d.WokeAt()
+			if d.Tick(time.Now()) {
+				if trackPause {
+					e.pausedEpoch.Store(0)
+				}
 				return true, false
 			}
 			// Woken before Active: a wake latches active before it closes
 			// Woken, so a wake that Active misses closes woken.
 			woken = d.Woken()
 			if !d.Active() {
+				if trackPause {
+					ep := wokeAt + 1
+					if e.pausedEpoch.Swap(ep) != ep && e.tracker != nil {
+						e.tracker.PauseHead(e.upstream)
+					}
+				}
 				continue
+			}
+			if trackPause {
+				e.pausedEpoch.Store(0)
 			}
 			return true, true
 		case <-woken:
+			if trackPause {
+				e.pausedEpoch.Store(0)
+			}
 			return true, true
 		}
 	}
@@ -426,7 +472,7 @@ func (e *EvmStatePoller) pollLoop(interval time.Duration) {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
-		ok, woke := e.demandWait(timer)
+		ok, woke := e.demandWait(timer, true)
 		if !ok {
 			break
 		}
@@ -1206,12 +1252,18 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 	}
 	cadence, now := e.pollCadence(), time.Now()
 	pace = askPace(need, pace, cadence)
+	meshPace := pace
+	if reason == common.AskClock {
+		if minInt := e.headClockMinInterval(); minInt > meshPace {
+			meshPace = minInt
+		}
+	}
 	if need == common.HeadNeedNumber {
 		if at := e.latestBlockShared.ReportAt(); withinPace(at, after, now, pace) {
 			return nil, common.AskSharedFresh, at, true
 		}
 	}
-	if at, ok := e.tryHeadMeshFresh(need, pace, after, now); ok {
+	if at, ok := e.tryHeadMeshFresh(need, meshPace, after, now); ok {
 		return nil, common.AskSharedFresh, at, true
 	}
 	benched := e.headBenched()
@@ -1223,7 +1275,7 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 		if f, outcome, at, inHand, handled := e.headAsk.meetExisting(need, pace, after, now, cadence, benched); handled {
 			return f, outcome, at, inHand
 		}
-		if at, ok := e.tryHeadMeshLease(ctx, pace); ok {
+		if at, ok := e.tryHeadMeshLease(ctx, meshPace); ok {
 			return nil, common.AskSharedFresh, at, true
 		}
 		now = time.Now()
@@ -2685,7 +2737,7 @@ func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.Ev
 	timer := time.NewTimer(rate)
 	defer timer.Stop()
 	for {
-		ok, woke := e.demandWait(timer)
+		ok, woke := e.demandWait(timer, false)
 		if !ok {
 			return
 		}

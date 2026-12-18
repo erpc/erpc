@@ -176,8 +176,8 @@ type ExecState struct {
 }
 
 // RecordSubrequest rolls one finished sub-request into s: one billable unit
-// when billable, and the vendor credits of every attempt in sub keyed
-// "vendor:method". Thread-safe.
+// when billable, and the vendor credits of every attempt and nested subrequest
+// in sub keyed "vendor:method". Thread-safe.
 func (s *ExecState) RecordSubrequest(method string, billable bool, sub *ExecState) {
 	if s == nil {
 		return
@@ -189,18 +189,42 @@ func (s *ExecState) RecordSubrequest(method string, billable bool, sub *ExecStat
 		return
 	}
 	sub.upstreamMu.Lock()
-	defer sub.upstreamMu.Unlock()
+	var attempts []UpstreamAttempt
+	if len(sub.upstreamAttempts) > 0 {
+		attempts = append(attempts, sub.upstreamAttempts...)
+	}
+	sub.upstreamMu.Unlock()
+
+	sub.subMu.Lock()
+	var nested map[string]int64
+	if len(sub.subCredits) > 0 {
+		nested = make(map[string]int64, len(sub.subCredits))
+		for k, v := range sub.subCredits {
+			nested[k] = v
+		}
+	}
+	sub.subMu.Unlock()
+
+	if len(attempts) == 0 && len(nested) == 0 {
+		return
+	}
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
-	for i := range sub.upstreamAttempts {
-		a := &sub.upstreamAttempts[i]
+	if s.subCredits == nil {
+		s.subCredits = make(map[string]int64, len(nested)+2)
+	}
+	for i := range attempts {
+		a := &attempts[i]
 		if a.CreditUnits == 0 || a.VendorName == "" {
 			continue
 		}
-		if s.subCredits == nil {
-			s.subCredits = make(map[string]int64, 2)
-		}
 		s.subCredits[a.VendorName+":"+method] += a.CreditUnits
+	}
+	for k, v := range nested {
+		if v == 0 {
+			continue
+		}
+		s.subCredits[k] += v
 	}
 }
 
