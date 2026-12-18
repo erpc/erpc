@@ -1924,6 +1924,8 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		case a := <-answers:
 			out--
 			switch {
+			case a.err != nil && common.HasErrorCode(a.err, common.ErrCodeEndpointResponseTooLarge):
+				return done("maybe_too_large", nil, a.err)
 			case a.err != nil, a.r.IsObjectNull():
 				next = true
 			case a.r.ResultPresence(ctx) == common.ResultPresent:
@@ -2174,7 +2176,7 @@ func (n *Network) nullSweep(
 	next func() (common.Upstream, error),
 	attempted map[string]struct{},
 	send func(context.Context, common.Upstream) (*common.NormalizedResponse, error),
-) *common.NormalizedResponse {
+) (*common.NormalizedResponse, error) {
 	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
 	defer span.End()
 
@@ -2310,7 +2312,7 @@ func (n *Network) nullSweep(
 			freeDedupTwins()
 		}
 		span.SetAttributes(attribute.Int("asked", 0), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
-		return nil
+		return nil, nil
 	}
 
 	sweepCtx, cancel := context.WithCancel(ctx)
@@ -2364,9 +2366,14 @@ func (n *Network) nullSweep(
 		if a.qualAtLaunch {
 			inFlightQual--
 		}
+		if a.err != nil && common.HasErrorCode(a.err, common.ErrCodeEndpointResponseTooLarge) {
+			freeUnlaunched()
+			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "response_too_large"))
+			return nil, a.err
+		}
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
 			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "found"))
-			return a.r
+			return a.r, nil
 		}
 		cleanNull := a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultAbsent
 
@@ -2381,7 +2388,7 @@ func (n *Network) nullSweep(
 						freeDedupTwins()
 					}
 					span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
-					return nil
+					return nil, nil
 				}
 			}
 			if sweepCtx.Err() != nil {
@@ -2413,7 +2420,7 @@ func (n *Network) nullSweep(
 		freeDedupTwins()
 	}
 	span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
-	return nil
+	return nil, nil
 }
 
 // logsHedgeDelay is how long the logs probe waits on holder v before it
@@ -4542,7 +4549,21 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
-						found := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
+						found, sweepErr := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
+						if sweepErr != nil {
+							if r != nil {
+								effectiveReq.ClearLastValidResponseIf(r)
+								r.Release()
+							}
+							if bestResp != nil {
+								effectiveReq.ClearLastValidResponseIf(bestResp)
+								bestResp.Release()
+								bestResp = nil
+							}
+							common.SetTraceSpanError(loopSpan, sweepErr)
+							loopSpan.End()
+							return nil, sweepErr
+						}
 						if found == nil {
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits

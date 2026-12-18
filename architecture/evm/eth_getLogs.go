@@ -688,7 +688,7 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 	}
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, rq, subs, skipCacheRead, "")
 	if err != nil {
-		if common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedResponseSize) {
+		if common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedResponseSize, common.ErrCodeEndpointResponseTooLarge) {
 			if rs != nil {
 				rs.Release()
 			}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -116,11 +115,6 @@ type WsJsonRpcClient struct {
 	// bounds every WebSocket frame (including frame #1 and subscription-only
 	// connections) without buffering unbounded payloads.
 	maxReadBytes atomic.Int64
-
-	// abandonedEpoch records the connection epoch when any pending request
-	// was canceled or timed out before a reply arrived, so an unattributed
-	// read-limit teardown on that epoch cannot blame an unrelated caller.
-	abandonedEpoch atomic.Uint64
 }
 
 // WsSubscription ties an eth_subscribe or eth_unsubscribe request to the
@@ -155,7 +149,6 @@ type wsPending struct {
 	sub       *WsSubscription
 	abandoned bool
 	maxBytes  int64
-	epoch     uint64
 }
 
 type wsPendingResult struct {
@@ -164,8 +157,7 @@ type wsPendingResult struct {
 }
 
 type wsNotificationParams struct {
-	Subscription string          `json:"subscription"`
-	Result       json.RawMessage `json:"result"`
+	Subscription string `json:"subscription"`
 }
 
 func NewWsJsonRpcClient(
@@ -199,6 +191,12 @@ func NewWsJsonRpcClient(
 		onDisconnectCbs: make(map[string]func()),
 		onReconnectCbs:  make(map[string]func()),
 		errorExtractor:  extractor,
+	}
+
+	if capProvider, ok := upstream.(interface{ InitialMaxResponseBytes() int64 }); ok {
+		if limit := capProvider.InitialMaxResponseBytes(); limit > 0 {
+			client.maxReadBytes.Store(limit)
+		}
 	}
 
 	if err := client.connect(); err != nil {
@@ -332,10 +330,8 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 	// teardown swaps conn and drains pending under the same lock.
 	c.connMu.Lock()
 	conn := c.conn
-	connEpoch := c.epoch.Load()
-	stale := unsubscribe != nil && unsubscribe.Epoch != connEpoch
+	stale := unsubscribe != nil && unsubscribe.Epoch != c.epoch.Load()
 	if conn != nil && !stale {
-		pending.epoch = connEpoch
 		c.pendingMu.Lock()
 		c.pending[idKey] = pending
 		c.pendingMu.Unlock()
@@ -430,11 +426,6 @@ func (c *WsJsonRpcClient) abandonPending(idKey string) bool {
 	defer c.pendingMu.Unlock()
 	p, ok := c.pending[idKey]
 	if ok {
-		if p.epoch != 0 {
-			c.abandonedEpoch.Store(p.epoch)
-		} else if ep := c.epoch.Load(); ep != 0 {
-			c.abandonedEpoch.Store(ep)
-		}
 		if p.sub != nil {
 			p.abandoned = true
 		} else {
@@ -516,7 +507,7 @@ func (c *WsJsonRpcClient) connect() error {
 
 // teardownConn closes conn, marks the client disconnected, fails every
 // request pending on it and drops its subscription handlers.
-func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitPrefix []byte, epoch uint64) {
+func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitPrefix []byte) {
 	c.connMu.Lock()
 	c.conn = nil
 	c.pendingMu.Lock()
@@ -531,7 +522,6 @@ func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitP
 		_ = conn.Close()
 	}
 	c.subHandlersMu.Lock()
-	hadSubs := len(c.subHandlers) > 0
 	clear(c.subHandlers)
 	c.subHandlersMu.Unlock()
 	c.setConnectedMetric()
@@ -539,12 +529,9 @@ func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitP
 	if common.HasErrorCode(cause, common.ErrCodeEndpointResponseTooLarge) {
 		sharedErr := common.NewErrEndpointTransportFailure(c.Url, common.ErrSharedResponseLimitExceeded)
 		var attributedID string
-		isSubNotification := false
 		if len(limitPrefix) > 0 {
-			if env, ok := scanWsTopLevel(limitPrefix, true); ok {
-				if env.methodCount == 1 && unquoteJSONString(env.methodRaw) == "eth_subscription" {
-					isSubNotification = true
-				}
+			if env, ok := scanTopLevelJSONObject(limitPrefix, true); ok {
+				isSubNotification := env.methodCount == 1 && unquoteJSONString(env.methodRaw) == "eth_subscription"
 				if !isSubNotification && env.idCount == 1 {
 					if idKey, isNull, valid := parseExactWsIDKey(env.idRaw); valid && !isNull {
 						attributedID = idKey
@@ -552,30 +539,17 @@ func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitP
 				}
 			}
 		}
-		hadAbandoned := epoch != 0 && c.abandonedEpoch.Load() == epoch
-
-		if attributedID != "" {
-			for k, p := range pending {
-				if k == attributedID && !p.abandoned {
-					p.ch <- &wsPendingResult{err: cause}
-				} else {
-					p.ch <- &wsPendingResult{err: sharedErr}
-				}
+		// Require a positively identified wire ID to assign a terminal
+		// ErrEndpointResponseTooLarge; unattributed read-limit teardowns
+		// (e.g. trailing "id" or late subscription notification) always
+		// deliver retryable ErrSharedResponseLimitExceeded so innocent callers
+		// are never misattributed.
+		for k, p := range pending {
+			if attributedID != "" && k == attributedID && !p.abandoned {
+				p.ch <- &wsPendingResult{err: cause}
+			} else {
+				p.ch <- &wsPendingResult{err: sharedErr}
 			}
-			return
-		}
-		if !isSubNotification && !hadSubs && !hadAbandoned && len(pending) == 1 {
-			for _, p := range pending {
-				if !p.abandoned {
-					p.ch <- &wsPendingResult{err: cause}
-				} else {
-					p.ch <- &wsPendingResult{err: sharedErr}
-				}
-			}
-			return
-		}
-		for _, p := range pending {
-			p.ch <- &wsPendingResult{err: sharedErr}
 		}
 		return
 	}
@@ -649,7 +623,7 @@ func (c *WsJsonRpcClient) readLoop() {
 			// due to the local response cap; keep reconnect backoff at minimum so
 			// repeated oversized client queries cannot escalate into a 30s outage.
 			backoff = wsReconnectMin
-			c.teardownConn(conn, common.NewErrEndpointResponseTooLarge(exceededLimit), limitPrefix, epoch)
+			c.teardownConn(conn, common.NewErrEndpointResponseTooLarge(exceededLimit), limitPrefix)
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}
@@ -672,7 +646,7 @@ func (c *WsJsonRpcClient) readLoop() {
 			if time.Since(connectedAt) >= c.pongWait {
 				backoff = wsReconnectMin
 			}
-			c.teardownConn(conn, teardownErr, nil, epoch)
+			c.teardownConn(conn, teardownErr, nil)
 			c.fireCallbacks(&c.onDisconnectMu, c.onDisconnectCbs)
 			continue
 		}
@@ -733,7 +707,7 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
 		return
 	}
-	env, ok := scanWsTopLevel(message, false)
+	env, ok := scanTopLevelJSONObject(message, false)
 	if !ok || env.idCount > 1 {
 		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
 		return
@@ -848,13 +822,35 @@ func readBoundedMessage(r io.Reader, limit int64) (msg []byte, prefix []byte, ex
 			if int64(cap(buf)) >= maxAlloc {
 				break
 			}
-			newCap := cap(buf) * 2
-			if int64(newCap) > maxAlloc {
-				newCap = int(maxAlloc)
+			// Probe 1 byte before doubling so a message that ends right at
+			// a power-of-two boundary returns EOF without allocating 2x.
+			var probe [1]byte
+			pn, perr := r.Read(probe[:])
+			if pn > 0 {
+				if int64(len(buf))+1 > limit {
+					const maxPrefix = 4096
+					pLen := min(len(buf), maxPrefix)
+					prefix = make([]byte, pLen)
+					copy(prefix, buf[:pLen])
+					return nil, prefix, true, nil
+				}
+				newCap := cap(buf) * 2
+				if int64(newCap) > maxAlloc {
+					newCap = int(maxAlloc)
+				}
+				grown := make([]byte, len(buf), newCap)
+				copy(grown, buf)
+				buf = append(grown, probe[0])
 			}
-			grown := make([]byte, len(buf), newCap)
-			copy(grown, buf)
-			buf = grown
+			if perr == io.EOF {
+				return buf, nil, false, nil
+			}
+			if perr != nil {
+				return nil, nil, false, perr
+			}
+			if pn == 0 {
+				continue
+			}
 		}
 		rem := limit - int64(len(buf))
 		if rem < 0 {
@@ -906,11 +902,11 @@ type wsEnvelope struct {
 	resultRaw   []byte
 }
 
-// scanWsTopLevel extracts top-level routing fields from a JSON object in a
+// scanTopLevelJSONObject extracts top-level routing fields from a JSON object in a
 // single zero-allocation pass. When allowTruncated is true (prefix of an
 // oversized frame), scanning stops at the first incomplete value and returns
 // only fields that were completely read before truncation.
-func scanWsTopLevel(data []byte, allowTruncated bool) (wsEnvelope, bool) {
+func scanTopLevelJSONObject(data []byte, allowTruncated bool) (wsEnvelope, bool) {
 	var env wsEnvelope
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '{' {
@@ -1262,7 +1258,7 @@ func (c *WsJsonRpcClient) shutdown() {
 			time.Now().Add(wsWriteWait),
 		)
 	}
-	c.teardownConn(conn, common.NewErrEndpointRequestCanceled(fmt.Errorf("websocket client shutting down")), nil, 0)
+	c.teardownConn(conn, common.NewErrEndpointRequestCanceled(fmt.Errorf("websocket client shutting down")), nil)
 	// readLoop fires no callbacks once the app context is done, so the
 	// connection shutdown drops is reported here: its subscriptions died too.
 	if conn != nil {

@@ -354,6 +354,48 @@ func TestHttpJsonRpcClient_MaxResponseBytes(t *testing.T) {
 		assert.False(t, common.HasErrorCode(errs[1], common.ErrCodeEndpointResponseTooLarge), "id 2 must receive missing-ID error, not id 1's cap error")
 	})
 
+	t.Run("batch oversized unaddressed 429 error keeps bystanders retryable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			// 200-byte error object with id:null exceeds each 128-byte item cap
+			// while fitting inside the 280-byte combined batch cap.
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"%s"}}`, strings.Repeat("r", 140))
+		}))
+		defer srv.Close()
+
+		c := newHttpTestClient(t, srv.URL, batchCfg(2, 50*time.Millisecond), nil, nil)
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, errs[idx] = c.SendRequest(context.Background(), newCappedRequest(t, idx+1, 128))
+			}(i)
+		}
+		wg.Wait()
+		for i := range 2 {
+			require.Error(t, errs[i])
+			assert.True(t, errors.Is(errs[i], common.ErrSharedResponseLimitExceeded), "oversized batch-wide error must stay retryable via ErrSharedResponseLimitExceeded, got: %v", errs[i])
+			assert.False(t, common.HasErrorCode(errs[i], common.ErrCodeEndpointResponseTooLarge))
+			assert.True(t, common.IsRetryableTowardNetwork(errs[i]))
+		}
+	})
+
+	t.Run("batch rejects duplicate id keys on array element", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"jsonrpc":"2.0","id":1,"id":2,"result":"0xbad"}]`))
+		}))
+		defer srv.Close()
+
+		c := newHttpTestClient(t, srv.URL, batchCfg(1, 5*time.Millisecond), nil, nil)
+		resp, err := c.SendRequest(context.Background(), newCappedRequest(t, 1, 512))
+		require.Error(t, err)
+		assert.Nil(t, resp)
+	})
+
 	t.Run("batch rejects trailing junk after JSON array", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -527,6 +569,7 @@ func TestWsJsonRpcClient_MaxResponseBytes(t *testing.T) {
 	t.Run("subscription-only connection is bounded via SetMaxResponseBytes", func(t *testing.T) {
 		upgrader := websocket.Upgrader{}
 		disconnected := make(chan struct{}, 1)
+		var clientFrames atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -536,7 +579,11 @@ func TestWsJsonRpcClient_MaxResponseBytes(t *testing.T) {
 			// Push an oversized notification without waiting for any RPC request.
 			notif := fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x1","result":"%s"}}`, strings.Repeat("n", 8192))
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(notif))
-			_, _, _ = conn.ReadMessage()
+			// Verify the client closes the socket immediately due to the local cap
+			// rather than processing the notification and sending an orphan unsubscribe.
+			if _, _, err := conn.ReadMessage(); err == nil {
+				clientFrames.Add(1)
+			}
 		}))
 		defer srv.Close()
 
@@ -564,6 +611,7 @@ func TestWsJsonRpcClient_MaxResponseBytes(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("expected subscription-only connection to tear down on oversized notification")
 		}
+		assert.Equal(t, int32(0), clientFrames.Load(), "oversized notification must tear down before handleNotification / orphan unsubscribe")
 	})
 }
 
@@ -822,7 +870,7 @@ func TestWsJsonRpcClient_MaxResponseBytes_SharedConnectionBystanders(t *testing.
 		c.pending["1"] = &wsPending{ch: ch}
 
 		prefix := []byte(`{"jsonrpc":"2.0","id":1,"result":"` + strings.Repeat("a", 200))
-		c.teardownConn(nil, common.NewErrEndpointResponseTooLarge(1024), prefix, 1)
+		c.teardownConn(nil, common.NewErrEndpointResponseTooLarge(1024), prefix)
 		res := <-ch
 		require.Error(t, res.err)
 		assert.True(t, common.HasErrorCode(res.err, common.ErrCodeEndpointResponseTooLarge))
@@ -844,7 +892,7 @@ func TestWsJsonRpcClient_MaxResponseBytes_SharedConnectionBystanders(t *testing.
 		c.pending["1"] = &wsPending{ch: ch}
 
 		notifPrefix := []byte(`{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xsub1","result":"` + strings.Repeat("n", 200))
-		c.teardownConn(nil, common.NewErrEndpointResponseTooLarge(1024), notifPrefix, 1)
+		c.teardownConn(nil, common.NewErrEndpointResponseTooLarge(1024), notifPrefix)
 		res := <-ch
 		require.Error(t, res.err)
 		assert.True(t, common.HasErrorCode(res.err, common.ErrCodeEndpointTransportFailure))

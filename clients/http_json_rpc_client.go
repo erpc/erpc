@@ -211,6 +211,12 @@ func NewGenericHttpJsonRpcClient(
 		client.proxyPool = proxyPool
 	}
 
+	if capProvider, ok := upstream.(interface{ InitialMaxResponseBytes() int64 }); ok {
+		if limit := capProvider.InitialMaxResponseBytes(); limit > 0 {
+			client.maxResponseBytes.Store(limit)
+		}
+	}
+
 	go func() {
 		<-appCtx.Done()
 		client.shutdown()
@@ -693,9 +699,12 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		}
 		for _, elemNode := range arrNodes {
 			rawElem, _ := elemNode.Raw()
-			idNode := elemNode.GetByPath("id")
-			rawID, _ := idNode.Raw()
-			id := parseRawBatchID(rawID)
+			env, envOk := scanTopLevelJSONObject(util.S2Bytes(rawElem), false)
+			if !envOk || env.idCount != 1 {
+				c.logger.Warn().Msgf("unexpected response received without unambiguous ID: %s", bodyStr)
+				continue
+			}
+			id := parseRawBatchID(util.B2Str(env.idRaw))
 			if id == nil {
 				c.logger.Warn().Msgf("unexpected response received without ID: %s", bodyStr)
 				continue
@@ -743,39 +752,78 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			c.logger.Error().Str("response", string(bodyBytes)).Msgf("some requests did not receive a response (matching ID)")
 		}
 	} else if rootNode.TypeSafe() == ast.V_OBJECT {
-		// Single object response: route an addressed object only to its matching
-		// caller (with per-item cap enforcement) and fan out only a genuine
-		// batch-wide error object using independent clones.
-		idNode := rootNode.GetByPath("id")
-		rawID, _ := idNode.Raw()
-		id := parseRawBatchID(rawID)
-		if id != nil {
-			if req, ok := requests[id]; ok {
-				if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 && int64(len(bodyBytes)) > reqMax {
-					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+		// Single object response:
+		// 1. Reject duplicate top-level "id" keys up front.
+		// 2. For batch-wide error objects (JSON-RPC error or HTTP >= 400, whether
+		//    id is absent, null, or echoes one request's id), fan out independent
+		//    clones to every caller (preserving shared-limit retryability if an
+		//    oversized batch error exceeds a caller's cap on a multi-item batch).
+		// 3. For success objects, route only to the matching ID (or the sole
+		//    caller on a 1-item batch when id is absent/null) with per-item cap
+		//    enforcement, and never share one caller's result with another.
+		env, envOk := scanTopLevelJSONObject(bodyBytes, false)
+		if !envOk || env.idCount > 1 {
+			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("ambiguous or malformed single-object batch response"), c.upstream)
+			for _, req := range requests {
+				req.err <- malformed
+			}
+			return
+		}
+		_, rawResultErr := rootNode.GetByPath("result").Raw()
+		rawError, rawErrorErr := rootNode.GetByPath("error").Raw()
+		trimmedErr := strings.TrimSpace(rawError)
+		hasError := (rawErrorErr == nil && trimmedErr != "" && trimmedErr != "null") ||
+			(rawResultErr != nil && rawErrorErr != nil)
+		isBatchError := hasError || resp.StatusCode >= http.StatusBadRequest
+
+		if !isBatchError {
+			isNullOrAbsentID := env.idCount == 0 || bytes.Equal(bytes.TrimSpace(env.idRaw), []byte("null"))
+			var targetID interface{}
+			var targetReq *batchRequest
+			if !isNullOrAbsentID {
+				if id := parseRawBatchID(util.B2Str(env.idRaw)); id != nil {
+					if req, ok := requests[id]; ok {
+						targetID, targetReq = id, req
+					}
+				}
+			} else if len(requests) == 1 {
+				for k, req := range requests {
+					targetID, targetReq = k, req
+				}
+			}
+
+			if targetReq != nil {
+				if reqMax := c.maxResponseBytesFor(targetReq.request); reqMax > 0 && int64(len(bodyBytes)) > reqMax {
+					targetReq.err <- common.NewErrEndpointResponseTooLarge(reqMax)
 				} else {
 					jrResp, err := getJsonRpcResponseFromNode(rootNode)
 					if err != nil {
-						req.err <- err
+						targetReq.err <- err
 					} else {
-						nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
-						if cause := context.Cause(req.ctx); cause != nil {
+						nr := common.NewNormalizedResponse().WithRequest(targetReq.request).WithJsonRpcResponse(jrResp)
+						if cause := context.Cause(targetReq.ctx); cause != nil {
 							nr.Release()
-							req.err <- cause
+							targetReq.err <- cause
 						} else if err := c.normalizeJsonRpcError(resp, nr); err != nil {
 							nr.Release()
-							req.err <- err
+							targetReq.err <- err
 						} else {
-							req.response <- nr
+							targetReq.response <- nr
 						}
 					}
 				}
-				delete(requests, id)
+				delete(requests, targetID)
 				for _, other := range requests {
 					other.err <- fmt.Errorf("no response received for request ID: %v", other.request.ID())
 				}
 				return
 			}
+
+			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response without matching request ID"), c.upstream)
+			for _, req := range requests {
+				req.err <- malformed
+			}
+			return
 		}
 
 		jrResp, err := getJsonRpcResponseFromNode(rootNode)
@@ -786,20 +834,17 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			return
 		}
 		defer jrResp.Free()
-		if jrResp.Error == nil {
-			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response without matching request ID"), c.upstream)
-			for _, req := range requests {
-				req.err <- malformed
-			}
-			return
-		}
 		for _, req := range requests {
 			if cause := context.Cause(req.ctx); cause != nil {
 				req.err <- cause
 				continue
 			}
 			if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 && int64(len(bodyBytes)) > reqMax {
-				req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+				if len(requests) == 1 {
+					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+				} else {
+					req.err <- common.NewErrEndpointTransportFailure(c.Url, common.ErrSharedResponseLimitExceeded)
+				}
 				continue
 			}
 			cloned, cerr := jrResp.Clone()
@@ -811,8 +856,11 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			if err := c.normalizeJsonRpcError(resp, nr); err != nil {
 				nr.Release()
 				req.err <- err
-			} else {
+			} else if len(requests) == 1 {
 				req.response <- nr
+			} else {
+				nr.Release()
+				req.err <- common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response for multi-request batch (status %d)", resp.StatusCode), c.upstream)
 			}
 		}
 	} else {

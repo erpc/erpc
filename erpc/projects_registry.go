@@ -19,6 +19,7 @@ import (
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
+	"github.com/erpc/erpc/util"
 	"github.com/grafana/sobek"
 	"github.com/rs/zerolog"
 )
@@ -241,6 +242,28 @@ func (r *ProjectsRegistry) RegisterProject(prjCfg *common.ProjectConfig) (*Prepa
 			return nil
 		},
 	)
+
+	upstreamsRegistry.SetNetworkConfigResolver(func(upsCfg *common.UpstreamConfig) *common.NetworkConfig {
+		if upsCfg != nil {
+			var wantId string
+			if upsCfg.Evm != nil && upsCfg.Evm.ChainId > 0 {
+				wantId = util.EvmNetworkId(upsCfg.Evm.ChainId)
+			} else if upsCfg.Svm != nil && upsCfg.Svm.Cluster != "" {
+				wantId = util.SvmNetworkId(upsCfg.Svm.Chain, upsCfg.Svm.Cluster)
+			}
+			if wantId != "" {
+				for _, nc := range prjCfg.Networks {
+					if nc != nil && nc.NetworkId() == wantId {
+						return nc
+					}
+				}
+			}
+		}
+		if prjCfg.NetworkDefaults != nil && prjCfg.NetworkDefaults.MaxResponseBytes != nil {
+			return &common.NetworkConfig{MaxResponseBytes: prjCfg.NetworkDefaults.MaxResponseBytes}
+		}
+		return nil
+	})
 
 	if prjCfg.Auth != nil {
 		consumerAuthRegistry, err := auth.NewAuthRegistry(r.appCtx, &lg, prjCfg.Id, prjCfg.Auth, r.rateLimitersRegistry)

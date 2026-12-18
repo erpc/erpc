@@ -269,6 +269,12 @@ func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *
 	}
 	merged, fromCache, err := executeTraceFilterSubRequests(ctx, n, rq, subs, skipCacheRead)
 	if err != nil {
+		if common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
+			if rs != nil {
+				rs.Release()
+			}
+			return nil, err
+		}
 		return rs, re
 	}
 	if rs != nil {

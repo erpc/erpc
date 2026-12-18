@@ -61,7 +61,8 @@ type UpstreamsRegistry struct {
 	// only be stopped by the app context.
 	pendingUpstreams sync.Map // upstreamId -> *Upstream
 
-	onUpstreamRegistered func(ups *Upstream) error
+	onUpstreamRegistered  func(ups *Upstream) error
+	networkConfigResolver func(cfg *common.UpstreamConfig) *common.NetworkConfig
 
 	// networkUpstreamHooks are the networks' OnNetworkUpstream callbacks,
 	// guarded by upstreamsMu.
@@ -155,6 +156,13 @@ func (u *UpstreamsRegistry) Bootstrap(ctx context.Context) {
 	})
 }
 
+// SetNetworkConfigResolver installs a lookup used before upstream client creation
+// and bootstrap so HTTP and WebSocket clients start with the network's (or
+// networkDefaults') maxResponseBytes cap before the first probe or frame.
+func (u *UpstreamsRegistry) SetNetworkConfigResolver(fn func(cfg *common.UpstreamConfig) *common.NetworkConfig) {
+	u.networkConfigResolver = fn
+}
+
 func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, error) {
 	// Warn about deprecated upstream-level eth_getLogs hard limits that are ignored now
 	if cfg != nil && cfg.Evm != nil {
@@ -169,7 +177,11 @@ func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, 
 				Msg("deprecated upstream-level getLogsSplitOnError detected; it is ignored. Configure at network-level evm.getLogsSplitOnError instead")
 		}
 	}
-	return NewUpstream(
+	var initialNetCfg *common.NetworkConfig
+	if u.networkConfigResolver != nil {
+		initialNetCfg = u.networkConfigResolver(cfg)
+	}
+	return newUpstreamWithNetworkConfig(
 		u.appCtx,
 		u.prjId,
 		cfg,
@@ -179,6 +191,7 @@ func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, 
 		u.logger,
 		u.metricsTracker,
 		u.sharedStateRegistry,
+		initialNetCfg,
 	)
 }
 
