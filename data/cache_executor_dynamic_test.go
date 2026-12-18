@@ -304,6 +304,170 @@ func TestCacheFailsafe_LatencyRecording_Classification(t *testing.T) {
 	})
 }
 
+type funcConnector struct {
+	*MockConnector
+	get func(ctx context.Context) ([]byte, error)
+}
+
+func (c *funcConnector) Get(ctx context.Context, _, _, _ string, _ interface{}) ([]byte, error) {
+	return c.get(ctx)
+}
+
+func sleepOrCancel(ctx context.Context, d time.Duration) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(d):
+		return []byte("slow"), nil
+	}
+}
+
+func newQuantileTimeoutConnector(t *testing.T, spec *common.AdaptiveDuration, get func(ctx context.Context) ([]byte, error)) (*FailsafeConnector, *cacheExecutor) {
+	t.Helper()
+	logger := zerolog.New(io.Discard)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	fc, err := NewFailsafeConnector(ctx, &logger, &funcConnector{MockConnector: NewMockConnector("test"), get: get}, []*common.FailsafeConfig{
+		{Timeout: &common.TimeoutPolicyConfig{Duration: spec}},
+	}, nil)
+	require.NoError(t, err)
+	ex := fc.getExecutors[0]
+	require.NotNil(t, ex.latency)
+	return fc, ex
+}
+
+func TestCacheFailsafe_DynamicTimeout_OwnTimeoutRecordedCensored(t *testing.T) {
+	hang := func(ctx context.Context) ([]byte, error) { return sleepOrCancel(ctx, 5*time.Second) }
+
+	t.Run("AtMaxWhenSet", func(t *testing.T) {
+		const maxD = 300 * time.Millisecond
+		fc, ex := newQuantileTimeoutConnector(t, &common.AdaptiveDuration{
+			Base:     common.Duration(20 * time.Millisecond),
+			Quantile: 0.9,
+			Min:      common.Duration(20 * time.Millisecond),
+			Max:      common.Duration(maxD),
+		}, hang)
+		require.Equal(t, 20*time.Millisecond, ex.timeoutSpec.ResolveOrColdFallback(ex.latency), "cold budget is Base")
+
+		_, err := fc.Get(context.Background(), "", "pk", "rk", nil)
+		require.Error(t, err)
+		require.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "got: %v", err)
+
+		sample := ex.latency.GetQuantile(0.5)
+		assert.InDelta(t, float64(maxD), float64(sample), float64(maxD)*0.05,
+			"own-timeout must be recorded at Max, got %v", sample)
+		resolved := ex.timeoutSpec.ResolveOrColdFallback(ex.latency)
+		assert.LessOrEqual(t, resolved, maxD, "a censored window must never resolve past Max")
+		assert.Greater(t, resolved, 20*time.Millisecond, "a censored window must lift the budget off Base/Min")
+	})
+
+	t.Run("AtTwiceBudgetWithoutMax", func(t *testing.T) {
+		fc, ex := newQuantileTimeoutConnector(t, &common.AdaptiveDuration{
+			Base:     common.Duration(20 * time.Millisecond),
+			Quantile: 0.9,
+		}, hang)
+		budget := ex.timeoutSpec.ResolveOrColdFallback(ex.latency)
+		require.Equal(t, 20*time.Millisecond, budget)
+
+		_, err := fc.Get(context.Background(), "", "pk", "rk", nil)
+		require.Error(t, err)
+		require.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "got: %v", err)
+
+		sample := ex.latency.GetQuantile(0.5)
+		assert.InDelta(t, float64(2*budget), float64(sample), float64(budget)*0.1,
+			"own-timeout without Max must be recorded at 2x the budget, got %v", sample)
+		assert.Greater(t, ex.timeoutSpec.ResolveOrColdFallback(ex.latency), budget,
+			"the next budget must be able to rise above the one that timed out")
+	})
+}
+
+func TestCacheFailsafe_DynamicTimeout_BudgetRisesAboveMin(t *testing.T) {
+	const (
+		minD  = 20 * time.Millisecond
+		maxD  = 200 * time.Millisecond
+		slowD = 40 * time.Millisecond
+		calls = 100
+	)
+	var n atomic.Int64
+	fc, ex := newQuantileTimeoutConnector(t, &common.AdaptiveDuration{
+		Quantile: 0.99,
+		Min:      common.Duration(minD),
+		Max:      common.Duration(maxD),
+	}, func(ctx context.Context) ([]byte, error) {
+		if n.Add(1)%10 == 0 {
+			return sleepOrCancel(ctx, slowD)
+		}
+		return []byte("fast"), nil
+	})
+	// First call warms window with fast read, pinning budget at Min before call 10 slows down.
+	var slowTimedOut, slowCompleted int
+	for i := 1; i <= calls; i++ {
+		budget := ex.timeoutSpec.ResolveOrColdFallback(ex.latency)
+		assert.GreaterOrEqual(t, budget, minD, "call %d: budget below Min", i)
+		assert.LessOrEqual(t, budget, maxD, "call %d: budget above Max", i)
+		_, err := fc.Get(context.Background(), "", "pk", "rk", nil)
+		if i%10 != 0 {
+			require.NoError(t, err, "call %d (fast) must succeed", i)
+			continue
+		}
+		switch {
+		case err == nil:
+			slowCompleted++
+		case common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded):
+			slowTimedOut++
+		default:
+			t.Fatalf("call %d (slow): unexpected error %v", i, err)
+		}
+	}
+	assert.GreaterOrEqual(t, slowTimedOut, 1, "first slow read must die at warm Min budget")
+	assert.GreaterOrEqual(t, slowCompleted, 1,
+		"budget must loosen so later slow reads complete instead of staying trapped at Min")
+
+	resolved := ex.timeoutSpec.ResolveOrColdFallback(ex.latency)
+	assert.Greater(t, resolved, minD, "a >1%% tail above Min must lift p99 budget above Min")
+	assert.LessOrEqual(t, resolved, maxD, "budget must never exceed Max")
+}
+
+func TestCacheFailsafe_DynamicTimeout_BudgetStaysAtMinWhenFast(t *testing.T) {
+	const minD = 20 * time.Millisecond
+	fc, ex := newQuantileTimeoutConnector(t, &common.AdaptiveDuration{
+		Quantile: 0.99,
+		Min:      common.Duration(minD),
+		Max:      common.Duration(200 * time.Millisecond),
+	}, func(context.Context) ([]byte, error) { return []byte("fast"), nil })
+
+	for i := range 100 {
+		_, err := fc.Get(context.Background(), "", "pk", "rk", nil)
+		require.NoError(t, err, "call %d", i+1)
+	}
+	assert.Greater(t, ex.latency.GetQuantile(0.99), time.Duration(0), "fast completions are still recorded")
+	assert.Equal(t, minD, ex.timeoutSpec.ResolveOrColdFallback(ex.latency), "a fast connector's budget stays at Min")
+}
+
+func TestCacheFailsafe_DynamicTimeout_CensoredSamplesNeverExceedMax(t *testing.T) {
+	const maxD = 80 * time.Millisecond
+	fc, ex := newQuantileTimeoutConnector(t, &common.AdaptiveDuration{
+		Base:     common.Duration(30 * time.Millisecond),
+		Quantile: 0.99,
+		Max:      common.Duration(maxD),
+	}, func(ctx context.Context) ([]byte, error) { return sleepOrCancel(ctx, 5*time.Second) })
+	minD := ex.timeoutSpec.Min.Duration()
+	require.Equal(t, 15*time.Millisecond, minD, "Min auto-floors to Base/2")
+
+	for i := 1; i <= 5; i++ {
+		start := time.Now()
+		_, err := fc.Get(context.Background(), "", "pk", "rk", nil)
+		elapsed := time.Since(start)
+		require.Error(t, err, "call %d", i)
+		require.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "call %d: %v", i, err)
+		assert.Less(t, elapsed, maxD+50*time.Millisecond, "call %d: attempt outlived Max", i)
+
+		resolved := ex.timeoutSpec.ResolveOrColdFallback(ex.latency)
+		assert.Equal(t, maxD, resolved, "call %d: censored window must resolve to exactly Max", i)
+		assert.GreaterOrEqual(t, resolved, minD, "call %d: budget below Min", i)
+	}
+}
+
 // A cache read the executor's own timeout had to kill is pure tax — the
 // caller pays the wait AND falls through anyway — so own-timeouts count
 // as breaker failures with no separate slowness knob: the timeout policy
