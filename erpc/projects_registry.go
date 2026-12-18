@@ -252,15 +252,30 @@ func (r *ProjectsRegistry) RegisterProject(prjCfg *common.ProjectConfig) (*Prepa
 				wantId = util.SvmNetworkId(upsCfg.Svm.Chain, upsCfg.Svm.Cluster)
 			}
 			if wantId != "" {
-				for _, nc := range prjCfg.Networks {
-					if nc != nil && nc.NetworkId() == wantId {
-						return nc
-					}
+				if nc := pp.FindNetworkConfig(wantId); nc != nil {
+					return nc
 				}
 			}
 		}
 		if prjCfg.NetworkDefaults != nil && prjCfg.NetworkDefaults.MaxResponseBytes != nil {
 			return &common.NetworkConfig{MaxResponseBytes: prjCfg.NetworkDefaults.MaxResponseBytes}
+		}
+		// Auto-detecting upstream (chainId/cluster not statically configured yet)
+		// with only per-network caps: bound discovery reads with the largest
+		// configured per-network cap until SetNetworkConfig installs the exact cap.
+		pp.cfgMu.RLock()
+		var maxCap int64
+		for _, nc := range pp.Config.Networks {
+			if nc != nil {
+				if c := nc.MaxResponseBytesLimit(); c > maxCap {
+					maxCap = c
+				}
+			}
+		}
+		pp.cfgMu.RUnlock()
+		if maxCap > 0 {
+			c := maxCap
+			return &common.NetworkConfig{MaxResponseBytes: &c}
 		}
 		return nil
 	})

@@ -774,10 +774,13 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		trimmedErr := strings.TrimSpace(rawError)
 		hasError := (rawErrorErr == nil && trimmedErr != "" && trimmedErr != "null") ||
 			(rawResultErr != nil && rawErrorErr != nil)
-		isBatchError := hasError || resp.StatusCode >= http.StatusBadRequest
+		isNullOrAbsentID := env.idCount == 0 || bytes.Equal(bytes.TrimSpace(env.idRaw), []byte("null"))
+		// Only HTTP >= 400 responses or unaddressed (absent/null id) JSON-RPC
+		// errors are batch-wide; an HTTP 200 error addressed to one caller's id
+		// (e.g. execution reverted) must stay isolated to that caller.
+		isBatchError := resp.StatusCode >= http.StatusBadRequest || (hasError && isNullOrAbsentID)
 
 		if !isBatchError {
-			isNullOrAbsentID := env.idCount == 0 || bytes.Equal(bytes.TrimSpace(env.idRaw), []byte("null"))
 			var targetID interface{}
 			var targetReq *batchRequest
 			if !isNullOrAbsentID {
@@ -822,6 +825,31 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response without matching request ID"), c.upstream)
 			for _, req := range requests {
 				req.err <- malformed
+			}
+			return
+		}
+
+		// Reject before decoding error bytes if every caller's cap is exceeded.
+		anyWithinCap := false
+		for _, req := range requests {
+			reqMax := c.maxResponseBytesFor(req.request)
+			if reqMax <= 0 || int64(len(bodyBytes)) <= reqMax {
+				anyWithinCap = true
+				break
+			}
+		}
+		if !anyWithinCap {
+			for _, req := range requests {
+				if cause := context.Cause(req.ctx); cause != nil {
+					req.err <- cause
+					continue
+				}
+				reqMax := c.maxResponseBytesFor(req.request)
+				if len(requests) == 1 {
+					req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
+				} else {
+					req.err <- common.NewErrEndpointTransportFailure(c.Url, common.ErrSharedResponseLimitExceeded)
+				}
 			}
 			return
 		}

@@ -272,6 +272,18 @@ func TestHttpJsonRpcClient_BatchResponseShapes(t *testing.T) {
 			},
 		},
 		{
+			name:   "single object addressed HTTP 200 error isolates to matching caller",
+			status: 200,
+			body:   `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}`,
+			check: func(t *testing.T, out map[int]batchOutcome) {
+				require.Error(t, out[1].err)
+				assert.Contains(t, out[1].err.Error(), "execution reverted")
+				require.Error(t, out[2].err)
+				assert.Contains(t, out[2].err.Error(), "no response received for request ID: 2")
+				assert.NotContains(t, out[2].err.Error(), "execution reverted")
+			},
+		},
+		{
 			name:   "single object error fails every caller",
 			status: 429,
 			body:   `{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"too many requests"}}`,
