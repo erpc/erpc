@@ -219,6 +219,10 @@ func isFallbackTier(u common.Upstream) bool {
 	return u != nil && u.Config() != nil && u.Config().HasTag(common.TagTierFallback)
 }
 
+func isExpensiveTier(u common.Upstream) bool {
+	return u != nil && u.Config() != nil && u.Config().HasTag("tier:expensive")
+}
+
 func maxRetryableBlockDistanceOf(n common.Network) int64 {
 	if p, ok := n.(maxRetryableBlockDistanceProvider); ok {
 		return p.EvmMaxRetryableBlockDistance()
@@ -355,6 +359,7 @@ func hasUntriedBlockHashPeer(ctx context.Context, n common.Network, nrq *common.
 	skipTags := common.HedgeSkipTagsOf(ctx)
 	finality := nrq.Finality(ctx)
 	upFallback := isFallbackTier(up)
+	upExpensive := isExpensiveTier(up)
 	for _, v := range nrq.SelectableUpstreams() {
 		if v == nil || v.Id() == up.Id() || !nrq.Untried(v) {
 			continue
@@ -363,6 +368,9 @@ func hasUntriedBlockHashPeer(ctx context.Context, n common.Network, nrq *common.
 			continue
 		}
 		if isFallbackTier(v) && !upFallback {
+			continue
+		}
+		if isExpensiveTier(v) && !upExpensive {
 			continue
 		}
 		if d, ok := v.(interface {

@@ -3433,11 +3433,13 @@ func (n *Network) heldOrder(ctx context.Context, req *common.NormalizedRequest, 
 // give puts those after all others (gasShortLast).
 func (n *Network) preferUpstreams(ctx context.Context, req *common.NormalizedRequest, method string, upsList []common.Upstream, bn int64, tag bool) []common.Upstream {
 	if n.Architecture() == common.ArchitectureEvm && len(upsList) > 1 {
-		// On eth_getLogs, do not grant optimistic HeadCredit (or wall-clock
-		// thinHolds) to upper.latestBlockMinus: 0 upstreams so 5s-polled
-		// guarded stores are not falsely lifted ahead of true holders (matching
-		// holdsBlock and EvmAwaitRangeHolder, which use uncredited reachedHead).
-		creditGuarded := method != "eth_getLogs"
+		// On EIP-234 eth_getLogs({blockHash}), do not grant optimistic
+		// HeadCredit (or wall-clock thinHolds) to upper.latestBlockMinus: 0
+		// upstreams so 5s-polled guarded stores are not falsely lifted ahead of
+		// same-tier holders. Numbered eth_getLogs({fromBlock, toBlock}) keeps
+		// normal #1752 HeadCredit so fast local guarded stores (e.g. prism) are
+		// not demoted behind slower unbounded peers on near-tip finalized reads.
+		creditGuarded := method != "eth_getLogs" || evm.GetLogsBlockHash(ctx, req) == ""
 		if bn > 0 {
 			head := n.requestHead(ctx, req)
 			var holds func(common.Upstream) bool
@@ -6270,7 +6272,42 @@ func (n *Network) splitHolders(ups []common.Upstream, bn, credit int64, holds fu
 	return n.splitHoldersWithGuardedCredit(ups, bn, credit, true, holds)
 }
 
+func isExpensiveTier(u common.Upstream) bool {
+	return u != nil && u.Config() != nil && u.Config().HasTag("tier:expensive")
+}
+
 func (n *Network) splitHoldersWithGuardedCredit(ups []common.Upstream, bn, credit int64, creditGuarded bool, holds func(common.Upstream) bool) (front, back []common.Upstream) {
+	// When optimistic HeadCredit is withheld from upper.latestBlockMinus: 0
+	// upstreams (EIP-234 blockHash eth_getLogs) and selectionPolicy has placed
+	// all tier:expensive upstreams strictly after cheaper (!tier:expensive)
+	// upstreams, partition within each cost tier instead of promoting a
+	// tier:expensive upstream ahead of a cheaper upstream.
+	if !creditGuarded && len(ups) > 1 && !isExpensiveTier(ups[0]) {
+		splitIdx := -1
+		monotonicExpensiveTail := true
+		for i, u := range ups {
+			if isExpensiveTier(u) {
+				if splitIdx < 0 {
+					splitIdx = i
+				}
+			} else if splitIdx >= 0 {
+				monotonicExpensiveTail = false
+				break
+			}
+		}
+		if monotonicExpensiveTail && splitIdx > 0 {
+			cf, cb := n.splitHoldersWithGuardedCredit(ups[:splitIdx], bn, credit, false, holds)
+			ef, eb := n.splitHoldersWithGuardedCredit(ups[splitIdx:], bn, credit, false, holds)
+			front = make([]common.Upstream, 0, len(cf)+len(cb))
+			front = append(front, cf...)
+			front = append(front, cb...)
+			back = make([]common.Upstream, 0, len(ef)+len(eb))
+			back = append(back, ef...)
+			back = append(back, eb...)
+			return front, back
+		}
+	}
+
 	front = make([]common.Upstream, 0, len(ups))
 	for _, u := range ups {
 		uCredit, uHolds := credit, holds
