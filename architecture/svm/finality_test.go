@@ -34,13 +34,24 @@ func (f *fakeNetwork) Logger() *zerolog.Logger                       { l := zero
 func (f *fakeNetwork) GetMethodMetrics(string) common.TrackedMetrics { return nil }
 func (f *fakeNetwork) SvmHighestLatestSlot(context.Context) int64    { return f.latestSlot }
 func (f *fakeNetwork) SvmHighestFinalizedSlot(context.Context) int64 { return f.finalizedSlot }
+func (f *fakeNetwork) SvmRefreshFinalized(context.Context, int64)    {}
 func (f *fakeNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 {
 	if f.finalizedSlotMax != 0 {
 		return f.finalizedSlotMax
 	}
 	return f.finalizedSlot
 }
+func (f *fakeNetwork) SvmHighestLatestSlotMax(context.Context) int64 { return f.latestSlot }
 func (f *fakeNetwork) SvmHighestIndexedSlot(context.Context) int64   { return f.indexedSlot }
+func (f *fakeNetwork) SvmFinalizedIndexingLag(context.Context) (int64, bool) {
+	if f.indexedSlot <= 0 || f.finalizedSlot <= 0 {
+		return 0, false
+	}
+	if f.finalizedSlot > f.indexedSlot {
+		return f.finalizedSlot - f.indexedSlot, true
+	}
+	return 0, true
+}
 func (f *fakeNetwork) SvmEnforceBlockAvailability() bool {
 	if f.enforceBlockAvailability == nil {
 		return true
@@ -353,9 +364,9 @@ func TestEffectiveCommitment(t *testing.T) {
 // one deliberate asymmetry between the two predicates.
 //
 // Routing follows the node: an unpinned getBlock is evaluated at the finalized
-// root, so FilterByMinContextSlot must compare the upstream's FinalizedSlot.
-// Comparing its processed tip instead keeps upstreams whose root still trails
-// minContextSlot — a guaranteed -32016 round-trip.
+// root, so OrderByMinContextSlot must compare the upstream's FinalizedSlot.
+// Comparing its processed tip instead ranks upstreams whose root still trails
+// minContextSlot as ahead — a guaranteed -32016 round-trip.
 //
 // Cacheability does NOT follow it. `finality: finalized` is the zero value an
 // unset-TTL policy matches, so a wrong promotion pins a value forever while a

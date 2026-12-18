@@ -1,6 +1,7 @@
 package data
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -18,16 +19,32 @@ import (
 const (
 	MemoryDriverName         = "memory"
 	memoryReverseIndexPrefix = "rvi"
+	// memoryEntryOverhead accounts for Ristretto's per-entry map, policy, and
+	// expiration bookkeeping beyond the stored buffer. Ristretto adds its own
+	// internal itemSize (56 bytes) on top when IgnoreInternalCost is false.
+	memoryEntryOverhead = 256
+	// ristrettoInternalItemSize mirrors ristretto's internal itemSize constant.
+	ristrettoInternalItemSize = 56
+	// ristrettoBloomBitsPerCounter is -ln(0.01)/(ln(2)^2), matching ristretto's
+	// 1% false-positive doorkeeper bloom filter sizing.
+	ristrettoBloomBitsPerCounter = 9.585058377
 )
+
+type memoryCacheEntry struct {
+	// key is populated only when purge key retention is enabled.
+	key string
+	val []byte
+}
 
 var _ Connector = (*MemoryConnector)(nil)
 
 type MemoryConnector struct {
-	id          string
-	logger      *zerolog.Logger
-	cache       *ristretto.Cache[string, []byte]
-	locks       sync.Map // map[string]*sync.Mutex
-	emitMetrics bool
+	id                 string
+	logger             *zerolog.Logger
+	cache              *ristretto.Cache[string, memoryCacheEntry]
+	locks              sync.Map // map[string]*sync.Mutex
+	emitMetrics        bool
+	retainKeysForPurge bool
 
 	// Previous metric values for calculating deltas
 	prevMetrics struct {
@@ -70,13 +87,35 @@ func NewMemoryConnector(
 	// Determine if metrics should be enabled
 	enableMetrics := cfg.EmitMetrics != nil && *cfg.EmitMetrics
 
-	ristrettoCfg := &ristretto.Config[string, []byte]{
-		NumCounters: int64(3 * cfg.MaxItems), // number of keys to track frequency of.
-		MaxCost:     maxCost,                 // maximum cost of cache.
-		BufferItems: 64,                      // number of keys per Get buffer.
-		Metrics:     enableMetrics,           // enable metrics based on config
-		Cost: func(v []byte) int64 {
-			return int64(len(v) + 256)
+	numCounters := 3 * int64(cfg.MaxItems)
+	if estimatedFixed := estimateRistrettoFixedBytes(numCounters); estimatedFixed > uint64(maxCost)/4 {
+		maxPossibleItems := maxCost / (memoryEntryOverhead + ristrettoInternalItemSize)
+		if maxPossibleItems < 1 {
+			maxPossibleItems = 1
+		}
+		lg.Warn().
+			Int("maxItems", cfg.MaxItems).
+			Int64("numCounters", numCounters).
+			Str("estimatedFixedOverhead", humanize.Bytes(estimatedFixed)).
+			Str("maxTotalSize", cfg.MaxTotalSize).
+			Int64("maxPossibleItems", maxPossibleItems).
+			Msg("memory connector maxItems allocates large fixed Ristretto counter tables relative to maxTotalSize; lower maxItems or raise maxTotalSize to avoid unexpected RAM overhead")
+	}
+
+	c := &MemoryConnector{
+		id:                 id,
+		logger:             &lg,
+		emitMetrics:        enableMetrics,
+		retainKeysForPurge: cfg.RetainKeysForPurge,
+	}
+
+	ristrettoCfg := &ristretto.Config[string, memoryCacheEntry]{
+		NumCounters: numCounters, // number of keys to track frequency of.
+		MaxCost:     maxCost,     // maximum cost of cache.
+		BufferItems: 64,          // number of keys per Get buffer.
+		Metrics:     enableMetrics,
+		Cost: func(e memoryCacheEntry) int64 {
+			return int64(len(e.key)) + int64(len(e.val)) + memoryEntryOverhead
 		},
 	}
 
@@ -84,13 +123,7 @@ func NewMemoryConnector(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ristretto cache: %w", err)
 	}
-
-	c := &MemoryConnector{
-		id:          id,
-		logger:      &lg,
-		cache:       cache,
-		emitMetrics: enableMetrics,
-	}
+	c.cache = cache
 
 	// Start metrics collection goroutine if enabled
 	if enableMetrics {
@@ -112,10 +145,15 @@ func (m *MemoryConnector) Set(ctx context.Context, partitionKey, rangeKey string
 
 	key := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
 
-	if ttl != nil && *ttl > 0 {
-		m.cache.SetWithTTL(key, value, 0, *ttl)
+	// Copy value out of the caller's slice so cached entries neither retain
+	// oversized upstream read buffers (cap > len on chunked >256 KiB responses)
+	// nor alias memory the caller may later mutate (see Connector.Set contract).
+	entry := m.makeEntry(key, value)
+	hasTTL := ttl != nil && *ttl > 0
+	if hasTTL {
+		m.cache.SetWithTTL(key, entry, 0, *ttl)
 	} else {
-		m.cache.Set(key, value, 0)
+		m.cache.Set(key, entry, 0)
 	}
 
 	// Reverse index: let wildcard Gets ("evm:1:*" / "svm:mainnet-beta:*" /
@@ -127,11 +165,67 @@ func (m *MemoryConnector) Set(ctx context.Context, partitionKey, rangeKey string
 	// opaque concrete key.
 	if isReverseIndexable(partitionKey) {
 		if wildcardPartitionKey, ok := reverseIndexWildcardKey(ctx, partitionKey); ok {
-			m.cache.Set(memoryReverseIndexPrefix+"#"+wildcardPartitionKey+"#"+rangeKey, []byte(partitionKey), 0)
+			rviKey := memoryReverseIndexPrefix + "#" + wildcardPartitionKey + "#" + rangeKey
+			rviEntry := m.makeStringEntry(rviKey, partitionKey)
+			if hasTTL {
+				m.cache.SetWithTTL(rviKey, rviEntry, 0, *ttl)
+			} else {
+				m.cache.Set(rviKey, rviEntry, 0)
+			}
 		}
 	}
 
 	return nil
+}
+
+func (m *MemoryConnector) makeEntry(key string, value []byte) memoryCacheEntry {
+	if !m.retainKeysForPurge {
+		return memoryCacheEntry{val: bytes.Clone(value)}
+	}
+	return memoryCacheEntry{key: key, val: bytes.Clone(value)}
+}
+
+func (m *MemoryConnector) makeStringEntry(key, value string) memoryCacheEntry {
+	if !m.retainKeysForPurge {
+		return memoryCacheEntry{val: []byte(value)}
+	}
+	return memoryCacheEntry{key: key, val: []byte(value)}
+}
+
+func nextPowerOfTwo(x int64) int64 {
+	if x <= 1 {
+		return 1
+	}
+	if x > (1 << 62) {
+		return 1 << 62
+	}
+	x--
+	x |= x >> 1
+	x |= x >> 2
+	x |= x >> 4
+	x |= x >> 8
+	x |= x >> 16
+	x |= x >> 32
+	return x + 1
+}
+
+// estimateRistrettoFixedBytes approximates the fixed heap allocated by
+// Ristretto's TinyLFU count-min sketch (4 rows of 4-bit counters) and
+// doorkeeper bloom filter for a given NumCounters.
+func estimateRistrettoFixedBytes(numCounters int64) uint64 {
+	if numCounters <= 0 {
+		return 0
+	}
+	cmBytes := 2 * uint64(nextPowerOfTwo(numCounters))
+	bloomBitsRaw := math.Ceil(float64(numCounters) * ristrettoBloomBitsPerCounter)
+	var bloomBits uint64
+	if bloomBitsRaw >= float64(int64(1)<<62) {
+		bloomBits = 1 << 62
+	} else {
+		bloomBits = uint64(nextPowerOfTwo(int64(bloomBitsRaw)))
+	}
+	bloomBytes := bloomBits / 8
+	return cmBytes + bloomBytes
 }
 
 // isReverseIndexable reports whether the given partition key should have a
@@ -156,42 +250,42 @@ func isReverseIndexable(partitionKey string) bool {
 
 func (m *MemoryConnector) Get(ctx context.Context, index, partitionKey, rangeKey string, _ interface{}) ([]byte, error) {
 	if index == ConnectorReverseIndex && strings.HasSuffix(partitionKey, "*") {
-		fullKey, found := m.cache.Get(memoryReverseIndexPrefix + "#" + partitionKey + "#" + rangeKey)
+		rviEntry, found := m.cache.Get(memoryReverseIndexPrefix + "#" + partitionKey + "#" + rangeKey)
 		// Replace wildcard partitionKey with the resolved concrete value if found
 		// otherwise we will continue with the original partitionKey for lookup.
-		if found && fullKey != nil {
-			partitionKey = string(fullKey)
+		if found && len(rviEntry.val) > 0 {
+			partitionKey = string(rviEntry.val)
 		}
 	}
 
 	key := fmt.Sprintf("%s:%s", partitionKey, rangeKey)
 	m.logger.Debug().Str("key", key).Msg("getting item from memory (ristretto)")
 
-	item, found := m.cache.Get(key)
+	entry, found := m.cache.Get(key)
 	if !found {
 		return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, MemoryDriverName)
 	}
 
-	return item, nil
+	return entry.val, nil
 }
 
-func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
+func (m *MemoryConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
 	value, _ := m.locks.LoadOrStore(key, &sync.Mutex{})
 	mutex := value.(*sync.Mutex)
 
-	// Honor context deadline/cancellation for best-effort locking in tests
-	// Use TryLock when available; otherwise spin with backoff respecting ctx.
+	giveUp := time.Now().Add(wait)
 	tryInterval := 2 * time.Millisecond
 	for {
-		// TryLock was added in recent Go versions; if unavailable at compile time, this line should be replaced
 		if mutex.TryLock() {
 			return &memoryLock{mutex: mutex}, nil
+		}
+		if time.Now().Add(tryInterval).After(giveUp) {
+			return nil, fmt.Errorf("lock for key '%s' still held after %v", key, wait)
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(tryInterval):
-			// Back off and retry until ctx deadline
 			if tryInterval < 20*time.Millisecond {
 				tryInterval += 1 * time.Millisecond
 			}
@@ -334,6 +428,90 @@ func (m *MemoryConnector) Delete(ctx context.Context, partitionKey, rangeKey str
 	}
 
 	return nil
+}
+
+// DeleteByPattern scans live Ristretto entries via IterValues and deletes (or
+// counts) keys matching the purge patterns. Memory purge is per-replica only —
+// Ristretto has no shared backend. Keys are retained inside entries only when
+// admin erpc_purgeCache is enabled; otherwise this returns
+// ErrPatternDeleteUnsupported.
+func (m *MemoryConnector) DeleteByPattern(ctx context.Context, opts PatternDeleteOpts) (int64, int64, error) {
+	_ = ctx
+	if !m.retainKeysForPurge {
+		return 0, 0, fmt.Errorf("connector %q (%s): %w", m.id, MemoryDriverName, ErrPatternDeleteUnsupported)
+	}
+
+	patterns := append([]string{}, opts.MainPatterns...)
+	patterns = append(patterns, opts.RviPatterns...)
+
+	// Collect keys inside IterValues and delete afterwards: IterValues holds each
+	// shard's RLock while invoking the callback, so calling cache.Del inside the
+	// callback would deadlock against the same shard's Lock.
+	var matched int64
+	var toDelete []string
+	m.cache.IterValues(func(e memoryCacheEntry) bool {
+		if e.key == "" {
+			return false
+		}
+		if !globMatchAny(e.key, patterns) {
+			return false
+		}
+		if opts.UnsuffixedOnly {
+			if !matchUnsuffixedMainKey(opts.NetworkId, e.key, opts.Method) {
+				return false
+			}
+		} else if opts.Method != "" && !physicalKeyMatchesMethod(e.key, opts.Method) {
+			return false
+		}
+		matched++
+		if !opts.DryRun {
+			toDelete = append(toDelete, e.key)
+		}
+		return false
+	})
+
+	for _, key := range toDelete {
+		m.cache.Del(key)
+	}
+	return matched, int64(len(toDelete)), nil
+}
+
+// globMatchAny is a minimal '*' glob matcher for memory purge patterns.
+func globMatchAny(s string, patterns []string) bool {
+	for _, p := range patterns {
+		if globMatch(p, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func globMatch(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	if parts[0] != "" {
+		if !strings.HasPrefix(s, parts[0]) {
+			return false
+		}
+		s = s[len(parts[0]):]
+	}
+	for i := 1; i < len(parts)-1; i++ {
+		if parts[i] == "" {
+			continue
+		}
+		idx := strings.Index(s, parts[i])
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(parts[i]):]
+	}
+	last := parts[len(parts)-1]
+	if last == "" {
+		return true
+	}
+	return strings.HasSuffix(s, last)
 }
 
 func (m *MemoryConnector) List(ctx context.Context, index string, limit int, paginationToken string) ([]KeyValuePair, string, error) {

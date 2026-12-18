@@ -25,7 +25,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-var defaultCanonicalHashPlaceholder = interface{}(0) // placeholder for canonical hash
+var (
+	defaultCanonicalHashPlaceholder  = interface{}(0) // placeholder for byte-width-preserving canonical hash
+	quantityCanonicalHashPlaceholder = interface{}(1) // placeholder for quantity-normalized canonical hash
+)
 
 type JsonRpcResponse struct {
 	// ID is mainly set based on incoming request.
@@ -204,6 +207,13 @@ func (r *JsonRpcResponse) parseID() error {
 // parseIDLocked is the lock-free variant for callers that already hold
 // r.idMu (e.g. SetIDBytes).
 func (r *JsonRpcResponse) parseIDLocked() error {
+	trimmed := bytes.TrimSpace(r.idBytes)
+	if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		if idInt, err := strconv.ParseInt(util.B2Str(trimmed), 10, 64); err == nil {
+			r.id = idInt
+			return nil
+		}
+	}
 	var rawID interface{}
 	if err := SonicCfg.Unmarshal(r.idBytes, &rawID); err != nil {
 		return err
@@ -286,6 +296,14 @@ func (r *JsonRpcResponse) SetIDBytes(idBytes []byte) error {
 const largeResultZeroCopyThreshold = 4 * 64 * 1024
 
 func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reader, expectedSize int) error {
+	return r.parseFromStreamWithAPI(ctx, reader, expectedSize, SonicCfg)
+}
+
+func (r *JsonRpcResponse) parseFromStream(ctx []context.Context, reader io.Reader, expectedSize int, useStdlibForLarge bool) error {
+	return r.parseFromStreamWithAPI(ctx, reader, expectedSize, newArm64SafeSonicAPI(rawSonicCfg, useStdlibForLarge))
+}
+
+func (r *JsonRpcResponse) parseFromStreamWithAPI(ctx []context.Context, reader io.Reader, expectedSize int, api sonic.API) error {
 	if len(ctx) > 0 {
 		_, span := StartDetailSpan(ctx[0], "JsonRpcResponse.ParseFromStream")
 		defer span.End()
@@ -306,11 +324,12 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 	// <100 bytes) — the copy is essentially free, and stashing them as
 	// slices into the buffer would prevent the pool reuse for every
 	// response, large or small.
-	var temp struct {
+	type rawEnvelope struct {
 		ID     json.RawMessage        `json:"id"`
 		Result sonic.NoCopyRawMessage `json:"result"`
 		Error  json.RawMessage        `json:"error"`
 	}
+	var temp rawEnvelope
 
 	// Whether to release the buffer back to sync.Pool when this function
 	// returns. We default to true and flip it off only when we keep a
@@ -324,8 +343,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		}
 	}()
 
-	// Use Sonic's Unmarshal which works directly with bytes
-	if err := SonicCfg.Unmarshal(data, &temp); err != nil {
+	if unmarshalErr := api.Unmarshal(data, &temp); unmarshalErr != nil {
 		// Parse error: copy data before stashing it for diagnostics so the
 		// buffer can return to the pool. Exceptional path, not hot.
 		dataCopy := make([]byte, len(data))
@@ -333,7 +351,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 		r.resultMu.Lock()
 		r.result = dataCopy
 		r.resultMu.Unlock()
-		return err
+		return unmarshalErr
 	}
 
 	if len(temp.ID) > 0 {
@@ -356,7 +374,7 @@ func (r *JsonRpcResponse) ParseFromStream(ctx []context.Context, reader io.Reade
 			// buffer anyway (cap > 256 KiB), so this is purely deferring
 			// when the underlying byte array gets GC'd.
 			r.resultMu.Lock()
-			r.result = []byte(temp.Result)
+			r.result = []byte(temp.Result[:len(temp.Result):len(temp.Result)])
 			r.resultMu.Unlock()
 			keepBuffer = true
 		} else {
@@ -569,7 +587,7 @@ func (r *JsonRpcResponse) MarshalZerologObject(e *zerolog.Event) {
 			e.Str("resultHead", string(r.result[:head])).Str("resultTail", string(r.result[tail:]))
 		}
 	} else if r.resultWriter != nil {
-		e.Bool("resultWriterEmpty", r.resultWriter.IsResultEmptyish())
+		e.Bool("resultWriterEmpty", r.resultWriter.IsEmptyArray())
 	}
 }
 
@@ -722,10 +740,11 @@ func (r *JsonRpcResponse) WriteResultTo(w io.Writer, trimSides bool) (n int64, e
 
 	if len(r.result) > 0 {
 		if trimSides {
-			if len(r.result) <= 2 {
+			trimmed := trimASCIIWhitespace(r.result)
+			if len(trimmed) <= 2 {
 				return 0, nil
 			}
-			nn, err := w.Write(r.result[1 : len(r.result)-1])
+			nn, err := w.Write(trimmed[1 : len(trimmed)-1])
 			return int64(nn), err
 		}
 		nn, err := w.Write(r.result)
@@ -787,67 +806,172 @@ func (r *JsonRpcResponse) Clone() (*JsonRpcResponse, error) {
 		clone.resultWriter = nil
 	}
 
-	// Copy the canonical hash if it exists
+	// Copy cached canonical hashes if they exist
 	if cached, ok := r.canonicalHashWithIgnored.Load(defaultCanonicalHashPlaceholder); ok {
 		clone.canonicalHashWithIgnored.Store(defaultCanonicalHashPlaceholder, cached)
+	}
+	if cached, ok := r.canonicalHashWithIgnored.Load(quantityCanonicalHashPlaceholder); ok {
+		clone.canonicalHashWithIgnored.Store(quantityCanonicalHashPlaceholder, cached)
 	}
 
 	return clone, nil
 }
 
-func (r *JsonRpcResponse) IsResultEmptyish(ctx ...context.Context) bool {
-	var span trace.Span
-	if len(ctx) > 0 {
-		_, span = StartDetailSpan(ctx[0], "JsonRpcResponse.IsResultEmptyish")
-		defer span.End()
-	}
-
+// IsArrayResult reports whether r carries a JSON array result (either raw bytes
+// whose trimmed form starts with '[' and ends with ']', including empty "[]",
+// or a resultWriter). Unlike HasNonEmptyArrayResult, this accepts "[]" while
+// still rejecting malformed non-array values such as `"0x"`, `123`, or `{}`.
+func (r *JsonRpcResponse) IsArrayResult() bool {
 	if r == nil {
-		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", true))
-		}
-		return true
+		return false
 	}
 
 	r.resultMu.RLock()
 	defer r.resultMu.RUnlock()
 
 	if len(r.result) > 0 {
-		e := util.IsBytesEmptyish(r.result)
-		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", e))
+		trimmed := trimASCIIWhitespace(r.result)
+		return len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']'
+	}
+
+	return r.resultWriter != nil
+}
+
+// IsNullResult reports whether r carries literal JSON `null` (ignoring
+// surrounding ASCII whitespace). Returns false for missing/empty result bytes,
+// `{}`, `""`, and arrays.
+func (r *JsonRpcResponse) IsNullResult() bool {
+	if r == nil {
+		return false
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	trimmed := trimASCIIWhitespace(r.result)
+	return len(trimmed) == 4 && trimmed[0] == 'n' && trimmed[1] == 'u' && trimmed[2] == 'l' && trimmed[3] == 'l'
+}
+
+// HasNonEmptyArrayResult reports whether r carries a non-empty JSON array
+// result (either raw bytes whose trimmed form is "[...]" with non-whitespace
+// elements, or a non-empty resultWriter). Unlike ResultPresence, this strictly
+// rejects malformed non-array values (such as `"0x"`, `123`, or `{}`) so array
+// splicers like GetLogsMultiResponseWriter never emit invalid merged JSON.
+func (r *JsonRpcResponse) HasNonEmptyArrayResult() bool {
+	if r == nil {
+		return false
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	if len(r.result) > 0 {
+		trimmed := trimASCIIWhitespace(r.result)
+		if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+			return false
 		}
-		return e
+		return len(trimASCIIWhitespace(trimmed[1:len(trimmed)-1])) > 0
 	}
 
 	if r.resultWriter != nil {
-		e := r.resultWriter.IsResultEmptyish()
+		return !r.resultWriter.IsEmptyArray()
+	}
+
+	return false
+}
+
+// ResultPresence classifies this response's result payload into ResultPresent,
+// ResultEmptySet, or ResultAbsent for the given RPC method.
+func (r *JsonRpcResponse) ResultPresence(method string, ctx ...context.Context) ResultPresence {
+	var span trace.Span
+	if len(ctx) > 0 {
+		_, span = StartDetailSpan(ctx[0], "JsonRpcResponse.ResultPresence")
+		defer span.End()
+	}
+
+	if r == nil {
 		if span != nil {
-			span.SetAttributes(attribute.Bool("resultEmptyish", e))
+			span.SetAttributes(attribute.String("result.presence", ResultAbsent.String()))
 		}
-		return e
+		return ResultAbsent
+	}
+
+	r.resultMu.RLock()
+	defer r.resultMu.RUnlock()
+
+	if len(r.result) > 0 {
+		p := ClassifyResultBytes(method, r.result)
+		if span != nil {
+			span.SetAttributes(attribute.String("result.presence", p.String()))
+		}
+		return p
+	}
+
+	if r.resultWriter != nil {
+		p := ResultPresent
+		if r.resultWriter.IsEmptyArray() {
+			if method == "" || IsCollectionMethod(method) {
+				p = ResultEmptySet
+			}
+		}
+		if span != nil {
+			span.SetAttributes(attribute.String("result.presence", p.String()))
+		}
+		return p
 	}
 
 	if span != nil {
-		span.SetAttributes(attribute.Bool("resultEmptyish", true))
+		span.SetAttributes(attribute.String("result.presence", ResultAbsent.String()))
 	}
-	return true
+	return ResultAbsent
+}
+
+func methodFromCtx(ctx []context.Context) string {
+	if len(ctx) == 0 || ctx[0] == nil {
+		return ""
+	}
+	if req, ok := ctx[0].Value(RequestContextKey).(*NormalizedRequest); ok && req != nil {
+		method, _ := req.Method()
+		return method
+	}
+	return ""
 }
 
 func (r *JsonRpcResponse) CanonicalHash(ctx ...context.Context) (string, error) {
+	return r.CanonicalHashForMethod(methodFromCtx(ctx), ctx...)
+}
+
+// CanonicalHashForMethod calculates the canonical SHA-256 hash of r's result
+// using method-aware hex normalization at the root: EVM QUANTITY methods
+// normalize leading hex zeros ("0x0" == "0x0000"), while EVM DATA methods
+// (eth_call, eth_getCode, eth_getStorageAt, raw tx/block getters) and opaque
+// strings preserve exact byte width ("0x00" != "0x0000").
+func (r *JsonRpcResponse) CanonicalHashForMethod(method string, ctx ...context.Context) (string, error) {
 	if r == nil {
 		return "", nil
 	}
+	if method == "" {
+		method = methodFromCtx(ctx)
+	}
+	normalizeQty := IsQuantityResultMethod(method)
+	cacheKey := defaultCanonicalHashPlaceholder
+	if normalizeQty {
+		cacheKey = quantityCanonicalHashPlaceholder
+	}
 
 	// Fast-path: if already computed, return immediately
-	if cached, ok := r.canonicalHashWithIgnored.Load(defaultCanonicalHashPlaceholder); ok {
+	if cached, ok := r.canonicalHashWithIgnored.Load(cacheKey); ok {
 		return cached.(string), nil
 	}
 
 	// Compute hash
-	r.resultMu.RLock()
-	resultCopy := r.result
-	r.resultMu.RUnlock()
+	resultCopy, writerBuf, err := r.resultBytesForHash()
+	if err != nil {
+		return "", err
+	}
+	if writerBuf != nil {
+		defer util.ReturnBuf(writerBuf)
+	}
 
 	var obj interface{}
 	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
@@ -855,27 +979,46 @@ func (r *JsonRpcResponse) CanonicalHash(ctx ...context.Context) (string, error) 
 	}
 
 	h := sha256.New()
-	_, err := canonicalizeTo(h, obj)
-	if err != nil {
+	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
 		return "", err
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store the computed hash atomically
-	r.canonicalHashWithIgnored.Store(defaultCanonicalHashPlaceholder, hash)
+	r.canonicalHashWithIgnored.Store(cacheKey, hash)
 
 	return hash, nil
 }
 
 // CanonicalHashWithIgnoredFields calculates the canonical hash while ignoring specified field paths
 func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, ctx ...context.Context) (string, error) {
+	return r.CanonicalHashWithIgnoredFieldsForMethod(methodFromCtx(ctx), ignoreFields, ctx...)
+}
+
+// CanonicalHashWithIgnoredFieldsForMethod calculates the method-aware canonical
+// hash while ignoring specified field paths.
+func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string, ignoreFields []string, ctx ...context.Context) (string, error) {
 	if r == nil {
 		return "", nil
+	}
+	if method == "" {
+		method = methodFromCtx(ctx)
 	}
 
 	// If no fields to ignore, use regular canonical hash
 	if len(ignoreFields) == 0 {
-		return r.CanonicalHash(ctx...)
+		return r.CanonicalHashForMethod(method, ctx...)
+	}
+
+	// Ignore-field paths only apply to JSON containers; root scalars delegate
+	// directly to CanonicalHashForMethod so quantity vs DATA normalization stays exact.
+	r.resultMu.RLock()
+	hasWriter := r.resultWriter != nil
+	trimmed := trimASCIIWhitespace(r.result)
+	isContainer := hasWriter || (len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '['))
+	r.resultMu.RUnlock()
+	if !isContainer {
+		return r.CanonicalHashForMethod(method, ctx...)
 	}
 
 	// Use the slice's underlying array pointer as cache key
@@ -891,9 +1034,13 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	}
 
 	// Compute hash with ignored fields
-	r.resultMu.RLock()
-	resultCopy := r.result
-	r.resultMu.RUnlock()
+	resultCopy, writerBuf, err := r.resultBytesForHash()
+	if err != nil {
+		return "", err
+	}
+	if writerBuf != nil {
+		defer util.ReturnBuf(writerBuf)
+	}
 
 	var obj interface{}
 	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
@@ -904,8 +1051,7 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	obj = removeFieldsByPaths(obj, ignoreFields)
 
 	h := sha256.New()
-	_, err := canonicalizeTo(h, obj)
-	if err != nil {
+	if err := canonicalizeRootTo(h, obj, IsQuantityResultMethod(method)); err != nil {
 		return "", err
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
@@ -916,145 +1062,378 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFields(ignoreFields []string, 
 	return hash, nil
 }
 
-// canonicalizeTo writes the canonical JSON representation of v into w, applying
-// the same emptyish filtering semantics as canonicalize(). It returns true if
-// any bytes were written.
-func canonicalizeTo(w io.Writer, v interface{}) (bool, error) {
-	if isEmptyishValue(v) {
-		return false, nil
-	}
+// resultBytesForHash returns the raw JSON result bytes for canonical hashing,
+// materializing from resultWriter into a pooled buffer when r.result is empty.
+// If writerBuf is non-nil, the caller must return it via util.ReturnBuf.
+func (r *JsonRpcResponse) resultBytesForHash() ([]byte, *bytes.Buffer, error) {
+	r.resultMu.RLock()
+	resultCopy := r.result
+	rw := r.resultWriter
+	r.resultMu.RUnlock()
 
+	if len(resultCopy) > 0 || rw == nil {
+		return resultCopy, nil, nil
+	}
+	buf := util.BorrowBuf()
+	if _, err := rw.WriteTo(buf, false); err != nil {
+		util.ReturnBuf(buf)
+		return nil, nil, err
+	}
+	return buf.Bytes(), buf, nil
+}
+
+// canonicalHexString normalizes hex string representations while preserving
+// distinct empty/zero/prefix semantics:
+//   - "0x" / "0X"       -> "0x"
+//   - "0x0" / "0x0000"  -> "0x0"
+//   - "0x0001" / "0x1"  -> "0x1"
+//   - non-hex strings   -> returned verbatim
+func canonicalHexString(s string) string {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		hexPart := s[2:]
+		if hexPart == "" {
+			return "0x"
+		}
+		trimmed := strings.TrimLeft(hexPart, "0")
+		if trimmed == "" {
+			return "0x0"
+		}
+		return "0x" + trimmed
+	}
+	return s
+}
+
+// canonicalHasher buffers canonical JSON bytes in a small fixed array and
+// flushes directly into w (typically sha256.New()), avoiding per-field child
+// buffers and per-string heap allocations while keeping memory O(1) even on
+// multi-megabyte blocks.
+type canonicalHasher struct {
+	w   io.Writer
+	buf [512]byte
+	n   int
+	err error
+}
+
+func (c *canonicalHasher) flush() error {
+	if c.err != nil {
+		return c.err
+	}
+	if c.n > 0 {
+		if _, err := c.w.Write(c.buf[:c.n]); err != nil {
+			c.err = err
+			return err
+		}
+		c.n = 0
+	}
+	return nil
+}
+
+func (c *canonicalHasher) writeByte(b byte) {
+	if c.err != nil {
+		return
+	}
+	if c.n == len(c.buf) {
+		if c.flush() != nil {
+			return
+		}
+	}
+	c.buf[c.n] = b
+	c.n++
+}
+
+func (c *canonicalHasher) writeBytes(p []byte) {
+	if c.err != nil || len(p) == 0 {
+		return
+	}
+	if c.n+len(p) <= len(c.buf) {
+		copy(c.buf[c.n:], p)
+		c.n += len(p)
+		return
+	}
+	if c.flush() != nil {
+		return
+	}
+	if len(p) < len(c.buf) {
+		copy(c.buf[:], p)
+		c.n = len(p)
+		return
+	}
+	if _, err := c.w.Write(p); err != nil {
+		c.err = err
+	}
+}
+
+func (c *canonicalHasher) writeString(s string) {
+	if c.err != nil || len(s) == 0 {
+		return
+	}
+	for len(s) > 0 {
+		if c.n == len(c.buf) {
+			if c.flush() != nil {
+				return
+			}
+		}
+		copied := copy(c.buf[c.n:], s)
+		c.n += copied
+		s = s[copied:]
+	}
+}
+
+// isASCIIPlainJSON reports whether s contains only printable ASCII characters
+// that need no JSON escaping (since SonicCfg disables HTML escaping).
+func isASCIIPlainJSON(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// writeJSONStringTo writes s as a JSON string into cw without heap allocation
+// for plain ASCII strings (keys, hex values, identifiers).
+func writeJSONStringTo(cw *canonicalHasher, s string) error {
+	if isASCIIPlainJSON(s) {
+		cw.writeByte('"')
+		cw.writeString(s)
+		cw.writeByte('"')
+		return cw.err
+	}
+	b, err := SonicCfg.Marshal(s)
+	if err != nil {
+		return err
+	}
+	cw.writeBytes(b)
+	return cw.err
+}
+
+// writeCanonicalStringTo writes a JSON-quoted, quantity-hex-normalized string
+// directly into cw so JSON strings never collide with bare JSON literals
+// (e.g., "null" vs null, "0" vs 0, "true" vs true, "[]" vs []).
+func writeCanonicalStringTo(cw *canonicalHasher, s string) error {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		hexPart := s[2:]
+		if isASCIIPlainJSON(hexPart) {
+			cw.writeByte('"')
+			cw.writeString("0x")
+			if hexPart != "" {
+				trimmed := strings.TrimLeft(hexPart, "0")
+				if trimmed == "" {
+					cw.writeByte('0')
+				} else {
+					cw.writeString(trimmed)
+				}
+			}
+			cw.writeByte('"')
+			return cw.err
+		}
+	}
+	return writeJSONStringTo(cw, canonicalHexString(s))
+}
+
+// writePreservedHexWidthStringTo writes s as a JSON string while preserving
+// exact byte width for EVM DATA and opaque hex strings (e.g. "0x00" !=
+// "0x0000" and "0x01" != "0x0001"). Pure hex strings normalize only prefix and
+// hex letter case ("0X00Ab" -> "0x00ab"); non-hex strings are written verbatim.
+func writePreservedHexWidthStringTo(cw *canonicalHasher, s string) error {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		hexPart := s[2:]
+		allHex := true
+		for i := 0; i < len(hexPart); i++ {
+			c := hexPart[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			cw.writeByte('"')
+			cw.writeString("0x")
+			for i := 0; i < len(hexPart); i++ {
+				c := hexPart[i]
+				if c >= 'A' && c <= 'F' {
+					c += 'a' - 'A'
+				}
+				cw.writeByte(c)
+			}
+			cw.writeByte('"')
+			return cw.err
+		}
+	}
+	return writeJSONStringTo(cw, s)
+}
+
+// canonicalizeRootTo writes the canonical JSON representation of a top-level
+// JSON-RPC result into w, preserving JSON type framing, positional array
+// elements, and distinct empty/zero shapes — null, [], {}, "", "0x", "0x0",
+// 0 — so distinct results never collapse to the same hash. When
+// normalizeRootQuantity is false (EVM DATA and opaque methods), root hex
+// strings also preserve exact byte width.
+func canonicalizeRootTo(w io.Writer, v interface{}, normalizeRootQuantity bool) error {
+	cw := canonicalHasher{w: w}
+	if !normalizeRootQuantity {
+		switch val := v.(type) {
+		case string:
+			if err := writePreservedHexWidthStringTo(&cw, val); err != nil {
+				return err
+			}
+			return cw.flush()
+		case []byte:
+			if err := writePreservedHexWidthStringTo(&cw, string(val)); err != nil {
+				return err
+			}
+			return cw.flush()
+		}
+	}
+	if err := canonicalizeValueTo(&cw, v); err != nil {
+		return err
+	}
+	return cw.flush()
+}
+
+// canonicalizeValueTo writes a type-preserving canonical JSON value directly
+// into cw (used for the top-level result and every positional array element).
+// Optional empty-field stripping applies only to keys inside JSON objects;
+// array elements are never dropped so positional indices stay intact.
+func canonicalizeValueTo(cw *canonicalHasher, v interface{}) error {
 	switch val := v.(type) {
+	case nil:
+		cw.writeString("null")
+		return cw.err
+
 	case map[string]interface{}:
-		// Filter empties and precompute children
-		keys := make([]string, 0, len(val))
-		children := make(map[string]*bytes.Buffer, len(val))
-		for k, vv := range val {
-			if isEmptyishValue(vv) {
-				continue
-			}
-			buf := util.BorrowBuf()
-			wrote, err := canonicalizeTo(buf, vv)
-			if err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			if wrote {
-				children[k] = buf
-				keys = append(keys, k)
-			} else {
-				util.ReturnBuf(buf)
-			}
+		wrote, err := canonicalizeObjectTo(cw, val)
+		if err != nil {
+			return err
 		}
-		if len(keys) == 0 {
-			return false, nil
+		if !wrote {
+			cw.writeString("{}")
 		}
-		sort.Strings(keys)
-		// Ensure all borrowed child buffers are returned to the pool even if any write below errors.
-		defer func() {
-			for _, cb := range children {
-				if cb != nil {
-					util.ReturnBuf(cb)
-				}
-			}
-		}()
-		if _, err := w.Write([]byte{'{'}); err != nil {
-			return false, err
-		}
-		for i, k := range keys {
-			if i > 0 {
-				if _, err := w.Write([]byte{','}); err != nil {
-					return false, err
-				}
-			}
-			kj, _ := SonicCfg.Marshal(k)
-			if _, err := w.Write(kj); err != nil {
-				return false, err
-			}
-			if _, err := w.Write([]byte{':'}); err != nil {
-				return false, err
-			}
-			if _, err := w.Write(children[k].Bytes()); err != nil {
-				return false, err
-			}
-			// Return immediately and mark as nil so deferred cleanup skips it
-			util.ReturnBuf(children[k])
-			children[k] = nil
-		}
-		_, err := w.Write([]byte{'}'})
-		return true, err
+		return cw.err
 
 	case []interface{}:
-		// Filter empties and stream elements
-		if _, err := w.Write([]byte{'['}); err != nil {
-			return false, err
-		}
-		first := true
-		any := false
-		for _, item := range val {
-			if isEmptyishValue(item) {
-				continue
-			}
-			buf := util.BorrowBuf()
-			wrote, err := canonicalizeTo(buf, item)
-			if err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			if !wrote {
-				util.ReturnBuf(buf)
-				continue
-			}
-			if !first {
-				if _, err := w.Write([]byte{','}); err != nil {
-					util.ReturnBuf(buf)
-					return false, err
-				}
-			}
-			first = false
-			any = true
-			if _, err := w.Write(buf.Bytes()); err != nil {
-				util.ReturnBuf(buf)
-				return false, err
-			}
-			util.ReturnBuf(buf)
-		}
-		if _, err := w.Write([]byte{']'}); err != nil {
-			return false, err
-		}
-		if !any {
-			return false, nil
-		}
-		return true, nil
+		return canonicalizeArrayTo(cw, val)
 
 	case string:
-		b := removeLeadingZeroes(util.S2Bytes(val))
-		if len(b) == 0 {
-			return false, nil
-		}
-		_, err := w.Write(b)
-		return true, err
+		return writeCanonicalStringTo(cw, val)
 
 	case []byte:
-		b := removeLeadingZeroes(val)
-		if len(b) == 0 {
-			return false, nil
+		return writeCanonicalStringTo(cw, string(val))
+
+	case bool:
+		if val {
+			cw.writeString("true")
+		} else {
+			cw.writeString("false")
 		}
-		_, err := w.Write(b)
-		return true, err
+		return cw.err
+
+	case float64:
+		b, err := SonicCfg.Marshal(val)
+		if err != nil {
+			return err
+		}
+		cw.writeBytes(b)
+		return cw.err
 
 	default:
 		b, err := SonicCfg.Marshal(val)
 		if err != nil {
+			return err
+		}
+		cw.writeBytes(b)
+		return cw.err
+	}
+}
+
+// canonicalizeArrayTo writes every element of a JSON array in exact index
+// order without dropping empty/zero/null elements.
+func canonicalizeArrayTo(cw *canonicalHasher, val []interface{}) error {
+	cw.writeByte('[')
+	for i, item := range val {
+		if i > 0 {
+			cw.writeByte(',')
+		}
+		if err := canonicalizeValueTo(cw, item); err != nil {
+			return err
+		}
+	}
+	cw.writeByte(']')
+	return cw.err
+}
+
+// hasNonEmptyObjectField reports whether an object field value survives
+// emptyish-field omission without allocating intermediate buffers.
+func hasNonEmptyObjectField(v interface{}) bool {
+	if isEmptyishValue(v) {
+		return false
+	}
+	switch val := v.(type) {
+	case map[string]interface{}:
+		for _, child := range val {
+			if hasNonEmptyObjectField(child) {
+				return true
+			}
+		}
+		return false
+	case []interface{}:
+		return len(val) > 0
+	default:
+		return true
+	}
+}
+
+// canonicalizeObjectTo streams a JSON object directly into cw with sorted
+// keys, omitting optional emptyish object fields (null, "", "0x", "0x0...",
+// 0, [], {}, or nested objects whose fields are all emptyish) so cross-client
+// optional EVM fields normalize identically without allocating per-field child
+// buffers. Returns wrote=false when every field was omitted.
+func canonicalizeObjectTo(cw *canonicalHasher, val map[string]interface{}) (bool, error) {
+	if len(val) == 0 {
+		return false, nil
+	}
+	keys := make([]string, 0, len(val))
+	for k, vv := range val {
+		if hasNonEmptyObjectField(vv) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	sort.Strings(keys)
+	cw.writeByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			cw.writeByte(',')
+		}
+		if err := writeJSONStringTo(cw, k); err != nil {
 			return false, err
 		}
-		if util.IsBytesEmptyish(b) {
-			return false, nil
+		cw.writeByte(':')
+		if err := canonicalizeValueTo(cw, val[k]); err != nil {
+			return false, err
 		}
-		b = removeLeadingZeroes(b)
-		_, err = w.Write(b)
-		return true, err
 	}
+	cw.writeByte('}')
+	return true, cw.err
+}
+
+// canonicalizeObjectFieldTo writes the canonical value of a non-emptyish
+// object field into w using a stack-local buffered writer.
+func canonicalizeObjectFieldTo(w io.Writer, v interface{}) (bool, error) {
+	if !hasNonEmptyObjectField(v) {
+		return false, nil
+	}
+	cw := canonicalHasher{w: w}
+	if err := canonicalizeValueTo(&cw, v); err != nil {
+		return false, err
+	}
+	if err := cw.flush(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // removeFieldsByPaths removes fields from an object based on dot-separated paths
@@ -1192,7 +1571,7 @@ func isEmptyishValue(v interface{}) bool {
 		if err != nil {
 			return false
 		}
-		return util.IsBytesEmptyish(b)
+		return util.IsBytesEmptyFieldValue(b)
 	}
 }
 
@@ -1216,6 +1595,21 @@ type JsonRpcRequest struct {
 	// UnmarshalJSON. Empty when the request was constructed programmatically.
 	idRaw []byte
 
+	// idAbsent records that the request had no "id" member: a notification
+	// (JSON-RPC 2.0 §4.1). "id": null is a request, not a notification.
+	idAbsent bool
+
+	// idInvalid records that the "id" member was neither a string, a number,
+	// nor null (JSON-RPC 2.0 §4). Validate rejects such a request before it
+	// is routed, and its error reply carries a null id: the id it gave cannot
+	// be echoed.
+	idInvalid bool
+
+	// idNullReply makes error replies carry a null id. An architecture sets
+	// it when its nodes cannot read the id the client gave and answer null
+	// for it (a Solana node and a negative id).
+	idNullReply bool
+
 	// networkId holds the optional top-level "networkId" member, the body-side
 	// equivalent of the /<architecture>/<chainId> path segments. It is captured
 	// by the envelope parse so routing reads it from the same result as
@@ -1223,7 +1617,54 @@ type JsonRpcRequest struct {
 	// upstream: the outbound body is rebuilt from the four JSON-RPC members.
 	networkId string
 
+	// paramsLiteral keeps the verbatim "params" bytes, but only when the body
+	// holds a number whose literal form the float64 decode of Params loses: a
+	// fraction or exponent (470000000.0 decodes like 470000000), a minus sign,
+	// or more than 15 digits. It is the request as the client sent it; params
+	// rewrites never update it.
+	paramsLiteral []byte
+
 	cacheHash atomic.Value
+}
+
+// ParamsLiteral returns the "params" bytes as the client sent them when a
+// number there lost its literal form in the float64 decode of Params, else
+// nil. An architecture whose nodes tell 5 from 5.0, or need integers above
+// 2^53 exactly, decodes these bytes instead of reading Params.
+func (r *JsonRpcRequest) ParamsLiteral() []byte {
+	if r == nil {
+		return nil
+	}
+	return r.paramsLiteral
+}
+
+// hasLossyNumber reports whether data holds a JSON number that a float64
+// decode does not carry literally: one with a fraction, an exponent or a minus
+// sign, or with more than 15 digits. It scans bytes only, so the common
+// request pays no allocation.
+func hasLossyNumber(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '"':
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
+				}
+			}
+		case c == '-':
+			return true
+		case c >= '0' && c <= '9':
+			j := i
+			for j < len(data) && data[j] >= '0' && data[j] <= '9' {
+				j++
+			}
+			if j-i > 15 || (j < len(data) && (data[j] == '.' || data[j] == 'e' || data[j] == 'E')) {
+				return true
+			}
+			i = j - 1
+		}
+	}
+	return false
 }
 
 // NetworkIdHint returns the "networkId" member carried in the request body, or
@@ -1288,6 +1729,14 @@ func (r *JsonRpcRequest) RLockWithTrace(ctx context.Context) {
 	r.RLock()
 }
 
+// IsNotification reports whether the request had no "id" member, making it
+// a JSON-RPC 2.0 notification that must not be answered.
+func (r *JsonRpcRequest) IsNotification() bool {
+	r.RLock()
+	defer r.RUnlock()
+	return r.idAbsent
+}
+
 func (r *JsonRpcRequest) Clone() *JsonRpcRequest {
 	r.RLock()
 	defer r.RUnlock()
@@ -1302,10 +1751,14 @@ func (r *JsonRpcRequest) Clone() *JsonRpcRequest {
 	}
 
 	clone := &JsonRpcRequest{
-		JSONRPC: r.JSONRPC,
-		ID:      r.ID,
-		Method:  r.Method,
-		Params:  clonedParams,
+		JSONRPC:       r.JSONRPC,
+		ID:            r.ID,
+		Method:        r.Method,
+		Params:        clonedParams,
+		idAbsent:      r.idAbsent,
+		idInvalid:     r.idInvalid,
+		idNullReply:   r.idNullReply,
+		paramsLiteral: r.paramsLiteral,
 	}
 	// Carry idRaw forward so the cloned request still round-trips its id
 	// byte-for-byte through normalizeResponse. Without this, the clone falls
@@ -1357,8 +1810,8 @@ func (r *JsonRpcRequest) SetID(id interface{}) error {
 }
 
 // IDRawBytes returns a copy of the verbatim id bytes as received over the
-// wire, or nil if the request was constructed programmatically (e.g. via
-// NewJsonRpcRequest) or the request id was the literal `null`. Used by the
+// wire, `null` included, or nil if the request was constructed
+// programmatically (e.g. via NewJsonRpcRequest) or carried no id. Used by the
 // response path to round-trip the id back to the client without precision
 // loss for large integers or fractional ids.
 func (r *JsonRpcRequest) IDRawBytes() []byte {
@@ -1370,6 +1823,36 @@ func (r *JsonRpcRequest) IDRawBytes() []byte {
 	out := make([]byte, len(r.idRaw))
 	copy(out, r.idRaw)
 	return out
+}
+
+// ResponseID is the id an error response built outside the upstream path must
+// carry: the client's verbatim id bytes when the wire had them, else the typed
+// id. A `null` id answers `null` only when echoNull is set (Solana, as Agave
+// does); otherwise it answers the random id the request was given for
+// upstreams, which is what EVM clients have always received. An id that is not
+// a JSON-RPC id (a bool, object, or array) answers `null` (JSON-RPC 2.0 §5),
+// and so does an id marked by AnswerIDAsNull.
+func (r *JsonRpcRequest) ResponseID(echoNull bool) interface{} {
+	r.RLock()
+	nullID := r.idInvalid || r.idNullReply
+	r.RUnlock()
+	if nullID {
+		return nil
+	}
+	if raw := r.IDRawBytes(); raw != nil && (echoNull || string(raw) != "null") {
+		return json.RawMessage(raw)
+	}
+	r.RLock()
+	defer r.RUnlock()
+	return r.ID
+}
+
+// AnswerIDAsNull makes error replies to this request carry `"id": null`, as a
+// node does for an id it cannot read.
+func (r *JsonRpcRequest) AnswerIDAsNull() {
+	r.Lock()
+	r.idNullReply = true
+	r.Unlock()
 }
 
 // UnmarshalJSON is the one place a raw request body becomes a JsonRpcRequest.
@@ -1391,8 +1874,26 @@ func (r *JsonRpcRequest) UnmarshalJSON(data []byte) error {
 	}
 	aux.JSONRPC = "2.0"
 
-	if err := SonicCfg.Unmarshal(data, &aux); err != nil {
-		return err
+	if err := SonicCfg.Unmarshal(data, aux); err != nil {
+		// MIP-16 answers eth_query* params that are not an array with
+		// -32602, not a parse error: decode the envelope again with the
+		// params left raw and drop them, so the query parser rejects the
+		// request with the right code.
+		raw := &struct {
+			JSONRPC   string          `json:"jsonrpc,omitempty"`
+			ID        json.RawMessage `json:"id,omitempty"`
+			Method    uniqueString    `json:"method"`
+			Params    json.RawMessage `json:"params"`
+			NetworkID interface{}     `json:"networkId,omitempty"`
+		}{Method: uniqueString{member: "method"}}
+		if SonicCfg.Unmarshal(data, raw) != nil || !strings.HasPrefix(strings.ToLower(raw.Method.value), "eth_query") {
+			return err
+		}
+		if raw.JSONRPC != "" {
+			r.JSONRPC = raw.JSONRPC
+		}
+		r.Params = nil
+		aux.ID, aux.Method, aux.NetworkID = raw.ID, raw.Method, raw.NetworkID
 	}
 
 	// Absent and present-but-empty stay distinct on the wire: an object with
@@ -1403,19 +1904,36 @@ func (r *JsonRpcRequest) UnmarshalJSON(data []byte) error {
 	}
 	r.Method = aux.Method.value
 	r.networkId, _ = aux.NetworkID.(string)
+	r.idAbsent = aux.ID == nil
+	if r.Params != nil && hasLossyNumber(data) {
+		lit := &struct {
+			Params json.RawMessage `json:"params"`
+		}{}
+		if SonicCfg.Unmarshal(data, lit) == nil {
+			r.paramsLiteral = lit.Params
+		}
+	}
 
 	if aux.ID != nil {
 		var id interface{}
 		if err := SonicCfg.Unmarshal(aux.ID, &id); err != nil {
 			return err
 		}
-		// Preserve verbatim id bytes for non-null ids so the response can
-		// echo them back without precision loss. Skip the literal `null`
-		// case so the existing random-id fallback below still applies.
-		if id != nil {
-			r.idRaw = make([]byte, len(aux.ID))
-			copy(r.idRaw, aux.ID)
+		switch id.(type) {
+		case float64, string, nil:
+		default:
+			// A bool, object, or array id is not a JSON-RPC id. The request
+			// still parses so Validate can answer it as an Invalid Request
+			// on its own, without failing the rest of a batch.
+			r.idInvalid = true
+			r.ID = util.RandomID()
+			return nil
 		}
+		// Preserve the verbatim id bytes, `null` included, so the response
+		// echoes exactly what the client sent. The typed ID below still gets a
+		// random value for a null id, because upstreams need a non-null id.
+		r.idRaw = make([]byte, len(aux.ID))
+		copy(r.idRaw, aux.ID)
 		switch v := id.(type) {
 		case float64:
 			// Sonic decodes every JSON number as float64, which cannot hold
@@ -1426,8 +1944,17 @@ func (r *JsonRpcRequest) UnmarshalJSON(data []byte) error {
 			// onto the same internal id. idRaw still preserves the original
 			// bytes for the client echo, but this typed ID feeds the upstream
 			// request body and internal identity, so it must not be corrupted.
-			idInt, err := strconv.ParseInt(util.B2Str(bytes.TrimSpace(aux.ID)), 10, 64)
+			idText := util.B2Str(bytes.TrimSpace(aux.ID))
+			idInt, err := strconv.ParseInt(idText, 10, 64)
 			if err != nil {
+				// An integer above the int64 range, up to the u64 maximum
+				// (the id range of a Solana node), is echoed from idRaw. The
+				// typed ID only names the request upstream, so it gets a
+				// random value, as a null id does.
+				if _, uerr := strconv.ParseUint(idText, 10, 64); uerr == nil {
+					r.ID = util.RandomID()
+					return nil
+				}
 				return fmt.Errorf("json-rpc request id %s cannot be represented as a 64-bit integer", aux.ID)
 			}
 			r.ID = idInt
@@ -1675,7 +2202,7 @@ func writeUint(buf *bytes.Buffer, n uint64) {
 	}
 }
 
-// findUpstreamsExhausted locates the ErrUpstreamsExhausted bundle that carries
+// FindUpstreamsExhausted locates the ErrUpstreamsExhausted bundle that carries
 // the per-upstream causes, seeing through single-cause wrappers placed on top
 // of it. The network retry loop wraps the exhausted error in an
 // ErrFailsafeRetryExceeded before it reaches translation; a direct type
@@ -1687,7 +2214,7 @@ func writeUint(buf *bytes.Buffer, n uint64) {
 // IsRetryableTowardNetwork. Descending into a multi-error fan-out would let an
 // exhausted bundle nested inside e.g. a consensus dispute hijack the
 // translation of an error that is not about upstream exhaustion at all.
-func findUpstreamsExhausted(err error) *ErrUpstreamsExhausted {
+func FindUpstreamsExhausted(err error) *ErrUpstreamsExhausted {
 	for cur := err; cur != nil; {
 		if erx, ok := cur.(*ErrUpstreamsExhausted); ok {
 			return erx
@@ -1750,7 +2277,7 @@ func hasLinearErrorCode(err error, codes ...ErrorCode) bool {
 // which collapses the bundle to one representative cause and thereby makes a
 // plurality indistinguishable from unanimity.
 func isBlockUnavailableVerdict(err error) bool {
-	erx := findUpstreamsExhausted(err)
+	erx := FindUpstreamsExhausted(err)
 	if erx == nil {
 		return hasLinearErrorCode(err, ErrCodeUpstreamBlockUnavailable)
 	}
@@ -1767,6 +2294,35 @@ func isBlockUnavailableVerdict(err error) bool {
 	return agreed > 0
 }
 
+// DominantCauseCode returns the semantic error code of one per-upstream cause
+// inside ErrUpstreamsExhausted, peeling off outer transport/retry envelopes
+// (ErrUpstreamRequest, ErrFailsafeRetryExceeded) that upstream attempts carry.
+// Without unwrapping them, every wrapped cause tallies under the envelope code
+// and the dominance scan degrades into picking the alphabetically first upstream.
+func DominantCauseCode(err error) ErrorCode {
+	var last ErrorCode
+	for cur := err; cur != nil; {
+		se, ok := cur.(StandardError)
+		if !ok {
+			return last
+		}
+		b := se.Base()
+		if b == nil {
+			return last
+		}
+		last = b.Code
+		if b.Code != ErrCodeUpstreamRequest && b.Code != ErrCodeFailsafeRetryExceeded {
+			return b.Code
+		}
+		next := se.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			return last
+		}
+		cur = next
+	}
+	return last
+}
+
 // TranslateToJsonRpcException is mainly responsible to translate internal eRPC errors (not those coming from upstreams) to
 // a proper json-rpc error with correct numeric code.
 func TranslateToJsonRpcException(err error) error {
@@ -1774,7 +2330,7 @@ func TranslateToJsonRpcException(err error) error {
 	// with a single representative cause, after which unanimity is unrecoverable.
 	blockUnavailableIsVerdict := isBlockUnavailableVerdict(err)
 
-	if erx := findUpstreamsExhausted(err); erx != nil {
+	if erx := FindUpstreamsExhausted(err); erx != nil {
 		// Scan an UpstreamsExhausted error to detect the most frequent error among upstreams
 		// This selection helps provide somewhat user-friendly error message vs just saying that "all upstreams failed"
 		//
@@ -1794,11 +2350,10 @@ func TranslateToJsonRpcException(err error) error {
 			domCode     ErrorCode
 		)
 		for _, cause := range erx.Errors() {
-			se, ok := cause.(StandardError)
-			if !ok {
+			c := DominantCauseCode(cause)
+			if c == "" {
 				continue
 			}
-			c := se.Base().Code
 			if firstAny == nil {
 				// Fallback when every cause turns out to be uninteresting.
 				firstAny = cause
@@ -1861,6 +2416,33 @@ func TranslateToJsonRpcException(err error) error {
 			nil,
 		)
 	}
+	// The client can free a slot by unsubscribing; -32603 would read as a server fault.
+	if HasErrorCode(err, ErrCodeSubscriptionLimitExceeded) {
+		reason := "subscription limit exceeded"
+		if se, ok := err.(StandardError); ok {
+			reason = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorCapacityExceeded,
+			reason,
+			err,
+			nil,
+		)
+	}
+	if HasErrorCode(err, ErrCodeProjectMethodIgnored) {
+		reason := "method not supported"
+		if se, ok := err.(StandardError); ok {
+			reason = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorUnsupportedException,
+			reason,
+			err,
+			nil,
+		)
+	}
 	if HasErrorCode(err, ErrCodeUpstreamMethodIgnored) {
 		var reason string
 		if se, ok := err.(StandardError); ok {
@@ -1872,6 +2454,41 @@ func TranslateToJsonRpcException(err error) error {
 			0,
 			JsonRpcErrorUnsupportedException,
 			"method ignored by upstream: "+reason,
+			err,
+			nil,
+		)
+	}
+	// geth answers an unknown eth_unsubscribe id with its generic -32000.
+	if HasErrorCode(err, ErrCodeSubscriptionNotFound) {
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorCallException,
+			"subscription not found",
+			err,
+			nil,
+		)
+	}
+	// geth answers an unknown/expired filter id with -32000 "filter not found".
+	if HasErrorCode(err, ErrCodeFilterNotFound) {
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorCallException,
+			"filter not found",
+			err,
+			nil,
+		)
+	}
+	// geth answers a subscription it cannot serve with -32601; -32603 would
+	// read as a server fault worth retrying.
+	if HasErrorCode(err, ErrCodeNoSubscriptionSource) {
+		reason := "no subscription source"
+		if se, ok := err.(StandardError); ok {
+			reason = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorUnsupportedException,
+			reason,
 			err,
 			nil,
 		)
@@ -1911,6 +2528,21 @@ func TranslateToJsonRpcException(err error) error {
 			nil,
 		)
 	}
+	// JSON-RPC 2.0 "Invalid Request": the envelope itself is refused before
+	// any of it runs, so the message names the limit the client crossed.
+	if HasErrorCode(err, ErrCodeClientBatchTooLarge, ErrCodeRequestBodyTooLarge, ErrCodeEndpointResponseTooLarge) {
+		msg := "request too large"
+		if se, ok := err.(StandardError); ok {
+			msg = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorClientSideException,
+			msg,
+			err,
+			nil,
+		)
+	}
 	if HasErrorCode(err, ErrCodeInvalidRequest, ErrCodeInvalidUrlPath) {
 		return NewErrJsonRpcExceptionInternal(
 			0,
@@ -1925,6 +2557,26 @@ func TranslateToJsonRpcException(err error) error {
 			0,
 			JsonRpcErrorEvmLargeRange,
 			"getLogs request exceeded max allowed range",
+			err,
+			nil,
+		)
+	}
+	// A method eRPC declines to serve (filter lifecycle methods under a
+	// multi-upstream pool, eth_accounts/eth_sign, subscriptions over HTTP) is
+	// "method not supported", not an internal fault. Without this it falls
+	// through to -32603, which clients read as a transient server error: ethers
+	// only downgrades filters to polling when the error classifies as
+	// UNSUPPORTED_OPERATION (code -32601 / a "not found|supported" message), so a
+	// -32603 leaves it re-arming the same call on every block forever.
+	if HasErrorCode(err, ErrCodeNotImplemented) {
+		reason := "method not supported"
+		if se, ok := err.(StandardError); ok {
+			reason = se.DeepestMessage()
+		}
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorUnsupportedException,
+			reason,
 			err,
 			nil,
 		)

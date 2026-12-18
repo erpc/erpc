@@ -184,6 +184,36 @@ func GetFinality(ctx context.Context, network common.Network, req *common.Normal
 	return common.DataFinalityStateUnfinalized
 }
 
+// IsSlotProvenRooted reports whether the network has positive evidence that
+// the request's target slot has already rooted (<= majority FinalizedSlot).
+//
+// Unlike GetFinality (which marks slot-pinned requests DataFinalityStateFinalized
+// based on the requested commitment parameter or static immutability such as
+// getBlockTime for cacheability), retry policy must distinguish a near-tip
+// request whose target slot has not yet rooted from an already-rooted slot.
+func IsSlotProvenRooted(ctx context.Context, network common.Network, req *common.NormalizedRequest) bool {
+	if req == nil {
+		return false
+	}
+	method, _ := req.Method()
+	if method == "" {
+		return false
+	}
+	if !slotPinnedMethods[method] && method != "getBlockTime" {
+		return false
+	}
+	slot := leadingSlotParam(ctx, req)
+	if slot == 0 {
+		return false
+	}
+	svmNet, ok := network.(common.SvmNetwork)
+	if !ok || svmNet == nil {
+		return false
+	}
+	rooted := svmNet.SvmHighestFinalizedSlot(ctx)
+	return rooted > 0 && slot <= uint64(rooted)
+}
+
 // IsFinalizedCommitment reports whether the commitment the NODE will apply to
 // this request is "finalized" — including the case where the request pins
 // nothing and Solana's documented default governs (see effectiveCommitment).
@@ -200,8 +230,8 @@ func GetFinality(ctx context.Context, network common.Network, req *common.Normal
 // against. Use this for routing/selection; use GetFinality for cacheability.
 //
 // The second difference is the unpinned case. Routing must follow the node:
-// FilterByMinContextSlot comparing an unpinned request against an upstream's
-// PROCESSED tip keeps upstreams whose finalized root is still behind
+// OrderByMinContextSlot comparing an unpinned request against an upstream's
+// PROCESSED tip puts first upstreams whose finalized root is still behind
 // minContextSlot, which is a guaranteed -32016. Caching stays stricter on
 // purpose — see the note on GetFinality's step 3 — because cache permanence is
 // a one-way door and nothing forces us through it.

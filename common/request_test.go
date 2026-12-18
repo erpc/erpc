@@ -20,7 +20,7 @@ func (m *mockUpstreamForSelection) VendorName() string      { return "mock" }
 func (m *mockUpstreamForSelection) NetworkId() string       { return "evm:1" }
 func (m *mockUpstreamForSelection) NetworkLabel() string    { return "test" }
 func (m *mockUpstreamForSelection) Config() *UpstreamConfig { return &UpstreamConfig{Id: m.id} }
-func (m *mockUpstreamForSelection) Logger() *zerolog.Logger { return nil }
+func (m *mockUpstreamForSelection) Logger() *zerolog.Logger { l := zerolog.Nop(); return &l }
 func (m *mockUpstreamForSelection) Vendor() Vendor          { return nil }
 func (m *mockUpstreamForSelection) Tracker() HealthTracker  { return nil }
 func (m *mockUpstreamForSelection) Forward(ctx context.Context, nq *NormalizedRequest, byPass, isHedgeAttempt bool) (*NormalizedResponse, error) {
@@ -677,4 +677,14 @@ func TestSetUserFromTrustedHeader(t *testing.T) {
 			t.Fatalf("auth-resolved user must be preserved, got %+v", u)
 		}
 	})
+}
+
+func TestNewProbeRequest_SetsProbeAgentName(t *testing.T) {
+	req := NewProbeRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+	if got := req.AgentName(); got != AgentNameProbe {
+		t.Fatalf("NewProbeRequest AgentName() = %q, want %q", got, AgentNameProbe)
+	}
+	if req.Directives() == nil || req.Directives().UpstreamPolicies != UpstreamPoliciesTimeoutOnly {
+		t.Fatalf("NewProbeRequest must keep UpstreamPoliciesTimeoutOnly, got %+v", req.Directives())
+	}
 }

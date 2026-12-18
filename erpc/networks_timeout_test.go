@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func init() { util.ConfigureTestLogger() }
@@ -20,7 +22,7 @@ func init() { util.ConfigureTestLogger() }
 func TestNetwork_TimeoutPolicy(t *testing.T) {
 	t.Run("FixedTimeout_BackwardCompatible", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -61,7 +63,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 
 	t.Run("FixedTimeout_RequestExceedsTimeout", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`)
@@ -104,7 +106,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 		// propagate as a plain context.DeadlineExceeded so the HTTP layer can
 		// surface it correctly. This locks in the sentinel-cause design.
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`)
@@ -146,7 +148,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 
 	t.Run("QuantileTimeout_DynamicComputation", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -218,7 +220,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 
 	t.Run("QuantileTimeout_MinDurationBoundary", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -287,7 +289,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 
 	t.Run("QuantileTimeout_ColdStartFallback", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -333,7 +335,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 
 	t.Run("QuantileTimeout_ColdStartFallbackToMaxDuration", func(t *testing.T) {
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -381,7 +383,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 		// timeout inside the per-attempt callback would silently blow this
 		// budget; this test fails unless the timeout wraps the entire executor.
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		// Each upstream attempt delays 2s. With per-attempt timeout semantics,
@@ -439,7 +441,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 		// exhaustion surfaces as a raw retrypolicy.ExceededError without the
 		// ErrUpstreamsExhausted short-circuit that kicks in at network scope.
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		// 3 attempts × always-slow mock → retry exhausts with timeout on last.
@@ -499,7 +501,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 		// increment. Otherwise every upstream timeout produces two fires
 		// (scope=upstream at upstream.go + scope=network at networks.go).
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		gock.New("http://rpc1.localhost").
@@ -546,7 +548,7 @@ func TestNetwork_TimeoutPolicy(t *testing.T) {
 		// truthful — the timeout was the NETWORK's policy firing, not the
 		// upstream's.
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		gock.New("http://rpc1.localhost").
@@ -591,7 +593,7 @@ func TestUpstream_TimeoutPolicy(t *testing.T) {
 		// Verifies the unified context.WithTimeoutCause path also fires at the
 		// upstream scope (not just network scope).
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 
 		requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`)
@@ -631,7 +633,7 @@ func TestUpstream_TimeoutPolicy(t *testing.T) {
 		// Verifies that NewTimeoutFunc emits erpc_network_timeout_duration_seconds
 		// when used at the upstream scope (not only network scope).
 		util.ResetGock()
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		util.SetupMocksForEvmStatePoller()
 		defer util.AssertNoPendingMocks(t, 0)
 
@@ -698,16 +700,16 @@ func TestUpstream_TimeoutPolicy(t *testing.T) {
 
 // testutilCounterValue returns the total number of observations across all
 // label combinations of the MetricNetworkTimeoutDurationSeconds histogram.
-// Used to verify the histogram emits regardless of label values.
+// Gathers directly from the collector via an isolated registry so the helper
+// does not depend on global DefaultRegisterer initialization order.
 func testutilCounterValue(t *testing.T) uint64 {
 	t.Helper()
-	mfs, err := prometheus.DefaultGatherer.Gather()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(telemetry.MetricNetworkTimeoutDurationSeconds))
+	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	var total uint64
 	for _, mf := range mfs {
-		if mf.GetName() != "erpc_network_timeout_duration_seconds" {
-			continue
-		}
 		for _, m := range mf.GetMetric() {
 			if h := m.GetHistogram(); h != nil {
 				total += h.GetSampleCount()
@@ -747,15 +749,16 @@ func setupTestNetworkWithUpstreamTimeoutPolicy(t *testing.T, ctx context.Context
 
 // timeoutFiredCounterValue returns the total MetricNetworkTimeoutFiredTotal
 // count for the given scope label across all other label combinations.
+// Gathers directly from the collector via an isolated registry because tests
+// do not call telemetry.Configure (counters stay unregistered on DefaultRegisterer).
 func timeoutFiredCounterValue(t *testing.T, scope string) uint64 {
 	t.Helper()
-	mfs, err := prometheus.DefaultGatherer.Gather()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(telemetry.MetricNetworkTimeoutFiredTotal))
+	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	var total uint64
 	for _, mf := range mfs {
-		if mf.GetName() != "erpc_network_timeout_fired_total" {
-			continue
-		}
 		for _, m := range mf.GetMetric() {
 			var mScope string
 			for _, lp := range m.GetLabel() {
@@ -826,6 +829,74 @@ func topLevelErrorCode(err error) string {
 		return string(se.Base().Code)
 	}
 	return ""
+}
+
+// TestNetwork_TimeoutPolicy_LegacyFlatQuantileNotPinned verifies that a legacy
+// flat quantile timeout (`duration: 5s, quantile: 0.9, minDuration: 200ms,
+// maxDuration: 5s`) adapts near the quantile/floor once warmed up rather than
+// pinning at maxDuration because scalar `duration` leaked into additive Base.
+func TestNetwork_TimeoutPolicy_LegacyFlatQuantileNotPinned(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	defer util.AssertNoPendingMocks(t, 0)
+
+	var timeoutCfg common.TimeoutPolicyConfig
+	err := yaml.Unmarshal([]byte("duration: 5s\nquantile: 0.9\nminDuration: 200ms\nmaxDuration: 5s\n"), &timeoutCfg)
+	require.NoError(t, err)
+
+	for i := 0; i < 6; i++ {
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+			}).
+			Times(1).
+			Reply(200).
+			Delay(20 * time.Millisecond).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  "0x1111",
+			})
+	}
+
+	// Slow request (1.5s): with adaptive timeout clamped at minDuration=200ms
+	// it must time out promptly (~200ms), NOT wait 5s or succeed at 1.5s.
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+		}).
+		Times(1).
+		Reply(200).
+		Delay(1500 * time.Millisecond).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  "0x2222",
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	network := setupTestNetworkWithTimeoutPolicy(t, ctx, &timeoutCfg)
+
+	for i := 0; i < 6; i++ {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		resp.Release()
+	}
+
+	start := time.Now()
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+	_, err = network.Forward(ctx, req)
+	elapsed := time.Since(start)
+
+	require.Error(t, err, "expected legacy flat quantile timeout to fire near 200ms, not let a 1.5s call succeed")
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "expected ErrFailsafeTimeoutExceeded, got: %v", err)
+	assert.Less(t, elapsed, 800*time.Millisecond, "legacy flat quantile timeout must not be pinned at maxDuration (5s); elapsed=%v", elapsed)
 }
 
 // Helper to set up network with timeout policy

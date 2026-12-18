@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
+	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -76,17 +77,69 @@ func (s *happyRPCServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlock
 }
 
 // GetTransactionByHash answers with a fixed one-byte r/s so tests can pin
-// the JSON-RPC signature encoding the client selects for its chain.
+// the JSON-RPC signature encoding the client selects for its chain. It is a
+// legacy, pre-EIP-155 transaction (v = 27) carrying the receipt figures a BDS
+// record holds, so tests can pin the node shape the client renders it in.
 func (s *happyRPCServer) GetTransactionByHash(ctx context.Context, req *evm.GetTransactionByHashRequest) (*evm.GetTransactionByHashResponse, error) {
 	s.calls.Add(1)
 	s.recordMetadata(ctx)
+	gasUsed := uint64(21000)
+	effectiveGasPrice := "1000000000"
+	chainID := s.chainID
 	return &evm.GetTransactionByHashResponse{
 		Transaction: &evm.Transaction{
-			Hash: req.TransactionHash,
-			R:    []byte{0x01},
-			S:    []byte{0x02},
+			Hash:              req.TransactionHash,
+			To:                make([]byte, 20),
+			R:                 []byte{0x01},
+			S:                 []byte{0x02},
+			V:                 []byte{27},
+			ChainId:           &chainID,
+			GasUsed:           &gasUsed,
+			EffectiveGasPrice: &effectiveGasPrice,
 		},
 	}, nil
+}
+
+// GetTransactionReceipt answers with a contract-creation receipt on a chain
+// with no L2 fee fields.
+func (s *happyRPCServer) GetTransactionReceipt(ctx context.Context, req *evm.GetTransactionReceiptRequest) (*evm.GetTransactionReceiptResponse, error) {
+	s.calls.Add(1)
+	s.recordMetadata(ctx)
+	status := uint32(1)
+	contract := make([]byte, 20)
+	contract[19] = 0xc0
+	return &evm.GetTransactionReceiptResponse{
+		Receipt: &evm.Receipt{
+			TransactionHash: req.TransactionHash,
+			ContractAddress: contract,
+			Status:          &status,
+		},
+	}, nil
+}
+
+// GetLogs answers a block range with one log per requested block, each
+// carrying 1 MiB of data, so a test sizes the reply by the range it asks for;
+// and a blockHash filter with one log in that block.
+func (s *happyRPCServer) GetLogs(ctx context.Context, req *evm.GetLogsRequest) (*evm.GetLogsResponse, error) {
+	s.calls.Add(1)
+	s.recordMetadata(ctx)
+	if req.BlockHash != nil {
+		return &evm.GetLogsResponse{Logs: []*evm.Log{{
+			Address:   make([]byte, 20),
+			BlockHash: req.BlockHash,
+		}}}, nil
+	}
+	data := make([]byte, 1<<20)
+	resp := &evm.GetLogsResponse{}
+	for n := req.GetFromBlock(); n <= req.GetToBlock(); n++ {
+		resp.Logs = append(resp.Logs, &evm.Log{
+			Address:     make([]byte, 20),
+			Data:        data,
+			BlockNumber: n,
+			BlockHash:   make([]byte, 32),
+		})
+	}
+	return resp, nil
 }
 
 func startHappyServer(t *testing.T, chainID, blockNumber uint64) (string, *happyRPCServer, func()) {
@@ -168,6 +221,11 @@ func TestSendRequest_HappyPath_ChainId(t *testing.T) {
 
 // TestSendRequest_HappyPath_GetBlockByNumber exercises eth_getBlockByNumber
 // against a successful server and asserts the block payload is propagated.
+// Then an eth_getLogs whose reply runs past 100 MiB, as a wide range on a busy
+// chain does (Ethereum: ~100 MB per 1,000 blocks): the client must take the
+// whole reply, not refuse it as RESOURCE_EXHAUSTED and push the read upstream.
+// Then an EIP-234 eth_getLogs by blockHash, which the client must send to the
+// server as a blockHash, not refuse; and a receipt shaped as a node sends it.
 func TestSendRequest_HappyPath_GetBlockByNumber(t *testing.T) {
 	addr, server, stop := startHappyServer(t, 1, 0x100)
 	defer stop()
@@ -184,11 +242,54 @@ func TestSendRequest_HappyPath_GetBlockByNumber(t *testing.T) {
 	require.NotNil(t, jrr)
 	require.NotEqual(t, "null", jrr.GetResultString(),
 		"block must be non-null when server returns one")
+
+	// 0x100..0x177: 120 blocks, 120 MiB of log data in one reply.
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x100","toBlock":"0x177"}]}`))
+	resp, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err, "a reply past 100 MiB must reach the caller")
+	jrr, err = resp.JsonRpcResponse()
+	require.NoError(t, err)
+	var logs []map[string]interface{}
+	require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &logs))
+	require.Len(t, logs, 120)
+	require.Equal(t, "0x177", logs[119]["blockNumber"])
+
+	// EIP-234: one block named by hash.
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"blockHash":"0x00000000000000000000000000000000000000000000000000000000000000ab"}]}`))
+	resp, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err, "a blockHash filter must reach the server")
+	jrr, err = resp.JsonRpcResponse()
+	require.NoError(t, err)
+	require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &logs))
+	require.Len(t, logs, 1)
+	require.Equal(t, "0x00000000000000000000000000000000000000000000000000000000000000ab", logs[0]["blockHash"])
+
+	// A receipt for a contract creation on a chain with no L2 fees: "to" stays
+	// null, as nodes send it; the L2 fee fields the converter fills in as null
+	// do not appear.
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"eth_getTransactionReceipt","params":["0x000000000000000000000000000000000000000000000000000000000000abcd"]}`))
+	resp, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+	jrr, err = resp.JsonRpcResponse()
+	require.NoError(t, err)
+	var receipt map[string]interface{}
+	require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &receipt))
+	require.Contains(t, receipt, "to")
+	require.Nil(t, receipt["to"])
+	require.Equal(t, "0x00000000000000000000000000000000000000c0", receipt["contractAddress"])
+	require.Equal(t, "0x1", receipt["status"])
+	for _, absent := range []string{"l1Fee", "l1GasUsed", "l1GasPrice"} {
+		require.NotContains(t, receipt, absent)
+	}
 }
 
 // TestSendRequest_HeadersPassedAsMetadata verifies SetHeaders entries
-// become outgoing gRPC metadata. Authentication / routing logic depends
-// on this — silently dropping headers would be a P0 production bug.
+// become outgoing gRPC metadata, on requests and on the pool's own ChainId
+// verification probes, and that x-erpc-user-id is only forwarded when opted in
+// via SetForwardUserId(true) (with a pinned grpc.headers entry still winning).
+// Authentication / routing logic depends on this — silently dropping headers
+// would be a P0 production bug (an auth gateway rejects every unauthenticated
+// maintainer probe).
 func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
 	addr, server, stop := startHappyServer(t, 1, 0)
 	defer stop()
@@ -204,6 +305,64 @@ func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
 	vals := md.Get("x-test-header")
 	require.Equal(t, []string{"deadbeef"}, vals,
 		"client-set header must reach the server as gRPC metadata")
+	require.Empty(t, md.Get("x-erpc-user-id"), "a request with no user must not send a user id")
+
+	// Default (forwardUserId=false): caller identity must NOT leak on the wire.
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}`))
+	req.SetUserFromTrustedHeader("cust-1")
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Empty(t, md.Get("x-erpc-user-id"),
+		"with forwardUserId disabled (default), req.User().Id must not be sent")
+	require.Equal(t, []string{"deadbeef"}, md.Get("x-test-header"),
+		"configured headers must still arrive when forwardUserId is disabled")
+
+	// Opt-in (forwardUserId=true): caller identity rides along next to grpc.headers.
+	client.SetForwardUserId(true)
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Equal(t, []string{"cust-1"}, md.Get("x-erpc-user-id"),
+		"with forwardUserId enabled, the request's user id must reach the server as gRPC metadata")
+	require.Equal(t, []string{"deadbeef"}, md.Get("x-test-header"),
+		"configured headers must still arrive next to the user id")
+
+	// Absent user with forwardUserId=true still sends no x-erpc-user-id.
+	anonReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`))
+	_, err = client.SendRequest(context.Background(), anonReq)
+	require.NoError(t, err)
+	require.Empty(t, server.snapshotMetadata().Get("x-erpc-user-id"),
+		"an anonymous request must not send x-erpc-user-id even when forwardUserId is enabled")
+
+	// An operator-pinned x-erpc-user-id in grpc.headers wins over req.User().Id.
+	client.SetHeaders(map[string]string{"x-erpc-user-id": "pinned-caller"})
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pinned-caller"}, server.snapshotMetadata().Get("x-erpc-user-id"),
+		"a pinned x-erpc-user-id in grpc.headers must win over req.User().Id")
+
+	// The pool's chain-identity probe (maintainer tick, recycle, construction)
+	// must carry the same headers. SetHeaders ran after construction, so this
+	// also proves the pool's metadata is refreshed. Clear the recorded
+	// metadata first so the assertion sees only the probe's own call.
+	client.SetExpectedChainId(1)
+	server.mu.Lock()
+	server.lastMetadata = nil
+	server.mu.Unlock()
+	callsBefore := server.calls.Load()
+	client.pool.poolMu.RLock()
+	conn := client.pool.conns[0]
+	client.pool.poolMu.RUnlock()
+	ok, detected, err := client.pool.verifyConn(context.Background(), conn)
+	require.NoError(t, err)
+	require.True(t, ok, "happy server answers chainId 1")
+	require.Equal(t, uint64(1), detected)
+	require.Equal(t, callsBefore+1, server.calls.Load(), "verification must call the server")
+	require.Equal(t, []string{"deadbeef"}, server.snapshotMetadata().Get("x-test-header"),
+		"the pool's ChainId verification must carry the client's headers")
 }
 
 // TestSendRequest_ConfigHeadersReachWireAsMetadata closes the config→wire
@@ -228,12 +387,30 @@ func TestSendRequest_ConfigHeadersReachWireAsMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+	req.SetUserFromTrustedHeader("cust-config")
 	_, err = client.SendRequest(ctx, req)
 	require.NoError(t, err)
 
 	md := server.snapshotMetadata()
 	require.Equal(t, []string{"Bearer secret-token"}, md.Get("authorization"),
 		"grpc.headers configured on the upstream must reach the server as gRPC metadata")
+	require.Empty(t, md.Get("x-erpc-user-id"),
+		"grpc.forwardUserId defaults to false and must not leak req.User().Id")
+
+	upsOptIn := common.NewFakeUpstream("test-ups-optin", common.WithGrpcConfig(&common.GrpcUpstreamConfig{
+		Headers:       map[string]string{"authorization": "Bearer secret-token"},
+		ForwardUserId: true,
+	}))
+	optInClient, err := NewGrpcBdsClient(ctx, &logger, "test-project", upsOptIn, parsedURL, 0, "")
+	require.NoError(t, err)
+
+	_, err = optInClient.SendRequest(ctx, req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Equal(t, []string{"Bearer secret-token"}, md.Get("authorization"))
+	require.Equal(t, []string{"cust-config"}, md.Get("x-erpc-user-id"),
+		"grpc.forwardUserId=true on the upstream config must wire x-erpc-user-id onto the wire")
 }
 
 // TestSendRequest_ConcurrentRequests_AllSucceed fires many simultaneous

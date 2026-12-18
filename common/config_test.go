@@ -659,6 +659,22 @@ failsafe:
 		assert.Equal(t, 2*time.Second, config.Failsafe[0].Timeout.Duration.Resolve(nil))
 		assert.Equal(t, 3, config.Failsafe[0].Retry.MaxAttempts)
 	})
+
+	t.Run("old single object format keeps failover", func(t *testing.T) {
+		yamlData := `
+architecture: evm
+failsafe:
+  timeout:
+    duration: 2s
+failover:
+  onDefaultsExhausted: true
+`
+		var config NetworkConfig
+		err := yaml.Unmarshal([]byte(yamlData), &config)
+		assert.NoError(t, err)
+		assert.Len(t, config.Failsafe, 1)
+		assert.True(t, config.Failover.Enabled())
+	})
 }
 
 func TestNetworkDefaultsFailsafeBackwardCompatibility(t *testing.T) {
@@ -696,6 +712,22 @@ failsafe:
 		assert.Len(t, defaults.Failsafe, 1)
 		assert.Equal(t, "*", defaults.Failsafe[0].MatchMethod) // Should default to "*"
 		assert.Equal(t, 2*time.Second, defaults.Failsafe[0].Timeout.Duration.Resolve(nil))
+	})
+
+	t.Run("old single object format keeps failover", func(t *testing.T) {
+		yamlData := `
+rateLimitBudget: "test"
+failsafe:
+  timeout:
+    duration: 2s
+failover:
+  onDefaultsExhausted: true
+`
+		var defaults NetworkDefaults
+		err := yaml.Unmarshal([]byte(yamlData), &defaults)
+		assert.NoError(t, err)
+		assert.Len(t, defaults.Failsafe, 1)
+		assert.True(t, defaults.Failover.Enabled())
 	})
 }
 
@@ -1212,6 +1244,52 @@ projects:
 	})
 }
 
+func TestNetworkConfig_SetDefaults_FailoverInheritsFromDefaults(t *testing.T) {
+	enabled := true
+	defaults := &NetworkDefaults{
+		Failover: &FailoverConfig{OnDefaultsExhausted: &enabled},
+	}
+	n := &NetworkConfig{Architecture: ArchitectureEvm, Evm: &EvmNetworkConfig{ChainId: 1}}
+	err := n.SetDefaults(nil, defaults)
+	assert.NoError(t, err)
+	assert.NotNil(t, n.Failover)
+	assert.True(t, n.Failover.Enabled())
+}
+
+func TestFailoverConfig_Enabled(t *testing.T) {
+	var nilCfg *FailoverConfig
+	assert.True(t, nilCfg.Enabled())
+	assert.True(t, (&FailoverConfig{}).Enabled())
+	disabled, enabled := false, true
+	assert.False(t, (&FailoverConfig{OnDefaultsExhausted: &disabled}).Enabled())
+	assert.True(t, (&FailoverConfig{OnDefaultsExhausted: &enabled}).Enabled())
+}
+
+func TestNetworkConfig_SetDefaults_ShortCircuitFutureBlocksInheritsFromDefaults(t *testing.T) {
+	enabled, disabled := true, false
+	defaults := &NetworkDefaults{Evm: &EvmNetworkConfig{ShortCircuitFutureBlocks: &enabled}}
+
+	inherited := &NetworkConfig{Architecture: ArchitectureEvm, Evm: &EvmNetworkConfig{ChainId: 1}}
+	assert.NoError(t, inherited.SetDefaults(nil, defaults))
+	assert.True(t, inherited.Evm.ShortCircuitFutureBlocksEnabled())
+
+	// An explicit network-level false wins over a true default.
+	overridden := &NetworkConfig{Architecture: ArchitectureEvm, Evm: &EvmNetworkConfig{ChainId: 1, ShortCircuitFutureBlocks: &disabled}}
+	assert.NoError(t, overridden.SetDefaults(nil, defaults))
+	assert.False(t, overridden.Evm.ShortCircuitFutureBlocksEnabled())
+}
+
+func TestEvmNetworkConfig_ShortCircuitFutureBlocksEnabled(t *testing.T) {
+	var nilCfg *EvmNetworkConfig
+	assert.False(t, nilCfg.ShortCircuitFutureBlocksEnabled())
+	assert.False(t, (&EvmNetworkConfig{}).ShortCircuitFutureBlocksEnabled())
+	enabled, disabled := true, false
+	assert.False(t, (&EvmNetworkConfig{ShortCircuitFutureBlocks: &disabled}).ShortCircuitFutureBlocksEnabled())
+	assert.True(t, (&EvmNetworkConfig{ShortCircuitFutureBlocks: &enabled}).ShortCircuitFutureBlocksEnabled())
+	// Only the explicit key turns it on; a servedTip block does not.
+	assert.False(t, (&EvmNetworkConfig{ServedTip: &EvmServedTipConfig{Quorum: ServedTipQuorumMajority}}).ShortCircuitFutureBlocksEnabled())
+}
+
 func TestUpstreamConfig_ValidateRateLimitCountMode(t *testing.T) {
 	cfg := &Config{}
 	base := func(mode RateLimitCountMode) *UpstreamConfig {
@@ -1390,4 +1468,134 @@ func TestUpstreamConfig_ValidateCreditSourceConflict(t *testing.T) {
 		CreditUnits: map[string]int64{"*": 20},
 		Rules:       []*RateLimitRuleConfig{{Method: "*", MaxCount: 10, Period: RateLimitPeriodSecond, CountMode: RateLimitCountModeCredit}},
 	}), false))
+}
+
+func TestRateLimitBudgetConfig_ValidateGetLogsMaxAllowedRange(t *testing.T) {
+	t.Run("range-only budget without rules is valid", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                              "public-tier",
+			GetLogsMaxAllowedRangeByNetwork: map[string]int64{"evm:123": 2000},
+		}
+		assert.NoError(t, b.Validate())
+	})
+
+	t.Run("budget-wide default range without rules is valid", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                     "public-tier",
+			GetLogsMaxAllowedRange: 5000,
+		}
+		assert.NoError(t, b.Validate())
+	})
+
+	t.Run("empty rules and no range limits still fails", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{Id: "empty"}
+		err := b.Validate()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "budget.rules is required")
+	})
+
+	t.Run("negative budget-wide range is rejected", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                     "bad",
+			Rules:                  []*RateLimitRuleConfig{{Method: "*", MaxCount: 10, Period: RateLimitPeriodMinute}},
+			GetLogsMaxAllowedRange: -1,
+		}
+		err := b.Validate()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "getLogsMaxAllowedRange")
+	})
+
+	t.Run("empty pattern or non-positive per-network range is rejected", func(t *testing.T) {
+		for _, m := range []map[string]int64{
+			{"": 1000},
+			{"   ": 1000},
+			{"evm:1": 0},
+			{"evm:1": -10},
+		} {
+			b := &RateLimitBudgetConfig{
+				Id:                              "bad",
+				GetLogsMaxAllowedRangeByNetwork: m,
+			}
+			err := b.Validate()
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "getLogsMaxAllowedRangeByNetwork")
+		}
+	})
+}
+
+func TestRateLimitBudgetConfig_ResolveGetLogsMaxAllowedRange(t *testing.T) {
+	b := &RateLimitBudgetConfig{
+		Id:                     "tier-a",
+		GetLogsMaxAllowedRange: 5000,
+		GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+			"evm:100":      1000,
+			"chain-alias":  1500,
+			"evm:2*":       3000,
+			"evm:*":        4000,
+			"exact-unused": 500,
+		},
+	}
+
+	// Exact network ID wins over alias, wildcards, and budget default.
+	assert.Equal(t, int64(1000), b.ResolveGetLogsMaxAllowedRange("evm:100", "chain-alias"))
+	// Exact label/alias wins over wildcards and budget default.
+	assert.Equal(t, int64(1500), b.ResolveGetLogsMaxAllowedRange("evm:200", "chain-alias"))
+	// Multiple matching wildcards resolve deterministically to the smallest positive limit.
+	assert.Equal(t, int64(3000), b.ResolveGetLogsMaxAllowedRange("evm:201", "evm:201"))
+	// Single wildcard match wins over budget-wide default.
+	assert.Equal(t, int64(4000), b.ResolveGetLogsMaxAllowedRange("evm:999", "evm:999"))
+	// Non-matching network falls back to budget-wide default.
+	assert.Equal(t, int64(5000), b.ResolveGetLogsMaxAllowedRange("svm:1", "svm:1"))
+
+	// Budget with only per-network overrides returns 0 on non-matching networks so
+	// callers fall back to the network's own evm.getLogsMaxAllowedRange.
+	perChainOnly := &RateLimitBudgetConfig{
+		Id:                              "single-chain",
+		GetLogsMaxAllowedRangeByNetwork: map[string]int64{"evm:100": 2000},
+	}
+	assert.Equal(t, int64(2000), perChainOnly.ResolveGetLogsMaxAllowedRange("evm:100", "evm:100"))
+	assert.Equal(t, int64(0), perChainOnly.ResolveGetLogsMaxAllowedRange("evm:1", "evm:1"))
+	assert.Equal(t, int64(0), (*RateLimitBudgetConfig)(nil).ResolveGetLogsMaxAllowedRange("evm:100", "evm:100"))
+}
+
+func TestNormalizedRequest_SetUserFromTrustedHeaders(t *testing.T) {
+	t.Run("sets user id and budget", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("  alice  ", "  public-tier  ")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "alice", u.Id)
+			assert.Equal(t, "public-tier", u.RateLimitBudget)
+			assert.Nil(t, u.AllowClientDirectives)
+		}
+		assert.Equal(t, "alice", nq.UserId())
+	})
+
+	t.Run("budget alone keeps UserId fallback n/a", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("", "public-tier")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "", u.Id)
+			assert.Equal(t, "public-tier", u.RateLimitBudget)
+		}
+		assert.Equal(t, "n/a", nq.UserId())
+	})
+
+	t.Run("auth user always wins over trusted headers", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUser(&User{Id: "auth-user", RateLimitBudget: "auth-budget"})
+		nq.SetUserFromTrustedHeaders("spoofed-user", "spoofed-budget")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "auth-user", u.Id)
+			assert.Equal(t, "auth-budget", u.RateLimitBudget)
+		}
+	})
+
+	t.Run("empty headers leave user nil", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("  ", "  ")
+		assert.Nil(t, nq.User())
+	})
 }

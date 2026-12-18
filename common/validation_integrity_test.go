@@ -31,7 +31,6 @@ func TestIntegrityConfigValidate(t *testing.T) {
 				},
 				InvalidBehavior: &IntegrityInvalidBehaviorConfig{Finalized: "hardReject", Unfinalized: "recordOnly"},
 				Budget:          &IntegrityBudgetConfig{MaxPerSecond: 50, MaxConcurrent: 8},
-				ReorgWindow:     256,
 			},
 			HeaderMode: "profiles",
 			Profiles:   map[string]*IntegritySettings{"strict": {Level: "authoritative"}},
@@ -92,5 +91,45 @@ func TestIntegrityConfigValidate(t *testing.T) {
 			Budget: &IntegrityBudgetConfig{MaxPerSecond: -1},
 		}}
 		require.Error(t, c.Validate())
+	})
+
+	t.Run("getLogsEmptyGate deprioritizeTags params validated", func(t *testing.T) {
+		RegisterIntegrityCheckID("getLogsEmptyGate")
+
+		for _, valid := range []map[string]string{
+			{"deprioritizeTags": "tier:expensive"},
+			{"deprioritizeTags": "tier:expensive, tier:fallback"},
+			{"deprioritizeTags": "tier:*"},
+			{"deprioritizeTags": ""},
+			{"deprioritizeTags": "   "},
+		} {
+			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Enabled: boolPtr(true), Params: valid},
+				},
+			}}
+			assert.NoError(t, c.Validate(), "params=%v", valid)
+		}
+
+		for _, invalid := range []struct {
+			params  map[string]string
+			wantSub string
+		}{
+			{map[string]string{"unknownParam": "tier:expensive"}, "supported params: deprioritizeTags"},
+			{map[string]string{"deprioritizeTags": ","}, "deprioritizeTags"},
+			{map[string]string{"deprioritizeTags": "tier:expensive,"}, "deprioritizeTags"},
+			{map[string]string{"deprioritizeTags": ",tier:expensive"}, "deprioritizeTags"},
+			{map[string]string{"deprioritizeTags": "tier:expensive, ,tier:fallback"}, "deprioritizeTags"},
+			{map[string]string{"deprioritizeTags": "tier:expensive tier:fallback"}, "deprioritizeTags"},
+		} {
+			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
+				Checks: map[string]*IntegrityCheckConfig{
+					"getLogsEmptyGate": {Enabled: boolPtr(true), Params: invalid.params},
+				},
+			}}
+			err := c.Validate()
+			require.Error(t, err, "params=%v", invalid.params)
+			assert.Contains(t, err.Error(), invalid.wantSub)
+		}
 	})
 }

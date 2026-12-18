@@ -25,8 +25,13 @@ import "github.com/erpc/erpc/common"
 // Returns the input slice unchanged when there are no upstreams or no
 // requirements (the feature is opt-in and off by default).
 func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) []common.Upstream {
+	out, _ := reorderForParticipantQuotaWithCount(ups, reqs)
+	return out
+}
+
+func reorderForParticipantQuotaWithCount(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) ([]common.Upstream, int) {
 	if len(ups) == 0 || len(reqs) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	promoted := make([]common.Upstream, 0, len(ups))
@@ -62,7 +67,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 	}
 
 	if len(promoted) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	// promoted (quota-required, in priority/quality order) first, then the
@@ -75,7 +80,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 		}
 		out = append(out, u)
 	}
-	return out
+	return out, len(promoted)
 }
 
 // upstreamMatchesTag reports whether any of the upstream's tags matches the
@@ -112,6 +117,55 @@ func anyAgreementQuota(reqs []*common.ConsensusRequiredParticipant) bool {
 	return false
 }
 
+// anyEmptyOutsideRetentionOptIn reports whether any requiredParticipants entry
+// opts into the empty-outside-retention waiver with a real quota. Gates the
+// abstention-winner rescue so configs that never enabled the waiver keep the
+// exact synthesized-dispute behavior they had before.
+func anyEmptyOutsideRetentionOptIn(reqs []*common.ConsensusRequiredParticipant) bool {
+	for _, r := range reqs {
+		if r != nil && r.WaiveAgreementOnEmptyOutsideRetention && r.MinAgreement > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// anyMissingDataWaiverOptIn reports whether any requiredParticipants entry
+// opts into the MissingData waiver with a real quota. promoteAbstentionWinner
+// must honour this the same way it honours the empty-outside-retention opt-in:
+// a PreferNonEmpty+ReturnError dispute over a ConsensusError (MissingData)
+// abstention is only worth promoting when a MissingData waiver can release
+// the blocked quota.
+func anyMissingDataWaiverOptIn(reqs []*common.ConsensusRequiredParticipant) bool {
+	for _, r := range reqs {
+		if r != nil && r.WaiveAgreementOnMissingData && r.MinAgreement > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// missingDataAbstainers is the set of ids of ups that sit in a quota opting
+// into the MissingData waiver: a MissingData vote from one of them can be
+// released, so it may abstain instead of voting incomplete data. Nil when
+// none do.
+func missingDataAbstainers(reqs []*common.ConsensusRequiredParticipant, ups []common.Upstream) map[string]struct{} {
+	var out map[string]struct{}
+	for _, u := range ups {
+		for _, r := range reqs {
+			if r == nil || !r.WaiveAgreementOnMissingData || r.MinAgreement <= 0 || !upstreamMatchesTag(u, r.Tag) {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[u.Id()] = struct{}{}
+			break
+		}
+	}
+	return out
+}
+
 // resultsSatisfyAgreementQuotas reports whether the result set satisfies
 // every minAgreement entry: for each entry, at least minAgreement DISTINCT
 // upstreams must match the entry's tag. Distinctness is enforced here (not
@@ -122,8 +176,20 @@ func anyAgreementQuota(reqs []*common.ConsensusRequiredParticipant) bool {
 // hash groups — preferHighestValueFor counts agreement by numeric value,
 // and the same value with different encodings lands in different groups.
 func resultsSatisfyAgreementQuotas(results []*execResult, reqs []*common.ConsensusRequiredParticipant) bool {
+	return resultsSatisfyAgreementQuotasExcept(results, reqs, nil)
+}
+
+// resultsSatisfyAgreementQuotasExcept is resultsSatisfyAgreementQuotas with a
+// set of entries whose quota is treated as already met (the MissingData
+// waiver). A waived entry is skipped exactly as a minAgreement<=0 entry is —
+// it enforces nothing for this round. `waived` is keyed by the entry pointer,
+// so identity (not value) decides which entry is released.
+func resultsSatisfyAgreementQuotasExcept(results []*execResult, reqs []*common.ConsensusRequiredParticipant, waived map[*common.ConsensusRequiredParticipant]struct{}) bool {
 	for _, req := range reqs {
 		if req == nil || req.MinAgreement <= 0 {
+			continue
+		}
+		if _, ok := waived[req]; ok {
 			continue
 		}
 		matched := 0

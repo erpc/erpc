@@ -6,194 +6,85 @@ import (
 
 	"github.com/erpc/erpc/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// newTestNetworkWithMarkEmptyMethods creates a testNetwork (defined in eth_getBlockByNumber_test.go)
-// with the specified MarkEmptyAsErrorMethods configuration
-func newTestNetworkWithMarkEmptyMethods(methods []string) *testNetwork {
-	return &testNetwork{
+func TestUpstreamPostForward_NoSyntheticMissingDataOnEmptyOrZero(t *testing.T) {
+	network := &testNetwork{
 		cfg: &common.NetworkConfig{
 			Architecture: common.ArchitectureEvm,
-			Evm: &common.EvmNetworkConfig{
-				MarkEmptyAsErrorMethods: methods,
-			},
+			Evm:          &common.EvmNetworkConfig{ChainId: 1},
 		},
 	}
-}
 
-func TestUpstreamPostForward_UnexpectedEmpty_ListedMethods(t *testing.T) {
-	methods := []string{
-		// Blocks (eth_getBlockByHash excluded - subgraphs return empty for it)
-		"eth_getBlockByNumber",
-		// Transactions (eth_getTransactionReceipt and eth_getBlockReceipts excluded -
-		// pending txs return null and 0-tx blocks legitimately return empty arrays)
-		"eth_getTransactionByHash",
-		"eth_getTransactionByBlockHashAndIndex",
-		"eth_getTransactionByBlockNumberAndIndex",
-		// Uncles/ommers
-		"eth_getUncleByBlockHashAndIndex",
-		"eth_getUncleByBlockNumberAndIndex",
-		// Traces
-		"debug_traceTransaction",
-		"trace_transaction",
-		"trace_block",
-		"trace_get",
+	cases := []struct {
+		method string
+		result string
+		want   common.ResultPresence
+	}{
+		{"eth_getBlockByNumber", "null", common.ResultAbsent},
+		{"eth_getTransactionByHash", "null", common.ResultAbsent},
+		{"eth_getTransactionReceipt", "null", common.ResultAbsent},
+		{"debug_traceTransaction", "null", common.ResultAbsent},
+		{"trace_transaction", "null", common.ResultAbsent},
+		{"eth_getBlockReceipts", "[]", common.ResultEmptySet},
+		{"eth_getLogs", "[]", common.ResultEmptySet},
+		{"eth_getLogs", "null", common.ResultAbsent},
+		{"trace_filter", "null", common.ResultAbsent},
+		{"eth_maxPriorityFeePerGas", `"0x0"`, common.ResultPresent},
+		{"eth_getBalance", `"0x0"`, common.ResultPresent},
+		{"eth_call", `"0x"`, common.ResultPresent},
 	}
 
-	// Create a test network with the default methods configured
-	network := newTestNetworkWithMarkEmptyMethods(common.DefaultMarkEmptyAsErrorMethods())
+	for _, tc := range cases {
+		t.Run(tc.method+"_"+tc.result, func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":["0x1"]}`))
+			req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
+			jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte(tc.result), nil)
+			require.NoError(t, err)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 
-	for _, m := range methods {
-		// Build a minimal request with method m
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + m + `","params":["0x1"]}`))
-		// Enable retryEmpty so the hook converts empty results to errors
-		req.SetDirectives(&common.RequestDirectives{
-			RetryEmpty: true,
+			outResp, err := HandleUpstreamPostForward(context.Background(), network, nil, req, resp, nil, false)
+			assert.NoError(t, err, "upstream post-forward must not synthesize ErrEndpointMissingData")
+			assert.Equal(t, resp, outResp, "response pointer must remain unchanged (no premature null->[] rewrite)")
+			assert.Equal(t, tc.want, outResp.ResultPresence())
 		})
-		jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-		assert.NoError(t, err)
-		resp := common.NewNormalizedResponse().
-			WithRequest(req).
-			WithJsonRpcResponse(jrr)
-
-		outResp, err := HandleUpstreamPostForward(
-			context.Background(),
-			network,
-			nil,
-			req,
-			resp,
-			nil,
-			false,
-		)
-
-		assert.Equal(t, resp, outResp, m+": response pointer should be unchanged")
-		assert.Error(t, err, m+": expected error for empty result")
-		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), m+": expected ErrEndpointMissingData")
 	}
 }
 
-func TestUpstreamPostForward_UnexpectedEmpty_RetryEmptyFalse(t *testing.T) {
-	methods := []string{
-		"eth_getBlockByNumber",
-		"eth_getTransactionByHash",
-		"debug_traceTransaction",
-		"trace_transaction",
+func TestNetworkPostForward_RangeQueriesNormalizeFinalNullToEmptyArray(t *testing.T) {
+	network := &testNetwork{
+		cfg: &common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm:          &common.EvmNetworkConfig{ChainId: 1},
+		},
 	}
 
-	// Create a test network with the default methods configured
-	network := newTestNetworkWithMarkEmptyMethods(common.DefaultMarkEmptyAsErrorMethods())
+	for _, method := range []string{"eth_getLogs", "trace_filter", "arbtrace_filter"} {
+		t.Run(method+"_null_normalized_at_network_boundary", func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`))
+			jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`1`), []byte("null"), nil)
+			require.NoError(t, err)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 
-	for _, m := range methods {
-		// Build a minimal request with method m
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + m + `","params":["0x1"]}`))
-		// Explicitly set retryEmpty to false - should NOT convert empty to error
-		req.SetDirectives(&common.RequestDirectives{
-			RetryEmpty: false,
+			out, err := HandleNetworkPostForward(context.Background(), network, req, resp, nil)
+			require.NoError(t, err)
+			require.NotNil(t, out)
+			outJrr, err := out.JsonRpcResponse()
+			require.NoError(t, err)
+			assert.Equal(t, "[]", outJrr.GetResultString())
+			assert.Equal(t, common.ResultEmptySet, out.ResultPresence())
 		})
-		jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-		assert.NoError(t, err)
-		resp := common.NewNormalizedResponse().
-			WithRequest(req).
-			WithJsonRpcResponse(jrr)
 
-		outResp, err := HandleUpstreamPostForward(
-			context.Background(),
-			network,
-			nil,
-			req,
-			resp,
-			nil,
-			false,
-		)
+		t.Run(method+"_empty_array_zero_copy", func(t *testing.T) {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[{"fromBlock":"0x1","toBlock":"0x2"}]}`))
+			jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`1`), []byte("[]"), nil)
+			require.NoError(t, err)
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 
-		assert.Equal(t, resp, outResp, m+": response pointer should be unchanged")
-		assert.NoError(t, err, m+": expected no error when retryEmpty=false")
-	}
-}
-
-func TestUpstreamPostForward_UnexpectedEmpty_NonListedMethods(t *testing.T) {
-	// Methods that should NOT trigger error conversion even with empty results
-	methods := []string{
-		"eth_call",
-		"eth_getBalance",
-		"eth_getCode",
-		"eth_getStorageAt",
-		"eth_estimateGas",
-		// Receipts intentionally excluded - empty result is legitimate:
-		// pending txs return null (eth_getTransactionReceipt), 0-tx blocks
-		// return empty arrays (eth_getBlockReceipts).
-		"eth_getTransactionReceipt",
-		"eth_getBlockReceipts",
-	}
-
-	// Create a test network with the default methods configured
-	network := newTestNetworkWithMarkEmptyMethods(common.DefaultMarkEmptyAsErrorMethods())
-
-	for _, m := range methods {
-		// Build a minimal request with method m
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + m + `","params":["0x1"]}`))
-		// Enable retryEmpty - but these methods should still not convert to errors
-		req.SetDirectives(&common.RequestDirectives{
-			RetryEmpty: true,
+			out, err := HandleNetworkPostForward(context.Background(), network, req, resp, nil)
+			require.NoError(t, err)
+			assert.Same(t, resp, out, "already-empty array should pass through without cloning")
 		})
-		jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-		assert.NoError(t, err)
-		resp := common.NewNormalizedResponse().
-			WithRequest(req).
-			WithJsonRpcResponse(jrr)
-
-		outResp, err := HandleUpstreamPostForward(
-			context.Background(),
-			network,
-			nil,
-			req,
-			resp,
-			nil,
-			false,
-		)
-
-		assert.Equal(t, resp, outResp, m+": response pointer should be unchanged")
-		assert.NoError(t, err, m+": expected no error for non-listed method even with retryEmpty=true")
 	}
-}
-
-func TestUpstreamPostForward_UnexpectedEmpty_CustomConfiguredMethods(t *testing.T) {
-	// Test that users can configure custom methods to trigger the mark-empty behavior
-	customMethods := []string{"custom_method", "another_custom"}
-	network := newTestNetworkWithMarkEmptyMethods(customMethods)
-
-	// Test that a configured custom method does trigger the error
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"custom_method","params":["0x1"]}`))
-	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
-	jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-	assert.NoError(t, err)
-	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
-
-	_, err = HandleUpstreamPostForward(context.Background(), network, nil, req, resp, nil, false)
-	assert.Error(t, err, "custom_method: expected error for empty result")
-	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "custom_method: expected ErrEndpointMissingData")
-
-	// Test that a non-configured method does NOT trigger the error (even if it's in the defaults)
-	req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["0x1"]}`))
-	req2.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
-	jrr2, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-	assert.NoError(t, err)
-	resp2 := common.NewNormalizedResponse().WithRequest(req2).WithJsonRpcResponse(jrr2)
-
-	_, err = HandleUpstreamPostForward(context.Background(), network, nil, req2, resp2, nil, false)
-	assert.NoError(t, err, "eth_getTransactionByHash: expected NO error when not in custom config")
-}
-
-func TestUpstreamPostForward_UnexpectedEmpty_EmptyConfig(t *testing.T) {
-	// Test that an empty config disables the feature entirely
-	network := newTestNetworkWithMarkEmptyMethods([]string{})
-
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x1"]}`))
-	req.SetDirectives(&common.RequestDirectives{RetryEmpty: true})
-	jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`"1"`), []byte("null"), nil)
-	assert.NoError(t, err)
-	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
-
-	_, err = HandleUpstreamPostForward(context.Background(), network, nil, req, resp, nil, false)
-	assert.NoError(t, err, "eth_getBlockByNumber: expected NO error when markEmptyAsErrorMethods is empty")
 }
