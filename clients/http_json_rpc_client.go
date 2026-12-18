@@ -655,7 +655,11 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 	}
 	if err != nil {
 		jrResp := &common.JsonRpcResponse{}
-		err = jrResp.ParseError(bodyStr)
+		defer jrResp.Free()
+		// Copy bodyBytes on this cold error path: defer cleanup() returns the
+		// underlying buffer to util.bufPool on return, and ParseError retains
+		// slices of its input string inside jrResp.Error.
+		err = jrResp.ParseError(string(bodyBytes))
 		if err != nil {
 			for _, req := range requests {
 				req.err <- err
@@ -792,6 +796,10 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		for _, req := range requests {
 			if cause := context.Cause(req.ctx); cause != nil {
 				req.err <- cause
+				continue
+			}
+			if reqMax := c.maxResponseBytesFor(req.request); reqMax > 0 && int64(len(bodyBytes)) > reqMax {
+				req.err <- common.NewErrEndpointResponseTooLarge(reqMax)
 				continue
 			}
 			cloned, cerr := jrResp.Clone()
@@ -1126,7 +1134,7 @@ func normalizeBatchRequestID(id interface{}) interface{} {
 		if uint64(v) <= math.MaxInt64 {
 			return int64(v)
 		}
-		return v
+		return uint64(v)
 	case uint32:
 		return int64(v)
 	case uint64:

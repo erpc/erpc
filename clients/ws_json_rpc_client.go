@@ -155,6 +155,7 @@ type wsPending struct {
 	sub       *WsSubscription
 	abandoned bool
 	maxBytes  int64
+	epoch     uint64
 }
 
 type wsPendingResult struct {
@@ -331,8 +332,10 @@ func (c *WsJsonRpcClient) SendRequest(ctx context.Context, req *common.Normalize
 	// teardown swaps conn and drains pending under the same lock.
 	c.connMu.Lock()
 	conn := c.conn
-	stale := unsubscribe != nil && unsubscribe.Epoch != c.epoch.Load()
+	connEpoch := c.epoch.Load()
+	stale := unsubscribe != nil && unsubscribe.Epoch != connEpoch
 	if conn != nil && !stale {
+		pending.epoch = connEpoch
 		c.pendingMu.Lock()
 		c.pending[idKey] = pending
 		c.pendingMu.Unlock()
@@ -427,7 +430,9 @@ func (c *WsJsonRpcClient) abandonPending(idKey string) bool {
 	defer c.pendingMu.Unlock()
 	p, ok := c.pending[idKey]
 	if ok {
-		if ep := c.epoch.Load(); ep != 0 {
+		if p.epoch != 0 {
+			c.abandonedEpoch.Store(p.epoch)
+		} else if ep := c.epoch.Load(); ep != 0 {
 			c.abandonedEpoch.Store(ep)
 		}
 		if p.sub != nil {
@@ -514,10 +519,10 @@ func (c *WsJsonRpcClient) connect() error {
 func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error, limitPrefix []byte, epoch uint64) {
 	c.connMu.Lock()
 	c.conn = nil
-	c.epoch.Store(0)
 	c.pendingMu.Lock()
 	pending := c.pending
 	c.pending = make(map[string]*wsPending)
+	c.epoch.Store(0)
 	c.pendingMu.Unlock()
 	c.connMu.Unlock()
 
@@ -813,9 +818,10 @@ func (c *WsJsonRpcClient) readMessageBounded(conn *websocket.Conn) ([]byte, int6
 	return msg, 0, nil, err
 }
 
-// readBoundedMessage reads a WebSocket message from r, stopping as soon as
-// more than limit bytes are read. When limit is exceeded, exceeded is true and
-// prefix holds up to the first 4 KiB of the message for envelope attribution.
+// readBoundedMessage reads a WebSocket message from r directly into a bounded
+// buffer, stopping as soon as more than limit bytes are read. When limit is
+// exceeded, exceeded is true and prefix holds up to the first 4 KiB of the
+// message for envelope attribution.
 func readBoundedMessage(r io.Reader, limit int64) (msg []byte, prefix []byte, exceeded bool, err error) {
 	if limit <= 0 {
 		msg, err = io.ReadAll(r)
@@ -836,47 +842,38 @@ func readBoundedMessage(r io.Reader, limit int64) (msg []byte, prefix []byte, ex
 		capHint = int(maxAlloc)
 	}
 	buf := make([]byte, 0, capHint)
-	var total int64
-	var scratch [32 * 1024]byte
 
 	for {
-		rem := limit - total
+		if len(buf) == cap(buf) {
+			if int64(cap(buf)) >= maxAlloc {
+				break
+			}
+			newCap := cap(buf) * 2
+			if int64(newCap) > maxAlloc {
+				newCap = int(maxAlloc)
+			}
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		rem := limit - int64(len(buf))
 		if rem < 0 {
 			break
 		}
-		toRead := len(scratch)
-		if rem < int64(toRead) {
-			toRead = int(rem) + 1
+		avail := buf[len(buf):cap(buf)]
+		if rem < int64(len(avail)) {
+			avail = avail[:int(rem)+1]
 		}
-		n, rerr := r.Read(scratch[:toRead])
+		n, rerr := r.Read(avail)
 		if n > 0 {
-			total += int64(n)
-			if total > limit {
+			buf = buf[:len(buf)+n]
+			if int64(len(buf)) > limit {
 				const maxPrefix = 4096
-				pLen := len(buf)
-				if pLen > maxPrefix {
-					pLen = maxPrefix
-				}
-				prefix = make([]byte, 0, min(maxPrefix, pLen+n))
-				prefix = append(prefix, buf[:pLen]...)
-				if need := maxPrefix - len(prefix); need > 0 {
-					prefix = append(prefix, scratch[:min(need, n)]...)
-				}
+				pLen := min(len(buf), maxPrefix)
+				prefix = make([]byte, pLen)
+				copy(prefix, buf[:pLen])
 				return nil, prefix, true, nil
 			}
-			if cap(buf)-len(buf) < n {
-				newCap := cap(buf) * 2
-				if newCap < len(buf)+n {
-					newCap = len(buf) + n
-				}
-				if int64(newCap) > maxAlloc {
-					newCap = int(maxAlloc)
-				}
-				grown := make([]byte, len(buf), newCap)
-				copy(grown, buf)
-				buf = grown
-			}
-			buf = append(buf, scratch[:n]...)
 		}
 		if rerr == io.EOF {
 			return buf, nil, false, nil
@@ -885,7 +882,11 @@ func readBoundedMessage(r io.Reader, limit int64) (msg []byte, prefix []byte, ex
 			return nil, nil, false, rerr
 		}
 	}
-	return nil, nil, true, nil
+	const maxPrefix = 4096
+	pLen := min(len(buf), maxPrefix)
+	prefix = make([]byte, pLen)
+	copy(prefix, buf[:pLen])
+	return nil, prefix, true, nil
 }
 
 func isValidJSONObject(data []byte) bool {

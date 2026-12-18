@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/util"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -364,6 +365,28 @@ func TestHttpJsonRpcClient_MaxResponseBytes(t *testing.T) {
 		resp, err := c.SendRequest(context.Background(), newCappedRequest(t, 1, 512))
 		require.Error(t, err)
 		assert.Nil(t, resp)
+	})
+
+	t.Run("batch error response does not alias pooled buffer after return", func(t *testing.T) {
+		const originalBody = "502 Bad Gateway: ORIGINAL-ERROR-BODY"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(originalBody))
+		}))
+		defer srv.Close()
+
+		c := newHttpTestClient(t, srv.URL, batchCfg(1, 5*time.Millisecond), nil, nil)
+		resp, err := c.SendRequest(context.Background(), newCappedRequest(t, 1, 1024))
+		require.Error(t, err)
+		assert.Nil(t, resp)
+
+		// Overwrite pooled buffers aggressively; the returned error must stay immutable.
+		for range 16 {
+			b := util.BorrowBuf()
+			b.WriteString(strings.Repeat("X", 128))
+			util.ReturnBuf(b)
+		}
+		assert.Contains(t, err.Error(), "ORIGINAL-ERROR-BODY", "error returned from batch ParseError must not alias a returned pooled buffer")
 	})
 
 	t.Run("limitedResponseReadCloser does not panic at MaxInt64", func(t *testing.T) {
