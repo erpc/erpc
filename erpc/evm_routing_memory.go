@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,6 +85,10 @@ func (idx *blockHashIndex) record(ref string, bn int64) {
 		return
 	}
 	idx.mu.Lock()
+	if _, seen := idx.curr[h]; seen {
+		idx.mu.Unlock()
+		return
+	}
 	if idx.curr == nil {
 		idx.curr = make(map[[32]byte]int64, 1024)
 	} else if len(idx.curr) >= blockHashIndexGenCap {
@@ -228,13 +233,72 @@ func hexNibble(b byte) (byte, bool) {
 
 // noteBlockHash passively records any (blockHash -> blockNumber) pair present
 // in an EVM response (cache hit or upstream answer) using the method's
-// configured respRefs. Because blockHash cryptographically commits to the
-// header number, the mapping is immutable.
+// configured respRefs, or the first log element of a non-empty eth_getLogs
+// response. Because blockHash cryptographically commits to the header number,
+// the mapping is immutable.
 func (n *Network) noteBlockHash(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) {
 	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm {
 		return
 	}
 	if req == nil || resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
+		return
+	}
+	if method, err := req.Method(); err == nil && strings.EqualFold(method, "eth_getLogs") {
+		// Avoid materializing composite multi-response split buffers; each split
+		// sub-request already passes through noteBlockHash individually.
+		if req.IsCompositeRequest() {
+			return
+		}
+		if u := resp.Upstream(); u != nil && n.isForkDemoted(u) {
+			return
+		}
+		jrr, err := resp.JsonRpcResponse(ctx)
+		if err != nil || jrr == nil {
+			return
+		}
+		hash, err := jrr.PeekStringByPath(ctx, 0, "blockHash")
+		if err != nil || len(hash) != 66 {
+			return
+		}
+		numStr, err := jrr.PeekStringByPath(ctx, 0, "blockNumber")
+		if err != nil || numStr == "" {
+			return
+		}
+		bn, err := common.HexToInt64(numStr)
+		if err != nil || bn <= 0 {
+			return
+		}
+		if u := resp.Upstream(); u != nil && n.forkedBelow(u, bn) {
+			return
+		}
+		if jrq, err := req.JsonRpcRequest(ctx); err == nil && jrq != nil {
+			jrq.RLock()
+			if len(jrq.Params) >= 1 {
+				if filter, ok := jrq.Params[0].(map[string]interface{}); ok {
+					if reqHash, ok := filter["blockHash"].(string); ok && reqHash != "" {
+						if !strings.EqualFold(hash, strings.TrimSpace(reqHash)) {
+							jrq.RUnlock()
+							return
+						}
+					} else {
+						if fb, ok := filter["fromBlock"].(string); ok && strings.HasPrefix(fb, "0x") {
+							if from, err := common.HexToInt64(fb); err == nil && from >= 0 && bn < from {
+								jrq.RUnlock()
+								return
+							}
+						}
+						if tb, ok := filter["toBlock"].(string); ok && strings.HasPrefix(tb, "0x") {
+							if to, err := common.HexToInt64(tb); err == nil && to >= 0 && bn > to {
+								jrq.RUnlock()
+								return
+							}
+						}
+					}
+				}
+			}
+			jrq.RUnlock()
+		}
+		n.blockHashes.record(hash, bn)
 		return
 	}
 	he := common.HistoryEvidenceOfNetworkId(string(common.ArchitectureEvm) + ":")
@@ -247,17 +311,36 @@ func (n *Network) noteBlockHash(ctx context.Context, req *common.NormalizedReque
 }
 
 // resolveBlockHashNumber resolves a 66-char block hash to its block number
-// using the chain tracker first, then the passive blockHash index.
+// using the chain tracker (held window + bounded immutable header cache) first,
+// then the passive blockHash index.
 func (n *Network) resolveBlockHashNumber(ref string) int64 {
 	if len(ref) != 66 {
 		return 0
 	}
 	if n.chainTracker != nil {
-		if bn, ok := n.chainTracker.HeldNumber(ref); ok && bn > 0 {
+		if bn, ok := n.chainTracker.KnownNumber(ref); ok && bn > 0 {
 			return bn
 		}
 	}
 	return n.blockHashes.lookup(ref)
+}
+
+// ResolveBlockHashNumber exposes resolveBlockHashNumber to architecture/evm
+// hooks (0 RPC calls, pure in-memory lookup).
+func (n *Network) ResolveBlockHashNumber(ref string) int64 {
+	return n.resolveBlockHashNumber(ref)
+}
+
+// EvmReachedHead exposes u's uncredited reached head to architecture/evm
+// block-availability hooks.
+func (n *Network) EvmReachedHead(u common.Upstream) int64 {
+	return n.reachedHead(u, 0)
+}
+
+// EvmMaxRetryableBlockDistance exposes maxRetryableBlockDistance to
+// architecture/evm block-availability hooks.
+func (n *Network) EvmMaxRetryableBlockDistance() int64 {
+	return n.maxRetryableBlockDistance()
 }
 
 // extractRequestBlockRefAndNumber returns a request's block number and raw

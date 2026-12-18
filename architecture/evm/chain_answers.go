@@ -272,7 +272,14 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(hash)
 		if h != nil {
-			if provesNoLogs(h) {
+			// Never mask a known-reorged orphan blockHash as [] or cached logs:
+			// per EIP-234, nodes return an unknown-block error for pruned orphans.
+			if pin, pinned := t.View().PinAt(h.number); pinned && pin.Hash != hash {
+				return nil, "", false
+			}
+			// Require hash recomputation before synthesizing [] via bloom_empty
+			// directly to clients so an unverified zero bloom is never trusted.
+			if h.hashRecomputes() && provesNoLogs(h) {
 				if shadow {
 					return nil, "bloom_empty", true
 				}
@@ -280,6 +287,11 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			}
 		}
 		if r := t.heldReceiptsOf(hash); r != nil {
+			if r.number >= 0 {
+				if pin, pinned := t.View().PinAt(uint64(r.number)); pinned && pin.Hash != hash {
+					return nil, "", false
+				}
+			}
 			items := r.matchNoMemo(f)
 			if maxResponseBytes > 0 && rawArrayEncodedBytes(items) > maxResponseBytes {
 				return nil, "", false
@@ -364,7 +376,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(c.Hash)
 		if h != nil {
-			if provesNoLogs(h) {
+			if h.hashRecomputes() && provesNoLogs(h) {
 				usedBloomEmpty = true
 				continue
 			}
