@@ -1382,6 +1382,12 @@ func (p *PostgreSQLConnectorConfig) SetDefaults(scope connectorScope) error {
 	if p.SetTimeout == 0 {
 		p.SetTimeout = Duration(2 * time.Second)
 	}
+	if p.MaxConnLifetime == 0 {
+		p.MaxConnLifetime = Duration(5 * time.Hour)
+	}
+	if p.MaxConnIdleTime == 0 {
+		p.MaxConnIdleTime = Duration(30 * time.Minute)
+	}
 
 	if p.IAMAuth != nil && p.IAMAuth.Enabled {
 		// Derive Endpoint and DBUser from ConnectionUri so operators don't need
