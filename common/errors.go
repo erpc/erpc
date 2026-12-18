@@ -217,6 +217,20 @@ func (e *BaseError) WithRetryableTowardNetwork(r bool) RetryableError {
 	return e
 }
 
+// WithRetryableTowardUpstream marks whether err may be retried against the
+// same upstream. Fixed per-node refusals (such as -38026 ClientLimitExceededError)
+// set false so network failover moves immediately to another upstream without
+// re-entering the refusing upstream's own retry loop.
+func (e *BaseError) WithRetryableTowardUpstream(r bool) *BaseError {
+	if e != nil {
+		if e.Details == nil {
+			e.Details = map[string]interface{}{}
+		}
+		e.Details["retryableTowardUpstream"] = r
+	}
+	return e
+}
+
 // WithPermanentMissingData marks a MissingData verdict as permanent — the data
 // is skipped/absent, not merely not-yet-indexed — so a time-delayed re-fetch
 // cannot change it. Distinct from retryableTowardNetwork (which governs whether
@@ -493,6 +507,86 @@ func (e *ErrInvalidRequest) ErrorStatusCode() int {
 	return http.StatusBadRequest
 }
 
+// ErrClientBatchTooLarge rejects a client batch that addresses more requests
+// to one network than its maxClientBatchSize allows. None of the batch runs.
+type ErrClientBatchTooLarge struct{ BaseError }
+
+const ErrCodeClientBatchTooLarge ErrorCode = "ErrClientBatchTooLarge"
+
+var NewErrClientBatchTooLarge = func(networkId string, batchSize, maxBatchSize int) error {
+	return &ErrClientBatchTooLarge{
+		BaseError{
+			Code:    ErrCodeClientBatchTooLarge,
+			Message: fmt.Sprintf("batch of %d requests to network %s exceeds the limit of %d (maxClientBatchSize)", batchSize, networkId, maxBatchSize),
+			Details: map[string]interface{}{
+				"networkId":          networkId,
+				"batchSize":          batchSize,
+				"maxClientBatchSize": maxBatchSize,
+			},
+		},
+	}
+}
+
+func (e *ErrClientBatchTooLarge) ErrorStatusCode() int {
+	return http.StatusBadRequest
+}
+
+// ErrRequestBodyTooLarge rejects an HTTP request body longer than
+// server.maxRequestBodySize. Reading stops just past the limit; none of it runs.
+type ErrRequestBodyTooLarge struct{ BaseError }
+
+const ErrCodeRequestBodyTooLarge ErrorCode = "ErrRequestBodyTooLarge"
+
+var NewErrRequestBodyTooLarge = func(maxBytes int64) error {
+	return &ErrRequestBodyTooLarge{
+		BaseError{
+			Code:    ErrCodeRequestBodyTooLarge,
+			Message: fmt.Sprintf("request body exceeds the limit of %d bytes (maxRequestBodySize)", maxBytes),
+			Details: map[string]interface{}{
+				"maxRequestBodySize": maxBytes,
+			},
+		},
+	}
+}
+
+func (e *ErrRequestBodyTooLarge) ErrorStatusCode() int {
+	return http.StatusRequestEntityTooLarge
+}
+
+// ErrEndpointResponseTooLarge rejects an upstream JSON-RPC response longer
+// than network.maxResponseBytes (counted after gzip decompression). Reading
+// stops as soon as the limit is crossed. Deliberately distinct from
+// ErrEndpointRequestTooLarge so it neither retries other upstreams nor feeds
+// eth_getLogs splitting/merging.
+type ErrEndpointResponseTooLarge struct{ BaseError }
+
+const ErrCodeEndpointResponseTooLarge ErrorCode = "ErrEndpointResponseTooLarge"
+
+var NewErrEndpointResponseTooLarge = func(maxBytes int64) error {
+	return &ErrEndpointResponseTooLarge{
+		BaseError{
+			Code:    ErrCodeEndpointResponseTooLarge,
+			Message: fmt.Sprintf("upstream response exceeds the limit of %d bytes (maxResponseBytes)", maxBytes),
+			Details: map[string]interface{}{
+				"maxResponseBytes":       maxBytes,
+				"retryableTowardNetwork": false,
+			},
+		},
+	}
+}
+
+func (e *ErrEndpointResponseTooLarge) ErrorStatusCode() int {
+	return http.StatusRequestEntityTooLarge
+}
+
+// ErrSharedResponseLimitExceeded is wrapped as the plain cause of an
+// ErrEndpointTransportFailure when a shared upstream response (multi-item HTTP
+// batch or WebSocket connection) crosses maxResponseBytes before the oversized
+// payload can be attributed to one caller. Because it is a plain error (not a
+// StandardError), callers still retry cleanly while upstream health tracking
+// and circuit breakers ignore it instead of penalizing a healthy upstream.
+var ErrSharedResponseLimitExceeded = errors.New("shared upstream response exceeded maxResponseBytes")
+
 type ErrInvalidUrlPath struct{ BaseError }
 
 const ErrCodeInvalidUrlPath ErrorCode = "ErrInvalidUrlPath"
@@ -663,6 +757,27 @@ var NewErrProjectNotFound = func(projectId string) error {
 
 func (e *ErrProjectNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
+}
+
+type ErrProjectMethodIgnored struct{ BaseError }
+
+const ErrCodeProjectMethodIgnored ErrorCode = "ErrProjectMethodIgnored"
+
+var NewErrProjectMethodIgnored = func(projectId string, method string) error {
+	return &ErrProjectMethodIgnored{
+		BaseError{
+			Code:    ErrCodeProjectMethodIgnored,
+			Message: fmt.Sprintf("method not supported: %s", method),
+			Details: map[string]interface{}{
+				"projectId": projectId,
+				"method":    method,
+			},
+		},
+	}
+}
+
+func (e *ErrProjectMethodIgnored) ErrorStatusCode() int {
+	return http.StatusOK
 }
 
 type ErrProjectAlreadyExists struct{ BaseError }
@@ -1152,7 +1267,7 @@ func (e *ErrUpstreamsExhausted) SummarizeCauses() string {
 			} else if HasErrorCode(e, ErrCodeFailsafeCircuitBreakerOpen) {
 				cbOpen++
 				continue
-			} else if errors.Is(e, context.DeadlineExceeded) || HasErrorCode(e, ErrCodeEndpointRequestTimeout, ErrCodeNetworkRequestTimeout, ErrCodeFailsafeTimeoutExceeded) {
+			} else if IsTimeout(e) {
 				timeout++
 				continue
 			} else if HasErrorCode(e, ErrCodeEndpointServerSideException) {
@@ -1182,7 +1297,7 @@ func (e *ErrUpstreamsExhausted) SummarizeCauses() string {
 			} else if HasErrorCode(e, ErrCodeUpstreamRequestSkipped) {
 				skips++
 				continue
-			} else if HasErrorCode(e, ErrCodeEndpointRequestTooLarge, ErrCodeGetLogsExceededMaxAllowedRange, ErrCodeGetLogsExceededMaxAllowedAddresses, ErrCodeGetLogsExceededMaxAllowedTopics) {
+			} else if HasErrorCode(e, ErrCodeEndpointRequestTooLarge, ErrCodeEndpointResponseTooLarge, ErrCodeGetLogsExceededMaxAllowedRange, ErrCodeGetLogsExceededMaxAllowedAddresses, ErrCodeGetLogsExceededMaxAllowedTopics) {
 				tooLarge++
 				continue
 			} else if HasErrorCode(e, ErrCodeEndpointUnauthorized) {
@@ -1259,6 +1374,12 @@ func (e *ErrUpstreamsExhausted) SummarizeCauses() string {
 	}
 
 	return ""
+}
+
+// IsTimeout reports whether err is a deadline that ran out: the request's,
+// the network's, or a failsafe timeout.
+func IsTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || HasErrorCode(err, ErrCodeEndpointRequestTimeout, ErrCodeNetworkRequestTimeout, ErrCodeFailsafeTimeoutExceeded)
 }
 
 func (e *ErrUpstreamsExhausted) Errors() []error {
@@ -1571,6 +1692,29 @@ var NewErrUpstreamBlockUnavailable = func(upstreamId string, blockNumber int64, 
 }
 
 func (e *ErrUpstreamBlockUnavailable) ErrorStatusCode() int {
+	return http.StatusServiceUnavailable
+}
+
+// ErrUpstreamTagStateStale: the tag-state gate skipped the upstream for a
+// tag request, its "latest" state being stale (spec §6.11). Its own code,
+// never ErrUpstreamBlockUnavailable, so it never makes an answer -32014.
+type ErrUpstreamTagStateStale struct{ BaseError }
+
+const ErrCodeUpstreamTagStateStale ErrorCode = "ErrUpstreamTagStateStale"
+
+var NewErrUpstreamTagStateStale = func(upstreamId string) error {
+	return &ErrUpstreamTagStateStale{
+		BaseError{
+			Code:    ErrCodeUpstreamTagStateStale,
+			Message: "upstream executes \"latest\" in stale state",
+			Details: map[string]interface{}{
+				"upstreamId": upstreamId,
+			},
+		},
+	}
+}
+
+func (e *ErrUpstreamTagStateStale) ErrorStatusCode() int {
 	return http.StatusServiceUnavailable
 }
 
@@ -2159,7 +2303,7 @@ const ErrCodeEndpointTransportFailure = "ErrEndpointTransportFailure"
 
 var NewErrEndpointTransportFailure = func(url *url.URL, cause error) error {
 	if cause != nil {
-		if _, ok := cause.(StandardError); !ok {
+		if _, ok := cause.(StandardError); !ok && !errors.Is(cause, ErrSharedResponseLimitExceeded) {
 			cause = errors.New(strings.ReplaceAll(cause.Error(), url.String(), ""))
 		}
 	}
@@ -2664,6 +2808,76 @@ func IsRetryableTowardNetwork(err error) bool {
 	return true
 }
 
+// IsExplicitlyRetryableTowardNetwork reports whether err explicitly opted into
+// retrying across other upstreams via WithRetryableTowardNetwork(true) — e.g.
+// a provider-specific compatibility mismatch such as an older node rejecting an
+// EIP-1898 object block selector or block tag. Unlike IsRetryableTowardNetwork
+// (which defaults to true when unspecified), this returns true only when the
+// normalizer positively set retryableTowardNetwork=true.
+func IsExplicitlyRetryableTowardNetwork(err error) bool {
+	if err == nil {
+		return false
+	}
+	for cur := error(err); cur != nil; {
+		cse, ok := cur.(StandardError)
+		if !ok {
+			break
+		}
+		if base := cse.Base(); base != nil && base.Details != nil {
+			if rt, ok := base.Details["retryableTowardNetwork"].(bool); ok {
+				return rt
+			}
+		}
+		next := cse.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
+// IsRetryableExecutionException reports whether err is an execution exception
+// its normalizer marked WithRetryableTowardNetwork(true): a verdict only as
+// fresh as the node's state (eth_sendRawTransaction "nonce too high"), so
+// another upstream may still accept the request.
+func IsRetryableExecutionException(err error) bool {
+	if !HasErrorCode(err, ErrCodeEndpointExecutionException) {
+		return false
+	}
+	se, ok := err.(StandardError)
+	if !ok {
+		return false
+	}
+	retryable, ok := se.DeepSearch("retryableTowardNetwork").(bool)
+	return ok && retryable
+}
+
+// IsExplicitlyNonRetryableTowardUpstream reports whether err explicitly opted
+// out of same-upstream retries via WithRetryableTowardUpstream(false).
+func IsExplicitlyNonRetryableTowardUpstream(err error) bool {
+	if err == nil {
+		return false
+	}
+	for cur := err; cur != nil; {
+		cse, ok := cur.(StandardError)
+		if !ok {
+			break
+		}
+		if base := cse.Base(); base != nil && base.Details != nil {
+			if rt, ok := base.Details["retryableTowardUpstream"].(bool); ok {
+				return !rt
+			}
+		}
+		next := cse.GetCause()
+		if _, isMulti := next.(interface{ Unwrap() []error }); isMulti {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
 // isUpstreamMethodVerdict reports whether err's single-cause chain says the
 // upstream does not serve the method (-32601 or ignoreMethods). Alone it
 // stays retryable toward the network, so a sweep moves on to an upstream
@@ -2735,7 +2949,41 @@ func IsHistorySweepContinuation(err error) bool {
 	return false
 }
 
+// HasRetryableBlockUnavailable reports whether err carries an
+// ErrUpstreamBlockUnavailable that waiting for the chain can resolve. A verdict
+// wrapped in ErrUpstreamRequestSkipped was already judged non-retryable on that
+// upstream (outside its configured bounds) and never counts.
+func HasRetryableBlockUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if se, ok := err.(StandardError); ok {
+		base := se.Base()
+		if base == nil {
+			return false
+		}
+		switch base.Code {
+		case ErrCodeUpstreamRequestSkipped:
+			return false
+		case ErrCodeUpstreamBlockUnavailable:
+			return true
+		}
+		return HasRetryableBlockUnavailable(base.Cause)
+	}
+	if arr, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range arr.Unwrap() {
+			if HasRetryableBlockUnavailable(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func IsRetryableTowardsUpstream(err error) bool {
+	if IsExplicitlyNonRetryableTowardUpstream(err) {
+		return false
+	}
 	// Check if this is an exhausted upstreams error with retryable underlying errors
 	if HasErrorCode(err, ErrCodeUpstreamsExhausted) {
 		if exher, ok := err.(*ErrUpstreamsExhausted); ok {
@@ -2787,6 +3035,7 @@ func IsRetryableTowardsUpstream(err error) bool {
 		// Request too-large -> No Retry
 		ErrCodeEndpointUnauthorized,
 		ErrCodeEndpointRequestTooLarge,
+		ErrCodeEndpointResponseTooLarge,
 
 		// Validation failures should NOT be retried on the SAME upstream,
 		// but the error itself is retryable by the network (so we can try another upstream).
@@ -2795,6 +3044,12 @@ func IsRetryableTowardsUpstream(err error) bool {
 		// Validation errors (ContentMismatch) are NOT transient for the same response, so false.
 		ErrCodeEndpointContentValidation,
 	) {
+		return false
+	}
+
+	// A client-side error explicitly marked non-retryable toward the network
+	// (malformed arguments/payload) will fail identically on the same upstream too.
+	if HasErrorCode(err, ErrCodeEndpointClientSideException) && !IsRetryableTowardNetwork(err) {
 		return false
 	}
 
@@ -2828,8 +3083,11 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedAddresses,
 		ErrCodeGetLogsExceededMaxAllowedTopics,
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
+		ErrCodeEndpointResponseTooLarge,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
+		ErrCodeFilterNotFound,
+		ErrCodeProjectMethodIgnored,
 	))
 }
 
@@ -3202,23 +3460,46 @@ func (e *ErrSubscriptionNotFound) ErrorStatusCode() int {
 	return http.StatusNotFound
 }
 
-type ErrNoWsUpstreamAvailable struct{ BaseError }
+type ErrFilterNotFound struct{ BaseError }
 
-const ErrCodeNoWsUpstreamAvailable ErrorCode = "ErrNoWsUpstreamAvailable"
+const ErrCodeFilterNotFound ErrorCode = "ErrFilterNotFound"
 
-var NewErrNoWsUpstreamAvailable = func(networkId string) error {
-	return &ErrNoWsUpstreamAvailable{
+var NewErrFilterNotFound = func(filterId string) error {
+	return &ErrFilterNotFound{
 		BaseError{
-			Code:    ErrCodeNoWsUpstreamAvailable,
-			Message: fmt.Sprintf("eth_subscribe requires a WebSocket-capable upstream, none configured for network %s", networkId),
+			Code:    ErrCodeFilterNotFound,
+			Message: "filter not found",
 			Details: map[string]interface{}{
-				"networkId": networkId,
+				"filterId": filterId,
 			},
 		},
 	}
 }
 
-func (e *ErrNoWsUpstreamAvailable) ErrorStatusCode() int {
+// ErrorStatusCode returns 200 OK so standard JSON-RPC HTTP clients parse the
+// -32000 "filter not found" error and recreate expired filters.
+func (e *ErrFilterNotFound) ErrorStatusCode() int {
+	return http.StatusOK
+}
+
+type ErrNoSubscriptionSource struct{ BaseError }
+
+const ErrCodeNoSubscriptionSource ErrorCode = "ErrNoSubscriptionSource"
+
+var NewErrNoSubscriptionSource = func(networkId, subType string) error {
+	return &ErrNoSubscriptionSource{
+		BaseError{
+			Code:    ErrCodeNoSubscriptionSource,
+			Message: fmt.Sprintf("eth_subscribe %s needs a subscription source, none configured for network %s", subType, networkId),
+			Details: map[string]interface{}{
+				"networkId": networkId,
+				"subType":   subType,
+			},
+		},
+	}
+}
+
+func (e *ErrNoSubscriptionSource) ErrorStatusCode() int {
 	return http.StatusBadRequest
 }
 
@@ -3247,6 +3528,20 @@ var NewErrInstanceSubscriptionLimitExceeded = func(max int) error {
 			Message: "maximum subscriptions per instance exceeded",
 			Details: map[string]interface{}{
 				"maxPerInstance": max,
+			},
+		},
+	}
+}
+
+// NewErrPendingVariantLimitExceeded refuses a newPendingTransactions
+// subscribe whose params would open more than max variants on a network.
+var NewErrPendingVariantLimitExceeded = func(max int) error {
+	return &ErrSubscriptionLimitExceeded{
+		BaseError{
+			Code:    ErrCodeSubscriptionLimitExceeded,
+			Message: "maximum distinct newPendingTransactions params per network exceeded",
+			Details: map[string]interface{}{
+				"maxVariantsPerNetwork": max,
 			},
 		},
 	}

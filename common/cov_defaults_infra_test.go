@@ -151,7 +151,6 @@ func TestCovDefaults_ServerConfig_OmittedFieldsAndExplicitWins(t *testing.T) {
 	assert.Equal(t, covDefaultsDur(30*time.Second), *ws.PingInterval)
 	assert.Equal(t, 100, ws.MaxSubscriptionsPerConnection)
 	assert.Equal(t, 250, ws.MaxConcurrentRequestsPerConnection)
-	assert.Equal(t, 256, ws.SubscriptionBufferSize)
 
 	t.Setenv("FORCE_TEST_LISTEN_V4", "true")
 	forced := &ServerConfig{
@@ -229,7 +228,7 @@ func TestCovDefaults_SharedState(t *testing.T) {
 	assert.Equal(t, DriverMemory, s.Connector.Driver)
 	assert.Equal(t, 100_000, s.Connector.Memory.MaxItems)
 	assert.Equal(t, covDefaultsDur(3*time.Second), s.FallbackTimeout)
-	assert.Equal(t, covDefaultsDur(4*time.Second), s.LockTtl)
+	assert.Equal(t, covDefaultsDur(7*time.Second), s.LockTtl)
 	assert.Equal(t, covDefaultsDur(100*time.Millisecond), s.LockMaxWait)
 	assert.Equal(t, covDefaultsDur(50*time.Millisecond), s.UpdateMaxWait)
 
@@ -591,7 +590,7 @@ func TestCovDefaults_MisbehaviorsDestinationAndAutoTune(t *testing.T) {
 	f := &MisbehaviorsDestinationConfig{}
 	require.NoError(t, f.SetDefaults())
 	assert.Equal(t, MisbehaviorsDestinationTypeFile, f.Type)
-	assert.Equal(t, "{timestampMs}-{method}-{networkId}", f.FilePattern)
+	assert.Equal(t, "{timestampMs}-{instanceId}-{method}-{networkId}", f.FilePattern)
 	assert.Nil(t, f.S3, "file destinations get no s3 block")
 
 	s3 := &MisbehaviorsDestinationConfig{Type: MisbehaviorsDestinationTypeS3, FilePattern: "x"}

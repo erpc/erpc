@@ -14,10 +14,12 @@ import (
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +33,7 @@ func i64(v int64) *int64 { return &v }
 // Lower bound: exactBlock, request below lower should skip (UpstreamsExhausted)
 func TestNetworkAvailability_LowerExactBlock_Skip(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -78,6 +80,7 @@ func TestNetworkAvailability_LowerExactBlock_Skip(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -86,18 +89,40 @@ func TestNetworkAvailability_LowerExactBlock_Skip(t *testing.T) {
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x1",false]}`))
 	req.SetNetwork(network)
 
+	skippedBefore := sumCounterCollector(t, telemetry.MetricUpstreamSkippedTotal)
+	errorsBefore := sumCounterCollector(t, telemetry.MetricUpstreamErrorTotal)
 	resp, err := network.Forward(ctx, req)
 	require.Error(t, err)
 	require.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted))
 	if resp != nil {
 		resp.Release()
 	}
+	// Nothing was sent, so the skip is not an upstream error.
+	require.Equal(t, float64(1), sumCounterCollector(t, telemetry.MetricUpstreamSkippedTotal)-skippedBefore)
+	require.Equal(t, float64(0), sumCounterCollector(t, telemetry.MetricUpstreamErrorTotal)-errorsBefore)
+}
+
+// sumCounterCollector sums every series of a counter collector. Tests never
+// call telemetry.Configure, so counters are absent from the default registry.
+func sumCounterCollector(t *testing.T, c prometheus.Collector) float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(c))
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	var sum float64
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			sum += m.GetCounter().GetValue()
+		}
+	}
+	return sum
 }
 
 // Lower bound: latestBlockMinus, skip when below (latest - N)
 func TestNetworkAvailability_LowerLatestMinus_Skip(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -142,6 +167,7 @@ func TestNetworkAvailability_LowerLatestMinus_Skip(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 
 	// Bootstrap upstreams registry AFTER creating network
 	upr.Bootstrap(ctx)
@@ -168,10 +194,96 @@ func TestNetworkAvailability_LowerLatestMinus_Skip(t *testing.T) {
 	}
 }
 
+// Upper bound: latestBlockMinus. An upstream whose margin keeps the tip out
+// of its range waits for the tip block to exist, not for its head to reach
+// tip plus margin: the tip exists, so a holder in its tier answers at once
+// (spec §6.4 range check). Waiting on tip plus margin, a future block, the
+// read waited W before the holder was asked.
+func TestNetworkAvailability_UpperLatestMinus_TipGoesToHolder(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var asked [2]atomic.Int64
+	for i, id := range []string{"lm-minus", "lm-holder"} {
+		host := id + ".localhost"
+		gockWhole("http://"+host, func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), "eth_getLogs") {
+						return false
+					}
+					asked[i].Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x64","logIndex":"0x0"}]}`))
+		})
+	}
+	network, _ := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "lm-minus", chainID: 123, latestBlock: 100, upperLatestMinus: i64(5)},
+		{id: "lm-holder", chainID: 123, latestBlock: 100},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(c *common.NetworkConfig) {
+		c.Evm.Integrity = &common.EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(true)}
+	})
+	network.PinUpstreamOrderForTest("lm-minus", "lm-holder")
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+	start := time.Now()
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Less(t, time.Since(start), time.Second, "the tip exists: the holder answers without the margin's wait")
+	require.Zero(t, asked[0].Load(), "the margin keeps the tip out of lm-minus's range")
+	require.Equal(t, int64(1), asked[1].Load())
+
+	// No holder: the margin's block does not exist yet, so lm-minus is
+	// Asked for nothing. Asked, its answer below toBlock plus the margin
+	// stayed as that block's answered Ask and failed its later checks.
+	var headFetches atomic.Int64
+	gockWhole("http://lm-alone.localhost", func(r *gock.Request) {
+		r.Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return r.URL.Host == "lm-alone.localhost" && strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"latest"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response {
+				headFetches.Add(1)
+				body := `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x` + strings.Repeat("ab", 32) + `","parentHash":"0x` + strings.Repeat("cd", 32) + `","timestamp":"0x6702a8f0"}}`
+				res.Body = io.NopCloser(strings.NewReader(body))
+				res.ContentLength = int64(len(body))
+				return res
+			})
+	})
+	alone, _ := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "lm-alone", chainID: 123, latestBlock: 100, upperLatestMinus: i64(5)},
+		{id: "lm-nologs", chainID: 123, latestBlock: 100, ignoreMethods: []string{"eth_getLogs"}},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, func(c *common.NetworkConfig) {
+		c.Evm.Integrity = &common.EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(true)}
+	})
+	require.Equal(t, int64(100), servedHead(alone, ctx).Latest)
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	fetched := headFetches.Load()
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+	_, _ = alone.Forward(short, req)
+	alone.rangeAskMu.Lock()
+	kept := alone.rangeAsks["lm-alone"]
+	alone.rangeAskMu.Unlock()
+	require.Nil(t, kept, "no Ask for a block above Latest")
+	require.Equal(t, fetched, headFetches.Load(), "no head fetch for a block above Latest")
+}
+
 // Lower bound: earliestBlockPlus, initialize earliest via binary search fast-path (block 0 present) then skip for below-bound request
 func TestNetworkAvailability_LowerEarliestPlus_InitAndSkip(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 1) // Expect 1 persist mock for block 0
 
@@ -238,6 +350,7 @@ func TestNetworkAvailability_LowerEarliestPlus_InitAndSkip(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -259,7 +372,7 @@ func TestNetworkAvailability_LowerEarliestPlus_InitAndSkip(t *testing.T) {
 // Mixed invalid range (lower latest-10, upper earliest+0) should fail-open (unbounded) and allow request
 func TestNetworkAvailability_InvalidRange_FailOpen_AllowsRequest(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 2) // 2 persist mocks for block 0 and block 1
 
@@ -329,6 +442,7 @@ func TestNetworkAvailability_InvalidRange_FailOpen_AllowsRequest(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -349,7 +463,7 @@ func TestNetworkAvailability_InvalidRange_FailOpen_AllowsRequest(t *testing.T) {
 // Exact window with both bounds: below and above should skip, inside should pass
 func TestNetworkAvailability_Window_ExactLowerUpper(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -407,6 +521,7 @@ func TestNetworkAvailability_Window_ExactLowerUpper(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -446,7 +561,7 @@ func TestNetworkAvailability_Window_ExactLowerUpper(t *testing.T) {
 // earliestBlockPlus with updateRate=0 (freeze): discover earliest=1 (0 missing, 1 present) and do not advance later
 func TestNetworkAvailability_EarliestPlus_Freeze_NoAdvance(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 2) // 2 persist mocks for block discovery
 
@@ -509,6 +624,7 @@ func TestNetworkAvailability_EarliestPlus_Freeze_NoAdvance(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -538,7 +654,7 @@ func TestNetworkAvailability_EarliestPlus_Freeze_NoAdvance(t *testing.T) {
 // earliestBlockPlus with updateRate>0: start with earliest=0 then prune to 1 and verify request at 0 is skipped after scheduler
 func TestNetworkAvailability_EarliestPlus_UpdateRate_Advance(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 2) // 2 persist mocks remain after Times(1) is consumed
 
@@ -599,6 +715,7 @@ func TestNetworkAvailability_EarliestPlus_UpdateRate_Advance(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -620,7 +737,7 @@ func TestNetworkAvailability_EarliestPlus_UpdateRate_Advance(t *testing.T) {
 // Unsupported probe (eventLogs) should fail-open (earliest unknown => unbounded) and allow requests
 func TestNetworkAvailability_UnsupportedProbe_FailOpen(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 1) // 1 persist mock for block 0
 
@@ -673,6 +790,7 @@ func TestNetworkAvailability_UnsupportedProbe_FailOpen(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -689,7 +807,7 @@ func TestNetworkAvailability_UnsupportedProbe_FailOpen(t *testing.T) {
 // Upper earliest+0: above upper skipped, at earliest OK
 func TestNetworkAvailability_UpperEarliestPlus_Enforced(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 3) // 3 persist mocks for blocks
 
@@ -755,6 +873,7 @@ func TestNetworkAvailability_UpperEarliestPlus_Enforced(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -787,7 +906,7 @@ func b(v bool) *bool { return &v }
 // Default should NOT override method-level true (method > defaults)
 func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideMethod(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -849,6 +968,7 @@ func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideMethod(t *
 		}},
 	}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -867,7 +987,7 @@ func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideMethod(t *
 // Default should NOT override network-level true (network > defaults)
 func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideNetwork(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -921,6 +1041,7 @@ func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideNetwork(t 
 		Evm:          &common.EvmNetworkConfig{ChainId: 123, EnforceBlockAvailability: b(true)}, // network-level true
 	}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -942,7 +1063,7 @@ func TestNetworkAvailability_Enforce_Precedence_DefaultDoesNotOverrideNetwork(t 
 // other Enforce_* tests in this file).
 func TestNetworkAvailability_Enforce_ConfiguredBounds_Override_DefaultFalse(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -993,6 +1114,7 @@ func TestNetworkAvailability_Enforce_ConfiguredBounds_Override_DefaultFalse(t *t
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1017,7 +1139,7 @@ func TestNetworkAvailability_Enforce_ConfiguredBounds_Override_DefaultFalse(t *t
 // and asserts that configured per-upstream bounds still take effect.
 func TestNetworkAvailability_Enforce_MergedDefaults_DoNotMaskConfiguredBounds(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -1074,6 +1196,7 @@ func TestNetworkAvailability_Enforce_MergedDefaults_DoNotMaskConfiguredBounds(t 
 		}},
 	}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1092,7 +1215,7 @@ func TestNetworkAvailability_Enforce_MergedDefaults_DoNotMaskConfiguredBounds(t 
 // Network-level false should disable enforcement regardless of defaults
 func TestNetworkAvailability_Enforce_NetworkFalse_Disables(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -1144,6 +1267,7 @@ func TestNetworkAvailability_Enforce_NetworkFalse_Disables(t *testing.T) {
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123, EnforceBlockAvailability: b(false)}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1162,7 +1286,7 @@ func TestNetworkAvailability_Enforce_NetworkFalse_Disables(t *testing.T) {
 // by enforceBlockAvailability (issue #934).
 func TestCheckUpstreamBlockAvailability_BlockBeyondLatest_ReturnsRetryableError(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1176,9 +1300,10 @@ func TestCheckUpstreamBlockAvailability_BlockBeyondLatest_ReturnsRetryableError(
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest: an explicit "serve only blocks up to the head" bound.
+			// Upper = latest - 1: a moving upper cap below the head exercises
+			// non-retryable distance gating (> MaxRetryableBlockDistance).
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1207,6 +1332,7 @@ func TestCheckUpstreamBlockAvailability_BlockBeyondLatest_ReturnsRetryableError(
 	// Enable enforcement
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123, EnforceBlockAvailability: b(true)}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1234,7 +1360,7 @@ func TestCheckUpstreamBlockAvailability_BlockBeyondLatest_ReturnsRetryableError(
 // Test that small block distance is retryable
 func TestCheckUpstreamBlockAvailability_SmallDistance_IsRetryable(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1248,10 +1374,10 @@ func TestCheckUpstreamBlockAvailability_SmallDistance_IsRetryable(t *testing.T) 
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest: a block just ahead of the head is above this bound but
-			// within MaxRetryableBlockDistance, so the skip is retryable.
+			// Upper = latest - 1: a block ahead of this moving cap within
+			// MaxRetryableBlockDistance is a retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1280,6 +1406,7 @@ func TestCheckUpstreamBlockAvailability_SmallDistance_IsRetryable(t *testing.T) 
 	// Enable enforcement
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123, EnforceBlockAvailability: b(true)}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1331,7 +1458,7 @@ func TestErrUpstreamBlockUnavailable_ContainsDetails(t *testing.T) {
 // Test that ErrUpstreamBlockUnavailable error contains correct details
 func TestCheckUpstreamBlockAvailability_ErrorHasCorrectDetails(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1345,10 +1472,10 @@ func TestCheckUpstreamBlockAvailability_ErrorHasCorrectDetails(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest, so a block beyond the head is rejected and the error
-			// carries the upstream's latest/finalized for diagnostics.
+			// Upper = latest - 1: a block beyond the moving cap is rejected and the
+			// error carries the upstream's latest/finalized for diagnostics.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1377,6 +1504,7 @@ func TestCheckUpstreamBlockAvailability_ErrorHasCorrectDetails(t *testing.T) {
 	// Enable enforcement so block availability is checked
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123, EnforceBlockAvailability: b(true)}}
 	network, _ := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
@@ -1414,10 +1542,12 @@ func TestCheckUpstreamBlockAvailability_ErrorHasCorrectDetails(t *testing.T) {
 //
 // EXPECTED: The upstream should be selected once, fail block availability check, and
 // the error should be recorded. The loop should then exhaust upstreams and return
-// ErrUpstreamsExhausted, NOT spin until context timeout.
+// ErrUpstreamsExhausted, NOT spin until context timeout. The network has a block time
+// sample, so the block is far future and refused at once; before the first sample a
+// report age is unknown and bounds nothing, so the block would wait up to W (spec §6.4).
 func TestRetryableBlockUnavailability_NoInfiniteLoop(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1432,10 +1562,10 @@ func TestRetryableBlockUnavailability_NoInfiniteLoop(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(200 * time.Millisecond),
 			StatePollerDebounce: common.Duration(50 * time.Millisecond),
-			// Upper = latest makes a block just ahead of the head a retryable skip,
+			// Upper = latest - 1 makes a block ahead of the cap a retryable skip,
 			// which is the condition this test exercises for the no-spin guarantee.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1470,10 +1600,12 @@ func TestRetryableBlockUnavailability_NoInfiniteLoop(t *testing.T) {
 		},
 	}
 	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
+	sampleBlockTime(t, network)
 
 	// Request block 0x111188BA = latestBlock(0x11118888) + 50
 	// Distance of 50 is within default MaxRetryableBlockDistance of 128, so this is a RETRYABLE error
@@ -1515,15 +1647,15 @@ func TestRetryableBlockUnavailability_NoInfiniteLoop(t *testing.T) {
 }
 
 // TestHandleBlockSkip_RetryableTriggersStatePollerRefresh verifies that when a
-// block is slightly ahead of the upstream's known latest (retryable case),
-// handleBlockSkip triggers an async PollLatestBlockNumber call. We prove this
-// by using a dynamic gock response: after a baseline of polls during bootstrap,
-// the very next poll still returns the old block (consumed by EvmAssertBlockAvailability),
-// but the poll after that returns a newer block. If handleBlockSkip fires its
-// async poll, the state poller picks up the newer block number.
+// block is ahead of the upstream's known latest within the retryable distance,
+// handleBlockSkip Asks the upstream in the background (spec §6.4, §6.8): the
+// first poll after the bootstrap baseline is that Ask's, takes skipAskDelay
+// and returns a newer block. The request returns before it; the poller then
+// picks the newer block up. The block is beyond the near future, which
+// would wait up to W for the ceiling (§6.4).
 func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1552,6 +1684,8 @@ func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 			// the newer block so we can prove the refresh fired.
 			bn := "0x11118888"
 			if bl > 0 && sinceBaseline >= 1 {
+				// The skip's Ask is slow: the request must not wait on it.
+				time.Sleep(skipAskDelay)
 				bn = "0x11118889"
 			}
 			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"number":"%s","timestamp":"0x6702a8f0"}}`, bn)
@@ -1582,9 +1716,9 @@ func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(120 * time.Second),
 			StatePollerDebounce: common.Duration(1 * time.Nanosecond), // Near-zero debounce so every PollLatestBlockNumber fires (0 is overridden to 5s by defaults)
-			// Upper = latest turns "block just ahead of the head" into a retryable skip.
+			// Upper = latest - 1 turns a block ahead of the moving cap into a retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1617,42 +1751,47 @@ func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 		},
 	}
 	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
+	// Past the cold start, a block this far above fresh reports is future,
+	// beyond the near future: no wait, no Ask (spec §6.4).
+	sampleBlockTime(t, network)
 
 	time.Sleep(100 * time.Millisecond)
 	pollBaseline.Store(latestPollCount.Load())
 	require.Greater(t, pollBaseline.Load(), int64(0), "state poller should have polled during bootstrap")
 
-	// Request block 0x11118889 (1 ahead of latest 0x11118888, retryable)
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000000","0x11118889"]}`))
+	// Request block 0x11118898: 16 ahead of latest 0x11118888, within the
+	// retryable distance (128), above the near future (W / bt + 1 = 4 blocks).
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000000","0x11118898"]}`))
 	req.SetNetwork(network)
 
-	fwdCtx, fwdCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	fwdCtx, fwdCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer fwdCancel()
+	start := time.Now()
 	_, fwdErr := network.Forward(fwdCtx, req)
+	elapsed := time.Since(start)
 	require.Error(t, fwdErr)
+	require.Less(t, elapsed, skipAskDelay/2, "the skipped upstream is Asked in the background: the request never waits on it")
 
-	// Wait for the handleBlockSkip async PollLatestBlockNumber goroutine
-	time.Sleep(300 * time.Millisecond)
-
-	afterPolls := latestPollCount.Load()
-	delta := afterPolls - pollBaseline.Load()
-	// Bounds-only gating no longer force-polls synchronously; handleBlockSkip fires
-	// at least the async refresh poll for a retryable skip.
-	require.GreaterOrEqual(t, delta, int64(1),
-		"retryable block skip should trigger at least 1 async refresh poll after baseline; delta=%d", delta)
+	require.Eventually(t, func() bool { return latestPollCount.Load()-pollBaseline.Load() >= 1 }, 2*skipAskDelay, 20*time.Millisecond,
+		"retryable block skip should trigger at least 1 async refresh poll after baseline")
 
 	// The async poll returned 0x11118889 → state poller should have updated
 	ups, upsErr := upr.GetSortedUpstreams(ctx, util.EvmNetworkId(123), "eth_getBalance")
 	require.NoError(t, upsErr)
 	require.NotEmpty(t, ups)
 	eu := ups[0].(common.EvmUpstream)
-	require.Equal(t, int64(0x11118889), eu.EvmStatePoller().LatestBlock(),
+	require.Eventually(t, func() bool { return eu.EvmStatePoller().LatestBlock() == 0x11118889 }, 2*skipAskDelay, 20*time.Millisecond,
 		"state poller should reflect the updated block from handleBlockSkip's async poll")
 }
+
+// skipAskDelay is how long the skipped upstream's Ask takes in
+// TestHandleBlockSkip_RetryableTriggersStatePollerRefresh.
+const skipAskDelay = 3 * time.Second
 
 // TestHandleBlockSkip_NonRetryableDoesNotTriggerRefresh verifies that when a
 // block is far beyond the upstream's latest (non-retryable case),
@@ -1661,7 +1800,7 @@ func TestHandleBlockSkip_RetryableTriggersStatePollerRefresh(t *testing.T) {
 // never fires an async poll, the state poller never picks up the newer block.
 func TestHandleBlockSkip_NonRetryableDoesNotTriggerRefresh(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1717,9 +1856,9 @@ func TestHandleBlockSkip_NonRetryableDoesNotTriggerRefresh(t *testing.T) {
 			ChainId:             123,
 			StatePollerInterval: common.Duration(120 * time.Second),
 			StatePollerDebounce: common.Duration(1 * time.Nanosecond),
-			// Upper = latest; a block far beyond the head is a non-retryable skip.
+			// Upper = latest - 1; a block far beyond the moving cap is a non-retryable skip.
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 			},
 		},
 	}
@@ -1752,10 +1891,15 @@ func TestHandleBlockSkip_NonRetryableDoesNotTriggerRefresh(t *testing.T) {
 		},
 	}
 	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
 	network.PinUpstreamOrderForTest()
+	// Past the cold start, a block far above fresh reports is future: no
+	// Ask, so every poll after baseline would be handleBlockSkip's. Cold,
+	// the refusal rule Asks the stale report, then the band (spec §6.4).
+	sampleBlockTime(t, network)
 
 	time.Sleep(100 * time.Millisecond)
 	pollBaseline.Store(latestPollCount.Load())

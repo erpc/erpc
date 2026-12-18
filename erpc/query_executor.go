@@ -13,6 +13,7 @@ import (
 
 	bdscommon "github.com/blockchain-data-standards/manifesto/common"
 	"github.com/blockchain-data-standards/manifesto/evm"
+	archevm "github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
@@ -29,9 +30,11 @@ import (
 // order and falls back to the query shim, which builds pages from standard
 // JSON-RPC sub-requests sent through Network.Forward.
 type EvmQueryExecutor struct {
-	network         *Network
-	logger          *zerolog.Logger
-	parentRequestId interface{}
+	network *Network
+	logger  *zerolog.Logger
+	// parent is the eth_query* request: shim sub-requests carry its id and
+	// roll their billing into it (ExecState.RecordSubrequest).
+	parent *common.NormalizedRequest
 	// projectShimPages clears unselected fields on shim pages for gRPC
 	// clients; the JSON renderer reads only the selected fields anyway.
 	projectShimPages bool
@@ -63,6 +66,9 @@ type queryPlan struct {
 	// target is the target number of primary objects per page; 0 is none.
 	target uint32
 	budget queryShimBudget
+	// head is the Head the range was resolved and is checked against (spec
+	// §7): the request's bound to ctx, else the network-wide lane's.
+	head common.EvmHead
 }
 
 type queryShimBudget struct {
@@ -117,8 +123,9 @@ func (qe *EvmQueryExecutor) execute(ctx context.Context, method string, req prot
 	}
 
 	var nativeErr error
+	firstPage := qe.firstPageTimeout(ctx)
 	for _, ups := range natives {
-		err := qe.pipeThrough(ctx, ups, req, onPage)
+		err := qe.pipeThrough(ctx, ups, req, firstPage, onPage)
 		if err == nil {
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String("query.path", "native"), attribute.String("query.upstream", ups.Id()))
 			return nil
@@ -142,6 +149,24 @@ func (qe *EvmQueryExecutor) execute(ctx context.Context, method string, req prot
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String("query.path", "shim"))
 	return qe.runShim(ctx, plan, onPage)
+}
+
+// firstPageTimeout is how long a native upstream may take to send its first
+// page: the timeout of the network failsafe policy that matches the eth_query*
+// request (e.g. `matchMethod: eth_query*`), or 0 for none. The JSON-RPC path
+// skips the network executor, so this is where that policy applies.
+func (qe *EvmQueryExecutor) firstPageTimeout(ctx context.Context) time.Duration {
+	if qe.parent == nil {
+		return 0
+	}
+	fe := qe.network.getFailsafeExecutor(ctx, qe.parent)
+	if fe == nil || fe.timeout == nil {
+		return 0
+	}
+	if d := fe.timeout(ctx, qe.parent); d != nil {
+		return *d
+	}
+	return 0
 }
 
 // nativeUpstreams returns, in selection-policy order (registration order
@@ -245,53 +270,75 @@ func (qe *EvmQueryExecutor) newPlan(ctx context.Context, method string, req prot
 	if params.toBlock != nil {
 		toRef = *params.toBlock
 	}
-
-	resolved := make(map[string]uint64, 2)
-	resolve := func(key, ref string) (uint64, error) {
-		if n, ok := resolved[ref]; ok {
-			return n, nil
-		}
-		var head int64
-		switch ref {
-		case "earliest":
-			return 0, nil
-		case "latest":
-			head = common.EvmHighestLatestBlockNumber(qe.network, ctx)
-		case "finalized":
-			head = common.EvmHighestFinalizedBlockNumber(qe.network, ctx)
-		case "safe":
-			if head = common.EvmHighestFinalizedBlockNumber(qe.network, ctx); head <= 0 {
-				head = common.EvmHighestLatestBlockNumber(qe.network, ctx)
-			}
-		default:
-			n, ok := parseQueryQuantity(ref)
-			if !ok {
-				return 0, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
-			}
-			return n, nil
-		}
-		if head <= 0 {
-			return 0, queryRangeUnavailable("the network has no known %q block yet", ref)
-		}
-		resolved[ref] = uint64(head)
-		return uint64(head), nil
+	// Bad params are answered first: the read of latest below can wait W,
+	// and gRPC hands the request here unchecked.
+	if params.target != nil && *params.target == 0 {
+		return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
 	}
-	from, err := resolve("fromBlock", fromRef)
+	type queryBound struct {
+		tag string
+		num uint64
+	}
+	parseBound := func(key, ref string) (queryBound, error) {
+		switch ref {
+		case "earliest", "latest", "finalized", "safe":
+			return queryBound{tag: ref}, nil
+		}
+		n, ok := parseQueryQuantity(ref)
+		if !ok {
+			return queryBound{}, queryInvalidParams(`%s must be a QUANTITY or one of "latest", "earliest", "safe", "finalized"`, key)
+		}
+		return queryBound{num: n}, nil
+	}
+	fromB, err := parseBound("fromBlock", fromRef)
 	if err != nil {
 		return nil, err
 	}
-	to, err := resolve("toBlock", toRef)
+	toB, err := parseBound("toBlock", toRef)
+	if err != nil {
+		return nil, err
+	}
+	if fromB.tag == "finalized" || toB.tag == "finalized" {
+		qe.network.refreshFinalized(ctx, requestSelector(ctx))
+	}
+	if fromB.tag == "latest" || toB.tag == "latest" {
+		qe.network.readLatest(ctx)
+	}
+	h := common.EvmHeadOf(qe.network, ctx, nil)
+	resolve := func(b queryBound) (uint64, error) {
+		var head int64
+		switch b.tag {
+		case "":
+			return b.num, nil
+		case "earliest":
+			return 0, nil
+		case "latest":
+			head = h.Latest
+		case "finalized":
+			head = h.Finalized
+		case "safe":
+			if head = h.Finalized; head <= 0 {
+				head = h.Latest
+			}
+		}
+		if head <= 0 {
+			return 0, queryRangeUnavailable("the network has no known %q block yet", b.tag)
+		}
+		return uint64(head), nil
+	}
+	from, err := resolve(fromB)
+	if err != nil {
+		return nil, err
+	}
+	to, err := resolve(toB)
 	if err != nil {
 		return nil, err
 	}
 	if err := evm.ValidateQueryRange(params.order, from, to); err != nil {
 		return nil, err
 	}
-	plan := &queryPlan{method: method, req: req, desc: desc, from: from, to: to, budget: budget}
+	plan := &queryPlan{method: method, req: req, desc: desc, from: from, to: to, budget: budget, head: h}
 	if params.target != nil {
-		if *params.target == 0 {
-			return nil, queryInvalidParams("target must be a QUANTITY of at least 0x1")
-		}
 		plan.target = *params.target
 	}
 	trace.SpanFromContext(ctx).SetAttributes(
@@ -349,16 +396,25 @@ func servesAll(u common.Upstream, sets [][]string) bool {
 }
 
 // checkAvailability fails with -32001 when a block of the resolved range is
-// above the network's highest known block, or outside the union of the
-// availability windows of the upstreams that can serve the method (natively
-// or through the shim sub-requests).
+// one the refusal rule calls future (spec §6.4: above the ceiling plus its
+// age in blocks, the ceiling Asked first when stale, a near-future block
+// waiting up to W for it), or outside the union of the availability
+// windows of the upstreams that can serve the method (natively or through
+// the shim sub-requests).
 func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan, natives []common.Upstream, shimEnabled bool) error {
 	lo, hi := p.from, p.to
 	if p.desc {
 		lo, hi = p.to, p.from
 	}
-	if latest := common.EvmHighestLatestBlockNumber(qe.network, ctx); latest > 0 && hi > uint64(latest) {
-		return queryRangeUnavailable("block %#x is above the highest known block %#x", hi, latest)
+	if hi <= math.MaxInt64 {
+		v := archevm.DecideHeadRefusal(ctx, qe.network, p.head, requestSelector(ctx), int64(hi), true, nil)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if v.Rule == common.HeadFuture {
+			qe.network.countHeadRefusal(v.FutureRule())
+			return queryRangeUnavailable("block %#x is above the highest known block %#x", hi, v.Ceiling)
+		}
 	}
 
 	type window struct{ lo, hi int64 }
@@ -370,6 +426,9 @@ func (qe *EvmQueryExecutor) checkAvailability(ctx context.Context, p *queryPlan,
 			return
 		}
 		minBound, maxBound := eu.EvmBlockAvailabilityBounds()
+		if isHeadUpperBound(u) {
+			maxBound = math.MaxInt64
+		}
 		windows = append(windows, window{minBound, maxBound})
 	}
 	for _, u := range natives {
@@ -437,10 +496,33 @@ func queryUnavailable(format string, args ...interface{}) error {
 	return status.Errorf(codes.Unavailable, format, args...)
 }
 
+// queryTransient reports whether err is a slow or rate-limited read: a
+// native upstream's deadline, BDS TIMEOUT_ERROR or RATE_LIMITED, or an erpc
+// rate limit or capacity refusal (on the query request itself or on a shim
+// sub-request). A retry reads the same range, so it must not carry MIP-16
+// -32005 (gRPC RESOURCE_EXHAUSTED): that code makes a client stop paging, and
+// is for a budget that fromBlock alone exceeds.
+func queryTransient(err error) bool {
+	var baseErr *bdscommon.BaseError
+	if !errors.As(err, &baseErr) {
+		st, ok := status.FromError(err)
+		if !ok {
+			return common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded,
+				common.ErrCodeAuthRateLimitRuleExceeded, common.ErrCodeProjectRateLimitRuleExceeded,
+				common.ErrCodeNetworkRateLimitRuleExceeded, common.ErrCodeUpstreamRateLimitRuleExceeded)
+		}
+		if baseErr, ok = bdscommon.FromGRPCStatus(st); !ok {
+			return st.Code() == codes.DeadlineExceeded
+		}
+	}
+	return baseErr.Code == bdscommon.ErrorCode_TIMEOUT_ERROR || baseErr.Code == bdscommon.ErrorCode_RATE_LIMITED
+}
+
 // queryJsonRpcError converts an executor failure to the JSON-RPC error the
-// HTTP server renders, with the exact MIP-16 code. Errors that carry no
-// MIP-16 meaning (upstream failures, timeouts of sub-requests, auth) pass
-// through unchanged for the usual erpc normalization.
+// HTTP server renders, with the exact MIP-16 code. A transient failure is
+// erpc's retryable server error -32603. Other errors that carry no MIP-16
+// meaning (upstream failures, auth) pass through unchanged for the usual erpc
+// normalization.
 func queryJsonRpcError(err error) error {
 	if err == nil {
 		return nil
@@ -451,6 +533,12 @@ func queryJsonRpcError(err error) error {
 	switch {
 	case errors.As(err, &paramsErr):
 		code = evm.JsonRpcCodeInvalidParams
+	case queryTransient(err):
+		// The cause is joined, not chained: TranslateToJsonRpcException
+		// follows a chained cause to the sub-request's UpstreamsExhausted and
+		// answers that bundle's dominant code, -32005 for a 429. A joined
+		// cause still gives the HTTP status, 429 for an upstream 429.
+		return common.NewErrJsonRpcExceptionInternal(evm.JsonRpcCodeInternalError, common.JsonRpcErrorNumber(evm.JsonRpcCodeInternalError), message, errors.Join(err), nil)
 	case errors.As(err, &baseErr):
 		code = evm.QueryErrorCode(baseErr)
 		message = baseErr.Message
@@ -469,20 +557,30 @@ func queryJsonRpcError(err error) error {
 
 // queryGrpcError converts an executor failure to the gRPC status a client
 // gets: the MIP-16 status of a MIP-16 condition, a native upstream's own
-// status, else erpc's error mapping.
+// status, else erpc's error mapping; UNAVAILABLE in place of a transient
+// RESOURCE_EXHAUSTED.
 func queryGrpcError(err error) error {
+	if err == nil {
+		return nil
+	}
 	var paramsErr *evm.QueryParamsError
 	var baseErr *bdscommon.BaseError
+	var st *status.Status
 	switch {
 	case errors.As(err, &paramsErr):
 		return status.Error(codes.InvalidArgument, paramsErr.Error())
 	case errors.As(err, &baseErr):
-		return baseErr.ToGRPCStatus().Err()
+		st = baseErr.ToGRPCStatus()
+	default:
+		var ok bool
+		if st, ok = status.FromError(err); !ok {
+			st = status.Convert(grpcStatusOf(err))
+		}
 	}
-	if st, ok := status.FromError(err); ok {
-		return st.Err()
+	if st.Code() == codes.ResourceExhausted && queryTransient(err) {
+		return status.Error(codes.Unavailable, st.Message())
 	}
-	return grpcStatusOf(err)
+	return st.Err()
 }
 
 func queryCodeOfGrpc(code codes.Code) int {
@@ -493,7 +591,7 @@ func queryCodeOfGrpc(code codes.Code) int {
 		return evm.JsonRpcCodeResourceNotFound
 	case codes.Unimplemented:
 		return evm.JsonRpcCodeMethodNotSupported
-	case codes.ResourceExhausted, codes.DeadlineExceeded:
+	case codes.ResourceExhausted:
 		return evm.JsonRpcCodeLimitExceeded
 	}
 	return evm.JsonRpcCodeInternalError
@@ -565,7 +663,7 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 	defer span.End()
 
 	if err := n.acquireRateLimitPermit(ctx, req); err != nil {
-		return nil, err
+		return nil, queryJsonRpcError(err)
 	}
 	jrq, err := req.JsonRpcRequest(ctx)
 	if err != nil {
@@ -585,7 +683,7 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 
 	lg := n.logger.With().Str("method", method).Interface("id", req.ID()).Logger()
 	executor := NewEvmQueryExecutor(n, &lg)
-	executor.parentRequestId = req.ID()
+	executor.parent = req
 	var page proto.Message
 	err = executor.Execute(ctx, queryReq, func(p proto.Message) error {
 		page = p
@@ -602,5 +700,5 @@ func (n *Network) forwardQuery(ctx context.Context, req *common.NormalizedReques
 	if err != nil {
 		return nil, err
 	}
-	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr), nil
+	return common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).SetSource(common.SourceQuery), nil
 }

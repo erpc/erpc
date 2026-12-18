@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 func init() {
@@ -30,7 +29,7 @@ func TestDynamoDBConnectorInitialization(t *testing.T) {
 		req := testcontainers.ContainerRequest{
 			Image:        "amazon/dynamodb-local",
 			ExposedPorts: []string{"8000/tcp"},
-			WaitingFor:   wait.ForListeningPort("8000/tcp"),
+			WaitingFor:   dynamoLocalReady(),
 		}
 		ddbC, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 			ContainerRequest: req,
@@ -132,7 +131,7 @@ func TestDynamoDBConnectorReverseIndex(t *testing.T) {
 	req := testcontainers.ContainerRequest{
 		Image:        "amazon/dynamodb-local",
 		ExposedPorts: []string{"8000/tcp"},
-		WaitingFor:   wait.ForListeningPort("8000/tcp"),
+		WaitingFor:   dynamoLocalReady(),
 	}
 	ddbC, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
@@ -256,7 +255,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 	req := testcontainers.ContainerRequest{
 		Image:        "amazon/dynamodb-local",
 		ExposedPorts: []string{"8000/tcp"},
-		WaitingFor:   wait.ForListeningPort("8000/tcp"),
+		WaitingFor:   dynamoLocalReady(),
 	}
 	ddbC, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
@@ -305,7 +304,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 		lockTTL := 5 * time.Second
 
 		// Lock should be acquired immediately
-		lock, err := connector.Lock(ctx, lockKey, lockTTL)
+		lock, err := connector.Lock(ctx, lockKey, lockTTL, 0)
 		require.NoError(t, err, "should acquire lock without waiting")
 		require.NotNil(t, lock, "lock should not be nil")
 
@@ -336,7 +335,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 		// Try to acquire the lock with a longer timeout
 		// It should succeed after waiting for the existing lock to expire
 		start := time.Now()
-		lock, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(ctx, lockKey, 5*time.Second, 5*time.Second)
 		timeToAcquire := time.Since(start)
 
 		require.NoError(t, err, "should eventually acquire lock")
@@ -369,7 +368,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 		start := time.Now()
 		lctx, lcancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer lcancel()
-		lock, err := connector.Lock(lctx, lockKey, 100*time.Second)
+		lock, err := connector.Lock(lctx, lockKey, 100*time.Second, time.Minute)
 		timeSpent := time.Since(start)
 
 		require.Error(t, err, "lock acquisition should time out")
@@ -408,7 +407,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 
 		// Try to lock with the cancellable context
 		start := time.Now()
-		lock, err := connector.Lock(cancelCtx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(cancelCtx, lockKey, 5*time.Second, time.Minute)
 		timeSpent := time.Since(start)
 
 		require.Error(t, err, "lock acquisition should be cancelled")
@@ -439,7 +438,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 
 		// Try to acquire the lock - should succeed immediately despite record existing
 		start := time.Now()
-		lock, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		timeSpent := time.Since(start)
 
 		require.NoError(t, err, "should acquire lock immediately")
@@ -455,7 +454,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 		lockKey := "test-lock-6"
 
 		// First acquire a lock with this process
-		lock1, err := connector.Lock(ctx, lockKey, 10*time.Second)
+		lock1, err := connector.Lock(ctx, lockKey, 10*time.Second, 0)
 		require.NoError(t, err, "should acquire first lock")
 		require.NotNil(t, lock1, "lock1 should not be nil")
 
@@ -467,7 +466,7 @@ func TestDynamoDBDistributedLocking(t *testing.T) {
 
 		// Try to acquire the same lock - should succeed after the first one is unlocked
 		start := time.Now()
-		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second, 5*time.Second)
 		timeSpent := time.Since(start)
 
 		require.NoError(t, err, "should acquire second lock after waiting")

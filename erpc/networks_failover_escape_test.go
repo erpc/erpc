@@ -81,11 +81,12 @@ func mockEthCallReturning(host string, resultHex string) {
 		JSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":"%s"}`, resultHex)))
 }
 
-// headBoundedAvailability makes an upstream serve only blocks up to its
-// polled head; the availability gate has no such implicit bound.
+// headBoundedAvailability sets a moving upper lag margin (latest - 1) so
+// failover-escape tests can trigger retryable and non-retryable availability
+// skips deterministically.
 func headBoundedAvailability() *common.EvmBlockAvailabilityConfig {
 	return &common.EvmBlockAvailabilityConfig{
-		Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+		Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(1)},
 	}
 }
 
@@ -165,9 +166,7 @@ func buildFailoverNetwork(
 			EvalInterval: 0,
 		},
 	}
-	if opts.enableFailover {
-		networkConfig.Failover = &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(true)}
-	}
+	networkConfig.Failover = &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(opts.enableFailover)}
 	networkConfig.Failsafe = opts.failsafe
 	if opts.network != nil {
 		opts.network(networkConfig)
@@ -179,6 +178,7 @@ func buildFailoverNetwork(
 	}
 
 	network, err := NewNetwork(ctx, &log.Logger, "main", networkConfig, rlr, upr, mt, policyEngine)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 
 	upr.Bootstrap(ctx)
@@ -272,14 +272,14 @@ func ethCallRequest(id int, blockHex string) *common.NormalizedRequest {
 // escalates to the fallback tier.
 func TestFailover_EscapeHatch(t *testing.T) {
 	t.Run("EscapesToFallbackOnFirstFailingRequest", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Primaries at 1000 skip block 1002; the fallbacks at 1002 serve it.
+		// Primaries at 1000 (cap 999) skip block 1002; fallbacks at 1003 (cap 1002) serve it.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -305,13 +305,13 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("NoEscapeWhenPrimariesHealthy", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -338,7 +338,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("NoEscapeWhenFailoverDisabled", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -346,7 +346,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// on its own; only the escape counter is asserted.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: false,   // <-- disabled
 		})
 
@@ -365,7 +365,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("OnlyEscalatesOncePerRequest", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -394,7 +394,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("EscapesOnNonRetryableGateSkip", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -432,14 +432,14 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("EscapesOnEmptyishGetBlockByNumber", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Every upstream reports 1002, but the primaries return null for it.
+		// Every upstream reports 1003 (cap 1002), but the primaries return null for it.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 			mocks: func() {
 				nullBlock := `{"jsonrpc":"2.0","id":1,"result":null}`
@@ -483,7 +483,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 
 		jrr, err := resp.JsonRpcResponse()
 		require.NoError(t, err)
-		require.False(t, jrr.IsResultEmptyish(), "fallback must return a non-null block header")
+		require.Equal(t, common.ResultPresent, resp.ResultPresence(), "fallback must return a non-null block header")
 		num, err := jrr.PeekStringByPath(ctx, "number")
 		require.NoError(t, err)
 		assert.Equal(t, "0x3ea", num)
@@ -497,15 +497,15 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("NoEscapeOnErrorNonRetryableTowardNetwork", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Every provider returns the same verdict for this error, so sweeping
 		// the fallbacks cannot help.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: true,
 			mocks: func() {
 				mockEthCallError("rpc1.localhost", -32000, "sender is over rate limit")
@@ -525,7 +525,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("NoEscapeOnNullReceipt", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -565,15 +565,15 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("UseUpstreamPinLimitsTheEscape", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Primaries at 1000 skip block 1002; the fallbacks at 1002 could serve
-		// it, but a pin that excludes them must keep the request off them.
+		// Primaries at 1000 (cap 999) skip block 1002; fallbacks at 1003 (cap 1002)
+		// could serve it, but a pin that excludes them must keep the request off them.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 			primaryLatest:  "0x3e8", // 1000
-			fallbackLatest: "0x3ea", // 1002
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 		})
 
@@ -605,15 +605,15 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("KeepsTheRoutedEmptyAnswerWhenFallbacksFail", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// The primaries answer null for block 1002 and the fallbacks fail
 		// retryably, with no retry left: the client must still get the null.
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3ea", // 1002
-			fallbackLatest: "0x3ea", // 1002
+			primaryLatest:  "0x3eb", // 1003
+			fallbackLatest: "0x3eb", // 1003
 			enableFailover: true,
 			failsafe: []*common.FailsafeConfig{{
 				MatchMethod: "*",
@@ -647,15 +647,15 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		require.NotNil(t, resp)
 		defer resp.Release()
 
-		jrr, err := resp.JsonRpcResponse()
+		_, err = resp.JsonRpcResponse()
 		require.NoError(t, err)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 		assert.Contains(t, []string{"primary-1", "primary-2"}, resp.UpstreamId())
 		assert.Equal(t, before+1, promUtil.ToFloat64(counter), "the escape must still have been tried")
 	})
 
 	t.Run("DoesNotResweepFallbacksAlreadyTried", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -663,8 +663,8 @@ func TestFailover_EscapeHatch(t *testing.T) {
 		// list, so the sweep has tried them before the escape is considered.
 		var fallbackHits atomic.Int64
 		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
-			primaryLatest:  "0x3e8",
-			fallbackLatest: "0x3e8",
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
 			enableFailover: true,
 			noPolicy:       true,
 			mocks: func() {
@@ -703,7 +703,7 @@ func TestFailover_EscapeHatch(t *testing.T) {
 	})
 
 	t.Run("ConcurrentHedgesEscalateAtMostOnce", func(t *testing.T) {
-		defer util.ResetGock()
+		t.Cleanup(util.ResetGock)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -768,7 +768,7 @@ func mockEthCallError(host string, code int, message string) {
 // ErrUpstreamsExhausted, which consensus counts as "no attempt", rather than
 // the raw skip error.
 func TestNetwork_ConsensusSlotSkippedByBlockAvailability(t *testing.T) {
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -788,4 +788,371 @@ func TestNetwork_ConsensusSlotSkippedByBlockAvailability(t *testing.T) {
 		resp.Release()
 	}
 	assert.True(t, common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted), "got %v", err)
+}
+
+func TestNetwork_CapableUpstreamsAndThrottleDemotion(t *testing.T) {
+	t.Run("CapabilitySubsetLane_RespectsPolicyAndKeepsStickyPrimary", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var primary1Calls, primary2TraceCalls, fb1TraceCalls, fb2TraceCalls atomic.Int32
+		network, upsList, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
+			enableFailover: true,
+			configure: func(cfgs []*common.UpstreamConfig) {
+				// primary-1 ignores trace_block; primary-2, fallback-1, fallback-2 serve it.
+				cfgs[0].IgnoreMethods = []string{"trace_block"}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				// Network-wide policy picks only the fastest primary (primary-1),
+				// leaving zero trace_block-capable upstreams in the main order.
+				cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+					EvalInterval: 0,
+					EvalFunc: `(upstreams, ctx) => {
+						const uncordoned = upstreams.removeCordoned();
+						return uncordoned
+							.excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
+							.whenEmpty(() => uncordoned)
+							.preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
+							.sortByScore(PREFER_FASTEST)
+							.stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
+							.take(1);
+					}`,
+				}
+			},
+			mocks: func() {
+				gock.New("http://rpc1.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc1.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						primary1Calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1111"}`))
+
+				gock.New("http://rpc2.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc2.localhost" || !strings.Contains(util.SafeReadBody(r), "trace_block") {
+							return false
+						}
+						primary2TraceCalls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"type":"call","from":"primary-2"}]}`))
+
+				gock.New("http://rpc3.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc3.localhost" || !strings.Contains(util.SafeReadBody(r), "trace_block") {
+							return false
+						}
+						fb1TraceCalls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"type":"call","from":"fallback-1"}]}`))
+
+				gock.New("http://rpc4.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc4.localhost" || !strings.Contains(util.SafeReadBody(r), "trace_block") {
+							return false
+						}
+						fb2TraceCalls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"type":"call","from":"fallback-2"}]}`))
+			},
+		})
+
+		upsByID := map[string]*upstream.Upstream{}
+		for _, u := range upsList {
+			upsByID[u.Id()] = u
+		}
+		// Seed primary-1 fastest so wildcard .take(1) picks only primary-1;
+		// cordon fallback-2 so removeCordoned keeps it out.
+		for range 50 {
+			mt.RecordUpstreamRequest(upsByID["primary-1"], "*", common.DataFinalityStateUnknown)
+			mt.RecordUpstreamDuration(upsByID["primary-1"], "*", 5*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "test")
+			mt.RecordUpstreamRequest(upsByID["primary-2"], "*", common.DataFinalityStateUnknown)
+			mt.RecordUpstreamDuration(upsByID["primary-2"], "*", 500*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "test")
+		}
+		mt.Cordon(upsByID["fallback-2"], "*", "maintenance")
+		policy.AdvanceEvalNowForTest(network.policyEngine, network.networkId, "*", 60*time.Second)
+		policy.TickForTest(network.policyEngine, network.networkId, "*")
+
+		// trace_block has 0 capable upstreams in the wildcard order ([primary-1]),
+		// so selectionOrder evaluates the capability-subset lane on [primary-2, fallback-1, fallback-2]:
+		// removeCordoned drops fallback-2, preferTag('!tier:fallback') picks primary-2.
+		traceReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"trace_block","params":["0x1"]}`))
+		traceReq.SetNetwork(network)
+		resp, err := network.Forward(ctx, traceReq)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, "primary-2", resp.UpstreamId())
+		resp.Release()
+		assert.Equal(t, int32(1), primary2TraceCalls.Load())
+		assert.Equal(t, int32(0), fb1TraceCalls.Load(), "preferTag('!tier:fallback') must keep fallback-1 unused")
+		assert.Equal(t, int32(0), fb2TraceCalls.Load(), "removeCordoned must keep cordoned fallback-2 unused")
+
+		// Network-wide sticky primary remains primary-1 for eth_call.
+		policy.TickForTest(network.policyEngine, network.networkId, "*")
+		callReq := ethCallRequest(2, "0x3e8")
+		callReq.SetNetwork(network)
+		callResp, err := network.Forward(ctx, callReq)
+		require.NoError(t, err)
+		require.NotNil(t, callResp)
+		assert.Equal(t, "primary-1", callResp.UpstreamId())
+		callResp.Release()
+		assert.Equal(t, int32(1), primary1Calls.Load())
+	})
+
+	t.Run("StatefulMethod_NotRescuedAndNotEscaped", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var primary2FilterCalls, fb1FilterCalls atomic.Int32
+		network, upsList, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e8",
+			fallbackLatest: "0x3e8",
+			enableFailover: true,
+			configure: func(cfgs []*common.UpstreamConfig) {
+				// primary-1 ignores eth_newFilter (supports polling only);
+				// primary-2 and fallback-1 serve eth_newFilter.
+				cfgs[0].IgnoreMethods = []string{"eth_newFilter"}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				require.NoError(t, cfg.SetDefaults(nil, nil))
+				cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+					EvalInterval: 0,
+					EvalFunc:     `(upstreams, _ctx) => upstreams.byId('primary-1')`,
+				}
+			},
+			mocks: func() {
+				gock.New("http://rpc2.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc2.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_newFilter") {
+							return false
+						}
+						primary2FilterCalls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xfilter2"}`))
+
+				gock.New("http://rpc3.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc3.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_newFilter") {
+							return false
+						}
+						fb1FilterCalls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xfilterfb"}`))
+			},
+		})
+		_ = upsList
+		_ = mt
+		policy.TickForTest(network.policyEngine, network.networkId, "*")
+
+		// 1. Pre-dispatch capability-subset lane must NOT substitute primary-2
+		// for stateful eth_newFilter when the policy selected primary-1.
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_newFilter","params":[{}]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		if resp != nil {
+			resp.Release()
+		}
+		require.Error(t, err)
+		assert.Equal(t, int32(0), primary2FilterCalls.Load(), "stateful method must not be rescued onto excluded primary-2")
+		assert.Equal(t, int32(0), fb1FilterCalls.Load(), "stateful method must not escape to fallback-1")
+
+		// 2. When the single targeted upstream serves eth_newFilter and returns
+		// HTTP 429, failover.onDefaultsExhausted must NOT escape to fallback-1.
+		gock.New("http://rpc2.localhost").Post("").Times(1).
+			Filter(func(r *http.Request) bool {
+				return r.URL.Host == "rpc2.localhost" && strings.Contains(util.SafeReadBody(r), "eth_newBlockFilter")
+			}).
+			Reply(429).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"rate limit"}}`))
+		gock.New("http://rpc3.localhost").Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != "rpc3.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_newBlockFilter") {
+					return false
+				}
+				fb1FilterCalls.Add(1)
+				return true
+			}).
+			Reply(200).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xfilterfb"}`))
+
+		policy.OverrideOrderForTest(network.policyEngine, network.networkId, "primary-2")
+		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_newBlockFilter","params":[]}`))
+		req2.SetNetwork(network)
+		resp2, err2 := network.Forward(ctx, req2)
+		if resp2 != nil {
+			resp2.Release()
+		}
+		require.Error(t, err2)
+		assert.Equal(t, int32(0), fb1FilterCalls.Load(), "stateful eth_newBlockFilter must not escape to fallback-1 on 429")
+	})
+
+	t.Run("DefaultPolicy_ThrottleDemotionRetries429", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var primary1Calls, primary2Calls atomic.Int32
+		network, upsList, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
+			enableFailover: false,
+			mocks: func() {
+				// First call to primary-1 succeeds; second returns 429.
+				gock.New("http://rpc1.localhost").Post("").Times(1).
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc1.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						primary1Calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1111"}`))
+				gock.New("http://rpc1.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc1.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						primary1Calls.Add(1)
+						return true
+					}).
+					Reply(429).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"rate limited"}}`))
+
+				gock.New("http://rpc2.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc2.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						primary2Calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x2222"}`))
+			},
+		})
+
+		upsByID := map[string]*upstream.Upstream{}
+		for _, u := range upsList {
+			upsByID[u.Id()] = u
+		}
+		// Seed primary-1 healthy, primary-2 heavily throttled (>40% even with
+		// state-poller traffic) and synced.
+		for range 50 {
+			mt.RecordUpstreamRequest(upsByID["primary-1"], "*", common.DataFinalityStateUnknown)
+			mt.RecordUpstreamDuration(upsByID["primary-1"], "*", 10*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "test")
+		}
+		for range 60 {
+			mt.RecordUpstreamRequest(upsByID["primary-2"], "*", common.DataFinalityStateUnknown)
+			mt.RecordUpstreamRemoteRateLimited(ctx, upsByID["primary-2"], "*", nil)
+		}
+		policy.TickForTest(network.policyEngine, network.networkId, "*")
+
+		// 1. Healthy primary-1 serves normal traffic; demoted primary-2 gets 0 hits.
+		req1 := ethCallRequest(1, "0x3e8")
+		req1.SetNetwork(network)
+		resp1, err := network.Forward(ctx, req1)
+		require.NoError(t, err)
+		require.NotNil(t, resp1)
+		assert.Equal(t, "primary-1", resp1.UpstreamId())
+		resp1.Release()
+		assert.Equal(t, int32(1), primary1Calls.Load())
+		assert.Equal(t, int32(0), primary2Calls.Load())
+
+		// 2. When primary-1 returns HTTP 429, Forward retries on demoted primary-2
+		// in the same loop and succeeds.
+		req2 := ethCallRequest(2, "0x3e8")
+		req2.SetNetwork(network)
+		resp2, err := network.Forward(ctx, req2)
+		require.NoError(t, err)
+		require.NotNil(t, resp2)
+		assert.Equal(t, "primary-2", resp2.UpstreamId())
+		resp2.Release()
+		assert.Equal(t, int32(1), primary2Calls.Load())
+	})
+
+	t.Run("DefaultOnFailoverEscape_UsesPrepareCandidatesGasCap", func(t *testing.T) {
+		t.Cleanup(util.ResetGock)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var fb1Calls, fb2Calls atomic.Int32
+		network, _, _ := setupFailoverFixture(t, ctx, failoverFixtureOpts{
+			primaryLatest:  "0x3e9",
+			fallbackLatest: "0x3e9",
+			configure: func(cfgs []*common.UpstreamConfig) {
+				// fallback-1 (first in registry) has 50M gas cap; fallback-2 has 600M.
+				// Turn off shadow probes on fallbacks so only client escape calls are counted.
+				cfgs[2].Evm.CallGasCap = 50_000_000
+				cfgs[2].Routing = &common.UpstreamRoutingConfig{Probe: common.ProbeModeOff}
+				cfgs[3].Evm.CallGasCap = 600_000_000
+				cfgs[3].Routing = &common.UpstreamRoutingConfig{Probe: common.ProbeModeOff}
+			},
+			network: func(cfg *common.NetworkConfig) {
+				// Omit Failover entirely to verify onDefaultsExhausted defaults to true.
+				cfg.Failover = nil
+			},
+			mocks: func() {
+				for _, host := range []string{"rpc1.localhost", "rpc2.localhost"} {
+					host := host
+					gock.New("http://" + host).Post("").Persist().
+						Filter(func(r *http.Request) bool {
+							return r.URL.Host == host && strings.Contains(util.SafeReadBody(r), "eth_call")
+						}).
+						Reply(429).
+						JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"rate limited"}}`))
+				}
+				gock.New("http://rpc3.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc3.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						fb1Calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x3333"}`))
+				gock.New("http://rpc4.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "rpc4.localhost" || !strings.Contains(util.SafeReadBody(r), "eth_call") {
+							return false
+						}
+						fb2Calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x4444"}`))
+			},
+		})
+		policy.TickForTest(network.policyEngine, network.networkId, "*")
+
+		// 100M gas eth_call exceeds fallback-1's 50M cap; prepareCandidates must
+		// put fallback-2 (600M cap) ahead of fallback-1 on the default-on escape.
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","gas":"0x5f5e100"},"0x3e8"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, "fallback-2", resp.UpstreamId())
+		resp.Release()
+		assert.Equal(t, int32(0), fb1Calls.Load(), "gas-short fallback-1 must be ordered after fallback-2")
+		assert.Equal(t, int32(1), fb2Calls.Load())
+	})
 }

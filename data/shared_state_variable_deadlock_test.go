@@ -33,7 +33,7 @@ func TestConcurrentOperationsNoDeadlock(t *testing.T) {
 	require.NoError(t, err)
 
 	ctr := ssr.GetCounterInt64("concurrent-test", 1024).(*counterInt64)
-	ctr.value.Store(10)
+	ctr.storeValue(10)
 
 	// Run many concurrent operations
 	var wg sync.WaitGroup
@@ -45,7 +45,7 @@ func TestConcurrentOperationsNoDeadlock(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < 10; j++ {
-				result := ctr.TryUpdate(ctx, int64(id*100+j))
+				result := ctr.TryUpdate(ctx, int64(id*100+j), time.Now())
 				if result > 0 {
 					completed.Add(1)
 				}
@@ -61,7 +61,7 @@ func TestConcurrentOperationsNoDeadlock(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 10; j++ {
 				result, _ := ctr.TryUpdateIfStale(ctx, 200*time.Millisecond, func(ctx context.Context) (int64, error) {
-					current := ctr.value.Load()
+					current := ctr.GetValue()
 					return current + int64(id+1), nil
 				})
 				if result > 0 {
@@ -112,7 +112,7 @@ func TestLockOrderSimulation_OldBuggyBehavior(t *testing.T) {
 	require.NoError(t, err)
 
 	ctr := ssr.GetCounterInt64("deadlock-test", 1024).(*counterInt64)
-	ctr.value.Store(10)
+	ctr.storeValue(10)
 
 	// Track completion
 	var completed atomic.Int32
@@ -128,7 +128,7 @@ func TestLockOrderSimulation_OldBuggyBehavior(t *testing.T) {
 		lockCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cancel()
 
-		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second)
+		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second, 0)
 		if err != nil {
 			t.Logf("Goroutine 1 (OLD behavior): Failed to acquire distributed lock: %v", err)
 			return
@@ -170,7 +170,7 @@ func TestLockOrderSimulation_OldBuggyBehavior(t *testing.T) {
 		lockCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cancel()
 
-		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second)
+		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second, time.Second)
 		if err != nil {
 			t.Logf("Goroutine 2 (TryUpdate): Failed to acquire distributed lock: %v", err)
 			ctr.updateMu.Unlock()

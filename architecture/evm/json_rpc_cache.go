@@ -24,6 +24,10 @@ type EvmJsonRpcCache struct {
 	policies  []*data.CachePolicy
 	logger    *zerolog.Logger
 
+	// cachingStrategy is the write-side admission default (see
+	// common.AllowsCacheWrite). Combined with resp.Cacheable() at Set.
+	cachingStrategy common.CachingStrategy
+
 	// Compression settings
 	compressionEnabled   bool
 	compressionThreshold int
@@ -68,9 +72,14 @@ func NewEvmJsonRpcCache(ctx context.Context, logger *zerolog.Logger, cfg *common
 		policies = append(policies, policy)
 	}
 
+	strategy := cfg.CachingStrategy
+	if strategy == "" {
+		strategy = common.CachingStrategyDefaultAllow
+	}
 	cache := &EvmJsonRpcCache{
-		policies: policies,
-		logger:   logger,
+		policies:        policies,
+		logger:          logger,
+		cachingStrategy: strategy,
 	}
 
 	// Initialize compression if configured
@@ -141,6 +150,7 @@ func (c *EvmJsonRpcCache) WithProjectId(projectId string) *EvmJsonRpcCache {
 		logger:               &lg,
 		policies:             c.policies,
 		projectId:            projectId,
+		cachingStrategy:      c.cachingStrategy,
 		compressionEnabled:   c.compressionEnabled,
 		compressionThreshold: c.compressionThreshold,
 		compressionLevel:     c.compressionLevel,
@@ -183,7 +193,7 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	)
 	defer span.End()
 
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
 		)
@@ -200,18 +210,18 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 
 	ntwId := req.NetworkId()
 	finState := req.Finality(ctx)
-	policies, err := c.findGetPolicies(ntwId, rpcReq.Method, rpcReq.Params, finState)
+	policyGroups, err := c.findGetPolicyGroups(ntwId, rpcReq.Method, rpcReq.Params, cacheFinalities(ctx, req, finState, true))
 	span.SetAttributes(
 		attribute.String("request.method", rpcReq.Method),
 		attribute.String("request.finality", finState.String()),
-		attribute.Int("cache.policies_matched", len(policies)),
+		attribute.Int("cache.policies_matched", len(policyGroups)),
 	)
 	if err != nil {
 		common.SetTraceSpanError(policySpan, err)
 		policySpan.End()
 		return nil, err
 	}
-	if len(policies) == 0 {
+	if len(policyGroups) == 0 || finState == common.DataFinalityStateFinalized && revertedFinal(ctx, req) {
 		telemetry.MetricCacheGetSkippedTotal.WithLabelValues(
 			c.projectId,
 			req.NetworkLabel(),
@@ -224,10 +234,13 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 
 	policySpan.End()
 
-	// Fan out cache reads in parallel across matching connectors. findGetPolicies
-	// already deduped by connector, so each policy here represents a unique
-	// connector. First accepted hit cancels peers; if every connector confirms
-	// a miss (or errors/rejects), the request falls through to the upstream layer.
+	// Fan out cache reads in parallel across matching connectors. Each
+	// connectorPolicyGroup performs a single fetch per connector while
+	// preserving all matching policies for that connector (so e.g. an
+	// empty:only policy and an empty:ignore policy sharing one connector both
+	// evaluate the fetched value). First accepted hit cancels peers; if every
+	// connector confirms a miss (or errors/rejects), the request falls through
+	// to the upstream layer.
 	type fanResult struct {
 		jrr        *common.JsonRpcResponse
 		policy     *data.CachePolicy
@@ -253,22 +266,29 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 	// Buffer sized to the worst-case spawn count so late peers (after we've
 	// already taken a winner) can post their result without blocking — we
 	// don't drain stragglers; we let them GC with the channel.
-	results := make(chan fanResult, len(policies))
+	results := make(chan fanResult, len(policyGroups))
 	spawned := 0
 
 	useUpstream := useUpstreamSelector(req)
-	for _, p := range policies {
-		conn := p.GetConnector()
+	for _, grp := range policyGroups {
+		conn := grp.connector
 		if req.ShouldSkipCacheRead(conn.Id()) {
 			c.logger.Debug().Str("connector", conn.Id()).Interface("id", req.ID()).Msg("skipping cache connector due to skip-cache-read directive pattern")
 			continue
 		}
-		if eligible, _ := p.MatchesUpstreamSelector(useUpstream); !eligible {
+		var eligiblePolicies []*data.CachePolicy
+		for _, p := range grp.policies {
+			if eligible, _ := p.MatchesUpstreamSelector(useUpstream); eligible {
+				eligiblePolicies = append(eligiblePolicies, p)
+			}
+		}
+		if len(eligiblePolicies) == 0 {
 			c.logger.Debug().Str("connector", conn.Id()).Str("useUpstream", useUpstream).Interface("id", req.ID()).Msg("skipping cache connector due to use-upstream directive selector")
 			continue
 		}
 		spawned++
-		go func(policy *data.CachePolicy, connector data.Connector) {
+		go func(groupPolicies []*data.CachePolicy, connector data.Connector) {
+			policy := groupPolicies[0]
 			policyCtx, policySpan := common.StartDetailSpan(fanCtx, "Cache.GetForPolicy", trace.WithAttributes(
 				attribute.String("cache.policy_summary", policy.String()),
 				attribute.String("cache.connector_id", connector.Id()),
@@ -357,23 +377,58 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 				}
 				return
 			}
-			if !c.shouldAcceptCachedResult(ctx, req, jrr, policy) {
-				c.logger.Debug().Str("connector", connector.Id()).Interface("id", req.ID()).Msg("cached result rejected due to age exceeding TTL")
-				policySpan.SetAttributes(attribute.String("cache.get_outcome", "ttl_rejected"))
+			if finState != common.DataFinalityStateFinalized && orphaned(ctx, req, jrr) {
+				policySpan.SetAttributes(attribute.String("cache.get_outcome", "orphaned"))
 				select {
-				case results <- fanResult{policy: policy, connector: connector, missReason: "ttl_rejected"}:
+				case results <- fanResult{policy: policy, connector: connector, missReason: "orphaned"}:
 				case <-fanCtx.Done():
 				}
 				return
 			}
-			// An emptyish result under EmptyState=Ignore is a miss for THIS
-			// policy — report as miss and let peer connectors keep racing.
-			// Without this, the first emptyish result would win the fan-out,
-			// cancel peers, and only THEN get reclassified as a miss by the
-			// post-fan-out emptyish handling — losing the chance for a peer
-			// with non-empty data or Allow policy to serve a real hit.
-			if jrr.IsResultEmptyish() && policy.EmptyState() == common.CacheEmptyBehaviorIgnore {
-				policySpan.SetAttributes(attribute.String("cache.get_outcome", "empty_ignored"))
+			// Enforce policy.EmptyState() and TTL across all eligible matching
+			// policies for this connector (so e.g. empty:only + empty:ignore on
+			// one shared connector accepts values written by either policy while
+			// performing only a single fetch):
+			//  - EmptyState=Ignore: non-present results (null / []) do not match.
+			//  - EmptyState=Only: present results (including legacy scalar zeros)
+			//    do not match.
+			//  - EmptyState=Allow: matches both present and non-present results.
+			presence := jrr.ResultPresence(rpcReq.Method, ctx)
+			var (
+				matchedPolicy *data.CachePolicy
+				ttlRejectedBy *data.CachePolicy
+			)
+			for _, candidate := range groupPolicies {
+				if presence != common.ResultPresent && candidate.EmptyState() == common.CacheEmptyBehaviorIgnore {
+					continue
+				}
+				if presence == common.ResultPresent && candidate.EmptyState() == common.CacheEmptyBehaviorOnly {
+					continue
+				}
+				if !c.shouldAcceptCachedResult(ctx, req, jrr, candidate) {
+					if ttlRejectedBy == nil {
+						ttlRejectedBy = candidate
+					}
+					continue
+				}
+				matchedPolicy = candidate
+				break
+			}
+			if matchedPolicy == nil {
+				if ttlRejectedBy != nil {
+					c.logger.Debug().Str("connector", connector.Id()).Interface("id", req.ID()).Msg("cached result rejected due to age exceeding TTL")
+					policySpan.SetAttributes(attribute.String("cache.get_outcome", "ttl_rejected"))
+					select {
+					case results <- fanResult{policy: ttlRejectedBy, connector: connector, missReason: "ttl_rejected"}:
+					case <-fanCtx.Done():
+					}
+					return
+				}
+				if presence != common.ResultPresent {
+					policySpan.SetAttributes(attribute.String("cache.get_outcome", "empty_ignored"))
+				} else {
+					policySpan.SetAttributes(attribute.String("cache.get_outcome", "non_empty_ignored"))
+				}
 				select {
 				case results <- fanResult{policy: policy, connector: connector, missReason: "empty_result"}:
 				case <-fanCtx.Done():
@@ -382,11 +437,11 @@ func (c *EvmJsonRpcCache) Get(ctx context.Context, req *common.NormalizedRequest
 			}
 			policySpan.SetAttributes(attribute.String("cache.get_outcome", "found"))
 			select {
-			case results <- fanResult{jrr: jrr, policy: policy, connector: connector}:
+			case results <- fanResult{jrr: jrr, policy: matchedPolicy, connector: connector}:
 				cancelFan()
 			case <-fanCtx.Done():
 			}
-		}(p, conn)
+		}(eligiblePolicies, conn)
 	}
 
 	// Drain results until we get the first acceptable hit OR every spawned
@@ -416,7 +471,7 @@ drain:
 				continue
 			}
 			switch r.missReason {
-			case "ttl_rejected":
+			case "ttl_rejected", "orphaned":
 				rr := r
 				lastReject = &rr
 			case "empty_result":
@@ -462,7 +517,7 @@ drain:
 						connector = rr.connector
 					} else {
 						switch r.missReason {
-						case "ttl_rejected":
+						case "ttl_rejected", "orphaned":
 							rr := r
 							lastReject = &rr
 						case "empty_result":
@@ -508,7 +563,7 @@ drain:
 		case lastReject != nil:
 			labelConnector = lastReject.connector
 			labelPolicy = lastReject.policy
-			missReason = "ttl_rejected"
+			missReason = lastReject.missReason
 		case lastMiss != nil:
 			labelConnector = lastMiss.connector
 			labelPolicy = lastMiss.policy
@@ -518,9 +573,9 @@ drain:
 			labelPolicy = lastError.policy
 			missReason = "connector_error"
 		default:
-			if len(policies) > 0 {
-				labelPolicy = policies[0]
-				labelConnector = labelPolicy.GetConnector()
+			if len(policyGroups) > 0 {
+				labelPolicy = policyGroups[0].policies[0]
+				labelConnector = policyGroups[0].connector
 			}
 		}
 
@@ -560,7 +615,7 @@ drain:
 		return nil, nil
 	}
 
-	if jrr.IsResultEmptyish() {
+	if jrr.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent {
 		switch policy.EmptyState() {
 		case common.CacheEmptyBehaviorIgnore:
 			// Treat as cache miss - return nil to indicate no cached data
@@ -637,10 +692,21 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 	))
 	defer span.End()
 
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
 		)
+	}
+
+	// Write-side admission: strategy × response mark. Cache stays ignorant of
+	// consensus policy names; modules stamp resp.Cacheable() before Set.
+	if !common.AllowsCacheWrite(c.cachingStrategy, resp.Cacheable()) {
+		c.logger.Debug().
+			Str("cachingStrategy", string(c.cachingStrategy)).
+			Interface("cacheable", resp.Cacheable()).
+			Interface("id", req.ID()).
+			Msg("skipping cache write: response marked uncacheable under cachingStrategy")
+		return nil
 	}
 
 	// TODO after subscription epic this method can be called for every new block data to pre-populate the cache,
@@ -656,6 +722,10 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 	if err != nil {
 		common.SetTraceSpanError(span, err)
 		return err
+	}
+	if rpcResp == nil {
+		// No answer to store: the policy match must not reach the writers.
+		return nil
 	}
 
 	ntwId := req.NetworkId()
@@ -673,21 +743,17 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 		return err
 	}
 
-	// Use response finality if available, otherwise fall back to request finality
-	var finState common.DataFinalityState
-	if resp != nil {
-		finState = resp.Finality(ctx)
-	} else {
-		finState = req.Finality(ctx)
-	}
-	isEmptyish := resp == nil || resp.IsResultEmptyish()
-	policies, err := c.findSetPolicies(ntwId, rpcReq.Method, rpcReq.Params, finState, isEmptyish)
+	finState := resp.Finality(ctx)
+	presence := resp.ResultPresence(ctx)
+	isEmptyish := presence != common.ResultPresent
+	policies, err := c.findSetPolicies(ntwId, rpcReq.Method, rpcReq.Params, cacheFinalities(ctx, req, finState, false), isEmptyish)
 	span.SetAttributes(
 		attribute.String("block.finality", finState.String()),
 		attribute.Int("cache.policies_matched", len(policies)),
+		attribute.String("response.presence", presence.String()),
 		attribute.Bool("response.emptyish", isEmptyish),
 	)
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("block.ref", blockRef),
 			attribute.Int64("block.number", blockNumber),
@@ -746,6 +812,17 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 			Int64("blockNumber", blockNumber).
 			Str("finalityState", finState.String()).
 			Msg("caching the response")
+	}
+
+	// Reverse-index companions are only queried when a fresh lookup resolves
+	// blockRef == "*" (e.g. tx-hash lookups or eth_blockNumber) while the
+	// response refines the stored partition to a concrete block. Concrete
+	// block/tag requests always read ConnectorMainIndex directly.
+	needsReverseIndex := false
+	if blockRef != "*" {
+		if reqBlockRef, _, reqRefErr := extractRefFromJsonRpcRequest(ctx, req, rpcReq); reqRefErr == nil && reqBlockRef == "*" {
+			needsReverseIndex = true
+		}
 	}
 
 	wg := sync.WaitGroup{}
@@ -847,7 +924,10 @@ func (c *EvmJsonRpcCache) Set(ctx context.Context, req *common.NormalizedRequest
 
 			ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, errors.New("evm json-rpc cache driver timeout during set"))
 			defer cancel()
-			setCtx := data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			setCtx := ctx
+			if needsReverseIndex {
+				setCtx = data.WithReverseIndex(ctx, req.NetworkId(), req.CacheKeySuffix())
+			}
 			err = connector.Set(setCtx, pk, rk, valueToStore, storageTTL)
 			if err != nil {
 				errsMu.Lock()
@@ -912,6 +992,15 @@ func (c *EvmJsonRpcCache) IsObjectNull() bool {
 	return c == nil || c.logger == nil
 }
 
+// Purge implements common.CachePurger: deletes (or dry-runs) cache entries
+// matching scope across every unique writable connector in the policy set.
+func (c *EvmJsonRpcCache) Purge(ctx context.Context, scope common.CachePurgeScope) ([]common.CachePurgeResult, error) {
+	if c == nil {
+		return nil, fmt.Errorf("evm json rpc cache is nil")
+	}
+	return data.PurgeConnectors(ctx, c.policies, scope), nil
+}
+
 // defaultRealtimeColdStartTTL bounds realtime staleness when a policy sets
 // ttlBlockTimeMultiplier but has no static ttl and the network's block time
 // isn't known yet (cold start / not head-tracked), so the guard never accepts
@@ -963,7 +1052,7 @@ func (c *EvmJsonRpcCache) shouldAcceptCachedResult(
 		// can still be enforced for these methods when the connector is head-aware (read-through).
 		blockTimestamp = 0
 		if reporter, ok := policy.GetConnector().(data.CacheHeadReporter); ok {
-			if ts, known := reporter.CacheLatestBlockTimestamp(req.NetworkId()); known && ts > 0 {
+			if _, ts, known := reporter.CacheLatestBlock(req.NetworkId()); known {
 				blockTimestamp = ts
 			}
 		}
@@ -980,18 +1069,14 @@ func (c *EvmJsonRpcCache) shouldAcceptCachedResult(
 		}
 	}
 
-	// Calculate the age of the block
-	now := time.Now().Unix()
-	age := time.Duration(now-blockTimestamp) * time.Second
-
-	// Check if the age exceeds the TTL
-	if age > effectiveTTL {
+	now := time.Now()
+	if !realtimeAdmits(effectiveTTL, blockTimestamp, now) {
 		if c.logger.GetLevel() <= zerolog.DebugLevel {
 			c.logger.Debug().
-				Dur("age", age).
+				Dur("age", time.Duration(now.Unix()-blockTimestamp)*time.Second).
 				Dur("ttl", effectiveTTL).
 				Int64("blockTimestamp", blockTimestamp).
-				Int64("now", now).
+				Int64("now", now.Unix()).
 				Str("policy", policy.String()).
 				Msg("rejecting cached result because block age exceeds policy TTL")
 		}
@@ -1016,6 +1101,15 @@ func (c *EvmJsonRpcCache) shouldAcceptCachedResult(
 	return true
 }
 
+// realtimeAdmits reports whether a block stamped blockTimestamp (unix seconds)
+// is still young enough at now to serve under a realtime policy's ttl. Whole
+// seconds on both sides, as block timestamps are. It is the one rule for the
+// realtime age guard and the cache-head anchor, so the network serves "latest"
+// at the cache's head exactly while the cache would serve that block.
+func realtimeAdmits(ttl time.Duration, blockTimestamp int64, now time.Time) bool {
+	return time.Duration(now.Unix()-blockTimestamp)*time.Second <= ttl
+}
+
 // networkBlockTime returns the request network's estimated block time, or 0 if
 // it's not available (network unset, not head-tracked, or not yet warmed up).
 func networkBlockTime(req *common.NormalizedRequest) time.Duration {
@@ -1029,7 +1123,43 @@ func networkBlockTime(req *common.NormalizedRequest) time.Duration {
 	return 0
 }
 
-func (c *EvmJsonRpcCache) findSetPolicies(networkId, method string, params []interface{}, finality common.DataFinalityState, isEmptyish bool) ([]*data.CachePolicy, error) {
+// cacheFinalities are the finalities whose policies a request of finality
+// fin reads (get) or writes: fin, and for a "latest" tag interpolated to a
+// block N also N's. Its key is N's (ResolveCacheBlockRef) and N's answer
+// is its answer (spec §7), so N's entries, written by numbered reads and
+// the head fetch's seed (spec §6), serve it: Unfinalized above the
+// request Head's Finalized; at or below it (finality at the head, as on
+// Avalanche) a get reads N's entries of either finality (Finalized
+// matches both), and a write adds none, since only a numbered answer's
+// own finality makes an entry permanent (#90).
+func cacheFinalities(ctx context.Context, req *common.NormalizedRequest, fin common.DataFinalityState, get bool) finalities {
+	fs := finalities{f: [2]common.DataFinalityState{fin}, n: 1}
+	if fin != common.DataFinalityStateRealtime || RequestBlockTag(ctx, req) != "latest" {
+		return fs
+	}
+	n := TagBlockNumber(ctx, req)
+	switch {
+	case n <= 0:
+		return fs
+	case n > common.EvmHeadOf(req.Network(), ctx, req).Finalized:
+		fs.f[1] = common.DataFinalityStateUnfinalized
+	case get:
+		fs.f[1] = common.DataFinalityStateFinalized
+	default:
+		return fs
+	}
+	fs.n = 2
+	return fs
+}
+
+// finalities holds one or two finalities by value, so a request builds
+// them without an allocation.
+type finalities struct {
+	f [2]common.DataFinalityState
+	n int
+}
+
+func (c *EvmJsonRpcCache) findSetPolicies(networkId, method string, params []interface{}, fs finalities, isEmptyish bool) ([]*data.CachePolicy, error) {
 	var policies []*data.CachePolicy
 	for _, policy := range c.policies {
 		// Add debug logging for complex param matching
@@ -1037,50 +1167,226 @@ func (c *EvmJsonRpcCache) findSetPolicies(networkId, method string, params []int
 			c.logger.Trace().
 				Str("networkId", networkId).
 				Str("method", method).
-				Str("finality", finality.String()).
+				Interface("finalities", fs.f[:fs.n]).
 				Interface("params", params).
 				Interface("policy", policy).
 				Msg("checking policy match for set")
 		}
 
-		match, err := policy.MatchesForSet(networkId, method, params, finality, isEmptyish)
-		if err != nil {
-			return nil, err
-		}
-		if match {
-			policies = append(policies, policy)
+		for _, finality := range fs.f[:fs.n] {
+			match, err := policy.MatchesForSet(networkId, method, params, finality, isEmptyish)
+			if err != nil {
+				return nil, err
+			}
+			if match {
+				policies = append(policies, policy)
+				break
+			}
 		}
 	}
 	return policies, nil
 }
 
-func (c *EvmJsonRpcCache) findGetPolicies(networkId, method string, params []interface{}, finality common.DataFinalityState) ([]*data.CachePolicy, error) {
-	var policies []*data.CachePolicy
-	visitedConnectorsMap := make(map[data.Connector]bool)
+type connectorPolicyGroup struct {
+	connector data.Connector
+	policies  []*data.CachePolicy
+}
+
+func (c *EvmJsonRpcCache) findGetPolicyGroups(networkId, method string, params []interface{}, fs finalities) ([]connectorPolicyGroup, error) {
+	var groups []connectorPolicyGroup
+	groupIdx := make(map[data.Connector]int)
 	for _, policy := range c.policies {
 		// Add debug logging for complex param matching
 		if c.logger.GetLevel() <= zerolog.TraceLevel {
 			c.logger.Trace().
 				Str("networkId", networkId).
 				Str("method", method).
-				Str("finality", finality.String()).
+				Interface("finalities", fs.f[:fs.n]).
 				Interface("params", params).
 				Interface("policy", policy).
 				Msg("checking policy match for get")
 		}
 
-		match, err := policy.MatchesForGet(networkId, method, params, finality)
-		if err != nil {
-			return nil, err
-		}
-		if match {
-			if c := policy.GetConnector(); !visitedConnectorsMap[c] {
-				policies = append(policies, policy)
-				visitedConnectorsMap[c] = true
+		for _, finality := range fs.f[:fs.n] {
+			match, err := policy.MatchesForGet(networkId, method, params, finality)
+			if err != nil {
+				return nil, err
+			}
+			if match {
+				conn := policy.GetConnector()
+				if idx, ok := groupIdx[conn]; ok {
+					groups[idx].policies = append(groups[idx].policies, policy)
+				} else {
+					groupIdx[conn] = len(groups)
+					groups = append(groups, connectorPolicyGroup{
+						connector: conn,
+						policies:  []*data.CachePolicy{policy},
+					})
+				}
+				break
 			}
 		}
 	}
+	return groups, nil
+}
+
+func (c *EvmJsonRpcCache) findGetPolicies(networkId, method string, params []interface{}, fs finalities) ([]*data.CachePolicy, error) {
+	groups, err := c.findGetPolicyGroups(networkId, method, params, fs)
+	if err != nil {
+		return nil, err
+	}
+	policies := make([]*data.CachePolicy, 0, len(groups))
+	for _, g := range groups {
+		policies = append(policies, g.policies[0])
+	}
 	return policies, nil
+}
+
+// LogsHead is the newest block that a connector Get would read req's
+// eth_getLogs from reports holding (data.CacheHeadReporter), the highest of
+// them; false when none reports one. A range store such as Prism refuses a
+// range past that block whole, though it holds every block below it.
+func (c *EvmJsonRpcCache) LogsHead(ctx context.Context, req *common.NormalizedRequest) (int64, bool) {
+	rpcReq, err := req.JsonRpcRequest(ctx)
+	if err != nil {
+		return 0, false
+	}
+	policies, err := c.findGetPolicies(req.NetworkId(), rpcReq.Method, rpcReq.Params, cacheFinalities(ctx, req, req.Finality(ctx), true))
+	if err != nil {
+		return 0, false
+	}
+	useUpstream := useUpstreamSelector(req)
+	head, found := int64(0), false
+	for _, p := range policies {
+		conn := p.GetConnector()
+		if req.ShouldSkipCacheRead(conn.Id()) {
+			continue
+		}
+		if eligible, _ := p.MatchesUpstreamSelector(useUpstream); !eligible {
+			continue
+		}
+		reporter, ok := conn.(data.CacheHeadReporter)
+		if !ok {
+			continue
+		}
+		if number, _, known := reporter.CacheLatestBlock(req.NetworkId()); known && (!found || number > head) {
+			head, found = number, true
+		}
+	}
+	return head, found
+}
+
+func isRangeStoreConnector(conn data.Connector) bool {
+	if conn == nil {
+		return false
+	}
+	if ro, ok := conn.(data.ReadOnlyConnector); ok && ro.ReadOnly() {
+		return true
+	}
+	for {
+		u, ok := conn.(interface{ Unwrap() data.Connector })
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == nil || next == conn {
+			break
+		}
+		conn = next
+	}
+	_, ok := conn.(data.CacheHeadReporter)
+	return ok
+}
+
+// LogsSplitSkipCacheRead returns the SkipCacheRead directive value for
+// upstream-pinned eth_getLogs split pieces. Read-only / head-reporting range
+// stores already served any covered prefix before upstream splitting, so
+// re-querying them per piece only amplifies cache misses. Exact-key writable
+// caches (memory, redis, etc.) remain readable so previously cached sub-ranges
+// can still hit.
+func (c *EvmJsonRpcCache) LogsSplitSkipCacheRead(ctx context.Context, req *common.NormalizedRequest) string {
+	existing := ""
+	if dirs := req.Directives(); dirs != nil {
+		existing = dirs.SkipCacheRead
+	}
+	if strings.EqualFold(existing, "true") {
+		return existing
+	}
+	rpcReq, err := req.JsonRpcRequest(ctx)
+	if err != nil || rpcReq == nil {
+		return existing
+	}
+	rpcReq.RLock()
+	method := rpcReq.Method
+	params := rpcReq.Params
+	rpcReq.RUnlock()
+
+	allFinalities := [...]common.DataFinalityState{
+		common.DataFinalityStateFinalized,
+		common.DataFinalityStateUnfinalized,
+		common.DataFinalityStateUnknown,
+		common.DataFinalityStateRealtime,
+	}
+	useUpstream := useUpstreamSelector(req)
+	seen := make(map[data.Connector]struct{})
+	seenSkipId := make(map[string]struct{})
+	var skipIds []string
+	hasRangeStore := false
+	hasWritable := false
+
+	for _, policy := range c.policies {
+		conn := policy.GetConnector()
+		if conn == nil {
+			continue
+		}
+		if _, dup := seen[conn]; dup {
+			continue
+		}
+		connId := conn.Id()
+		if req.ShouldSkipCacheRead(connId) {
+			continue
+		}
+		if eligible, _ := policy.MatchesUpstreamSelector(useUpstream); !eligible {
+			continue
+		}
+		matched := false
+		for _, finality := range allFinalities {
+			ok, merr := policy.MatchesForGet(req.NetworkId(), method, params, finality)
+			if merr == nil && ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		seen[conn] = struct{}{}
+		if isRangeStoreConnector(conn) {
+			hasRangeStore = true
+			if connId != "" {
+				if _, dup := seenSkipId[connId]; !dup {
+					seenSkipId[connId] = struct{}{}
+					skipIds = append(skipIds, connId)
+				}
+			}
+		} else {
+			hasWritable = true
+		}
+	}
+
+	if !hasRangeStore {
+		return existing
+	}
+	if !hasWritable {
+		return "true"
+	}
+	if len(skipIds) == 0 {
+		return existing
+	}
+	if existing != "" && !strings.EqualFold(existing, "false") {
+		return existing + "|" + strings.Join(skipIds, "|")
+	}
+	return strings.Join(skipIds, "|")
 }
 
 func (c *EvmJsonRpcCache) doGet(ctx context.Context, connector data.Connector, req *common.NormalizedRequest, rpcReq *common.JsonRpcRequest) (*common.JsonRpcResponse, error) {
@@ -1184,15 +1490,16 @@ func shouldCacheResponse(
 	// never serve such a value as-is, so caching it can only poison future
 	// reads (e.g. the eth_blockNumber sawtooth: a lagging upstream's value
 	// lands in the cache and is then served for a full TTL window). The tip
-	// is resolved network-wide on purpose — the cache entry is shared by all
-	// requests regardless of any use-upstream selector — and the guard fails
-	// open when pollers don't know a tip yet.
+	// is the network-wide lane's on purpose, whatever lane the request used
+	// (spec §6.4, #932): the cache entry is shared by all requests regardless
+	// of any use-upstream selector. The guard fails open while that Head is
+	// unknown.
 	if finality == common.DataFinalityStateRealtime && resp != nil {
 		if req := resp.Request(); req != nil {
 			if dirs := req.Directives(); dirs != nil && dirs.EnforceHighestBlock {
-				if ntw := req.Network(); ntw != nil {
+				if ntw, ok := req.Network().(common.EvmNetwork); ok {
 					if _, respBlock, err := ExtractBlockReferenceFromResponse(ctx, resp); err == nil && respBlock > 0 {
-						if tip := common.EvmHighestLatestBlockNumber(ntw, ctx); tip > respBlock {
+						if tip := ntw.EvmLaneHead("", "").Latest; tip > respBlock {
 							lg.Debug().
 								Int64("responseBlockNumber", respBlock).
 								Int64("knownHighestBlock", tip).
@@ -1205,14 +1512,19 @@ func shouldCacheResponse(
 		}
 	}
 	result := rpcResp.GetResultBytes()
-	// Check if we should cache empty results
-	isEmpty := resp == nil || rpcResp == nil || result == nil || resp.IsObjectNull() || resp.IsResultEmptyish()
-	// Never cache an empty result for a not-yet-produced (future) block: the block
-	// will exist later, so a cached null would be served as a wrong answer until the
+	// Check if we should cache empty (ResultEmptySet / ResultAbsent) results.
+	// Valid scalar zeros ("0x0", "0x", 0) classify as ResultPresent and are
+	// cached normally even under CacheEmptyBehaviorIgnore.
+	isEmpty := resp == nil || rpcResp == nil || result == nil || resp.IsObjectNull() || resp.ResultPresence(ctx) != common.ResultPresent
+	// Never cache an empty result for a block above Firm, or one the
+	// refusal rule calls final: the block will exist on every upstream
+	// later, so a cached null would be served as a wrong answer until the
 	// TTL expires. This holds regardless of the policy's empty behavior.
-	if isEmpty && resp != nil && EmptyResultBeyondConfidence(ctx, resp.Request()) {
-		lg.Debug().Msg("skip caching empty result for a not-yet-produced (future) block")
-		return false, nil
+	if isEmpty && resp != nil {
+		if rq := resp.Request(); EmptyResultBeyondConfidence(ctx, rq) || HeadRefusalOf(ctx, rq).AboveFirm() {
+			lg.Debug().Msg("skip caching empty result for a block above Firm")
+			return false, nil
+		}
 	}
 	switch policy.EmptyState() {
 	case common.CacheEmptyBehaviorIgnore:
@@ -1224,6 +1536,65 @@ func shouldCacheResponse(
 	default:
 		return false, fmt.Errorf("unknown cache empty behavior: %s", policy.EmptyState())
 	}
+}
+
+// revertedFinal reports whether req's block is one a followed majority
+// branch reverted at or below Finalized (spec §6.5), on the network-wide
+// tracker or on the request's lane tracker: a permanent entry written
+// before the revert may hold the old branch, so the read skips the cache
+// and the fresh answer replaces it.
+func revertedFinal(ctx context.Context, req *common.NormalizedRequest) bool {
+	_, bn, _ := ExtractBlockReferenceFromRequest(ctx, req)
+	if bn <= 0 {
+		return false
+	}
+	n := req.Network()
+	if ChainTrackerOf(ctx, n, "").RevertedFinal(bn) {
+		return true
+	}
+	sel := useUpstreamSelector(req)
+	return sel != "" && ChainTrackerOf(ctx, n, sel).RevertedFinal(bn)
+}
+
+// answerBlockPaths are where a cached answer names its block: a block, or
+// the first receipt or log of one.
+var answerBlockPaths = [][2][]interface{}{
+	{{"number"}, {"hash"}},
+	{{0, "blockNumber"}, {0, "blockHash"}},
+}
+
+// orphaned reports whether jrr, a cached answer to req, names a block that
+// the network-wide tracker or the request's lane tracker no longer pins at
+// its number: a reorg replaced it after the entry was written, so the read
+// skips the cache and the fresh answer replaces it (spec §19 P8). Whether
+// the tracker re-fetches that height by number, which also rewrites the
+// entry, depends on how it learned the new branch.
+func orphaned(ctx context.Context, req *common.NormalizedRequest, jrr *common.JsonRpcResponse) bool {
+	for _, p := range answerBlockPaths {
+		num, err := jrr.PeekStringByPath(ctx, p[0]...)
+		if err != nil {
+			continue
+		}
+		hash, err := jrr.PeekStringByPath(ctx, p[1]...)
+		if err != nil {
+			continue
+		}
+		bn, err := common.HexToInt64(num)
+		if err != nil || bn <= 0 {
+			return false
+		}
+		n := req.Network()
+		if pin, ok := ChainTrackerOf(ctx, n, "").HashAt(bn); ok && !strings.EqualFold(pin, hash) {
+			return true
+		}
+		sel := useUpstreamSelector(req)
+		if sel == "" {
+			return false
+		}
+		pin, ok := ChainTrackerOf(ctx, n, sel).HashAt(bn)
+		return ok && !strings.EqualFold(pin, hash)
+	}
+	return false
 }
 
 // useUpstreamSelector returns the request's use-upstream directive, used to gate

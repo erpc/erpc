@@ -24,16 +24,16 @@ func svmUnservable(format string, args ...interface{}) error {
 	return common.NewErrEndpointUnsupported(fmt.Errorf(format, args...))
 }
 
-// svmParams decodes the positional params array.
-func svmParams(jrReq *common.JsonRpcRequest) ([]interface{}, error) {
+// svmParams decodes the attempt's positional wire params array.
+func svmParams(ctx context.Context, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) ([]interface{}, error) {
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
 	var params []interface{}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	return params, nil
@@ -89,16 +89,19 @@ func svmReaderCommitment(ctx context.Context, req *common.NormalizedRequest, wan
 	return svm.Commitment_COMMITMENT_CONFIRMED, true
 }
 
-// svmFinalizedSlot is the network's majority finalized root, or ok=false when
-// the request carries no SVM network or no upstream has reported one. The
-// reader stores blocks at confirmed and does not read commitment for these
-// calls, so this is what proves an answer rooted.
+// svmFinalizedSlot is the leading upstream's finalized root
+// (SvmHighestFinalizedSlotMax), or ok=false when the request carries no SVM
+// network or no upstream has reported one. The reader stores blocks at
+// confirmed and does not read commitment for these calls, so this is what
+// proves an answer rooted. A slot above it falls through to an upstream, so
+// the bound is the most-advanced root: the majority root would send rooted
+// blocks the reader holds to an upstream.
 func svmFinalizedSlot(ctx context.Context, req *common.NormalizedRequest) (uint64, bool) {
 	n, ok := req.Network().(common.SvmNetwork)
 	if !ok {
 		return 0, false
 	}
-	tip := n.SvmHighestFinalizedSlot(ctx)
+	tip := n.SvmHighestFinalizedSlotMax(ctx)
 	if tip <= 0 {
 		return 0, false
 	}
@@ -156,7 +159,7 @@ func svmVersionServable(version *string, max *uint32) bool {
 // signature, no transactionIndex, a version the caller did not opt into —
 // falls through to a live upstream rather than rendering null.
 func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +294,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetTransaction(ctx context.Context, conn
 // commitment: Agave reads a rooted time at or below its root and a bank's
 // clock above it, so only a slot the network has finalized is answered here.
 func (c *GenericGrpcBdsClient) handleSvmGetBlockTime(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +351,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlockTime(ctx context.Context, conn *
 // tip or a skip-dense range, so only a list of exactly `limit` ascending slots
 // ending at a finalized slot is that list.
 func (c *GenericGrpcBdsClient) handleSvmGetBlocksWithLimit(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
-	params, err := svmParams(jrReq)
+	params, err := svmParams(ctx, req, jrReq)
 	if err != nil {
 		return nil, err
 	}

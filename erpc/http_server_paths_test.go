@@ -81,10 +81,11 @@ func httpPathsStart(t *testing.T, cfg *common.Config) (*HttpServer, string) {
 	})
 	require.NoError(t, err)
 	instance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+	stopERPCAtEnd(t, instance, ctx)
 	require.NoError(t, err)
 	instance.Bootstrap(ctx)
 
-	srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, cfg.Indexer, instance)
+	srv, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, instance)
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.serverV4.Handler)
 	t.Cleanup(func() {
@@ -144,7 +145,7 @@ const httpPathsBalanceBody = `{"jsonrpc":"2.0","id":7,"method":"eth_getBalance",
 
 func TestHttpPaths_MainServerRouting(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	httpPathsMockBalance()
 
@@ -352,7 +353,7 @@ func TestHttpPaths_MainServerRouting(t *testing.T) {
 
 func TestHttpPaths_AuxServerOptions(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	httpPathsMockBalance()
 
@@ -369,7 +370,6 @@ func TestHttpPaths_AuxServerOptions(t *testing.T) {
 				"X-Paths-Empty":  "${HTTP_PATHS_SURELY_UNSET_ENV}",
 			},
 		},
-		Indexer:  &common.IndexerConfig{DedupWindowSize: 16},
 		Projects: []*common.ProjectConfig{httpPathsProject("test_project")},
 	}
 	srv, base := httpPathsStart(t, cfg)
@@ -429,7 +429,7 @@ func TestHttpPaths_NewHttpServerHealthAuthError(t *testing.T) {
 	require.NoError(t, cfg.SetDefaults())
 	_, err := NewHttpServer(ctx, &logger, cfg,
 		&common.HealthCheckConfig{Auth: &common.AuthConfig{Strategies: []*common.AuthStrategyConfig{{Type: "bogus"}}}},
-		nil, nil, &ERPC{})
+		nil, &ERPC{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create healthcheck auth registry")
 }
@@ -669,6 +669,16 @@ func TestHttpPaths_CostHeaders(t *testing.T) {
 	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, r1, "0x1"), httpPathsResponse(t, rOther, "0x2")})
 	assert.Empty(t, h.Get("X-ERPC-Network-Id"), "disagreeing networks are not reported")
 	assert.Empty(t, h.Get("X-ERPC-Network-Alias"))
+
+	// Finality is derived the way eRPC's metrics derive it: a block tag reads
+	// realtime data; a call with no block reads unknown; the two do not agree.
+	rLatest := httpPathsRequest(t, `{"jsonrpc":"2.0","id":4,"method":"eth_getBlockByNumber","params":["latest",false]}`, nwA)
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, rLatest, map[string]interface{}{"number": "0x10"})})
+	assert.Equal(t, "realtime", h.Get("X-ERPC-Finality"))
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, r1, "0x1"), reverted})
+	assert.Equal(t, "unknown", h.Get("X-ERPC-Finality"))
+	h = on.costHeaders(ctx, []interface{}{httpPathsResponse(t, rLatest, map[string]interface{}{"number": "0x10"}), reverted})
+	assert.Empty(t, h.Get("X-ERPC-Finality"))
 
 	assert.Nil(t, on.costHeaders(ctx, nil))
 	off := &HttpServer{serverCfg: &common.ServerConfig{}}
@@ -996,49 +1006,4 @@ func TestHttpPaths_StartAndShutdownErrors(t *testing.T) {
 		require.NoError(t, s.Shutdown(&logger))
 		assert.True(t, s.draining.Load())
 	})
-}
-
-func TestHttpPaths_PrewarmSettlesHttpOnlyNetworks(t *testing.T) {
-	util.ResetGock()
-	defer util.ResetGock()
-	util.SetupMocksForEvmStatePoller()
-
-	cfg := &common.Config{
-		Server:   &common.ServerConfig{WebSocket: &common.WebSocketServerConfig{Enabled: util.BoolPtr(true)}},
-		Projects: []*common.ProjectConfig{httpPathsProject("test_project")},
-	}
-	srv, _ := httpPathsStart(t, cfg)
-	prj, err := srv.erpc.GetProject("test_project")
-	require.NoError(t, err)
-	_, err = prj.GetNetwork(context.Background(), "evm:123")
-	require.NoError(t, err)
-
-	old := prewarmInterval
-	prewarmInterval = 10 * time.Millisecond
-	defer func() { prewarmInterval = old }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		srv.PrewarmUpstreamSubscriptions(ctx)
-		close(done)
-	}()
-	time.AfterFunc(100*time.Millisecond, cancel)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("prewarm did not stop on context cancel")
-	}
-	_, bootstrapped := srv.subscriptionManager.networks.Load("test_project/evm:123")
-	assert.False(t, bootstrapped, "an HTTP-only network is never bootstrapped for subscriptions")
-
-	// Disabled WebSocket: returns immediately even with a live context.
-	off := &HttpServer{serverCfg: &common.ServerConfig{}, erpc: srv.erpc, subscriptionManager: srv.subscriptionManager}
-	finished := make(chan struct{})
-	go func() { off.PrewarmUpstreamSubscriptions(context.Background()); close(finished) }()
-	select {
-	case <-finished:
-	case <-time.After(2 * time.Second):
-		t.Fatal("prewarm with WebSocket disabled must return immediately")
-	}
 }

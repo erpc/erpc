@@ -2,9 +2,11 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb_struct "github.com/envoyproxy/go-control-plane/envoy/extensions/common/ratelimit/v3"
@@ -23,6 +25,7 @@ import (
 type RateLimiterBudget struct {
 	logger     *zerolog.Logger
 	Id         string
+	cfg        *common.RateLimitBudgetConfig
 	Rules      []*RateLimitRule
 	registry   *RateLimitersRegistry
 	rulesMu    sync.RWMutex
@@ -185,6 +188,18 @@ var requestPermit = PermitCost{Hits: 1, Mode: common.RateLimitCountModeRequest}
 // the matching rules are enforced as one pool shared by every method. What a
 // rule actually charges is resolved per rule in resolveCost.
 func (b *RateLimiterBudget) TryAcquirePermit(ctx context.Context, projectId string, req *common.NormalizedRequest, method string, vendor string, upstreamId string, authLabel string, origin string, cost ...PermitCost) (bool, error) {
+	return b.tryAcquirePermit(ctx, projectId, req, method, vendor, upstreamId, authLabel, origin, false, cost...)
+}
+
+// TryAcquireSparePermit is TryAcquirePermit for work that yields to clients:
+// it is allowed only while every matching rule keeps more than half of its
+// capacity free after the hit. A denied spare permit still counts its hit:
+// the limiter cache cannot read a counter without adding to it.
+func (b *RateLimiterBudget) TryAcquireSparePermit(ctx context.Context, projectId string, req *common.NormalizedRequest, method string, vendor string, upstreamId string, authLabel string, origin string, cost ...PermitCost) (bool, error) {
+	return b.tryAcquirePermit(ctx, projectId, req, method, vendor, upstreamId, authLabel, origin, true, cost...)
+}
+
+func (b *RateLimiterBudget) tryAcquirePermit(ctx context.Context, projectId string, req *common.NormalizedRequest, method string, vendor string, upstreamId string, authLabel string, origin string, spare bool, cost ...PermitCost) (bool, error) {
 	permit := requestPermit
 	if len(cost) > 0 {
 		permit = cost[0]
@@ -246,6 +261,9 @@ func (b *RateLimiterBudget) TryAcquirePermit(ctx context.Context, projectId stri
 	}
 
 	blocking := overLimitIndex(statuses)
+	if blocking < 0 && spare {
+		blocking = noSpareIndex(statuses)
+	}
 	if blocking < 0 {
 		return true, nil
 	}
@@ -323,6 +341,17 @@ func (b *RateLimiterBudget) scaledLimits(rlReq *pb.RateLimitRequest, limits []*c
 func overLimitIndex(statuses []*pb.RateLimitResponse_DescriptorStatus) int {
 	for i, s := range statuses {
 		if s != nil && s.Code == pb.RateLimitResponse_OVER_LIMIT {
+			return i
+		}
+	}
+	return -1
+}
+
+// noSpareIndex is the first status whose rule keeps half or less of its
+// capacity free after the hit, or -1: a spare permit yields to clients.
+func noSpareIndex(statuses []*pb.RateLimitResponse_DescriptorStatus) int {
+	for i, s := range statuses {
+		if s != nil && s.CurrentLimit != nil && 2*uint64(s.LimitRemaining) <= uint64(s.CurrentLimit.RequestsPerUnit) {
 			return i
 		}
 	}
@@ -463,6 +492,50 @@ func (b *RateLimiterBudget) doLimit(
 	}
 
 	start := time.Now()
+	if ctxCache, ok := cache.(contextRateLimitCache); ok {
+		var released atomic.Bool
+		release := func() {
+			if released.CompareAndSwap(false, true) {
+				if b.inflightGauge != nil {
+					b.inflightGauge.Dec()
+				}
+				if b.admission != nil {
+					<-b.admission
+				}
+			}
+		}
+
+		callCtx, cancel := context.WithTimeout(ctx, b.maxTimeout)
+		defer cancel()
+
+		statuses, err := ctxCache.DoLimitContext(callCtx, rlReq, limits, release)
+		dur := time.Since(start).Seconds()
+		if err != nil {
+			if b.durationFailopen != nil {
+				b.durationFailopen.Observe(dur)
+			}
+			switch {
+			case errors.Is(err, errRateLimiterAdmissionFull):
+				if b.admissionShedded != nil {
+					b.admissionShedded.Inc()
+				}
+				return nil, admissionFull
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				return nil, limitTimeout
+			default:
+				return nil, storeError
+			}
+		}
+		if overLimitIndex(statuses) >= 0 {
+			if b.durationOverlimit != nil {
+				b.durationOverlimit.Observe(dur)
+			}
+		} else if b.durationOK != nil {
+			b.durationOK.Observe(dur)
+		}
+		return statuses, ""
+	}
+
 	resultCh := make(chan []*pb.RateLimitResponse_DescriptorStatus, 1)
 	go func() {
 		// Always release the admission slot and decrement the in-flight gauge,

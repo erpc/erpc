@@ -12,12 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Internal requests (e.g. the wsupstream adapter's subscription RPCs) must not
+// Subscription calls (the wsupstream adapter's subscription RPCs) must not
 // feed the upstream breaker; the same failure from a client request opens it.
 func TestUpstreamExecutor_InternalRequestsSkipBreaker(t *testing.T) {
 	lg := zerolog.Nop()
 	serverErr := common.NewErrEndpointServerSideException(errors.New("boom"), nil, 500)
-	inner := func(context.Context, bool) (*common.NormalizedResponse, error) { return nil, serverErr }
+	inner := func(context.Context, bool, int) (*common.NormalizedResponse, error) { return nil, serverErr }
 
 	run := func(internal bool) failsafe.State {
 		ex, err := NewUpstreamExecutor(&common.FailsafeConfig{
@@ -30,9 +30,10 @@ func TestUpstreamExecutor_InternalRequestsSkipBreaker(t *testing.T) {
 			},
 		}, &lg)
 		require.NoError(t, err)
-		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`))
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+		req := common.NewNormalizedRequest(body)
 		if internal {
-			req.SetDirectives(&common.RequestDirectives{IsInternal: true})
+			req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTimeoutOnly})
 		}
 		_, err = ex.Run(context.Background(), req, inner)
 		require.Error(t, err)

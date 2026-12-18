@@ -384,6 +384,44 @@ func TestSvmCache_CompressionRoundTrip(t *testing.T) {
 	require.Contains(t, string(gotJrr.GetResultBytes()), blob)
 }
 
+func TestSvmCache_SkipsDeadReverseIndexOnMinContextSlot(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	c, err := NewSvmJsonRpcCache(ctx, &log.Logger, &common.CacheConfig{
+		Connectors: []*common.ConnectorConfig{
+			{Id: "mem", Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{
+				MaxItems: 1000, MaxTotalSize: "8MB", RetainKeysForPurge: true,
+			}},
+		},
+		Policies: []*common.CachePolicyConfig{
+			{Connector: "mem", Network: "*", Method: "*", Finality: common.DataFinalityStateFinalized},
+		},
+	})
+	require.NoError(t, err)
+
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["11111111111111111111111111111111",{"minContextSlot":42000}]}`)
+	req := common.NewNormalizedRequest(body)
+	req.SetNetwork(finalizedNetwork{})
+	jrr, err := common.NewJsonRpcResponse(1, map[string]interface{}{"lamports": 99}, nil)
+	require.NoError(t, err)
+	require.NoError(t, c.Set(ctx, req, common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)))
+	time.Sleep(ristrettoSettleDelay)
+
+	req2 := common.NewNormalizedRequest(body)
+	req2.SetNetwork(finalizedNetwork{})
+	got, err := c.Get(ctx, req2)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	// Only the main entry should exist; no unused rvi# companion entry is written.
+	res, err := c.Purge(ctx, common.CachePurgeScope{NetworkId: "svm:test", DryRun: true})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	require.Equal(t, int64(1), res[0].Matched, "SVM Set must not write unused rvi# companion keys")
+}
+
 // finalizedNetwork stubs common.Network so req.Finality(ctx) resolves to
 // Finalized in these tests — the real implementation lives in erpc/networks.go
 // but we don't want the test to depend on constructing a full Network+registry.
@@ -396,12 +434,15 @@ func (finalizedNetwork) Architecture() common.NetworkArchitecture { return commo
 func (finalizedNetwork) Config() *common.NetworkConfig {
 	return &common.NetworkConfig{Architecture: common.ArchitectureSvm}
 }
-func (finalizedNetwork) Logger() *zerolog.Logger                          { l := log.Logger; return &l }
-func (finalizedNetwork) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
-func (finalizedNetwork) SvmHighestLatestSlot(context.Context) int64       { return 0 }
-func (finalizedNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return 0 }
-func (finalizedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 { return 0 }
-func (finalizedNetwork) SvmHighestIndexedSlot(context.Context) int64      { return 0 }
+func (finalizedNetwork) Logger() *zerolog.Logger                               { l := log.Logger; return &l }
+func (finalizedNetwork) GetMethodMetrics(string) common.TrackedMetrics         { return nil }
+func (finalizedNetwork) SvmHighestLatestSlot(context.Context) int64            { return 0 }
+func (finalizedNetwork) SvmHighestFinalizedSlot(context.Context) int64         { return 0 }
+func (finalizedNetwork) SvmRefreshFinalized(context.Context, int64)            {}
+func (finalizedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64      { return 0 }
+func (finalizedNetwork) SvmHighestLatestSlotMax(context.Context) int64         { return 0 }
+func (finalizedNetwork) SvmHighestIndexedSlot(context.Context) int64           { return 0 }
+func (finalizedNetwork) SvmFinalizedIndexingLag(context.Context) (int64, bool) { return 0, false }
 func (finalizedNetwork) Forward(context.Context, *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	return nil, nil
 }

@@ -3,18 +3,104 @@ package erpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
+	"strings"
 
 	"math/rand/v2"
 
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/upstream"
 )
 
-func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Network, shadowUpstreams []*upstream.Upstream, resp *common.NormalizedResponse) {
+// shadowTargets picks the shadow upstreams that mirror a request for method:
+// those that allow the method and win their sample roll. It runs in the
+// client's request path before the response is parsed and cloned, so a
+// request no shadow takes costs neither; nil when none does.
+func (p *PreparedProject) shadowTargets(network *Network, origReq *common.NormalizedRequest, method string, shadowUpstreams []*upstream.Upstream) []*upstream.Upstream {
+	// Single-dispatch / non-retryable write methods (e.g. Solana requestAirdrop,
+	// EVM eth_sendTransaction and stateful filter creation) and network-configured
+	// stateful methods (e.g. eth_uninstallFilter, eth_getFilterChanges) must never
+	// be replayed to shadow upstreams — even on a primary timeout after dispatch —
+	// because replaying them can broadcast twice or mutate an unrelated backend
+	// filter. A signed transaction broadcast (EVM eth_sendRawTransaction, Solana
+	// sendTransaction / sendRawTransaction) is the same transaction wherever it
+	// lands, so it reaches only the shadows that ask for it (shadow.txBroadcasts)
+	// and match any explicit UseUpstream selector on the request.
+	if svm.IsNonRetryableWriteMethod(method) || evm.IsNonRetryableWriteMethod(method) {
+		return nil
+	}
+	txBroadcast := common.IsTxBroadcastMethod(method)
+	var useUpstream string
+	if txBroadcast && origReq != nil {
+		if dirs := origReq.Directives(); dirs != nil {
+			useUpstream = dirs.UseUpstream
+		}
+	}
+	for _, sm := range common.DefaultStatefulMethodNames {
+		if strings.EqualFold(method, sm) {
+			return nil
+		}
+	}
+	if network != nil && network.cfg != nil && network.cfg.Methods != nil {
+		if mc := network.cfg.Methods.FindMethodConfig(method); mc != nil && mc.Stateful {
+			return nil
+		}
+	}
+	var targets []*upstream.Upstream
+	for _, ups := range shadowUpstreams {
+		if txBroadcast {
+			if !ups.Config().Shadow.TxBroadcasts {
+				continue
+			}
+			if useUpstream != "" {
+				match, err := common.UpstreamMatchesSelector(useUpstream, ups)
+				if err != nil || !match {
+					continue
+				}
+			}
+		}
+		allowed, err := ups.ShouldHandleMethod(method)
+		if err != nil {
+			p.Logger.Error().Err(err).Msg("failed to check if method is allowed for shadow upstream")
+			continue
+		}
+		if !allowed {
+			p.Logger.Debug().Str("method", method).Str("upstreamId", ups.Id()).Msg("method not allowed for shadow upstream")
+			continue
+		}
+		if sampleRate := ups.Config().Shadow.SampleRate; sampleRate != nil && *sampleRate < 1.0 && rand.Float64() >= *sampleRate {
+			p.Logger.Debug().
+				Str("method", method).
+				Str("upstreamId", ups.Id()).
+				Float64("sampleRate", *sampleRate).
+				Msg("shadow request skipped due to sampling")
+			continue
+		}
+		targets = append(targets, ups)
+	}
+	return targets
+}
+
+// executeShadowRequests mirrors origReq to each of shadowUpstreams, comparing
+// the shadow outcome against the primary resp (or primaryErr when primary
+// failed with a non-client error). Every mirrored request emits
+// MetricShadowPresenceTransitionTotal (primary_presence -> shadow_presence) so
+// shadow deployments can evaluate old-vs-new correctness directly.
+func (p *PreparedProject) executeShadowRequests(
+	ctx context.Context,
+	network *Network,
+	shadowUpstreams []*upstream.Upstream,
+	origReq *common.NormalizedRequest,
+	resp *common.NormalizedResponse,
+	primaryErr error,
+	primaryFinality common.DataFinalityState,
+) {
 	defer func() {
 		if r := recover(); r != nil {
 			p.Logger.Error().Msgf("panic while executing shadow requests: %v", r)
@@ -25,59 +111,81 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			).Inc()
 		}
 	}()
-	if resp == nil || len(shadowUpstreams) == 0 {
+	if (resp == nil && primaryErr == nil) || len(shadowUpstreams) == 0 {
 		return
 	}
 
-	resp.RLockWithTrace(ctx)
-
-	// Derive the original request from the response
-	origReq := resp.Request()
+	if origReq == nil && resp != nil {
+		origReq = resp.Request()
+	}
 	if origReq == nil {
-		resp.RUnlock()
 		return
 	}
 
 	method, _ := origReq.Method()
-
-	// Compute the expected hash of the original upstream response once
-	originalSize, err := resp.Size(ctx)
-	if err != nil {
-		resp.RUnlock()
-		p.Logger.Error().Err(err).Msg("failed to compute hash for original response while executing shadow requests")
+	if common.IsTxBroadcastMethod(method) && (resp == nil || primaryErr != nil) {
 		return
 	}
 
-	resp.RUnlock()
-
-	// The SERVING upstream's polled head, read once at mirror entry: the
-	// closest observable proxy for the height at which the primary just
-	// evaluated a "latest" tag (used by the PinBlockTag rewrite below when
-	// the response body carries no number of its own). Entry is the right
-	// moment: only a goroutine spawn and the hash above separate it from
-	// the primary's answer — µs-to-ms against a poller that updates ~1/s —
-	// while a read deeper in the per-upstream fan-out would drift further
-	// for no gain.
-	primaryHead := int64(0)
-	if ups := resp.Upstream(); ups != nil {
-		if evmUps, ok := ups.(common.EvmUpstream); ok {
-			if sp := evmUps.EvmStatePoller(); sp != nil {
-				primaryHead = sp.LatestBlock()
+	var (
+		originalSize       int
+		pinHeight          int64
+		primaryPresence    = common.ShadowPresenceError
+		primaryEnvelopeErr bool
+	)
+	if resp != nil {
+		resp.RLockWithTrace(ctx)
+		var err error
+		originalSize, err = resp.Size(ctx)
+		if err != nil {
+			resp.RUnlock()
+			p.Logger.Error().Err(err).Msg("failed to compute size for original response while executing shadow requests")
+			return
+		}
+		if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
+			primaryEnvelopeErr = true
+			primaryPresence = common.ShadowPresenceError
+		} else {
+			primaryPresence = resp.ResultPresence(ctx).String()
+		}
+		resp.RUnlock()
+		if common.IsTxBroadcastMethod(method) && primaryEnvelopeErr {
+			return
+		}
+		if primaryFinality == common.DataFinalityStateUnknown {
+			if pf := resp.Finality(ctx); pf != common.DataFinalityStateUnknown {
+				primaryFinality = pf
 			}
 		}
+
+		// The block the primary was sent, read once at mirror entry, for the
+		// PinBlockTag rewrite below: the answer's own number, else the number
+		// its "latest" was sent as (spec §7).
+		var ok bool
+		pinHeight, ok = resp.EvmBlockNumber().(int64)
+		if !ok || pinHeight <= 0 {
+			pinHeight = evm.LatestSentAs(ctx, origReq, resp.Upstream())
+		}
+	} else if network.Architecture() == common.ArchitectureEvm {
+		// On a primary error, use ONLY a height the primary actually sent on
+		// the wire: an interpolated latest-tag height (TagBlockNumber) or an
+		// explicit WithWireParams PinLatestTag height (EvmWirePinHeight).
+		// Never infer a pin from the network head when the tag was left as
+		// "latest" (e.g. translateLatestTag: false or skipInterpolation: true):
+		// pin-required shadow targets skip the error sample below when unknown.
+		if evm.RequestBlockTag(ctx, origReq) == "latest" {
+			if n := evm.TagBlockNumber(ctx, origReq); n > 0 {
+				pinHeight = n
+			}
+		}
+		if pinHeight <= 0 {
+			pinHeight = origReq.EvmWirePinHeight()
+		}
 	}
+	finalityLabel := primaryFinality.String()
 
 	// Fire shadow requests concurrently
 	for _, ups := range shadowUpstreams {
-		allowed, err := ups.ShouldHandleMethod(method)
-		if err != nil {
-			p.Logger.Error().Err(err).Msg("failed to check if method is allowed for shadow upstream")
-			continue
-		}
-		if !allowed {
-			p.Logger.Debug().Str("method", method).Str("upstreamId", ups.Id()).Msg("method not allowed for shadow upstream")
-			continue
-		}
 		// Block availability, same question the real routing path asks.
 		//
 		// Shadow used to mirror EVERY sampled request regardless of whether
@@ -108,19 +216,6 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 				continue
 			}
 		}
-		// Apply sample rate: skip this shadow upstream based on configured probability
-		sampleRate := 1.0
-		if ups.Config().Shadow.SampleRate != nil {
-			sampleRate = *ups.Config().Shadow.SampleRate
-		}
-		if sampleRate < 1.0 && rand.Float64() >= sampleRate {
-			p.Logger.Debug().
-				Str("method", method).
-				Str("upstreamId", ups.Id()).
-				Float64("sampleRate", sampleRate).
-				Msg("shadow request skipped due to sampling")
-			continue
-		}
 
 		ups := ups // capture loop variable
 		go func() {
@@ -130,73 +225,41 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			shadowCtx, span := common.StartDetailSpan(ctx, "Project.executeShadowRequest")
 			defer span.End()
 
-			// Build a safe copy of the original request so that shadow requests do not race on shared state
-			var shadowReq *common.NormalizedRequest
-			if body := origReq.Body(); body != nil {
-				// Copy the bytes to avoid accidental mutations
-				cpy := append([]byte(nil), body...)
-				shadowReq = common.NewNormalizedRequest(cpy)
-			} else {
-				jrq, errReq := origReq.JsonRpcRequest(shadowCtx)
-				if errReq != nil {
-					p.Logger.Error().Err(errReq).Msg("failed to clone json-rpc request for shadow upstream")
-					return
+			// Mirror the parsed request, never the raw body: parsing clears the
+			// body, and the parsed params are what the primary was sent (with
+			// "latest" already translated where the network translates it).
+			jrq, errReq := origReq.JsonRpcRequest(shadowCtx)
+			if errReq != nil {
+				p.Logger.Error().Err(errReq).Msg("failed to clone json-rpc request for shadow upstream")
+				return
+			}
+			mirrored := jrq.Clone()
+
+			// Pin a "latest" selector to the primary's height
+			// (ShadowUpstreamConfig.PinBlockTag): the shadow runs
+			// wall-clock-later and would evaluate the tag at a different head,
+			// so any read of volatile state diverges by construction and
+			// reports a mismatch that says nothing about correctness.
+			if shadowCfg := ups.Config().Shadow; shadowCfg != nil && shadowCfg.PinBlockTag {
+				if pinHeight > 0 {
+					mirrored.Params, _ = evm.PinLatestParams(mirrored.Method, mirrored.Params, pinHeight)
+				} else if resp == nil && network.Architecture() == common.ArchitectureEvm {
+					// On a primary error, never compare an unpinned "latest" shadow
+					// call when the shadow requires block-tag pinning and the primary
+					// evaluation height is unknown.
+					if _, wouldPin := evm.PinLatestParams(mirrored.Method, mirrored.Params, 1); wouldPin {
+						return
+					}
 				}
-				bodyBytes, errMarshal := common.SonicCfg.Marshal(jrq)
-				if errMarshal != nil {
-					p.Logger.Error().Err(errMarshal).Msg("failed to marshal cloned json-rpc request for shadow upstream")
-					return
-				}
-				shadowReq = common.NewNormalizedRequest(bodyBytes)
-				// Pre-populate the parsed request so Forward() does not need to unmarshal again
-				_, _ = shadowReq.JsonRpcRequest(shadowCtx)
 			}
 
-			// Copy directives so behaviour is consistent
+			shadowReq := common.NewNormalizedRequestFromJsonRpcRequest(mirrored)
 			if dirs := origReq.Directives(); dirs != nil {
 				shadowReq.SetDirectives(dirs.Clone())
 			}
-
-			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
+			// HTTP context (headers, query parameters, user) for metrics.
 			shadowReq.CopyHttpContextFrom(origReq)
-
-			// Set network reference for completeness (not strictly required for forwarding)
 			shadowReq.SetNetwork(origReq.Network())
-
-			// Pin a "latest" selector to a concrete height before forwarding
-			// (ShadowUpstreamConfig.PinBlockTag). The primary evaluated the tag
-			// at ITS head; the shadow runs wall-clock-later and would evaluate
-			// it at a different head, so any read of volatile state diverges by
-			// construction and reports a mismatch that says nothing about
-			// correctness. The primary's resolved number is exact when its
-			// response carries one; otherwise the SERVING upstream's own polled
-			// head, captured synchronously at forward time, is the closest
-			// observable proxy. Never a network-wide head: that is the MAX over
-			// all upstreams, so whenever any other vendor leads the primary it
-			// pins a height the primary never evaluated — a manufactured
-			// mismatch on every block boundary. No usable height means no pin
-			// (fail-open, like every other guard on this path).
-			if shadowCfg := ups.Config().Shadow; shadowCfg != nil && shadowCfg.PinBlockTag {
-				if idx, ok := evm.LatestTagParamIndex(method); ok {
-					height := int64(0)
-					if bn, ok2 := resp.EvmBlockNumber().(int64); ok2 && bn > 0 {
-						height = bn
-					} else if primaryHead > 0 {
-						height = primaryHead
-					}
-					if height > 0 {
-						if pinned, changed := evm.PinBlockTagInBody(shadowReq.Body(), idx, height); changed {
-							repinned := common.NewNormalizedRequest(pinned)
-							if dirs := origReq.Directives(); dirs != nil {
-								repinned.SetDirectives(dirs.Clone())
-							}
-							repinned.CopyHttpContextFrom(origReq)
-							repinned.SetNetwork(origReq.Network())
-							shadowReq = repinned
-						}
-					}
-				}
-			}
 
 			// Execute the request against the shadow upstream (do bypass exclusion because we have to enforce method exclusion locally here - to ignore the shadow flag checking)
 			shadowResp, errForward := ups.Forward(shadowCtx, shadowReq, true, false)
@@ -216,11 +279,32 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			// side by side: both reverted is identical, one reverting and
 			// the other returning is a genuine mismatch worth seeing.
 			if errForward != nil && common.HasErrorCode(errForward, common.ErrCodeEndpointExecutionException) {
-				primaryReverted := false
-				if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
-					primaryReverted = true
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
+				var primaryExecErr error
+				if resp != nil && primaryEnvelopeErr {
+					if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil && jrr.Error != nil {
+						if network.Architecture() == common.ArchitectureEvm {
+							if evmErr := evm.ExtractJsonRpcError(&http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, resp, jrr, nil); evmErr != nil && common.HasErrorCode(evmErr, common.ErrCodeEndpointExecutionException) {
+								primaryExecErr = evmErr
+							}
+						}
+					}
+				} else if primaryErr != nil && common.HasErrorCode(primaryErr, common.ErrCodeEndpointExecutionException) {
+					primaryExecErr = primaryErr
 				}
-				if primaryReverted {
+				pCode, pData, pExecOk := executionExceptionVerdict(primaryExecErr)
+				sCode, sData, sExecOk := executionExceptionVerdict(errForward)
+				sameExecutionVerdict := pExecOk && sExecOk && pCode == sCode && pData == sData
+				if sameExecutionVerdict {
 					telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 						p.Config.Id,
 						ups.VendorName(),
@@ -233,7 +317,25 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 						Str("networkId", network.Id()).
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
-						Msg("shadow and primary both reached an execution verdict")
+						Msg("shadow and primary both reached the same execution verdict")
+				} else if resp == nil || primaryEnvelopeErr {
+					// Primary failed with a non-execution error (e.g. 503/timeout or a
+					// staticResponses JSON-RPC -32603 error envelope) or with a distinct
+					// execution verdict (e.g. insufficient funds -32003 vs revert 3, or
+					// different revert data): error -> error is already recorded in
+					// MetricShadowPresenceTransitionTotal, so neither count it as an
+					// identical verdict nor as a result-versus-revert mismatch.
+					p.Logger.Debug().
+						Err(errForward).
+						AnErr("primaryErr", primaryErr).
+						Str("component", "shadowTraffic").
+						Str("networkId", network.Id()).
+						Str("upstreamId", ups.Id()).
+						Str("method", method).
+						Str("primaryPresence", primaryPresence).
+						Str("shadowPresence", common.ShadowPresenceError).
+						Object("request", shadowReq).
+						Msg("shadow execution verdict differed from primary error")
 				} else {
 					telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 						p.Config.Id,
@@ -241,7 +343,7 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 						network.Label(),
 						ups.Id(),
 						method,
-						"n/a",
+						finalityLabel,
 						"false",
 						"false",
 					).Inc()
@@ -250,12 +352,24 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 						Str("networkId", network.Id()).
 						Str("upstreamId", ups.Id()).
 						Str("method", method).
+						Str("primaryPresence", primaryPresence).
+						Str("shadowPresence", common.ShadowPresenceError).
 						Object("request", shadowReq).
 						Msg("shadow reverted but primary returned a result")
 				}
 				return
 			}
 			if errForward != nil {
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
 				telemetry.MetricShadowResponseErrorTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -269,6 +383,8 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", common.ShadowPresenceError).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow request returned error")
@@ -276,6 +392,16 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 			}
 
 			if shadowResp == nil {
+				telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finalityLabel,
+					primaryPresence,
+					common.ShadowPresenceError,
+				).Inc()
 				telemetry.MetricShadowResponseErrorTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -289,9 +415,117 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", common.ShadowPresenceError).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow request returned nil response")
+				return
+			}
+			// Apply the same client-boundary range-query compatibility rewrite
+			// (null -> []) that primary already passed through in network
+			// post-forward so identical upstream answers (e.g. both returning
+			// null for eth_getLogs/trace_filter) compare as identical empty_set
+			// rather than reporting a spurious empty_set -> absent mismatch.
+			if network.Architecture() == common.ArchitectureEvm {
+				if normalized, nerr := evm.NormalizeRangeAbsentResponse(shadowCtx, shadowReq, shadowResp); nerr == nil && normalized != nil {
+					shadowResp = normalized
+				}
+			}
+			defer func() {
+				if shadowResp != nil {
+					shadowResp.Release()
+				}
+			}()
+
+			shadowEnvelopeErr := false
+			if sjrr, sjerr := shadowResp.JsonRpcResponse(shadowCtx); sjerr == nil && sjrr != nil && sjrr.Error != nil {
+				shadowEnvelopeErr = true
+			}
+			shadowPresenceLabel := common.ShadowPresenceError
+			isShadowEmpty := true
+			if !shadowEnvelopeErr {
+				shadowPresence := shadowResp.ResultPresence(shadowCtx)
+				shadowPresenceLabel = shadowPresence.String()
+				isShadowEmpty = shadowPresence != common.ResultPresent
+			}
+			finality := finalityLabel
+			if sf := shadowResp.Finality(shadowCtx); sf != common.DataFinalityStateUnknown {
+				finality = sf.String()
+			}
+			// Always label presence transitions with primary/request finality so
+			// shadow success and shadow error paths share one finality basis even
+			// when the shadow node's finalized head lags behind primary.
+			telemetry.CounterHandle(telemetry.MetricShadowPresenceTransitionTotal,
+				p.Config.Id,
+				ups.VendorName(),
+				network.Label(),
+				ups.Id(),
+				method,
+				finalityLabel,
+				primaryPresence,
+				shadowPresenceLabel,
+			).Inc()
+
+			// Primary failed with a non-client error (or returned a JSON-RPC error
+			// envelope such as staticResponses) while shadow produced a response.
+			if resp == nil || primaryEnvelopeErr {
+				if shadowEnvelopeErr {
+					sameErrEnvelope := false
+					if resp != nil {
+						pjrr, pjerr := resp.JsonRpcResponse(ctx)
+						sjrr, sjerr := shadowResp.JsonRpcResponse(shadowCtx)
+						if pjerr == nil && pjrr != nil && pjrr.Error != nil && sjerr == nil && sjrr != nil && sjrr.Error != nil {
+							sameErrEnvelope = pjrr.Error.Code == sjrr.Error.Code &&
+								normalizeExecErrorData(pjrr.Error.Data) == normalizeExecErrorData(sjrr.Error.Data)
+						}
+					}
+					if sameErrEnvelope {
+						telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
+							p.Config.Id,
+							ups.VendorName(),
+							network.Label(),
+							ups.Id(),
+							method,
+						).Inc()
+					}
+					return
+				}
+				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finality,
+					strconv.FormatBool(isShadowEmpty),
+					"true",
+				).Inc()
+				p.Logger.Warn().
+					Str("component", "shadowTraffic").
+					Str("projectId", p.Config.Id).
+					Str("networkId", network.Id()).
+					Str("upstreamId", ups.Id()).
+					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
+					Err(primaryErr).
+					Object("request", shadowReq).
+					Object("shadowResponse", shadowResp).
+					Msg("shadow returned result while primary errored")
+				return
+			}
+			if shadowEnvelopeErr {
+				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
+					p.Config.Id,
+					ups.VendorName(),
+					network.Label(),
+					ups.Id(),
+					method,
+					finality,
+					"false",
+					"false",
+				).Inc()
 				return
 			}
 
@@ -349,10 +583,12 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 				return
 			}
 
-			isShadowEmpty := shadowResp.IsResultEmptyish(shadowCtx)
-			isOriginalEmpty := resp.IsResultEmptyish(ctx)
-
-			if shadowHash == expectedHash || (isShadowEmpty && isOriginalEmpty) {
+			// Compare client-visible canonical hashes directly (no empty-shape masking
+			// beyond the EVM range-query null -> [] compatibility rewrite applied to
+			// both sides above): root-preserving CanonicalHash ensures null vs [] on
+			// non-range methods and scalar zeros ("0x0" vs "0x") are always caught and
+			// attributed with primaryPresence and shadowPresence.
+			if shadowHash == expectedHash {
 				telemetry.MetricShadowResponseIdenticalTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -365,14 +601,12 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
 					Object("request", shadowReq).
 					Object("response", shadowResp).
 					Msg("shadow response identical to primary response")
 			} else {
-				finality := "n/a"
-				if shadowResp != nil {
-					finality = shadowResp.Finality(shadowCtx).String()
-				}
 				telemetry.MetricShadowResponseMismatchTotal.WithLabelValues(
 					p.Config.Id,
 					ups.VendorName(),
@@ -389,6 +623,8 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Str("networkId", network.Id()).
 					Str("upstreamId", ups.Id()).
 					Str("method", method).
+					Str("primaryPresence", primaryPresence).
+					Str("shadowPresence", shadowPresenceLabel).
 					Str("expectedHash", expectedHash).
 					Str("shadowHash", shadowHash).
 					Strs("ignoredFields", ignoreFields).
@@ -397,8 +633,46 @@ func (p *PreparedProject) executeShadowRequests(ctx context.Context, network *Ne
 					Object("shadowResponse", shadowResp).
 					Msg("shadow response hash mismatch")
 			}
-
-			shadowResp.Release()
 		}()
 	}
+}
+
+// executionExceptionVerdict extracts the normalized JSON-RPC error code and
+// normalized execution data from an ErrEndpointExecutionException so shadow
+// comparison only treats two execution exceptions as identical when they agree
+// on both client-visible verdict code (e.g. revert 3 vs insufficient funds
+// -32003) and revert/execution payload data.
+func executionExceptionVerdict(err error) (common.JsonRpcErrorNumber, string, bool) {
+	if err == nil || !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+		return 0, "", false
+	}
+	var jre *common.ErrJsonRpcExceptionInternal
+	if !errors.As(err, &jre) || jre == nil {
+		return 0, "", false
+	}
+	var rawData interface{}
+	if jre.Details != nil {
+		rawData = jre.Details["data"]
+	}
+	return jre.NormalizedCode(), normalizeExecErrorData(rawData), true
+}
+
+// normalizeExecErrorData normalizes optional JSON-RPC error data for shadow
+// verdict comparison: absent data and empty "0x" both normalize to "", while
+// non-empty hex payloads compare case-insensitively with exact byte width.
+func normalizeExecErrorData(raw interface{}) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		s = strings.TrimSpace(s)
+		if s == "" || strings.EqualFold(s, "0x") {
+			return ""
+		}
+		return strings.ToLower(s)
+	}
+	if b, err := common.SonicCfg.Marshal(raw); err == nil {
+		return string(b)
+	}
+	return fmt.Sprint(raw)
 }

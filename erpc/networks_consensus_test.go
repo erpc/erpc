@@ -38,7 +38,7 @@ type consensusTestCase struct {
 	expectedResult       *expectedResult
 	expectedError        *expectedError
 	expectedPendingMocks int
-	setupFn              func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry)
+	setupFn              func(t *testing.T, ctx context.Context, n *Network)
 	requestMethod        string
 	requestParams        []interface{}
 }
@@ -84,19 +84,18 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls: []int{1, 1, 1},
 			expectedError: &expectedError{code: common.ErrCodeUpstreamRequest, contains: "leader error"},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				// upstream 1 is leader
-				ups[0].EvmStatePoller().SuggestLatestBlock(500)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				ups[2].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				// upstream 1 is leader: the highest head within Latest (100)
+				// + maxRetryableBlockDistance (128) (spec §6.4, #1154)
+				voteChain(t, n, 150, 100, 100)
 			},
 		},
 		{
-			name:        "accept_most_common_below_threshold_tie_empty_vs_non_empty_prefer_non_empty",
-			description: "Below threshold: empty x2 vs non-empty x2 (tie), infra x1; preferNonEmpty selects non-empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "accept_most_common_below_threshold_tie_empty_vs_non_empty_prefer_non_empty",
+			description:   "Below threshold: empty x2 vs non-empty x2 (tie), infra x1; preferNonEmpty selects non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -219,9 +218,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement"},
 		},
 		{
-			name:        "return_error_prefer_non_empty_misfire_should_dispute",
-			description: "LowParticipantsBehavior=AcceptMostCommon but not low participants; prefer non-empty must not override ReturnError path",
-			upstreams:   createTestUpstreams(3),
+			name:          "return_error_prefer_non_empty_misfire_should_dispute",
+			description:   "LowParticipantsBehavior=AcceptMostCommon but not low participants; prefer non-empty must not override ReturnError path",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -240,9 +241,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement"},
 		},
 		{
-			name:        "return_error_two_non_empty_vs_one_empty_threshold_two_group_wins",
-			description: "ReturnError: 2 non-empty vs 1 empty -> 2-group wins",
-			upstreams:   createTestUpstreams(3),
+			name:          "return_error_two_non_empty_vs_one_empty_threshold_two_group_wins",
+			description:   "ReturnError: 2 non-empty vs 1 empty -> 2-group wins",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -300,9 +303,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "\"" + strings.Repeat("x", 10) + "\""},
 		},
 		{
-			name:        "return_error_two_empty_vs_one_non_empty_prefer_non_empty_disabled_two_group_wins",
-			description: "ReturnError: 2 empty vs 1 non-empty; prefer non-empty disabled -> 2-group wins (empty)",
-			upstreams:   createTestUpstreams(3),
+			name:          "return_error_two_empty_vs_one_non_empty_prefer_non_empty_disabled_two_group_wins",
+			description:   "ReturnError: 2 empty vs 1 non-empty; prefer non-empty disabled -> 2-group wins (empty)",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -340,9 +345,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement"},
 		},
 		{
-			name:        "return_error_two_empty_vs_one_non_empty_prefer_non_empty_enabled_dispute",
-			description: "ReturnError: 2 empty meet threshold but single non-empty exists; prefer non-empty enabled -> dispute",
-			upstreams:   createTestUpstreams(3),
+			name:          "return_error_two_empty_vs_one_non_empty_prefer_non_empty_enabled_dispute",
+			description:   "ReturnError: 2 empty meet threshold but single non-empty exists; prefer non-empty enabled -> dispute",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -375,13 +382,10 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls:  []int{1, 1, 1},
 			expectedResult: &expectedResult{jsonRpcResult: `"0xleader"`},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				// Set unique leader: upstream 1 has highest latest block
-				ups[0].EvmStatePoller().SuggestLatestBlock(300)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				ups[2].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				// Set unique leader: upstream 1 has the highest latest block
+				// within reach of Latest (spec §6.4, #1154)
+				voteChain(t, n, 150, 100, 100)
 			},
 		},
 		{
@@ -400,12 +404,8 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls:  []int{1, 1, 1},
 			expectedResult: &expectedResult{jsonRpcResult: `"0xleader"`},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				ups[0].EvmStatePoller().SuggestLatestBlock(300)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				ups[2].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				voteChain(t, n, 150, 100, 100)
 			},
 		},
 		{
@@ -424,12 +424,8 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls:  []int{1, 1, 1},
 			expectedResult: &expectedResult{jsonRpcResult: `"0xagreed"`},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				ups[0].EvmStatePoller().SuggestLatestBlock(300)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				ups[2].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				voteChain(t, n, 150, 100, 100)
 			},
 		},
 		{
@@ -447,11 +443,8 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls:  []int{1, 1},
 			expectedResult: &expectedResult{jsonRpcResult: `"0xleader"`},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				ups[0].EvmStatePoller().SuggestLatestBlock(300)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				voteChain(t, n, 150, 100)
 			},
 		},
 		{
@@ -469,17 +462,16 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 			expectedCalls: []int{1, 1},
 			expectedError: &expectedError{code: common.ErrCodeConsensusLowParticipants, contains: "not enough participants"},
-			setupFn: func(t *testing.T, ctx context.Context, reg *upstream.UpstreamsRegistry) {
-				ups := reg.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
-				ups[0].EvmStatePoller().SuggestLatestBlock(300)
-				ups[1].EvmStatePoller().SuggestLatestBlock(100)
-				time.Sleep(50 * time.Millisecond)
+			setupFn: func(t *testing.T, ctx context.Context, n *Network) {
+				voteChain(t, n, 150, 100)
 			},
 		},
 		{
-			name:        "non_empty_over_errors_and_empty_mixed_below_threshold",
-			description: "Below threshold mix: 2 identical errors, 1 empty, 1 non-empty; AcceptMostCommon + preferNonEmpty should select the non-empty",
-			upstreams:   createTestUpstreams(4),
+			name:          "non_empty_over_errors_and_empty_mixed_below_threshold",
+			description:   "Below threshold mix: 2 identical errors, 1 empty, 1 non-empty; AcceptMostCommon + preferNonEmpty should select the non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(4),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         4,
 				AgreementThreshold:      3,
@@ -498,9 +490,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "\"0xnonempty\""},
 		},
 		{
-			name:        "consensus_error_over_empty_at_threshold_no_non_empty",
-			description: "3 consensus-valid errors vs 1 empty; AcceptMostCommon (+ PreferNonEmpty) should return the error since no non-empty exists",
-			upstreams:   createTestUpstreams(4),
+			name:          "consensus_error_over_empty_at_threshold_no_non_empty",
+			description:   "3 consensus-valid errors vs 1 empty; AcceptMostCommon (+ PreferNonEmpty) should return the error since no non-empty exists",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(4),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         4,
 				AgreementThreshold:      2,
@@ -783,9 +777,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeUpstreamRequest, contains: "Invalid params"},
 		},
 		{
-			name:        "errors_should_not_win_by_size_preference_return_error",
-			description: "PreferLargerResponses enabled with ReturnError: 2 empty vs 1 large error -> empty wins, errors do not win by size",
-			upstreams:   createTestUpstreams(3),
+			name:          "errors_should_not_win_by_size_preference_return_error",
+			description:   "PreferLargerResponses enabled with ReturnError: 2 empty vs 1 large error -> empty wins, errors do not win by size",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -822,9 +818,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: `"0x1234"`},
 		},
 		{
-			name:        "accept_most_common_below_threshold_empty_unique_no_preference",
-			description: "Below threshold unique empty leader vs one non-empty and infra error; no non-empty preference -> select empty",
-			upstreams:   createTestUpstreams(4),
+			name:          "accept_most_common_below_threshold_empty_unique_no_preference",
+			description:   "Below threshold unique empty leader vs one non-empty and infra error; no non-empty preference -> select empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(4),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         4,
 				AgreementThreshold:      3,
@@ -843,9 +841,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "[]"},
 		},
 		{
-			name:        "empty_meets_threshold_short_circuits_without_preference",
-			description: "Empty meets threshold quickly; no non-empty preference -> short-circuit to empty",
-			upstreams:   createTestUpstreams(3),
+			name:          "empty_meets_threshold_short_circuits_without_preference",
+			description:   "Empty meets threshold quickly; no non-empty preference -> short-circuit to empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -868,9 +868,11 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 		},
 		{
-			name:        "accept_most_common_below_threshold_empty_unique_with_preference_non_empty",
-			description: "Below threshold unique empty leader vs single non-empty; with preferNonEmpty select non-empty",
-			upstreams:   createTestUpstreams(4),
+			name:          "accept_most_common_below_threshold_empty_unique_with_preference_non_empty",
+			description:   "Below threshold unique empty leader vs single non-empty; with preferNonEmpty select non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(4),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         4,
 				AgreementThreshold:      3,
@@ -923,9 +925,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement"},
 		},
 		{
-			name:        "threshold_2_two_empty_success",
-			description: "2 participants, threshold 2, both empty -> success with empty",
-			upstreams:   createTestUpstreams(2),
+			name:          "threshold_2_two_empty_success",
+			description:   "2 participants, threshold 2, both empty -> success with empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(2),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         2,
 				AgreementThreshold:      2,
@@ -941,9 +945,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "[]"},
 		},
 		{
-			name:        "above_threshold_empty_wins_without_preference",
-			description: "Empty group meets threshold with higher count; no non-empty preference -> select empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "above_threshold_empty_wins_without_preference",
+			description:   "Empty group meets threshold with higher count; no non-empty preference -> select empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -963,9 +969,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "[]"},
 		},
 		{
-			name:        "low_participants_return_error_when_only_empty_valid",
-			description: "Low participants with only empty valid responses and ReturnError -> low participants error",
-			upstreams:   createTestUpstreams(3),
+			name:          "low_participants_return_error_when_only_empty_valid",
+			description:   "Low participants with only empty valid responses and ReturnError -> low participants error",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      4, // force low participants
@@ -983,9 +991,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusLowParticipants, contains: "not enough participants"},
 		},
 		{
-			name:        "low_participants_accept_most_common_empty_vs_errors",
-			description: "Low participants with AcceptMostCommon: empty valid beats infra errors",
-			upstreams:   createTestUpstreams(3),
+			name:          "low_participants_accept_most_common_empty_vs_errors",
+			description:   "Low participants with AcceptMostCommon: empty valid beats infra errors",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      4, // force low participants
@@ -1128,9 +1138,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement"},
 		},
 		{
-			name:        "low_participants_accept_most_common_empty_only",
-			description: "Low participants with AcceptMostCommon and only empty valid responses present -> return best empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "low_participants_accept_most_common_empty_only",
+			description:   "Low participants with AcceptMostCommon and only empty valid responses present -> return best empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -1253,8 +1265,8 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "null"},
 		},
 		{
-			name:        "emptyish_zero_hex_overridden_by_non_empty_no_short_circuit",
-			description: "Two zero-hex emptyish meet threshold first; with preferNonEmpty we should wait and select the non-empty",
+			name:        "scalar_zero_hex_majority_is_present_and_short_circuits",
+			description: "Two 0x0 scalar zeros are ResultPresent (non-empty) and meet threshold immediately, beating a slow 0x789 outlier even with preferNonEmpty",
 			upstreams:   createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
@@ -1269,18 +1281,20 @@ func TestConsensusPolicy(t *testing.T) {
 				{status: 200, body: jsonRpcSuccess("0x0")},
 				{status: 200, body: jsonRpcSuccess("0x789"), delay: 300 * time.Millisecond},
 			},
-			expectedCalls: []int{1, 1, 1},
+			expectedCalls: []int{1, 1, -1},
 			expectedResult: &expectedResult{
-				jsonRpcResult: "\"0x789\"",
+				jsonRpcResult: "\"0x0\"",
 				check: func(t *testing.T, resp *common.NormalizedResponse, duration time.Duration) {
-					assert.GreaterOrEqual(t, duration, 300*time.Millisecond, "should not short-circuit when emptyish leads and preferNonEmpty is enabled")
+					assert.Less(t, duration, 250*time.Millisecond, "0x0 majority is ResultPresent and should short-circuit without waiting for slow outlier")
 				},
 			},
 		},
 		{
-			name:        "mixed_emptyish_types_overridden_by_non_empty",
-			description: "Empty array and empty object vs one non-empty; prefer non-empty below threshold",
-			upstreams:   createTestUpstreams(3),
+			name:          "mixed_emptyish_types_overridden_by_non_empty",
+			description:   "Empty array and empty object vs one non-empty on collection method; prefer non-empty below threshold",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(3),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         3,
 				AgreementThreshold:      2,
@@ -1367,9 +1381,11 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 		},
 		{
-			name:        "prefer_non_empty_over_empty_above_threshold_accept_most_common",
-			description: "Prefer non-empty when empty meets threshold (3) but non-empty has 2; AcceptMostCommon allows selecting the non-empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "prefer_non_empty_over_empty_above_threshold_accept_most_common",
+			description:   "Prefer non-empty when empty meets threshold (3) but non-empty has 2; AcceptMostCommon allows selecting the non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -1390,9 +1406,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: `"0x11"`},
 		},
 		{
-			name:        "prefer_non_empty_but_return_error_when_empty_wins_with_threshold",
-			description: "Prefer non-empty enabled, but with ReturnError behavior and empty meeting threshold, return dispute error",
-			upstreams:   createTestUpstreams(5),
+			name:          "prefer_non_empty_but_return_error_when_empty_wins_with_threshold",
+			description:   "Prefer non-empty enabled, but with ReturnError behavior and empty meeting threshold, return dispute error",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -1416,9 +1434,11 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 		},
 		{
-			name:        "prefer_non_empty_when_both_groups_above_threshold",
-			description: "Two groups empty and non-empty both meet threshold; preferNonEmpty selects non-empty",
-			upstreams:   createTestUpstreams(6),
+			name:          "prefer_non_empty_when_both_groups_above_threshold",
+			description:   "Two groups empty and non-empty both meet threshold; preferNonEmpty selects non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(6),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         6,
 				AgreementThreshold:      3,
@@ -1440,9 +1460,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: `"0x33"`},
 		},
 		{
-			name:        "empty_vs_non_empty_tie_above_threshold_without_preference_results_in_dispute",
-			description: "Two groups empty and non-empty both meet threshold with equal counts; no preference -> dispute (spec: ties at/above threshold without preference → dispute)",
-			upstreams:   createTestUpstreams(6),
+			name:          "empty_vs_non_empty_tie_above_threshold_without_preference_results_in_dispute",
+			description:   "Two groups empty and non-empty both meet threshold with equal counts; no preference -> dispute (spec: ties at/above threshold without preference → dispute)",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(6),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         6,
 				AgreementThreshold:      3,
@@ -1706,9 +1728,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedError: &expectedError{code: common.ErrCodeConsensusDispute, contains: "not enough agreement among responses"},
 		},
 		{
-			name:        "low_participants_accept_most_common_picks_non_empty",
-			description: "5 upstreams, only 2 valid respond (empty + non-empty), low participants AcceptMostCommon → non-empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "low_participants_accept_most_common_picks_non_empty",
+			description:   "5 upstreams, only 2 valid respond (empty + non-empty), low participants AcceptMostCommon → non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      3,
@@ -1906,9 +1930,11 @@ func TestConsensusPolicy(t *testing.T) {
 			},
 		},
 		{
-			name:        "prefer_non_empty_above_threshold_empty_has_higher_count_accept_most_common",
-			description: "Both groups above threshold, empty has higher count; AcceptMostCommon + preferNonEmpty should pick non-empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "prefer_non_empty_above_threshold_empty_has_higher_count_accept_most_common",
+			description:   "Both groups above threshold, empty has higher count; AcceptMostCommon + preferNonEmpty should pick non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      2,
@@ -1929,9 +1955,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "\"0x55\""},
 		},
 		{
-			name:        "prefer_non_empty_above_threshold_empty_arrives_first_no_short_circuit",
-			description: "Empty responses arrive earlier and meet threshold first; with preferNonEmpty we should not short-circuit and wait for non-empty",
-			upstreams:   createTestUpstreams(5),
+			name:          "prefer_non_empty_above_threshold_empty_arrives_first_no_short_circuit",
+			description:   "Empty responses arrive earlier and meet threshold first; with preferNonEmpty we should not short-circuit and wait for non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(5),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         5,
 				AgreementThreshold:      2,
@@ -1979,9 +2007,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedResult: &expectedResult{jsonRpcResult: "\"" + strings.Repeat("A", 2000) + "\""},
 		},
 		{
-			name:        "prefer_larger_above_threshold_small_has_higher_count_no_short_circuit_when_empty_leads",
-			description: "Empty responses lead early; with PreferNonEmpty enabled we should not short-circuit and wait to select the larger non-empty under AcceptMostCommon",
-			upstreams:   createTestUpstreams(7),
+			name:          "prefer_larger_above_threshold_small_has_higher_count_no_short_circuit_when_empty_leads",
+			description:   "Empty responses lead early; with PreferNonEmpty enabled we should not short-circuit and wait to select the larger non-empty under AcceptMostCommon",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(7),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         7,
 				AgreementThreshold:      2,
@@ -2009,9 +2039,11 @@ func TestConsensusPolicy(t *testing.T) {
 			expectedPendingMocks: 2,
 		},
 		{
-			name:        "accept_most_common_below_threshold_prefer_non_empty_over_empty",
-			description: "Below threshold; empty uniquely leads; preferNonEmpty selects best non-empty",
-			upstreams:   createTestUpstreams(4),
+			name:          "accept_most_common_below_threshold_prefer_non_empty_over_empty",
+			description:   "Below threshold; empty uniquely leads; preferNonEmpty selects best non-empty",
+			requestMethod: "eth_getBlockReceipts",
+			requestParams: []interface{}{"0x10"},
+			upstreams:     createTestUpstreams(4),
 			consensusConfig: &common.ConsensusPolicyConfig{
 				MaxParticipants:         4,
 				AgreementThreshold:      3,
@@ -2533,7 +2565,7 @@ func TestConsensusPolicy(t *testing.T) {
 // TestConsensusGoroutineCancellationIntegration tests the consensus goroutine cancellation behavior with real network
 func TestConsensusGoroutineCancellationIntegration(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	defer util.AssertNoPendingMocks(t, 0)
 
@@ -2868,16 +2900,15 @@ func runConsensusTest(t *testing.T, tc consensusTestCase) {
 	}()
 
 	// Setup Network AFTER mocks to avoid races during background initialization
-	ntw, upsReg := setupNetworkForConsensusTest(t, ctx, tc)
+	ntw, _ := setupNetworkForConsensusTest(t, ctx, tc)
 
 	// Apply special setup if any (e.g., block heights/leader)
 	if tc.setupFn != nil {
-		tc.setupFn(t, ctx, upsReg)
+		tc.setupFn(t, ctx, ntw)
 	}
 
 	// Allow background bootstrap to settle to avoid flakiness in tests
 	time.Sleep(200 * time.Millisecond)
-
 	// Make request
 	method := tc.requestMethod
 	if method == "" {
@@ -2991,6 +3022,7 @@ func setupNetworkForConsensusTest(t *testing.T, ctx context.Context, tc consensu
 		nil, upsReg, mt,
 		nil,
 	)
+	stopAtEnd(t, ntw)
 	require.NoError(t, err)
 
 	upsReg.Bootstrap(ctx)
@@ -2999,6 +3031,9 @@ func setupNetworkForConsensusTest(t *testing.T, ctx context.Context, tc consensu
 	require.NoError(t, err)
 	// TODO(phase-10): migrate to policy.OverrideAllForTest(<engine>); was: upstream.ReorderUpstreams(upsReg)
 	upsReg.OverrideOrderForTest(util.EvmNetworkId(123))
+	// Bootstrap starts the head loop: the consensus leader is the Head's
+	// Leader (spec §6.4), which only the loop computes.
+	require.NoError(t, ntw.Bootstrap(ctx))
 	return ntw, upsReg
 }
 

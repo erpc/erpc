@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	bdsevm "github.com/blockchain-data-standards/manifesto/evm"
 	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/architecture/evm"
+	"github.com/erpc/erpc/auth"
 	"github.com/erpc/erpc/clients"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
@@ -204,6 +207,8 @@ func mockQueryChain(blockDelay time.Duration) {
 // ignoreMethods, selected in the order given.
 func setupQueryTestNetwork(t *testing.T, ctx context.Context, queryShim *common.EvmQueryShimConfig, ignoreMethods []string, ids ...string) *Network {
 	t.Helper()
+	// The network lives as long as t, not the caller's ctx (stopAtEnd).
+	ctx, cancel := context.WithCancel(ctx)
 
 	clr := clients.NewClientRegistry(&log.Logger, "prjA", nil, evm.NewJsonRpcErrorExtractor())
 	rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{Budgets: []*common.RateLimitBudgetConfig{}}, &log.Logger)
@@ -254,14 +259,16 @@ func setupQueryTestNetwork(t *testing.T, ctx context.Context, queryShim *common.
 		Evm:          &common.EvmNetworkConfig{ChainId: 123},
 		Failsafe:     []*common.FailsafeConfig{{Retry: &common.RetryPolicyConfig{MaxAttempts: 1}}},
 	}, rlr, upr, mt, nil)
+	stopAtEnd(t, ntw)
+	t.Cleanup(cancel)
 	require.NoError(t, err)
 	ntw.Bootstrap(ctx)
 	time.Sleep(100 * time.Millisecond)
 	upr.OverrideOrderForTest(util.EvmNetworkId(123), ids...)
 	// The mocked chain's head: the range checks need a known latest block.
 	for _, u := range upr.GetNetworkUpstreams(ctx, util.EvmNetworkId(123)) {
-		u.EvmStatePoller().SuggestLatestBlock(qtLastNo)
-		u.EvmStatePoller().SuggestFinalizedBlock(qtLastNo)
+		u.EvmStatePoller().SuggestLatestBlock(qtLastNo, time.Now())
+		u.EvmStatePoller().SuggestFinalizedBlock(qtLastNo, time.Now())
 	}
 	return ntw
 }
@@ -288,26 +295,41 @@ func queryJson(t *testing.T, ctx context.Context, ntw *Network, method string, p
 // a QueryService client of it, with the metadata the server requires.
 func queryGrpc(t *testing.T, ctx context.Context, ntw *Network) (bdsevm.QueryServiceClient, context.Context) {
 	t.Helper()
+	conn, mdCtx := grpcConn(t, ctx, ntw)
+	return bdsevm.NewQueryServiceClient(conn), mdCtx
+}
+
+// grpcConn serves ntw on a real eRPC gRPC server (project prjA) and returns
+// a client connection to it, with the metadata the server requires.
+func grpcConn(t *testing.T, ctx context.Context, ntw *Network) (*grpc.ClientConn, context.Context) {
+	t.Helper()
 	networks := &NetworksRegistry{}
 	networks.preparedNetworks.Store(ntw.Id(), ntw)
 	erpcInstance := &ERPC{projectsRegistry: &ProjectsRegistry{preparedProjects: map[string]*PreparedProject{
 		"prjA": {Config: &common.ProjectConfig{Id: "prjA"}, networksRegistry: networks},
 	}}}
+	addr, stop := serveGrpc(t, ctx, erpcInstance)
+	t.Cleanup(stop)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	md := metadata.New(map[string]string{"x-erpc-project": "prjA", "x-erpc-chain-id": "123"})
+	return conn, metadata.NewOutgoingContext(ctx, md)
+}
+
+// serveGrpc serves e on a real eRPC gRPC server until stop.
+func serveGrpc(t *testing.T, ctx context.Context, e *ERPC) (addr string, stop func()) {
+	t.Helper()
 	gs, err := NewGrpcServer(ctx, &log.Logger, &common.ServerConfig{
 		GrpcMaxRecvMsgSize: util.IntPtr(1 << 20),
 		GrpcMaxSendMsgSize: util.IntPtr(1 << 20),
 		GrpcReflection:     util.BoolPtr(false),
-	}, erpcInstance)
+	}, e)
 	require.NoError(t, err)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = gs.server.Serve(lis) }()
-	t.Cleanup(gs.server.Stop)
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	md := metadata.New(map[string]string{"x-erpc-project": "prjA", "x-erpc-chain-id": "123"})
-	return bdsevm.NewQueryServiceClient(conn), metadata.NewOutgoingContext(ctx, md)
+	return lis.Addr().String(), gs.server.Stop
 }
 
 // grpcPages reads every page of a server stream, and the status code it
@@ -347,7 +369,7 @@ func qtField(rows []map[string]interface{}, key string) []interface{} {
 
 func TestNetworkQuery_Shim(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	mockQueryChain(0)
 
@@ -436,6 +458,7 @@ func TestNetworkQuery_Shim(t *testing.T) {
 	})
 
 	t.Run("errors carry the MIP-16 codes", func(t *testing.T) {
+		sampleBlockTime(t, ntw)
 		for _, tc := range []struct {
 			name, method, params string
 			code                 int
@@ -513,6 +536,29 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		_, code := queryJson(t, ctx, failing, "eth_queryTransactions", `[{"fromBlock":"0x66","toBlock":"0x66","fields":{"transactions":["hash","status"]}}]`)
 		assert.NotZero(t, code)
 		assert.NotContains(t, []int{-32001, -32005}, code, "rpc4's failure, not a missing block or the budget")
+	})
+
+	// rpc5 rate-limits every block read, as public Monad nodes did on
+	// 2026-11-17: HTTP 429 with a plain-text body.
+	gock.New("http://rpc5.localhost").Post("").Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, `"0x66"`)
+		}).
+		Reply(429).BodyString("Rate limit exceeded\n")
+	limited := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc5")
+
+	t.Run("a rate-limited shim upstream is transient, never the budget", func(t *testing.T) {
+		_, code := queryJson(t, ctx, limited, "eth_queryBlocks", `[{"fromBlock":"0x66","toBlock":"0x66"}]`)
+		assert.Equal(t, -32603, code, "a retry reads the block; -32005 would stop the client paging")
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x66","toBlock":"0x66"}]}`))
+		_, err := limited.Forward(ctx, req)
+		assert.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(err), "HTTP 429 still tells the client to wait and retry")
+
+		client, gctx := queryGrpc(t, ctx, limited)
+		stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x66"), ToBlock: util.StringPtr("0x66")})
+		_, grpcCode := grpcPages(t, stream, err)
+		assert.Equal(t, codes.Unavailable, grpcCode, "RESOURCE_EXHAUSTED is the gRPC budget code")
 	})
 
 	t.Run("gRPC streams projected shim pages and maps every failure to a status", func(t *testing.T) {
@@ -607,17 +653,132 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		}
 		lagging := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc2", "rpc1")
 
-		result, code := queryJson(t, ctx, lagging, "eth_queryBlocks", `[{"fromBlock":"0x64","toBlock":"0x66","fields":{"blocks":["number","hash"]}}]`)
-		require.Zero(t, code)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x66","fields":{"blocks":["number","hash"]}}]}`))
+		resp, err := lagging.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		var result map[string]interface{}
+		require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &result))
 		assert.Equal(t, []interface{}{"0x64", "0x65", "0x66"}, qtField(qtData(result, "blocks"), "number"))
 		assert.Equal(t, map[string]interface{}{"number": "0x66", "hash": qtHash(0x66), "parentHash": qtHash(0x65)}, result["cursorBlock"])
 		assert.Positive(t, lagged.Load(), "rpc2 must have been asked for 0x66 and answered null")
+
+		// The call bills one unit per sub-request (0x64, 0x65 and 0x66; the
+		// network swept 0x66's empty answer to rpc1 inside one sub-request)
+		// and carries the credits of every attempt they made. Its own
+		// attempt log stays empty: the sub-requests keep theirs.
+		h := (&HttpServer{serverCfg: &common.ServerConfig{CostHeaders: util.BoolPtr(true)}}).costHeaders(ctx, []interface{}{resp})
+		assert.Equal(t, "1", h.Get("X-ERPC-Calls"))
+		assert.Equal(t, "eth_queryBlocks", h.Get("X-ERPC-Methods"))
+		assert.Equal(t, "3", h.Get("X-ERPC-Billable"))
+		assert.Equal(t, "unknown-rpc1.localhost:eth_getBlockByNumber=1;unknown-rpc2.localhost:eth_getBlockByNumber=3", h.Get("X-ERPC-Credits"))
+		assert.Equal(t, "4", h.Get("X-ERPC-Credits-Total"))
+		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
 	})
+
+	t.Run("a bound at latest is the lane's read of latest on both transports", func(t *testing.T) {
+		// An absent toBlock means latest (spec §7 family 4), and a read of
+		// latest is the block clock's demand (§6.8), whatever the range then
+		// resolves to; a numbered range is none.
+		shim := &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}
+		for _, transport := range []string{"json", "grpc"} {
+			nw := setupQueryTestNetwork(t, ctx, shim, nil)
+			tr := nw.laneTracker("")
+			require.NotNil(t, tr)
+			_, code := queryJson(t, ctx, nw, "eth_queryBlocks", `[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]`)
+			require.Zero(t, code)
+			require.False(t, tr.ClockRuns(), "%s: a numbered range reads no latest", transport)
+			if transport == "json" {
+				queryJson(t, ctx, nw, "eth_queryBlocks", `[{"fromBlock":"0x64","fields":{"blocks":["number"]}}]`)
+			} else {
+				client, gctx := queryGrpc(t, ctx, nw)
+				// gRPC hands newPlan the request unchecked: a bad bound or
+				// target is answered before any read of latest.
+				zero := uint32(0)
+				for _, bad := range []*bdsevm.QueryBlocksRequest{
+					{FromBlock: util.StringPtr("not-hex")},
+					{FromBlock: util.StringPtr("0x64"), Target: &zero},
+				} {
+					stream, err := client.QueryBlocks(gctx, bad)
+					_, code := grpcPages(t, stream, err)
+					require.Equal(t, codes.InvalidArgument, code, "%v", bad)
+				}
+				require.False(t, tr.ClockRuns(), "grpc: invalid params read no latest")
+				stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64")})
+				grpcPages(t, stream, err)
+			}
+			assert.True(t, tr.ClockRuns(), "%s: an absent toBlock reads latest", transport)
+		}
+	})
+	t.Run("shim subrequests preserve parent agent_name without user or auth strategy", func(t *testing.T) {
+		nw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		ups := nw.upstreamsRegistry.GetNetworkUpstreams(ctx, nw.networkId)
+		require.Len(t, ups, 1)
+
+		type seenSubreq struct {
+			user   string
+			agent  string
+			authOk bool
+		}
+		var (
+			mu       sync.Mutex
+			captured []seenSubreq
+		)
+		baseClient := ups[0].Client
+		ups[0].Client = &recordingQueryClient{
+			ClientInterface: baseClient,
+			onSend: func(r *common.NormalizedRequest) {
+				if m, err := r.Method(); err == nil && m == "eth_getBlockByNumber" {
+					_, authOk := r.ExecState().AuthStrategy()
+					mu.Lock()
+					captured = append(captured, seenSubreq{
+						user:   r.UserId(),
+						agent:  r.AgentName(),
+						authOk: authOk,
+					})
+					mu.Unlock()
+				}
+			},
+		}
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64","fields":{"blocks":["number"]}}]}`))
+		req.SetAgentName("compose-bundler-hub")
+		req.SetUser(&common.User{Id: "project_shim_ctx"})
+		authStrat := "secret"
+		req.ExecState().SetAuthStrategy(&authStrat)
+
+		resp, err := nw.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		mu.Lock()
+		got := append([]seenSubreq(nil), captured...)
+		mu.Unlock()
+		require.NotEmpty(t, got, "shim must forward eth_getBlockByNumber subrequest")
+		for _, c := range got {
+			assert.Equal(t, "compose-bundler-hub", c.agent, "shim subrequest must inherit parent agent_name")
+			assert.Equal(t, "n/a", c.user, "shim subrequest must not inherit parent user into perUser rate-limit buckets")
+			assert.False(t, c.authOk, "shim subrequest must not inherit parent auth strategy into consensus selector")
+		}
+	})
+}
+
+type recordingQueryClient struct {
+	clients.ClientInterface
+	onSend func(*common.NormalizedRequest)
+}
+
+func (c *recordingQueryClient) SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	if c.onSend != nil {
+		c.onSend(req)
+	}
+	return c.ClientInterface.SendRequest(ctx, req)
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 	mockQueryChain(time.Second)
 
@@ -634,5 +795,168 @@ func TestNetworkQuery_ShimLimits(t *testing.T) {
 		ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true), MaxPageDuration: common.Duration(200 * time.Millisecond)}, nil)
 		_, code := queryJson(t, ctx, ntw, "eth_queryBlocks", `[{"fromBlock":"0x64","toBlock":"0x66"}]`)
 		assert.Equal(t, -32005, code)
+	})
+}
+
+func TestNetworkQuery_OwnRateLimitRules(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	mockQueryChain(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	newExhaustedRegistry := func(t *testing.T, budgetID string) *upstream.RateLimitersRegistry {
+		t.Helper()
+		rlr, err := upstream.NewRateLimitersRegistry(ctx, &common.RateLimiterConfig{
+			Store: &common.RateLimitStoreConfig{Driver: "memory"},
+			Budgets: []*common.RateLimitBudgetConfig{{
+				Id:    budgetID,
+				Rules: []*common.RateLimitRuleConfig{{Method: "*", MaxCount: 1, Period: common.RateLimitPeriodYear}},
+			}},
+		}, &log.Logger)
+		require.NoError(t, err)
+		b, err := rlr.GetBudget(budgetID)
+		require.NoError(t, err)
+		for _, m := range []string{"eth_queryBlocks", "eth_blockNumber"} {
+			dummy := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":0,"method":%q,"params":[]}`, m)))
+			ok, err := b.TryAcquirePermit(ctx, "prjA", dummy, m, "", "", "", "test")
+			require.NoError(t, err)
+			require.True(t, ok)
+		}
+		return rlr
+	}
+
+	jsonRpcCode := func(t *testing.T, err error) int {
+		t.Helper()
+		require.Error(t, err)
+		var jre *common.ErrJsonRpcExceptionInternal
+		require.ErrorAs(t, common.TranslateToJsonRpcException(err), &jre, "error must render as a JSON-RPC error: %v", err)
+		return int(jre.NormalizedCode())
+	}
+
+	serveProjectGrpc := func(t *testing.T, proj *PreparedProject, extraMD map[string]string) (bdsevm.QueryServiceClient, context.Context) {
+		t.Helper()
+		e := &ERPC{projectsRegistry: &ProjectsRegistry{preparedProjects: map[string]*PreparedProject{"prjA": proj}}}
+		addr, stop := serveGrpc(t, ctx, e)
+		t.Cleanup(stop)
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		pairs := map[string]string{"x-erpc-project": "prjA", "x-erpc-chain-id": "123"}
+		for k, v := range extraMD {
+			pairs[k] = v
+		}
+		return bdsevm.NewQueryServiceClient(conn), metadata.NewOutgoingContext(ctx, metadata.New(pairs))
+	}
+
+	t.Run("network rate limit returns -32603 with HTTP 429 on JSON-RPC and UNAVAILABLE on gRPC", func(t *testing.T) {
+		rlr := newExhaustedRegistry(t, "net-budget")
+		ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		ntw.cfg.RateLimitBudget = "net-budget"
+		ntw.rateLimitersRegistry = rlr
+
+		qReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+		_, err := ntw.Forward(ctx, qReq)
+		assert.Equal(t, -32603, jsonRpcCode(t, err))
+		assert.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(err))
+
+		stdReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}`))
+		_, err = ntw.Forward(ctx, stdReq)
+		assert.Equal(t, -32005, jsonRpcCode(t, err))
+		assert.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(err))
+
+		networks := &NetworksRegistry{}
+		networks.preparedNetworks.Store(ntw.Id(), ntw)
+		proj := &PreparedProject{Config: &common.ProjectConfig{Id: "prjA"}, Logger: &log.Logger, networksRegistry: networks}
+		client, gctx := serveProjectGrpc(t, proj, nil)
+		stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64"), ToBlock: util.StringPtr("0x64")})
+		_, grpcCode := grpcPages(t, stream, err)
+		assert.Equal(t, codes.Unavailable, grpcCode)
+	})
+
+	t.Run("project rate limit returns -32603 with HTTP 429 on JSON-RPC and UNAVAILABLE on gRPC", func(t *testing.T) {
+		rlr := newExhaustedRegistry(t, "proj-budget")
+		ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		networks := &NetworksRegistry{}
+		networks.preparedNetworks.Store(ntw.Id(), ntw)
+		proj := &PreparedProject{
+			Config:               &common.ProjectConfig{Id: "prjA", RateLimitBudget: "proj-budget"},
+			Logger:               &log.Logger,
+			networksRegistry:     networks,
+			rateLimitersRegistry: rlr,
+		}
+
+		qReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`))
+		_, err := proj.Forward(ctx, ntw.Id(), qReq)
+		assert.Equal(t, -32603, jsonRpcCode(t, err))
+		assert.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(err))
+
+		stdReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}`))
+		_, err = proj.Forward(ctx, ntw.Id(), stdReq)
+		assert.Equal(t, -32005, jsonRpcCode(t, err))
+		assert.Equal(t, http.StatusTooManyRequests, determineResponseStatusCode(err))
+
+		client, gctx := serveProjectGrpc(t, proj, nil)
+		stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64"), ToBlock: util.StringPtr("0x64")})
+		_, grpcCode := grpcPages(t, stream, err)
+		assert.Equal(t, codes.Unavailable, grpcCode)
+	})
+
+	t.Run("auth rate limit returns -32603 with HTTP 429 on HTTP JSON-RPC and UNAVAILABLE on gRPC", func(t *testing.T) {
+		rlr := newExhaustedRegistry(t, "auth-budget")
+		authReg, err := auth.NewAuthRegistry(ctx, &log.Logger, "prjA", &common.AuthConfig{
+			Strategies: []*common.AuthStrategyConfig{{
+				Type:            common.AuthTypeSecret,
+				RateLimitBudget: "auth-budget",
+				Secret:          &common.SecretStrategyConfig{Id: "s1", Value: "tok"},
+			}},
+		}, rlr)
+		require.NoError(t, err)
+
+		ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil)
+		networks := &NetworksRegistry{}
+		networks.preparedNetworks.Store(ntw.Id(), ntw)
+		proj := &PreparedProject{
+			Config:               &common.ProjectConfig{Id: "prjA"},
+			Logger:               &log.Logger,
+			networksRegistry:     networks,
+			consumerAuthRegistry: authReg,
+		}
+		e := &ERPC{projectsRegistry: &ProjectsRegistry{preparedProjects: map[string]*PreparedProject{"prjA": proj}}}
+		srvCfg := &common.ServerConfig{}
+		require.NoError(t, srvCfg.SetDefaults())
+		httpSrv, err := NewHttpServer(ctx, &log.Logger, srvCfg, nil, nil, e)
+		require.NoError(t, err)
+		handler := httpSrv.createRequestHandler()
+
+		sendHTTP := func(body string) (int, int) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/prjA/evm/123", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-ERPC-Secret-Token", "tok")
+			handler.ServeHTTP(rec, req)
+			var parsed struct {
+				Error struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			}
+			require.NoError(t, sonic.Unmarshal(rec.Body.Bytes(), &parsed), "body: %s", rec.Body.String())
+			return rec.Code, parsed.Error.Code
+		}
+
+		statusCode, rpcCode := sendHTTP(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x64"}]}`)
+		assert.Equal(t, http.StatusTooManyRequests, statusCode)
+		assert.Equal(t, -32603, rpcCode)
+
+		statusCode, rpcCode = sendHTTP(`{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}`)
+		assert.Equal(t, http.StatusTooManyRequests, statusCode)
+		assert.Equal(t, -32005, rpcCode)
+
+		client, gctx := serveProjectGrpc(t, proj, map[string]string{"x-erpc-secret-token": "tok"})
+		stream, err := client.QueryBlocks(gctx, &bdsevm.QueryBlocksRequest{FromBlock: util.StringPtr("0x64"), ToBlock: util.StringPtr("0x64")})
+		_, grpcCode := grpcPages(t, stream, err)
+		assert.Equal(t, codes.Unavailable, grpcCode)
 	})
 }

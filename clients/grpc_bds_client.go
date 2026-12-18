@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -42,9 +43,11 @@ type GrpcBdsClient interface {
 	SendRequest(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error)
 	SetHeaders(h map[string]string)
 	QueryClient() evm.QueryServiceClient
-	// WithHeaders returns ctx carrying the upstream's grpc.headers as outgoing
-	// metadata, for calls made on QueryClient() outside SendRequest.
-	WithHeaders(ctx context.Context) context.Context
+	// WithHeaders returns ctx carrying the upstream's grpc.headers and, when
+	// grpc.forwardUserId is enabled, req's user id (x-erpc-user-id; req may be
+	// nil) as outgoing metadata, for calls made on QueryClient() outside
+	// SendRequest.
+	WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context
 }
 
 // Shutdown is deliberately NOT on GrpcBdsClient, for the same reason
@@ -82,6 +85,11 @@ type GenericGrpcBdsClient struct {
 	// connector arms it via SetExpectedChainId after probing.
 	expectedChainId atomic.Uint64
 
+	// forwardUserId gates forwarding req.User().Id as x-erpc-user-id metadata.
+	// Off by default so third-party BDS upstreams never receive caller
+	// identities without explicit opt-in (grpc.forwardUserId: true).
+	forwardUserId atomic.Bool
+
 	// closed is shut by Shutdown and releases the appCtx watcher goroutine
 	// below. Without it that watcher blocks on appCtx.Done() for the life of
 	// the process, so an explicitly-closed client would still leak one
@@ -102,6 +110,16 @@ func (c *GenericGrpcBdsClient) SetExpectedChainId(chainId uint64) {
 	if c.pool != nil {
 		c.pool.expectedChainId.Store(chainId)
 	}
+}
+
+// SetForwardUserId controls whether WithHeaders attaches req.User().Id as
+// x-erpc-user-id metadata. Deliberately not on GrpcBdsClient (same reason as
+// SetExpectedChainId); safe to call concurrently with in-flight requests.
+func (c *GenericGrpcBdsClient) SetForwardUserId(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.forwardUserId.Store(enabled)
 }
 
 // NewGrpcBdsClient builds a BDS gRPC client backed by a round-robin connection
@@ -148,6 +166,7 @@ func NewGrpcBdsClient(
 	if upstream != nil {
 		if cfg := upstream.Config(); cfg != nil && cfg.Grpc != nil {
 			client.SetHeaders(cfg.Grpc.Headers)
+			client.SetForwardUserId(cfg.Grpc.ForwardUserId)
 		}
 	}
 
@@ -231,6 +250,19 @@ func renderResult(write func([]byte) []byte) []byte {
 	return out
 }
 
+// renderBlock returns resp's block as the JSON-RPC result.
+func (c *GenericGrpcBdsClient) renderBlock(resp *evm.GetBlockResponse) ([]byte, error) {
+	var err error
+	result := renderResult(func(b []byte) []byte {
+		b, err = evm.AppendBlockJsonRpc(b, resp.Block, resp.Transactions, resp.FullTransactions, resp.Withdrawals, c.signatureEncoding())
+		return b
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal result: %w", err)
+	}
+	return result, nil
+}
+
 // grpcResponseMetadataInterceptor captures all response metadata (headers)
 // from gRPC calls and records them as span attributes on detailed traces.
 func grpcResponseMetadataInterceptor() grpc.UnaryClientInterceptor {
@@ -242,7 +274,7 @@ func grpcResponseMetadataInterceptor() grpc.UnaryClientInterceptor {
 		invoker grpc.UnaryInvoker,
 		opts ...grpc.CallOption,
 	) error {
-		if !common.IsTracingDetailed {
+		if !common.IsTracingDetailed() {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 		span := trace.SpanFromContext(ctx)
@@ -298,7 +330,7 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 		return nil, common.NewErrEndpointRequestCanceled(err)
 	}
 
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
 		)
@@ -318,7 +350,7 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 
 	span.SetAttributes(attribute.String("request.method", jrReq.Method))
 
-	ctx = c.WithHeaders(ctx)
+	ctx = c.WithHeaders(ctx, req)
 
 	conn := c.pool.Pick()
 	if conn == nil || conn.rpcClient == nil {
@@ -327,45 +359,15 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 		return nil, common.NewErrEndpointTransportFailure(c.Url, err)
 	}
 
-	var resp *common.NormalizedResponse
-	switch jrReq.Method {
-	case "eth_getBlockByNumber":
-		resp, err = c.handleGetBlockByNumber(ctx, conn, req, jrReq)
-	case "eth_getBlockByHash":
-		resp, err = c.handleGetBlockByHash(ctx, conn, req, jrReq)
-	case "eth_getLogs":
-		resp, err = c.handleGetLogs(ctx, conn, req, jrReq)
-	case "eth_getTransactionByHash":
-		resp, err = c.handleGetTransactionByHash(ctx, conn, req, jrReq)
-	case "eth_getTransactionReceipt":
-		resp, err = c.handleGetTransactionReceipt(ctx, conn, req, jrReq)
-	case "eth_getBlockReceipts":
-		resp, err = c.handleGetBlockReceipts(ctx, conn, req, jrReq)
-	case "debug_traceBlockByNumber", "debug_traceBlockByHash":
-		resp, err = c.handleTraceBlock(ctx, conn, req, jrReq)
-	case "debug_traceTransaction":
-		resp, err = c.handleTraceTransaction(ctx, conn, req, jrReq)
-	case "trace_block":
-		resp, err = c.handleParityTraceBlock(ctx, conn, req, jrReq)
-	case "eth_getBalance":
-		resp, err = c.handleGetBalance(ctx, conn, req, jrReq)
-	case "eth_chainId":
-		resp, err = c.handleChainId(ctx, conn, req, jrReq)
-	case "getBlock":
-		resp, err = c.handleSvmGetBlock(ctx, conn, req, jrReq)
-	case "getTransaction":
-		resp, err = c.handleSvmGetTransaction(ctx, conn, req, jrReq)
-	case "getBlockTime":
-		resp, err = c.handleSvmGetBlockTime(ctx, conn, req, jrReq)
-	case "getBlocksWithLimit":
-		resp, err = c.handleSvmGetBlocksWithLimit(ctx, conn, req, jrReq)
-	default:
+	handle, ok := bdsHandlers[jrReq.Method]
+	if !ok {
 		err := common.NewErrEndpointUnsupported(
 			fmt.Errorf("unsupported method for gRPC BDS client: %s", jrReq.Method),
 		)
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}
+	resp, err := handle(c, ctx, conn, req, jrReq)
 
 	// A request the handler cannot map is the upstream's refusal, not a
 	// transport failure: keep it unsupported so the network tries the next.
@@ -432,15 +434,44 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 	return resp, nil
 }
 
+// bdsHandlers maps each method a BDS server serves to its handler; every
+// other method is unsupported.
+var bdsHandlers = map[string]func(*GenericGrpcBdsClient, context.Context, *bdsConn, *common.NormalizedRequest, *common.JsonRpcRequest) (*common.NormalizedResponse, error){
+	"eth_getBlockByNumber":      (*GenericGrpcBdsClient).handleGetBlockByNumber,
+	"eth_getBlockByHash":        (*GenericGrpcBdsClient).handleGetBlockByHash,
+	"eth_getLogs":               (*GenericGrpcBdsClient).handleGetLogs,
+	"eth_getTransactionByHash":  (*GenericGrpcBdsClient).handleGetTransactionByHash,
+	"eth_getTransactionReceipt": (*GenericGrpcBdsClient).handleGetTransactionReceipt,
+	"eth_getBlockReceipts":      (*GenericGrpcBdsClient).handleGetBlockReceipts,
+	"debug_traceBlockByNumber":  (*GenericGrpcBdsClient).handleTraceBlock,
+	"debug_traceBlockByHash":    (*GenericGrpcBdsClient).handleTraceBlock,
+	"debug_traceTransaction":    (*GenericGrpcBdsClient).handleTraceTransaction,
+	"trace_block":               (*GenericGrpcBdsClient).handleParityTraceBlock,
+	"eth_getBalance":            (*GenericGrpcBdsClient).handleGetBalance,
+	"eth_chainId":               (*GenericGrpcBdsClient).handleChainId,
+	"getBlock":                  (*GenericGrpcBdsClient).handleSvmGetBlock,
+	"getTransaction":            (*GenericGrpcBdsClient).handleSvmGetTransaction,
+	"getBlockTime":              (*GenericGrpcBdsClient).handleSvmGetBlockTime,
+	"getBlocksWithLimit":        (*GenericGrpcBdsClient).handleSvmGetBlocksWithLimit,
+}
+
+// GrpcBdsServes reports whether a BDS server serves method: a request
+// method its handlers map, or an eth_query* method, which its QueryService
+// streams (QueryClient).
+func GrpcBdsServes(method string) bool {
+	_, ok := bdsHandlers[method]
+	return ok || len(method) >= len("eth_query") && strings.EqualFold(method[:len("eth_query")], "eth_query")
+}
+
 func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -497,9 +528,11 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 		if err != nil {
 			return nil, fmt.Errorf("failed to set ID: %w", err)
 		}
-		jsonRpcResp.SetResult(renderResult(func(b []byte) []byte {
-			return evm.AppendBlockJsonRpc(b, grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-		}))
+		result, err := c.renderBlock(grpcResp)
+		if err != nil {
+			return nil, err
+		}
+		jsonRpcResp.SetResult(result)
 
 		return common.NewNormalizedResponse().
 			WithRequest(req).
@@ -551,9 +584,11 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-	jsonRpcResp.SetResult(renderResult(func(b []byte) []byte {
-		return evm.AppendBlockJsonRpc(b, grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-	}))
+	result, err := c.renderBlock(grpcResp)
+	if err != nil {
+		return nil, err
+	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -563,12 +598,12 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -614,9 +649,11 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-	jsonRpcResp.SetResult(renderResult(func(b []byte) []byte {
-		return evm.AppendBlockJsonRpc(b, grpcResp.Block, grpcResp.Transactions, grpcResp.FullTransactions, grpcResp.Withdrawals, c.signatureEncoding())
-	}))
+	result, err := c.renderBlock(grpcResp)
+	if err != nil {
+		return nil, err
+	}
+	jsonRpcResp.SetResult(result)
 
 	return common.NewNormalizedResponse().
 		WithRequest(req).
@@ -626,12 +663,12 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []map[string]interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -760,12 +797,12 @@ func (c *GenericGrpcBdsClient) handleGetLogs(ctx context.Context, conn *bdsConn,
 func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -816,12 +853,12 @@ func (c *GenericGrpcBdsClient) handleGetTransactionByHash(ctx context.Context, c
 func (c *GenericGrpcBdsClient) handleGetTransactionReceipt(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -921,12 +958,12 @@ func (c *GenericGrpcBdsClient) handleChainId(ctx context.Context, conn *bdsConn,
 func (c *GenericGrpcBdsClient) handleGetBlockReceipts(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
@@ -1037,13 +1074,43 @@ func (c *GenericGrpcBdsClient) SetHeaders(h map[string]string) {
 	}
 }
 
-// WithHeaders returns ctx carrying the configured grpc.headers as outgoing
-// metadata; ctx unchanged when none are configured.
-func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context) context.Context {
-	if c == nil || len(c.headers) == 0 {
+// WithHeaders returns ctx carrying any existing outgoing metadata merged with
+// the configured grpc.headers (configured keys win on collision) and, when
+// grpc.forwardUserId is enabled, req's user id as outgoing metadata; ctx
+// unchanged when there is none.
+func (c *GenericGrpcBdsClient) WithHeaders(ctx context.Context, req *common.NormalizedRequest) context.Context {
+	if c == nil {
 		return ctx
 	}
-	return metadata.NewOutgoingContext(ctx, metadata.New(c.headers))
+	var userId string
+	if c.forwardUserId.Load() {
+		if u := req.User(); u != nil {
+			userId = u.Id
+		}
+	}
+	if len(c.headers) == 0 && userId == "" {
+		return ctx
+	}
+	existing, hasExisting := metadata.FromOutgoingContext(ctx)
+	md := make(metadata.MD, len(c.headers)+len(existing)+1)
+	// Preserve per-call outgoing metadata (such as connector getHeaders) and
+	// overlay configured grpc.headers so operator-pinned keys always win on
+	// collision.
+	if hasExisting {
+		for k, vals := range existing {
+			md[k] = append([]string(nil), vals...)
+		}
+	}
+	for k, v := range c.headers {
+		md.Set(k, v)
+	}
+	// Trusted BDS backends read this key when opted in via grpc.forwardUserId.
+	// A value the operator pinned in grpc.headers wins, so one upstream sees
+	// one meaning.
+	if userId != "" && len(md.Get(common.HeaderUserId)) == 0 {
+		md.Set(common.HeaderUserId, userId)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 func (c *GenericGrpcBdsClient) QueryClient() evm.QueryServiceClient {
@@ -1134,12 +1201,12 @@ var errSvmEncodingUnsupported = errors.New("svm getBlock encoding not served by 
 func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
-	paramsBytes, err := sonic.Marshal(jrReq.Params)
+	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
 	jrReq.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	if err := sonic.Unmarshal(paramsBytes, &params); err != nil {
+	if err := common.SonicCfg.Unmarshal(paramsBytes, &params); err != nil {
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 	if len(params) < 1 {
@@ -1158,7 +1225,7 @@ func (c *GenericGrpcBdsClient) handleSvmGetBlock(ctx context.Context, conn *bdsC
 		if merr != nil {
 			return nil, fmt.Errorf("failed to marshal getBlock config: %w", merr)
 		}
-		if uerr := sonic.Unmarshal(optBytes, &opts); uerr != nil {
+		if uerr := common.SonicCfg.Unmarshal(optBytes, &opts); uerr != nil {
 			return nil, fmt.Errorf("failed to parse getBlock config: %w", uerr)
 		}
 	}

@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -31,6 +32,7 @@ func compileIntegritySettings(s *common.IntegritySettings, chainId int64) (integ
 			applyCheckOverride(cs, id, oc)
 		}
 	}
+	integrity.BindChainId(cs, chainId)
 
 	if ib := s.InvalidBehavior; ib != nil {
 		if b, ok := parseBehavior(ib.Finalized); ok {
@@ -94,6 +96,159 @@ func resolveIntegrity(n common.Network, dirs *common.RequestDirectives) (integri
 	return cs, policy, observeOnly, autoCorrect
 }
 
+// LogsGateOn reports whether the logs gate judges req's empty eth_getLogs
+// answers (integrity.GetLogsEmptyGate): n's integrity config, with req's
+// header selector, enables the check. Off, the gate sends nothing.
+func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
+	cs, _, _, _ := resolveIntegrity(n, req.Directives())
+	return cs.For(integrity.GetLogsEmptyGate).Enabled
+}
+
+// LogsGateDeprioritizeTags returns the configured comma-separated upstream tag
+// patterns (integrity.checks.getLogsEmptyGate.params.deprioritizeTags) that
+// logsProbe moves to the back of its peer list so cheaper peers corroborate
+// empty eth_getLogs answers before expensive ones, while keeping tagged peers
+// available as fallbacks if no cheaper peer holds the block or succeeds.
+// Aligns its enabled predicate with LogsGateOn so deprioritization stays active
+// whenever logsProbe runs (including observe/recordOnly modes). Returns nil
+// when unset or getLogsEmptyGate is disabled.
+func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) []string {
+	if n == nil {
+		return nil
+	}
+	var dirs *common.RequestDirectives
+	if req != nil {
+		dirs = req.Directives()
+	}
+	cs, _, _, _ := resolveIntegrity(n, dirs)
+	cfg := cs.For(integrity.GetLogsEmptyGate)
+	if !cfg.Enabled || len(cfg.Params) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(cfg.Params["deprioritizeTags"])
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if tag := strings.TrimSpace(p); tag != "" {
+			out = append(out, tag)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NullTxLookupOn reports whether req's transaction lookup takes a null from
+// every routed upstream as its answer after a single parallel sweep: enabled
+// by default for by-hash transaction lookups (EVM & SVM) unless RetryPending
+// is requested or the operator explicitly disables integrity.checks.nullTxLookup.
+func NullTxLookupOn(n common.Network, req *common.NormalizedRequest) bool {
+	if !NullTxLookup(req) {
+		return false
+	}
+	if req != nil {
+		if dirs := req.Directives(); dirs != nil && dirs.RetryPending {
+			return false
+		}
+	}
+	if n != nil && n.Config() != nil && n.Config().Integrity != nil {
+		selector := ""
+		if req != nil {
+			if dirs := req.Directives(); dirs != nil {
+				selector = dirs.IntegritySelector
+			}
+		}
+		if s := resolveRequestSettings(n.Config().Integrity, selector); s != nil {
+			if oc := s.Checks[integrity.NullTxLookup]; oc != nil && oc.Enabled != nil && !*oc.Enabled {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NullTxLookupQuorum returns the configured null-corroboration quorum for
+// integrity.checks.nullTxLookup (params.quorum, minimum 2) on mined receipt
+// lookups (eth_getTransactionReceipt), or 0 when unset or disabled (sweep
+// every unique canonical endpoint).
+func NullTxLookupQuorum(n common.Network, req *common.NormalizedRequest) int {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return 0
+	}
+	if req != nil {
+		method, _ := req.Method()
+		if method != "eth_getTransactionReceipt" {
+			return 0
+		}
+	}
+	selector := ""
+	if req != nil {
+		if dirs := req.Directives(); dirs != nil {
+			selector = dirs.IntegritySelector
+		}
+	}
+	s := resolveRequestSettings(n.Config().Integrity, selector)
+	if s == nil {
+		return 0
+	}
+	oc := s.Checks[integrity.NullTxLookup]
+	if oc == nil || (oc.Enabled != nil && !*oc.Enabled) || strings.EqualFold(strings.TrimSpace(oc.OnFailure), "off") || len(oc.Params) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(oc.Params["quorum"])
+	if raw == "" {
+		return 0
+	}
+	q, err := strconv.Atoi(raw)
+	if err != nil || q < 2 {
+		return 0
+	}
+	return q
+}
+
+// trustUnverifiedEmptyBlockHeaders reports whether n's network-level integrity
+// config explicitly opts into trusting pinned transactionsRoot + gasUsed on
+// opaque-header chains where no header has verified (e.g. Flow EVM). Because
+// TrustUnverifiedEmptyBlockHeaders lives on IntegrityConfig rather than
+// IntegritySettings, per-request profiles cannot set it, so concurrent requests
+// on the same network share one empty-block rule across multiplexing and cache.
+func trustUnverifiedEmptyBlockHeaders(n common.Network) bool {
+	if n == nil || n.Config() == nil || n.Config().Integrity == nil {
+		return false
+	}
+	v := n.Config().Integrity.TrustUnverifiedEmptyBlockHeaders
+	return v != nil && *v
+}
+
+// integrityReadsHistory reports whether a request on a network with cfg may
+// run a check that reads the tracker's history (CheckSet.ReadsHistory): by
+// the configured settings, or by a profile or level its header may select.
+func integrityReadsHistory(cfg *common.IntegrityConfig, chainId int64) bool {
+	if cfg == nil {
+		return false
+	}
+	selectors := []string{""}
+	switch strings.ToLower(strings.TrimSpace(cfg.HeaderMode)) {
+	case common.IntegrityHeaderModeFull:
+		selectors = append(selectors, string(integrity.LevelAuthoritative))
+		fallthrough
+	case common.IntegrityHeaderModeProfiles:
+		for name := range cfg.Profiles {
+			selectors = append(selectors, name)
+		}
+	}
+	for _, sel := range selectors {
+		if cs, _ := compileIntegritySettings(resolveRequestSettings(cfg, sel), chainId); cs.ReadsHistory() {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveRequestSettings computes the effective settings for one request: the
 // configured base, with the per-request header selector overlaid when headerMode
 // permits. In profiles mode a request may only select a named profile; in full
@@ -145,7 +300,7 @@ func overlaySettings(base, over *common.IntegritySettings) {
 		if base.Checks == nil {
 			base.Checks = make(map[string]*common.IntegrityCheckConfig, len(over.Checks))
 		}
-		base.Checks[id] = c.Copy()
+		base.Checks[id] = common.MergeIntegrityCheckConfig(base.Checks[id], c)
 	}
 }
 
