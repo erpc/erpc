@@ -85,7 +85,7 @@ Built-in drivers (zero heavy external SDKs):
 |---|---|---|---|
 | `static` | `peers: ["10.0.0.1:4090", ...]` or structured `{id, addr, region, zone}` | Emits static peer list immediately; optional periodic peer handshake updates IDs/regions. | VMs, bare metal, Docker Compose, local multi-instance setups, cross-region gateways |
 | `dns` | `hostname`, `port`, `recordType: a\|srv`, `refreshInterval` (default `5s`) | Resolves A/AAAA or SRV records via Go's standard `net.Resolver`. Filters self address; exchanges `/mesh/v1/info` handshake to learn peer IDs/regions/zones. | Kubernetes headless Service, AWS Cloud Map, Consul DNS, Fly.io, Nomad, Docker DNS |
-| `kubernetes` | `namespace`, `service` or `labelSelector`, `portName` / `port`, `refreshInterval` | Lightweight HTTP list/watch against the in-cluster Kubernetes `discovery.k8s.io/v1` EndpointSlice API using standard `net/http` + mounted service account token and CA cert. Zero `k8s.io/client-go` dependency. | Kubernetes clusters wanting immediate EndpointSlice readiness and node zone metadata |
+| `kubernetes` | `namespace`, `service` or `labelSelector`, `portName` / `port`, `refreshInterval` | Lightweight HTTP list/watch against the in-cluster Kubernetes `discovery.k8s.io/v1` EndpointSlice API using standard `net/http` (TLS 1.3 minimum by default; custom TLS via `KubernetesOptions.HTTPClient`) + mounted service account token and CA cert. Zero `k8s.io/client-go` dependency. | Kubernetes clusters wanting immediate EndpointSlice readiness and node zone metadata |
 
 ### 2.2 Layer 2: Transport (`mesh/transport`)
 
@@ -128,7 +128,7 @@ type Transport interface {
 
 #### Primary Driver: `direct` (HTTP/2 Peer-to-Peer)
 
-- **Protocol**: Standard HTTP/2 (`h2c` over plaintext TCP, or standard TLS / mTLS when `tls:` is configured). Standard HTTP/2 works natively through Linkerd, Istio, Envoy, or direct VPC networking with zero service-mesh-specific code.
+- **Protocol**: Standard HTTP/2 (`h2c` over plaintext TCP, or TLS 1.3+ / mTLS when `tls:` is configured — TLS 1.2 is rejected by default). Standard HTTP/2 works natively through Linkerd, Istio, Envoy, or direct VPC networking with zero service-mesh-specific code.
 - **Dedicated peer server**: Binds on `mesh.listen` (default `:4090`) and advertises `mesh.advertise` (auto-detected from `POD_IP` / non-loopback IP + listen port when omitted).
 - **Optional authentication**: Shared bearer token (`mesh.auth.token`, constant-time comparison on `Authorization: Bearer <token>`) and/or mutual TLS.
 - **Endpoints**:
@@ -181,7 +181,7 @@ mesh:
   followerOnly: false                # If true, never claims poller leases; consumes peer state only
   auth:
     token: "${MESH_TOKEN}"           # Optional shared bearer token (not needed when using mTLS/Linkerd)
-  tls:                               # Optional TLS / mTLS for direct transport without a service mesh
+  tls:                               # Optional TLS / mTLS (TLS 1.3 minimum) for direct transport without a service mesh
     enabled: false
     cert: ""
     key: ""
@@ -345,5 +345,5 @@ All metrics are generic, low-cardinality, and follow eRPC's existing `erpc_mesh_
 | Malicious or buggy peer sends bad receipts | Every peer receipt payload is verified locally against the receiving pod's own held `chainHeader` (`blockHash`, `logsBloom`, `parseReceipts`) before acceptance. Failed verification increments `verify_failed` and trips the peer's circuit breaker. |
 | Partitioned peer reports healthy upstream dead | Local fresh success overrides peer cordon hints; active pods require `minPeerQuorum` (`2`) distinct peers before applying a peer cordon. Short `30s` TTL guarantees automatic self-healing. |
 | Large cluster (`N = 50+` pods) | Automatic switch from direct fan-out to bounded fanout-`k` (`k=6`) gossip with message-ID LRU dedup keeps per-pod network and CPU `O(1)`. |
-| Unencrypted / untrusted network | Optional TLS/mTLS and/or bearer token built into `direct` transport; zero-config compatibility with Linkerd / Istio mTLS when running in Kubernetes. |
+| Unencrypted / untrusted network | Optional TLS/mTLS (TLS 1.3 minimum, keeping Go's default hybrid post-quantum key exchange) and/or bearer token built into `direct` transport; zero-config compatibility with Linkerd / Istio mTLS when running in Kubernetes. |
 | No direct pod-to-pod networking possible | Switch `mesh.transport.driver: "redis"` to reuse the exact same pipelines over Redis. |

@@ -111,7 +111,7 @@ func NewKubernetesDiscoverer(opts KubernetesOptions) (*KubernetesDiscoverer, err
 
 	client := opts.HTTPClient
 	if client == nil {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13}
 		if caPEM, err := os.ReadFile(defaultK8sCAPath); err == nil && len(caPEM) > 0 {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(caPEM) {
