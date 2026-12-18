@@ -764,7 +764,7 @@ export interface GrpcConnectorConfig {
    * discovery or head tracking. Keys must be lowercase per gRPC metadata
    * rules; keys pinned in grpc.headers take precedence on collision.
    */
-  getHeaders?: { [key: string]: string };
+  getHeaders?: { [key: string]: string};
 }
 export interface MemoryConnectorConfig {
   maxItems: number /* int */;
@@ -903,15 +903,18 @@ export interface ProjectConfig {
    */
   userAgentMode?: UserAgentTrackingMode;
   /**
-   * TrustUserIdHeader makes erpc read the caller's user identity from the
-   * X-ERPC-User-Id request header (see common.HeaderUserId) and use it for the
-   * `user` metric/log label — but only when no auth strategy resolved a user
-   * (auth wins) and only for attribution (no rate-limit budget is derived).
-   * This is for deployments that authenticate callers in front of erpc (e.g. a
-   * gateway) and want per-user erpc telemetry without erpc performing auth.
-   * erpc does NOT validate the header, so enable this ONLY when erpc is reachable
-   * solely by a trusted proxy that sets the header and strips any client copy —
-   * otherwise callers can spoof their own attribution. Default false.
+   * TrustUserIdHeader makes erpc read the caller's user identity from
+   * X-ERPC-User-Id (see common.HeaderUserId) and optional rate-limit budget ID
+   * from X-ERPC-Rate-Limit-Budget (see common.HeaderRateLimitBudget) — but only
+   * when no auth strategy resolved a user (auth wins). This is for deployments
+   * that authenticate callers in front of erpc (e.g. an API gateway) and want
+   * per-user telemetry and budget-scoped request policies (such as
+   * getLogsMaxAllowedRange) without erpc performing auth itself. Setting the
+   * budget via header does not enable eRPC auth rate limiting unless an auth
+   * strategy is configured, and never grants strategy capabilities such as
+   * allowClientDirectives. erpc does NOT validate these headers, so enable this
+   * ONLY when erpc is reachable solely by a trusted proxy that sets them and
+   * strips any client copy. Default false.
    */
   trustUserIdHeader?: boolean;
   forwardHeaders?: string[];
@@ -988,6 +991,8 @@ export interface FailoverConfig {
    * OnDefaultsExhausted tries upstreams not tagged `tier:fallback` first and
    * advances to the fallback tier within the same request only once every
    * other upstream failed with an error retryable toward the network.
+   * Defaults to true when omitted (no-op if no upstream is tagged
+   * `tier:fallback`); set to false to disable per-request fallback escape.
    */
   onDefaultsExhausted?: boolean;
 }
@@ -1760,7 +1765,11 @@ export interface ConsensusRequiredParticipant {
    * distinct tag-matching participants returned ErrEndpointMissingData and
    * no matching participant returned data. Sibling errors do not block the
    * count; a matching successful result holds the quota so disagreement
-   * cannot be waived away. Default false = the quota is never waived (strict).
+   * cannot be waived away. When no non-empty group meets threshold, releasing
+   * the quota also lets a lone at-threshold permanent MissingData group (e.g.
+   * archive skip -32009) win over waived transient abstainers (e.g. pruned
+   * internals -32001) without weakening the permanence split for unwaived
+   * peers. Default false = the quota is never waived (strict).
    */
   waiveAgreementOnMissingData?: boolean;
   /**
@@ -1864,7 +1873,7 @@ export interface RateLimiterConfig {
 }
 export interface RateLimitBudgetConfig {
   id: string;
-  rules: RateLimitRuleConfig[];
+  rules?: RateLimitRuleConfig[];
   /**
    * CreditUnits prices methods for this budget's countMode: credit rules. "*"
    * is the fallback, an unpriced method costs 1, and a method priced 0 is
@@ -1872,6 +1881,21 @@ export interface RateLimitBudgetConfig {
    * instead and may not combine the two.
    */
   creditUnits?: { [key: string]: number /* int64 */};
+  /**
+   * GetLogsMaxAllowedRange, when > 0, overrides evm.getLogsMaxAllowedRange for
+   * requests whose user is assigned to this budget across all EVM networks
+   * unless a more specific entry in GetLogsMaxAllowedRangeByNetwork matches.
+   */
+  getLogsMaxAllowedRange?: number /* int64 */;
+  /**
+   * GetLogsMaxAllowedRangeByNetwork overrides evm.getLogsMaxAllowedRange for
+   * specific EVM networks (keyed by network ID, network alias, or wildcard
+   * pattern such as "evm:1" or "evm:*") for requests whose user is assigned to
+   * this budget. Exact network ID matches win over exact alias matches, which
+   * win over wildcard patterns; among multiple matching wildcards the smallest
+   * positive limit wins.
+   */
+  getLogsMaxAllowedRangeByNetwork?: { [key: string]: number /* int64 */};
 }
 export interface RateLimitRuleConfig {
   method: string;
@@ -2072,6 +2096,15 @@ export interface SvmNetworkConfig {
    * same (poll), matching the opt-in skip framing.
    */
   skipProcessedSlotProbe?: boolean;
+  /**
+   * IdempotentTransactionBroadcast enables idempotency handling for SVM
+   * sendTransaction / sendRawTransaction. When enabled (default), preflight
+   * AlreadyProcessed rejections are converted into synthetic success responses
+   * carrying the signed transaction's first base58 signature so broadcast
+   * fan-out and client retries remain idempotent.
+   * Set to false to disable this behavior and return raw upstream errors.
+   */
+  idempotentTransactionBroadcast?: boolean;
   /**
    * MaxFinalizedSlotLag bounds how many slots an upstream's FinalizedSlot may
    * trail the pool's highest FinalizedSlot before it is excluded from
@@ -2545,8 +2578,8 @@ export interface AuthStrategyConfig {
    * Left unset the caller inherits the project-level pattern, so existing
    * configs are unaffected. The capability is attached to the user by the
    * strategy that authenticated them, which means it can never be granted by
-   * `trustUserIdHeader` (that path sets only Id — see
-   * NormalizedRequest.SetUserFromTrustedHeader).
+   * `trustUserIdHeader` (that path sets only Id and optional RateLimitBudget —
+   * see NormalizedRequest.SetUserFromTrustedHeaders).
    */
   allowClientDirectives?: string;
   type: TsAuthType;
@@ -3368,6 +3401,13 @@ export const ArchitectureEvm: NetworkArchitecture = "evm";
 export const ArchitectureSvm: NetworkArchitecture = "svm";
 export type Network = any;
 /**
+ * RateLimitBudgetResolver is an optional interface implemented by networks
+ * backed by a rate-limiter registry so architecture hooks can inspect
+ * budget-scoped request policies (such as getLogsMaxAllowedRange) in O(1)
+ * without importing the upstream package.
+ */
+export type RateLimitBudgetResolver = any;
+/**
  * EvmNetwork is the EVM-specific view of a Network. Callers read the head
  * through EvmHeadOf, which type-asserts and degrades to the zero Head.
  */
@@ -3615,6 +3655,10 @@ export const InvariantRemovedUnsent: Invariant = "removed_unsent";
 export const InvariantPinsUnlinked: Invariant = "pins_unlinked";
 export const InvariantFinalHashChanged: Invariant = "final_hash_changed";
 export const InvariantLatestRegressed: Invariant = "latest_regressed";
+
+//////////
+// source: sonic.go
+
 
 //////////
 // source: timeout_func.go
