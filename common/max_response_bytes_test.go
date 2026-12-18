@@ -2,6 +2,7 @@ package common
 
 import (
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,4 +71,13 @@ func TestErrEndpointResponseTooLarge_Semantics(t *testing.T) {
 	jrpcErr := TranslateToJsonRpcException(err)
 	require.NotNil(t, jrpcErr)
 	assert.Contains(t, jrpcErr.Error(), "1024 bytes (maxResponseBytes)")
+
+	var errsMap sync.Map
+	errsMap.Store(NewFakeUpstream("u1"), err)
+	ex := NewErrUpstreamsExhausted(nil, &errsMap, "proj", "evm:137", "eth_getLogs", 0, 1, 0, 0, 0)
+	var exTyped *ErrUpstreamsExhausted
+	require.ErrorAs(t, ex, &exTyped)
+	summary := exTyped.SummarizeCauses()
+	assert.Contains(t, summary, "too large")
+	assert.NotContains(t, summary, "unknown errors")
 }

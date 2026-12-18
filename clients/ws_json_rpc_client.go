@@ -498,17 +498,20 @@ func (c *WsJsonRpcClient) teardownConn(conn *websocket.Conn, cause error) {
 		_ = conn.Close()
 	}
 	c.subHandlersMu.Lock()
+	hadSubs := len(c.subHandlers) > 0
 	clear(c.subHandlers)
 	c.subHandlersMu.Unlock()
 	c.setConnectedMetric()
-	// When multiple concurrent requests share the WebSocket connection and the
-	// frame read limit trips, we cannot identify which request caused the
-	// oversized frame before gorilla closes the connection. Deliver a retryable
-	// transport failure so innocent concurrent callers retry cleanly instead of
-	// receiving a terminal ErrEndpointResponseTooLarge.
+	// When multiple concurrent requests or active subscriptions share the
+	// WebSocket connection and the frame read limit trips, we cannot identify
+	// which caller or notification caused the oversized frame before gorilla
+	// closes the connection. Deliver a plain-cause retryable transport failure
+	// (do not nest ErrEndpointResponseTooLarge as a StandardError cause, which
+	// would keep IsClientError=true and IsRetryableTowardNetwork=false) so
+	// innocent concurrent callers retry cleanly.
 	deliverErr := cause
-	if len(pending) > 1 && common.HasErrorCode(cause, common.ErrCodeEndpointResponseTooLarge) {
-		deliverErr = common.NewErrEndpointTransportFailure(c.Url, cause)
+	if (len(pending) > 1 || hadSubs) && common.HasErrorCode(cause, common.ErrCodeEndpointResponseTooLarge) {
+		deliverErr = common.NewErrEndpointTransportFailure(c.Url, errors.New(cause.Error()))
 	}
 	for _, p := range pending {
 		p.ch <- &wsPendingResult{err: deliverErr}

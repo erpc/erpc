@@ -1914,6 +1914,7 @@ func statusCauseForBundle(origErr, pruned error) error {
 		common.ErrCodeEndpointExecutionException,
 		common.ErrCodeEndpointClientSideException,
 		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointResponseTooLarge,
 		common.ErrCodeEndpointUnsupported:
 	default:
 		return origErr

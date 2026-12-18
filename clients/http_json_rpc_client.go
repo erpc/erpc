@@ -578,6 +578,14 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 	if err != nil {
 		if errors.Is(err, errBodyReadIdleTimeout) || errors.Is(context.Cause(reqCtx), errBodyReadIdleTimeout) {
 			err = common.NewErrEndpointRequestTimeout(time.Since(reqStartTime), errBodyReadIdleTimeout)
+		} else if len(requests) > 1 && common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
+			// When a multi-request batch crosses the combined read cap before
+			// per-item parsing, we cannot attribute the oversized payload to a
+			// specific caller. Deliver a plain-cause retryable transport failure
+			// (do not nest ErrEndpointResponseTooLarge as a StandardError cause,
+			// which would keep IsClientError=true and IsRetryableTowardNetwork=false)
+			// so innocent bystanders in the same batch retry cleanly.
+			err = common.NewErrEndpointTransportFailure(c.Url, errors.New(err.Error()))
 		}
 		for _, req := range requests {
 			req.err <- err
@@ -1031,8 +1039,9 @@ func maxResponseBytesForRequest(req *common.NormalizedRequest) int64 {
 }
 
 // batchMaxResponseBytes returns the combined decompressed byte cap for a batch
-// response when every request in the batch carries a cap, or 0 if any request
-// is uncapped.
+// response when every request in the batch carries a cap (plus JSON array
+// framing bytes `[`, `]`, and separating commas so N exact-cap items fit), or 0
+// if any request is uncapped.
 func batchMaxResponseBytes(requests map[interface{}]*batchRequest) int64 {
 	if len(requests) == 0 {
 		return 0
@@ -1048,7 +1057,11 @@ func batchMaxResponseBytes(requests map[interface{}]*batchRequest) int64 {
 		}
 		total += capBytes
 	}
-	return total
+	framing := int64(len(requests)) + 1 // '[' + ']' + (N-1) commas
+	if framing > math.MaxInt64-total {
+		return 0
+	}
+	return total + framing
 }
 
 // limitedResponseReadCloser aborts reading once more than maxBytes have been
