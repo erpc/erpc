@@ -944,6 +944,11 @@ export interface NetworkDefaults {
     cacheKeySuffix?: string;
     failover?: FailoverConfig;
     maxClientBatchSize?: number;
+    /**
+     * MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+     * counted after gzip decompression (0 or unset = unlimited). Reading
+     * aborts as soon as the limit is crossed.
+     */
     maxResponseBytes?: number;
 }
 /**
@@ -1961,6 +1966,11 @@ export interface NetworkConfig {
      * eRPC itself sends to an upstream.
      */
     maxClientBatchSize?: number;
+    /**
+     * MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+     * counted after gzip decompression (0 or unset = unlimited). Reading
+     * aborts as soon as the limit is crossed.
+     */
     maxResponseBytes?: number;
     /**
      * PollDemandCooldown is how long the network's upstreams keep their state
@@ -3170,6 +3180,11 @@ export declare const UpstreamOutcomeBreakerOpen: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeCancelled: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeTimeout: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeSkipped: UpstreamAttemptOutcome;
+/**
+ * The upstream answered that it does not serve this method or feature
+ * (ErrEndpointUnsupported). It is not a server fault: the breaker ignores it.
+ */
+export declare const UpstreamOutcomeUnsupported: UpstreamAttemptOutcome;
 /**
  * UpstreamSelectionReason describes WHY a particular upstream was
  * selected for a given attempt. Operators use this to debug skew in

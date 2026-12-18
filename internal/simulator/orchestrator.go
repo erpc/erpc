@@ -788,6 +788,7 @@ func (o *Orchestrator) recordCounters(req *common.NormalizedRequest, err error) 
 		o0 := attempts[0].Outcome
 		if o0 == common.UpstreamOutcomeEmpty ||
 			o0 == common.UpstreamOutcomeMissingData ||
+			o0 == common.UpstreamOutcomeUnsupported ||
 			o0 == common.UpstreamOutcomeBlockUnavailable {
 			firstAttemptMissed = true
 		}
