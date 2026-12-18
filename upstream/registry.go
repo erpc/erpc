@@ -61,7 +61,8 @@ type UpstreamsRegistry struct {
 	// only be stopped by the app context.
 	pendingUpstreams sync.Map // upstreamId -> *Upstream
 
-	onUpstreamRegistered func(ups *Upstream) error
+	onUpstreamRegistered  func(ups *Upstream) error
+	networkConfigResolver func(cfg *common.UpstreamConfig) *common.NetworkConfig
 
 	// networkUpstreamHooks are the networks' OnNetworkUpstream callbacks,
 	// guarded by upstreamsMu.
@@ -133,8 +134,14 @@ func NewUpstreamsRegistry(
 		networkShadowUpstreams: make(map[string][]*Upstream),
 		upstreamsMu:            &sync.RWMutex{},
 		networkMu:              &sync.Map{},
-		initializer:            util.NewInitializer(appCtx, &lg, nil),
-		onUpstreamRegistered:   onUpstreamRegistered,
+		initializer: util.NewInitializer(appCtx, &lg, &util.InitializerConfig{
+			TaskTimeout:   120 * time.Second,
+			AutoRetry:     true,
+			RetryFactor:   1.5,
+			RetryMinDelay: 3 * time.Second,
+			RetryMaxDelay: 15 * time.Minute,
+		}),
+		onUpstreamRegistered: onUpstreamRegistered,
 	}
 }
 
@@ -147,6 +154,13 @@ func (u *UpstreamsRegistry) Bootstrap(ctx context.Context) {
 			u.logger.Info().Msg("upstreams registration completed")
 		}
 	})
+}
+
+// SetNetworkConfigResolver installs a lookup used before upstream client creation
+// and bootstrap so HTTP and WebSocket clients start with the network's (or
+// networkDefaults') maxResponseBytes cap before the first probe or frame.
+func (u *UpstreamsRegistry) SetNetworkConfigResolver(fn func(cfg *common.UpstreamConfig) *common.NetworkConfig) {
+	u.networkConfigResolver = fn
 }
 
 func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, error) {
@@ -163,7 +177,11 @@ func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, 
 				Msg("deprecated upstream-level getLogsSplitOnError detected; it is ignored. Configure at network-level evm.getLogsSplitOnError instead")
 		}
 	}
-	return NewUpstream(
+	var initialNetCfg *common.NetworkConfig
+	if u.networkConfigResolver != nil {
+		initialNetCfg = u.networkConfigResolver(cfg)
+	}
+	return newUpstreamWithNetworkConfig(
 		u.appCtx,
 		u.prjId,
 		cfg,
@@ -173,6 +191,7 @@ func (u *UpstreamsRegistry) NewUpstream(cfg *common.UpstreamConfig) (*Upstream, 
 		u.logger,
 		u.metricsTracker,
 		u.sharedStateRegistry,
+		initialNetCfg,
 	)
 }
 
@@ -766,13 +785,13 @@ func (u *UpstreamsRegistry) doRegisterBootstrappedUpstream(ups *Upstream) {
 
 	// Refresh atomic snapshot for this network's upstreams
 	var hook func(*Upstream)
+	if !exists {
+		hook = u.networkUpstreamHooks[networkId]
+	}
 	if !isShadow {
 		cp := make([]*Upstream, len(u.networkUpstreams[networkId]))
 		copy(cp, u.networkUpstreams[networkId])
 		u.networkUpstreamsAtomic.Store(networkId, cp)
-		if !exists {
-			hook = u.networkUpstreamHooks[networkId]
-		}
 		methodFilterEpoch.Add(1)
 	}
 	u.upstreamsMu.Unlock()
@@ -786,16 +805,17 @@ func (u *UpstreamsRegistry) doRegisterBootstrappedUpstream(ups *Upstream) {
 		Msg("upstream registered and initialized in registry")
 }
 
-// OnNetworkUpstream runs fn for every upstream of networkId registered now
-// and for each one registered later, once per upstream, outside the
-// registry's lock. One per network; a later one replaces it.
+// OnNetworkUpstream runs fn for every upstream of networkId, shadow ones
+// included, registered now and for each one registered later, once per
+// upstream, outside the registry's lock. One per network; a later one
+// replaces it.
 func (u *UpstreamsRegistry) OnNetworkUpstream(networkId string, fn func(*Upstream)) {
 	u.upstreamsMu.Lock()
 	if u.networkUpstreamHooks == nil {
 		u.networkUpstreamHooks = map[string]func(*Upstream){}
 	}
 	u.networkUpstreamHooks[networkId] = fn
-	existing := append([]*Upstream(nil), u.networkUpstreams[networkId]...)
+	existing := append(append([]*Upstream(nil), u.networkUpstreams[networkId]...), u.networkShadowUpstreams[networkId]...)
 	u.upstreamsMu.Unlock()
 	for _, ups := range existing {
 		fn(ups)

@@ -63,10 +63,10 @@ func (n *Network) SweepUpstreams(ctx context.Context, req *common.NormalizedRequ
 			// their own failsafe policies.
 			defer func() {
 				var shared *common.NormalizedResponse
-				if checked && !resp.IsResultEmptyish(ctx) {
+				if checked && resp.ResultPresence(ctx) == common.ResultPresent {
 					shared = resp
 				}
-				mlx.Close(ctx, shared, nil)
+				n.closeMultiplexer(ctx, mlx, shared, nil)
 				n.cleanupMultiplexer(mlx)
 			}()
 		}
@@ -98,6 +98,7 @@ func (n *Network) seedHeadBlock(u common.Upstream, sh evm.SourceHeader) {
 		return
 	}
 	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, sh.Cursor().Number)))
+	req.SetAgentName(common.AgentNameChainTracker)
 	req.SetNetwork(n)
 	req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTracker})
 	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
@@ -171,7 +172,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 			missed = true
 			continue
 		}
-		if !r.IsResultEmptyish(ctx) {
+		if r.ResultPresence(ctx) == common.ResultPresent {
 			if best != nil {
 				best.Release()
 			}
@@ -194,7 +195,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 	}
 	s := req.ExecState().Snapshot()
 	return nil, common.NewErrUpstreamsExhausted(req, &req.ErrorsByUpstream, n.projectId, n.networkId, method,
-		time.Since(startTime), s.Attempts, s.Retries, s.Hedges, len(ups))
+		time.Since(startTime), s.UpstreamAttempts, s.UpstreamRetries+s.NetworkRetries, s.UpstreamHedges+s.NetworkHedges, len(ups))
 }
 
 // otherVendorsFirst moves the upstreams of vendor behind every other, in
@@ -213,7 +214,8 @@ func otherVendorsFirst(ups []common.Upstream, vendor string) {
 }
 
 // trackerUpstreams is the named upstream, or the selection order narrowed to
-// the request's use-upstream selector; only upstreams that serve method.
+// the request's use-upstream selector (plus an optional fallback upstream from
+// ctx appended at the end if not already present); only upstreams that serve method.
 func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRequest, method, upstreamId string) []common.Upstream {
 	var ups []common.Upstream
 	if upstreamId != "" {
@@ -230,7 +232,12 @@ func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRe
 	if d := req.Directives(); d != nil && upstreamId == "" {
 		sel = d.UseUpstream
 	}
-	out := make([]common.Upstream, 0, len(ups))
+	fallbackId := ""
+	if upstreamId == "" {
+		fallbackId = evm.TrackerFallbackUpstream(ctx)
+	}
+	hasFallback := false
+	out := make([]common.Upstream, 0, len(ups)+1)
 	for _, u := range ups {
 		if ok, _ := u.ShouldHandleMethod(method); !ok {
 			continue
@@ -240,7 +247,27 @@ func (n *Network) trackerUpstreams(ctx context.Context, req *common.NormalizedRe
 				continue
 			}
 		}
+		if fallbackId != "" && u.Id() == fallbackId {
+			hasFallback = true
+		}
 		out = append(out, u)
+	}
+	if fallbackId != "" && !hasFallback {
+		for _, u := range n.AllUpstreams() {
+			if u.Id() != fallbackId {
+				continue
+			}
+			if ok, _ := u.ShouldHandleMethod(method); !ok {
+				break
+			}
+			if sel != "" {
+				if ok, _ := common.UpstreamMatchesSelector(sel, u); !ok {
+					break
+				}
+			}
+			out = append(out, u)
+			break
+		}
 	}
 	return out
 }

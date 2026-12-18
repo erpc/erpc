@@ -76,6 +76,11 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.SetDefaults(c.ClusterKey); err != nil {
+			return err
+		}
+	}
 
 	if c.Metrics == nil {
 		c.Metrics = &MetricsConfig{}
@@ -89,6 +94,8 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 			return err
 		}
 	}
+
+	c.ApplyMemoryPurgeKeyDefaults()
 
 	if c.Projects != nil {
 		for _, project := range c.Projects {
@@ -1038,29 +1045,79 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 	if c.ClusterKey == "" {
 		c.ClusterKey = defClusterKey
 	}
-	if err := c.Connector.SetDefaults(connectorScopeSharedState); err != nil {
-		return err
-	}
 	if c.FallbackTimeout == 0 {
-		// Default timeout for Redis operations (get/set/publish)
+		// Default timeout for Redis operations (lock/get/set/publish)
 		// Allow sufficient time for network latency to cloud Redis while still failing fast
 		c.FallbackTimeout = Duration(3 * time.Second)
 	}
-	if c.LockTtl == 0 {
-		// Lock TTL should be long enough to complete remote operations
-		// Provides 1s buffer beyond FallbackTimeout for get+set operations
-		c.LockTtl = Duration(4 * time.Second)
+	// Each remote call of a counter waits up to fallbackTimeout. The drivers' own
+	// get/set defaults (1s get) cut a slow backend's reconcile read short, and the
+	// push then wrote blind, so unset ones take fallbackTimeout here.
+	conn := c.Connector
+	switch conn.Driver {
+	case DriverRedis:
+		if conn.Redis == nil {
+			conn.Redis = &RedisConnectorConfig{}
+		}
+	case DriverPostgreSQL:
+		if conn.PostgreSQL == nil {
+			conn.PostgreSQL = &PostgreSQLConnectorConfig{}
+		}
+	case DriverDynamoDB:
+		if conn.DynamoDB == nil {
+			conn.DynamoDB = &DynamoDBConnectorConfig{}
+		}
 	}
-	// Foreground best-effort budgets
+	var timeouts []*Duration
+	if r := conn.Redis; r != nil {
+		timeouts = append(timeouts, &r.GetTimeout, &r.SetTimeout)
+	}
+	if p := conn.PostgreSQL; p != nil {
+		timeouts = append(timeouts, &p.GetTimeout, &p.SetTimeout)
+	}
+	if d := conn.DynamoDB; d != nil {
+		timeouts = append(timeouts, &d.GetTimeout, &d.SetTimeout)
+	}
+	for _, t := range timeouts {
+		if *t == 0 {
+			*t = c.FallbackTimeout
+		}
+	}
+	if err := conn.SetDefaults(connectorScopeSharedState); err != nil {
+		return err
+	}
+	if c.LockTtl == 0 {
+		// The lock covers the reconcile read and write, each up to fallbackTimeout,
+		// plus a 1s margin
+		c.LockTtl = 2*c.FallbackTimeout + Duration(time.Second)
+	}
 	if c.LockMaxWait == 0 {
-		// How long the foreground waits to acquire the lock before proceeding locally
+		// Below the default lockRetryInterval (500ms): a held lock gets one try
 		c.LockMaxWait = Duration(100 * time.Millisecond)
 	}
 	if c.UpdateMaxWait == 0 {
 		// How long the foreground waits for the update function before returning stale
 		c.UpdateMaxWait = Duration(50 * time.Millisecond)
 	}
+	if c.HeadMesh != nil {
+		c.HeadMesh.SetDefaults(c.ClusterKey)
+	}
 	return nil
+}
+
+func (h *HeadMeshConfig) SetDefaults(defKeyPrefix string) {
+	if h == nil {
+		return
+	}
+	if h.KeyPrefix == "" {
+		h.KeyPrefix = defKeyPrefix
+	}
+	if h.LeaseTtl == 0 {
+		h.LeaseTtl = Duration(15 * time.Second)
+	}
+	if h.FallbackAfter == 0 {
+		h.FallbackAfter = Duration(2 * time.Second)
+	}
 }
 
 func (d *DatabaseConfig) SetDefaults(defClusterKey string) error {
@@ -1181,6 +1238,24 @@ func (m *MemoryConnectorConfig) SetDefaults() error {
 	}
 
 	return nil
+}
+
+// ApplyMemoryPurgeKeyDefaults enables key retention on JSON-RPC cache memory
+// connectors only when the admin endpoint allows erpc_purgeCache.
+func (c *Config) ApplyMemoryPurgeKeyDefaults() {
+	if c == nil || c.Database == nil || !c.Admin.AllowsMethod("erpc_purgeCache") {
+		return
+	}
+	for _, cacheCfg := range []*CacheConfig{c.Database.EvmJsonRpcCache, c.Database.SvmJsonRpcCache} {
+		if cacheCfg == nil {
+			continue
+		}
+		for _, conn := range cacheCfg.Connectors {
+			if conn != nil && conn.Memory != nil && (conn.Driver == "" || conn.Driver == DriverMemory) {
+				conn.Memory.RetainKeysForPurge = true
+			}
+		}
+	}
 }
 
 func (r *RedisConnectorConfig) SetDefaults() error {
@@ -1853,10 +1928,11 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 	// TODO Should we refactor so this won't happen?
 	if u.Evm == nil && defaults.Evm != nil {
 		u.Evm = &EvmUpstreamConfig{
-			ChainId:             defaults.Evm.ChainId,
-			NodeType:            defaults.Evm.NodeType,
-			StatePollerInterval: defaults.Evm.StatePollerInterval,
-			StatePollerDebounce: defaults.Evm.StatePollerDebounce,
+			ChainId:                 defaults.Evm.ChainId,
+			NodeType:                defaults.Evm.NodeType,
+			StatePollerInterval:     defaults.Evm.StatePollerInterval,
+			StatePollerDebounce:     defaults.Evm.StatePollerDebounce,
+			FinalizedPollerDebounce: defaults.Evm.FinalizedPollerDebounce,
 			// Carried here rather than left to SetDefaults: by the time SetDefaults
 			// runs, MaxAvailableRecentBlocks has already been copied onto this
 			// upstream, and the legacy back-compat mapping would otherwise
@@ -1878,6 +1954,13 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		if u.Evm.StatePollerDebounce == 0 && defaults.Evm.StatePollerDebounce != 0 {
 			u.Evm.StatePollerDebounce = defaults.Evm.StatePollerDebounce
 		}
+		if u.Evm.FinalizedPollerDebounce == 0 && defaults.Evm.FinalizedPollerDebounce != 0 {
+			u.Evm.FinalizedPollerDebounce = defaults.Evm.FinalizedPollerDebounce
+		}
+		if u.Evm.StrictStatePollerInterval == nil && defaults.Evm.StrictStatePollerInterval != nil {
+			v := *defaults.Evm.StrictStatePollerInterval
+			u.Evm.StrictStatePollerInterval = &v
+		}
 		// Must precede the MaxAvailableRecentBlocks copy below: once that value is
 		// inherited, this upstream is indistinguishable from one that set it itself,
 		// and SetDefaults' legacy back-compat mapping would synthesise a window from
@@ -1895,6 +1978,9 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		}
 		if u.Evm.TraceFilterAutoSplittingRangeThreshold == 0 && defaults.Evm.TraceFilterAutoSplittingRangeThreshold != 0 {
 			u.Evm.TraceFilterAutoSplittingRangeThreshold = defaults.Evm.TraceFilterAutoSplittingRangeThreshold
+		}
+		if u.Evm.CallGasCap == 0 {
+			u.Evm.CallGasCap = defaults.Evm.CallGasCap
 		}
 	}
 	// Mirrors the evm branch above: upstreamDefaults.svm is a template, so an
@@ -1927,6 +2013,10 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		}
 		if u.Svm.BlockAvailability == nil && defaults.Svm.BlockAvailability != nil {
 			u.Svm.BlockAvailability = defaults.Svm.BlockAvailability.Copy()
+		}
+		if u.Svm.SkipStatePoller == nil && defaults.Svm.SkipStatePoller != nil {
+			v := *defaults.Svm.SkipStatePoller
+			u.Svm.SkipStatePoller = &v
 		}
 	}
 	if u.JsonRpc == nil && defaults.JsonRpc != nil {
@@ -2121,6 +2211,9 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	if e.StatePollerDebounce == 0 && defaults != nil && defaults.StatePollerDebounce != 0 {
 		e.StatePollerDebounce = defaults.StatePollerDebounce
 	}
+	if e.FinalizedPollerDebounce == 0 && defaults != nil && defaults.FinalizedPollerDebounce != 0 {
+		e.FinalizedPollerDebounce = defaults.FinalizedPollerDebounce
+	}
 	// Static and provider-generated upstreams both inherit here. eth_getLogs
 	// splits at each upstream's own threshold, so a provider upstream left at 0
 	// sent whole ranges its vendor refuses.
@@ -2129,6 +2222,9 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	}
 	if e.TraceFilterAutoSplittingRangeThreshold == 0 && defaults != nil {
 		e.TraceFilterAutoSplittingRangeThreshold = defaults.TraceFilterAutoSplittingRangeThreshold
+	}
+	if e.CallGasCap == 0 && defaults != nil {
+		e.CallGasCap = defaults.CallGasCap
 	}
 	if e.SubscriptionSource == "" && defaults != nil {
 		e.SubscriptionSource = defaults.SubscriptionSource
@@ -2207,6 +2303,16 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 		}
 	}
 
+	if e.SkipStatePoller == nil && defaults != nil && defaults.SkipStatePoller != nil {
+		v := *defaults.SkipStatePoller
+		e.SkipStatePoller = &v
+	}
+
+	if e.StrictStatePollerInterval == nil && defaults != nil && defaults.StrictStatePollerInterval != nil {
+		v := *defaults.StrictStatePollerInterval
+		e.StrictStatePollerInterval = &v
+	}
+
 	if e.PinLatestTag == nil && defaults != nil {
 		e.PinLatestTag = defaults.PinLatestTag
 	}
@@ -2232,6 +2338,9 @@ func (j *JsonRpcUpstreamConfig) SetDefaults() error {
 }
 
 func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *NetworkDefaults) error {
+	if n.PollDemandCooldown <= 0 {
+		n.PollDemandCooldown = Duration(DefaultPollDemandCooldown)
+	}
 	if defaults != nil {
 		if n.RateLimitBudget == "" {
 			n.RateLimitBudget = defaults.RateLimitBudget
@@ -2242,6 +2351,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 		if n.MaxClientBatchSize == nil && defaults.MaxClientBatchSize != nil {
 			v := *defaults.MaxClientBatchSize
 			n.MaxClientBatchSize = &v
+		}
+		if n.MaxResponseBytes == nil && defaults.MaxResponseBytes != nil {
+			v := *defaults.MaxResponseBytes
+			n.MaxResponseBytes = &v
 		}
 		if len(defaults.Failsafe) > 0 {
 			if len(n.Failsafe) == 0 {
@@ -2328,6 +2441,9 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.FallbackStatePollerDebounce == 0 && defaults.Evm.FallbackStatePollerDebounce != 0 {
 				n.Evm.FallbackStatePollerDebounce = defaults.Evm.FallbackStatePollerDebounce
 			}
+			if n.Evm.HeadClockMinInterval == 0 && defaults.Evm.HeadClockMinInterval != 0 {
+				n.Evm.HeadClockMinInterval = defaults.Evm.HeadClockMinInterval
+			}
 			if n.Evm.DynamicBlockTimeDebounceMultiplier == nil && defaults.Evm.DynamicBlockTimeDebounceMultiplier != nil {
 				n.Evm.DynamicBlockTimeDebounceMultiplier = defaults.Evm.DynamicBlockTimeDebounceMultiplier
 			}
@@ -2352,6 +2468,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.GetLogsMaxAllowedRange == 0 && defaults.Evm.GetLogsMaxAllowedRange != 0 {
 				n.Evm.GetLogsMaxAllowedRange = defaults.Evm.GetLogsMaxAllowedRange
 			}
+			if n.Evm.CallGasCap == 0 {
+				n.Evm.CallGasCap = defaults.Evm.CallGasCap
+			}
+			if n.Evm.CallGasCapQuorum == 0 {
+				n.Evm.CallGasCapQuorum = defaults.Evm.CallGasCapQuorum
+			}
 			if n.Evm.GetLogsSplitConcurrency == 0 && defaults.Evm.GetLogsSplitConcurrency != 0 {
 				n.Evm.GetLogsSplitConcurrency = defaults.Evm.GetLogsSplitConcurrency
 			}
@@ -2371,6 +2493,10 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.ChainTracker == nil && defaults.Evm.ChainTracker != nil {
 				cp := *defaults.Evm.ChainTracker
 				n.Evm.ChainTracker = &cp
+			}
+			if n.Evm.VirtualFilters == nil && defaults.Evm.VirtualFilters != nil {
+				cp := *defaults.Evm.VirtualFilters
+				n.Evm.VirtualFilters = &cp
 			}
 			if n.Evm.SafeBlockSource == "" {
 				n.Evm.SafeBlockSource = defaults.Evm.SafeBlockSource
@@ -2556,89 +2682,10 @@ const DefaultToleratedBlockHeadRollback = 1024
 const DefaultServedTipQuorum = 2
 
 // DefaultEmptyResultMaxAttempts bounds retries when the requested data isn't on the
-// upstream yet (empty/missing-data point-lookups, pending tx-lookups, and
+// upstream yet (absent/unverified-empty lookups, pending tx-lookups, and
 // ErrUpstreamBlockUnavailable): one original attempt + one retry after ~one block.
 // Separate from MaxAttempts, which governs genuine-error failover.
 const DefaultEmptyResultMaxAttempts = 2
-
-// DefaultEmptyResultAccept returns a fresh copy of the methods for which an
-// empty/null/zero result is the canonical, final answer — NOT a "data is
-// missing, retry elsewhere" signal. For these methods an emptyish response
-// (`[]`, `0x`, `0x0`, `null`) is accepted immediately instead of burning the
-// retry budget (and its emptyResultDelay sleeps) chasing a non-empty answer
-// that will never come. A fresh slice is returned every call so callers
-// cannot mutate the shared default.
-//
-// Safety: this only governs what to do once a response arrives. The
-// per-upstream block-availability gate still runs BEFORE the call — an
-// upstream that doesn't yet have the requested block is skipped, so we never
-// accept a stale empty from a lagging node.
-//
-// Two categories qualify:
-//
-//   - Filter / range queries that return an array; `[]` means "nothing
-//     matched in this range", which is a complete answer:
-//     eth_getLogs, trace_filter, arbtrace_filter.
-//
-//   - Point state reads where the zero value is a real value, not absence:
-//     eth_call (empty/0x return), eth_getBalance (0x0 = zero balance),
-//     eth_getCode (0x = EOA / no code), eth_getStorageAt (0x0 = empty slot),
-//     eth_getTransactionCount (0x0 = nonce zero / no txns).
-//
-// Methods deliberately EXCLUDED — for these, empty/null means "not found
-// yet, try another upstream": eth_getBlockByNumber, eth_getBlockByHash,
-// eth_getTransactionByHash, eth_getTransactionReceipt, eth_getBlockReceipts.
-func DefaultEmptyResultAccept() []string {
-	return []string{
-		// Filter / range queries — empty array is a valid "no matches".
-		"eth_getLogs",
-		"trace_filter",
-		"arbtrace_filter",
-		// Point state reads — zero value is a real value, not absence.
-		"eth_call",
-		"eth_getBalance",
-		"eth_getCode",
-		"eth_getStorageAt",
-		"eth_getTransactionCount",
-		// Solana: 0 is a full-history node's real first slot, and [] is a
-		// program with no matching accounts. Retrying either asks every
-		// upstream the same question and returns the same answer.
-		"getFirstAvailableBlock",
-		"getProgramAccounts",
-	}
-}
-
-// DefaultMarkEmptyAsErrorMethods returns a fresh copy of the methods for which
-// empty/null results should be treated as "missing data" errors, triggering retry
-// on other upstreams. A new slice is returned on every call so callers cannot
-// mutate the shared default.
-//
-// Note: eth_getBlockByHash is intentionally excluded because subgraph-based
-// upstreams commonly return empty for this method, which is expected behavior.
-// Note: eth_getTransactionReceipt is excluded as a quick remedy. Ideally we'd
-// only allow null for pending txs.
-// Note: eth_getBlockReceipts is excluded for the same reason as
-// eth_getTransactionReceipt — an empty array is the legitimate response for
-// blocks with zero transactions and should not be retried as missing data.
-// Including it here forces the post-forward hook to convert correct empty
-// responses into ErrEndpointMissingData, which bypasses emptyResultAccept and
-// drives retry-with-emptyResultDelay loops that can outrun the network outer
-// timeout (see incident note in the PR description).
-func DefaultMarkEmptyAsErrorMethods() []string {
-	return []string{
-		"eth_blockNumber",
-		"eth_getBlockByNumber",
-		"eth_getTransactionByHash",
-		"eth_getTransactionByBlockHashAndIndex",
-		"eth_getTransactionByBlockNumberAndIndex",
-		"eth_getUncleByBlockHashAndIndex",
-		"eth_getUncleByBlockNumberAndIndex",
-		"debug_traceTransaction",
-		"trace_transaction",
-		"trace_block",
-		"trace_get",
-	}
-}
 
 // mergeSvmNetworkDefaults copies project-level SVM defaults into a network config.
 // Cluster is never copied — it is network identity (like chainId for EVM), so one
@@ -2713,6 +2760,13 @@ func (s *SvmNetworkConfig) SetDefaults() error {
 	return nil
 }
 
+// Default bounds for eRPC-managed EVM virtual filters.
+const (
+	DefaultVirtualFilterTtl          = 5 * time.Minute
+	DefaultVirtualFilterMaxBlockSpan = int64(1000)
+	DefaultVirtualFilterReorgWindow  = 32
+)
+
 // SetDefaults fills the reorg window (32 blocks) and maxBackfill (5m).
 func (c *EvmChainTrackerConfig) SetDefaults() {
 	if c.ReorgWindow == 0 {
@@ -2720,6 +2774,21 @@ func (c *EvmChainTrackerConfig) SetDefaults() {
 	}
 	if c.MaxBackfill == 0 {
 		c.MaxBackfill = Duration(5 * time.Minute)
+	}
+}
+
+// SetDefaults fills virtual-filter bounds. ReorgWindow stays 0 when unset so
+// networks inheriting virtualFilters from networkDefaults automatically adopt
+// their own evm.chainTracker.reorgWindow (falling back to 32 at runtime).
+func (c *EvmVirtualFiltersConfig) SetDefaults() {
+	if c.Ttl == 0 {
+		c.Ttl = Duration(DefaultVirtualFilterTtl)
+	}
+	if c.MaxBlockSpan == 0 {
+		c.MaxBlockSpan = DefaultVirtualFilterMaxBlockSpan
+	}
+	if c.FollowCacheHead == nil {
+		c.FollowCacheHead = util.BoolPtr(true)
 	}
 }
 
@@ -2755,6 +2824,11 @@ func (e *EvmNetworkConfig) SetDefaults() error {
 		e.ChainTracker = &cp
 	}
 	e.ChainTracker.SetDefaults()
+	if e.VirtualFilters != nil {
+		cp := *e.VirtualFilters
+		cp.SetDefaults()
+		e.VirtualFilters = &cp
+	}
 	if e.Integrity == nil {
 		e.Integrity = &EvmIntegrityConfig{}
 	}
@@ -2780,9 +2854,9 @@ func (e *EvmNetworkConfig) SetDefaults() error {
 		e.TraceFilterSplitConcurrency = 10
 	}
 
-	// Default methods for marking empty results as errors
-	if e.MarkEmptyAsErrorMethods == nil {
-		e.MarkEmptyAsErrorMethods = DefaultMarkEmptyAsErrorMethods()
+	if e.MarkEmptyAsErrorMethods != nil {
+		log.Warn().Msg("config: evm.markEmptyAsErrorMethods is deprecated and ignored; result presence classification now governs absent vs present values natively")
+		e.MarkEmptyAsErrorMethods = nil
 	}
 
 	return nil
@@ -2933,8 +3007,12 @@ func (r *RetryPolicyConfig) SetDefaults(defaults *RetryPolicyConfig) error {
 		}
 	}
 	// Backward compat: migrate deprecated EmptyResultIgnore → EmptyResultAccept
-	if r.EmptyResultAccept == nil && r.EmptyResultIgnore != nil {
-		r.EmptyResultAccept = r.EmptyResultIgnore
+	if r.EmptyResultIgnore != nil {
+		if r.EmptyResultAccept == nil {
+			r.EmptyResultAccept = r.EmptyResultIgnore
+		}
+		log.Warn().Msg("config: retry.emptyResultIgnore is deprecated and has been migrated into retry.emptyResultAccept; please update your config")
+		r.EmptyResultIgnore = nil
 	}
 	// Backward compat (config-loading only): deprecated blockUnavailableDelay was merged
 	// into emptyResultDelay (same purpose). Migrate an old value over, then clear the
@@ -3005,6 +3083,16 @@ func (h *HedgePolicyConfig) SetDefaults(defaults *HedgePolicyConfig) error {
 		} else {
 			h.MaxCount = 1
 		}
+	}
+	if h.SkipTags == nil && defaults != nil && len(defaults.SkipTags) > 0 {
+		h.SkipTags = make([]string, len(defaults.SkipTags))
+		copy(h.SkipTags, defaults.SkipTags)
+	}
+	if !h.skipOnRetrySet && !h.SkipOnRetry && defaults != nil && defaults.SkipOnRetry {
+		h.SkipOnRetry = true
+	}
+	if !h.stopOnFastFailureSet && !h.StopOnFastFailure && defaults != nil && defaults.StopOnFastFailure {
+		h.StopOnFastFailure = true
 	}
 
 	return nil
@@ -3123,7 +3211,7 @@ func (c *ConsensusPolicyConfig) SetDefaults() error {
 		c.PreferNonEmpty = util.BoolPtr(true)
 	}
 	if c.PreferLargerResponses == nil {
-		c.PreferLargerResponses = util.BoolPtr(true)
+		c.PreferLargerResponses = util.BoolPtr(false)
 	}
 
 	// Wait-cap defaults: adaptive p50 with bounds. Once any non-empty
@@ -3339,6 +3427,13 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 	if child.fireAndForgetSet {
 		base.FireAndForget = child.FireAndForget
 		base.fireAndForgetSet = true
+	}
+	if child.lazyParticipantsSet {
+		base.LazyParticipants = child.LazyParticipants
+		base.lazyParticipantsSet = true
+	}
+	if child.TiebreakerDelay != nil {
+		base.TiebreakerDelay = child.TiebreakerDelay.Copy()
 	}
 	if child.MaxWaitOnResult != nil {
 		base.MaxWaitOnResult = child.MaxWaitOnResult.Copy()

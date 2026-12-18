@@ -1,9 +1,11 @@
 package data
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"runtime"
 	"testing"
 	"time"
 
@@ -406,6 +408,160 @@ func TestIsReverseIndexable_Filters(t *testing.T) {
 			if got := isReverseIndexable(tc.key); got != tc.want {
 				t.Fatalf("isReverseIndexable(%q) = %v, want %v", tc.key, got, tc.want)
 			}
+		})
+	}
+}
+
+func TestMemoryConnector_SetCopiesValue(t *testing.T) {
+	logger := zerolog.New(io.Discard)
+	ctx := context.Background()
+	for _, retainKeys := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retainKeys=%v", retainKeys), func(t *testing.T) {
+			connector, err := NewMemoryConnector(ctx, &logger, "test-copy", &common.MemoryConnectorConfig{
+				MaxItems:           1000,
+				MaxTotalSize:       "10MB",
+				RetainKeysForPurge: retainKeys,
+			})
+			require.NoError(t, err)
+			defer connector.Close()
+
+			// Simulate a slice into a much larger upstream read buffer (cap >> len).
+			backing := make([]byte, 512*1024)
+			payload := backing[64 : 64+1024]
+			for i := range payload {
+				payload[i] = 'A'
+			}
+			require.NoError(t, connector.Set(ctx, "evm:1:0x10", "rk-copy", payload, nil))
+			connector.cache.Wait()
+
+			// Overwrite the caller's backing array after Set; cached value must be unaffected.
+			for i := range backing {
+				backing[i] = 'Z'
+			}
+
+			got, err := connector.Get(ctx, ConnectorMainIndex, "evm:1:0x10", "rk-copy", nil)
+			require.NoError(t, err)
+			require.Len(t, got, 1024)
+			require.Equal(t, len(got), cap(got), "cached slice must not retain oversized caller buffer")
+			for i, b := range got {
+				if b != 'A' {
+					t.Fatalf("cached byte[%d] corrupted: got %q, want 'A'", i, b)
+				}
+			}
+		})
+	}
+}
+
+func TestMemoryConnector_ReverseIndex_PropagatesTTL(t *testing.T) {
+	logger := zerolog.New(io.Discard)
+	ctx := context.Background()
+	connector, err := NewMemoryConnector(ctx, &logger, "test-rvi-ttl", &common.MemoryConnectorConfig{
+		MaxItems:           1000,
+		MaxTotalSize:       "10MB",
+		RetainKeysForPurge: true,
+	})
+	require.NoError(t, err)
+	defer connector.Close()
+
+	ttl := 150 * time.Millisecond
+	require.NoError(t, connector.Set(WithReverseIndex(ctx, "evm:1", ""), "evm:1:100", "eth_blockNumber:abc", []byte("0x64"), &ttl))
+	connector.cache.Wait()
+
+	got, err := connector.Get(ctx, ConnectorReverseIndex, "evm:1:*", "eth_blockNumber:abc", nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("0x64"), got)
+
+	time.Sleep(250 * time.Millisecond)
+
+	// Both main entry and rvi# companion must expire together.
+	_, err = connector.Get(ctx, ConnectorReverseIndex, "evm:1:*", "eth_blockNumber:abc", nil)
+	require.Error(t, err)
+	_, foundRvi := connector.cache.Get(memoryReverseIndexPrefix + "#evm:1:*#eth_blockNumber:abc")
+	require.False(t, foundRvi, "reverse-index entry must expire with its main entry TTL")
+
+	matched, _, err := connector.DeleteByPattern(ctx, PatternDeleteOpts{
+		MainPatterns:   []string{"evm:1:*"},
+		RviPatterns:    []string{"rvi#evm:1:*#*"},
+		DryRun:         true,
+		UnsuffixedOnly: true,
+		NetworkId:      "evm:1",
+	})
+	require.NoError(t, err)
+	require.Zero(t, matched, "expired main and rvi# entries must not appear in purge scan")
+}
+
+func TestMemoryConnector_NumCountersOverheadWarning(t *testing.T) {
+	ctx := context.Background()
+	prevLevel := zerolog.GlobalLevel()
+	zerolog.SetGlobalLevel(zerolog.WarnLevel)
+	t.Cleanup(func() { zerolog.SetGlobalLevel(prevLevel) })
+
+	require.Equal(t, uint64(1572864), estimateRistrettoFixedBytes(300_000)) // 1 MiB CM + 0.5 MiB bloom
+
+	t.Run("warns when fixed counter tables exceed 25% of maxTotalSize", func(t *testing.T) {
+		var buf bytes.Buffer
+		lg := zerolog.New(&buf)
+		conn, err := NewMemoryConnector(ctx, &lg, "mem-warn", &common.MemoryConnectorConfig{
+			MaxItems:     1_000_000,
+			MaxTotalSize: "16MB",
+		})
+		require.NoError(t, err)
+		defer conn.Close()
+		require.Contains(t, buf.String(), "large fixed Ristretto counter tables")
+		require.Contains(t, buf.String(), "estimatedFixedOverhead")
+	})
+
+	t.Run("silent when maxItems fits maxTotalSize", func(t *testing.T) {
+		var buf bytes.Buffer
+		lg := zerolog.New(&buf)
+		conn, err := NewMemoryConnector(ctx, &lg, "mem-ok", &common.MemoryConnectorConfig{
+			MaxItems:     100_000,
+			MaxTotalSize: "64MB",
+		})
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NotContains(t, buf.String(), "large fixed Ristretto counter tables")
+	})
+}
+
+func TestMemoryConnector_HeapStaysWithinBudget(t *testing.T) {
+	logger := zerolog.New(io.Discard)
+	ctx := context.Background()
+	payload := make([]byte, 80)
+	ttl := 30 * time.Second
+
+	for _, retainKeys := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retainKeys=%v", retainKeys), func(t *testing.T) {
+			runtime.GC()
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			conn, err := NewMemoryConnector(ctx, &logger, "mem-cap", &common.MemoryConnectorConfig{
+				MaxItems:           100_000,
+				MaxTotalSize:       "16MB",
+				RetainKeysForPurge: retainKeys,
+			})
+			require.NoError(t, err)
+			defer conn.Close()
+
+			for i := 0; i < 80_000; i++ {
+				pk := fmt.Sprintf("evm:1:%d", 21_000_000+i)
+				rk := fmt.Sprintf("eth_call:%064x", i)
+				require.NoError(t, conn.Set(ctx, pk, rk, payload, &ttl))
+			}
+			conn.cache.Wait()
+
+			runtime.GC()
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			deltaBytes := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+			// 16 MB entry budget + ~2.5 MB fixed Ristretto tables must stay well below 20 MB
+			// (regression in 0.6.0 exceeded 26 MB).
+			require.Less(t, deltaBytes, int64(20*1024*1024),
+				"heap delta %.2f MB exceeded budget for 16MB cache (retainKeys=%v)",
+				float64(deltaBytes)/(1024*1024), retainKeys)
+			runtime.KeepAlive(conn)
 		})
 	}
 }

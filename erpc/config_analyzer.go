@@ -258,12 +258,17 @@ func GenerateValidationReport(ctx context.Context, cfg *common.Config) *Validati
 			}
 		}
 
-		// Warnings: failover enabled but no fallback-tier upstream to escalate to.
-		failoverEnabled := p.NetworkDefaults != nil && p.NetworkDefaults.Failover.Enabled()
+		// Warnings: failover explicitly enabled but no fallback-tier upstream to escalate to.
+		failoverExplicitlyEnabled := p.NetworkDefaults != nil &&
+			p.NetworkDefaults.Failover != nil &&
+			p.NetworkDefaults.Failover.OnDefaultsExhausted != nil &&
+			*p.NetworkDefaults.Failover.OnDefaultsExhausted
 		for _, nw := range p.Networks {
-			failoverEnabled = failoverEnabled || nw.Failover.Enabled()
+			if nw.Failover != nil && nw.Failover.OnDefaultsExhausted != nil && *nw.Failover.OnDefaultsExhausted {
+				failoverExplicitlyEnabled = true
+			}
 		}
-		if failoverEnabled && !projectHasFallbackTier(p) {
+		if failoverExplicitlyEnabled && !projectHasFallbackTier(p) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("project=%s failover.onDefaultsExhausted is enabled but no upstream is tagged '%s', so requests never escalate", p.Id, common.TagTierFallback))
 		}
 	}
@@ -1131,6 +1136,7 @@ func fetchBlockHashByNumber(ctx context.Context, ups *upstream.Upstream, blockTa
 	pr := common.NewNormalizedRequest([]byte(
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBlockByNumber","params":["%s",false]}`, util.RandomID(), blockTag),
 	))
+	pr.SetAgentName(common.AgentNameProbe)
 	resp, err := ups.Forward(ctx, pr, true, false)
 	if resp != nil {
 		defer resp.Release()
@@ -1148,7 +1154,7 @@ func fetchBlockHashByNumber(ctx context.Context, ups *upstream.Upstream, blockTa
 	if jrr.Error != nil {
 		return "", jrr.Error
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return "", fmt.Errorf("empty result")
 	}
 	hashStr, err := jrr.PeekStringByPath(ctx, "hash")
@@ -1166,6 +1172,7 @@ func fetchBlockNumber(ctx context.Context, ups *upstream.Upstream, blockTag stri
 	pr := common.NewNormalizedRequest([]byte(
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBlockByNumber","params":["%s",false]}`, util.RandomID(), blockTag),
 	))
+	pr.SetAgentName(common.AgentNameProbe)
 	resp, err := ups.Forward(ctx, pr, true, false)
 	if resp != nil {
 		defer resp.Release()
@@ -1183,7 +1190,7 @@ func fetchBlockNumber(ctx context.Context, ups *upstream.Upstream, blockTag stri
 	if jrr.Error != nil {
 		return 0, jrr.Error
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return 0, fmt.Errorf("empty result for block tag %s", blockTag)
 	}
 	numberStr, err := jrr.PeekStringByPath(ctx, "number")
@@ -1213,6 +1220,7 @@ func fetchLatestNumber(ctx context.Context, ups *upstream.Upstream) (int64, erro
 	pr := common.NewNormalizedRequest([]byte(
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBlockByNumber","params":["latest",false]}`, util.RandomID()),
 	))
+	pr.SetAgentName(common.AgentNameProbe)
 	resp, err := ups.Forward(ctx, pr, true, false)
 	if resp != nil {
 		defer resp.Release()
@@ -1230,7 +1238,7 @@ func fetchLatestNumber(ctx context.Context, ups *upstream.Upstream) (int64, erro
 	if jrr.Error != nil {
 		return 0, jrr.Error
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return 0, fmt.Errorf("empty result")
 	}
 	numberStr, err := jrr.PeekStringByPath(ctx, "number")

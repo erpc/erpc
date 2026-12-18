@@ -58,6 +58,27 @@ var quicknodeCreditUnits = map[string]int64{
 	"trace_replayTransaction":       80,
 }
 
+// quicknodeSvmCreditUnits is QuickNode's Solana credit table, from the Admin
+// API (GET /v0/api-credits/sol, 2026-12-02): 30 credits per standard method,
+// 60 for the DAS (digital asset) API. Shipped static because SVM upstreams
+// carry no account key for the live fetch.
+var quicknodeSvmCreditUnits = map[string]int64{
+	"*":                         30,
+	"getAsset":                  60,
+	"getAssetProof":             60,
+	"getAssetProofs":            60,
+	"getAssetSignatures":        60,
+	"getAssets":                 60,
+	"getAssetsByAuthority":      60,
+	"getAssetsByCreator":        60,
+	"getAssetsByGroup":          60,
+	"getAssetsByOwner":          60,
+	"getNftEditions":            60,
+	"getTokenAccounts":          60,
+	"searchAssets":              60,
+	"getTransactionsForAddress": 120,
+}
+
 // DefaultQuicknodeCreditUnitsRecheckInterval is how long a fetched per-chain
 // CU table is treated as fresh before an async refresh is triggered.
 const DefaultQuicknodeCreditUnitsRecheckInterval = 7 * 24 * time.Hour
@@ -83,10 +104,14 @@ func (v *QuicknodeVendor) CreditUnits(req *common.NormalizedRequest, upstream *c
 }
 
 // creditUnitsTable returns the account-accurate per-method table fetched from
-// the Admin API for the upstream's chain, or the built-in fallback. Pure,
-// lock-free read — the hot path never triggers I/O (the fetch is kicked off
-// from SupportsNetwork / GenerateConfigs; see refreshCreditUnitsAsync).
+// the Admin API for the upstream's chain, or the built-in fallback; SVM
+// upstreams always use the built-in Solana table. Pure, lock-free read — the
+// hot path never triggers I/O (the fetch is kicked off from SupportsNetwork /
+// GenerateConfigs; see refreshCreditUnitsAsync).
 func (v *QuicknodeVendor) creditUnitsTable(upstream *common.UpstreamConfig) map[string]int64 {
+	if upstream != nil && upstream.Type == common.UpstreamTypeSvm {
+		return quicknodeSvmCreditUnits
+	}
 	if v == nil || v.cuCache == nil || upstream == nil || upstream.Evm == nil || upstream.Evm.ChainId == 0 {
 		return quicknodeCreditUnits
 	}
@@ -190,20 +215,20 @@ func fetchQuicknodeCreditUnits(ctx context.Context, apiKey, slug string) (map[st
 		return nil, fmt.Errorf("quicknode api-credits: no methods returned for chain %q", slug)
 	}
 
-	merged := make(map[string]int64, len(quicknodeCreditUnits)+len(parsed))
-	for k, cu := range quicknodeCreditUnits {
-		merged[k] = cu
-	}
-	for k, cu := range parsed {
-		merged[k] = cu
-	}
-	return merged, nil
+	return mergeCreditUnits(quicknodeCreditUnits, parsed), nil
 }
 
 // DefaultQuicknodeUsageRecheckInterval is how long a fetched account usage
-// reading is fresh. QuickNode's usage counter lags minutes, so polling
-// faster buys nothing.
+// reading is fresh. The reading moves in hourly buckets, so polling faster
+// buys nothing.
 const DefaultQuicknodeUsageRecheckInterval = 5 * time.Minute
+
+// quicknodeUsageLag is how far behind its fetch a usage reading is complete.
+// QuickNode counts usage in hourly buckets published after the hour closes,
+// so the open hour plus the publish delay leave up to about 3 h uncounted.
+// Too short reads uncounted usage as unspent credit; too long only lowers the
+// pace's early-period fill slightly.
+const quicknodeUsageLag = 3 * time.Hour
 
 // quicknodeUsageURL returns account-wide credits used in the current billing
 // period. Declared as a var so tests can point it at a mock server.
@@ -317,11 +342,13 @@ func fetchQuicknodeUsage(ctx context.Context, apiKey string) (common.CreditUsage
 		return common.CreditUsage{}, fmt.Errorf("quicknode usage: no billing period in response")
 	}
 	start := time.Unix(body.Data.StartTime, 0).UTC()
+	now := time.Now()
 	return common.CreditUsage{
-		Used:        body.Data.CreditsUsed,
-		PeriodStart: start,
-		PeriodEnd:   start.AddDate(0, 1, 0),
-		FetchedAt:   time.Now(),
+		Used:           body.Data.CreditsUsed,
+		PeriodStart:    start,
+		PeriodEnd:      start.AddDate(0, 1, 0),
+		FetchedAt:      now,
+		CountedThrough: now.Add(-quicknodeUsageLag),
 	}, nil
 }
 

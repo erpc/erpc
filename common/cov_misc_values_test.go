@@ -235,9 +235,13 @@ func TestCovMiscAdaptiveDuration_Validate(t *testing.T) {
 
 func TestCovMiscAdaptiveDuration_InheritFrom(t *testing.T) {
 	src := &AdaptiveDuration{Base: Duration(1), Quantile: 0.5, Min: Duration(2), Max: Duration(3)}
-	d := &AdaptiveDuration{Base: Duration(9)}
+	d := &AdaptiveDuration{Min: Duration(4)}
 	d.inheritFrom(src)
-	assert.Equal(t, &AdaptiveDuration{Base: Duration(9), Quantile: 0.5, Min: Duration(2), Max: Duration(3)}, d, "set fields win, zero fields inherit")
+	assert.Equal(t, &AdaptiveDuration{Base: Duration(1), Quantile: 0.5, Min: Duration(4), Max: Duration(3)}, d, "set fields win, zero fields inherit")
+
+	static := &AdaptiveDuration{Base: Duration(9)}
+	static.inheritFrom(src)
+	assert.Equal(t, &AdaptiveDuration{Base: Duration(9)}, static, "a base with no quantile inherits nothing")
 
 	full := &AdaptiveDuration{Base: Duration(7), Quantile: 0.1, Min: Duration(8), Max: Duration(9)}
 	before := *full

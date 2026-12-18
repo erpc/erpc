@@ -128,7 +128,7 @@ func TestLockOrderSimulation_OldBuggyBehavior(t *testing.T) {
 		lockCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cancel()
 
-		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second)
+		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second, 0)
 		if err != nil {
 			t.Logf("Goroutine 1 (OLD behavior): Failed to acquire distributed lock: %v", err)
 			return
@@ -170,7 +170,7 @@ func TestLockOrderSimulation_OldBuggyBehavior(t *testing.T) {
 		lockCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cancel()
 
-		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second)
+		lock, err := ctr.registry.connector.Lock(lockCtx, ctr.key, 2*time.Second, time.Second)
 		if err != nil {
 			t.Logf("Goroutine 2 (TryUpdate): Failed to acquire distributed lock: %v", err)
 			ctr.updateMu.Unlock()

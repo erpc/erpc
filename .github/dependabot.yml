@@ -6,7 +6,7 @@ multi-ecosystem-groups:
       interval: "weekly"
     reviewers:
       - "kasrakhosravi"
-      - "aramalipoor"
+      - "alexabirgani"
     labels:
       - "dependencies"
 

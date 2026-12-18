@@ -460,7 +460,7 @@ func TestEvmJsonRpcCache_Set(t *testing.T) {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x123","latest"],"id":1}`))
 		req.SetNetwork(mockNetwork)
 		req.SetCacheDal(cache)
-		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":"0x0"}`))
+		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":null}`))
 		resp.SetUpstream(mockUpstreams[0])
 		req.SetLastValidResponse(ctx, resp)
 
@@ -478,7 +478,7 @@ func TestEvmJsonRpcCache_Set(t *testing.T) {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x123","latest"],"id":1}`))
 		req.SetNetwork(mockNetwork)
 		req.SetCacheDal(cache)
-		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":"0x0"}`))
+		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":null}`))
 		resp.SetUpstream(mockUpstreams[0])
 		req.SetLastValidResponse(ctx, resp)
 
@@ -496,7 +496,7 @@ func TestEvmJsonRpcCache_Set(t *testing.T) {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x123","0x14"],"id":1}`))
 		req.SetNetwork(mockNetwork)
 		req.SetCacheDal(cache)
-		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":"0x0"}`))
+		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":null}`))
 		resp.SetUpstream(mockUpstreams[0])
 		req.SetLastValidResponse(ctx, resp)
 
@@ -514,7 +514,7 @@ func TestEvmJsonRpcCache_Set(t *testing.T) {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x123","latest"],"id":1}`))
 		req.SetNetwork(mockNetwork)
 		req.SetCacheDal(cache)
-		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":"0x0"}`))
+		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":null}`))
 		resp.SetUpstream(mockUpstreams[0])
 		req.SetLastValidResponse(ctx, resp)
 
@@ -537,7 +537,7 @@ func TestEvmJsonRpcCache_Set(t *testing.T) {
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x123","0x5"],"id":1}`))
 		req.SetNetwork(mockNetwork)
 		req.SetCacheDal(cache)
-		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":"0x0"}`))
+		resp := common.NewNormalizedResponse().WithRequest(req).WithBody(stringToReaderCloser(`{"result":null}`))
 		resp.SetUpstream(mockUpstreams[0])
 		req.SetLastValidResponse(ctx, resp)
 
@@ -1797,6 +1797,8 @@ func TestEvmJsonRpcCache_EmptyStates(t *testing.T) {
 
 		testCases := []struct {
 			name          string
+			method        string
+			params        string
 			emptyBehavior common.CacheEmptyBehavior
 			response      string
 			shouldCache   bool
@@ -1805,42 +1807,64 @@ func TestEvmJsonRpcCache_EmptyStates(t *testing.T) {
 		}{
 			{
 				name:          "IgnoreEmpty_WithEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorIgnore,
 				response:      `{"result":null}`,
 				shouldCache:   false,
 			},
 			{
 				name:          "IgnoreEmpty_WithNonEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorIgnore,
 				response:      `{"result":{"value":"0x123"}}`,
 				shouldCache:   true,
 			},
 			{
+				name:          "IgnoreEmpty_WithScalarZeroBalanceIsPresentAndCached",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
+				emptyBehavior: common.CacheEmptyBehaviorIgnore,
+				response:      `{"result":"0x0"}`,
+				shouldCache:   true,
+			},
+			{
 				name:          "AllowEmpty_WithEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorAllow,
 				response:      `{"result":null}`,
 				shouldCache:   true,
 			},
 			{
 				name:          "AllowEmpty_WithNonEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorAllow,
 				response:      `{"result":{"value":"0x123"}}`,
 				shouldCache:   true,
 			},
 			{
 				name:          "OnlyEmpty_WithEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorOnly,
 				response:      `{"result":null}`,
 				shouldCache:   true,
 			},
 			{
 				name:          "OnlyEmpty_WithNonEmptyResult",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorOnly,
 				response:      `{"result":{"value":"0x123"}}`,
 				shouldCache:   false,
 			},
 			{
 				name:          "InvalidEmptyBehavior",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehavior(99),
 				response:      `{"result":null}`,
 				shouldCache:   false,
@@ -1848,25 +1872,33 @@ func TestEvmJsonRpcCache_EmptyStates(t *testing.T) {
 				errorContains: "unknown cache empty behavior",
 			},
 			{
-				name:          "IgnoreEmpty_WithEmptyArray",
+				name:          "IgnoreEmpty_WithEmptyArrayOnCollectionMethod",
+				method:        "eth_getBlockReceipts",
+				params:        `["0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorIgnore,
 				response:      `{"result":[]}`,
 				shouldCache:   false,
 			},
 			{
-				name:          "IgnoreEmpty_WithEmptyObject",
+				name:          "IgnoreEmpty_WithEmptyObjectOnPointObjectMethod",
+				method:        "eth_getBlockByNumber",
+				params:        `["0x5",false]`,
 				emptyBehavior: common.CacheEmptyBehaviorIgnore,
 				response:      `{"result":{}}`,
 				shouldCache:   false,
 			},
 			{
-				name:          "IgnoreEmpty_WithEmptyString",
+				name:          "IgnoreEmpty_WithEmptyStringOnPointObjectMethod",
+				method:        "eth_getBlockByNumber",
+				params:        `["0x5",false]`,
 				emptyBehavior: common.CacheEmptyBehaviorIgnore,
 				response:      `{"result":""}`,
 				shouldCache:   false,
 			},
 			{
 				name:          "AllowEmpty_WithSpecialValues",
+				method:        "eth_getBalance",
+				params:        `["0x123","0x5"]`,
 				emptyBehavior: common.CacheEmptyBehaviorAllow,
 				response:      `{"result":"0x0"}`,
 				shouldCache:   true,
@@ -1878,7 +1910,7 @@ func TestEvmJsonRpcCache_EmptyStates(t *testing.T) {
 				// Create policy with specific empty behavior
 				policy, err := data.NewCachePolicy(&common.CachePolicyConfig{
 					Network:  "evm:123",
-					Method:   "eth_getBalance",
+					Method:   tc.method,
 					Empty:    tc.emptyBehavior,
 					Finality: common.DataFinalityStateFinalized,
 				}, mockConnectors[0])
@@ -1886,12 +1918,12 @@ func TestEvmJsonRpcCache_EmptyStates(t *testing.T) {
 				cache.SetPolicies([]*data.CachePolicy{policy})
 
 				// Create request and response
-				req := common.NewNormalizedRequest([]byte(`{
+				req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{
 					"jsonrpc": "2.0",
-					"method": "eth_getBalance",
-					"params": ["0x123", "0x5"],
+					"method": "%s",
+					"params": %s,
 					"id": 1
-				}`))
+				}`, tc.method, tc.params)))
 				req.SetNetwork(mockNetwork)
 				req.SetCacheDal(cache)
 				resp := common.NewNormalizedResponse().

@@ -12,6 +12,13 @@ import (
 // check (roots, shapes, signatures all verify; they just belong to another
 // entity).
 
+// NullTxLookup is the null tx lookup's check id (chain tracker spec §6.4
+// null tx lookup): an eth_getTransactionReceipt or eth_getTransactionByHash
+// that every routed upstream answered null is answered null at once, and
+// after the first null the upstreams left are asked together. The network's
+// request path runs it, never the engine, so it registers no method.
+const NullTxLookup = "nullTxLookup"
+
 // requestedHash extracts the 32-byte hash a by-hash request asked for. Empty
 // when the params aren't a plausible 32-byte hex hash (never guess).
 func requestedHash(d *Decoded) string {
@@ -149,6 +156,8 @@ func init() {
 			return nil
 		},
 	})
+
+	register(&Check{ID: NullTxLookup, Family: FamilyStructural, Class: Deterministic})
 
 	// txPinConsistency — the block coordinates a mined transaction claims must
 	// agree with the block we committed to serving for that number (the

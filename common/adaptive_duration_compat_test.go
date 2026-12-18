@@ -1,6 +1,7 @@
 package common
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -27,17 +28,43 @@ func TestTimeoutPolicyConfig_LegacyYAML(t *testing.T) {
 			want: &TimeoutPolicyConfig{Duration: NewStaticDuration(5 * time.Second)},
 		},
 		{
-			name: "legacy flat with quantile + bounds",
+			name: "legacy flat with quantile + bounds drops scalar duration from additive base",
 			yaml: `duration: 5s
 quantile: 0.99
 minDuration: 200ms
 maxDuration: 10s`,
 			want: &TimeoutPolicyConfig{
 				Duration: &AdaptiveDuration{
-					Base:     Duration(5 * time.Second),
 					Quantile: 0.99,
 					Min:      Duration(200 * time.Millisecond),
 					Max:      Duration(10 * time.Second),
+				},
+			},
+		},
+		{
+			name: "legacy flat with duration == maxDuration is not pinned at max",
+			yaml: `duration: 30s
+quantile: 0.8
+minDuration: 3s
+maxDuration: 30s`,
+			want: &TimeoutPolicyConfig{
+				Duration: &AdaptiveDuration{
+					Quantile: 0.8,
+					Min:      Duration(3 * time.Second),
+					Max:      Duration(30 * time.Second),
+				},
+			},
+		},
+		{
+			name: "legacy flat without maxDuration preserves scalar duration as max",
+			yaml: `duration: 5s
+quantile: 0.99
+minDuration: 200ms`,
+			want: &TimeoutPolicyConfig{
+				Duration: &AdaptiveDuration{
+					Quantile: 0.99,
+					Min:      Duration(200 * time.Millisecond),
+					Max:      Duration(5 * time.Second),
 				},
 			},
 		},
@@ -97,6 +124,19 @@ minDuration: 1s`,
 			assert.Equal(t, tc.want, &got)
 		})
 	}
+
+	t.Run("legacy flat JSON drops scalar duration from additive base", func(t *testing.T) {
+		t.Parallel()
+		var got TimeoutPolicyConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"duration":"30s","quantile":0.8,"minDuration":"3s","maxDuration":"30s"}`), &got))
+		assert.Equal(t, &TimeoutPolicyConfig{
+			Duration: &AdaptiveDuration{
+				Quantile: 0.8,
+				Min:      Duration(3 * time.Second),
+				Max:      Duration(30 * time.Second),
+			},
+		}, &got)
+	})
 }
 
 // TestHedgePolicyConfig_LegacyYAML verifies the same backward-compat

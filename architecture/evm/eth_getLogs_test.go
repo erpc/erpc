@@ -351,6 +351,72 @@ func TestSplitEthGetLogsRequest(t *testing.T) {
 				{fromBlock: 1, toBlock: 1, address: "0x123", topics: []interface{}{[]interface{}{"0xdef", "0xghi"}}},
 			},
 		},
+		{
+			name: "split blockHash by addresses",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+				"address":   []interface{}{"0x123", "0x456"},
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111", address: []interface{}{"0x123"}, topics: []interface{}{"0xabc"}},
+				{blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111", address: []interface{}{"0x456"}, topics: []interface{}{"0xabc"}},
+			},
+		},
+		{
+			name: "split blockHash by topics0 OR list",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+				"address":   "0x123",
+				"topics":    []interface{}{[]interface{}{"0xabc", "0xdef"}},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x2222222222222222222222222222222222222222222222222222222222222222", address: "0x123", topics: []interface{}{[]interface{}{"0xabc"}}},
+				{blockHash: "0x2222222222222222222222222222222222222222222222222222222222222222", address: "0x123", topics: []interface{}{[]interface{}{"0xdef"}}},
+			},
+		},
+		{
+			name: "cannot split blockHash further",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+				"address":   "0x123",
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectError: true,
+		},
+		{
+			name: "split blockHash deduplicates repeated addresses across cases",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+				"address":   []interface{}{"0xAaA", "0xBbB", "0xaaa"},
+				"topics":    []interface{}{"0xabc"},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x4444444444444444444444444444444444444444444444444444444444444444", address: []interface{}{"0xaaa"}, topics: []interface{}{"0xabc"}},
+				{blockHash: "0x4444444444444444444444444444444444444444444444444444444444444444", address: []interface{}{"0xbbb"}, topics: []interface{}{"0xabc"}},
+			},
+		},
+		{
+			name: "split blockHash deduplicates repeated topics0 OR list",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+				"address":   "0x123",
+				"topics":    []interface{}{[]interface{}{"0xAbC", "0xDeF", "0xabc"}},
+			}),
+			expectedSplit: []ethGetLogsSubRequest{
+				{blockHash: "0x5555555555555555555555555555555555555555555555555555555555555555", address: "0x123", topics: []interface{}{[]interface{}{"0xabc"}}},
+				{blockHash: "0x5555555555555555555555555555555555555555555555555555555555555555", address: "0x123", topics: []interface{}{[]interface{}{"0xdef"}}},
+			},
+		},
+		{
+			name: "cannot split blockHash when duplicates collapse to single unique address",
+			request: createTestRequest(map[string]interface{}{
+				"blockHash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+				"address":   []interface{}{"0xAbC", "0xabc"},
+				"topics":    []interface{}{"0x111"},
+			}),
+			expectError: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1047,6 +1113,37 @@ func TestGetLogsMultiResponseWriter_SubResponseFreedDuringWrite_NoPanic(t *testi
 	<-done
 }
 
+// TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild verifies that
+// split eth_getLogs merging validates each child is a JSON array before
+// trimming outer brackets: malformed non-array scalars/objects (such as `"0x"`,
+// `123`, or `{}`) are skipped rather than spliced into invalid JSON, while
+// valid and whitespace-padded arrays merge cleanly.
+func TestGetLogsMultiResponseWriter_SkipsMalformedNonArrayChild(t *testing.T) {
+	valid1 := common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil)
+	malformedStr := common.MustNewJsonRpcResponseFromBytes([]byte(`2`), []byte(`"0x"`), nil)
+	malformedNum := common.MustNewJsonRpcResponseFromBytes([]byte(`3`), []byte(`123`), nil)
+	malformedObj := common.MustNewJsonRpcResponseFromBytes([]byte(`4`), []byte(`{"bad":true}`), nil)
+	paddedValid := common.MustNewJsonRpcResponseFromBytes([]byte(`5`), []byte("  [{\"address\":\"0x2\"}] \n"), nil)
+
+	writer := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{
+		valid1, malformedStr, malformedNum, malformedObj, paddedValid,
+	})
+	assert.False(t, writer.IsEmptyArray())
+
+	var buf bytes.Buffer
+	_, err := writer.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"address":"0x1"},{"address":"0x2"}]`, buf.String())
+
+	// All-malformed children must still produce a valid empty JSON array.
+	onlyBad := NewGetLogsMultiResponseWriter([]*common.JsonRpcResponse{malformedStr, malformedNum, malformedObj})
+	assert.True(t, onlyBad.IsEmptyArray())
+	buf.Reset()
+	_, err = onlyBad.WriteTo(&buf, false)
+	require.NoError(t, err)
+	assert.Equal(t, `[]`, buf.String())
+}
+
 func TestNetworkPostForward_NoSplitOnNonTooLargeError(t *testing.T) {
 	n := new(mockNetwork)
 	r := createTestRequest(map[string]interface{}{
@@ -1146,6 +1243,67 @@ func TestExecuteGetLogsSubRequests_DeterministicOrder(t *testing.T) {
 
 	mockNetwork.AssertExpectations(t)
 	mockUpstream.AssertExpectations(t)
+}
+
+// TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit verifies that
+// when one split child returns a malformed non-array or missing result (`"0x"`,
+// `{}`, `""`, or omitted bytes) next to a valid log array, executeGetLogsSubRequests
+// fails the split instead of dropping the child and returning a partial range,
+// while still preserving intentional JSON `null` compatibility.
+func TestExecuteGetLogsSubRequests_MalformedNonArrayChildFailsSplit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		childBody []byte
+		wantErr   bool
+	}{
+		{"ScalarHex", []byte(`"0x"`), true},
+		{"EmptyObject", []byte(`{}`), true},
+		{"EmptyString", []byte(`""`), true},
+		{"MissingResultBytes", nil, true},
+		{"IntentionalJsonNull", []byte(`null`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockNetwork := new(mockNetwork)
+			mockNetwork.On("Config").Return(&common.NetworkConfig{Evm: &common.EvmNetworkConfig{GetLogsSplitConcurrency: 2}}).Maybe()
+			mockNetwork.On("ProjectId").Return("test")
+			mockNetwork.On("Label").Return("evm:1").Maybe()
+			mockNetwork.On("Forward", mock.Anything, mock.Anything).Return(
+				func(ctx context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+					jreq, _ := r.JsonRpcRequest()
+					filter := jreq.Params[0].(map[string]interface{})
+					if filter["fromBlock"].(string) == "0x1" {
+						return common.NewNormalizedResponse().WithJsonRpcResponse(
+							common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`[{"address":"0x1"}]`), nil),
+						), nil
+					}
+					return common.NewNormalizedResponse().WithJsonRpcResponse(
+						common.MustNewJsonRpcResponseFromBytes([]byte(`1`), tc.childBody, nil),
+					), nil
+				},
+				nil,
+			).Times(2)
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2"}],"id":1}`))
+			subs := []ethGetLogsSubRequest{
+				{fromBlock: 0x1, toBlock: 0x1},
+				{fromBlock: 0x2, toBlock: 0x2},
+			}
+			res, _, err := executeGetLogsSubRequests(context.Background(), mockNetwork, req, subs, "", "")
+			if tc.wantErr {
+				require.Error(t, err, "%s child must fail the split rather than returning a partial range", tc.name)
+				assert.Nil(t, res)
+				assert.Contains(t, err.Error(), "non-array")
+			} else {
+				require.NoError(t, err, "intentional JSON null child must remain compatible")
+				require.NotNil(t, res)
+				var buf bytes.Buffer
+				_, werr := res.WriteResultTo(&buf, false)
+				require.NoError(t, werr)
+				assert.JSONEq(t, `[{"address":"0x1"}]`, buf.String())
+			}
+			mockNetwork.AssertExpectations(t)
+		})
+	}
 }
 
 func TestExecuteGetLogsSubRequests_WithNestedSplits(t *testing.T) {
@@ -1782,5 +1940,121 @@ func TestExecuteGetLogsSubRequests_MergedResponseSizeBudget(t *testing.T) {
 		size, err := result.Size(context.Background())
 		require.NoError(t, err)
 		assert.Greater(t, size, 200, "all four pieces should have been merged")
+	})
+}
+
+type mockBudgetNetwork struct {
+	mockNetwork
+	budgets map[string]*common.RateLimitBudgetConfig
+}
+
+func (m *mockBudgetNetwork) GetRateLimitBudgetConfig(budgetId string) *common.RateLimitBudgetConfig {
+	if m == nil || m.budgets == nil {
+		return nil
+	}
+	return m.budgets[budgetId]
+}
+
+func TestProjectAndNetworkPreForward_GetLogsMaxAllowedRangeByBudget(t *testing.T) {
+	ctx := context.Background()
+	budgets := map[string]*common.RateLimitBudgetConfig{
+		"public-tier": {
+			Id: "public-tier",
+			GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+				"evm:143": 2000,
+			},
+		},
+		"vip-tier": {
+			Id:                     "vip-tier",
+			GetLogsMaxAllowedRange: 50000,
+		},
+	}
+
+	makeNet := func(networkId string, defaultCap int64) *mockBudgetNetwork {
+		n := &mockBudgetNetwork{budgets: budgets}
+		n.On("Id").Return(networkId).Maybe()
+		n.On("Label").Return(networkId).Maybe()
+		n.On("ProjectId").Return("test_project").Maybe()
+		n.On("Config").Return(&common.NetworkConfig{
+			Architecture: common.ArchitectureEvm,
+			Evm: &common.EvmNetworkConfig{
+				GetLogsMaxAllowedRange: defaultCap,
+			},
+		}).Maybe()
+		return n
+	}
+
+	makeLogsReq := func(from, to int64, budget string) *common.NormalizedRequest {
+		fromHex, _ := common.NormalizeHex(from)
+		toHex, _ := common.NormalizeHex(to)
+		jrq := common.NewJsonRpcRequest("eth_getLogs", []interface{}{
+			map[string]interface{}{"fromBlock": fromHex, "toBlock": toHex},
+		})
+		nq := common.NewNormalizedRequestFromJsonRpcRequest(jrq)
+		if budget != "" {
+			nq.SetUser(&common.User{Id: "caller", RateLimitBudget: budget})
+		}
+		return nq
+	}
+
+	t.Run("budget per-network cap tighter than network default rejects at project and network pre-forward", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+
+		// 2001 blocks rejected for public-tier
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1000, 3000, "public-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+		assert.Contains(t, err.Error(), "2000")
+
+		// Backstop in networkPreForward enforces the same cap
+		handled, _, err = networkPreForward_eth_getLogs(ctx, n, nil, makeLogsReq(1000, 3000, "public-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+
+		// Exactly 2000 blocks allowed for public-tier
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1001, 3000, "public-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("other networks keep network default when budget only caps one chain", func(t *testing.T) {
+		n := makeNet("evm:1", 20000)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, "public-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("unknown budget or unauthenticated request falls back to network default", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+
+		// Paying customer with a budget not defined in eRPC gets network default (20k)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, "paid-tier-external"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		// Over network default still rejected
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 20001, "paid-tier-external"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
+
+		// No user gets network default
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 10000, ""))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+	})
+
+	t.Run("budget cap wider than network default allows larger range for vip budget", func(t *testing.T) {
+		n := makeNet("evm:143", 20000)
+		handled, _, err := projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 30000, "vip-tier"))
+		assert.False(t, handled)
+		assert.NoError(t, err)
+
+		handled, _, err = projectPreForward_eth_getLogs(ctx, n, makeLogsReq(1, 50001, "vip-tier"))
+		assert.True(t, handled)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedRange))
 	})
 }

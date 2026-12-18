@@ -3,8 +3,10 @@ package failsafe
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,10 +63,73 @@ func releaseHedgeTimer(t *time.Timer) {
 	hedgeTimerPool.Put(t)
 }
 
-// HedgeHooks lets the caller observe hedge events. OnFire fires when an
-// extra hedge attempt is spawned — useful for metric increments.
+type hedgeAttemptIndexKey struct{}
+type hedgeSuppressKey struct{}
+
+// SuppressFutureHedges prevents the enclosing RunHedged call from firing
+// additional speculative hedge legs (for example, once the primary leg enters a
+// self-hedging corroboration phase such as logsGate/logsProbe). Already-running
+// sibling legs are unaffected.
+func SuppressFutureHedges(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if flag, _ := ctx.Value(hedgeSuppressKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
+	}
+}
+
+// ClearHedgeScope resets any inherited hedge attempt index and suppression
+// handle on ctx so a nested execution scope (such as a child Network.Forward)
+// cannot observe or suppress an enclosing RunHedged call.
+func ClearHedgeScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if HedgeAttemptIndex(ctx) != 0 {
+		ctx = WithHedgeAttemptIndex(ctx, 0)
+	}
+	if flag, _ := ctx.Value(hedgeSuppressKey{}).(*atomic.Bool); flag != nil {
+		ctx = context.WithValue(ctx, hedgeSuppressKey{}, (*atomic.Bool)(nil))
+	}
+	return ctx
+}
+
+// WithHedgeAttemptIndex returns a copy of ctx carrying the given 0-based
+// hedge attempt index (0 for primary / non-hedged execution, 1..maxHedges for
+// speculative hedges). Callers entering a fresh execution scope (such as a
+// nested Network.Forward) should reset this to 0 so child requests do not
+// inherit an enclosing hedge leg's index.
+func WithHedgeAttemptIndex(ctx context.Context, idx int) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, hedgeAttemptIndexKey{}, idx)
+}
+
+// HedgeAttemptIndex reports the 0-based attempt index inside RunHedged's inner
+// callback: 0 for the primary attempt and 1..maxHedges for speculative hedges.
+// Assigned synchronously before spawning each goroutine so callers can reliably
+// distinguish primary from hedge attempts regardless of goroutine scheduling.
+func HedgeAttemptIndex(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(hedgeAttemptIndexKey{}).(int)
+	return v
+}
+
+// HedgeHooks lets the caller observe and guide hedge events. OnFire fires when
+// an extra hedge attempt is spawned — useful for metric increments. OnIdle
+// fires when every attempt returned without a winner and the next hedge waits
+// for its timer; next is when that hedge fires. StopWhenIdle, when set, is
+// consulted when a non-kept result drops pending to 0 while hedgeTimer is still
+// armed; returning true returns that result immediately instead of waiting for
+// the next hedge timer.
 type HedgeHooks struct {
-	OnFire func(fireIdx int, delay time.Duration)
+	OnFire       func(fireIdx int, delay time.Duration)
+	OnIdle       func(next time.Time)
+	StopWhenIdle func(r any, err error) bool
 }
 
 // hedgeResult is the value posted to the result channel by every
@@ -113,6 +178,23 @@ func RunHedged[R any](
 	siblingCtx, cancelAll := context.WithCancel(parentCtx)
 	defer cancelAll()
 
+	var suppressed *atomic.Bool
+	if maxHedges > 0 {
+		suppressed = &atomic.Bool{}
+		siblingCtx = context.WithValue(siblingCtx, hedgeSuppressKey{}, suppressed)
+	} else if prev, _ := siblingCtx.Value(hedgeSuppressKey{}).(*atomic.Bool); prev != nil {
+		siblingCtx = context.WithValue(siblingCtx, hedgeSuppressKey{}, (*atomic.Bool)(nil))
+	}
+
+	releaseIfNonZero := func(r R) {
+		if release == nil {
+			return
+		}
+		if !reflect.ValueOf(&r).Elem().IsZero() {
+			release(r)
+		}
+	}
+
 	resultCh := make(chan hedgeResult[R], maxHedges+1)
 	fired := 0
 
@@ -123,6 +205,10 @@ func RunHedged[R any](
 			// re-evaluate here. The hook just reports "hedge idx fired".
 			hooks.OnFire(idx, 0)
 		}
+		attemptCtx := siblingCtx
+		if idx > 0 || HedgeAttemptIndex(siblingCtx) != 0 {
+			attemptCtx = WithHedgeAttemptIndex(siblingCtx, idx)
+		}
 		go func() {
 			// A panic here would kill the process: no caller frame can recover a
 			// goroutine. Surface it as this attempt's error instead.
@@ -132,21 +218,24 @@ func RunHedged[R any](
 						err = fmt.Errorf("hedge attempt panic: %v\n%s", rec, debug.Stack())
 					}
 				}()
-				return inner(siblingCtx)
+				return inner(attemptCtx)
 			}()
 			select {
 			case resultCh <- hedgeResult[R]{r: r, err: err}:
 			default:
 				// Channel full (shouldn't happen given cap); release the result
 				// to avoid leaking.
-				if release != nil {
-					var zr R
-					if any(r) != any(zr) {
-						release(r)
-					}
-				}
+				releaseIfNonZero(r)
 			}
 		}()
+	}
+
+	var deferred []R
+	flushDeferred := func() {
+		for _, r := range deferred {
+			releaseIfNonZero(r)
+		}
+		deferred = deferred[:0]
 	}
 
 	// Primary attempt fires immediately.
@@ -162,6 +251,8 @@ func RunHedged[R any](
 	// from `hedgeTimerPool` — at high RPS this `time.NewTimer` was
 	// a per-request alloc visible in the heap profile.
 	var hedgeTimer *time.Timer
+	// hedgeAt is when hedgeTimer fires.
+	var hedgeAt time.Time
 	resetHedgeTimer := func() {
 		if hedgeTimer != nil {
 			releaseHedgeTimer(hedgeTimer)
@@ -178,6 +269,7 @@ func RunHedged[R any](
 		if d < 0 {
 			d = 0
 		}
+		hedgeAt = time.Now().Add(d)
 		hedgeTimer = borrowHedgeTimer(d)
 	}
 	resetHedgeTimer()
@@ -210,17 +302,21 @@ func RunHedged[R any](
 			for pending > 0 {
 				res := <-resultCh
 				pending--
-				if release != nil {
-					var zr R
-					if any(res.r) != any(zr) {
-						release(res.r)
-					}
-				}
+				releaseIfNonZero(res.r)
 			}
+			if lastResultSet {
+				releaseIfNonZero(lastResult.r)
+				lastResultSet = false
+			}
+			flushDeferred()
 			return zero, parentCtx.Err()
 
 		case <-getHedgeC():
+			releaseHedgeTimer(hedgeTimer)
 			hedgeTimer = nil
+			if suppressed != nil && suppressed.Load() {
+				continue
+			}
 			// Hedge fires per its scheduled delay regardless of whether
 			// a primary has already returned with an error. The race
 			// continues if no winner was kept — operators want
@@ -233,12 +329,7 @@ func RunHedged[R any](
 			pending--
 			if winnerSet {
 				// We already have a winner — this is a late arrival.
-				if release != nil {
-					var zr R
-					if any(res.r) != any(zr) {
-						release(res.r)
-					}
-				}
+				releaseIfNonZero(res.r)
 				continue
 			}
 			if keep == nil || keep(res.r, res.err) {
@@ -253,21 +344,48 @@ func RunHedged[R any](
 				continue
 			}
 			// Not a winner — remember it so we can return it later if
-			// every sibling also ends up not-kept. Don't release here;
-			// the receiver of the final return value owns release.
-			lastResult = res
-			lastResultSet = true
-			// If we have no more hedges to fire and no in-flight, return the
-			// last non-kept result with its error.
-			if pending == 0 && (hedgeTimer == nil) {
-				return res.r, res.err
+			// every sibling also ends up not-kept. Prefer preserving a prior
+			// non-kept response (err == nil) over a subsequent error (e.g. a
+			// tag-filtered hedge leg returning ErrNoUpstreamsLeftToSelect),
+			// and defer releasing superseded results until pending == 0 so
+			// concurrent sibling legs cannot observe a released response.
+			if lastResultSet {
+				if lastResult.err == nil && res.err != nil {
+					deferred = append(deferred, res.r)
+				} else {
+					deferred = append(deferred, lastResult.r)
+					lastResult = res
+				}
+			} else {
+				lastResult = res
+				lastResultSet = true
+			}
+			// If we have no more hedges to fire and no in-flight — or the caller
+			// signaled that idle waiting after a completed attempt should stop —
+			// return the best non-kept result immediately.
+			if pending == 0 {
+				flushDeferred()
+				if hedgeTimer == nil || (suppressed != nil && suppressed.Load()) {
+					return lastResult.r, lastResult.err
+				}
+				if hooks.StopWhenIdle != nil && hooks.StopWhenIdle(lastResult.r, lastResult.err) {
+					return lastResult.r, lastResult.err
+				}
+			}
+			if pending == 0 && hooks.OnIdle != nil {
+				hooks.OnIdle(hedgeAt)
 			}
 		}
 	}
 
 	if winnerSet {
+		if lastResultSet {
+			releaseIfNonZero(lastResult.r)
+		}
+		flushDeferred()
 		return winner.r, winner.err
 	}
+	flushDeferred()
 	if lastResultSet {
 		return lastResult.r, lastResult.err
 	}

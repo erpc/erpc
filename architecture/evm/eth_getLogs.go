@@ -98,6 +98,47 @@ func getLogsConcreteRangeSize(ctx context.Context, rpcReq *common.JsonRpcRequest
 	return 0, false
 }
 
+// GetLogsBlockHash returns the EIP-234 filter blockHash string carried by an
+// eth_getLogs request, or "" when the request is a numbered/tag range or not a
+// valid eth_getLogs filter object. Performs no network I/O and never mutates rq.
+func GetLogsBlockHash(ctx context.Context, rq *common.NormalizedRequest) string {
+	if rq == nil {
+		return ""
+	}
+	jrq, err := rq.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return ""
+	}
+	jrq.RLockWithTrace(ctx)
+	defer jrq.RUnlock()
+	if len(jrq.Params) < 1 {
+		return ""
+	}
+	filter, ok := jrq.Params[0].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	bh, _ := filter["blockHash"].(string)
+	return bh
+}
+
+func buildGetLogsByBlockHashRequest(blockHash string, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
+	filter := map[string]interface{}{
+		"blockHash": blockHash,
+	}
+	if address != nil {
+		filter["address"] = address
+	}
+	if topics != nil {
+		filter["topics"] = topics
+	}
+	jrq := common.NewJsonRpcRequest("eth_getLogs", []interface{}{filter})
+	if err := jrq.SetID(util.RandomID()); err != nil {
+		return nil, err
+	}
+	return jrq, nil
+}
+
 func BuildGetLogsRequest(fromBlock, toBlock int64, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
 	fb, err := common.NormalizeHex(fromBlock)
 	if err != nil {
@@ -215,16 +256,43 @@ func isHexDigits(s string) bool {
 	return true
 }
 
+// resolveGetLogsMaxAllowedRange returns the effective eth_getLogs block-range
+// limit for this request on network n. When the request carries a user with a
+// RateLimitBudget that configures getLogsMaxAllowedRange or a matching
+// getLogsMaxAllowedRangeByNetwork entry, that budget limit overrides the
+// network default; otherwise evm.getLogsMaxAllowedRange applies.
+func resolveGetLogsMaxAllowedRange(n common.Network, nq *common.NormalizedRequest) int64 {
+	if n == nil {
+		return 0
+	}
+	if nq != nil {
+		if user := nq.User(); user != nil && user.RateLimitBudget != "" {
+			if resolver, ok := n.(common.RateLimitBudgetResolver); ok {
+				if bcfg := resolver.GetRateLimitBudgetConfig(user.RateLimitBudget); bcfg != nil {
+					if maxRange := bcfg.ResolveGetLogsMaxAllowedRange(n.Id(), n.Label()); maxRange > 0 {
+						return maxRange
+					}
+				}
+			}
+		}
+	}
+	if ncfg := n.Config(); ncfg != nil && ncfg.Evm != nil {
+		return ncfg.Evm.GetLogsMaxAllowedRange
+	}
+	return 0
+}
+
 // checkGetLogsHardLimits resolves an eth_getLogs range and enforces the
-// network's hard limits (getLogsMaxAllowedRange/Addresses/Topics). They depend
-// only on network config, never on the selected upstreams, so the project hook
-// can enforce them before the cache read: a request the network will refuse
-// must not cost a cache connector (e.g. one wide Prism scan) first.
+// hard limits (getLogsMaxAllowedRange/Addresses/Topics, including any
+// per-budget range override). They depend only on network/budget config and
+// caller identity, never on the selected upstreams, so the project hook can
+// enforce them before the cache read: a request that will be refused must not
+// cost a cache connector first.
 //
 // resolved is false when either bound cannot be resolved to a block number
 // (unresolvable tag, no state yet); no limit is checked then and the request
 // passes through, as it always has.
-func checkGetLogsHardLimits(ctx context.Context, n common.Network, fbStr, tbStr string, addrCount, topicCount int64) (fromBlock, toBlock int64, resolved bool, err error) {
+func checkGetLogsHardLimits(ctx context.Context, n common.Network, nq *common.NormalizedRequest, fbStr, tbStr string, addrCount, topicCount int64) (fromBlock, toBlock int64, resolved bool, err error) {
 	fromHex, fromBlock := resolveBlockTagForGetLogs(ctx, n, fbStr)
 	toHex, toBlock := resolveBlockTagForGetLogs(ctx, n, tbStr)
 	// Block 0 is genesis: the resolver returns ("0x0", 0). An unresolved tag
@@ -238,13 +306,13 @@ func checkGetLogsHardLimits(ctx context.Context, n common.Network, fbStr, tbStr 
 			errors.New("fromBlock (" + strconv.FormatInt(fromBlock, 10) + ") must be less than or equal to toBlock (" + strconv.FormatInt(toBlock, 10) + ")"),
 		)
 	}
+	requestRange := toBlock - fromBlock + 1
+	if maxRange := resolveGetLogsMaxAllowedRange(n, nq); maxRange > 0 && requestRange > maxRange {
+		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedRange(requestRange, maxRange)
+	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil {
 		return fromBlock, toBlock, true, nil
-	}
-	requestRange := toBlock - fromBlock + 1
-	if maxRange := ncfg.Evm.GetLogsMaxAllowedRange; maxRange > 0 && requestRange > maxRange {
-		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedRange(requestRange, maxRange)
 	}
 	if maxAddrs := ncfg.Evm.GetLogsMaxAllowedAddresses; maxAddrs > 0 && addrCount > maxAddrs {
 		return fromBlock, toBlock, true, common.NewErrGetLogsExceededMaxAllowedAddresses(addrCount, maxAddrs)
@@ -304,7 +372,7 @@ func projectPreForward_eth_getLogs(ctx context.Context, n common.Network, nq *co
 	// selected upstream is rejected, and a range that exceeds it can still
 	// be served from cache.
 	limitCtx := context.WithValue(ctx, common.RequestContextKey, nq)
-	fromBlock, toBlock, resolved, limitErr := checkGetLogsHardLimits(limitCtx, n, fbStr, tbStr, addrCount, topicCount)
+	fromBlock, toBlock, resolved, limitErr := checkGetLogsHardLimits(limitCtx, n, nq, fbStr, tbStr, addrCount, topicCount)
 
 	if resolved && toBlock >= fromBlock {
 		rangeSize := float64(toBlock - fromBlock + 1)
@@ -391,7 +459,7 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 	// Resolve block tags (like "latest", "finalized") and enforce the hard limits.
 	// If either bound cannot be resolved (e.g., "safe", "pending", or no state
 	// available), pass through to upstream without validation.
-	fromBlock, toBlock, resolved, err := checkGetLogsHardLimits(ctx, n, fbStr, tbStr, addrCount, topicCount)
+	fromBlock, toBlock, resolved, err := checkGetLogsHardLimits(ctx, n, nrq, fbStr, tbStr, addrCount, topicCount)
 	if !resolved {
 		return false, nil, nil
 	}
@@ -404,11 +472,16 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 		return false, nil, nil
 	}
 	var subRequests []ethGetLogsSubRequest
+	useNetBulkhead := true
 	if head, ok := cacheLogsHead(ctx, nrq); ok && fromBlock <= head && head < toBlock {
 		subRequests = []ethGetLogsSubRequest{
 			{fromBlock: fromBlock, toBlock: head, address: address, topics: topics},
 			{fromBlock: head + 1, toBlock: toBlock, address: address, topics: topics},
 		}
+		// Piece 1 reads the cache and piece 2 may fan out inside
+		// upstreamPreForward_eth_getLogs; let the inner fan-out acquire the
+		// per-network split bulkhead instead of consuming or bypassing it here.
+		useNetBulkhead = false
 	} else if threshold := minGetLogsSplitThreshold(ups); threshold > 0 && toBlock-fromBlock+1 > threshold && common.RunsConsensus(n, ctx, nrq) {
 		subRequests = getLogsRangePieces(fromBlock, toBlock, threshold, address, topics)
 	} else {
@@ -418,11 +491,11 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 	if dirs := nrq.Directives(); dirs != nil {
 		skipCache = dirs.SkipCacheRead
 	}
-	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, "")
+	merged, fromCache, err := executeGetLogsSubRequestsWithBulkhead(ctx, n, nrq, subRequests, skipCache, "", useNetBulkhead)
 	if err != nil {
 		return true, nil, err
 	}
-	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetSource(common.SourceSplit), nil
 }
 
 // cacheLogsHead is the newest block the cache req reads holds for its
@@ -485,11 +558,11 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		ncfg.Evm.Integrity != nil &&
 		ncfg.Evm.Integrity.EnforceGetLogsBlockRange != nil &&
 		*ncfg.Evm.Integrity.EnforceGetLogsBlockRange
-	threshold := int64(0)
+	staticThreshold := int64(0)
 	if ucfg := u.Config(); ucfg != nil && ucfg.Evm != nil {
-		threshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
+		staticThreshold = ucfg.Evm.GetLogsAutoSplittingRangeThreshold
 	}
-	if !enforceRange && threshold <= 0 {
+	if !enforceRange && staticThreshold <= 0 {
 		return false, nil, nil
 	}
 	ctx, span := common.StartDetailSpan(ctx, "Upstream.PreForwardHook.eth_getLogs", trace.WithAttributes(
@@ -515,10 +588,18 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		return false, nil, nil
 	}
 
-	// EIP 234: a blockHash filter names one block: nothing to check or split.
+	// EIP 234: a blockHash filter names one block: never split, never rewrite
+	// blockHash, never mutate req.EvmBlockNumber, and never wait on
+	// EvmAwaitRangeHolder. Enforce configured block availability bounds when
+	// the block number is already known in memory (0 RPC calls).
 	blockHash, ok := filter["blockHash"].(string)
 	if ok && blockHash != "" {
 		jrq.RUnlock()
+		if enforceRange {
+			if err := checkBlockHashAvailability(ctx, n, nrq, up, blockHash); err != nil {
+				return true, nil, err
+			}
+		}
 		return false, nil, nil
 	}
 
@@ -551,15 +632,32 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 		}
 	}
 
+	// Keep learned caps strictly off networks that configure any eth_getLogs
+	// consensus policy: a learned split pins each child via UseUpstream, which
+	// can shift finality classification (especially when providers report
+	// different finalized heights) and push a child into or out of a quorum.
+	threshold := staticThreshold
+	if !common.RunsConsensus(n, ctx, nrq) && !networkHasGetLogsConsensusPolicy(n) {
+		threshold = effectiveGetLogsSplitThreshold(n, u)
+	}
+
 	// A range sent as a tag moves with the head: it goes whole.
 	if sentAsTag || threshold <= 0 || toBlock-fromBlock+1 <= threshold {
 		return false, nil, nil
 	}
 	subRequests := getLogsRangePieces(fromBlock, toBlock, threshold, address, topics)
 	span.SetAttributes(attribute.Int("split.pieces", len(subRequests)))
+	// The parent range already checked cache before upstream selection (and
+	// networkPreForward_eth_getLogs already served any prefix below the cache
+	// head). Skip redundant cache reads against read-only / head-reporting
+	// range-store connectors on upstream-pinned split pieces while keeping
+	// exact-key writable caches (memory/redis) eligible for cached sub-ranges.
 	skipCache := ""
 	if dirs := nrq.Directives(); dirs != nil {
 		skipCache = dirs.SkipCacheRead
+	}
+	if cache, ok := nrq.CacheDal().(*EvmJsonRpcCache); ok && cache != nil {
+		skipCache = cache.LogsSplitSkipCacheRead(ctx, nrq)
 	}
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, up.Id())
 	if err != nil {
@@ -568,25 +666,14 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetUpstream(up), nil
 }
 
-func upstreamPostForward_eth_getLogs(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
-	ctx, span := common.StartDetailSpan(ctx, "Upstream.PostForwardHook.eth_getLogs", trace.WithAttributes(
-		attribute.String("request.id", fmt.Sprintf("%v", rq.ID())),
-		attribute.String("network.id", n.Id()),
-		attribute.String("upstream.id", u.Id()),
-	))
-	defer span.End()
-
-	if re == nil && rs != nil && rs.IsResultEmptyish(ctx) {
-		return normalizeEmptyArrayResponse(ctx, u, rq, rs)
-	}
-
-	return rs, re
-}
-
-// networkPostForward_eth_getLogs performs network-level error-based splitting on 413-like errors
+// networkPostForward_eth_getLogs normalizes a final absent (`null`) result to
+// `[]` for client compatibility and performs reactive error-based splitting on
+// range-too-large errors. Normalization runs here (after failover and consensus)
+// rather than per-upstream so a lagging node's `null` stays ResultAbsent during
+// failover and never masquerades as a confirmed `[]` vote.
 func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
 	if re == nil {
-		return rs, nil
+		return NormalizeRangeAbsentResponse(ctx, rq, rs)
 	}
 	ncfg := n.Config()
 	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.GetLogsSplitOnError == nil || !*ncfg.Evm.GetLogsSplitOnError {
@@ -625,12 +712,25 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 	}
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, rq, subs, skipCacheRead, "")
 	if err != nil {
+		var respTooLarge *common.ErrEndpointResponseTooLarge
+		if errors.As(err, &respTooLarge) {
+			if rs != nil {
+				rs.Release()
+			}
+			return nil, respTooLarge
+		}
+		if common.HasErrorCode(err, common.ErrCodeGetLogsExceededMaxAllowedResponseSize) {
+			if rs != nil {
+				rs.Release()
+			}
+			return nil, err
+		}
 		return rs, re
 	}
 	if rs != nil {
-		rs.Release()
+		go rs.Release()
 	}
-	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetSource(common.SourceSplit), nil
 }
 
 type GetLogsMultiResponseWriter struct {
@@ -661,8 +761,8 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 
 	first := true
 	for _, response := range responses {
-		if response == nil || response.IsResultEmptyish() {
-			continue // Skip empty results
+		if response == nil || !response.HasNonEmptyArrayResult() {
+			continue // Skip empty or malformed non-array results before trimming brackets
 		}
 
 		if !first {
@@ -695,7 +795,7 @@ func (g *GetLogsMultiResponseWriter) WriteTo(w io.Writer, trimSides bool) (n int
 	return n, nil
 }
 
-func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
+func (g *GetLogsMultiResponseWriter) IsEmptyArray() bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -707,7 +807,7 @@ func (g *GetLogsMultiResponseWriter) IsResultEmptyish() bool {
 		if response == nil {
 			continue
 		}
-		if !response.IsResultEmptyish() {
+		if response.HasNonEmptyArrayResult() {
 			return false
 		}
 	}
@@ -752,6 +852,7 @@ func (g *GetLogsMultiResponseWriter) Release() {
 type ethGetLogsSubRequest struct {
 	fromBlock int64
 	toBlock   int64
+	blockHash string
 	address   interface{}
 	topics    interface{}
 }
@@ -773,78 +874,115 @@ func splitEthGetLogsRequest(r *common.NormalizedRequest) ([]ethGetLogsSubRequest
 		return nil, fmt.Errorf("invalid filter format")
 	}
 
-	fb, tb, err := extractBlockRange(filter)
-	if err != nil {
-		return nil, err
+	var (
+		fb, tb    int64
+		blockHash string
+	)
+	if bh, ok := filter["blockHash"].(string); ok && bh != "" {
+		blockHash = bh
+	} else {
+		fb, tb, err = extractBlockRange(filter)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	n := r.Network()
 
-	// First try splitting by block range
-	blockRange := tb - fb + 1
-	if blockRange > 1 {
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"block_range",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
-		}
-		mid := fb + (blockRange / 2)
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
-			{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
-		}, nil
-	}
-
-	// If single block, try splitting by address
-	addresses, ok := filter["address"].([]interface{})
-	if ok && len(addresses) > 1 {
-		mid := len(addresses) / 2
-		if n != nil {
-			telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
-				n.ProjectId(),
-				n.Label(),
-				"addresses",
-				r.UserId(),
-				r.AgentName(),
-			).Inc()
-		}
-		return []ethGetLogsSubRequest{
-			{fromBlock: fb, toBlock: tb, address: addresses[:mid], topics: filter["topics"]},
-			{fromBlock: fb, toBlock: tb, address: addresses[mid:], topics: filter["topics"]},
-		}, nil
-	}
-
-	// If single address or no address, try splitting only topics[0] when it is an OR list
-	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
-		if t0arr, ok := topics[0].([]interface{}); ok && len(t0arr) > 1 {
-			mid := len(t0arr) / 2
+	// First try splitting by block range (only applicable to numbered ranges).
+	if blockHash == "" {
+		blockRange := tb - fb + 1
+		if blockRange > 1 {
 			if n != nil {
 				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
 					n.ProjectId(),
 					n.Label(),
-					"topics0",
+					"block_range",
 					r.UserId(),
 					r.AgentName(),
 				).Inc()
 			}
-			leftTopics := make([]interface{}, len(topics))
-			copy(leftTopics, topics)
-			rightTopics := make([]interface{}, len(topics))
-			copy(rightTopics, topics)
-			leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
-			rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
+			mid := fb + (blockRange / 2)
 			return []ethGetLogsSubRequest{
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: leftTopics},
-				{fromBlock: fb, toBlock: tb, address: filter["address"], topics: rightTopics},
+				{fromBlock: fb, toBlock: mid - 1, address: filter["address"], topics: filter["topics"]},
+				{fromBlock: mid, toBlock: tb, address: filter["address"], topics: filter["topics"]},
 			}, nil
 		}
 	}
 
+	// If single block (numbered or EIP-234 blockHash), try splitting by unique normalized addresses
+	if rawAddresses, ok := filter["address"].([]interface{}); ok && len(rawAddresses) > 1 {
+		addresses := uniqueNormalizedHexValues(rawAddresses)
+		if len(addresses) > 1 {
+			mid := len(addresses) / 2
+			if n != nil {
+				telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+					n.ProjectId(),
+					n.Label(),
+					"addresses",
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+			}
+			return []ethGetLogsSubRequest{
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[:mid], topics: filter["topics"]},
+				{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: addresses[mid:], topics: filter["topics"]},
+			}, nil
+		}
+	}
+
+	// If single address or no address, try splitting only topics[0] when it is an OR list of unique normalized values
+	if topics, ok := filter["topics"].([]interface{}); ok && len(topics) > 0 {
+		if rawT0, ok := topics[0].([]interface{}); ok && len(rawT0) > 1 {
+			t0arr := uniqueNormalizedHexValues(rawT0)
+			if len(t0arr) > 1 {
+				mid := len(t0arr) / 2
+				if n != nil {
+					telemetry.MetricNetworkEvmGetLogsForcedSplits.WithLabelValues(
+						n.ProjectId(),
+						n.Label(),
+						"topics0",
+						r.UserId(),
+						r.AgentName(),
+					).Inc()
+				}
+				leftTopics := make([]interface{}, len(topics))
+				copy(leftTopics, topics)
+				rightTopics := make([]interface{}, len(topics))
+				copy(rightTopics, topics)
+				leftTopics[0] = append([]interface{}(nil), t0arr[:mid]...)
+				rightTopics[0] = append([]interface{}(nil), t0arr[mid:]...)
+				return []ethGetLogsSubRequest{
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: leftTopics},
+					{fromBlock: fb, toBlock: tb, blockHash: blockHash, address: filter["address"], topics: rightTopics},
+				}, nil
+			}
+		}
+	}
+
 	return nil, fmt.Errorf("request cannot be split further")
+}
+
+// uniqueNormalizedHexValues returns the case-insensitive unique string elements
+// of raw in first-seen order (normalized to lowercase) so address and topic0
+// split children form disjoint partitions without emitting duplicate logs.
+func uniqueNormalizedHexValues(raw []interface{}) []interface{} {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]interface{}, 0, len(raw))
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 func extractBlockRange(filter map[string]interface{}) (fromBlock, toBlock int64, err error) {
@@ -873,6 +1011,10 @@ func extractBlockRange(filter map[string]interface{}) (fromBlock, toBlock int64,
 // them in order. A non-empty pin is the id of the one upstream every piece
 // goes to.
 func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.NormalizedRequest, subRequests []ethGetLogsSubRequest, skipCacheRead string, pin string) (*common.JsonRpcResponse, bool, error) {
+	return executeGetLogsSubRequestsWithBulkhead(ctx, n, r, subRequests, skipCacheRead, pin, true)
+}
+
+func executeGetLogsSubRequestsWithBulkhead(ctx context.Context, n common.Network, r *common.NormalizedRequest, subRequests []ethGetLogsSubRequest, skipCacheRead string, pin string, useNetBulkhead bool) (*common.JsonRpcResponse, bool, error) {
 	logger := n.Logger().With().Str("method", "eth_getLogs").Interface("id", r.ID()).Logger()
 
 	wg := sync.WaitGroup{}
@@ -888,6 +1030,10 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 		concurrency = cfg.Evm.GetLogsSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
+	var netSem chan struct{}
+	if useNetBulkhead {
+		netSem = getNetworkSplitSemaphore(n, "eth_getLogs", concurrency)
+	}
 
 	// Bound the MERGED response, not the pieces. Splitting exists to get past an
 	// upstream's per-request limits, so past this point nothing else bounds what one
@@ -906,17 +1052,25 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 	defer cancelSubRequests()
 
 	for idx, sr := range subRequests {
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(subCtx, semaphore, netSem)
+		if slotErr != nil {
+			mu.Lock()
+			errs = append(errs, slotErr)
+			mu.Unlock()
+			break
+		}
 		wg.Add(1)
-		// Acquire semaphore token (blocks if at capacity)
-		semaphore <- struct{}{}
-		go func(req ethGetLogsSubRequest, i int) {
+		go func(req ethGetLogsSubRequest, i int, runCtx context.Context, release func()) {
 			defer wg.Done()
-			defer func() {
-				// Release semaphore token when done
-				<-semaphore
-			}()
+			defer release()
 
-			srq, err := BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			var srq *common.JsonRpcRequest
+			var err error
+			if req.blockHash != "" {
+				srq, err = buildGetLogsByBlockHashRequest(req.blockHash, req.address, req.topics)
+			} else {
+				srq, err = BuildGetLogsRequest(req.fromBlock, req.toBlock, req.address, req.topics)
+			}
 			logger.Debug().
 				Object("request", srq).
 				Msg("executing eth_getLogs sub-request")
@@ -946,8 +1100,12 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 
 			// Copy HTTP context (headers, query parameters, user) for proper metrics tracking
 			sbnrq.CopyHttpContextFrom(r)
+			// Roll every split child's upstream attempts (and any recursive
+			// splits) into the parent request's ExecState without changing
+			// X-ERPC-Billable so cost headers/frames attribute split credits.
+			defer r.ExecState().RecordSubrequest("eth_getLogs", false, sbnrq.ExecState())
 
-			rs, re := n.Forward(subCtx, sbnrq)
+			rs, re := n.Forward(runCtx, sbnrq)
 			if re != nil {
 				mu.Lock()
 				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
@@ -1004,6 +1162,24 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 				return
 			}
 
+			// Validate array shape before counting this split child as successful:
+			// preserve intentional JSON null compatibility, while rejecting any
+			// malformed non-array or missing result (e.g. `"0x"`, `{}`, `""`,
+			// `123`, or omitted result) instead of serving a partial range.
+			if !jrr.IsArrayResult() && !jrr.IsNullResult() {
+				mu.Lock()
+				telemetry.CounterHandle(telemetry.MetricNetworkEvmGetLogsSplitFailure,
+					n.ProjectId(),
+					n.Label(),
+					r.UserId(),
+					r.AgentName(),
+				).Inc()
+				errs = append(errs, fmt.Errorf("unexpected non-array eth_getLogs split result: %s", jrr.GetResultString()))
+				mu.Unlock()
+				rs.Release()
+				return
+			}
+
 			// Check the budget BEFORE Clone(): the clone is a second copy of the
 			// same bytes, so a piece that already blows the budget must not be
 			// duplicated on its way to being discarded.
@@ -1036,7 +1212,7 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			fromCacheSr[i] = rs.FromCache()
 			mu.Unlock()
 			rs.Release()
-		}(sr, idx)
+		}(sr, idx, slotCtx, releaseSlot)
 	}
 	wg.Wait()
 

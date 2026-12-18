@@ -3,6 +3,7 @@ package erpc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,9 +17,12 @@ import (
 	"time"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
+	archevm "github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/test/chainsim"
+	"github.com/erpc/erpc/upstream"
+	"github.com/erpc/erpc/util"
 	gethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
@@ -38,12 +42,15 @@ import (
 // logRanges records every range asked.
 type cacheHeadBds struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chain     *chainsim.Chain
-	numbers   bool
-	mu        sync.Mutex
-	head      uint64
-	age       time.Duration
-	logRanges [][2]uint64
+	chain            *chainsim.Chain
+	logsChain        *chainsim.Chain // optional divergent chain for GetLogs (simulates lagging BDS replica)
+	numbers          bool
+	mu               sync.Mutex
+	head             uint64
+	age              time.Duration
+	logRanges        [][2]uint64
+	missBlockHashes  map[string]bool
+	missBlockNumbers map[uint64]bool
 }
 
 // startCacheHeadBds serves a cacheHeadBds of chain until the test ends.
@@ -83,7 +90,10 @@ func (s *cacheHeadBds) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNu
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, tag)
 		}
-		if !s.numbers || n > head {
+		s.mu.Lock()
+		missNum := s.missBlockNumbers[n]
+		s.mu.Unlock()
+		if !s.numbers || n > head || missNum {
 			return nil, status.Error(codes.NotFound, "block not ingested")
 		}
 		num = n
@@ -98,8 +108,56 @@ func (s *cacheHeadBds) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNu
 	return &evm.GetBlockResponse{Block: h}, nil
 }
 
-// GetLogs answers an address filter from the chain's canonical logs.
+// GetLogs answers an address filter from the chain's canonical logs, supporting
+// both numbered block ranges and EIP-234 blockHash queries (returning OutOfRange
+// when a requested blockHash is unknown or above the simulated BDS head).
 func (s *cacheHeadBds) GetLogs(_ context.Context, req *evm.GetLogsRequest) (*evm.GetLogsResponse, error) {
+	lc := s.chain
+	if s.logsChain != nil {
+		lc = s.logsChain
+	}
+	if bh := req.GetBlockHash(); len(bh) > 0 {
+		bhHex := "0x" + strings.ToLower(hex.EncodeToString(bh))
+		s.mu.Lock()
+		head := s.head
+		missHash := s.missBlockHashes[bhHex]
+		s.mu.Unlock()
+		if missHash {
+			return nil, status.Errorf(codes.OutOfRange, "blockHash %s forced cache miss", bhHex)
+		}
+		var target *chainsim.Block
+		for n := head; n > 0; n-- {
+			b := lc.CanonAt(n)
+			if b == nil {
+				break
+			}
+			if bytes.Equal(b.Hash.Bytes(), bh) {
+				target = b
+				break
+			}
+		}
+		if target == nil {
+			return nil, status.Errorf(codes.OutOfRange, "blockHash %x not available up to chain tip (%d)", bh, head)
+		}
+		s.mu.Lock()
+		s.logRanges = append(s.logRanges, [2]uint64{target.Number, target.Number})
+		s.mu.Unlock()
+		resp := &evm.GetLogsResponse{}
+		for _, l := range target.Logs() {
+			if len(req.GetAddresses()) > 0 && !slices.ContainsFunc(req.GetAddresses(), func(a []byte) bool { return bytes.Equal(a, l.Address.Bytes()) }) {
+				continue
+			}
+			topics := make([][]byte, len(l.Topics))
+			for i, t := range l.Topics {
+				topics[i] = t.Bytes()
+			}
+			resp.Logs = append(resp.Logs, &evm.Log{
+				Address: l.Address.Bytes(), Topics: topics, BlockNumber: l.BlockNumber, BlockHash: l.BlockHash.Bytes(),
+				TransactionHash: l.TxHash.Bytes(), TransactionIndex: uint32(l.TxIndex), LogIndex: uint32(l.LogIndex),
+			})
+		}
+		return resp, nil
+	}
 	from, to := req.GetFromBlock(), req.GetToBlock()
 	s.mu.Lock()
 	head := s.head
@@ -110,7 +168,7 @@ func (s *cacheHeadBds) GetLogs(_ context.Context, req *evm.GetLogsRequest) (*evm
 	}
 	resp := &evm.GetLogsResponse{}
 	for n := from; n <= to; n++ {
-		for _, l := range s.chain.CanonAt(n).Logs() {
+		for _, l := range lc.CanonAt(n).Logs() {
 			if !slices.ContainsFunc(req.GetAddresses(), func(a []byte) bool { return bytes.Equal(a, l.Address.Bytes()) }) {
 				continue
 			}
@@ -438,6 +496,82 @@ func TestNetworkCacheHead_OffServesTheView(t *testing.T) {
 	assert.Equal(t, n.chain.CanonAt(tip).Hash.Hex(), hash)
 }
 
+// A held read's answer measures every upstream it tried, a voter or not
+// (spec §6.4 held): an upstream the block clock never fetched goes at once
+// on a held read's first attempt, as one with no bound, and its answer is
+// its first hold bound. Dropped, such an upstream went first on every
+// block's held read and missed each time. One whose answers only lacked
+// the block goes after the likely holders: a miss gives no held wait, and
+// read as no bound it went first again on every block.
+func TestNetwork_AwaitHolder_MeasuresEveryUpstreamTried(t *testing.T) {
+	n := newCacheHeadNode(t, fmt.Sprintf("bds-measure-%d", time.Now().UnixNano()), 3*time.Second, false)
+	tip := n.chain.Tip().Number
+	const id = "rpc-nonvoter"
+	_, status := n.nw.chainTracker.HoldAt(id, tip, false)
+	require.Equal(t, archevm.HoldUnknown, status, "no bound yet")
+
+	// It lacked tip at its first answer, held it at its second.
+	sent := time.Now()
+	n.nw.chainTracker.ObserveHold(id, tip, sent.Add(-100*time.Millisecond), false)
+	n.nw.chainTracker.ObserveHold(id, tip, sent, true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		at, status := n.nw.chainTracker.HoldAt(id, tip, false)
+		return status == archevm.HoldKnown && at.Equal(sent)
+	}, 5*time.Second, 20*time.Millisecond, "its held answer is its held wait: tip's next held read orders it by that bound")
+
+	// http-low, 5 blocks behind, only missed tip; the voters hold it.
+	reg := n.nw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), n.nw.networkId)
+	require.Len(t, reg, 2)
+	low := lowUpstream{Upstream: reg[0], id: "http-low", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(low.Id(), tip, time.Now(), false)
+	n.nw.chainTracker.MarkRead()
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, tip)))
+	require.Eventually(t, func() bool {
+		got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, reg[0], reg[1]}, int64(tip), false)
+		return got[len(got)-1].Id() == low.Id()
+	}, 5*time.Second, 20*time.Millisecond, "an upstream that only missed goes after the voters that hold tip")
+
+	// Alone, it goes at once, as with no bound: a wait of a block time
+	// would date its next held bound a block late.
+	start := time.Now()
+	n.nw.awaitHolder(context.Background(), req, []common.Upstream{low}, int64(tip), false)
+	assert.Less(t, time.Since(start), 200*time.Millisecond, "only an upstream that lacked: no wait")
+
+	// It goes after a holder whose held wait passes the first attempt's
+	// wait too: http-slow, as far behind, held tip 5 s after its sight.
+	slow := lowUpstream{Upstream: reg[1], id: "http-slow", head: int64(tip) - 5}
+	n.nw.chainTracker.ObserveHold(slow.Id(), tip, time.Now().Add(5*time.Second), true)
+	n.nw.chainTracker.MarkRead()
+	require.Eventually(t, func() bool {
+		_, status := n.nw.chainTracker.HoldAt(slow.Id(), tip, false)
+		return status == archevm.HoldKnown
+	}, 5*time.Second, 20*time.Millisecond, "http-slow's held wait is published")
+	got := n.nw.awaitHolder(context.Background(), req, []common.Upstream{low, slow}, int64(tip), false)
+	assert.Equal(t, slow.Id(), got[0].Id(), "the holder first, though its held wait is past a block time")
+}
+
+// lowUpstream is an upstream under another id whose polled head stands at
+// head.
+type lowUpstream struct {
+	*upstream.Upstream
+	id   string
+	head int64
+}
+
+func (u lowUpstream) Id() string { return u.id }
+
+func (u lowUpstream) EvmStatePoller() common.EvmStatePoller {
+	return lowPoller{EvmStatePoller: u.Upstream.EvmStatePoller(), head: u.head}
+}
+
+type lowPoller struct {
+	common.EvmStatePoller
+	head int64
+}
+
+func (p lowPoller) LatestBlock() int64 { return p.head }
+
 // A log search that runs past the cache's newest block misses the cache
 // whole: Prism refuses it. The cache then serves every block up to its head
 // in one read, and only the blocks above it go to the vendors, though they
@@ -516,4 +650,52 @@ func TestNetwork_AwaitHolder_NoHolderCanCome(t *testing.T) {
 	got := n.nw.awaitHolder(context.Background(), req, ups, tip, true)
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "no holder can come, so the read does not wait")
 	assert.ElementsMatch(t, ups, got)
+}
+
+// A held read waiting for a holder wakes when a forked vote returns to the
+// pins: u1, the only upstream at the block, may hold it again, and the read
+// goes to it at once, not at the next head pass (spec §6.4 held, §6.1
+// reached N).
+func TestNetwork_AwaitHolder_WakesWhenAVoteReturnsToThePins(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// No head pass on a timer: only a wake ends the wait before its bound.
+	nw, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "u1", chainID: 123, latestBlock: 1001},
+		{id: "u2", chainID: 123, latestBlock: 1000},
+	}, nil, time.Hour, nil)
+	require.Equal(t, int64(1001), ups[0].EvmStatePoller().LatestBlock())
+	routed := []common.Upstream{ups[0], ups[1]}
+	// Each held 1000 3 s after its first sight: by their bounds neither
+	// holds 1001 before then.
+	tr := nw.laneTracker("")
+	for _, u := range ups {
+		tr.ObserveHold(u.Id(), 1000, time.Now().Add(3*time.Second), true)
+	}
+	tr.Sync(ctx)
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x3e9",false]}`))
+	nw.EvmVotesForked(map[string]int64{"u1": 1000})
+	t.Cleanup(func() { nw.EvmVotesForked(nil) })
+
+	done := make(chan []common.Upstream, 1)
+	go func() { done <- nw.awaitHolder(ctx, req, routed, 1001, true) }()
+	select {
+	case <-done:
+		t.Fatal("no upstream may hold 1001 while u1 is forked below it: the read waits")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	unforked := time.Now()
+	nw.EvmVotesForked(nil)
+	select {
+	case got := <-done:
+		assert.Less(t, time.Since(unforked), 100*time.Millisecond, "the wait ends when u1's vote returns to the pins")
+		assert.Equal(t, "u1", got[0].Id(), "u1 holds 1001, so it goes first")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait never ended")
+	}
 }

@@ -139,6 +139,7 @@ skipped.
 
 | `shadow.sampleRate` | `*float64` | `nil` → `1.0` (always fire) | Fraction of eligible shadow requests to execute. `0.5` fires 50% at random. Check is `rand.Float64() >= sampleRate` — setting `0.0` suppresses all traffic; setting `nil` or `1.0` fires every request. Source: <SourceLink file="common/config.go" lines="984" />, <SourceLink file="erpc/shadow.go" lines="65-75" /> |
 | `shadow.ignoreFields` | `map[string][]string` | `nil` (no fields ignored) | Keys are JSON-RPC method names; values are JSON field names to mask before hash comparison. Both the primary and shadow response are hashed with the same mask. Prevents false mismatches for fields that legitimately differ (e.g., clock-skewed `timestamp`). Source: <SourceLink file="common/config.go" lines="985" />, <SourceLink file="erpc/shadow.go" lines="167-191" /> |
+| `shadow.txBroadcasts` | `bool` | `false` (broadcasts never mirrored) | When `true`, this shadow is also sent each transaction broadcast (`eth_sendRawTransaction`, Solana `sendTransaction` / `sendRawTransaction`) only when the primary returns a successful result (no primary error and no JSON-RPC error) and the shadow matches any `UseUpstream` selector on the request; its answer never reaches the client. Use it for a send-only destination whose acceptance proves nothing, such as a block builder that acknowledges transactions it can never include: as a normal upstream it would answer first and hide every real rejection. Pair it with `allowMethods: [eth_sendRawTransaction]`, `ignoreMethods: ["*"]` and `evm.skipStatePoller: true`. Other writes (`eth_sendTransaction`, filter creation, Solana `requestAirdrop`) are never mirrored. Source: <SourceLink file="erpc/shadow.go" lines="25-67" /> |
 
 ### Worked examples
 
@@ -165,12 +166,12 @@ a flood of spurious error-total increments:
           exactBlock: 18820001
     failsafe:
       - timeout:
-          duration: 5s
           # adaptive timeout: p95 of node's own latency distribution, clamped
           # to [2s, 5s] so slow nodes don't hold the shadow goroutine open forever
-          quantile: 0.95
-          minDuration: 2s
-          maxDuration: 5s
+          duration:
+            quantile: 0.95
+            min: 2s
+            max: 5s
     shadow:
       enabled: true
       # nil sampleRate = always fire; start here and tune down if shadow load is high`}
@@ -189,11 +190,8 @@ a flood of spurious error-total increments:
   },
   failsafe: [{
     timeout: {
-      duration: "5s",
       // adaptive timeout: p95 clamped to [2s, 5s]
-      quantile: 0.95,
-      minDuration: "2s",
-      maxDuration: "5s",
+      duration: { quantile: 0.95, min: "2s", max: "5s" },
     },
   }],
   shadow: {

@@ -47,6 +47,25 @@ func TestExtract_TransactionSimFailed_IsNotRetryableAcrossUpstreams(t *testing.T
 	if common.IsRetryableTowardNetwork(err) {
 		t.Fatal("Transaction simulation failure must be non-retryable to guard against double-spend")
 	}
+	if common.IsRetryableTowardsUpstream(err) {
+		t.Fatal("Transaction simulation failure must also be non-retryable on the same upstream")
+	}
+}
+
+func TestExtract_InvalidParamsRead_IsNotRetryableAtNetworkOrUpstream(t *testing.T) {
+	t.Parallel()
+	// Verify a real SVM-normalized read error (-32602 InvalidParams) stops both
+	// network failover and same-upstream retries.
+	err := extract(t, -32602, "Invalid param: WrongSize", 200)
+	if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+		t.Fatalf("expected ErrEndpointClientSideException, got %T: %v", err, err)
+	}
+	if common.IsRetryableTowardNetwork(err) {
+		t.Fatal("SVM -32602 invalid params must be non-retryable toward network")
+	}
+	if common.IsRetryableTowardsUpstream(err) {
+		t.Fatal("SVM -32602 invalid params must also be non-retryable toward the same upstream")
+	}
 }
 
 func TestExtract_RateLimitInMessage_BecomesCapacityExceeded(t *testing.T) {
@@ -503,6 +522,62 @@ func TestExtract_CapacityExceeded_NeverEmitsSolanaNodeUnhealthyCode(t *testing.T
 	}
 	if got := wireCodeOf(t, unhealthy); got != common.JsonRpcErrorNumber(-32005) {
 		t.Fatalf("upstream -32005 must survive to the client, got %v", got)
+	}
+}
+
+func TestExtract_32003_MethodAwareClassification(t *testing.T) {
+	t.Parallel()
+	e := NewJsonRpcErrorExtractor()
+	r := &http.Response{StatusCode: 200, Header: http.Header{}}
+
+	extractForMethod := func(method, msg string) error {
+		var nr *common.NormalizedResponse
+		if method != "" {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[]}`))
+			nr = common.NewNormalizedResponse().WithRequest(req)
+		}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32003, msg, ""))
+		return e.Extract(r, nr, jr, newSvmStub())
+	}
+
+	// Read method receiving -32003 (e.g. proxy cache unavailable) must fail over.
+	for _, tc := range []struct {
+		name   string
+		method string
+		msg    string
+	}{
+		{"getProgramAccounts cache unavailable", "getProgramAccounts", "Cache not available for: getProgramAccounts"},
+		{"getAccountInfo arbitrary -32003", "getAccountInfo", "upstream proxy error"},
+		{"nil request with cache unavailable message", "", "Cache not available for: getProgramAccounts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := extractForMethod(tc.method, tc.msg)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointServerSideException) {
+				t.Fatalf("expected ErrEndpointServerSideException, got %T: %v", err, err)
+			}
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("expected -32003 on %q to stay retryable across upstreams", tc.method)
+			}
+			if got := wireCodeOf(t, err); got != common.JsonRpcErrorNumber(-32003) {
+				t.Fatalf("expected wire code -32003 preserved, got %v", got)
+			}
+		})
+	}
+
+	// Transaction submission/simulation receiving -32003 must remain non-retryable.
+	for _, method := range []string{"sendTransaction", "sendRawTransaction", "simulateTransaction", ""} {
+		t.Run("tx-"+method, func(t *testing.T) {
+			err := extractForMethod(method, "Transaction signature verification failure")
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("expected ErrEndpointClientSideException for %q, got %T: %v", method, err, err)
+			}
+			if common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("expected -32003 on %q to remain non-retryable", method)
+			}
+			if got := wireCodeOf(t, err); got != common.JsonRpcErrorNumber(-32003) {
+				t.Fatalf("expected wire code -32003 preserved, got %v", got)
+			}
+		})
 	}
 }
 

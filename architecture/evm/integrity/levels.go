@@ -34,7 +34,8 @@ func (l Level) rank() int {
 //   - corroborated  — compare against ground truth the caller/feeder already
 //     supplied; no force-fetch, except the logs gate's (GetLogsEmptyGate),
 //     which asks one other holder of a block before it serves an empty
-//     eth_getLogs answer for it.
+//     eth_getLogs answer for it. The null tx lookup (NullTxLookup) takes a
+//     null from every routed upstream as the answer.
 //   - authoritative — force-fetch the canonical block to corroborate against.
 //
 // Every registered check id must appear in exactly one row, and no row may name
@@ -57,7 +58,7 @@ var levelMembership = map[Level][]string{
 		"baseFeeDerivation", "timestampMonotonicity",
 		// Judged against the follower's header for the traced height.
 		"traceBlockGasReconciliation",
-		GetLogsEmptyGate,
+		GetLogsEmptyGate, NullTxLookup,
 	},
 	LevelAuthoritative: {
 		"receiptVsBlock", "receiptsRootRecompute",

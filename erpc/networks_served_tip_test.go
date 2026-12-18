@@ -51,6 +51,8 @@ type servedTipFixture struct {
 	tags             []string
 	// debounce, when set, is the upstream's statePollerDebounce.
 	debounce time.Duration
+	// finalizedDebounce, when set, is the upstream's finalizedPollerDebounce.
+	finalizedDebounce time.Duration
 	// statePollerInterval sets evm.statePollerInterval; the tracker credits a
 	// head for one poll period after each report.
 	statePollerInterval time.Duration
@@ -73,12 +75,13 @@ func setupServedTipNetwork(t testing.TB, ctx context.Context, fixtures []servedT
 
 func setupServedTipNetworkWith(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig) (*Network, []*upstream.Upstream) {
 	t.Helper()
-	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval)
+	return setupServedTipNetworkEvery(t, ctx, fixtures, stCfg, headRefreshInterval, nil)
 }
 
 // setupServedTipNetworkEvery is setupServedTipNetworkWith whose head loop
-// computes on its timer every headRefresh, besides every wake.
-func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration) (*Network, []*upstream.Upstream) {
+// computes on its timer every headRefresh, besides every wake; configure,
+// when set, edits the network's config before the network runs.
+func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []servedTipFixture, stCfg *common.EvmServedTipConfig, headRefresh time.Duration, configure func(*common.NetworkConfig)) (*Network, []*upstream.Upstream) {
 	t.Helper()
 	// The network's goroutines read package variables later tests swap.
 	ctx, cancel := context.WithCancel(ctx)
@@ -103,7 +106,12 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 		if f.endpoint != "" {
 			endpoint = f.endpoint
 		}
-		evmCfg := &common.EvmUpstreamConfig{ChainId: cid, StatePollerDebounce: common.Duration(f.debounce), StatePollerInterval: common.Duration(f.statePollerInterval)}
+		evmCfg := &common.EvmUpstreamConfig{
+			ChainId:                 cid,
+			StatePollerDebounce:     common.Duration(f.debounce),
+			FinalizedPollerDebounce: common.Duration(f.finalizedDebounce),
+			StatePollerInterval:     common.Duration(f.statePollerInterval),
+		}
 		if f.upperExactBlock > 0 {
 			upper := f.upperExactBlock
 			evmCfg.BlockAvailability = &common.EvmBlockAvailabilityConfig{
@@ -124,15 +132,16 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			Evm:           evmCfg,
 		})
 
-		gock.New(endpoint).
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool {
-				body := util.SafeReadBody(r)
-				return strings.Contains(body, `eth_chainId`)
-			}).
-			Reply(200).
-			JSON([]byte(`{"result":"0x7b"}`))
+		gockWhole(endpoint, func(r *gock.Request) {
+			r.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					body := util.SafeReadBody(r)
+					return strings.Contains(body, `eth_chainId`)
+				}).
+				Reply(200).
+				JSON([]byte(`{"result":"0x7b"}`))
+		})
 	}
 
 	rateLimitersRegistry, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
@@ -181,6 +190,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 			ServedTip: stCfg,
 		},
 	}
+	if configure != nil {
+		configure(networkConfig)
+	}
 
 	network, err := NewNetwork(
 		ctx,
@@ -209,6 +221,9 @@ func setupServedTipNetworkEvery(t testing.TB, ctx context.Context, fixtures []se
 	err = network.Bootstrap(ctx)
 	require.NoError(t, err)
 	network.PinUpstreamOrderForTest()
+	// The test's requests reach Forward, not a client entry: give the
+	// network the poll demand a client request would (spec §6.8).
+	network.pollDemand.Request()
 	time.Sleep(250 * time.Millisecond)
 
 	upsList := upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(chainID))
@@ -544,12 +559,13 @@ func TestServedTip_GuaranteedMethodClampsTip(t *testing.T) {
 		"trace_block latest pins to its one voter u3 (90)")
 
 	for _, host := range []string{"call-1", "call-2"} {
-		gock.New("http://" + host + ".localhost").
-			Post("").
-			Persist().
-			Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_call") }).
-			Reply(200).
-			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x01"}`))
+		gockWhole("http://"+host+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_call") }).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x01"}`))
+		})
 	}
 	nwC, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "call-1", chainID: 123, latestBlock: 100},
@@ -700,10 +716,11 @@ func TestServedTip_SelectorScoped(t *testing.T) {
 	})
 }
 
-// The stuck-tip watchdog: the anchor stamps when the SERVED VALUE is seen to
-// change. The first observed value at boot deliberately does not stamp (there
-// is nothing to compare against); once the tip moves, the advance-age gauge
-// becomes live.
+// The stuck-tip watchdog: the anchor stamps when this process first sees the
+// SERVED VALUE and whenever it changes, so a process started on a halted
+// chain reports an age that grows from its first sight. Before a first value
+// the advance-age gauge exports no series: one bound early read 0, a fresh
+// tip.
 func TestServedTip_AnchorStampsOnServedValueChange(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -718,20 +735,33 @@ func TestServedTip_AnchorStampsOnServedValueChange(t *testing.T) {
 		{id: "u3", chainID: 123, latestBlock: 99},
 	})
 
-	// The setup's votes moved the served value block by block.
+	unsighted := network.bindLaneGauges("unsighted")
+	unsighted.latest.observe(0, 0, -1)
+	require.False(t, telemetry.MetricNetworkServedTipAdvanceAgeSeconds.DeleteLabelValues(network.projectId, network.Label(), "unsighted", "latest"),
+		"no advance-age series before a lane's first value")
+
+	// A process that boots on a halted chain: its first value never moves.
 	freshHeadMemory(network)
 	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
-	require.Negative(t, network.servedTipAll.latest.age(),
-		"first observation alone must not stamp the watchdog")
+	require.GreaterOrEqual(t, network.servedTipAll.latest.age(), time.Duration(0),
+		"the first value starts the watchdog")
+	if servedHead(network, ctx).Finalized > 0 {
+		require.GreaterOrEqual(t, network.servedTipAll.finalized.age(), time.Duration(0),
+			"the first finalized value starts the watchdog")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	require.Equal(t, int64(100), servedHead(network, ctx).Latest)
+	ageGauge := telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(network.projectId, network.Label(), "all", "latest")
+	require.GreaterOrEqual(t, promUtil.ToFloat64(ageGauge), 1.0,
+		"a tip that never moves after start ages from its first sight")
 
 	for _, u := range ups {
 		voteHead(t, network, u, 105)
 	}
 	require.Equal(t, int64(105), servedHead(network, ctx).Latest)
-	age := network.servedTipAll.latest.age()
-	require.GreaterOrEqual(t, age, time.Duration(0),
-		"watchdog must stamp once the served value moves")
-	require.Less(t, age, 5*time.Second)
+	require.Less(t, network.servedTipAll.latest.age(), time.Second,
+		"a change restarts the watchdog")
+	require.Less(t, promUtil.ToFloat64(ageGauge), 1.0)
 }
 
 // ─── Network-level scenarios the retired machinery existed for ───────────────
@@ -1971,22 +2001,23 @@ func TestServedTip_FinalizedRefreshPassesOverTaglessVoters(t *testing.T) {
 	var stage atomic.Int32
 	polls := map[string]int{}
 	finalizedMock := func(id string, when func() bool, delay time.Duration, reply string) {
-		gock.New("http://" + id + ".localhost").
-			Post("").
-			Persist().
-			// gock runs filters before it matches the host: count only this vendor's.
-			Filter(func(r *http.Request) bool {
-				if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
-					return false
-				}
-				mu.Lock()
-				polls[id]++
-				mu.Unlock()
-				return true
-			}).
-			Reply(200).
-			Delay(delay).
-			JSON([]byte(reply))
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				// gock runs filters before it matches the host: count only this vendor's.
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
+						return false
+					}
+					mu.Lock()
+					polls[id]++
+					mu.Unlock()
+					return true
+				}).
+				Reply(200).
+				Delay(delay).
+				JSON([]byte(reply))
+		})
 	}
 	always := func() bool { return true }
 	at := func(s int32) func() bool { return func() bool { return stage.Load() == s } }
@@ -2084,4 +2115,226 @@ func TestServedTip_FinalizedRefreshPassesOverTaglessVoters(t *testing.T) {
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
 		"the step reaches both voters (polls %v → %v)", before, now)
 	assert.Equal(t, before["tagless"], now["tagless"], "a given-up finalized tag is not polled")
+}
+
+// A voter with finalizedPollerDebounce set is skipped by both regular finalized
+// refreshes and step rounds while its last finalized report is within that window,
+// letting un-debounced voters carry quorum without polling the debounced upstream.
+func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var stage atomic.Int32
+	polls := map[string]int{}
+	finalizedMock := func(id string, when func() bool, reply string) {
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != id+".localhost" || !when() || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
+						return false
+					}
+					mu.Lock()
+					polls[id]++
+					mu.Unlock()
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(reply))
+		})
+	}
+	at := func(s int32) func() bool { return func() bool { return stage.Load() == s } }
+	for _, id := range []string{"fin-0-slow", "fin-a", "fin-b"} {
+		finalizedMock(id, at(1), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`)
+		finalizedMock(id, at(0), `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`)
+	}
+	finalizedPolls := func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]int{}
+		for k, v := range polls {
+			out[k] = v
+		}
+		return out
+	}
+
+	network, ups := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
+		{id: "fin-0-slow", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
+		{id: "fin-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
+		{id: "fin-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
+
+	// Seed fin-0-slow first so its FinalizedReportAt is oldest (first in byAge),
+	// and seed its measured finalized RTT strictly faster than fin-b's so it is
+	// deterministically first in stepRound's below list too.
+	setServedTipFinalized(t, ups[0], 9_998)
+	time.Sleep(15 * time.Millisecond)
+	setServedTipFinalized(t, ups[1], 9_998)
+	time.Sleep(5 * time.Millisecond)
+	setServedTipFinalized(t, ups[2], 9_998)
+	time.Sleep(15 * time.Millisecond)
+	network.finalizedRoundTrip("fin-0-slow", time.Millisecond)
+	network.finalizedRoundTrip("fin-b", 50*time.Millisecond)
+
+	// Advance chain finalized to 9999 and issue EXACTLY ONE finalized tag read.
+	// Observing network.servedTipAll.published() without issuing further reads
+	// proves that the same single pollFinalized round passed over fin-0-slow in
+	// byAge (to poll fin-a) AND passed over fin-0-slow in stepRound (to poll fin-b).
+	stage.Store(1)
+	before := finalizedPolls()
+	r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+	r.SetNetwork(network)
+	_ = network.EvmHead(ctx, r)
+
+	assert.Eventually(t, func() bool { return network.servedTipAll.published().Finalized == 9_999 },
+		health.FreshnessWindow(network.EvmBlockTime()), 10*time.Millisecond,
+		"single refresh + step round advances Finalized to 9999 without additional finalized reads")
+	time.Sleep(50 * time.Millisecond)
+	now := finalizedPolls()
+	assert.Equal(t, before["fin-0-slow"], now["fin-0-slow"],
+		"debounced voter is not polled within finalizedPollerDebounce even when first in byAge and stepRound (polls %v → %v)", before, now)
+	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
+		"same round moves past fin-0-slow to poll both un-debounced voters (polls %v → %v)", before, now)
+}
+
+func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Build a valid stage-1 latest header (block 12_000, > maxBackfill ahead
+	// of pre-spell 10_000 as after an hour-long quiet spell) so the chain
+	// tracker adopts it as a new root and does not clamp finalized (11_900)
+	// down to pre-spell latest (10_000).
+	vh0 := newVerifyingHeader(t, 10_000, "0x0000000000000000000000000000000000000000000000000000000000000000", uint64(time.Now().Add(-2*time.Hour).Unix()))
+	latestStage0 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh0.raw[:len(vh0.raw)-1]) + `,"hash":"` + vh0.hash + `"}}`)
+	vh1 := newVerifyingHeader(t, 12_000, "0x0000000000000000000000000000000000000000000000000000000000000001", uint64(time.Now().Add(-time.Hour).Unix()))
+	latestStage1 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh1.raw[:len(vh1.raw)-1]) + `,"hash":"` + vh1.hash + `"}}`)
+	vh2 := newVerifyingHeader(t, 14_000, "0x0000000000000000000000000000000000000000000000000000000000000002", uint64(time.Now().Unix()))
+	latestStage2 := []byte(`{"jsonrpc":"2.0","id":1,"result":` + string(vh2.raw[:len(vh2.raw)-1]) + `,"hash":"` + vh2.hash + `"}}`)
+	var stage atomic.Int32
+	for _, id := range []string{"fin-wake-a", "fin-wake-b"} {
+		id := id
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 0 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				JSON(latestStage0)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 1 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				Delay(80 * time.Millisecond).
+				JSON(latestStage1)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 2 && strings.Contains(util.SafeReadBody(r), `"latest"`)
+				}).
+				Reply(200).
+				Delay(80 * time.Millisecond).
+				JSON(latestStage2)
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 1 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				Delay(30 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x2e7c","timestamp":"0x6702b600"}}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 2 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				Delay(30 * time.Millisecond).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x364c","timestamp":"0x6702c400"}}`))
+		})
+		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+			req.Post("").
+				Persist().
+				Filter(func(r *http.Request) bool {
+					return r.URL.Host == id+".localhost" && stage.Load() == 0 && strings.Contains(util.SafeReadBody(r), `"finalized"`)
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`))
+		})
+	}
+
+	network, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+		{id: "fin-wake-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, statePollerInterval: 100 * time.Millisecond},
+		{id: "fin-wake-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, statePollerInterval: 100 * time.Millisecond},
+	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)}, headRefreshInterval, func(cfg *common.NetworkConfig) {
+		cfg.PollDemandCooldown = common.Duration(50 * time.Millisecond)
+	})
+
+	network.sources.start(ctx)
+	setServedTipFinalized(t, ups[0], 9_998)
+	setServedTipFinalized(t, ups[1], 9_998)
+
+	// Let the cooldown lapse so a real quiet spell begins (active → false),
+	// then wait past W so the pre-spell finalized reports are stale.
+	require.Eventually(t, func() bool { return !network.PollDemandActive() }, 2*time.Second, 10*time.Millisecond,
+		"network must enter a quiet spell after pollDemandCooldown")
+	w := health.FreshnessWindow(network.EvmBlockTime())
+	time.Sleep(w + 50*time.Millisecond)
+
+	stage.Store(1)
+	network.ClientRequested()
+
+	r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+	r.SetNetwork(network)
+	h := network.EvmHead(ctx, r)
+	require.NotNil(t, h)
+	assert.Equal(t, int64(11_900), h.Finalized, "first finalized read after a quiet spell must wait for both finalized and latest refreshes so viewHead does not clamp finalized to the pre-spell latest")
+	assert.Equal(t, int64(12_000), h.Latest, "first finalized read after a quiet spell must also advance the tracker head")
+
+	// A second quiet spell woken by a request naming BOTH finalized and latest
+	// (eth_getLogs fromBlock:"finalized" toBlock:"latest") also refreshes both
+	// concurrently within W.
+	require.Eventually(t, func() bool { return !network.PollDemandActive() }, 2*time.Second, 10*time.Millisecond,
+		"network must re-enter a quiet spell")
+	time.Sleep(2*w + 50*time.Millisecond)
+
+	stage.Store(2)
+	network.ClientRequested()
+
+	rBoth := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"finalized","toBlock":"latest"}]}`))
+	rBoth.SetNetwork(network)
+	startBoth := time.Now()
+	hBoth := network.EvmHead(ctx, rBoth)
+	assert.Less(t, time.Since(startBoth), w, "concurrent finalized+latest wake must finish well within W")
+	assert.Equal(t, int64(13_900), hBoth.Finalized, "finalized+latest wake must advance finalized")
+	assert.Equal(t, int64(14_000), hBoth.Latest, "finalized+latest wake must advance latest")
+
+	// SVM networks do not instantiate poll demand (EVM only).
+	svmNet, err := NewNetwork(ctx, &log.Logger, "proj", &common.NetworkConfig{
+		Architecture: common.ArchitectureSvm,
+		Svm:          &common.SvmNetworkConfig{Cluster: "mainnet-beta"},
+	}, nil, nil, nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, svmNet.pollDemand)
+	assert.True(t, svmNet.PollDemandActive())
 }

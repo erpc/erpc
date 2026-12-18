@@ -449,7 +449,7 @@ func projectPreForward_getGenesisHash(ctx context.Context, n common.Network, r *
 	if err != nil {
 		return true, nil, fmt.Errorf("failed to build getGenesisHash response: %w", err)
 	}
-	nr := common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(jrr)
+	nr := common.NewNormalizedResponse().WithRequest(r).WithJsonRpcResponse(jrr).SetSource(common.SourceLocal)
 	return true, nr, nil
 }
 
@@ -1113,9 +1113,11 @@ func tipStalenessMargin(n common.Network) int64 {
 // we serve in exchange for nothing. Gating on the envelope methods keeps the
 // opportunistic harvest and drops the pointless walks.
 //
-// getProgramAccounts is included even though it only returns the envelope when
-// the caller passes withContext:true — its non-envelope form is a small array,
-// so the miss is cheap and the hit is worth having.
+// getProgramAccounts and the V2 scans are included even though they only
+// return the envelope when the caller passes withContext:true. A V2 miss costs
+// one pass over the page, as the cursor rewrite already does; the hit keeps an
+// upstream that just answered a page from ranking behind its own slot when the
+// next page asks for that slot as minContextSlot.
 var contextSlotMethods = map[string]struct{}{
 	"getAccountInfo":             {},
 	"getBalance":                 {},
@@ -1125,12 +1127,14 @@ var contextSlotMethods = map[string]struct{}{
 	"getLatestBlockhash":         {},
 	"getMultipleAccounts":        {},
 	"getProgramAccounts":         {},
+	"getProgramAccountsV2":       {},
 	"getSignatureStatuses":       {},
 	"getStakeMinimumDelegation":  {},
 	"getSupply":                  {},
 	"getTokenAccountBalance":     {},
 	"getTokenAccountsByDelegate": {},
 	"getTokenAccountsByOwner":    {},
+	"getTokenAccountsByOwnerV2":  {},
 	"getTokenLargestAccounts":    {},
 	"getTokenSupply":             {},
 	"isBlockhashValid":           {},
@@ -1168,12 +1172,17 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	}
 	// Gate on the method before any response inspection: this is the hot path
 	// for every SVM response, including multi-megabyte getBlock results.
+	// getSlot returns a bare integer rather than a context envelope, so parse
+	// it directly without scanning JSON objects.
 	method, err := r.Method()
 	if err != nil {
 		return
 	}
-	if _, envelope := contextSlotMethods[method]; !envelope {
-		return
+	isGetSlot := strings.EqualFold(method, "getSlot")
+	if !isGetSlot {
+		if _, envelope := contextSlotMethods[method]; !envelope {
+			return
+		}
 	}
 	sup, ok := u.(common.SvmUpstream)
 	if !ok {
@@ -1187,11 +1196,17 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return
 	}
-	slotStr, err := jrr.PeekStringByPath(ctx, "context", "slot")
-	if err != nil || slotStr == "" {
-		return
+	var slot int64
+	if isGetSlot {
+		raw := strings.TrimSpace(string(jrr.GetResultBytes()))
+		slot, err = strconv.ParseInt(raw, 10, 64)
+	} else {
+		slotStr, peekErr := jrr.PeekStringByPath(ctx, "context", "slot")
+		if peekErr != nil || slotStr == "" {
+			return
+		}
+		slot, err = strconv.ParseInt(slotStr, 10, 64)
 	}
-	slot, err := strconv.ParseInt(slotStr, 10, 64)
 	if err != nil || slot <= 0 {
 		return
 	}
@@ -1203,13 +1218,13 @@ func upstreamPostForward_trackContextSlot(ctx context.Context, n common.Network,
 	poller.SuggestLatestSlot(slot)
 }
 
-// upstreamPostForward_nonRetryableWrite marks errors from SVM write methods as
-// non-retryable across upstreams. The method set is IsNonRetryableWriteMethod:
-// sendTransaction / sendRawTransaction, where a retry against a second upstream
-// can double-broadcast once the original tx propagates through the cluster; and
-// requestAirdrop, which is genuinely non-idempotent — it MINTS per call, so a
-// failover after an effective first attempt mints twice.
-// EVM has an analogous guard for eth_sendRawTransaction.
+// upstreamPostForward_nonRetryableWrite marks errors from genuinely
+// non-idempotent SVM write methods as non-retryable across upstreams. The
+// method set is IsNonRetryableWriteMethod (requestAirdrop, which MINTS per
+// call so a failover after an effective first attempt mints twice). Signed
+// transaction broadcasts (sendTransaction / sendRawTransaction) are handled
+// idempotently via upstreamPostForward_sendTransaction, matching EVM's
+// eth_sendRawTransaction.
 //
 // We always wrap as ClientSideException (not just flip retryableTowardNetwork on
 // the original error) because the network-level upstream loop bails out on
@@ -1300,20 +1315,24 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	}
 	reqCtx := context.WithValue(ctx, common.RequestContextKey, nq)
 
-	// For finalized commitment, cap the response to the highest slot the provider
-	// pool has actually indexed. getSlot(finalized) reflects the consensus layer;
-	// getBlock on a just-finalized slot returns -32004 until the provider's indexer
-	// writes it. We use min(finalizedTip, indexedTip) so that neither a slow
-	// indexer nor a fast one can push callers into the un-indexed window.
-	// When indexedTip is unavailable (poller cold or provider doesn't support
-	// getMaxShredInsertSlot) we fall back to finalizedTip - 32, the fixed
-	// one-epoch lag that has always been safe for mainnet providers.
+	// For finalized commitment, subtract the pool's observed finalized indexing
+	// lag (finalizedSlot - shredInsertSlot from paired state polls, 0 when the
+	// indexer keeps up with finality). Measuring relative lag instead of capping
+	// against the raw absolute shredInsertSlot keeps live getSlot(finalized)
+	// advancing across long statePollerDebounce windows while still keeping
+	// callers out of the un-indexed window on slow indexers. When no paired
+	// shred observation exists (cold poller or getMaxShredInsertSlot unsupported)
+	// fall back to finalizedTip - 32.
 	//
-	// finalizedTip here is the MAJORITY tip (SvmHighestFinalizedSlot), not the
-	// pool max the getBlock guard bounds by: advertising a head is where a lone
-	// rogue upstream must not inflate what we promise. The asymmetry is safe in
-	// one direction only, and this is that direction — every slot we advertise
-	// is at or below the guard's served bound.
+	// finalizedTip here is the strict all-voter majority SvmHighestFinalizedSlot,
+	// matching EVM's PickServedTip majority contract: a lone rogue upstream must
+	// not inflate what we advertise. Under a long statePollerDebounce (e.g. 1h)
+	// where idle backups still hold a stale startup snapshot, a fresh live answer
+	// above finalizedTip triggers SvmRefreshFinalized (mirroring EVM's
+	// refreshFinalized / pollFinalized stepRound) to poll only the minimum number
+	// of stale peers needed to corroborate the new finalized slot under strict
+	// majority. Every advertised slot stays at or below the getBlock guard's
+	// pool-max bound.
 	const finalizedIndexingLagFallback = 32
 
 	commitment := effectiveCommitment(ctx, network, nq)
@@ -1321,15 +1340,16 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	switch commitment {
 	case "finalized":
 		finalizedTip := svmNet.SvmHighestFinalizedSlot(reqCtx)
-		indexedTip := svmNet.SvmHighestIndexedSlot(reqCtx)
-		if finalizedTip > 0 && indexedTip > 0 {
-			if indexedTip < finalizedTip {
-				highestSlot = indexedTip
+		if !nr.FromCache() && finalizedTip > 0 && slotNumber > finalizedTip {
+			svmNet.SvmRefreshFinalized(reqCtx, slotNumber)
+			finalizedTip = svmNet.SvmHighestFinalizedSlot(reqCtx)
+		}
+		if finalizedTip > 0 {
+			if lag, known := svmNet.SvmFinalizedIndexingLag(reqCtx); known {
+				highestSlot = finalizedTip - lag
 			} else {
-				highestSlot = finalizedTip
+				highestSlot = finalizedTip - finalizedIndexingLagFallback
 			}
-		} else if finalizedTip > 0 {
-			highestSlot = finalizedTip - finalizedIndexingLagFallback
 		}
 	case "confirmed":
 		// No confirmed tip exists to floor against. The poller tracks the
@@ -1378,7 +1398,21 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	}
 
 	method, _ := nq.Method()
-	if ups := nr.Upstream(); ups != nil {
+	ups := nr.Upstream()
+	if slotNumber > highestSlot {
+		// Pin-down: the response is ahead of the safe finalized slot — not
+		// staleness, so keep MetricUpstreamStaleLatestBlock clean (mirrors EVM
+		// eth_blockNumber.go).
+		evt := network.Logger().Debug().
+			Str("method", method).
+			Int64("knownHighestSlot", highestSlot).
+			Int64("responseSlot", slotNumber).
+			Bool("fromCache", nr.FromCache())
+		if ups != nil {
+			evt = evt.Str("upstreamId", ups.Id())
+		}
+		evt.Msg("response is ahead of safe finalized slot, capping to safe slot")
+	} else if ups != nil {
 		telemetry.MetricUpstreamStaleLatestBlock.WithLabelValues(
 			network.ProjectId(), ups.VendorName(), network.Label(), ups.Id(), method,
 		).Inc()
@@ -1402,7 +1436,7 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}
-	corrected := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(newJrr)
+	corrected := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(newJrr).SetSource(common.SourceHead)
 	if nr.FromCache() {
 		corrected.WithFromCache(true)
 	}

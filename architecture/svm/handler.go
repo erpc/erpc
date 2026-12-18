@@ -31,6 +31,7 @@ func (h *SvmArchitectureHandler) HandleProjectPreForward(ctx context.Context, ne
 	if handled, resp, perr := projectPreForward_u64Params(ctx, req, method); handled {
 		return handled, resp, perr
 	}
+	projectPreForward_scanCursor(ctx, req, method)
 	switch method {
 	case "getGenesisHash":
 		if handled, resp, gerr := projectPreForward_getGenesisHash(ctx, network, req); handled || gerr != nil {
@@ -103,12 +104,23 @@ func (h *SvmArchitectureHandler) HandleUpstreamPostForward(ctx context.Context, 
 	if mErr != nil {
 		return resp, err
 	}
-	// Non-idempotent write guard: a failing sendTransaction must not silently be
-	// retried against another upstream, because the transaction may still
-	// propagate via the original node; and requestAirdrop MINTS per call, so a
-	// failover after an effective first attempt mints twice. Both live in
-	// IsNonRetryableWriteMethod — gate on that helper rather than re-listing
-	// method names here, so the set cannot drift between call sites.
+	// Idempotent tx broadcast: convert AlreadyProcessed preflight rejections
+	// into synthetic success carrying the signed transaction's primary signature.
+	if common.IsTxBroadcastMethod(method) {
+		resp, err = upstreamPostForward_sendTransaction(ctx, network, req, resp, err)
+		if err == nil {
+			return resp, nil
+		}
+	}
+	// Non-idempotent write guard: requestAirdrop MINTS per call, so a failover
+	// after an effective first attempt mints twice. Gate on
+	// IsNonRetryableWriteMethod rather than re-listing method names here so the
+	// set cannot drift between call sites. Signed transaction broadcasts
+	// (sendTransaction / sendRawTransaction) are cryptographically idempotent
+	// and handled symmetrically with EVM eth_sendRawTransaction: transient
+	// infrastructure errors (429/5xx/timeouts/-32005) fail over cleanly while
+	// deterministic client rejections (-32002/-32003/-32006/-32013/-32602) stay
+	// non-retryable directly from JsonRpcErrorExtractor.
 	if IsNonRetryableWriteMethod(method) {
 		return upstreamPostForward_nonRetryableWrite(resp, err)
 	}
@@ -119,6 +131,7 @@ func (h *SvmArchitectureHandler) HandleUpstreamPostForward(ctx context.Context, 
 	// this never walks a multi-megabyte getBlock payload. Silent on miss.
 	if err == nil {
 		upstreamPostForward_trackContextSlot(ctx, network, upstream, req, resp)
+		upstreamPostForward_scanCursor(ctx, req, resp, method)
 		if method == "getBlockTime" {
 			return resp, upstreamPostForward_getBlockTimeNull(ctx, network, upstream, req, resp)
 		}

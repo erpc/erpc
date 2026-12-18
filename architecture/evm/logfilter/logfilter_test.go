@@ -78,3 +78,64 @@ func TestLogsFilter_ParseEdges(t *testing.T) {
 		assert.Nil(t, Parse(nil))
 	})
 }
+
+func TestLogsFilter_ParseStrict(t *testing.T) {
+	validHash := "0x" + "aa" + "00000000000000000000000000000000000000000000000000000000000000"
+	validAddr := "0x000000000000000000000000000000000000abcd"
+	validTopic := "0x" + "11" + "00000000000000000000000000000000000000000000000000000000000000"
+
+	parseJSON := func(t *testing.T, raw string) *LogsFilter {
+		t.Helper()
+		var params []any
+		require.NoError(t, common.SonicCfg.Unmarshal([]byte(raw), &params))
+		return ParseStrict(params)
+	}
+
+	validCases := []struct {
+		name string
+		raw  string
+	}{
+		{"valid blockHash with address and topics", `[{"blockHash":"` + validHash + `","address":"` + validAddr + `","topics":["` + validTopic + `",null,["` + validTopic + `"]]}]`},
+		{"valid blockHash with address list", `[{"blockHash":"` + validHash + `","address":["` + validAddr + `"]}]`},
+		{"valid blockHash with empty address list", `[{"blockHash":"` + validHash + `","address":[]}]`},
+		{"valid concrete range", `[{"fromBlock":"0x0","toBlock":"0x64","address":"` + validAddr + `"}]`},
+		{"valid range uppercase hex digits", `[{"fromBlock":"0x10","toBlock":"0x1A"}]`},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			require.NotNil(t, parseJSON(t, tc.raw))
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty params", `[]`},
+		{"extra positional param", `[{"blockHash":"` + validHash + `"},"extra"]`},
+		{"short address", `[{"blockHash":"` + validHash + `","address":"0x1234"}]`},
+		{"empty string address", `[{"blockHash":"` + validHash + `","address":""}]`},
+		{"overlong address", `[{"blockHash":"` + validHash + `","address":"` + validAddr + `ff"}]`},
+		{"non-hex address", `[{"blockHash":"` + validHash + `","address":"0x000000000000000000000000000000000000zzzz"}]`},
+		{"address with whitespace", `[{"blockHash":"` + validHash + `","address":" ` + validAddr + ` "}]`},
+		{"invalid address inside slice", `[{"blockHash":"` + validHash + `","address":["` + validAddr + `","0x1234"]}]`},
+		{"empty string address inside slice", `[{"blockHash":"` + validHash + `","address":[""]}]`},
+		{"short topic", `[{"blockHash":"` + validHash + `","topics":["0x1234"]}]`},
+		{"empty string topic", `[{"blockHash":"` + validHash + `","topics":[""]}]`},
+		{"short topic inside OR slice", `[{"blockHash":"` + validHash + `","topics":[["` + validTopic + `","0x1234"]]}]`},
+		{"null inside topic OR slice", `[{"blockHash":"` + validHash + `","topics":[[null,"` + validTopic + `"]]}]`},
+		{"short blockHash", `[{"blockHash":"0x64"}]`},
+		{"empty blockHash with range", `[{"blockHash":"","fromBlock":"0x1","toBlock":"0x1"}]`},
+		{"contradictory blockHash and fromBlock", `[{"blockHash":"` + validHash + `","fromBlock":"0x1"}]`},
+		{"contradictory blockHash and empty fromBlock", `[{"blockHash":"` + validHash + `","fromBlock":""}]`},
+		{"leading zero hex quantity", `[{"fromBlock":"0x01","toBlock":"0x02"}]`},
+		{"non-concrete latest tag", `[{"fromBlock":"0x1","toBlock":"latest"}]`},
+		{"reversed range", `[{"fromBlock":"0x10","toBlock":"0x5"}]`},
+		{"unknown filter key", `[{"blockHash":"` + validHash + `","limit":10}]`},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			assert.Nil(t, parseJSON(t, tc.raw), "malformed filter %s must be declined by ParseStrict", tc.name)
+		})
+	}
+}

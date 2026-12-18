@@ -220,6 +220,12 @@ func ParseSubscribe(filter any) (*LogsFilter, error) {
 	return f, nil
 }
 
+// IsHexBytes reports whether s is 0x-prefixed hex of exactly n bytes with no
+// surrounding whitespace.
+func IsHexBytes(s string, n int) bool {
+	return isHexBytes(s, n)
+}
+
 // isHexBytes reports whether s is 0x-prefixed hex of exactly n bytes.
 func isHexBytes(s string, n int) bool {
 	if len(s) != 2+2*n || (s[:2] != "0x" && s[:2] != "0X") {
@@ -227,6 +233,127 @@ func isHexBytes(s string, n int) bool {
 	}
 	_, err := hex.DecodeString(s[2:])
 	return err == nil
+}
+
+// IsHexQuantity reports whether s is a canonical Ethereum JSON-RPC hex quantity
+// (0x0 or 0x followed by non-zero-leading hex digits fitting in non-negative int64)
+// with no surrounding whitespace.
+func IsHexQuantity(s string) bool {
+	if len(s) < 3 || len(s) > 18 || s[:2] != "0x" {
+		return false
+	}
+	if len(s) > 3 && s[2] == '0' {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	n, err := common.HexToInt64(s)
+	return err == nil && n >= 0
+}
+
+// ParseStrict parses an eth_getLogs filter strictly for serving held answers
+// directly without hitting upstream RPC validation. Any malformed address
+// (not 20-byte 0x hex), malformed topic (not 32-byte 0x hex), malformed or
+// contradictory block selector, unknown filter key, unbounded list, or extra
+// positional parameter returns nil so the request falls through to normal RPC
+// error handling instead of returning a false-positive empty result.
+func ParseStrict(params []any) *LogsFilter {
+	if len(params) != 1 {
+		return nil
+	}
+	obj, ok := params[0].(map[string]any)
+	if !ok {
+		return nil
+	}
+	for k := range obj {
+		switch k {
+		case "blockHash", "fromBlock", "toBlock", "address", "topics":
+		default:
+			return nil
+		}
+	}
+
+	bhVal, hasBH := obj["blockHash"]
+	fbVal, hasFB := obj["fromBlock"]
+	tbVal, hasTB := obj["toBlock"]
+	if hasBH && bhVal != nil {
+		if (hasFB && fbVal != nil) || (hasTB && tbVal != nil) {
+			return nil
+		}
+		bh, ok := bhVal.(string)
+		if !ok || !isHexBytes(bh, 32) {
+			return nil
+		}
+	} else {
+		fb, okFB := fbVal.(string)
+		tb, okTB := tbVal.(string)
+		if !okFB || !okTB || !IsHexQuantity(fb) || !IsHexQuantity(tb) {
+			return nil
+		}
+		from, errF := common.HexToInt64(fb)
+		to, errT := common.HexToInt64(tb)
+		if errF != nil || errT != nil || from < 0 || to < from {
+			return nil
+		}
+	}
+
+	switch a := obj["address"].(type) {
+	case nil:
+	case string:
+		if !isHexBytes(a, 20) {
+			return nil
+		}
+	case []any:
+		if len(a) > maxSubscribeAddresses {
+			return nil
+		}
+		for _, v := range a {
+			s, ok := v.(string)
+			if !ok || !isHexBytes(s, 20) {
+				return nil
+			}
+		}
+	default:
+		return nil
+	}
+
+	switch ts := obj["topics"].(type) {
+	case nil:
+	case []any:
+		if len(ts) > maxSubscribeTopics {
+			return nil
+		}
+		for _, pos := range ts {
+			switch p := pos.(type) {
+			case nil:
+			case string:
+				if !isHexBytes(p, 32) {
+					return nil
+				}
+			case []any:
+				if len(p) > maxSubscribeTopicValues {
+					return nil
+				}
+				for _, v := range p {
+					s, ok := v.(string)
+					if !ok || !isHexBytes(s, 32) {
+						return nil
+					}
+				}
+			default:
+				return nil
+			}
+		}
+	default:
+		return nil
+	}
+
+	return Parse(params)
 }
 
 // index precomputes the bloom bits of every value and the filter's key.

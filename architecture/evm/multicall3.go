@@ -129,12 +129,16 @@ func upstreamPreForward_eth_call(ctx context.Context, n common.Network, u common
 	ctx, span := common.StartDetailSpan(ctx, "Upstream.PreForwardHook.eth_call")
 	defer span.End()
 
+	// The call's own try on u is its wait for the pack plus the pack's try.
+	entered := time.Now()
 	returnData, outcome := b.submit(ctx, n, u, nrq)
+	tryDuration := time.Since(entered)
 	var resp *common.NormalizedResponse
 	if outcome == multicall3Packed {
 		if jrr, err := common.NewJsonRpcResponse(nrq.ID(), "0x"+hex.EncodeToString(returnData), nil); err == nil {
 			resp = common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(jrr)
 			resp.SetUpstream(u)
+			resp.SetTryDuration(tryDuration)
 			nrq.SetLastUpstream(u)
 			nrq.SetLastValidResponse(ctx, resp)
 		} else {

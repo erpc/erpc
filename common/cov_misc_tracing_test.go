@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -488,7 +489,15 @@ func TestCovMiscTracing_InitializeHTTPExportsSpans(t *testing.T) {
 	got := make(chan struct{}, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var b bytes.Buffer
-		_, _ = b.ReadFrom(r.Body)
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gr, err := gzip.NewReader(r.Body)
+			if err == nil {
+				_, _ = b.ReadFrom(gr)
+				_ = gr.Close()
+			}
+		} else {
+			_, _ = b.ReadFrom(r.Body)
+		}
 		mu.Lock()
 		bodies = append(bodies, b.Bytes())
 		mu.Unlock()

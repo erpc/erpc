@@ -37,11 +37,14 @@ type chainHeader struct {
 	emptyTxs bool
 
 	// verified: a registered header format reproduces the hash, from this
-	// copy or another held copy of it; encodable: the chain's format
-	// encodes this copy (integrity.VerifyBlockHash). Set once by verify.
-	verifyOnce sync.Once
-	verified   atomic.Bool
-	encodable  bool
+	// copy or another held copy of it; verifiedCopy points to the exact
+	// copy whose hash recomputed so verified field checks (e.g. saysEmpty)
+	// never trust an earlier unverified copy's fields; encodable: the chain's
+	// format encodes this copy (integrity.VerifyBlockHash). Set once by verify.
+	verifyOnce   sync.Once
+	verified     atomic.Bool
+	verifiedCopy atomic.Pointer[chainHeader]
+	encodable    bool
 
 	// intakePassed: this header passed intake's header checks, so a source
 	// that sends the same hash is not validated again.
@@ -143,6 +146,16 @@ func checkChainHeader(raw json.RawMessage, h *integrity.Header, ts uint64) (*cha
 	return ch, nil
 }
 
+// saysEmpty reports whether this copy's fields say the block has no
+// transactions: the empty-trie transactionsRoot and gasUsed 0.
+func (h *chainHeader) saysEmpty() bool {
+	if !h.emptyTxs {
+		return false
+	}
+	gas, err := common.HexToInt64(h.parsed.GasUsed)
+	return err == nil && gas == 0
+}
+
 // ParseHeader is intake check 0 for a source header; it returns the header's
 // number and hash.
 func ParseHeader(raw json.RawMessage) (indexer.Cursor, error) {
@@ -220,6 +233,133 @@ func (h *chainHeader) logsReady() time.Time {
 	return time.Now()
 }
 
+// defaultHeaderHashCacheGenCap is the default per-generation cap for the
+// two-generation bounded immutable header-summary cache. Two generations hold
+// up to 4096 header summaries before rotating the older half.
+const defaultHeaderHashCacheGenCap = 2048
+
+// headerHashCache is a bounded two-generation cache of immutable *chainHeader
+// summaries keyed by lowercase 0x-prefixed 66-char block hash. A 32-byte block
+// hash cryptographically commits to number, timestamp, logsBloom, and roots.
+// Safe for concurrent use; zero value ready.
+type headerHashCache struct {
+	mu     sync.RWMutex
+	genCap int
+	cur    map[string]*chainHeader
+	prev   map[string]*chainHeader
+}
+
+func (c *headerHashCache) capPerGen() int {
+	if c.genCap > 0 {
+		return c.genCap
+	}
+	return defaultHeaderHashCacheGenCap
+}
+
+func (c *headerHashCache) lookup(key string) *chainHeader {
+	if c == nil || key == "" {
+		return nil
+	}
+	c.mu.RLock()
+	h := c.cur[key]
+	if h == nil {
+		h = c.prev[key]
+	}
+	c.mu.RUnlock()
+	return h
+}
+
+// touchVerified reports whether key is already cached as a verified header,
+// promoting a prev-generation hit into cur with zero re-verification or summary
+// allocation.
+func (c *headerHashCache) touchVerified(key string) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.RLock()
+	if h := c.cur[key]; h != nil && h.verified.Load() {
+		c.mu.RUnlock()
+		return true
+	}
+	hPrev := c.prev[key]
+	c.mu.RUnlock()
+	if hPrev == nil || !hPrev.verified.Load() {
+		return false
+	}
+	c.store(hPrev)
+	return true
+}
+
+func (c *headerHashCache) store(h *chainHeader) {
+	if c == nil || h == nil || h.hashHex == "" {
+		return
+	}
+	key := h.hashHex
+	verified := h.verified.Load()
+	c.mu.RLock()
+	if existing := c.cur[key]; existing != nil && (existing.verified.Load() || !verified) {
+		c.mu.RUnlock()
+		return
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if existing := c.cur[key]; existing != nil && (existing.verified.Load() || !verified) {
+		c.mu.Unlock()
+		return
+	}
+	capPerGen := c.capPerGen()
+	if c.cur == nil {
+		c.cur = make(map[string]*chainHeader, min(capPerGen, 256))
+	} else if len(c.cur) >= capPerGen {
+		c.prev = c.cur
+		c.cur = make(map[string]*chainHeader, min(capPerGen, 256))
+	}
+	c.cur[key] = h
+	c.mu.Unlock()
+}
+
+// cacheSummary returns a lightweight, immutable header summary safe for
+// long-lived retention in headerHashCache: body bytes (raw, RawTransactions)
+// and pin timestamps (confirmedAt, logsAt) are never retained or stamped.
+// Callers must run h.verify(chainID) before cacheSummary so verification status
+// is finalized.
+func (h *chainHeader) cacheSummary() *chainHeader {
+	src := h
+	if vh := h.verifiedCopy.Load(); vh != nil {
+		src = vh
+	}
+	var parsed *integrity.Header
+	if src.parsed != nil {
+		cp := *src.parsed
+		cp.RawTransactions = nil
+		parsed = &cp
+	}
+	var bloom []byte
+	if len(src.bloom) > 0 {
+		bloom = bytes.Clone(src.bloom)
+	}
+	s := &chainHeader{
+		number:     src.number,
+		hash:       src.hash,
+		parentHash: src.parentHash,
+		timestamp:  src.timestamp,
+		hashHex:    src.hashHex,
+		parsed:     parsed,
+		bloom:      bloom,
+		emptyTxs:   src.emptyTxs,
+		encodable:  src.encodable,
+	}
+	// Mark verifyOnce completed so hashRecomputes() never attempts to re-verify
+	// against stripped raw bytes.
+	s.verifyOnce.Do(func() {})
+	if src.verified.Load() {
+		s.verifiedCopy.Store(s)
+		s.verified.Store(true)
+	}
+	return s
+}
+
 // verify decides once whether a registered header format reproduces the
 // header's hash (integrity.VerifyBlockHash) for chain chainID.
 func (h *chainHeader) verify(chainID int64) {
@@ -227,6 +367,7 @@ func (h *chainHeader) verify(chainID int64) {
 		format, encodable := integrity.VerifyBlockHash(chainID, h.raw)
 		h.encodable = encodable
 		if format != "" {
+			h.verifiedCopy.Store(h)
 			h.verified.Store(true)
 		}
 	})
@@ -374,7 +515,7 @@ func withoutFields(block json.RawMessage, keys []string) (json.RawMessage, error
 // StreamBlockHeader is the gRPC StreamBlocks header of a block: its proto
 // header, with every header key the node sent (otherFields).
 func StreamBlockHeader(block json.RawMessage) (*bdsevm.BlockHeader, error) {
-	pb, err := bdsevm.ParseJsonRpcBlock(block, sonic.Unmarshal)
+	pb, err := bdsevm.ParseJsonRpcBlock(block, common.SonicCfg.Unmarshal)
 	if err != nil {
 		return nil, err
 	}

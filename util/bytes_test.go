@@ -264,9 +264,9 @@ func TestIsBytesEmptyish(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsBytesEmptyish(tt.input)
+			result := IsBytesEmptyFieldValue(tt.input)
 			if result != tt.expected {
-				t.Errorf("IsBytesEmptyish(%q) = %v, want %v", tt.input, result, tt.expected)
+				t.Errorf("IsBytesEmptyFieldValue(%q) = %v, want %v", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -315,9 +315,9 @@ func TestIsBytesEmptyishHexLeadingZeros(t *testing.T) {
 				input = "0x" + string(zeros)
 			}
 
-			result := IsBytesEmptyish([]byte(input))
+			result := IsBytesEmptyFieldValue([]byte(input))
 			if result != tt.expected {
-				t.Errorf("IsBytesEmptyish(%q) = %v, want %v", input, result, tt.expected)
+				t.Errorf("IsBytesEmptyFieldValue(%q) = %v, want %v", input, result, tt.expected)
 			}
 		})
 	}
@@ -344,7 +344,7 @@ func BenchmarkIsBytesEmptyish(b *testing.B) {
 	for _, bm := range benchmarks {
 		b.Run(bm.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				_ = IsBytesEmptyish(bm.input)
+				_ = IsBytesEmptyFieldValue(bm.input)
 			}
 		})
 	}

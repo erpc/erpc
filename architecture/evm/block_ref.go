@@ -245,7 +245,7 @@ func ExtractBlockTimestampFromResponse(ctx context.Context, r *common.Normalized
 		return 0, err
 	}
 
-	if jrr.IsResultEmptyish(ctx) {
+	if r.ResultPresence(ctx) != common.ResultPresent {
 		return 0, nil
 	}
 
@@ -371,7 +371,7 @@ func extractRefFromJsonRpcResponse(ctx context.Context, req *common.NormalizedRe
 		common.SetTraceSpanError(span, errors.New("method config not found for "+rpcReq.Method+" when extracting block reference from json-rpc response"))
 		return "", 0, nil
 	}
-	if rpcResp.IsResultEmptyish(ctx) {
+	if rpcResp.ResultPresence(rpcReq.Method, ctx) != common.ResultPresent {
 		common.SetTraceSpanError(span, errors.New("no result found for method "+rpcReq.Method+" in json-rpc response when extracting block reference"))
 		return "", 0, nil
 	}

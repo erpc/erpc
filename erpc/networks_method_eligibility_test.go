@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,7 +20,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("drops ineligible upstreams preserving order", func(t *testing.T) {
 		ups := []common.Upstream{archive1, full1, archive2, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		require.Equal(t, 2, dropped)
 		require.Len(t, eligible, 2)
 		assert.Equal(t, "full-1", eligible[0].Id())
@@ -29,7 +29,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("returns input slice untouched when all are eligible", func(t *testing.T) {
 		ups := []common.Upstream{full1, archive1, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_getLogs")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_getLogs")
 		assert.Equal(t, 0, dropped)
 		// Same backing array, no copy: the selection-policy cache slice is
 		// passed through as-is on the hot path.
@@ -39,7 +39,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("all ineligible reports full drop", func(t *testing.T) {
 		ups := []common.Upstream{archive1, archive2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		assert.Equal(t, 2, dropped)
 		assert.Empty(t, eligible)
 		// The Forward call-site keeps the original list in this case so the
@@ -49,7 +49,7 @@ func TestFilterMethodEligible(t *testing.T) {
 
 	t.Run("does not mutate the input slice", func(t *testing.T) {
 		ups := []common.Upstream{full1, archive1, full2}
-		eligible, dropped := filterMethodEligible(ups, "eth_sendRawTransaction")
+		eligible, dropped := common.FilterMethodEligible(ups, "eth_sendRawTransaction")
 		require.Equal(t, 1, dropped)
 		require.Len(t, eligible, 2)
 		assert.Equal(t, "full-1", ups[0].Id())
@@ -98,26 +98,6 @@ func TestShouldHandleMethod_StatefulEligibility(t *testing.T) {
 	})
 }
 
-// sumCounterFamily returns the sum of every series in a counter family from
-// the default prometheus registry. Reading the family sum (rather than exact
-// label values) keeps the assertion robust to label changes; callers compare
-// before/after deltas around the code under test.
-func sumCounterFamily(t *testing.T, name string) float64 {
-	t.Helper()
-	mfs, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
-	var sum float64
-	for _, mf := range mfs {
-		if mf.GetName() != name {
-			continue
-		}
-		for _, m := range mf.GetMetric() {
-			sum += m.GetCounter().GetValue()
-		}
-	}
-	return sum
-}
-
 // TestNetworkConsensus_MethodIgnoredUpstreams_EndToEnd exercises the full
 // network path (real Network, real upstream registry, per-upstream HTTP
 // servers) for consensus over a mixed pool where some upstreams statically
@@ -140,7 +120,7 @@ func TestNetworkConsensus_MethodIgnoredUpstreams_EndToEnd(t *testing.T) {
 		upstreams[0].IgnoreMethods = []string{"eth_send*"}
 		upstreams[1].IgnoreMethods = []string{"eth_send*"}
 
-		waitCappedBefore := sumCounterFamily(t, "erpc_consensus_wait_capped_total")
+		waitCappedBefore := sumCounterCollector(t, telemetry.MetricConsensusWaitCapped)
 
 		runConsensusTest(t, consensusTestCase{
 			name:          "ignored_upstreams_excluded_wait_caps_not_armed",
@@ -180,7 +160,7 @@ func TestNetworkConsensus_MethodIgnoredUpstreams_EndToEnd(t *testing.T) {
 			},
 		})
 
-		assert.Equal(t, waitCappedBefore, sumCounterFamily(t, "erpc_consensus_wait_capped_total"),
+		assert.Equal(t, waitCappedBefore, sumCounterCollector(t, telemetry.MetricConsensusWaitCapped),
 			"wait caps must not fire when the only instant responses are method-ignored exclusions")
 	})
 

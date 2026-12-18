@@ -429,7 +429,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		lockKey := "test-lock-immediate"
 		lockTTL := 5 * time.Second
 
-		lock, err := connector.Lock(ctx, lockKey, lockTTL)
+		lock, err := connector.Lock(ctx, lockKey, lockTTL, 0)
 		require.NoError(t, err, "should acquire lock without issues")
 		require.NotNil(t, lock, "lock should not be nil")
 
@@ -446,7 +446,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// We use the connector itself to acquire the first lock to ensure it's set correctly by redsync
 		firstLockAttemptCtx, firstLockAttemptCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer firstLockAttemptCancel()
-		firstLock, err := connector.Lock(firstLockAttemptCtx, lockKey, firstLockTTL)
+		firstLock, err := connector.Lock(firstLockAttemptCtx, lockKey, firstLockTTL, 0)
 		require.NoError(t, err, "failed to acquire first lock for simulation")
 		require.NotNil(t, firstLock, "first lock for simulation should not be nil")
 
@@ -461,7 +461,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		secondLockAttemptCtx, secondLockAttemptCancel := context.WithTimeout(ctx, connector.cfg.LockRetryInterval.Duration()*3) // Allow for a couple of retries
 		defer secondLockAttemptCancel()
 
-		lock, err := connector.Lock(secondLockAttemptCtx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(secondLockAttemptCtx, lockKey, 5*time.Second, 0)
 		timeToAcquire := time.Since(start)
 
 		require.NoError(t, err, "should eventually acquire lock")
@@ -498,7 +498,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// Acquire a lock that will be held for a long time
 		holdingLockCtx, holdingLockCancel := context.WithTimeout(ctx, 10*time.Second)
 		defer holdingLockCancel()
-		longHoldLock, err := connector.Lock(holdingLockCtx, lockKey, 10*time.Second) // Held for 10s
+		longHoldLock, err := connector.Lock(holdingLockCtx, lockKey, 10*time.Second, 0) // Held for 10s
 		require.NoError(t, err, "failed to acquire long-hold lock")
 		defer func() { _ = longHoldLock.Unlock(context.Background()) }() // Ensure cleanup
 
@@ -509,7 +509,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		defer attemptCancel()
 
 		start := time.Now()
-		lock, err := connector.Lock(attemptCtx, lockKey, 5*time.Second) // Try to get for 5s, but parent ctx is shorter
+		lock, err := connector.Lock(attemptCtx, lockKey, 5*time.Second, 5*time.Second) // Try to get for 5s, but parent ctx is shorter
 		timeSpent := time.Since(start)
 
 		require.Error(t, err, "lock acquisition should fail")
@@ -540,7 +540,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// Acquire a lock that will be held
 		holdingLockCtx, holdingLockCancel := context.WithTimeout(ctx, 10*time.Second)
 		defer holdingLockCancel()
-		holdingLock, err := connector.Lock(holdingLockCtx, lockKey, 10*time.Second)
+		holdingLock, err := connector.Lock(holdingLockCtx, lockKey, 10*time.Second, 0)
 		require.NoError(t, err, "failed to acquire holding lock")
 		defer func() { _ = holdingLock.Unlock(context.Background()) }()
 
@@ -553,7 +553,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		}()
 
 		start := time.Now()
-		lock, err := connector.Lock(cancelCtx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(cancelCtx, lockKey, 5*time.Second, 5*time.Second)
 		timeSpent := time.Since(start)
 
 		require.Error(t, err, "lock acquisition should be cancelled")
@@ -574,7 +574,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// 1. Acquire the lock with a short TTL using the connector
 		firstLockCtx, firstLockCancel := context.WithTimeout(ctx, 2*time.Second) // Generous timeout for first acquisition
 		defer firstLockCancel()
-		lock1, err := connector.Lock(firstLockCtx, lockKey, shortHoldTTL)
+		lock1, err := connector.Lock(firstLockCtx, lockKey, shortHoldTTL, 0)
 		require.NoError(t, err, "Failed to acquire initial short-lived lock")
 		require.NotNil(t, lock1, "Initial short-lived lock should not be nil")
 
@@ -598,7 +598,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// 3. Attempt to acquire the lock again. It should succeed because the first one expired.
 		secondLockCtx, secondLockCancel := context.WithTimeout(ctx, 2*time.Second) // Generous timeout for second acquisition
 		defer secondLockCancel()
-		lock2, err := connector.Lock(secondLockCtx, lockKey, 5*time.Second) // New, longer TTL for the second lock
+		lock2, err := connector.Lock(secondLockCtx, lockKey, 5*time.Second, 0) // New, longer TTL for the second lock
 		require.NoError(t, err, "Should acquire lock after the first one expired")
 		require.NotNil(t, lock2, "Second lock should not be nil")
 
@@ -630,7 +630,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		// Goroutine 1 acquires the lock
 		lock1Ctx, lock1Cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer lock1Cancel()
-		lock1, err := connector.Lock(lock1Ctx, lockKey, 10*time.Second) // Hold for longer than unlock delay
+		lock1, err := connector.Lock(lock1Ctx, lockKey, 10*time.Second, 0) // Hold for longer than unlock delay
 		require.NoError(t, err, "goroutine 1 failed to acquire lock")
 		require.NotNil(t, lock1)
 
@@ -649,7 +649,7 @@ func TestRedisDistributedLocking(t *testing.T) {
 		defer lock2AttemptCancel()
 
 		start := time.Now()
-		lock2, err := connector.Lock(lock2AttemptCtx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(lock2AttemptCtx, lockKey, 5*time.Second, 2*time.Second)
 		timeToAcquire := time.Since(start)
 
 		require.NoError(t, err, "goroutine 2 failed to acquire lock")

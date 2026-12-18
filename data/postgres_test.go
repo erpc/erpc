@@ -172,7 +172,7 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 
 		lockKey := "pg-lock-immediate"
 		// TTL is not strictly used by pg_advisory_xact_lock, but pass a value for API compliance
-		lock, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "should acquire lock without issues")
 		require.NotNil(t, lock, "lock should not be nil")
 		require.False(t, lock.IsNil(), "lock.IsNil should be false")
@@ -193,12 +193,12 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		lockKey := "pg-lock-already-held"
 
 		// Goroutine 1 (main test goroutine) acquires the lock
-		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "lock1: should acquire lock")
 		require.NotNil(t, lock1)
 
 		// Goroutine 2 attempts to acquire the same lock
-		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.Error(t, err, "lock2: should fail to acquire lock as it is already held")
 		require.Nil(t, lock2, "lock2: should be nil as acquisition failed")
 		require.Contains(t, err.Error(), "already locked", "error message should indicate lock is already held")
@@ -214,14 +214,14 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		lockKey := "pg-lock-release-then-acquire"
 
 		// Acquire and release the lock first
-		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "lock1: initial acquisition should succeed")
 		require.NotNil(t, lock1)
 		err = lock1.Unlock(ctx)
 		require.NoError(t, err, "lock1: unlock should succeed")
 
 		// Attempt to acquire the lock again
-		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "lock2: acquisition should succeed after release")
 		require.NotNil(t, lock2)
 		err = lock2.Unlock(ctx)
@@ -234,13 +234,13 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		lockKey := "pg-lock-commit-release"
 
 		// Acquire lock (this starts a transaction)
-		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err)
 		pgLock1, ok := lock1.(*postgresLock)
 		require.True(t, ok)
 
 		// Try to acquire again (should fail as lock1's transaction holds it)
-		_, err = connector.Lock(ctx, lockKey, 1*time.Second)
+		_, err = connector.Lock(ctx, lockKey, 1*time.Second, 0)
 		require.Error(t, err, "second lock attempt should fail while first is active")
 
 		// Commit the transaction for lock1
@@ -248,7 +248,7 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		require.NoError(t, err)
 
 		// Now, acquiring the lock should succeed
-		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "should acquire lock after first transaction committed")
 		require.NotNil(t, lock2)
 		err = lock2.Unlock(ctx)
@@ -261,7 +261,7 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		lockKey := "pg-lock-rollback-release"
 
 		// Acquire lock (starts a transaction)
-		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock1, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err)
 		pgLock1, ok := lock1.(*postgresLock)
 		require.True(t, ok)
@@ -275,7 +275,7 @@ func TestPostgreSQLDistributedLocking(t *testing.T) {
 		}
 
 		// Now, acquiring the lock should succeed
-		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second)
+		lock2, err := connector.Lock(ctx, lockKey, 5*time.Second, 0)
 		require.NoError(t, err, "should acquire lock after first transaction rolled back")
 		require.NotNil(t, lock2)
 		err = lock2.Unlock(ctx)

@@ -1,6 +1,7 @@
 package common
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -26,13 +27,31 @@ var invariants = []Invariant{
 	InvariantPinsUnlinked, InvariantFinalHashChanged, InvariantLatestRegressed,
 }
 
-// ExportInvariants creates every invariant series of a network at 0, so a
-// network that never violated one still shows it holds. The series bypass
-// the counter handle cache, whose idle sweep would delete them.
+// tapPromiseMethods are the block reads erpc_tap_promise_broken_total
+// judges (§17): by number or by hash, eth_getLogs by blockHash.
+var tapPromiseMethods = []string{"eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getLogs"}
+
+// TapPromiseMethod reports whether erpc_tap_promise_broken_total judges
+// method's reads.
+func TapPromiseMethod(method string) bool { return slices.Contains(tapPromiseMethods, method) }
+
+// ExportInvariants creates every invariant series of a network at 0, and
+// every tap-promise series, so a network that never violated one still
+// shows it holds. The series bypass the counter handle cache, whose idle
+// sweep would delete them.
 func ExportInvariants(projectId, network string) {
 	for _, inv := range invariants {
 		telemetry.MetricChainTrackerInvariantViolationsTotal.WithLabelValues(projectId, network, string(inv))
 	}
+	for _, m := range tapPromiseMethods {
+		telemetry.MetricTapPromiseBrokenTotal.WithLabelValues(projectId, network, m)
+	}
+}
+
+// BreakTapPromise counts one read of method that answered null or missing
+// data for a block a tap of an instance sharing state already wrote.
+func BreakTapPromise(projectId, network, method string) {
+	telemetry.MetricTapPromiseBrokenTotal.WithLabelValues(projectId, network, method).Inc()
 }
 
 // ViolateInvariant counts one violation of inv and returns its log line,

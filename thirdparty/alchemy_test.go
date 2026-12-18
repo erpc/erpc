@@ -361,6 +361,20 @@ func TestAlchemyVendor_GetVendorSpecificErrorIfAny(t *testing.T) {
 		assert.Equal(t, "0x08c379a0", details["data"])
 	})
 
+	t.Run("http 200 code -32011 request limit reached is server-side not capacity", func(t *testing.T) {
+		err, _ := vendorErr(t, v, "eth_getLogs", http.StatusOK, -32011, "request limit reached", "")
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointServerSideException), "got %v", err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded), "must not classify HTTP 200 -32011 as 429 capacity: %v", err)
+		assert.True(t, common.IsRetryableTowardNetwork(err), "must remain retryable toward other upstreams")
+		assert.Equal(t, common.JsonRpcErrorServerSideException, normalizedCode(t, err))
+	})
+
+	t.Run("http 429 code -32011 falls through to generic capacity handling", func(t *testing.T) {
+		err, _ := vendorErr(t, v, "eth_getLogs", http.StatusTooManyRequests, -32011, "request limit reached", "")
+		assert.NoError(t, err, "real HTTP 429 must fall through to generic error normalizer")
+	})
+
 	err, details := vendorErr(t, v, "eth_getLogs", 400, 0, "Must be authenticated!", "d")
 	assert.NoError(t, err, "code 0 is not inspected")
 	assert.NotContains(t, details, "data")
@@ -432,7 +446,7 @@ func TestAlchemyVendor_FetchAlchemyNetworks(t *testing.T) {
 func TestAlchemyVendor_CreditUnitsEdgeCases(t *testing.T) {
 	t.Run("nil vendor and nil cache use built-in table", func(t *testing.T) {
 		var nilVendor *AlchemyVendor
-		assert.Equal(t, int64(26), common.ResolveCreditUnits(nilVendor.creditUnitsTable(), nil, "eth_call"))
+		assert.Equal(t, int64(26), common.ResolveCreditUnits(nilVendor.creditUnitsTable(nil), nil, "eth_call"))
 		bare := &AlchemyVendor{}
 		assert.Equal(t, int64(26), bare.CreditUnits(cuReq(t, "eth_call"), nil))
 		logger := zerolog.Nop()
@@ -450,7 +464,7 @@ func TestAlchemyVendor_CreditUnitsEdgeCases(t *testing.T) {
 		defer swapAlchemyCreditUnitsURL(t, orig)
 
 		v := CreateAlchemyVendor().(*AlchemyVendor)
-		primeRemoteCache(t, v.cuCache, srv.URL, map[string]int64{"eth_call": 1})
+		primeRemoteCache(t, v.cuCache, srv.URL, alchemyCreditTables{evm: map[string]int64{"eth_call": 1}})
 		logger := zerolog.Nop()
 		v.refreshCreditUnitsAsync(&logger)
 		assert.Equal(t, int64(1), v.CreditUnits(cuReq(t, "eth_call"), nil))
@@ -459,8 +473,10 @@ func TestAlchemyVendor_CreditUnitsEdgeCases(t *testing.T) {
 
 	t.Run("parser skips single-cell rows and keeps other sections out", func(t *testing.T) {
 		md := "# Trace API\n|trace_block|\n| trace_call | 30 |\n| **trace_filter** | 75 |\n|---|---|\n"
-		assert.Equal(t, map[string]int64{"trace_call": 30, "trace_filter": 75}, parseAlchemyCreditUnits(md))
-		assert.Empty(t, parseAlchemyCreditUnits("| eth_call | 1 |\n"), "rows before any allowlisted heading are ignored")
+		assert.Equal(t, map[string]int64{"trace_call": 30, "trace_filter": 75}, parseAlchemyCreditUnits(md).evm)
+		empty := parseAlchemyCreditUnits("| eth_call | 1 |\n")
+		assert.Empty(t, empty.evm, "rows before any allowlisted heading are ignored")
+		assert.Empty(t, empty.svm)
 	})
 
 	t.Run("fetch errors", func(t *testing.T) {
