@@ -67,6 +67,7 @@ type ConnectorAdapter struct {
 var (
 	_ data.Connector             = (*ConnectorAdapter)(nil)
 	_ data.HeadMeshConnector     = (*ConnectorAdapter)(nil)
+	_ data.HeadMeshRanker        = (*ConnectorAdapter)(nil)
 	_ data.CounterOwnerPersister = (*ConnectorAdapter)(nil)
 	_ data.PeerAdmissionNotifier = (*ConnectorAdapter)(nil)
 )
@@ -510,6 +511,57 @@ func (a *ConnectorAdapter) PublishSharedHead(ctx context.Context, key string, st
 
 func (a *ConnectorAdapter) TryAcquireHeadLease(ctx context.Context, key string, _ string, ttl time.Duration) (bool, error) {
 	return a.headLease.TryAcquire(ctx, key, ttl)
+}
+
+// HeadLeaseRank implements data.HeadMeshRanker. Returns active=true for
+// stateless HRW transports (DirectTransport, including single-pod scale-down
+// where self ranks 0) and active=false on brokered transports (e.g. Redis).
+func (a *ConnectorAdapter) HeadLeaseRank(key string) (int, bool) {
+	ranked, ok := a.headLease.RankOwners(key)
+	if !ok {
+		return -1, false
+	}
+	if a.mesh.IsFollowerOnly() {
+		return -1, true
+	}
+	self := a.mesh.Self()
+	selfID := self.ID
+	if selfID == "" {
+		selfID = self.Addr
+	}
+	for i, p := range ranked {
+		pid := p.ID
+		if pid == "" {
+			pid = p.Addr
+		}
+		if pid == selfID {
+			return i, true
+		}
+	}
+	return -1, true
+}
+
+// PeerLeaseRank implements data.HeadMeshRanker. Returns the peer's 0-based
+// HRW lease rank for key, or -1 if stateless ranking is inactive or peerID is
+// not an eligible lease owner.
+func (a *ConnectorAdapter) PeerLeaseRank(key, peerID string) int {
+	if peerID == "" {
+		return -1
+	}
+	ranked, ok := a.headLease.RankOwners(key)
+	if !ok {
+		return -1
+	}
+	for i, p := range ranked {
+		pid := p.ID
+		if pid == "" {
+			pid = p.Addr
+		}
+		if pid == peerID {
+			return i
+		}
+	}
+	return -1
 }
 
 func (a *ConnectorAdapter) dispatchHead(key string, st data.SharedHeadState) {

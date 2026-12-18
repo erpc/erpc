@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/telemetry"
@@ -1039,10 +1040,10 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		tr2, cands2 := makeClock()
 		pace := 220 * time.Millisecond
 		var (
-			p2ID, reschedID        string
-			p2Aim, p2Floor, gotAt  time.Time
-			sentLen, rungsLen      int
-			stillScheduled         bool
+			p2ID, reschedID       string
+			p2Aim, p2Floor, gotAt time.Time
+			sentLen, rungsLen     int
+			stillScheduled        bool
 		)
 		tr2.mb.put(trackerMsg{kind: msgCall, fn: func() {
 			c2 := &tr2.clock
@@ -1364,5 +1365,351 @@ func TestHeadClock_NoTightSpinOnSharedFreshOrBackoffAnswers(t *testing.T) {
 		asksA := n.asks["a"]
 		n.mu.Unlock()
 		assert.Equal(t, 1, asksA, "cold clock must back off after AskSharedFresh instead of tight-spinning")
+	})
+}
+
+type fakeMeshCoveredPoller struct {
+	common.EvmStatePoller
+	lastLocal time.Time
+	leaderAt  time.Time
+	covers    bool
+}
+
+func (p fakeMeshCoveredPoller) LatestAskAt() time.Time      { return p.lastLocal }
+func (p fakeMeshCoveredPoller) HeadMeshLeaderAt() time.Time { return p.leaderAt }
+func (p fakeMeshCoveredPoller) HeadMeshCovers(time.Time) bool {
+	return p.covers
+}
+
+func TestHeadClock_HeadMeshCoherence(t *testing.T) {
+	t.Run("clockAnswered AskSharedFresh does not double-fire or corrupt kEarly/off while AskInflight and AskFetched keep existing semantics", func(t *testing.T) {
+		raw10 := testHeader(10, testHash("a", 10), testHash("a", 9))
+		sh10, err := ParseSourceHeader(raw10)
+		require.NoError(t, err)
+
+		makeTracker := func() *ChainTracker {
+			n := newClockNet(t, "evm:clock-mesh-ans", laneVoter{id: "a", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true})
+			tr := n.c
+			now := time.Now()
+			tr.clock.sights = []clockSight{{number: 10, slot: 10, at: now.Add(-200 * time.Millisecond), from: now.Add(-200 * time.Millisecond)}}
+			tr.clock.fit = slices.Clone(tr.clock.sights)
+			tr.clock.target = 11
+			tr.clock.planned = true
+			tr.clock.ladder = true
+			tr.clock.off = 0.1
+			tr.clock.offSet = true
+			tr.clock.ups = map[string]*clockVoter{"a": {}}
+			tr.clock.taken = map[string]time.Time{}
+			return tr
+		}
+
+		// 1. AskSharedFresh below target: NO 0ms refire rung, NO kEarly/early corruption, c.off not pushed up.
+		trShared := makeTracker()
+		fShared := &clockFire{id: "a", sent: time.Now(), top: 10, kind: "probe"}
+		trShared.clock.sent = []*clockFire{fShared}
+		trShared.clockAnswered(trShared.clock.seq, fShared, common.HeadAnswer{
+			Outcome: common.AskSharedFresh,
+			At:      time.Now().Add(-50 * time.Millisecond),
+			Header:  sh10,
+		})
+		assert.Empty(t, trShared.clock.rungs, "AskSharedFresh must not schedule a 0ms refire rung")
+		assert.False(t, trShared.clock.kEarly, "AskSharedFresh must not set kEarly")
+		assert.False(t, trShared.clock.early, "AskSharedFresh must not set early")
+
+		offBefore := trShared.clock.off
+		now := time.Now()
+		trShared.clock.saw(11, now, now, HeaderShared, 250*time.Millisecond, 0)
+		assert.LessOrEqual(t, trShared.clock.off, offBefore, "skipped mesh probe must never push c.off upward")
+
+		// 2. AskInflight below target: MUST still insert one 0ms refire rung (again=true).
+		trInflight := makeTracker()
+		fInflight := &clockFire{id: "a", sent: time.Now(), top: 10, kind: "probe"}
+		trInflight.clock.sent = []*clockFire{fInflight}
+		trInflight.clockAnswered(trInflight.clock.seq, fInflight, common.HeadAnswer{
+			Outcome: common.AskInflight,
+			At:      time.Now().Add(-50 * time.Millisecond),
+			Header:  sh10,
+		})
+		require.Len(t, trInflight.clock.rungs, 1, "AskInflight must still refire once")
+		assert.True(t, trInflight.clock.rungs[0].again)
+		assert.Equal(t, "a", trInflight.clock.rungs[0].id)
+
+		// 3. AskFetched below target: MUST still set kEarly and early.
+		trFetched := makeTracker()
+		fFetched := &clockFire{id: "a", sent: time.Now(), top: 10, kind: "probe"}
+		trFetched.clock.sent = []*clockFire{fFetched}
+		trFetched.clockAnswered(trFetched.clock.seq, fFetched, common.HeadAnswer{
+			Outcome: common.AskFetched,
+			At:      time.Now(),
+			Header:  sh10,
+		})
+		assert.Empty(t, trFetched.clock.rungs)
+		assert.True(t, trFetched.clock.kEarly, "real AskFetched below target must set kEarly")
+		assert.True(t, trFetched.clock.early, "real AskFetched below target must set early")
+	})
+
+	t.Run("budget accounts for regional HeadMeshLeaderAt on mesh-covered paid vendors", func(t *testing.T) {
+		now := time.Now()
+		bt := 250 * time.Millisecond
+		paid := clockCandidate{
+			id: "paid-vendor",
+			poller: fakeMeshCoveredPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+				lastLocal:      time.Time{},               // follower never polled locally
+				leaderAt:       now.Add(-2 * time.Second), // leader fetched 2s ago
+				covers:         true,
+			},
+			interval: 10 * time.Second,
+		}
+		free := clockCandidate{
+			id: "free-node",
+			poller: fakeMeshCoveredPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+				lastLocal:      now.Add(-200 * time.Millisecond),
+			},
+			interval: 100 * time.Millisecond,
+		}
+		c := &headClock{ups: map[string]*clockVoter{}}
+		pool, until, strictWait := c.budget([]clockCandidate{paid, free}, now, bt, func(string) bool { return false })
+		assert.True(t, until.IsZero())
+		assert.False(t, strictWait)
+		require.Len(t, pool, 1, "10s mesh-covered paid vendor fetched 2s ago by leader must be excluded from probe pool")
+		assert.Equal(t, "free-node", pool[0].id)
+
+		// All-strict mesh-covered follower respects leader's last head in both
+		// strictBlocked() and budget()'s soonest sleep deadline (no 250ms spin).
+		paidStrict := paid
+		paidStrict.strict = true
+		assert.True(t, c.strictBlocked(paidStrict, now), "strict follower must account for HeadMeshLeaderAt")
+		poolStrict, untilStrict, strictWaitStrict := c.budget([]clockCandidate{paidStrict}, now, bt, func(string) bool { return false })
+		assert.Empty(t, poolStrict)
+		assert.True(t, strictWaitStrict)
+		assert.Equal(t, now.Add(8*time.Second), untilStrict, "all-strict mesh follower must sleep until leaderAt+interval, not at+bt")
+
+		// Once leader's last head ages past interval - bt, paid vendor regains budget.
+		paidStale := paid
+		paidStale.poller = fakeMeshCoveredPoller{
+			EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+			lastLocal:      time.Time{},
+			leaderAt:       now.Add(-10 * time.Second),
+			covers:         false,
+		}
+		pool2, _, strictWait2 := c.budget([]clockCandidate{paidStale, free}, now, bt, func(string) bool { return false })
+		assert.False(t, strictWait2)
+		require.Len(t, pool2, 2, "paid vendor must re-enter pool once regional leader head exceeds interval")
+
+		// Verify EvmStatePoller.HeadMeshLeaderAt() gating on real pollers:
+		// active trusted follower returns sharedLeaderAt; untrusted, observeOnly, and leader return zero.
+		hub := data.NewInMemoryHeadMeshHub()
+		en := true
+		obs := true
+		activeCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			KeyPrefix:     "leader-at-test",
+			LeaseTtl:      common.Duration(15 * time.Second),
+			FallbackAfter: common.Duration(500 * time.Millisecond),
+		}
+		obsCfg := &common.HeadMeshConfig{
+			Enabled:       &en,
+			ObserveOnly:   &obs,
+			KeyPrefix:     "leader-at-test",
+			LeaseTtl:      common.Duration(15 * time.Second),
+			FallbackAfter: common.Duration(500 * time.Millisecond),
+		}
+		upL := newMeshFakeUpstream("lat-up", "https://lat.example/rpc", 100)
+		upF := newMeshFakeUpstream("lat-up", "https://lat.example/rpc", 100)
+		upO := newMeshFakeUpstream("lat-up", "https://lat.example/rpc", 100)
+		pLeader, _ := newHeadMeshTestPoller(t, hub, "lat-leader", upL, activeCfg)
+		pFollower, _ := newHeadMeshTestPoller(t, hub, "lat-follower", upF, activeCfg)
+		pObserve, _ := newHeadMeshTestPoller(t, hub, "lat-observe", upO, obsCfg)
+
+		// Before headMeshTrustRun=3, follower returns zero.
+		ans := pLeader.Ask(t.Context(), common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		require.Eventually(t, func() bool {
+			pFollower.headMeshMu.RLock()
+			defer pFollower.headMeshMu.RUnlock()
+			return pFollower.sharedLeaderRun == 1
+		}, 2*time.Second, 5*time.Millisecond)
+		assert.True(t, pFollower.HeadMeshLeaderAt().IsZero(), "untrusted run < headMeshTrustRun must return zero")
+
+		for i := int64(1); i < headMeshTrustRun; i++ {
+			time.Sleep(15 * time.Millisecond)
+			upL.blockNum.Store(100 + i)
+			require.NoError(t, pLeader.Ask(t.Context(), common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll).Err)
+		}
+		require.Eventually(t, func() bool {
+			pFollower.headMeshMu.RLock()
+			fRun := pFollower.sharedLeaderRun
+			pFollower.headMeshMu.RUnlock()
+			pObserve.headMeshMu.RLock()
+			oRun := pObserve.sharedLeaderRun
+			pObserve.headMeshMu.RUnlock()
+			return fRun >= headMeshTrustRun && oRun >= headMeshTrustRun
+		}, 2*time.Second, 5*time.Millisecond)
+
+		pFollower.headMeshMu.RLock()
+		wantAt := pFollower.sharedLeaderAt
+		pFollower.headMeshMu.RUnlock()
+		assert.True(t, pFollower.HeadMeshLeaderAt().Equal(wantAt), "trusted active follower must expose sharedLeaderAt")
+		assert.True(t, pLeader.HeadMeshLeaderAt().IsZero(), "active leader must return zero HeadMeshLeaderAt")
+		assert.True(t, pObserve.HeadMeshLeaderAt().IsZero(), "observeOnly follower must return zero HeadMeshLeaderAt")
+	})
+
+	t.Run("planProbe schedules mesh-covered candidates past sk without subtracting clockUnknownRTT", func(t *testing.T) {
+		sk := time.Now().Add(time.Second)
+		coveredCand := clockCandidate{
+			id: "mesh-v1",
+			poller: fakeMeshCoveredPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+				covers:         true,
+			},
+		}
+		uncoveredCand := clockCandidate{
+			id: "local-v1",
+			poller: fakeMeshCoveredPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+				covers:         false,
+			},
+		}
+
+		// Unmeasured voter (rttOf == clockUnknownRTT == 150ms):
+		// mesh-covered voter MUST schedule AFTER sk at sk + clamp(bt/4, 25ms, 150ms),
+		// preserving aim == sk and setting meshHedged == true so fireRung retains
+		// probeVoterEligible / pickForProbe semantics.
+		cases := []struct {
+			bt        time.Duration
+			wantDelay time.Duration
+		}{
+			{bt: 50 * time.Millisecond, wantDelay: 25 * time.Millisecond},
+			{bt: 250 * time.Millisecond, wantDelay: 62500 * time.Microsecond},
+			{bt: 2 * time.Second, wantDelay: 150 * time.Millisecond},
+			{bt: 12 * time.Second, wantDelay: 150 * time.Millisecond},
+		}
+		for _, tc := range cases {
+			c := &headClock{ups: map[string]*clockVoter{}}
+			rung := c.planProbe([]clockCandidate{coveredCand}, sk, tc.bt, 0)
+			assert.Equal(t, "mesh-v1", rung.id)
+			assert.True(t, rung.aim.Equal(sk), "mesh-covered probe must preserve aim=sk for probeVoterEligible/pickForProbe")
+			assert.True(t, rung.meshHedged, "mesh-covered probe must set meshHedged=true")
+			assert.True(t, rung.at.Equal(sk.Add(tc.wantDelay)), "bt=%v: got at=%v want %v", tc.bt, rung.at.Sub(sk), tc.wantDelay)
+		}
+
+		// Non-covered unmeasured voter keeps exact existing sk - clockUnknownRTT scheduling with aim=sk.
+		cLocal := &headClock{ups: map[string]*clockVoter{}}
+		localRung := cLocal.planProbe([]clockCandidate{uncoveredCand}, sk, 250*time.Millisecond, 0)
+		assert.Equal(t, "local-v1", localRung.id)
+		assert.True(t, localRung.aim.Equal(sk))
+		assert.False(t, localRung.meshHedged)
+		assert.True(t, localRung.at.Equal(sk.Add(-clockUnknownRTT)))
+
+		// All-busy fallback path in planProbe also schedules past sk while preserving aim=sk and meshHedged=true.
+		cBusy := &headClock{
+			sights: []clockSight{{number: 10}},
+			ups: map[string]*clockVoter{
+				"mesh-v1": {out: &clockFire{top: 10}},
+			},
+		}
+		busyRung := cBusy.planProbe([]clockCandidate{coveredCand}, sk, 250*time.Millisecond, 0)
+		assert.Empty(t, busyRung.id)
+		assert.True(t, busyRung.aim.Equal(sk))
+		assert.True(t, busyRung.meshHedged)
+		assert.True(t, busyRung.at.Equal(sk.Add(62500*time.Microsecond)))
+
+		// P1-2: fireRung replacement for an all-busy mesh-hedged rung (id=="", aim==sk)
+		// must still use pickForProbe (skipping an over-cadence slow voter in favor of
+		// a cadence-capable fresh voter) instead of downgrading to pick().
+		bt := 250 * time.Millisecond
+		n := newClockNet(t, "evm:clock-mesh-pickforprobe",
+			laneVoter{id: "slow", interval: 10 * time.Second, rtt: 400 * time.Millisecond, polled: true},
+			laneVoter{id: "fast", interval: 10 * time.Second, rtt: 20 * time.Millisecond, polled: true},
+		)
+		tr := n.c
+		var firedID string
+		tr.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c := &tr.clock
+			c.ups["slow"] = &clockVoter{rtt: 400 * time.Millisecond, samples: 5, bounds: []holdBound{{d: 10 * time.Millisecond, held: true}}}
+			c.ups["fast"] = &clockVoter{rtt: 20 * time.Millisecond, samples: 5, bounds: []holdBound{{d: 10 * time.Millisecond, held: true}}}
+			now := time.Now()
+			cands := []clockCandidate{
+				{id: "slow", poller: fakeMeshCoveredPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), covers: true}},
+				{id: "fast", poller: fakeMeshCoveredPoller{EvmStatePoller: common.NewFakeEvmStatePoller(0, 0), covers: true}},
+			}
+			r := clockRung{at: now, aim: now.Add(-62500 * time.Microsecond), cadence: bt, kind: "probe", meshHedged: true}
+			tr.fireRung(cands, r, now, bt)
+			if len(c.sent) == 1 {
+				firedID = c.sent[0].id
+			}
+		}})
+		tr.Sync(t.Context())
+		assert.Equal(t, "fast", firedID, "mesh-hedged probe replacement must keep pickForProbe cadence filtering")
+	})
+
+	// P0-3 regression: 300 consecutive blocks delivered via HeaderShared on a
+	// follower must keep c.off stable (never monotonically decaying to -0.5),
+	// accumulate skipped_push cleanly, and space addTail retries after
+	// AskSharedFresh by >= max(meshProbeHedgeDelay(bt), bt/2).
+	t.Run("HeaderShared 300 blocks keeps c.off stable and spaces AskSharedFresh tail retries", func(t *testing.T) {
+		bt := 250 * time.Millisecond
+		n := newClockNet(t, "evm:clock-mesh-300",
+			laneVoter{id: "mesh-v1", interval: 10 * time.Second, rtt: 10 * time.Millisecond, polled: true},
+		)
+		tr := n.c
+		meshCand := clockCandidate{
+			id: "mesh-v1",
+			poller: fakeMeshCoveredPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(0, 0),
+				lastLocal:      time.Time{},
+				leaderAt:       time.Now(),
+				covers:         true,
+			},
+			interval: 10 * time.Second,
+		}
+
+		var offAfter300 float64
+		var skipsAfter300 int
+		var retryDelay time.Duration
+		tr.mb.put(trackerMsg{kind: msgCall, fn: func() {
+			c := &tr.clock
+			base := time.Now().Add(-300 * bt)
+			// Seed first sight.
+			c.saw(1, base, base, HeaderShared, bt, 0)
+			for k := uint64(2); k <= 301; k++ {
+				c.target = k
+				tr.plan([]clockCandidate{meshCand}, base.Add(time.Duration(k-1)*bt-bt/2), bt, 0)
+				at := base.Add(time.Duration(k-1) * bt)
+				c.saw(k, at, at, HeaderShared, bt, 0)
+			}
+			offAfter300 = c.off
+			skipsAfter300 = c.skips
+
+			// Simulate a hedged probe resolving via AskSharedFresh below target:
+			// addTail must space the next retry by >= max(meshProbeHedgeDelay(bt), bt/2)
+			// instead of spinning at tight tailGap.
+			c.target = 302
+			tr.plan([]clockCandidate{meshCand}, time.Now(), bt, 0)
+			c.rungs = nil
+			raw301 := testHeader(301, testHash("e", 301), testHash("e", 300))
+			sh301, err := ParseSourceHeader(raw301)
+			require.NoError(t, err)
+			now := time.Now()
+			f := &clockFire{id: "mesh-v1", sent: now, top: 301, kind: "probe"}
+			c.sent = []*clockFire{f}
+			tr.clockAnswered(c.seq, f, common.HeadAnswer{
+				Outcome: common.AskSharedFresh,
+				At:      now.Add(-50 * time.Millisecond),
+				Header:  sh301,
+			})
+			tr.addTail([]clockCandidate{meshCand}, now, bt, false)
+			require.Len(t, c.rungs, 1)
+			retryDelay = c.rungs[0].at.Sub(now)
+		}})
+		tr.Sync(t.Context())
+
+		assert.InDelta(t, 0.1, offAfter300, 1e-9, "300 HeaderShared blocks must not drift c.off down toward -0.5")
+		assert.Equal(t, 300, skipsAfter300, "every HeaderShared block arriving before hedged probe must count as skipped_push")
+		wantMinDelay := max(meshProbeHedgeDelay(bt), bt/2)
+		assert.GreaterOrEqual(t, retryDelay, wantMinDelay-5*time.Millisecond,
+			"addTail after AskSharedFresh must wait >= max(meshProbeHedgeDelay(bt), bt/2) (%v), got %v", wantMinDelay, retryDelay)
 	})
 }

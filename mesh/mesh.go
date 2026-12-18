@@ -278,6 +278,17 @@ func (l *Lease) Owner(key string) (discovery.Peer, bool) {
 	return l.mesh.tr.Owner(l.scope, l.namespace+"/"+key)
 }
 
+// RankOwners returns eligible lease owners for key ordered by deterministic
+// HRW priority when the underlying transport supports stateless local ranking
+// (DirectTransport). Returns (nil, false) on brokered transports (e.g. Redis).
+func (l *Lease) RankOwners(key string) ([]discovery.Peer, bool) {
+	ranker, ok := l.mesh.tr.(transport.LeaseRanker)
+	if !ok {
+		return nil, false
+	}
+	return ranker.RankLeaseOwners(l.scope, l.namespace+"/"+key), true
+}
+
 func (l *Lease) TryAcquire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
 	if l.mesh.IsFollowerOnly() {
 		return false, nil

@@ -54,6 +54,13 @@ type HeadMeshConnector interface {
 	TryAcquireHeadLease(ctx context.Context, key string, owner string, ttl time.Duration) (bool, error)
 }
 
+// HeadMeshRanker is optionally implemented by HeadMeshConnector backends with
+// deterministic local HRW ranking (direct P2P mesh).
+type HeadMeshRanker interface {
+	HeadLeaseRank(key string) (rank int, active bool)
+	PeerLeaseRank(key, peerID string) int
+}
+
 // SharedHeadVariable coordinates regional head-header sharing and leader
 // election for a single upstream key.
 type SharedHeadVariable interface {
@@ -62,6 +69,13 @@ type SharedHeadVariable interface {
 	TryAcquireLease(ctx context.Context, ttl time.Duration) (bool, error)
 	Latest() (SharedHeadState, bool)
 	Close()
+}
+
+// StatelessHeadLeaseChecker is optionally implemented by SharedHeadVariable
+// backends with deterministic local HRW ranking (direct P2P mesh).
+type StatelessHeadLeaseChecker interface {
+	HeadLeaseRank() (rank int, active bool)
+	PeerLeaseRank(peerID string) int
 }
 
 // HeadMeshRegistry is optionally implemented by SharedStateRegistry instances
@@ -236,11 +250,27 @@ func (v *sharedHeadVariable) Publish(ctx context.Context, state SharedHeadState,
 	return v.connector.PublishSharedHead(ctx, v.key, state, ttl)
 }
 
+var _ StatelessHeadLeaseChecker = (*sharedHeadVariable)(nil)
+
 func (v *sharedHeadVariable) TryAcquireLease(ctx context.Context, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		ttl = 15 * time.Second
 	}
 	return v.connector.TryAcquireHeadLease(ctx, v.key, v.registry.instanceId, ttl)
+}
+
+func (v *sharedHeadVariable) HeadLeaseRank() (int, bool) {
+	if ranker, ok := v.connector.(HeadMeshRanker); ok {
+		return ranker.HeadLeaseRank(v.key)
+	}
+	return -1, false
+}
+
+func (v *sharedHeadVariable) PeerLeaseRank(peerID string) int {
+	if ranker, ok := v.connector.(HeadMeshRanker); ok {
+		return ranker.PeerLeaseRank(v.key, peerID)
+	}
+	return -1
 }
 
 func (v *sharedHeadVariable) Latest() (SharedHeadState, bool) {

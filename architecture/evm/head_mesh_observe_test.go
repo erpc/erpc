@@ -202,9 +202,12 @@ func TestHeadMesh_DualRunShadowSideBySideWithActivePrimary(t *testing.T) {
 		return run >= headMeshTrustRun && ok && o.Header.Cursor().Number == uint64(800+headMeshTrustRun-1)
 	}, 2*time.Second, 5*time.Millisecond, "both live primary and side-by-side shadow head mesh must receive leader heads")
 
-	// Live primary Head Mesh still deduplicates follower polls AND reports HeadMeshCovers=true,
-	// while shadow side emits shadow_follower_skip + shadow_clock_skip metrics!
+	// Live primary Head Mesh still deduplicates follower polls AND reports HeadMeshCovers=true
+	// side-effect-free, while HeadMeshSkipClockTurn emits shadow_clock_skip metrics!
 	require.True(t, pFollower.HeadMeshCovers(time.Now()), "active primary head mesh must keep covering clock turns")
+	require.Equal(t, beforeShadowClock, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "dual-proj", pFollower.netLabel(), "shadow_clock_skip")),
+		"HeadMeshCovers must be side-effect-free and not increment shadow_clock_skip")
+	require.True(t, pFollower.HeadMeshSkipClockTurn(time.Now()), "HeadMeshSkipClockTurn must report coverage and emit shadow_clock_skip")
 	ansFollower := pFollower.Ask(ctx, common.HeadNeedHash, time.Second, time.Time{}, common.AskPoll)
 	require.NoError(t, ansFollower.Err)
 	require.Equal(t, common.AskSharedFresh, ansFollower.Outcome, "active primary head mesh must keep deduplicating follower polls")
@@ -220,4 +223,86 @@ func TestHeadMesh_DualRunShadowSideBySideWithActivePrimary(t *testing.T) {
 	equal := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "dual-proj", pFollower.netLabel(), "shadow_peer_equal"))
 	behind := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "dual-proj", pFollower.netLabel(), "shadow_peer_behind"))
 	require.Greater(t, ahead+equal+behind, float64(0), "shadow head arrival must record peer-vs-local freshness comparison")
+}
+
+func TestHeadMesh_ObserveOnlyOverDirectTransport(t *testing.T) {
+	ctx := t.Context()
+	en := true
+	obs := true
+	const (
+		interval      = 100 * time.Millisecond
+		fallbackAfter = 60 * time.Millisecond
+	)
+	activeCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		KeyPrefix:     "obs-direct",
+		LeaseTtl:      common.Duration(time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+	obsCfg := &common.HeadMeshConfig{
+		Enabled:       &en,
+		ObserveOnly:   &obs,
+		KeyPrefix:     "obs-direct",
+		LeaseTtl:      common.Duration(time.Second),
+		FallbackAfter: common.Duration(fallbackAfter),
+	}
+
+	makeUp := func() *meshFakeUpstream {
+		u := newMeshFakeUpstream("obs-direct-up", "https://obs-direct.example/rpc", 900)
+		u.cfg.Evm.StatePollerInterval = common.Duration(interval)
+		return u
+	}
+	pod0 := newDirectHeadMeshPod(t, "obs-dir-0", "obs-dir-cluster", makeUp(), activeCfg)
+	pod1 := newDirectHeadMeshPod(t, "obs-dir-1", "obs-dir-cluster", makeUp(), activeCfg)
+	connectDirectHeadMeshPods(t, pod0, pod1)
+
+	ranked := podsByHRWRank(t, []*directHeadMeshPod{pod0, pod1})
+	rank0, rank1 := ranked[0], ranked[1]
+	// Configure rank1 as ObserveOnly so we exercise stateless HRW follower observe-only mode.
+	rank1.poller.headMeshCfg = obsCfg
+
+	for i := int64(0); i < headMeshTrustRun; i++ {
+		rank0.up.blockNum.Store(900 + i)
+		ans := rank0.poller.Ask(ctx, common.HeadNeedHash, 10*time.Millisecond, time.Time{}, common.AskPoll)
+		require.NoError(t, ans.Err)
+		require.Equal(t, common.AskFetched, ans.Outcome)
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	require.Eventually(t, func() bool {
+		rank1.poller.headMeshMu.RLock()
+		defer rank1.poller.headMeshMu.RUnlock()
+		return rank1.poller.sharedLeaderRun >= headMeshTrustRun
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// ObserveOnly over DirectTransport must not mutate live intake, report HeadMeshCovers,
+	// or expose HeadMeshLeaderAt.
+	_, hadObs := rank1.intake.last()
+	require.False(t, hadObs)
+	require.True(t, rank1.poller.HeadMeshLeaderAt().IsZero())
+
+	beforeClockSkip := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "shadow_clock_skip"))
+	require.False(t, rank1.poller.HeadMeshCovers(time.Now()))
+	require.Equal(t, beforeClockSkip, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "shadow_clock_skip")),
+		"HeadMeshCovers must not emit shadow_clock_skip")
+	require.False(t, rank1.poller.HeadMeshSkipClockTurn(time.Now()))
+	require.Equal(t, beforeClockSkip+1, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "shadow_clock_skip")),
+		"HeadMeshSkipClockTurn must emit shadow_clock_skip once in observeOnly mode")
+
+	// AskPoll in observeOnly must still execute local upstream fetch and emit shadow_follower_skip.
+	beforeSkip := testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "shadow_follower_skip"))
+	ansObs := rank1.poller.Ask(ctx, common.HeadNeedHash, time.Second, time.Time{}, common.AskPoll)
+	require.NoError(t, ansObs.Err)
+	require.Equal(t, common.AskFetched, ansObs.Outcome)
+	require.Equal(t, int32(1), rank1.up.latestCalls.Load())
+	require.Greater(t, testutil.ToFloat64(telemetry.CounterHandle(telemetry.MetricHeadMeshEventsTotal, "test-proj", rank1.poller.netLabel(), "shadow_follower_skip")), beforeSkip)
+
+	// Even when rank0 stays silent past promoBudget, observeOnly rank1 must NEVER promote as backup.
+	time.Sleep(interval + fallbackAfter + 30*time.Millisecond)
+	ansAfterSilent := rank1.poller.Ask(ctx, common.HeadNeedHash, interval, time.Time{}, common.AskPoll)
+	require.NoError(t, ansAfterSilent.Err)
+	require.Equal(t, common.AskFetched, ansAfterSilent.Outcome)
+	rank1.poller.headMeshMu.RLock()
+	require.Zero(t, rank1.poller.headMeshBackupRank, "observeOnly pod must never promote as backup leader")
+	rank1.poller.headMeshMu.RUnlock()
 }
