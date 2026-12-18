@@ -2461,6 +2461,16 @@ func TranslateToJsonRpcException(err error) error {
 			nil,
 		)
 	}
+	// geth answers an unknown/expired filter id with -32000 "filter not found".
+	if HasErrorCode(err, ErrCodeFilterNotFound) {
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorCallException,
+			"filter not found",
+			err,
+			nil,
+		)
+	}
 	// geth answers a subscription it cannot serve with -32601; -32603 would
 	// read as a server fault worth retrying.
 	if HasErrorCode(err, ErrCodeNoSubscriptionSource) {
