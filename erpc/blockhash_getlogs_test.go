@@ -679,6 +679,69 @@ func TestEthGetLogs_BlockHash_SoftDeferSameSweepFallback(t *testing.T) {
 	assert.Equal(t, int64(1), archiveCalls.Load())
 }
 
+func TestEthGetLogs_BlockHash_DoesNotSoftSkipCheapGuardedForExpensivePeer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tipHash := "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1206"
+
+	prismSrv, prismCalls := startFakeEvmServerWithHeads(t, "0x4b0", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getLogs" {
+			return []map[string]any{{"blockNumber": "0x4b5", "blockHash": tipHash, "logIndex": "0x0"}}, nil
+		}
+		return nil, &jsonRpcErr{Code: -32000, Message: "missing"}
+	})
+	expensiveSrv, expensiveCalls := startFakeEvmServerWithHeads(t, "0x4b5", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getLogs" {
+			return []map[string]any{{"blockNumber": "0x4b5", "blockHash": tipHash, "logIndex": "0x0"}}, nil
+		}
+		return nil, &jsonRpcErr{Code: -32000, Message: "missing"}
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:       "a-prism",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: prismSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+				BlockAvailability: &common.EvmBlockAvailabilityConfig{
+					Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				},
+			},
+		},
+		{
+			Id:       "b-alchemy",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: expensiveSrv.URL,
+			Tags:     []string{"tier:expensive"},
+			Evm:      &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+	network.cfg.Evm.Integrity = &common.EvmIntegrityConfig{
+		EnforceGetLogsBlockRange: util.BoolPtr(true),
+	}
+	for _, u := range network.AllUpstreams() {
+		require.Eventually(t, func() bool {
+			return u.EvmStatePoller().LatestBlock() > 0
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	// Seed tipHash -> 1205 in routing memory so both preferUpstreams and checkBlockHashAvailability know bn=1205.
+	network.blockHashes.record(tipHash, 1205)
+
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"%s"}]}`, tipHash)))
+	req.SetNetwork(network)
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, "a-prism", resp.UpstreamId(), "cheap guarded upstream must NOT be soft-skipped in favor of a tier:expensive peer")
+	resp.Release()
+	assert.Equal(t, int64(1), prismCalls.Load())
+	assert.Equal(t, int64(0), expensiveCalls.Load(), "tier:expensive peer must receive zero calls when cheap guarded peer serves the block")
+}
+
 func TestPreferUpstreams_EthGetLogsNoHeadCreditForGuardedAndFreshlyBehindBackOrder(t *testing.T) {
 	ctx := context.Background()
 	logger := zerolog.Nop()
@@ -733,17 +796,52 @@ func TestPreferUpstreams_EthGetLogsNoHeadCreditForGuardedAndFreshlyBehindBackOrd
 		gotCall := nw.preferUpstreams(ctx, callReq, "eth_call", ups, 102, false)
 		assert.Equal(t, []string{"prism-stale", "alchemy-holder"}, ids(gotCall), "eth_call keeps optimistic HeadCredit")
 
-		// eth_getLogs: NO optimistic HeadCredit for isHeadUpperBound -> trueHolder moves ahead!
-		logsReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x66","toBlock":"0x66"}]}`))
-		gotLogs := nw.preferUpstreams(ctx, logsReq, "eth_getLogs", ups, 102, false)
-		assert.Equal(t, []string{"alchemy-holder", "prism-stale"}, ids(gotLogs),
-			"eth_getLogs must NOT grant optimistic HeadCredit to upper.latestBlockMinus: 0")
+		// Numbered eth_getLogs({fromBlock, toBlock}): keeps normal #1752 HeadCredit so
+		// fast local guarded stores (e.g. prism-monad) are not demoted behind slower
+		// unbounded peers on near-tip finalized reads.
+		numberedLogsReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getLogs","params":[{"fromBlock":"0x66","toBlock":"0x66"}]}`))
+		gotNumberedLogs := nw.preferUpstreams(ctx, numberedLogsReq, "eth_getLogs", ups, 102, false)
+		assert.Equal(t, []string{"prism-stale", "alchemy-holder"}, ids(gotNumberedLogs),
+			"numbered eth_getLogs must keep #1752 HeadCredit for upper.latestBlockMinus: 0")
 
-		// Interpolated/zero-bn branch (bn == 0, effBn == 102): eth_getLogs also withholds HeadCredit.
-		logsReqZeroBn := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x66","toBlock":"0x66"}]}`))
-		logsReqZeroBn.SetEvmBlockNumber(int64(102))
-		gotLogsZeroBn := nw.preferUpstreams(ctx, logsReqZeroBn, "eth_getLogs", ups, 0, false)
-		assert.Equal(t, []string{"alchemy-holder", "prism-stale"}, ids(gotLogsZeroBn))
+		// EIP-234 eth_getLogs({blockHash}): NO optimistic HeadCredit for isHeadUpperBound
+		// among same-cost peers -> trueHolder moves ahead of stale guarded store!
+		bhLogsReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"blockHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}`))
+		gotBHLogs := nw.preferUpstreams(ctx, bhLogsReq, "eth_getLogs", ups, 102, false)
+		assert.Equal(t, []string{"alchemy-holder", "prism-stale"}, ids(gotBHLogs),
+			"blockHash eth_getLogs must NOT grant optimistic HeadCredit to upper.latestBlockMinus: 0 among same-tier peers")
+
+		// EIP-234 eth_getLogs({blockHash}) with cost tiering: tier:expensive trueHolder
+		// must NEVER jump ahead of a cheaper (!tier:expensive) guarded upstream, while
+		// a cheap trueHolder still jumps ahead of the stale guarded upstream.
+		expensiveHolder := common.NewFakeUpstream("alchemy-expensive",
+			common.WithFakeUpstreamNetworkID("evm:8453"),
+			common.WithEvmStatePoller(&timedReportPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(102, 90),
+				reportAt:       freshAt,
+			}),
+		)
+		expensiveHolder.Config().Tags = []string{"tier:expensive"}
+		mt.SetLatestBlockNumber(expensiveHolder, 102, 0)
+
+		cheapHolder := common.NewFakeUpstream("fleet-cheap",
+			common.WithFakeUpstreamNetworkID("evm:8453"),
+			common.WithEvmStatePoller(&timedReportPoller{
+				EvmStatePoller: common.NewFakeEvmStatePoller(102, 90),
+				reportAt:       freshAt,
+			}),
+		)
+		mt.SetLatestBlockNumber(cheapHolder, 102, 0)
+
+		// Cheap guarded first, expensive holder second -> expensive must stay behind cheap!
+		gotNoSpill := nw.preferUpstreams(ctx, bhLogsReq, "eth_getLogs", []common.Upstream{guardedStale, expensiveHolder}, 102, false)
+		assert.Equal(t, []string{"prism-stale", "alchemy-expensive"}, ids(gotNoSpill),
+			"blockHash eth_getLogs must NEVER promote tier:expensive ahead of !tier:expensive")
+
+		// Cheap guarded, cheap holder, expensive holder -> cheap holder jumps ahead of cheap guarded, expensive stays last!
+		gotCheapFirst := nw.preferUpstreams(ctx, bhLogsReq, "eth_getLogs", []common.Upstream{guardedStale, cheapHolder, expensiveHolder}, 102, false)
+		assert.Equal(t, []string{"fleet-cheap", "prism-stale", "alchemy-expensive"}, ids(gotCheapFirst),
+			"cheap proved holder moves ahead of stale cheap guarded store while tier:expensive stays last")
 	})
 
 	t.Run("P1-1/P1-2/P1-5 4-bucket partition on eth_getLogs protects healthy peers from stalled/benched/lagging and is race-free", func(t *testing.T) {

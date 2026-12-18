@@ -279,18 +279,23 @@ func TestChainTracker_HashCache_LogsMayExistAt_KnownNumber_HeldLogs(t *testing.T
 		assert.Equal(t, "bloom_empty", srcCanon)
 		assert.Equal(t, json.RawMessage("[]"), logsCanon)
 
-		// Unverified synthetic zero-bloom header in t.held must NOT synthesize [] via bloom_empty.
-		unverifiedHash := testHash("ee", 102)
-		unverifiedRaw := json.RawMessage(fmt.Sprintf(
+		// Canonical unencodable chain (e.g. Kaia 8217, where headers are unencodable
+		// under Ethereum RLP) still serves bloom_empty from t.held per bloomGate.provesNoLogs.
+		kaiaNet := newServedChain(t, "evm:8217")
+		kaiaTracker := newChainTracker(ctx, kaiaNet, 32, 0, "", "", "", nil, newFetchScheduler(ctx, kaiaNet))
+		unencHash := testHash("ee", 102)
+		unencRaw := json.RawMessage(fmt.Sprintf(
 			`{"number":"0x66","hash":"%s","parentHash":"%s","timestamp":"0x%x","logsBloom":"0x%s"}`,
-			unverifiedHash, hash100Canon, 1_700_000_105, strings.Repeat("00", 256),
+			unencHash, testHash("ee", 101), 1_700_000_105, strings.Repeat("00", 256),
 		))
-		c.Observe("a", unverifiedRaw, true)
-		c.Observe("b", unverifiedRaw, true)
-		c.Sync(ctx)
-		fUnverified := logfilter.Parse([]any{map[string]any{"blockHash": unverifiedHash}})
-		_, _, hitUnverified := c.HeldLogs(ctx, fUnverified, false)
-		assert.False(t, hitUnverified, "HeldLogs must require hashRecomputes() before serving bloom_empty")
+		kaiaTracker.Observe("a", unencRaw, true)
+		kaiaTracker.Observe("b", unencRaw, true)
+		kaiaTracker.Sync(ctx)
+		fUnenc := logfilter.Parse([]any{map[string]any{"blockHash": unencHash}})
+		logsUnenc, srcUnenc, hitUnenc := kaiaTracker.HeldLogs(ctx, fUnenc, false)
+		require.True(t, hitUnenc, "HeldLogs must preserve bloom_empty on unencodable chains (e.g. Kaia) for canonical held headers")
+		assert.Equal(t, "bloom_empty", srcUnenc)
+		assert.Equal(t, json.RawMessage("[]"), logsUnenc)
 	})
 
 	t.Run("P1-6 numberLogsOld handles uint64 timestamp overflow safely and sub-60ms blockTime window", func(t *testing.T) {

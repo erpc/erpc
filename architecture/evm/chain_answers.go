@@ -277,9 +277,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 			if pin, pinned := t.View().PinAt(h.number); pinned && pin.Hash != hash {
 				return nil, "", false
 			}
-			// Require hash recomputation before synthesizing [] via bloom_empty
-			// directly to clients so an unverified zero bloom is never trusted.
-			if h.hashRecomputes() && provesNoLogs(h) {
+			if provesNoLogs(h) {
 				if shadow {
 					return nil, "bloom_empty", true
 				}
@@ -376,7 +374,7 @@ func (t *ChainTracker) heldLogs(ctx context.Context, f *logfilter.LogsFilter, al
 		}
 		h := t.heldHeader(c.Hash)
 		if h != nil {
-			if h.hashRecomputes() && provesNoLogs(h) {
+			if provesNoLogs(h) {
 				usedBloomEmpty = true
 				continue
 			}

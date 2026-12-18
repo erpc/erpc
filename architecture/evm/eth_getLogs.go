@@ -98,6 +98,30 @@ func getLogsConcreteRangeSize(ctx context.Context, rpcReq *common.JsonRpcRequest
 	return 0, false
 }
 
+// GetLogsBlockHash returns the EIP-234 filter blockHash string carried by an
+// eth_getLogs request, or "" when the request is a numbered/tag range or not a
+// valid eth_getLogs filter object. Performs no network I/O and never mutates rq.
+func GetLogsBlockHash(ctx context.Context, rq *common.NormalizedRequest) string {
+	if rq == nil {
+		return ""
+	}
+	jrq, err := rq.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return ""
+	}
+	jrq.RLockWithTrace(ctx)
+	defer jrq.RUnlock()
+	if len(jrq.Params) < 1 {
+		return ""
+	}
+	filter, ok := jrq.Params[0].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	bh, _ := filter["blockHash"].(string)
+	return bh
+}
+
 func buildGetLogsByBlockHashRequest(blockHash string, address interface{}, topics interface{}) (*common.JsonRpcRequest, error) {
 	filter := map[string]interface{}{
 		"blockHash": blockHash,
