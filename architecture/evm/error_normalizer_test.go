@@ -1593,6 +1593,89 @@ func TestGetVendorSpecificErrorIfAny_RespondingUpstreamAndNilSafety(t *testing.T
 	})
 }
 
+func TestExtractJsonRpcError_SimulateBlockGasLimitAndBaseFeeCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("eth_simulateV1 -38015 reth wording beats vendor and capacity limit-exceeded rules", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_simulateV1","params":[],"id":1}`))
+		vendorCap := &stubErrorVendor{err: common.NewErrEndpointCapacityExceeded(fmt.Errorf("vendor limit exceeded"))}
+		up := &stubErrorUpstream{vendor: vendorCap}
+		nr := common.NewNormalizedResponse().WithRequest(req).SetUpstream(up)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-38015, "Block gas limit exceeded by the block's transactions", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, up)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+			t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+		}
+		if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+			t.Fatalf("expected -38015 non-retryable, got %v", err)
+		}
+		var jre *common.ErrJsonRpcExceptionInternal
+		if !errors.As(err, &jre) || jre.NormalizedCode() != -38015 || jre.OriginalCode() != -38015 {
+			t.Fatalf("expected preserved code -38015, got %#v", jre)
+		}
+	})
+
+	t.Run("eth_simulateV1 -38015 geth wording is non-retryable execution exception", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_simulateV1","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-38015, "block gas limit reached: remaining: 100, required: 200", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+			t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+		}
+		if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+			t.Fatalf("expected -38015 non-retryable, got %v", err)
+		}
+		var jre *common.ErrJsonRpcExceptionInternal
+		if !errors.As(err, &jre) || jre.NormalizedCode() != -38015 || jre.OriginalCode() != -38015 {
+			t.Fatalf("expected preserved code -38015, got %#v", jre)
+		}
+	})
+
+	t.Run("less than block base fee on eth_call is non-retryable execution exception", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"max fee per gas less than block base fee: address 0x1, maxFeePerGas: 1, baseFee: 2",
+			"fee cap less than block base fee",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+				t.Fatalf("msg=%q: expected ErrEndpointExecutionException, got %T: %v", msg, err, err)
+			}
+			if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("msg=%q: expected non-retryable on eth_call, got %v", msg, err)
+			}
+		}
+	})
+
+	t.Run("less than block base fee on eth_sendRawTransaction stays retryable toward network", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, "max fee per gas less than block base fee", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+			t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+		}
+		if !common.IsRetryableTowardNetwork(err) {
+			t.Fatalf("expected retryable toward network on eth_sendRawTransaction, got %v", err)
+		}
+	})
+}
+
 type stubErrorVendor struct {
 	common.Vendor
 	err error
