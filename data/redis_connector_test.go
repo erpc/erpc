@@ -291,7 +291,8 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 // rejects such stale states (shared_state_variable.go), so the transport need not.
 func awaitCounter(t *testing.T, updates <-chan CounterInt64State, want, seed CounterInt64State, msg string) {
 	t.Helper()
-	deadline := time.After(5 * time.Second)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for {
 		select {
 		case st := <-updates:
@@ -300,7 +301,7 @@ func awaitCounter(t *testing.T, updates <-chan CounterInt64State, want, seed Cou
 			}
 			assert.Equal(t, want, st, msg)
 			return
-		case <-deadline:
+		case <-timer.C:
 			t.Fatalf("%s: not delivered", msg)
 		}
 	}
