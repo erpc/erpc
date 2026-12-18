@@ -929,6 +929,10 @@ type NetworkDefaults struct {
 	CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty" json:"cacheKeySuffix"`
 	Failover           *FailoverConfig          `yaml:"failover,omitempty" json:"failover"`
 	MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
+	// MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+	// counted after gzip decompression (0 or unset = unlimited). Reading
+	// aborts as soon as the limit is crossed.
+	MaxResponseBytes *int64 `yaml:"maxResponseBytes,omitempty" json:"maxResponseBytes"`
 }
 
 // FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -985,6 +989,7 @@ func (n *NetworkDefaults) UnmarshalYAML(unmarshal func(interface{}) error) error
 		CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty"`
 		Failover           *FailoverConfig          `yaml:"failover,omitempty"`
 		MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty"`
+		MaxResponseBytes   *int64                   `yaml:"maxResponseBytes,omitempty"`
 	}
 
 	var old oldNetworkDefaults
@@ -1003,6 +1008,7 @@ func (n *NetworkDefaults) UnmarshalYAML(unmarshal func(interface{}) error) error
 	n.Svm = old.Svm
 	n.Failover = old.Failover
 	n.MaxClientBatchSize = old.MaxClientBatchSize
+	n.MaxResponseBytes = old.MaxResponseBytes
 
 	if old.Failsafe != nil {
 		// Ensure MatchMethod has a default value for backward compatibility
@@ -3150,6 +3156,11 @@ type NetworkConfig struct {
 	// Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
 	// eRPC itself sends to an upstream.
 	MaxClientBatchSize *int `yaml:"maxClientBatchSize,omitempty" json:"maxClientBatchSize"`
+	// MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+	// counted after gzip decompression. Unset inherits networkDefaults; unset
+	// there or 0 means no limit. Reading stops as soon as the limit is crossed
+	// so oversized responses cannot exhaust proxy memory.
+	MaxResponseBytes *int64 `yaml:"maxResponseBytes,omitempty" json:"maxResponseBytes"`
 	// PollDemandCooldown is how long the network's upstreams keep their state
 	// polls after its last client request on this instance (spec §6.8 poll
 	// demand).
@@ -3187,6 +3198,15 @@ func (n *NetworkConfig) MultiplexingEnabled() bool {
 		return true
 	}
 	return *n.Multiplexing
+}
+
+// MaxResponseBytesLimit returns the configured per-response byte cap, or 0
+// when unlimited.
+func (n *NetworkConfig) MaxResponseBytesLimit() int64 {
+	if n == nil || n.MaxResponseBytes == nil || *n.MaxResponseBytes <= 0 {
+		return 0
+	}
+	return *n.MaxResponseBytes
 }
 
 // UnmarshalYAML provides backward compatibility for old single failsafe object format
@@ -3227,6 +3247,7 @@ func (n *NetworkConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		CacheKeySuffix     string                   `yaml:"cacheKeySuffix,omitempty"`
 		Failover           *FailoverConfig          `yaml:"failover,omitempty"`
 		MaxClientBatchSize *int                     `yaml:"maxClientBatchSize,omitempty"`
+		MaxResponseBytes   *int64                   `yaml:"maxResponseBytes,omitempty"`
 	}
 
 	var old oldNetworkConfig
@@ -3249,6 +3270,7 @@ func (n *NetworkConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	n.CacheKeySuffix = old.CacheKeySuffix
 	n.Failover = old.Failover
 	n.MaxClientBatchSize = old.MaxClientBatchSize
+	n.MaxResponseBytes = old.MaxResponseBytes
 
 	if old.Failsafe != nil {
 		// Ensure MatchMethod has a default value for backward compatibility

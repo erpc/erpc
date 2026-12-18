@@ -1924,6 +1924,8 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		case a := <-answers:
 			out--
 			switch {
+			case a.err != nil && common.HasErrorCode(a.err, common.ErrCodeEndpointResponseTooLarge):
+				return done("maybe_too_large", nil, a.err)
 			case a.err != nil, a.r.IsObjectNull():
 				next = true
 			case a.r.ResultPresence(ctx) == common.ResultPresent:
@@ -2174,7 +2176,7 @@ func (n *Network) nullSweep(
 	next func() (common.Upstream, error),
 	attempted map[string]struct{},
 	send func(context.Context, common.Upstream) (*common.NormalizedResponse, error),
-) *common.NormalizedResponse {
+) (*common.NormalizedResponse, error) {
 	ctx, span := common.StartSpan(ctx, "Network.nullSweep")
 	defer span.End()
 
@@ -2310,7 +2312,7 @@ func (n *Network) nullSweep(
 			freeDedupTwins()
 		}
 		span.SetAttributes(attribute.Int("asked", 0), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
-		return nil
+		return nil, nil
 	}
 
 	sweepCtx, cancel := context.WithCancel(ctx)
@@ -2364,9 +2366,14 @@ func (n *Network) nullSweep(
 		if a.qualAtLaunch {
 			inFlightQual--
 		}
+		if a.err != nil && common.HasErrorCode(a.err, common.ErrCodeEndpointResponseTooLarge) {
+			freeUnlaunched()
+			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "response_too_large"))
+			return nil, a.err
+		}
 		if a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultPresent {
 			span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "found"))
-			return a.r
+			return a.r, nil
 		}
 		cleanNull := a.err == nil && a.r != nil && !a.r.IsObjectNull() && a.r.ResultPresence(ctx) == common.ResultAbsent
 
@@ -2381,7 +2388,7 @@ func (n *Network) nullSweep(
 						freeDedupTwins()
 					}
 					span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null_quorum"))
-					return nil
+					return nil, nil
 				}
 			}
 			if sweepCtx.Err() != nil {
@@ -2413,7 +2420,7 @@ func (n *Network) nullSweep(
 		freeDedupTwins()
 	}
 	span.SetAttributes(attribute.Int("asked", nextIdx), attribute.Int("dedup_skipped", dedupSkipped), attribute.String("outcome", "null"))
-	return nil
+	return nil, nil
 }
 
 // logsHedgeDelay is how long the logs probe waits on holder v before it
@@ -3770,7 +3777,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				n.noteBlockHash(ctx, req, resp)
 			}
 			if mlx != nil {
-				mlx.Close(ctx, resp, err)
+				n.closeMultiplexer(ctx, mlx, resp, err)
 			}
 			forwardSpan.SetAttributes(attribute.Bool("cache.hit", true))
 			return resp, err
@@ -3792,7 +3799,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		err := common.NewErrNoUpstreamsFound(n.projectId, n.networkId)
 		common.SetTraceSpanError(forwardSpan, err)
 		if mlx != nil {
-			mlx.Close(ctx, nil, err)
+			n.closeMultiplexer(ctx, mlx, nil, err)
 		}
 		return nil, err
 	}
@@ -3852,7 +3859,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			}
 			common.SetTraceSpanError(forwardSpan, err)
 			if mlx != nil {
-				mlx.Close(ctx, nil, err)
+				n.closeMultiplexer(ctx, mlx, nil, err)
 			}
 			return nil, err
 		}
@@ -3861,14 +3868,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		forwardSpan.SetAttributes(attribute.Bool("future_block.short_circuit", true))
 		n.countRefusal(ctx, req, resp, nil, sent)
 		if mlx != nil {
-			mlx.Close(ctx, resp, nil)
+			n.closeMultiplexer(ctx, mlx, resp, nil)
 		}
 		return resp, nil
 	}
 	if err := n.refuseFutureRange(req, method); err != nil {
 		common.SetTraceSpanError(forwardSpan, err)
 		if mlx != nil {
-			mlx.Close(ctx, nil, err)
+			n.closeMultiplexer(ctx, mlx, nil, err)
 		}
 		return nil, err
 	}
@@ -3878,7 +3885,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if err := evm.DecideTagState(ctx, n, req); err != nil {
 			common.SetTraceSpanError(forwardSpan, err)
 			if mlx != nil {
-				mlx.Close(ctx, nil, err)
+				n.closeMultiplexer(ctx, mlx, nil, err)
 			}
 			return nil, err
 		}
@@ -3903,12 +3910,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if handled, resp, err := n.architectureHandler.HandleNetworkPreForward(ctx, n, upsList, req); handled {
 			if err != nil {
 				if mlx != nil {
-					mlx.Close(ctx, nil, err)
+					n.closeMultiplexer(ctx, mlx, nil, err)
 				}
 				return nil, err
 			}
 			if mlx != nil {
-				mlx.Close(ctx, resp, nil)
+				n.closeMultiplexer(ctx, mlx, resp, nil)
 			}
 			return resp, nil
 		}
@@ -3917,7 +3924,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// 3) Check if we should handle this method on this network
 	if err := n.shouldHandleMethod(req, method, upsList); err != nil {
 		if mlx != nil {
-			mlx.Close(ctx, nil, err)
+			n.closeMultiplexer(ctx, mlx, nil, err)
 		}
 		return nil, err
 	}
@@ -3925,7 +3932,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// 3) Apply rate limits
 	if err := n.acquireRateLimitPermit(ctx, req); err != nil {
 		if mlx != nil {
-			mlx.Close(ctx, nil, err)
+			n.closeMultiplexer(ctx, mlx, nil, err)
 		}
 		return nil, err
 	}
@@ -4542,7 +4549,21 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					}
 					if !acceptEmpty && presence == common.ResultAbsent && !oneUpstreamOnly && !failsafeExecutor.runsConsensus(effectiveReq) && evm.NullTxLookupOn(n, effectiveReq) {
-						found := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
+						found, sweepErr := n.nullSweep(loopCtx, effectiveReq, method, u, nextUpstream, attempted, send)
+						if sweepErr != nil {
+							if r != nil {
+								effectiveReq.ClearLastValidResponseIf(r)
+								r.Release()
+							}
+							if bestResp != nil {
+								effectiveReq.ClearLastValidResponseIf(bestResp)
+								bestResp.Release()
+								bestResp = nil
+							}
+							common.SetTraceSpanError(loopSpan, sweepErr)
+							loopSpan.End()
+							return nil, sweepErr
+						}
 						if found == nil {
 							// No upstream left found it: the leg's answer
 							// is this null, and the hedge's verdict waits
@@ -4580,6 +4601,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				// and retryable execution exceptions ask the next upstream immediately.
 				if (common.IsClientError(err) && !common.IsExplicitlyRetryableTowardNetwork(err)) ||
 					(common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) && !common.IsRetryableExecutionException(err)) {
+					if bestResp != nil && common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge) {
+						effectiveReq.ClearLastValidResponseIf(bestResp)
+						bestResp.Release()
+						bestResp = nil
+					}
 					common.SetTraceSpanError(loopSpan, err)
 					loopSpan.End()
 					return nil, err
@@ -4891,10 +4917,22 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// we should still return reverted error, even though there was an empty response before.
 		if failsafeExecutor.runsConsensus(req) {
 			if mlx != nil {
-				mlx.Close(ctx, nil, translatedErr)
+				n.closeMultiplexer(ctx, mlx, nil, translatedErr)
 			}
 			// LVR is a borrowed pointer — consensus executor owns releasing all participant
 			// responses (winners and losers). Just drop our reference to avoid dangling pointer.
+			req.ClearLastValidResponse()
+			n.countRefusal(ctx, req, nil, translatedErr, sent)
+			return nil, translatedErr
+		}
+
+		// Do not let an earlier empty/unaccepted LastValidResponse mask an
+		// attributed terminal response-size cap violation: the oversized
+		// upstream proved non-empty data exists beyond maxResponseBytes.
+		if common.HasErrorCode(translatedErr, common.ErrCodeEndpointResponseTooLarge) {
+			if mlx != nil {
+				n.closeMultiplexer(ctx, mlx, nil, translatedErr)
+			}
 			req.ClearLastValidResponse()
 			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
@@ -4920,7 +4958,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			resp.SetHedges(s.Hedges)
 		} else {
 			if mlx != nil {
-				mlx.Close(ctx, nil, translatedErr)
+				n.closeMultiplexer(ctx, mlx, nil, translatedErr)
 			}
 			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
@@ -5052,7 +5090,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 
 	if mlx != nil {
-		mlx.Close(ctx, resp, nil)
+		n.closeMultiplexer(ctx, mlx, resp, nil)
 	}
 
 	// LVR is a borrowed pointer — consensus executor owns releasing non-winner responses.
@@ -5770,6 +5808,7 @@ func (n *Network) handleMultiplexing(ctx context.Context, lg *zerolog.Logger, re
 			continue
 		}
 
+		inf.followers++
 		inf.copyWg.Add(1)
 		inf.mu.Unlock()
 
@@ -5845,6 +5884,11 @@ func (n *Network) waitForMultiplexResult(ctx context.Context, mlx *Multiplexer, 
 		}
 		return out, resultErr
 	case <-ctx.Done():
+		mlx.mu.Lock()
+		if !mlx.closed && mlx.followers > 0 {
+			mlx.followers--
+		}
+		mlx.mu.Unlock()
 		err := ctx.Err()
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, common.NewErrNetworkRequestTimeout(time.Since(startTime), err)
@@ -5853,14 +5897,24 @@ func (n *Network) waitForMultiplexResult(ctx context.Context, mlx *Multiplexer, 
 	}
 }
 
+func (n *Network) closeMultiplexer(ctx context.Context, mlx *Multiplexer, resp *common.NormalizedResponse, err error) {
+	if mlx == nil {
+		return
+	}
+	mlx.closeOrSkip(ctx, resp, err, func() {
+		n.inFlightRequests.CompareAndDelete(mlx.hash, mlx)
+	})
+}
+
 func (n *Network) cleanupMultiplexer(mlx *Multiplexer) {
 	// Mark as closed under lock to prevent new followers from registering
 	mlx.mu.Lock()
 	mlx.closed = true
 	mlx.mu.Unlock()
 
-	// Remove from map so new requests create their own multiplexer
-	n.inFlightRequests.Delete(mlx.hash)
+	// Remove only this multiplexer from the map so we never evict a newer
+	// leader that already replaced it after a zero-follower Close.
+	n.inFlightRequests.CompareAndDelete(mlx.hash, mlx)
 
 	// Wait for all followers to finish copying before releasing.
 	// Wait() is safe because closed=true prevents any new Add() calls.

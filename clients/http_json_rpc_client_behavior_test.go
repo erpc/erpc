@@ -261,14 +261,53 @@ func TestHttpJsonRpcClient_BatchResponseShapes(t *testing.T) {
 			},
 		},
 		{
-			name:   "single object answers every caller",
+			name:   "single object success answers only matching caller and fails missing IDs",
 			status: 200,
 			body:   `{"jsonrpc":"2.0","id":1,"result":"0xshared"}`,
 			check: func(t *testing.T, out map[int]batchOutcome) {
-				for _, id := range []int{1, 2} {
-					require.NoError(t, out[id].err)
-					assert.Equal(t, `"0xshared"`, out[id].result)
-				}
+				require.NoError(t, out[1].err)
+				assert.Equal(t, `"0xshared"`, out[1].result)
+				require.Error(t, out[2].err)
+				assert.Contains(t, out[2].err.Error(), "no response received for request ID: 2")
+			},
+		},
+		{
+			name:   "single object addressed HTTP 200 error isolates to matching caller",
+			status: 200,
+			body:   `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}`,
+			check: func(t *testing.T, out map[int]batchOutcome) {
+				require.Error(t, out[1].err)
+				assert.Contains(t, out[1].err.Error(), "execution reverted")
+				require.Error(t, out[2].err)
+				assert.Contains(t, out[2].err.Error(), "no response received for request ID: 2")
+				assert.NotContains(t, out[2].err.Error(), "execution reverted")
+				assert.True(t, common.IsRetryableTowardNetwork(out[2].err))
+			},
+		},
+		{
+			name:   "single object addressed HTTP 400 error isolates to matching caller",
+			status: 400,
+			body:   `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}`,
+			check: func(t *testing.T, out map[int]batchOutcome) {
+				require.Error(t, out[1].err)
+				assert.Contains(t, out[1].err.Error(), "execution reverted")
+				require.Error(t, out[2].err)
+				assert.Contains(t, out[2].err.Error(), "no response received for request ID: 2")
+				assert.NotContains(t, out[2].err.Error(), "execution reverted")
+				assert.True(t, common.IsRetryableTowardNetwork(out[2].err))
+			},
+		},
+		{
+			name:   "single object addressed HTTP 500 error isolates to matching caller",
+			status: 500,
+			body:   `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}`,
+			check: func(t *testing.T, out map[int]batchOutcome) {
+				require.Error(t, out[1].err)
+				assert.Contains(t, out[1].err.Error(), "execution reverted")
+				require.Error(t, out[2].err)
+				assert.Contains(t, out[2].err.Error(), "no response received for request ID: 2")
+				assert.NotContains(t, out[2].err.Error(), "execution reverted")
+				assert.True(t, common.IsRetryableTowardNetwork(out[2].err))
 			},
 		},
 		{

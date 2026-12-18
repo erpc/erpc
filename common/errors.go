@@ -553,6 +553,40 @@ func (e *ErrRequestBodyTooLarge) ErrorStatusCode() int {
 	return http.StatusRequestEntityTooLarge
 }
 
+// ErrEndpointResponseTooLarge rejects an upstream JSON-RPC response longer
+// than network.maxResponseBytes (counted after gzip decompression). Reading
+// stops as soon as the limit is crossed. Deliberately distinct from
+// ErrEndpointRequestTooLarge so it neither retries other upstreams nor feeds
+// eth_getLogs splitting/merging.
+type ErrEndpointResponseTooLarge struct{ BaseError }
+
+const ErrCodeEndpointResponseTooLarge ErrorCode = "ErrEndpointResponseTooLarge"
+
+var NewErrEndpointResponseTooLarge = func(maxBytes int64) error {
+	return &ErrEndpointResponseTooLarge{
+		BaseError{
+			Code:    ErrCodeEndpointResponseTooLarge,
+			Message: fmt.Sprintf("upstream response exceeds the limit of %d bytes (maxResponseBytes)", maxBytes),
+			Details: map[string]interface{}{
+				"maxResponseBytes":       maxBytes,
+				"retryableTowardNetwork": false,
+			},
+		},
+	}
+}
+
+func (e *ErrEndpointResponseTooLarge) ErrorStatusCode() int {
+	return http.StatusRequestEntityTooLarge
+}
+
+// ErrSharedResponseLimitExceeded is wrapped as the plain cause of an
+// ErrEndpointTransportFailure when a shared upstream response (multi-item HTTP
+// batch or WebSocket connection) crosses maxResponseBytes before the oversized
+// payload can be attributed to one caller. Because it is a plain error (not a
+// StandardError), callers still retry cleanly while upstream health tracking
+// and circuit breakers ignore it instead of penalizing a healthy upstream.
+var ErrSharedResponseLimitExceeded = errors.New("shared upstream response exceeded maxResponseBytes")
+
 type ErrInvalidUrlPath struct{ BaseError }
 
 const ErrCodeInvalidUrlPath ErrorCode = "ErrInvalidUrlPath"
@@ -1263,7 +1297,7 @@ func (e *ErrUpstreamsExhausted) SummarizeCauses() string {
 			} else if HasErrorCode(e, ErrCodeUpstreamRequestSkipped) {
 				skips++
 				continue
-			} else if HasErrorCode(e, ErrCodeEndpointRequestTooLarge, ErrCodeGetLogsExceededMaxAllowedRange, ErrCodeGetLogsExceededMaxAllowedAddresses, ErrCodeGetLogsExceededMaxAllowedTopics) {
+			} else if HasErrorCode(e, ErrCodeEndpointRequestTooLarge, ErrCodeEndpointResponseTooLarge, ErrCodeGetLogsExceededMaxAllowedRange, ErrCodeGetLogsExceededMaxAllowedAddresses, ErrCodeGetLogsExceededMaxAllowedTopics) {
 				tooLarge++
 				continue
 			} else if HasErrorCode(e, ErrCodeEndpointUnauthorized) {
@@ -2269,7 +2303,7 @@ const ErrCodeEndpointTransportFailure = "ErrEndpointTransportFailure"
 
 var NewErrEndpointTransportFailure = func(url *url.URL, cause error) error {
 	if cause != nil {
-		if _, ok := cause.(StandardError); !ok {
+		if _, ok := cause.(StandardError); !ok && !errors.Is(cause, ErrSharedResponseLimitExceeded) {
 			cause = errors.New(strings.ReplaceAll(cause.Error(), url.String(), ""))
 		}
 	}
@@ -3001,6 +3035,7 @@ func IsRetryableTowardsUpstream(err error) bool {
 		// Request too-large -> No Retry
 		ErrCodeEndpointUnauthorized,
 		ErrCodeEndpointRequestTooLarge,
+		ErrCodeEndpointResponseTooLarge,
 
 		// Validation failures should NOT be retried on the SAME upstream,
 		// but the error itself is retryable by the network (so we can try another upstream).
@@ -3048,6 +3083,7 @@ func IsClientError(err error) bool {
 		ErrCodeGetLogsExceededMaxAllowedAddresses,
 		ErrCodeGetLogsExceededMaxAllowedTopics,
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
+		ErrCodeEndpointResponseTooLarge,
 		ErrCodeSubscriptionNotFound,
 		ErrCodeSubscriptionLimitExceeded,
 		ErrCodeFilterNotFound,

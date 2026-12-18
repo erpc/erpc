@@ -411,6 +411,9 @@ func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe
 		if common.HasErrorCode(err, common.ErrCodeUpstreamRequestSkipped) {
 			return failsafe.OutcomeIgnore
 		}
+		if errors.Is(err, common.ErrSharedResponseLimitExceeded) {
+			return failsafe.OutcomeIgnore
+		}
 		// 5xx, transport, unauthorized, billing → breaker failure.
 		if common.HasErrorCode(err,
 			common.ErrCodeEndpointServerSideException,

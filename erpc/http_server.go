@@ -1909,11 +1909,17 @@ func statusCauseForBundle(origErr, pruned error) error {
 		return origErr
 	}
 	verdictCode := common.DominantCauseCode(pruned)
+	if verdictCode == common.ErrCodeJsonRpcExceptionInternal {
+		if se, ok := pruned.(common.StandardError); ok && se.GetCause() != nil {
+			verdictCode = common.DominantCauseCode(se.GetCause())
+		}
+	}
 	switch verdictCode {
 	case common.ErrCodeEndpointMissingData,
 		common.ErrCodeEndpointExecutionException,
 		common.ErrCodeEndpointClientSideException,
 		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointResponseTooLarge,
 		common.ErrCodeEndpointUnsupported:
 	default:
 		return origErr
@@ -2003,6 +2009,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeAuthRateLimitRuleExceeded,
 			common.ErrCodeJsonRpcRequestUnmarshal,
 			common.ErrCodeRequestBodyTooLarge,
+			common.ErrCodeEndpointResponseTooLarge,
 			common.ErrCodeClientBatchTooLarge,
 			common.ErrCodeProjectNotFound,
 			common.ErrCodeProjectMethodIgnored,

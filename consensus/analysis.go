@@ -546,6 +546,7 @@ func isConsensusValidError(err error) bool {
 func isAgreedUponError(err error) bool {
 	return common.HasErrorCode(err,
 		common.ErrCodeEndpointClientSideException,
+		common.ErrCodeEndpointResponseTooLarge,
 		common.ErrCodeEndpointUnsupported,
 		common.ErrCodeEndpointMissingData,
 	)
@@ -574,6 +575,8 @@ func errorToConsensusHash(err error) string {
 	switch {
 	case common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
 		hash = "missingdata"
+	case common.HasErrorCode(err, common.ErrCodeEndpointResponseTooLarge):
+		hash = string(common.ErrCodeEndpointResponseTooLarge)
 	case errors.As(err, &jre):
 		hash = fmt.Sprintf("jsonrpc:%d", jre.NormalizedCode())
 	default:

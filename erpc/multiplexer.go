@@ -16,13 +16,16 @@ type Multiplexer struct {
 	done chan struct{}
 	once sync.Once
 
-	// mu protects all mutable state: resp, err, closed, and copyWg coordination.
+	// mu protects all mutable state: resp, err, closed, followers, and copyWg coordination.
 	// RWMutex allows multiple followers to read resp concurrently.
 	mu sync.RWMutex
 	// copyWg tracks followers that are actively copying the response.
 	// Cleanup waits for all followers to finish copying before releasing resources.
 	copyWg sync.WaitGroup
-	// closed is set when cleanup starts; prevents new followers from registering
+	// followers counts followers registered via handleMultiplexing.
+	followers int
+	// closed is set when cleanup starts (or when closeOrSkip sees zero followers);
+	// prevents new followers from registering.
 	closed bool
 }
 
@@ -34,6 +37,10 @@ func NewMultiplexer(hash string) *Multiplexer {
 }
 
 func (m *Multiplexer) Close(ctx context.Context, resp *common.NormalizedResponse, err error) {
+	m.closeOrSkip(ctx, resp, err, nil)
+}
+
+func (m *Multiplexer) closeOrSkip(ctx context.Context, resp *common.NormalizedResponse, err error, detachIfIdle func()) {
 	_, span := common.StartDetailSpan(ctx, "Multiplexer.Close")
 	defer span.End()
 	span.SetAttributes(attribute.String("multiplexer.hash", m.hash))
@@ -52,6 +59,17 @@ func (m *Multiplexer) Close(ctx context.Context, resp *common.NormalizedResponse
 				m.err = fmt.Errorf("panic in multiplexer close: %v", rec)
 			}
 		}()
+
+		if m.followers == 0 && detachIfIdle != nil {
+			// No follower registered: mark closed and detach from inFlightRequests
+			// under lock so no latecomer can attach, then skip cloning resp.
+			// On large responses (e.g. 200 MB eth_getLogs) this avoids an entire
+			// redundant deep copy that cleanupMultiplexer would immediately discard.
+			m.closed = true
+			detachIfIdle()
+			m.err = err
+			return
+		}
 
 		if resp != nil {
 			jrr, parseErr := resp.JsonRpcResponse(ctx)

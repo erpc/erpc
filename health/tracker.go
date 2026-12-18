@@ -3,6 +3,7 @@ package health
 import (
 	"cmp"
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strings"
@@ -1526,7 +1527,7 @@ func (t *Tracker) RecordUpstreamFailure(up common.Upstream, method string, final
 	//   served window or has not been applied yet. Retry/failover still
 	//   happens; scoring lag is BlockHeadLag, not ErrorRate. Counting these
 	//   as errors punishes a recent-only replica for honest refuses.
-	if common.HasErrorCode(
+	if errors.Is(err, common.ErrSharedResponseLimitExceeded) || common.HasErrorCode(
 		err,
 		common.ErrCodeEndpointExecutionException,
 		common.ErrCodeUpstreamExcludedByPolicy,
@@ -1536,6 +1537,7 @@ func (t *Tracker) RecordUpstreamFailure(up common.Upstream, method string, final
 		common.ErrCodeEndpointCapacityExceeded,
 		common.ErrCodeEndpointClientSideException,
 		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointResponseTooLarge,
 		common.ErrCodeEndpointRequestCanceled,
 		common.ErrCodeUpstreamHedgeCancelled,
 		common.ErrCodeUpstreamBlockUnavailable,

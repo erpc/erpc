@@ -67,7 +67,7 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeTransportError
 		case common.HasErrorCode(err, common.ErrCodeEndpointServerSideException):
 			return common.UpstreamOutcomeServerError
-		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException):
+		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException, common.ErrCodeEndpointResponseTooLarge):
 			return common.UpstreamOutcomeClientError
 		}
 		return common.UpstreamOutcomeServerError
@@ -200,8 +200,9 @@ type Upstream struct {
 	cfgMu  sync.RWMutex
 	vendor common.Vendor
 
-	networkId            atomic.Value
-	networkLabel         atomic.Value
+	networkId               atomic.Value
+	networkLabel            atomic.Value
+	initialMaxResponseBytes atomic.Int64
 	supportedMethods     sync.Map
 	autoIgnored          sync.Map // method -> time.Time until which it stays ignored
 	metricsTracker       *health.Tracker
@@ -274,6 +275,21 @@ func NewUpstream(
 	mt *health.Tracker,
 	ssr data.SharedStateRegistry,
 ) (*Upstream, error) {
+	return newUpstreamWithNetworkConfig(appCtx, projectId, cfg, cr, rlr, vr, logger, mt, ssr, nil)
+}
+
+func newUpstreamWithNetworkConfig(
+	appCtx context.Context,
+	projectId string,
+	cfg *common.UpstreamConfig,
+	cr *clients.ClientRegistry,
+	rlr *RateLimitersRegistry,
+	vr *thirdparty.VendorsRegistry,
+	logger *zerolog.Logger,
+	mt *health.Tracker,
+	ssr data.SharedStateRegistry,
+	initialNetCfg *common.NetworkConfig,
+) (*Upstream, error) {
 	lg := logger.With().Str("upstreamId", cfg.Id).Logger()
 
 	// Build one upstreamExecutor per Failsafe config entry, plus a no-op
@@ -344,6 +360,10 @@ func NewUpstream(
 
 	lg = pup.logger.With().Str("vendorName", pup.VendorName()).Logger()
 	pup.logger = &lg
+
+	if initialNetCfg != nil {
+		pup.initialMaxResponseBytes.Store(initialNetCfg.MaxResponseBytesLimit())
+	}
 
 	if client, err := cr.GetOrCreateClient(appCtx, pup); err != nil {
 		return nil, err
@@ -553,6 +573,10 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		u.svmStatePoller.SetDebounceInterval(debounce)
 		u.svmStatePoller.SetSkipProcessedSlotProbe(cfg.Svm.SkipProcessedSlotProbe)
 	}
+	u.initialMaxResponseBytes.Store(cfg.MaxResponseBytesLimit())
+	if setter, ok := u.Client.(interface{ SetMaxResponseBytes(int64) }); ok {
+		setter.SetMaxResponseBytes(cfg.MaxResponseBytesLimit())
+	}
 	// Always set networkId from the provided config
 	nid := cfg.NetworkId()
 	if nid != "" {
@@ -564,6 +588,16 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 	if cfg.Alias != "" {
 		u.networkLabel.Store(cfg.Alias)
 	}
+}
+
+// InitialMaxResponseBytes returns the pre-seeded network maxResponseBytes cap
+// (if known at client construction time) so HTTP and WebSocket clients bound
+// bootstrap probes, state pollers, and frame #1 before onUpstreamRegistered runs.
+func (u *Upstream) InitialMaxResponseBytes() int64 {
+	if u == nil {
+		return 0
+	}
+	return u.initialMaxResponseBytes.Load()
 }
 
 func (u *Upstream) getFailsafeExecutor(req *common.NormalizedRequest) *upstreamExecutor {

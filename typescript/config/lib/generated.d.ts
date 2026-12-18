@@ -944,6 +944,7 @@ export interface NetworkDefaults {
     cacheKeySuffix?: string;
     failover?: FailoverConfig;
     maxClientBatchSize?: number;
+    maxResponseBytes?: number;
 }
 /**
  * FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -1960,6 +1961,7 @@ export interface NetworkConfig {
      * eRPC itself sends to an upstream.
      */
     maxClientBatchSize?: number;
+    maxResponseBytes?: number;
     /**
      * PollDemandCooldown is how long the network's upstreams keep their state
      * polls after its last client request on this instance (spec §6.8 poll

@@ -207,6 +207,13 @@ func (r *JsonRpcResponse) parseID() error {
 // parseIDLocked is the lock-free variant for callers that already hold
 // r.idMu (e.g. SetIDBytes).
 func (r *JsonRpcResponse) parseIDLocked() error {
+	trimmed := bytes.TrimSpace(r.idBytes)
+	if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		if idInt, err := strconv.ParseInt(util.B2Str(trimmed), 10, 64); err == nil {
+			r.id = idInt
+			return nil
+		}
+	}
 	var rawID interface{}
 	if err := SonicCfg.Unmarshal(r.idBytes, &rawID); err != nil {
 		return err
@@ -2523,7 +2530,7 @@ func TranslateToJsonRpcException(err error) error {
 	}
 	// JSON-RPC 2.0 "Invalid Request": the envelope itself is refused before
 	// any of it runs, so the message names the limit the client crossed.
-	if HasErrorCode(err, ErrCodeClientBatchTooLarge, ErrCodeRequestBodyTooLarge) {
+	if HasErrorCode(err, ErrCodeClientBatchTooLarge, ErrCodeRequestBodyTooLarge, ErrCodeEndpointResponseTooLarge) {
 		msg := "request too large"
 		if se, ok := err.(StandardError); ok {
 			msg = se.DeepestMessage()

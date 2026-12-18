@@ -19,6 +19,7 @@ import (
 	"github.com/erpc/erpc/mesh/transport"
 	"github.com/erpc/erpc/thirdparty"
 	"github.com/erpc/erpc/upstream"
+	"github.com/erpc/erpc/util"
 	"github.com/grafana/sobek"
 	"github.com/rs/zerolog"
 )
@@ -241,6 +242,46 @@ func (r *ProjectsRegistry) RegisterProject(prjCfg *common.ProjectConfig) (*Prepa
 			return nil
 		},
 	)
+
+	upstreamsRegistry.SetNetworkConfigResolver(func(upsCfg *common.UpstreamConfig) *common.NetworkConfig {
+		var wantId string
+		if upsCfg != nil {
+			if upsCfg.Evm != nil && upsCfg.Evm.ChainId > 0 {
+				wantId = util.EvmNetworkId(upsCfg.Evm.ChainId)
+			} else if upsCfg.Svm != nil && upsCfg.Svm.Cluster != "" {
+				wantId = util.SvmNetworkId(upsCfg.Svm.Chain, upsCfg.Svm.Cluster)
+			}
+			if wantId != "" {
+				if nc := pp.FindNetworkConfig(wantId); nc != nil {
+					return nc
+				}
+			}
+		}
+		if prjCfg.NetworkDefaults != nil && prjCfg.NetworkDefaults.MaxResponseBytes != nil {
+			return &common.NetworkConfig{MaxResponseBytes: prjCfg.NetworkDefaults.MaxResponseBytes}
+		}
+		// Only apply the largest per-network cap fallback when the upstream's
+		// network ID is genuinely unknown yet (auto-detection); a known lazy
+		// network with no networkDefaults cap must remain uncapped.
+		if wantId != "" {
+			return nil
+		}
+		pp.cfgMu.RLock()
+		var maxCap int64
+		for _, nc := range pp.Config.Networks {
+			if nc != nil {
+				if c := nc.MaxResponseBytesLimit(); c > maxCap {
+					maxCap = c
+				}
+			}
+		}
+		pp.cfgMu.RUnlock()
+		if maxCap > 0 {
+			c := maxCap
+			return &common.NetworkConfig{MaxResponseBytes: &c}
+		}
+		return nil
+	})
 
 	if prjCfg.Auth != nil {
 		consumerAuthRegistry, err := auth.NewAuthRegistry(r.appCtx, &lg, prjCfg.Id, prjCfg.Auth, r.rateLimitersRegistry)
