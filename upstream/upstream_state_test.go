@@ -471,6 +471,7 @@ func TestUpstreamState_ClassifyUpstreamOutcome(t *testing.T) {
 		{"dynamic timeout", nil, common.ErrDynamicTimeoutExceeded, common.UpstreamOutcomeTimeout},
 		{"method ignored", nil, common.NewErrUpstreamMethodIgnored("m", "u"), common.UpstreamOutcomeSkipped},
 		{"capacity", nil, common.NewErrEndpointCapacityExceeded(cause), common.UpstreamOutcomeRateLimited},
+		{"unsupported", nil, common.NewErrEndpointUnsupported(cause), common.UpstreamOutcomeUnsupported},
 		{"exec revert", nil, common.NewErrEndpointExecutionException(cause), common.UpstreamOutcomeExecRevert},
 		{"block unavailable", nil, common.NewErrUpstreamBlockUnavailable("u", 10, 5, 1), common.UpstreamOutcomeBlockUnavailable},
 		{"transport", nil, common.NewErrEndpointTransportFailure(&url.URL{Host: "h"}, cause), common.UpstreamOutcomeTransportError},
