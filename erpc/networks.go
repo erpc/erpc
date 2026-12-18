@@ -3874,6 +3874,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		emptyIsMiss := func(ctx context.Context) bool {
 			return requestBlockNumber(ctx, effectiveReq) > 0 && !evm.EmptyResultBeyondConfidence(ctx, effectiveReq)
 		}
+		// failover.emptyTriesNextFallback: set once the request escalated
+		sweepingFallbacks := false
 
 	escalationLoop:
 		for {
@@ -4252,7 +4254,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					isNonPresent := presence != common.ResultPresent
 					acceptEmpty := !isNonPresent || finalEmpty ||
 						(!failsafeExecutor.runsConsensus(effectiveReq) &&
-							((!refusal.AboveFirm() && failsafeExecutor.acceptsResult(loopCtx, method, r)) ||
+							((!refusal.AboveFirm() && failsafeExecutor.acceptsResult(loopCtx, method, r) && !sweepingFallbacks) ||
 								(refusal.AboveFirm() && !emptyAnswer &&
 									(failsafeExecutor.acceptsResult(loopCtx, method, r) ||
 										(!refusal.Held && presence == common.ResultEmptySet && common.IsEmptyBlockProvableMethod(method))))))
@@ -4453,6 +4455,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
 				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
 					fallbacks = filteredFallbacks
+					sweepingFallbacks = n.cfg.Failover != nil && n.cfg.Failover.EmptyTriesNextFallback != nil && *n.cfg.Failover.EmptyTriesNextFallback
 					// Keep bestResp: if every fallback fails, the routed
 					// upstreams' empty answer is still the result.
 					lastErr = nil
