@@ -84,6 +84,35 @@ func TestCheck_ReceiptVsBlock(t *testing.T) {
 		assert.Empty(t, res.Recorded)
 	})
 
+	t.Run("log payload corroboration", func(t *testing.T) {
+		full := []byte(`{"blockHash":"0xbb","blockNumber":"0x10","transactionHash":"0xaa","logs":[{"logIndex":"0x5","address":"0xAbCd","data":"0xDeAd","topics":["0x01","0x02"]}]}`)
+		cases := []struct {
+			name      string
+			canonical Log
+			wantErr   bool
+		}{
+			{"matching mixed case", Log{LogIndex: "0x5", Address: "0xabcd", Data: "0xdead", Topics: []string{"0x01", "0x02"}}, false},
+			{"omitted canonical data", Log{LogIndex: "0x5", Address: "0xabcd", Topics: []string{"0x01", "0x02"}}, false},
+			{"address mismatch", Log{LogIndex: "0x5", Address: "0x9999", Data: "0xdead", Topics: []string{"0x01", "0x02"}}, true},
+			{"data mismatch", Log{LogIndex: "0x5", Address: "0xabcd", Data: "0xbeef", Topics: []string{"0x01", "0x02"}}, true},
+			{"topic count mismatch", Log{LogIndex: "0x5", Address: "0xabcd", Data: "0xdead", Topics: []string{"0x01"}}, true},
+			{"reordered topics", Log{LogIndex: "0x5", Address: "0xabcd", Data: "0xdead", Topics: []string{"0x02", "0x01"}}, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				canon := []Receipt{{BlockHash: "0xbb", TransactionHash: "0xaa", Logs: []Log{tc.canonical}}}
+				res := validateReceipt(t, full, cs, mockResolver{finalized: true, known: true, receipts: canon, have: true})
+				if tc.wantErr {
+					require.Error(t, res.Err)
+					assert.True(t, common.HasErrorCode(res.Err, common.ErrCodeEndpointContentValidation))
+				} else {
+					assert.NoError(t, res.Err)
+					assert.Empty(t, res.Recorded)
+				}
+			})
+		}
+	})
+
 	t.Run("tx missing from canonical block → reject when finalized", func(t *testing.T) {
 		other := []Receipt{{BlockHash: "0xbb", TransactionHash: "0xff", Logs: []Log{{LogIndex: "0x0"}}}}
 		res := validateReceipt(t, narrow, cs, mockResolver{finalized: true, known: true, receipts: other, have: true})

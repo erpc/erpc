@@ -87,8 +87,14 @@ func init() {
 					return failf("receipt log %d logIndex %q differs from canonical %q", j, want.Logs[j].LogIndex, match.Logs[j].LogIndex)
 				}
 				got, canonical := &want.Logs[j], &match.Logs[j]
-				if !eqHex(got.Address, canonical.Address) || !eqHex(got.Data, canonical.Data) || len(got.Topics) != len(canonical.Topics) {
-					return failf("receipt log %d payload differs from canonical", j)
+				if !eqHex(got.Address, canonical.Address) {
+					return failf("receipt log %d address %q differs from canonical %q", j, got.Address, canonical.Address)
+				}
+				if !eqHex(got.Data, canonical.Data) {
+					return failf("receipt log %d data differs from canonical", j)
+				}
+				if len(got.Topics) != len(canonical.Topics) {
+					return failf("receipt log %d has %d topics but canonical has %d", j, len(got.Topics), len(canonical.Topics))
 				}
 				for k := range got.Topics {
 					if !eqHex(got.Topics[k], canonical.Topics[k]) {
