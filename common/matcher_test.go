@@ -259,7 +259,11 @@ func TestValidatePattern(t *testing.T) {
 		{"valid AND pattern", "0x1234 & 0x5678", false},
 		{"valid complex pattern", "(0x1234 | 0x5678) & !0x9abc", false},
 		{"valid hex comparison", ">=0x100", false},
+		{"valid empty literal", "<empty>", false},
+		{"valid negated empty literal", "!<empty>", false},
+		{"valid empty literal in boolean expression", "<empty> | eth_call", false},
 
+		{"invalid empty-prefixed comparison", "<empty>extra", true},
 		{"invalid operator placement", "| 0x1234", true},
 		{"missing operand", "0x1234 &", true},
 		{"unmatched parenthesis", "(0x1234", true},
