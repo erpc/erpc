@@ -83,6 +83,24 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		var err *common.ErrJsonRpcExceptionExternal
 		if jr != nil && jr.Error != nil {
 			err = jr.Error
+			// -38015 (BlockGasLimitExceededError, execution-apis eth_simulateV1):
+			// the simulated block's transactions exceed the simulated block gas limit.
+			// Match before vendor and capacity checks because reth's wording
+			// ("Block gas limit exceeded by the block's transactions") contains
+			// "limit exceeded", which otherwise misclassifies as -32005 / HTTP 429,
+			// while geth's "block gas limit reached" falls to retried server fallback.
+			// Every upstream computes the same block gas limit: not retried.
+			if err.Code == -38015 && r.StatusCode != 402 && r.StatusCode != 429 {
+				return common.NewErrEndpointExecutionException(
+					common.NewErrJsonRpcExceptionInternal(
+						err.Code,
+						common.JsonRpcErrorNumber(err.Code),
+						err.Message,
+						nil,
+						details,
+					),
+				)
+			}
 			if ver := getVendorSpecificErrorIfAny(r, nr, jr, upstream, details); ver != nil {
 				return ver
 			}
@@ -774,6 +792,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "out of gas") ||
 			strings.Contains(msg, "gas too low") ||
 			strings.Contains(msg, "gas required exceeds allowance") ||
+			strings.Contains(ml, "less than block base fee") ||
 			strings.Contains(msg, "IntrinsicGas") ||
 			// go-ethereum's --rpc.txfeecap: "tx fee (X ether) exceeds the
 			// configured cap (Y ether)". Node configuration, so another
