@@ -244,8 +244,8 @@ func (r *ProjectsRegistry) RegisterProject(prjCfg *common.ProjectConfig) (*Prepa
 	)
 
 	upstreamsRegistry.SetNetworkConfigResolver(func(upsCfg *common.UpstreamConfig) *common.NetworkConfig {
+		var wantId string
 		if upsCfg != nil {
-			var wantId string
 			if upsCfg.Evm != nil && upsCfg.Evm.ChainId > 0 {
 				wantId = util.EvmNetworkId(upsCfg.Evm.ChainId)
 			} else if upsCfg.Svm != nil && upsCfg.Svm.Cluster != "" {
@@ -260,9 +260,12 @@ func (r *ProjectsRegistry) RegisterProject(prjCfg *common.ProjectConfig) (*Prepa
 		if prjCfg.NetworkDefaults != nil && prjCfg.NetworkDefaults.MaxResponseBytes != nil {
 			return &common.NetworkConfig{MaxResponseBytes: prjCfg.NetworkDefaults.MaxResponseBytes}
 		}
-		// Auto-detecting upstream (chainId/cluster not statically configured yet)
-		// with only per-network caps: bound discovery reads with the largest
-		// configured per-network cap until SetNetworkConfig installs the exact cap.
+		// Only apply the largest per-network cap fallback when the upstream's
+		// network ID is genuinely unknown yet (auto-detection); a known lazy
+		// network with no networkDefaults cap must remain uncapped.
+		if wantId != "" {
+			return nil
+		}
 		pp.cfgMu.RLock()
 		var maxCap int64
 		for _, nc := range pp.Config.Networks {

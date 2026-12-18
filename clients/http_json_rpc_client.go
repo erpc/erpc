@@ -775,10 +775,12 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 		hasError := (rawErrorErr == nil && trimmedErr != "" && trimmedErr != "null") ||
 			(rawResultErr != nil && rawErrorErr != nil)
 		isNullOrAbsentID := env.idCount == 0 || bytes.Equal(bytes.TrimSpace(env.idRaw), []byte("null"))
-		// Only HTTP >= 400 responses or unaddressed (absent/null id) JSON-RPC
-		// errors are batch-wide; an HTTP 200 error addressed to one caller's id
-		// (e.g. execution reverted) must stay isolated to that caller.
-		isBatchError := resp.StatusCode >= http.StatusBadRequest || (hasError && isNullOrAbsentID)
+		// Only unaddressed objects (absent/null id) with an error or HTTP >= 400
+		// qualify as batch-wide errors. Any addressed payload (non-null id) stays
+		// isolated to its matching caller regardless of HTTP status so one
+		// caller's terminal error (e.g. HTTP 400 execution reverted) can never
+		// terminate an unrelated caller in the same batch.
+		isBatchError := isNullOrAbsentID && (hasError || resp.StatusCode >= http.StatusBadRequest)
 
 		if !isBatchError {
 			var targetID interface{}
@@ -817,11 +819,24 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(
 				}
 				delete(requests, targetID)
 				for _, other := range requests {
-					other.err <- fmt.Errorf("no response received for request ID: %v", other.request.ID())
+					// Derive any bystander error from HTTP status alone (never
+					// forwarding the addressed caller's error message or data).
+					if resp.StatusCode == http.StatusTooManyRequests {
+						other.err <- common.NewErrEndpointCapacityExceeded(fmt.Errorf("upstream returned HTTP 429 for batch"))
+					} else {
+						other.err <- fmt.Errorf("no response received for request ID: %v", other.request.ID())
+					}
 				}
 				return
 			}
 
+			if resp.StatusCode == http.StatusTooManyRequests {
+				capErr := common.NewErrEndpointCapacityExceeded(fmt.Errorf("upstream returned HTTP 429 for batch"))
+				for _, req := range requests {
+					req.err <- capErr
+				}
+				return
+			}
 			malformed := common.NewErrUpstreamMalformedResponse(fmt.Errorf("unexpected single-object response without matching request ID"), c.upstream)
 			for _, req := range requests {
 				req.err <- malformed
