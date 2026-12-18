@@ -422,8 +422,11 @@ func (p *Prober) mirror(req *common.NormalizedRequest, u common.Upstream, cfg *P
 	// non-supporting; we want probe traffic to reach the upstream so
 	// it can prove (or disprove) itself. isHedgeAttempt=false — probes
 	// are not hedge fan-outs.
-	_, err := u.Forward(ctx, req, true, false)
+	resp, err := u.Forward(ctx, req, true, false)
 	duration := time.Since(start)
+	if resp != nil {
+		resp.Release()
+	}
 
 	isSuccess := err == nil
 	// "probe" composite-type label keeps probe samples grouped under
