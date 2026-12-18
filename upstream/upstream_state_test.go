@@ -143,15 +143,20 @@ func (m *mockSvmStatePollerWiring) SetSkipProcessedSlotProbe(v bool) {
 	m.skipProcessed = v
 	m.setSkipCalls++
 }
-func (m *mockSvmStatePollerWiring) Poll(ctx context.Context) error    { return nil }
-func (m *mockSvmStatePollerWiring) LatestSlot() int64                 { return 0 }
-func (m *mockSvmStatePollerWiring) FinalizedSlot() int64              { return 0 }
-func (m *mockSvmStatePollerWiring) ShredInsertSlot() int64            { return 0 }
-func (m *mockSvmStatePollerWiring) MaxShredInsertSlotLag() int64      { return 0 }
-func (m *mockSvmStatePollerWiring) IsHealthy() bool                   { return true }
-func (m *mockSvmStatePollerWiring) FirstAvailableSlot() (int64, bool) { return 0, false }
-func (m *mockSvmStatePollerWiring) SuggestLatestSlot(int64)           {}
-func (m *mockSvmStatePollerWiring) SuggestFinalizedSlot(int64)        {}
+func (m *mockSvmStatePollerWiring) Poll(ctx context.Context) error { return nil }
+func (m *mockSvmStatePollerWiring) LatestSlot() int64              { return 0 }
+func (m *mockSvmStatePollerWiring) FinalizedSlot() int64           { return 0 }
+func (m *mockSvmStatePollerWiring) RefreshFinalized(context.Context, time.Duration) bool {
+	return false
+}
+func (m *mockSvmStatePollerWiring) FinalizedObservedAt() time.Time      { return time.Time{} }
+func (m *mockSvmStatePollerWiring) ShredInsertSlot() int64              { return 0 }
+func (m *mockSvmStatePollerWiring) MaxShredInsertSlotLag() int64        { return 0 }
+func (m *mockSvmStatePollerWiring) FinalizedIndexingLag() (int64, bool) { return 0, false }
+func (m *mockSvmStatePollerWiring) IsHealthy() bool                     { return true }
+func (m *mockSvmStatePollerWiring) FirstAvailableSlot() (int64, bool)   { return 0, false }
+func (m *mockSvmStatePollerWiring) SuggestLatestSlot(int64)             {}
+func (m *mockSvmStatePollerWiring) SuggestFinalizedSlot(int64)          {}
 
 func TestUpstreamState_SetNetworkConfig_WiresSvmSkipProcessedSlotProbe(t *testing.T) {
 	cases := map[string]struct {

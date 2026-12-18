@@ -289,6 +289,11 @@ type SvmNetwork interface {
 	Network
 	SvmHighestLatestSlot(ctx context.Context) int64
 	SvmHighestFinalizedSlot(ctx context.Context) int64
+	// SvmRefreshFinalized wakes enough stale SVM peers on demand (mirroring
+	// EVM's refreshFinalized / pollFinalized stepRound) to corroborate
+	// observedSlot under the strict all-voter majority when a live
+	// getSlot(finalized) response exceeds SvmHighestFinalizedSlot.
+	SvmRefreshFinalized(ctx context.Context, observedSlot int64)
 	// SvmHighestFinalizedSlotMax is the finalized root of the MOST-ADVANCED
 	// upstream, where SvmHighestFinalizedSlot is the majority tip. Rejection
 	// gates (the getBlock availability guard) need this one: they must not null
@@ -301,6 +306,10 @@ type SvmNetwork interface {
 	// a slot holds it, even before its next shred-insert poll.
 	SvmHighestLatestSlotMax(ctx context.Context) int64
 	SvmHighestIndexedSlot(ctx context.Context) int64
+	// SvmFinalizedIndexingLag reports the pool's minimum observed finalized
+	// indexing lag (finalizedSlot - shredInsertSlot, floored at 0) from paired
+	// state polls. known=false means no upstream has a paired shred observation.
+	SvmFinalizedIndexingLag(ctx context.Context) (lag int64, known bool)
 	SvmEnforceBlockAvailability() bool
 }
 

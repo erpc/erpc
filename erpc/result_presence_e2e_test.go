@@ -694,13 +694,15 @@ func (f *fakeSvmRootedNetwork) GetFinality(ctx context.Context, req *common.Norm
 	return svm.GetFinality(ctx, f, req, resp)
 }
 func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlot(context.Context) int64    { return f.rootedSlot }
+func (f *fakeSvmRootedNetwork) SvmRefreshFinalized(context.Context, int64)       {}
 func (f *fakeSvmRootedNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 { return f.rootedSlot }
 func (f *fakeSvmRootedNetwork) SvmHighestLatestSlot(context.Context) int64       { return f.rootedSlot + 32 }
 func (f *fakeSvmRootedNetwork) SvmHighestLatestSlotMax(context.Context) int64 {
 	return f.rootedSlot + 32
 }
-func (f *fakeSvmRootedNetwork) SvmHighestIndexedSlot(context.Context) int64 { return f.rootedSlot + 32 }
-func (f *fakeSvmRootedNetwork) SvmEnforceBlockAvailability() bool           { return true }
+func (f *fakeSvmRootedNetwork) SvmHighestIndexedSlot(context.Context) int64           { return f.rootedSlot + 32 }
+func (f *fakeSvmRootedNetwork) SvmFinalizedIndexingLag(context.Context) (int64, bool) { return 0, true }
+func (f *fakeSvmRootedNetwork) SvmEnforceBlockAvailability() bool                     { return true }
 
 // TestResultPresence_SvmFinalizedCommitmentUnrootedStillRetries verifies that
 // Solana getBlock(slot, {commitment: "finalized"}) keeps retrying transient
