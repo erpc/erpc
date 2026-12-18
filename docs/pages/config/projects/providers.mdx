@@ -109,14 +109,14 @@ https://docs.erpc.cloud/config/projects/providers.llms.txt`}
 
 ### How it works
 
-**Two distinct concepts.** A *vendor* (`common.Vendor` interface) is stateless integration logic: `Name()`, `OwnsUpstream(cfg)`, `SupportsNetwork(ctx, logger, settings, networkId)`, `GenerateConfigs(...)`, and `GetVendorSpecificErrorIfAny(...)`. A *provider* is a configured instance of a vendor: `ProviderConfig{Id, Vendor, Settings, OnlyNetworks, IgnoreNetworks, UpstreamIdTemplate, Overrides}`. All 26 vendors are registered in a global `VendorsRegistry` at startup; a per-project `ProvidersRegistry` resolves each `providers[].vendor` string and fails startup if the name is unknown. <SourceLink file="thirdparty/vendors_registry.go" lines="9-39" /> <SourceLink file="thirdparty/providers_registry.go" lines="15-34" />
+**Two distinct concepts.** A *vendor* (`common.Vendor` interface) is stateless integration logic: `Name()`, `OwnsUpstream(cfg)`, `SupportsNetwork(ctx, logger, settings, networkId)`, `GenerateConfigs(...)`, and `GetVendorSpecificErrorIfAny(...)`. A *provider* is a configured instance of a vendor: `ProviderConfig{Id, Vendor, Settings, OnlyNetworks, IgnoreNetworks, UpstreamIdTemplate, Overrides}`. All 27 vendors are registered in a global `VendorsRegistry` at startup; a per-project `ProvidersRegistry` resolves each `providers[].vendor` string and fails startup if the name is unknown. <SourceLink file="thirdparty/vendors_registry.go" lines="9-39" /> <SourceLink file="thirdparty/providers_registry.go" lines="15-34" />
 
 **Lazy upstream generation.** When a request arrives for a network with no prepared upstreams, `UpstreamsRegistry.PrepareUpstreamsForNetwork` schedules — exactly once per network via `sync.Once` — one bootstrap task per declared provider named `network/<networkId>/provider/<providerId>`. Each task: (1) calls `Provider.SupportsNetwork`, applying `ignoreNetworks` deny-list first, then `onlyNetworks` allow-list, then delegating to the vendor; (2) calls `Provider.GenerateUpstreamConfigs`, which copies the first wildcard-matching `overrides` entry (or creates a fresh defaults-filled config), stamps `VendorName`, renders the upstream id from `upstreamIdTemplate`, and runs `os.ExpandEnv` over every generated endpoint; (3) registers the resulting configs as ordinary upstream bootstrap tasks. The caller waits up to 30 seconds (polling every 200 ms) for at least one upstream to become ready. While tasks run, clients receive the retryable `ErrNetworkInitializing`; if all tasks finish without producing any upstreams, the error becomes the retryable `ErrNetworkNotSupported`. Failed tasks auto-retry with exponential backoff (factor 1.5, 3 s → 130 s). <SourceLink file="upstream/registry.go" lines="155-293" />
 
 **Vendor chain-support strategies.** Vendors answer "do you support this network?" in four ways:
 
 1. **Static in-code map** (ankr, blastapi, blockdaemon, blockpi, dwellir, infura, llama, onfinality, etherspot, spectrum): instant, no I/O, works on cold start.
-2. **Remote catalog with static fallback** (alchemy — 134-chain map; drpc — 150-chain map; willow — 7-chain map): fetches on warm paths; cold start falls back to the built-in map so the first request never blocks on I/O.
+2. **Remote catalog with static fallback** (alchemy — 134-chain map; drpc — 150-chain map; willow — 7-chain map; blockvectra — 27-chain map): fetches on warm paths; cold start falls back to the built-in map so the first request never blocks on I/O.
 3. **Remote catalog, no fallback** (conduit, superchain, tenderly, quicknode, chainstack, repository): cold start returns the retryable sentinel `ErrRemoteCacheCold`; the initializer retries with 3 s → 130 s exponential backoff until the first fetch lands.
 4. **Live `eth_chainId` probe** (envio for unknown chains, erpc, pimlico for unknown chains, routemesh, thirdweb): sends a real JSON-RPC call to the candidate endpoint with a 10 s timeout; probe clients are cached per chain id in `sync.Map`.
 
@@ -135,7 +135,7 @@ https://docs.erpc.cloud/config/projects/providers.llms.txt`}
 | field | type | default | behavior / footguns |
 |---|---|---|---|
 | `id` | string | vendor name (`p.Id = p.Vendor`) | Unique handle; appears in `<PROVIDER>` placeholder and bootstrap task names `network/<networkId>/provider/<id>`. Shorthand-converted providers get `<vendor>-<n>` (process-wide counter). No duplicate-id check — two providers with the same default id both run and may produce upstream-id collisions. <SourceLink file="common/defaults.go" lines="1474-1476" /> <SourceLink file="util/ids.go" lines="32-41" /> |
-| `vendor` | string | — (required) | Must exactly match one of 26 registered `Name()` strings: `goldsky, alchemy, blastapi, conduit, drpc, dwellir, envio, etherspot, infura, pimlico, quicknode, llama, thirdweb, repository, superchain, tenderly, chainstack, onfinality, erpc, blockpi, ankr, routemesh, blockdaemon, satelink, spectrum, willow`. Unknown vendor → startup error. <SourceLink file="thirdparty/vendors_registry.go" lines="12-37" /> |
+| `vendor` | string | — (required) | Must exactly match one of 27 registered `Name()` strings: `goldsky, alchemy, blastapi, conduit, drpc, dwellir, envio, etherspot, infura, pimlico, quicknode, llama, thirdweb, repository, superchain, tenderly, chainstack, onfinality, erpc, blockpi, ankr, routemesh, blockdaemon, satelink, spectrum, willow, blockvectra`. Unknown vendor → startup error. <SourceLink file="thirdparty/vendors_registry.go" lines="12-38" /> |
 | `settings` | `map[string]any` (VendorSettings) | `nil` | Free-form, vendor-interpreted. Redacted in JSON/YAML marshaling (never echoed in admin dump). See per-vendor tables below. <SourceLink file="common/config.go" lines="667-700" /> |
 | `settings.creditUnits` | `map[string]int64` | `nil` | Vendor-generic (works for every vendor): per-method **credit-unit** overrides for the cost accounting behind `X-ERPC-Credits` (`server.costHeaders`). Merged per method over the vendor's built-in `CreditUnitsProvider` table (alchemy, quicknode, drpc and conduit ship their public pricing); `"*"` = the vendor's fallback for unlisted methods. Vendors with no table default to a flat **1 credit per request** — set `"*": 0` to opt a vendor out entirely. Overriding one method keeps the rest; copied onto every upstream the provider generates. <SourceLink file="thirdparty/provider.go" lines="59-77" /> |
 | `onlyNetworks` | `[]string` | `nil` | Exhaustive allow-list (`evm:<positiveInt>` format, validated). If set, vendor's own `SupportsNetwork` is **not** called. Mutually exclusive with `ignoreNetworks` (validation error). <SourceLink file="thirdparty/provider.go" lines="42-49" /> |
@@ -174,6 +174,7 @@ https://docs.erpc.cloud/config/projects/providers.llms.txt`}
 | `tenderly://<key>` | `{apiKey: key}` |
 | `thirdweb://<clientId>` | `{clientId: host}` |
 | `willow://<key>` | `{apiKey: key}` |
+| `blockvectra://<key>` | `{apiKey: key}` |
 | unknown scheme | config-load error: `unsupported vendor name in vendor.settings: <scheme>` |
 
 ### Vendor catalog
@@ -468,6 +469,18 @@ Remote catalog (default `https://api.willow.tech/v1/rpc/chains`) with a 7-chain 
 
 <SourceLink file="thirdparty/willow.go" lines="17-191" />
 
+#### blockvectra
+
+Remote catalog (default `https://api.blockvectra.com/v1/chains`) with a 27-chain static fallback; after a successful fetch the fallback is **fully replaced** (no merge). While the catalog is cold, chains outside the fallback return `ErrRemoteCacheCold` so the initializer retries once the catalog loads. Entries with `protocol == "evm"` and `jsonrpc == true` map `chain_id` to its BlockVectra slug. URL: `https://api.blockvectra.com/v1/{slug}/{escapedKey}`. Maps `-32011` (`state_window`) → `ErrEndpointMissingData` and `-32602` (`logs_range_too_large`) → `ErrEndpointRequestTooLarge`; standard HTTP 401/402/429 and `-32005`/`-32601` errors defer to the generic EVM normalizer. OwnsUpstream: `blockvectra://`, `evm+blockvectra://`, or an endpoint containing `://api.blockvectra.com/`.
+
+| key | required | default |
+|---|---|---|
+| `apiKey` | yes | — |
+| `chainsUrl` | no | `https://api.blockvectra.com/v1/chains` |
+| `recheckInterval` | no | `24h` |
+
+<SourceLink file="thirdparty/blockvectra.go" lines="17-294" />
+
 ### Worked examples
 
 All patterns below are distilled from real production fleets; comments explain the
@@ -733,8 +746,8 @@ export default createConfig({
 ### Edge cases & gotchas
 
 1. **`recheckInterval` from YAML is silently ignored** — every vendor reads it with `.(time.Duration)`. YAML scalars decode to `string`/`int64` so the assertion fails and the vendor default applies. Only Go programmatic config can set it. <SourceLink file="thirdparty/repository.go" lines="56-59" />
-2. **Cold-start contract differs by vendor**: alchemy/drpc/willow fall back to built-in maps; conduit/superchain/tenderly/quicknode/chainstack/repository return `ErrRemoteCacheCold` and block until the first remote fetch lands. <SourceLink file="thirdparty/remote_cache.go" lines="85" />
-3. **drpc and willow replace their fallback after a successful fetch** (no merge); alchemy merges fetched data with its static defaults (API wins on conflict, static fills gaps). <SourceLink file="thirdparty/drpc.go" lines="269-283" /> <SourceLink file="thirdparty/alchemy.go" lines="628-633" /> <SourceLink file="thirdparty/willow.go" lines="90-104" />
+2. **Cold-start contract differs by vendor**: alchemy/drpc/willow/blockvectra fall back to built-in maps; conduit/superchain/tenderly/quicknode/chainstack/repository return `ErrRemoteCacheCold` and block until the first remote fetch lands. <SourceLink file="thirdparty/remote_cache.go" lines="85" />
+3. **drpc, willow, and blockvectra replace their fallback after a successful fetch** (no merge); alchemy merges fetched data with its static defaults (API wins on conflict, static fills gaps). <SourceLink file="thirdparty/drpc.go" lines="269-283" /> <SourceLink file="thirdparty/alchemy.go" lines="628-633" /> <SourceLink file="thirdparty/willow.go" lines="90-104" /> <SourceLink file="thirdparty/blockvectra.go" lines="118-134" />
 4. **Missing-apiKey behavior is inconsistent**: pimlico/routemesh/thirdweb `SupportsNetwork` return an error (provider task retries forever); quicknode/chainstack return `(false, nil)` and are silently skipped. <SourceLink file="thirdparty/pimlico.go" lines="120-123" />
 5. **blockdaemon requires `apiKey` even with a preset endpoint** — static upstreams pointing at `svc.blockdaemon.com` fail at `NewUpstream` because `GenerateConfigs` is called with `settings=nil`. <SourceLink file="thirdparty/blockdaemon.go" lines="85-88" />
 6. **Impossible range conditions in alchemy/conduit error mapping**: alchemy's `code >= -32099 && code <= -32599` can never be true; only the message-match and code-3 branches actually fire. <SourceLink file="thirdparty/alchemy.go" lines="275-326" />
@@ -780,6 +793,7 @@ Notable log messages:
 - warn `some chainstack chain ID fetches failed; continuing with available data` / warn `failed to fetch chain IDs for some Chainstack nodes`
 - info `successfully fetched dRPC network names` (with count + url)
 - info `successfully fetched Willow chains` (with count + url) / debug `skipping unreadable Willow chain entry`
+- info `successfully fetched BlockVectra chains` (with count + url) / debug `skipping unreadable BlockVectra chain entry`
 - debug `generated upstream from alchemy provider` / `generated upstream from conduit provider` / `generated upstreams from repository provider` / `generated upstreams from superchain provider`
 
 ### Source code entry points
