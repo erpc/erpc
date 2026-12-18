@@ -20,6 +20,7 @@ func TestIsMissingDataError(t *testing.T) {
 		{"transaction not found", true},
 		{"trie does not contain key", true},
 		{"requested data is not available", true},
+		{"Internal error: error getting block header from triedb and archive", true},
 
 		// The pattern: "historical state" + "is not available"
 		{"required historical state is not available", true},

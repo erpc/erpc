@@ -40,11 +40,13 @@ func (n *blockTimeNetwork) Logger() *zerolog.Logger {
 func (n *blockTimeNetwork) GetMethodMetrics(string) common.TrackedMetrics { return nil }
 func (n *blockTimeNetwork) SvmHighestLatestSlot(context.Context) int64    { return 0 }
 func (n *blockTimeNetwork) SvmHighestFinalizedSlot(context.Context) int64 { return 0 }
+func (n *blockTimeNetwork) SvmRefreshFinalized(context.Context, int64)    {}
 func (n *blockTimeNetwork) SvmHighestFinalizedSlotMax(context.Context) int64 {
 	return 0
 }
-func (n *blockTimeNetwork) SvmHighestLatestSlotMax(context.Context) int64 { return 0 }
-func (n *blockTimeNetwork) SvmHighestIndexedSlot(context.Context) int64   { return 0 }
+func (n *blockTimeNetwork) SvmHighestLatestSlotMax(context.Context) int64         { return 0 }
+func (n *blockTimeNetwork) SvmHighestIndexedSlot(context.Context) int64           { return 0 }
+func (n *blockTimeNetwork) SvmFinalizedIndexingLag(context.Context) (int64, bool) { return 0, false }
 func (n *blockTimeNetwork) Forward(context.Context, *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	return nil, nil
 }
@@ -238,14 +240,16 @@ func (realtimeNetworkNoBlockTime) Logger() *zerolog.Logger {
 	l := log.Logger
 	return &l
 }
-func (realtimeNetworkNoBlockTime) GetMethodMetrics(string) common.TrackedMetrics { return nil }
-func (realtimeNetworkNoBlockTime) SvmHighestLatestSlot(context.Context) int64    { return 0 }
-func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlot(context.Context) int64 {
-	return 0
-}
+func (realtimeNetworkNoBlockTime) GetMethodMetrics(string) common.TrackedMetrics    { return nil }
+func (realtimeNetworkNoBlockTime) SvmHighestLatestSlot(context.Context) int64       { return 0 }
+func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlot(context.Context) int64    { return 0 }
+func (realtimeNetworkNoBlockTime) SvmRefreshFinalized(context.Context, int64)       {}
 func (realtimeNetworkNoBlockTime) SvmHighestFinalizedSlotMax(context.Context) int64 { return 0 }
 func (realtimeNetworkNoBlockTime) SvmHighestLatestSlotMax(context.Context) int64    { return 0 }
 func (realtimeNetworkNoBlockTime) SvmHighestIndexedSlot(context.Context) int64      { return 0 }
+func (realtimeNetworkNoBlockTime) SvmFinalizedIndexingLag(context.Context) (int64, bool) {
+	return 0, false
+}
 func (realtimeNetworkNoBlockTime) Forward(context.Context, *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	return nil, nil
 }

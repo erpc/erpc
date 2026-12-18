@@ -619,18 +619,21 @@ type recordingSvmPoller struct {
 	floorKnown             bool
 }
 
-func (r *recordingSvmPoller) Bootstrap(context.Context) error   { return nil }
-func (r *recordingSvmPoller) IsObjectNull() bool                { return false }
-func (r *recordingSvmPoller) Poll(context.Context) error        { return nil }
-func (r *recordingSvmPoller) LatestSlot() int64                 { return 0 }
-func (r *recordingSvmPoller) FinalizedSlot() int64              { return 0 }
-func (r *recordingSvmPoller) ShredInsertSlot() int64            { return 0 }
-func (r *recordingSvmPoller) MaxShredInsertSlotLag() int64      { return 0 }
-func (r *recordingSvmPoller) IsHealthy() bool                   { return true }
-func (r *recordingSvmPoller) SuggestLatestSlot(slot int64)      { r.lastSuggested = slot }
-func (r *recordingSvmPoller) SuggestFinalizedSlot(slot int64)   { r.lastFinalizedSuggested = slot }
-func (r *recordingSvmPoller) SetDebounceInterval(time.Duration) {}
-func (r *recordingSvmPoller) SetSkipProcessedSlotProbe(bool)    {}
+func (r *recordingSvmPoller) Bootstrap(context.Context) error                      { return nil }
+func (r *recordingSvmPoller) IsObjectNull() bool                                   { return false }
+func (r *recordingSvmPoller) Poll(context.Context) error                           { return nil }
+func (r *recordingSvmPoller) LatestSlot() int64                                    { return 0 }
+func (r *recordingSvmPoller) FinalizedSlot() int64                                 { return 0 }
+func (r *recordingSvmPoller) RefreshFinalized(context.Context, time.Duration) bool { return false }
+func (r *recordingSvmPoller) FinalizedObservedAt() time.Time                       { return time.Time{} }
+func (r *recordingSvmPoller) ShredInsertSlot() int64                               { return 0 }
+func (r *recordingSvmPoller) MaxShredInsertSlotLag() int64                         { return 0 }
+func (r *recordingSvmPoller) FinalizedIndexingLag() (int64, bool)                  { return 0, false }
+func (r *recordingSvmPoller) IsHealthy() bool                                      { return true }
+func (r *recordingSvmPoller) SuggestLatestSlot(slot int64)                         { r.lastSuggested = slot }
+func (r *recordingSvmPoller) SuggestFinalizedSlot(slot int64)                      { r.lastFinalizedSuggested = slot }
+func (r *recordingSvmPoller) SetDebounceInterval(time.Duration)                    {}
+func (r *recordingSvmPoller) SetSkipProcessedSlotProbe(bool)                       {}
 func (r *recordingSvmPoller) FirstAvailableSlot() (int64, bool) {
 	return r.floor, r.floorKnown
 }
@@ -796,6 +799,94 @@ func TestUpstreamPostForward_TrackContextSlot_CommitmentRouting(t *testing.T) {
 
 			if poller.lastSuggested != slot {
 				t.Fatalf("expected SuggestLatestSlot(%d), got %d", slot, poller.lastSuggested)
+			}
+			if poller.lastFinalizedSuggested != tc.wantFinalized {
+				t.Fatalf("expected SuggestFinalizedSlot(%d), got %d", tc.wantFinalized, poller.lastFinalizedSuggested)
+			}
+		})
+	}
+}
+
+func TestUpstreamPostForward_TrackContextSlot_HarvestsGetSlot(t *testing.T) {
+	t.Parallel()
+
+	const slot = int64(543210)
+	finalizedNet := &fakeNetwork{cfg: &common.NetworkConfig{
+		Architecture: common.ArchitectureSvm,
+		Svm:          &common.SvmNetworkConfig{Commitment: "finalized"},
+	}}
+	confirmedNet := &fakeNetwork{cfg: &common.NetworkConfig{
+		Architecture: common.ArchitectureSvm,
+		Svm:          &common.SvmNetworkConfig{Commitment: "confirmed"},
+	}}
+
+	cases := []struct {
+		name          string
+		network       common.Network
+		reqBody       string
+		resultBytes   string
+		wantLatest    int64
+		wantFinalized int64
+	}{
+		{
+			name:          "explicit finalized feeds both views",
+			network:       confirmedNet,
+			reqBody:       `{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`,
+			resultBytes:   "543210",
+			wantLatest:    slot,
+			wantFinalized: slot,
+		},
+		{
+			name:          "network default finalized feeds both views",
+			network:       finalizedNet,
+			reqBody:       `{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}`,
+			resultBytes:   "543210",
+			wantLatest:    slot,
+			wantFinalized: slot,
+		},
+		{
+			name:          "unpinned commitment defaults to finalized and feeds both views",
+			network:       &fakeNetwork{cfg: &common.NetworkConfig{Architecture: common.ArchitectureSvm}},
+			reqBody:       `{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}`,
+			resultBytes:   "543210",
+			wantLatest:    slot,
+			wantFinalized: slot,
+		},
+		{
+			name:          "explicit confirmed feeds latest only",
+			network:       finalizedNet,
+			reqBody:       `{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"confirmed"}]}`,
+			resultBytes:   "543210",
+			wantLatest:    slot,
+			wantFinalized: 0,
+		},
+		{
+			name:          "non-integer result is ignored",
+			network:       finalizedNet,
+			reqBody:       `{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}`,
+			resultBytes:   `"not-a-slot"`,
+			wantLatest:    0,
+			wantFinalized: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			poller := &recordingSvmPoller{}
+			up := &svmUpstreamStub{poller: poller}
+			req := common.NewNormalizedRequest([]byte(tc.reqBody))
+			jrr, err := common.NewJsonRpcResponseFromBytes(nil, []byte(tc.resultBytes), nil)
+			if err != nil {
+				t.Fatalf("build response: %v", err)
+			}
+			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
+
+			upstreamPostForward_trackContextSlot(context.Background(), tc.network, up, req, resp)
+
+			if poller.lastSuggested != tc.wantLatest {
+				t.Fatalf("expected SuggestLatestSlot(%d), got %d", tc.wantLatest, poller.lastSuggested)
 			}
 			if poller.lastFinalizedSuggested != tc.wantFinalized {
 				t.Fatalf("expected SuggestFinalizedSlot(%d), got %d", tc.wantFinalized, poller.lastFinalizedSuggested)
