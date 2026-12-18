@@ -91,4 +91,39 @@ func TestPreferNonEmptyOverAtThresholdEmpty_Gate(t *testing.T) {
 		}
 		require.Equal(t, `"0xdeadbeefdeadbeef"`, winnerBody(t, a))
 	})
+
+	t.Run("above-threshold empty vs non-empty tie under block-head-leader modes disputes deterministically", func(t *testing.T) {
+		for _, db := range []common.ConsensusDisputeBehavior{
+			common.ConsensusDisputeBehaviorPreferBlockHeadLeader,
+			common.ConsensusDisputeBehaviorOnlyBlockHeadLeader,
+		} {
+			for i := 0; i < 50; i++ {
+				a := &consensusAnalysis{
+					config: &config{
+						maxParticipants:    4,
+						agreementThreshold: 2,
+						disputeBehavior:    db,
+						preferNonEmpty:     true,
+					},
+					groups: map[string]*responseGroup{
+						"empty":  newGroup(t, "empty", 2, ResponseTypeEmpty, nil),
+						"filled": newGroup(t, "filled", 2, ResponseTypeNonEmpty, "0x1"),
+					},
+					collectedResponses: 4,
+					totalParticipants:  4,
+					validParticipants:  4,
+				}
+				var matched *slotResult
+				for r := range consensusRules {
+					if consensusRules[r].Condition(a) {
+						matched = consensusRules[r].Action(a)
+						break
+					}
+				}
+				require.NotNil(t, matched)
+				require.Error(t, matched.Error, "mode=%s iter=%d must deterministically dispute instead of picking by map iteration order", db, i)
+				require.True(t, common.HasErrorCode(matched.Error, common.ErrCodeConsensusDispute))
+			}
+		}
+	})
 }
