@@ -171,6 +171,26 @@ func lightlinkBlockHash(chainID int64, fields map[string]json.RawMessage) (strin
 	return lightlinkLayout.hash(std)
 }
 
+// monadLayout: Monad RPC nodes serve EIP-7928 blockAccessListHash and
+// EIP-7843 slotNumber in block JSON while hashing the 21-field Prague RLP
+// header without them. Its keys are all standard Ethereum keys, so the format
+// is bound to Monad's chain ids (143 mainnet, 10143 testnet).
+var monadLayout = rlpLayout{
+	required: gethBaseFields,
+	optional: []headerField{
+		quantityField("baseFeePerGas"), bytesField("withdrawalsRoot"), quantityField("blobGasUsed"),
+		quantityField("excessBlobGas"), bytesField("parentBeaconBlockRoot"), bytesField("requestsHash"),
+	},
+	unhashed: []string{"blockAccessListHash", "slotNumber"},
+}
+
+func monadBlockHash(chainID int64, fields map[string]json.RawMessage) (string, bool) {
+	if chainID != 143 && chainID != 10143 {
+		return "", false
+	}
+	return monadLayout.hash(fields)
+}
+
 func allZero(b []byte) bool {
 	for _, c := range b {
 		if c != 0 {

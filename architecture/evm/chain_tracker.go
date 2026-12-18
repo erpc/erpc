@@ -184,9 +184,13 @@ type ChainTracker struct {
 	offShown float64
 	// latestReadAt is when a request last read the lane's latest
 	// (LatestRead), in unix nanoseconds: within W of it the clock runs.
+	// lastFireAt is when the clock last sent a head or ahead fetch, in unix
+	// nanoseconds, so LatestRead honors headClockMinInterval without creating
+	// a premature idle edge.
 	// edge, while set, is closed once the clock's first fetch after an
 	// idle W answered.
 	latestReadAt atomic.Int64
+	lastFireAt   atomic.Int64
 	edge         atomic.Pointer[chan struct{}]
 	// readAhead is the highest block a read waits for above the view
 	// (ReadAhead), so many reads of one block send the clock one message;
@@ -665,6 +669,7 @@ func (t *ChainTracker) clear() {
 	t.headVoted = false
 	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
+	t.lastFireAt.Store(0)
 	t.readAhead.Store(0)
 	t.readAheadAt.Store(0)
 	t.settle = nil

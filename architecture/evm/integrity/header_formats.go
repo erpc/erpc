@@ -43,6 +43,7 @@ var headerFormats = []HeaderFormat{
 	{Name: "etherlink", Hash: etherlinkBlockHash},
 	{Name: "aurora", Hash: auroraBlockHash},
 	{Name: "zksync", Hash: zksyncBlockHash},
+	{Name: "monad", Hash: monadBlockHash},
 }
 
 // lastFormat is, per chain id, the index in headerFormats of the format

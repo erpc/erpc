@@ -928,7 +928,7 @@ func TestHeadClockSelectionOrder(t *testing.T) {
 		assert.Equal(t, []string{"cheap-a", "cheap-b", "expensive-fast"}, []string{order[0].id, order[1].id, order[2].id})
 
 		// Idle edge second voter picks cheap-b (policy-second), not expensive-fast.
-		assert.Equal(t, []string{"cheap-b"}, tr.edgeVoters(cands, "cheap-a", bt))
+		assert.Equal(t, []string{"cheap-b"}, tr.edgeVoters(cands, "cheap-a", now, bt))
 
 		// When cheap-a is busy (in-flight / hedged), failover picks cheap-b before expensive-fast.
 		c.voter("cheap-a").out = &clockFire{id: "cheap-a"}

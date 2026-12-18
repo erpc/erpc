@@ -2100,6 +2100,9 @@ func (n *NetworkDefaults) Validate() error {
 		if err := n.Evm.VirtualFilters.Validate("networkDefaults.evm.virtualFilters"); err != nil {
 			return err
 		}
+		if n.Evm.HeadClockMinInterval.Duration() < 0 {
+			return fmt.Errorf("networkDefaults.evm.headClockMinInterval must be greater than or equal to 0")
+		}
 	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
@@ -2144,6 +2147,9 @@ func (e *EvmNetworkConfig) Validate() error {
 	}
 	if e.GetLogsMaxAllowedRange == 0 {
 		return fmt.Errorf("network.*.evm.getLogsMaxAllowedRange must be greater than 0")
+	}
+	if e.HeadClockMinInterval.Duration() < 0 {
+		return fmt.Errorf("network.*.evm.headClockMinInterval must be greater than or equal to 0")
 	}
 	for method := range e.LocalAnswers {
 		if !slices.Contains(LocalAnswerMethods(), method) {
