@@ -113,19 +113,23 @@ func (v *HolosolVendor) GenerateConfigs(ctx context.Context, logger *zerolog.Log
 			upstream.Evm.GetLogsAutoSplittingRangeThreshold = 500000
 		}
 
-		if apiKey == holosolTrialKeyName {
-			if upstream.JsonRpc.Headers == nil {
-				upstream.JsonRpc.Headers = make(map[string]string)
+		// Only inject a vendor header when the key is not an hs_ session token.
+		// Copy inherited headers first: defaults/overrides may share a headers
+		// map with sibling upstreams, and adding credentials to it in place
+		// would leak the key to unrelated hosts.
+		if !strings.HasPrefix(apiKey, "hs_") {
+			headers := make(map[string]string, len(upstream.JsonRpc.Headers)+1)
+			for k, v := range upstream.JsonRpc.Headers {
+				headers[k] = v
 			}
-			if upstream.JsonRpc.Headers["X-Holosol-Trial"] == "" && upstream.JsonRpc.Headers["x-holosol-trial"] == "" {
-				upstream.JsonRpc.Headers["X-Holosol-Trial"] = "1"
-			}
-		} else if !strings.HasPrefix(apiKey, "hs_") {
-			if upstream.JsonRpc.Headers == nil {
-				upstream.JsonRpc.Headers = make(map[string]string)
-			}
-			if upstream.JsonRpc.Headers["Authorization"] == "" && upstream.JsonRpc.Headers["authorization"] == "" {
-				upstream.JsonRpc.Headers["Authorization"] = "Bearer " + apiKey
+			upstream.JsonRpc.Headers = headers
+
+			if apiKey == holosolTrialKeyName {
+				if headers["X-Holosol-Trial"] == "" && headers["x-holosol-trial"] == "" {
+					headers["X-Holosol-Trial"] = "1"
+				}
+			} else if headers["Authorization"] == "" && headers["authorization"] == "" {
+				headers["Authorization"] = "Bearer " + apiKey
 			}
 		}
 	}

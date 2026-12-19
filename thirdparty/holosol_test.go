@@ -91,6 +91,42 @@ func TestHolosolVendor_GenerateConfigs(t *testing.T) {
 		assert.Equal(t, "Bearer hk_test_key", cfgs[0].JsonRpc.Headers["Authorization"])
 	})
 
+	t.Run("inherited headers map is cloned before injecting credentials", func(t *testing.T) {
+		inherited := map[string]string{"X-Caller": "keep"}
+		bearerUps := &common.UpstreamConfig{
+			Evm:     &common.EvmUpstreamConfig{ChainId: 42161},
+			JsonRpc: &common.JsonRpcUpstreamConfig{Headers: inherited},
+		}
+		cfgs, err := vendor.GenerateConfigs(ctx, &logger, bearerUps, common.VendorSettings{"apiKey": "hk_test_key"})
+		require.NoError(t, err)
+		require.Len(t, cfgs, 1)
+		assert.Equal(t, "Bearer hk_test_key", cfgs[0].JsonRpc.Headers["Authorization"])
+		assert.Equal(t, map[string]string{"X-Caller": "keep"}, inherited, "inherited headers map must not be mutated")
+
+		trialUps := &common.UpstreamConfig{
+			Evm:     &common.EvmUpstreamConfig{ChainId: 1},
+			JsonRpc: &common.JsonRpcUpstreamConfig{Headers: inherited},
+		}
+		cfgs, err = vendor.GenerateConfigs(ctx, &logger, trialUps, common.VendorSettings{})
+		require.NoError(t, err)
+		require.Len(t, cfgs, 1)
+		assert.Equal(t, "1", cfgs[0].JsonRpc.Headers["X-Holosol-Trial"])
+		assert.Equal(t, map[string]string{"X-Caller": "keep"}, inherited, "trial path must not mutate inherited headers map")
+	})
+
+	t.Run("sibling providers do not share injected credentials", func(t *testing.T) {
+		shared := map[string]string{"X-Caller": "keep"}
+		upsA := &common.UpstreamConfig{Evm: &common.EvmUpstreamConfig{ChainId: 1}, JsonRpc: &common.JsonRpcUpstreamConfig{Headers: shared}}
+		upsB := &common.UpstreamConfig{Evm: &common.EvmUpstreamConfig{ChainId: 1}, JsonRpc: &common.JsonRpcUpstreamConfig{Headers: shared}}
+		cfgsA, err := vendor.GenerateConfigs(ctx, &logger, upsA, common.VendorSettings{"apiKey": "hk_key_a"})
+		require.NoError(t, err)
+		cfgsB, err := vendor.GenerateConfigs(ctx, &logger, upsB, common.VendorSettings{"apiKey": "hk_key_b"})
+		require.NoError(t, err)
+		assert.Equal(t, "Bearer hk_key_a", cfgsA[0].JsonRpc.Headers["Authorization"])
+		assert.Equal(t, "Bearer hk_key_b", cfgsB[0].JsonRpc.Headers["Authorization"])
+		assert.Equal(t, map[string]string{"X-Caller": "keep"}, shared)
+	})
+
 	t.Run("unsupported chain returns empty", func(t *testing.T) {
 		ups := &common.UpstreamConfig{Evm: &common.EvmUpstreamConfig{ChainId: 999999}}
 		cfgs, err := vendor.GenerateConfigs(ctx, &logger, ups, common.VendorSettings{"apiKey": "hs_test_session123"})
@@ -156,11 +192,11 @@ func TestHolosolVendor_GetVendorSpecificErrorIfAny(t *testing.T) {
 
 func TestHolosolVendor_OwnsUpstream(t *testing.T) {
 	svtAssertOwns(t, CreateHolosolVendor(), map[string]bool{
-		"holosol://hs_test":                        true,
-		"evm+holosol://hs_test":                    true,
-		"https://holosol.xyz/evm/base":             true,
-		"https://holosol.xyz/s/hs_test/evm/base":   true,
-		"https://chi1.holosol.xyz/evm/base":        true,
-		"https://rpc.ankr.com/eth/key":             false,
+		"holosol://hs_test":                      true,
+		"evm+holosol://hs_test":                  true,
+		"https://holosol.xyz/evm/base":           true,
+		"https://holosol.xyz/s/hs_test/evm/base": true,
+		"https://chi1.holosol.xyz/evm/base":      true,
+		"https://rpc.ankr.com/eth/key":           false,
 	})
 }
