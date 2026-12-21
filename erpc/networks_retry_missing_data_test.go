@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/h2non/gock"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1366,7 +1368,238 @@ func TestNetworkForward_UpstreamReselection_MissingDataSucceedsOnRetry(t *testin
 		// Physical calls = 3 (round 1: rpc1 + rpc2 missing-data; round 2: rpc1 success).
 		assert.Equal(t, 3, resp.Attempts(), "should make 3 physical calls (round 1: rpc1 + rpc2 missing-data; round 2: rpc1 success)")
 	})
+
+	// #986: with emptyResultRecheckCache, the catch-up delay is followed by a
+	// cache read; a block-backed cache that ingested the tip meanwhile serves
+	// round 2 and no upstream is swept again.
+	t.Run("BothUpstreamsMissingData_Round2_ServedFromCacheRecheck", func(t *testing.T) {
+		util.ResetGock()
+		defer util.ResetGock()
+		util.SetupMocksForEvmStatePoller()
+
+		upstreamCalls := 0
+		for _, host := range []string{"http://rpc1.localhost", "http://rpc2.localhost"} {
+			gock.New(host).
+				Post("").
+				Filter(func(r *http.Request) bool {
+					return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+				}).
+				Persist().
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { upstreamCalls++; return r }).
+				JSON(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"error":   map[string]interface{}{"code": -32000, "message": "missing trie node"},
+				})
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetworkForMissingDataRetry(t, ctx,
+			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
+			&common.RetryPolicyConfig{
+				MaxAttempts:             3,
+				Delay:                   common.Duration(10 * time.Millisecond),
+				EmptyResultDelay:        common.Duration(10 * time.Millisecond),
+				EmptyResultRecheckCache: util.BoolPtr(true),
+			},
+		)
+		network.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+		req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
+
+		jrr, err := common.NewJsonRpcResponse(req.ID(), "0xde0b6b3a7640000", nil)
+		require.NoError(t, err)
+		cachedResp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).WithFromCache(true)
+
+		cache := &common.MockCacheDal{}
+		// Pre-forward read: miss. Recheck after the first catch-up delay: hit.
+		cache.On("Get", mock.Anything, mock.Anything).Return(nil, nil).Once()
+		cache.On("Get", mock.Anything, mock.Anything).Return(cachedResp, nil).Once()
+		network.cacheDal = cache
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.True(t, resp.FromCache(), "round 2 must be served by the cache recheck")
+		got, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Contains(t, got.GetResultString(), "0xde0b6b3a7640000")
+
+		assert.Equal(t, 2, upstreamCalls, "round 1 sweeps both upstreams; the cache serves round 2, no second sweep")
+		cache.AssertNumberOfCalls(t, "Get", 2)
+		cache.AssertNotCalled(t, "Set", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	// Scalar zero ("0x0") is ResultPresent and must be accepted on cache recheck
+	// without falling through to a second upstream sweep.
+	t.Run("BothUpstreamsMissingData_Round2_ScalarZeroServedFromCacheRecheck", func(t *testing.T) {
+		util.ResetGock()
+		defer util.ResetGock()
+		util.SetupMocksForEvmStatePoller()
+
+		upstreamCalls := 0
+		for _, host := range []string{"http://rpc1.localhost", "http://rpc2.localhost"} {
+			gock.New(host).
+				Post("").
+				Filter(func(r *http.Request) bool {
+					return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+				}).
+				Persist().
+				Reply(200).
+				Map(func(r *http.Response) *http.Response { upstreamCalls++; return r }).
+				JSON(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"error":   map[string]interface{}{"code": -32000, "message": "missing trie node"},
+				})
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetworkForMissingDataRetry(t, ctx,
+			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
+			&common.RetryPolicyConfig{
+				MaxAttempts:             3,
+				Delay:                   common.Duration(10 * time.Millisecond),
+				EmptyResultDelay:        common.Duration(10 * time.Millisecond),
+				EmptyResultRecheckCache: util.BoolPtr(true),
+			},
+		)
+		network.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x123","latest"]}`))
+		req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
+
+		jrr, err := common.NewJsonRpcResponse(req.ID(), "0x0", nil)
+		require.NoError(t, err)
+		cachedResp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr).WithFromCache(true)
+
+		cache := &common.MockCacheDal{}
+		cache.On("Get", mock.Anything, mock.Anything).Return(nil, nil).Once()
+		cache.On("Get", mock.Anything, mock.Anything).Return(cachedResp, nil).Once()
+		network.cacheDal = cache
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.True(t, resp.FromCache(), "scalar zero ResultPresent hit must be served by cache recheck")
+		got, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x0"`, got.GetResultString())
+		assert.Equal(t, 2, upstreamCalls, "round 2 must not sweep upstreams again")
+		cache.AssertNumberOfCalls(t, "Get", 2)
+		cache.AssertNotCalled(t, "Set", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	// A cached null/absent hit on recheck must be rejected so round 2 still
+	// sweeps upstreams and succeeds.
+	t.Run("BothUpstreamsMissingData_Round2_NullCacheRecheckFallsThroughToSweep", func(t *testing.T) {
+		util.ResetGock()
+		defer util.ResetGock()
+		util.SetupMocksForEvmStatePoller()
+
+		rpc1Calls := 0
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber")
+			}).
+			Times(1).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc1Calls++; return r }).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"error":   map[string]interface{}{"code": -32000, "message": "missing trie node"},
+			})
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber")
+			}).
+			Times(1).
+			Reply(200).
+			Map(func(r *http.Response) *http.Response { rpc1Calls++; return r }).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]interface{}{"number": "0x1", "hash": "0xabc"},
+			})
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_getBlockByNumber")
+			}).
+			Persist().
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"error":   map[string]interface{}{"code": -32000, "message": "missing trie node"},
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetworkForMissingDataRetry(t, ctx,
+			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
+			&common.RetryPolicyConfig{
+				MaxAttempts:             3,
+				Delay:                   common.Duration(10 * time.Millisecond),
+				EmptyResultDelay:        common.Duration(10 * time.Millisecond),
+				EmptyResultRecheckCache: util.BoolPtr(true),
+			},
+		)
+		network.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x1",false]}`))
+		req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
+
+		nullJrr, err := common.NewJsonRpcResponse(req.ID(), nil, nil)
+		require.NoError(t, err)
+		nullCached := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(nullJrr).WithFromCache(true)
+
+		var getCalls atomic.Int32
+		network.cacheDal = &recheckStubCacheDal{
+			get: func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+				if getCalls.Add(1) == 2 {
+					return nullCached, nil
+				}
+				return nil, nil
+			},
+		}
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.False(t, resp.FromCache(), "null cached hit must be rejected so upstream sweep answers round 2")
+		assert.Equal(t, 2, rpc1Calls, "rpc1 must be called in round 1 and round 2")
+		assert.Equal(t, int32(2), getCalls.Load(), "pre-forward read plus one recheck read")
+	})
 }
+
+type recheckStubCacheDal struct {
+	get func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error)
+}
+
+func (s *recheckStubCacheDal) Get(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+	if s.get != nil {
+		return s.get(ctx, req)
+	}
+	return nil, nil
+}
+func (s *recheckStubCacheDal) Set(ctx context.Context, req *common.NormalizedRequest, res *common.NormalizedResponse) error {
+	return nil
+}
+func (s *recheckStubCacheDal) DeleteByGroupKey(ctx context.Context, groupKeys ...string) error {
+	return nil
+}
+func (s *recheckStubCacheDal) IsObjectNull() bool { return false }
 
 // Empty-result re-selection unit tests are in common/request_test.go:
 // - TestUpstreamSelection_EmptyResponses_DontBlockReselection

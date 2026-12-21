@@ -242,7 +242,7 @@ func TestQueryExecutor_Native(t *testing.T) {
 		fe, err := NewNetworkExecutor(&common.FailsafeConfig{
 			MatchMethod: "eth_query*",
 			Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(300 * time.Millisecond)},
-		}, &logger, nil, nil)
+		}, &logger, nil, nil, nil)
 		require.NoError(t, err)
 		qe.network.failsafeExecutors = []*networkExecutor{fe}
 

@@ -72,7 +72,7 @@ func TestNetworkExecutor_ResponseTooLargeOverridesEarlierEmptyBestResp(t *testin
 			return emptyResp, nil
 		}
 		return nil, common.NewErrEndpointResponseTooLarge(1024)
-	}, nil)
+	}, nil, nil)
 
 	assert.Equal(t, 2, attempt)
 	assert.Nil(t, resp, "earlier unaccepted empty [] from round 1 must not mask round 2 ErrEndpointResponseTooLarge")

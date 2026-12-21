@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -993,16 +992,10 @@ func (r *JsonRpcResponse) CanonicalHashForMethod(method string, ctx ...context.C
 		defer util.ReturnBuf(writerBuf)
 	}
 
-	var obj interface{}
-	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
+	hash, err := canonicalHashJSONBytes(resultCopy, normalizeQty, nil)
+	if err != nil {
 		return "", err
 	}
-
-	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, normalizeQty); err != nil {
-		return "", err
-	}
-	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store the computed hash atomically
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1062,19 +1055,10 @@ func (r *JsonRpcResponse) CanonicalHashWithIgnoredFieldsForMethod(method string,
 		defer util.ReturnBuf(writerBuf)
 	}
 
-	var obj interface{}
-	if err := SonicCfg.Unmarshal(resultCopy, &obj); err != nil {
+	hash, err := canonicalHashJSONBytes(resultCopy, IsQuantityResultMethod(method), ignoreFields)
+	if err != nil {
 		return "", err
 	}
-
-	// Remove ignored fields before canonicalization
-	obj = removeFieldsByPaths(obj, ignoreFields)
-
-	h := sha256.New()
-	if err := canonicalizeRootTo(h, obj, IsQuantityResultMethod(method)); err != nil {
-		return "", err
-	}
-	hash := hex.EncodeToString(h.Sum(nil))
 
 	// Store in cache
 	r.canonicalHashWithIgnored.Store(cacheKey, hash)
@@ -1129,7 +1113,7 @@ func canonicalHexString(s string) string {
 // multi-megabyte blocks.
 type canonicalHasher struct {
 	w   io.Writer
-	buf [512]byte
+	buf [4096]byte
 	n   int
 	err error
 }
@@ -1284,315 +1268,21 @@ func writePreservedHexWidthStringTo(cw *canonicalHasher, s string) error {
 	return writeJSONStringTo(cw, s)
 }
 
-// canonicalizeRootTo writes the canonical JSON representation of a top-level
-// JSON-RPC result into w, preserving JSON type framing, positional array
-// elements, and distinct empty/zero shapes — null, [], {}, "", "0x", "0x0",
-// 0 — so distinct results never collapse to the same hash. When
-// normalizeRootQuantity is false (EVM DATA and opaque methods), root hex
-// strings also preserve exact byte width.
-func canonicalizeRootTo(w io.Writer, v interface{}, normalizeRootQuantity bool) error {
-	cw := canonicalHasher{w: w}
-	if !normalizeRootQuantity {
-		switch val := v.(type) {
-		case string:
-			if err := writePreservedHexWidthStringTo(&cw, val); err != nil {
-				return err
-			}
-			return cw.flush()
-		case []byte:
-			if err := writePreservedHexWidthStringTo(&cw, string(val)); err != nil {
-				return err
-			}
-			return cw.flush()
-		}
-	}
-	if err := canonicalizeValueTo(&cw, v); err != nil {
-		return err
-	}
-	return cw.flush()
-}
-
-// canonicalizeValueTo writes a type-preserving canonical JSON value directly
-// into cw (used for the top-level result and every positional array element).
-// Optional empty-field stripping applies only to keys inside JSON objects;
-// array elements are never dropped so positional indices stay intact.
-func canonicalizeValueTo(cw *canonicalHasher, v interface{}) error {
-	switch val := v.(type) {
-	case nil:
-		cw.writeString("null")
-		return cw.err
-
-	case map[string]interface{}:
-		wrote, err := canonicalizeObjectTo(cw, val)
-		if err != nil {
-			return err
-		}
-		if !wrote {
-			cw.writeString("{}")
-		}
-		return cw.err
-
-	case []interface{}:
-		return canonicalizeArrayTo(cw, val)
-
-	case string:
-		return writeCanonicalStringTo(cw, val)
-
-	case []byte:
-		return writeCanonicalStringTo(cw, string(val))
-
-	case bool:
-		if val {
-			cw.writeString("true")
-		} else {
-			cw.writeString("false")
-		}
-		return cw.err
-
-	case float64:
-		b, err := SonicCfg.Marshal(val)
-		if err != nil {
-			return err
-		}
-		cw.writeBytes(b)
-		return cw.err
-
-	default:
-		b, err := SonicCfg.Marshal(val)
-		if err != nil {
-			return err
-		}
-		cw.writeBytes(b)
-		return cw.err
-	}
-}
-
-// canonicalizeArrayTo writes every element of a JSON array in exact index
-// order without dropping empty/zero/null elements.
-func canonicalizeArrayTo(cw *canonicalHasher, val []interface{}) error {
-	cw.writeByte('[')
-	for i, item := range val {
-		if i > 0 {
-			cw.writeByte(',')
-		}
-		if err := canonicalizeValueTo(cw, item); err != nil {
-			return err
-		}
-	}
-	cw.writeByte(']')
-	return cw.err
-}
-
-// hasNonEmptyObjectField reports whether an object field value survives
-// emptyish-field omission without allocating intermediate buffers.
-func hasNonEmptyObjectField(v interface{}) bool {
-	if isEmptyishValue(v) {
-		return false
-	}
-	switch val := v.(type) {
-	case map[string]interface{}:
-		for _, child := range val {
-			if hasNonEmptyObjectField(child) {
-				return true
-			}
-		}
-		return false
-	case []interface{}:
-		return len(val) > 0
-	default:
+// isEmptyishString reports whether s is empty or a lowercase "0x" all-zero hex
+// string ("0x", "0x0", "0x00...", etc.) omitted as an optional object field.
+func isEmptyishString(s string) bool {
+	if s == "" {
 		return true
 	}
-}
-
-// canonicalizeObjectTo streams a JSON object directly into cw with sorted
-// keys, omitting optional emptyish object fields (null, "", "0x", "0x0...",
-// 0, [], {}, or nested objects whose fields are all emptyish) so cross-client
-// optional EVM fields normalize identically without allocating per-field child
-// buffers. Returns wrote=false when every field was omitted.
-func canonicalizeObjectTo(cw *canonicalHasher, val map[string]interface{}) (bool, error) {
-	if len(val) == 0 {
-		return false, nil
-	}
-	keys := make([]string, 0, len(val))
-	for k, vv := range val {
-		if hasNonEmptyObjectField(vv) {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 {
-		return false, nil
-	}
-	sort.Strings(keys)
-	cw.writeByte('{')
-	for i, k := range keys {
-		if i > 0 {
-			cw.writeByte(',')
-		}
-		if err := writeJSONStringTo(cw, k); err != nil {
-			return false, err
-		}
-		cw.writeByte(':')
-		if err := canonicalizeValueTo(cw, val[k]); err != nil {
-			return false, err
-		}
-	}
-	cw.writeByte('}')
-	return true, cw.err
-}
-
-// canonicalizeObjectFieldTo writes the canonical value of a non-emptyish
-// object field into w using a stack-local buffered writer.
-func canonicalizeObjectFieldTo(w io.Writer, v interface{}) (bool, error) {
-	if !hasNonEmptyObjectField(v) {
-		return false, nil
-	}
-	cw := canonicalHasher{w: w}
-	if err := canonicalizeValueTo(&cw, v); err != nil {
-		return false, err
-	}
-	if err := cw.flush(); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// removeFieldsByPaths removes fields from an object based on dot-separated paths
-// Supports:
-// - Simple fields: "status"
-// - Nested fields: "receipt.status"
-// - Array wildcards: "logs.*.blockTimestamp"
-func removeFieldsByPaths(obj interface{}, paths []string) interface{} {
-	if obj == nil || len(paths) == 0 {
-		return obj
-	}
-
-	// Parse paths into a tree structure for efficient removal
-	pathTree := make(map[string]interface{})
-	for _, path := range paths {
-		parts := strings.Split(path, ".")
-		current := pathTree
-		for i, part := range parts {
-			if i == len(parts)-1 {
-				current[part] = true // Leaf node
-			} else {
-				if _, exists := current[part]; !exists {
-					current[part] = make(map[string]interface{})
-				}
-				if next, ok := current[part].(map[string]interface{}); ok {
-					current = next
-				}
+	if len(s) >= 2 && s[0] == '0' && s[1] == 'x' {
+		for i := 2; i < len(s); i++ {
+			if s[i] != '0' {
+				return false
 			}
 		}
-	}
-
-	return removeFieldsRecursive(obj, pathTree)
-}
-
-// removeFieldsRecursive recursively removes fields based on the path tree
-func removeFieldsRecursive(obj interface{}, pathTree map[string]interface{}) interface{} {
-	switch v := obj.(type) {
-	case map[string]interface{}:
-		result := make(map[string]interface{})
-		for key, value := range v {
-			// Check if this key should be removed or has nested removals
-			if pathNode, exists := pathTree[key]; exists {
-				if pathNode == true {
-					// This field should be removed entirely
-					continue
-				} else if nestedTree, ok := pathNode.(map[string]interface{}); ok {
-					// Apply nested removals
-					result[key] = removeFieldsRecursive(value, nestedTree)
-				}
-			} else if wildcardTree, exists := pathTree["*"]; exists {
-				// Handle wildcard for arrays
-				if nestedTree, ok := wildcardTree.(map[string]interface{}); ok {
-					result[key] = removeFieldsRecursive(value, nestedTree)
-				}
-			} else {
-				// Keep the field as-is
-				result[key] = value
-			}
-		}
-		return result
-
-	case []interface{}:
-		// Handle array wildcards
-		if wildcardTree, exists := pathTree["*"]; exists {
-			if nestedTree, ok := wildcardTree.(map[string]interface{}); ok {
-				result := make([]interface{}, len(v))
-				for i, item := range v {
-					result[i] = removeFieldsRecursive(item, nestedTree)
-				}
-				return result
-			}
-		}
-		return v
-
-	default:
-		// Primitive types or other types are returned as-is
-		return v
-	}
-}
-
-func removeLeadingZeroes(b []byte) []byte {
-	if len(b) > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') {
-		b = bytes.TrimLeft(b[2:], "0")
-	} else if len(b) > 3 && b[0] == '"' && b[1] == '0' && b[2] == 'x' && b[3] == '0' {
-		b = bytes.TrimLeft(b[3:], "0")
-		if len(b) == 1 {
-			return nil
-		}
-	}
-	return b
-}
-
-// isEmptyishValue checks if a value should be considered empty for canonicalization
-func isEmptyishValue(v interface{}) bool {
-	if v == nil {
 		return true
 	}
-
-	switch val := v.(type) {
-	case string:
-		// Empty string
-		if val == "" {
-			return true
-		}
-		// Check for hex values that are all zeros (0x, 0x0, 0x00, 0x000, etc.)
-		if strings.HasPrefix(val, "0x") {
-			// Remove the 0x prefix and check if the rest is all zeros
-			hexPart := val[2:]
-			if hexPart == "" {
-				return true // "0x" is empty
-			}
-			// Check if all remaining characters are zeros
-			for _, c := range hexPart {
-				if c != '0' {
-					return false
-				}
-			}
-			return true // All zeros after 0x
-		}
-		return false
-	case []interface{}:
-		// Empty arrays are considered empty
-		return len(val) == 0
-	case map[string]interface{}:
-		// Empty objects are considered empty
-		return len(val) == 0
-	case float64:
-		return val == 0
-	case bool:
-		// Booleans are never emptyish
-		return false
-	default:
-		// For other types, marshal and check
-		b, err := SonicCfg.Marshal(val)
-		if err != nil {
-			return false
-		}
-		return util.IsBytesEmptyFieldValue(b)
-	}
+	return false
 }
 
 //

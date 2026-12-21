@@ -512,113 +512,94 @@ func TestCovJsonrpc_CanonicalizeEquivalences(t *testing.T) {
 
 func TestCovJsonrpc_CanonicalizeTo_Direct(t *testing.T) {
 	cases := []struct {
-		in    interface{}
-		out   string
-		wrote bool
+		in  string
+		out string
 	}{
-		{nil, "", false},
-		{"0x00ab", `"0xab"`, true},
-		{"", "", false},
-		{[]byte("0x0012"), `"0x12"`, true},
-		{int64(7), "7", true},
-		{json.Number("0"), "", false},
-		{map[string]interface{}{"k": "v"}, `{"k":"v"}`, true},
-		{map[string]interface{}{"k": []interface{}{}}, "", false},
-		{[]interface{}{"x", true}, `["x",true]`, true},
-		{[]interface{}{map[string]interface{}{"k": ""}, "y"}, `[{},"y"]`, true},
-		{[]interface{}{float64(0)}, `[0]`, true},
+		{`null`, `null`},
+		{`"0x00ab"`, `"0xab"`},
+		{`""`, `""`},
+		{`7`, `7`},
+		{`0`, `0`},
+		{`{"k":"v"}`, `{"k":"v"}`},
+		{`{"k":[]}`, `{}`},
+		{`{"a":0,"b":"0x00ab","c":""}`, `{"b":"0xab"}`},
+		{`["x",true]`, `["x",true]`},
+		{`[{"k":""},"y"]`, `[{},"y"]`},
+		{`[0]`, `[0]`},
 	}
 	for _, tc := range cases {
 		var buf bytes.Buffer
-		wrote, err := canonicalizeObjectFieldTo(&buf, tc.in)
-		require.NoError(t, err, "%#v", tc.in)
-		assert.Equal(t, tc.wrote, wrote, "%#v", tc.in)
-		if tc.wrote {
-			assert.Equal(t, tc.out, buf.String(), "%#v", tc.in)
-		}
+		err := canonicalizeJSONBytesTo(&buf, []byte(tc.in), true, nil)
+		require.NoError(t, err, "%s", tc.in)
+		assert.Equal(t, tc.out, buf.String(), "%s", tc.in)
 	}
 
-	_, err := canonicalizeObjectFieldTo(&bytes.Buffer{}, make(chan int))
-	assert.Error(t, err)
-	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, map[string]interface{}{"k": make(chan int)})
-	assert.Error(t, err)
-	_, err = canonicalizeObjectFieldTo(&bytes.Buffer{}, []interface{}{make(chan int)})
-	assert.Error(t, err)
+	assert.Error(t, canonicalizeJSONBytesTo(&bytes.Buffer{}, []byte(`{bad`), true, nil))
+	assert.Error(t, canonicalizeJSONBytesTo(&bytes.Buffer{}, []byte(`[1,`), true, nil))
 
-	// Writer failures propagate from every structural write.
-	inputs := []interface{}{
-		map[string]interface{}{"a": "1", "b": "2"},
-		[]interface{}{"1", "2"},
-		"abc",
-		[]byte("abc"),
-		int64(5),
+	// Writer failures propagate from structural writes and mid-stream flushes (>4 KiB buffer).
+	inputs := []string{
+		`{"a":"1","b":"2"}`,
+		`["1","2"]`,
+		`"abc"`,
+		`5`,
 	}
 	for _, in := range inputs {
-		for i := 1; i <= 8; i++ {
-			w := &covJsonrpcFailWriter{failAt: i}
-			_, err := canonicalizeObjectFieldTo(w, in)
-			if w.calls >= i {
-				assert.ErrorIs(t, err, errCovJsonrpcWrite, "%#v write #%d", in, i)
-			}
-		}
+		w := &covJsonrpcFailWriter{failAt: 1}
+		err := canonicalizeJSONBytesTo(w, []byte(in), true, nil)
+		assert.ErrorIs(t, err, errCovJsonrpcWrite, "%s", in)
+	}
+
+	largeVal := strings.Repeat("a", 5000)
+	largeInputs := []string{
+		`{"a":"` + largeVal + `","b":"` + largeVal + `"}`,
+		`["` + largeVal + `","` + largeVal + `"]`,
+	}
+	for _, in := range largeInputs {
+		w := &covJsonrpcFailWriter{failAt: 2}
+		err := canonicalizeJSONBytesTo(w, []byte(in), true, nil)
+		assert.ErrorIs(t, err, errCovJsonrpcWrite, "mid-stream failAt=2 len=%d", len(in))
 	}
 }
 
-func TestCovJsonrpc_IsEmptyishValue(t *testing.T) {
+func TestCovJsonrpc_IsEmptyishString(t *testing.T) {
 	cases := []struct {
-		v    interface{}
+		v    string
 		want bool
 	}{
-		{nil, true},
 		{"", true},
 		{"0x", true},
 		{"0x000", true},
+		{"0X000", false},
 		{"0x010", false},
 		{"abc", false},
-		{[]interface{}{}, true},
-		{[]interface{}{1}, false},
-		{map[string]interface{}{}, true},
-		{float64(0), true},
-		{float64(1), false},
-		{false, false},
-		{int64(0), true},
-		{int64(3), false},
-		{make(chan int), false},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, isEmptyishValue(tc.v), "%#v", tc.v)
+		assert.Equal(t, tc.want, isEmptyishString(tc.v), "%q", tc.v)
 	}
 }
 
-func TestCovJsonrpc_RemoveFieldsByPaths_Edges(t *testing.T) {
-	assert.Nil(t, removeFieldsByPaths(nil, []string{"a"}))
-	obj := map[string]interface{}{"a": 1}
-	assert.Equal(t, obj, removeFieldsByPaths(obj, nil))
+func TestCovJsonrpc_IgnoreFields_Edges(t *testing.T) {
+	canonical := func(raw string, paths []string) string {
+		var buf bytes.Buffer
+		require.NoError(t, canonicalizeJSONBytesTo(&buf, []byte(raw), false, paths))
+		return buf.String()
+	}
+
+	assert.Equal(t, `null`, canonical(`null`, []string{"a"}))
+	assert.Equal(t, `{"a":1}`, canonical(`{"a":1}`, nil))
 
 	// Wildcard on map keys applies nested removal to every value.
-	got := removeFieldsByPaths(map[string]interface{}{
-		"x": map[string]interface{}{"ts": 1, "keep": 2},
-		"y": map[string]interface{}{"ts": 3},
-	}, []string{"*.ts"})
-	assert.Equal(t, map[string]interface{}{
-		"x": map[string]interface{}{"keep": 2},
-		"y": map[string]interface{}{},
-	}, got)
+	assert.Equal(t, `{"x":{"keep":2}}`, canonical(
+		`{"x":{"ts":1,"keep":2},"y":{"ts":3}}`,
+		[]string{"*.ts"},
+	))
 
 	// Array without wildcard rule is left untouched; primitives pass through.
-	arr := []interface{}{1, 2}
-	assert.Equal(t, map[string]interface{}{"a": arr}, removeFieldsByPaths(map[string]interface{}{"a": arr}, []string{"a.b"}))
-	assert.Equal(t, "s", removeFieldsByPaths("s", []string{"a"}))
+	assert.Equal(t, `{"a":[1,2]}`, canonical(`{"a":[1,2]}`, []string{"a.b"}))
+	assert.Equal(t, `"s"`, canonical(`"s"`, []string{"a"}))
 	// Wildcard leaf "*" on an array (not a nested tree) returns the array unchanged.
-	assert.Equal(t, arr, removeFieldsByPaths(arr, []string{"*"}))
-}
-
-func TestCovJsonrpc_RemoveLeadingZeroes(t *testing.T) {
-	assert.Equal(t, "ab", string(removeLeadingZeroes([]byte("0x00ab"))))
-	assert.Equal(t, "ab", string(removeLeadingZeroes([]byte("0Xab"))))
-	assert.Equal(t, `1"`, string(removeLeadingZeroes([]byte(`"0x01"`))))
-	assert.Nil(t, removeLeadingZeroes([]byte(`"0x00"`)))
-	assert.Equal(t, "12", string(removeLeadingZeroes([]byte("12"))))
+	assert.Equal(t, `[1,2]`, canonical(`[1,2]`, []string{"*"}))
 }
 
 func TestCovJsonrpcRequest_Basics(t *testing.T) {

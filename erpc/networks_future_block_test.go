@@ -715,7 +715,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	ex, err := NewNetworkExecutor(&common.FailsafeConfig{
 		MatchMethod: "*",
 		Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(20 * time.Millisecond), MaxCount: 2},
-	}, network.logger, nil, nil)
+	}, network.logger, nil, nil, nil)
 	require.NoError(t, err)
 	network.failsafeExecutors = []*networkExecutor{ex}
 
@@ -813,7 +813,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	require.NoError(t, consCfg.SetDefaults())
 	cons, err := consensus.NewConsensus(consCfg, slots.logger, "test")
 	require.NoError(t, err)
-	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*", Consensus: consCfg}, slots.logger, cons, nil)
+	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*", Consensus: consCfg}, slots.logger, cons, nil, nil)
 	require.NoError(t, err)
 	slots.failsafeExecutors = []*networkExecutor{ex}
 	require.Equal(t, int64(100), servedHead(slots, ctx).Latest)
@@ -847,7 +847,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	})
 	cons, err = consensus.NewConsensus(consCfg, final.logger, "test")
 	require.NoError(t, err)
-	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*", Consensus: consCfg}, final.logger, cons, nil)
+	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*", Consensus: consCfg}, final.logger, cons, nil, nil)
 	require.NoError(t, err)
 	final.failsafeExecutors = []*networkExecutor{ex}
 	require.Equal(t, int64(100), servedHead(final, ctx).Latest)
@@ -891,7 +891,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	ex, err = NewNetworkExecutor(&common.FailsafeConfig{
 		MatchMethod: "*",
 		Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(500 * time.Millisecond), MaxCount: 1},
-	}, hedged.logger, nil, nil)
+	}, hedged.logger, nil, nil, nil)
 	require.NoError(t, err)
 	hedged.failsafeExecutors = []*networkExecutor{ex}
 	require.Equal(t, int64(100), servedHead(hedged, ctx).Latest)
