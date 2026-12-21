@@ -670,6 +670,14 @@ func TestBlockHeadMissing_DistinguishesNeverReportedFromAtTip(t *testing.T) {
 
 	require.False(t, tracker.BlockHeadMissing(nil))
 
+	// Read-only lookup on a cold/unknown network must not allocate metadata entries.
+	cold := common.NewFakeUpstream("cold", common.WithFakeUpstreamNetworkID("evm:999999"))
+	require.False(t, tracker.BlockHeadMissing(cold))
+	_, hasColdNet := tracker.metadata.Load(metadataKey{nil, "evm:999999"})
+	_, hasColdUps := tracker.metadata.Load(metadataKey{cold, "evm:999999"})
+	require.False(t, hasColdNet, "BlockHeadMissing must not write network metadata on read")
+	require.False(t, hasColdUps, "BlockHeadMissing must not write upstream metadata on read")
+
 	tip := common.NewFakeUpstream("tip")
 	peer := common.NewFakeUpstream("peer")
 	genesis := common.NewFakeUpstream("genesis")

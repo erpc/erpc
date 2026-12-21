@@ -1691,3 +1691,161 @@ func TestStdlib_LatencyDeviationAbove_ExponentialDamping_HighLatencyDoesTrip(t *
 	require.Equal(t, []string{"rpcFast"}, got,
 		"same 5× raw ratio at high latencies passes through damping ≈ 1 — should trip the multiplier=3 threshold")
 }
+
+// TestStdlib_BlockHeadMissing_SortByHeadLag verifies that sortByHeadLag ranks
+// upstreams with blockHeadMissing: true after synced peers with lag >= 1,
+// even though a never-reported upstream leaves blockHeadLag at 0.
+func TestStdlib_BlockHeadMissing_SortByHeadLag(t *testing.T) {
+	eval := `(upstreams, ctx) => upstreams.sortByHeadLag()`
+	engine, _, tracker, cancel := newTestEngine(t, eval)
+	defer cancel()
+	defer engine.Stop()
+
+	ups := mkUps("missing1", "lag3", "lag1", "missing2", "tip1", "tip2")
+	cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+	require.NoError(t, cfg.SetDefaults())
+	require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+	// Two upstreams at 1000 establish corroborated head = 1000.
+	tracker.SetLatestBlockNumber(ups[4], 1000, 0) // tip1: lag 0
+	tracker.SetLatestBlockNumber(ups[5], 1000, 0) // tip2: lag 0
+	tracker.SetLatestBlockNumber(ups[2], 999, 0)  // lag1: lag 1
+	tracker.SetLatestBlockNumber(ups[1], 997, 0)  // lag3: lag 3
+	// missing1 and missing2 never report a positive head.
+	require.True(t, tracker.BlockHeadMissing(ups[0]))
+	require.True(t, tracker.BlockHeadMissing(ups[3]))
+	require.EqualValues(t, 0, tracker.GetUpstreamMethodMetrics(ups[0], "*", common.DataFinalityStateAll).BlockHeadLag.Load())
+
+	policy.TickForTest(engine, "evm:1", "*")
+	got := ids(engine.GetOrdered("evm:1", "*", "*"))
+	require.Equal(t, []string{"tip1", "tip2", "lag1", "lag3", "missing1", "missing2"}, got,
+		"blockHeadMissing upstreams must sort after synced peers with lag >= 1")
+}
+
+// TestStdlib_BlockHeadMissing_RemoveByLag verifies that removeByLag drops
+// blockHeadMissing upstreams when a blockHead bound is set, and keeps them
+// when only a finalization bound is set.
+func TestStdlib_BlockHeadMissing_RemoveByLag(t *testing.T) {
+	t.Run("blockHead_bound_drops_missing", func(t *testing.T) {
+		eval := `(upstreams, ctx) => upstreams.removeByLag({ blockHead: 5 })`
+		engine, _, tracker, cancel := newTestEngine(t, eval)
+		defer cancel()
+		defer engine.Stop()
+
+		ups := mkUps("tip1", "tip2", "missing")
+		cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+		require.NoError(t, cfg.SetDefaults())
+		require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+		tracker.SetLatestBlockNumber(ups[0], 1000, 0)
+		tracker.SetLatestBlockNumber(ups[1], 1000, 0)
+		require.True(t, tracker.BlockHeadMissing(ups[2]))
+
+		policy.TickForTest(engine, "evm:1", "*")
+		got := ids(engine.GetOrdered("evm:1", "*", "*"))
+		require.Equal(t, []string{"tip1", "tip2"}, got,
+			"removeByLag({ blockHead: 5 }) must drop blockHeadMissing upstreams")
+	})
+
+	t.Run("finalization_only_bound_keeps_missing", func(t *testing.T) {
+		eval := `(upstreams, ctx) => upstreams.removeByLag({ finalization: 5 })`
+		engine, _, tracker, cancel := newTestEngine(t, eval)
+		defer cancel()
+		defer engine.Stop()
+
+		ups := mkUps("tip1", "tip2", "missing")
+		cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+		require.NoError(t, cfg.SetDefaults())
+		require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+		tracker.SetLatestBlockNumber(ups[0], 1000, 0)
+		tracker.SetLatestBlockNumber(ups[1], 1000, 0)
+		require.True(t, tracker.BlockHeadMissing(ups[2]))
+
+		policy.TickForTest(engine, "evm:1", "*")
+		got := ids(engine.GetOrdered("evm:1", "*", "*"))
+		require.Equal(t, []string{"tip1", "tip2", "missing"}, got,
+			"removeByLag({ finalization: 5 }) must NOT drop blockHeadMissing upstreams")
+	})
+}
+
+// TestStdlib_BlockHeadMissing_KeepHealthy verifies that keepHealthy drops
+// blockHeadMissing upstreams under a finite maxBlockHeadLag, and keeps them
+// when maxBlockHeadLag is Infinity (aligned with removeByLag).
+func TestStdlib_BlockHeadMissing_KeepHealthy(t *testing.T) {
+	t.Run("finite_maxBlockHeadLag_drops_missing", func(t *testing.T) {
+		eval := `(upstreams, ctx) => upstreams.keepHealthy({ maxBlockHeadLag: 5 })`
+		engine, _, tracker, cancel := newTestEngine(t, eval)
+		defer cancel()
+		defer engine.Stop()
+
+		ups := mkUps("tip1", "tip2", "missing")
+		cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+		require.NoError(t, cfg.SetDefaults())
+		require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+		tracker.SetLatestBlockNumber(ups[0], 1000, 0)
+		tracker.SetLatestBlockNumber(ups[1], 1000, 0)
+		require.True(t, tracker.BlockHeadMissing(ups[2]))
+
+		policy.TickForTest(engine, "evm:1", "*")
+		got := ids(engine.GetOrdered("evm:1", "*", "*"))
+		require.Equal(t, []string{"tip1", "tip2"}, got,
+			"keepHealthy({ maxBlockHeadLag: 5 }) must drop blockHeadMissing upstreams")
+	})
+
+	t.Run("infinite_maxBlockHeadLag_keeps_missing", func(t *testing.T) {
+		eval := `(upstreams, ctx) => upstreams.keepHealthy({ maxBlockHeadLag: Infinity })`
+		engine, _, tracker, cancel := newTestEngine(t, eval)
+		defer cancel()
+		defer engine.Stop()
+
+		ups := mkUps("tip1", "tip2", "missing")
+		cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+		require.NoError(t, cfg.SetDefaults())
+		require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+		tracker.SetLatestBlockNumber(ups[0], 1000, 0)
+		tracker.SetLatestBlockNumber(ups[1], 1000, 0)
+		require.True(t, tracker.BlockHeadMissing(ups[2]))
+
+		policy.TickForTest(engine, "evm:1", "*")
+		got := ids(engine.GetOrdered("evm:1", "*", "*"))
+		require.Equal(t, []string{"tip1", "tip2", "missing"}, got,
+			"keepHealthy({ maxBlockHeadLag: Infinity }) must NOT drop blockHeadMissing upstreams")
+	})
+}
+
+// TestStdlib_BlockHeadMissing_UndefinedSafe verifies that when
+// u.metrics.blockHeadMissing is undefined (e.g. legacy synthetic metric
+// objects), all lag-aware primitives treat it safely as not missing.
+func TestStdlib_BlockHeadMissing_UndefinedSafe(t *testing.T) {
+	eval := `(upstreams, ctx) => {
+		for (const u of upstreams) {
+			delete u.metrics.blockHeadMissing;
+		}
+		return upstreams
+			.removeByLag({ blockHead: 5 })
+			.keepHealthy({ maxBlockHeadLag: 5 })
+			.excludeIf(blockNumberLagAbove(5))
+			.excludeIf(blockSecondsLagAbove(5))
+			.sortByHeadLag();
+	}`
+	engine, _, tracker, cancel := newTestEngine(t, eval)
+	defer cancel()
+	defer engine.Stop()
+
+	ups := mkUps("lag2", "tip1", "tip2")
+	cfg := &common.SelectionPolicyConfig{EvalInterval: 0, EvalTimeout: common.Duration(50 * time.Millisecond), EvalFunc: eval}
+	require.NoError(t, cfg.SetDefaults())
+	require.NoError(t, engine.RegisterNetwork("evm:1", "", func() []common.Upstream { return ups }, cfg))
+
+	tracker.SetLatestBlockNumber(ups[1], 1000, 0)
+	tracker.SetLatestBlockNumber(ups[2], 1000, 0)
+	tracker.SetLatestBlockNumber(ups[0], 998, 0) // lag 2 <= 5
+
+	policy.TickForTest(engine, "evm:1", "*")
+	got := ids(engine.GetOrdered("evm:1", "*", "*"))
+	require.Equal(t, []string{"tip1", "tip2", "lag2"}, got,
+		"undefined blockHeadMissing must behave safely as not missing across all lag primitives")
+}

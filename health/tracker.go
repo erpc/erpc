@@ -3149,10 +3149,15 @@ func (t *Tracker) BlockHeadMissing(up common.Upstream) bool {
 		return false
 	}
 	net := up.NetworkId()
-	if t.getMetadata(metadataKey{nil, net}).evmLatestBlockNumber.Load() <= 0 {
+	ntwVal, ok := t.metadata.Load(metadataKey{nil, net})
+	if !ok || ntwVal.(*NetworkMetadata).evmLatestBlockNumber.Load() <= 0 {
 		return false
 	}
-	return t.getMetadata(metadataKey{up, net}).evmLatestBlockNumber.Load() <= 0
+	upsVal, ok := t.metadata.Load(metadataKey{up, net})
+	if !ok {
+		return true
+	}
+	return upsVal.(*NetworkMetadata).evmLatestBlockNumber.Load() <= 0
 }
 
 func (t *Tracker) SetFinalizedBlockNumber(upstream common.Upstream, blockNumber int64) {

@@ -435,7 +435,7 @@
     return this.filter(u => {
       const m = u.metrics;
       return m.errorRate <= maxErr
-        && !m.blockHeadMissing
+        && (maxLag === Infinity || !m.blockHeadMissing)
         && m.blockHeadLag <= maxLag
         && (m.p95ResponseSeconds * 1000) <= maxP95
         && m.throttledRate <= maxThr;
@@ -824,7 +824,7 @@
   define('sortByErrorRate', function () { return this.sortBy(u => u.metrics.errorRate); });
   define('sortByThrottling', function () { return this.sortBy(u => u.metrics.throttledRate); });
   define('sortByMisbehavior', function () { return this.sortBy(u => u.metrics.misbehaviorRate); });
-  define('sortByHeadLag', function () { return this.sortBy(u => u.metrics.blockHeadLag); });
+  define('sortByHeadLag', function () { return this.sortBy(u => u.metrics.blockHeadMissing ? Infinity : u.metrics.blockHeadLag); });
   define('sortByFinalizationLag', function () { return this.sortBy(u => u.metrics.finalizationLag); });
 
   // demoteIf(predicate) — stable partition that moves upstreams matching

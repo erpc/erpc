@@ -894,14 +894,17 @@ func snapshotMetrics(tr healthTracker, ups []common.Upstream, method string, fin
 	return local, acrossMethods, byMethod
 }
 
-// withUpstreamLag copies the four lag fields of across, the {*, All}
-// bucket, into um. Lag is a property of the upstream, and the tracker
-// writes it to {*, All} for every upstream; other buckets get it only when
-// the (upstream, method) index holds their key, so a per-finality bucket
-// would read 0 for an upstream that is far behind.
+// withUpstreamLag copies the lag fields and BlockHeadMissing of across,
+// the {*, All} bucket, into um. Lag is a property of the upstream, and the
+// tracker writes it to {*, All} for every upstream; other buckets get it only
+// when the (upstream, method) index holds their key, so a per-finality bucket
+// would read 0 for an upstream that is far behind. Copying BlockHeadMissing
+// keeps local, byMethod, and acrossMethods snapshot-consistent if a head
+// arrives mid-snapshot.
 func withUpstreamLag(um, across UpstreamMetrics) UpstreamMetrics {
 	um.BlockHeadLag, um.FinalizationLag = across.BlockHeadLag, across.FinalizationLag
 	um.BlockHeadLagSeconds, um.FinalizationLagSeconds = across.BlockHeadLagSeconds, across.FinalizationLagSeconds
+	um.BlockHeadMissing = across.BlockHeadMissing
 	return um
 }
 
