@@ -3,6 +3,9 @@ package policy
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +93,23 @@ func TestProber_SkipGates(t *testing.T) {
 		assert.Equal(t, int64(0), up.calls.Load())
 	})
 
+	t.Run("upstream ignoreMethods veto the probe; a glob error does not", func(t *testing.T) {
+		deps := &stubEngine{}
+		ignoring := &stubProbeUpstream{id: "cov-ignored", ignored: []string{"txpool_content"}}
+		broken := &stubProbeUpstream{id: "cov-badglob", handleErr: errors.New("bad glob")}
+		deps.setExcluded(network, []common.Upstream{ignoring, broken})
+		p, _ := newTestProber(t, deps, &ProbeConfig{SampleRate: 1})
+		defer p.Stop()
+		before := skipped("method_ignored")
+		p.Publish(makeProbeReq(t, "txpool_content"))
+		require.Eventually(t, func() bool { return skipped("method_ignored") == before+1 }, 5*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return broken.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, int64(0), ignoring.calls.Load(), "a method the operator forbids is never probed")
+
+		p.Publish(makeProbeReq(t, "eth_blockNumber"))
+		require.Eventually(t, func() bool { return ignoring.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	})
+
 	t.Run("nil config and empty excluded set are no-ops", func(t *testing.T) {
 		deps := &stubEngine{}
 		up := &stubProbeUpstream{id: "cov-noop"}
@@ -102,6 +122,56 @@ func TestProber_SkipGates(t *testing.T) {
 		assert.False(t, p.tryReserveProbe(nil, p.Config()))
 		assert.Equal(t, int64(0), up.calls.Load())
 	})
+
+	t.Run("nil upstream entry in excluded is safely skipped", func(t *testing.T) {
+		deps := &stubEngine{}
+		live := &stubProbeUpstream{id: "cov-after-nil"}
+		deps.setExcluded(network, []common.Upstream{nil, live})
+		p, _ := newTestProber(t, deps, &ProbeConfig{SampleRate: 1})
+		defer p.Stop()
+
+		assert.NotPanics(t, func() {
+			p.onRequest(context.Background(), makeProbeReq(t, "eth_blockNumber"))
+		})
+		require.Eventually(t, func() bool { return live.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	})
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *trackingReadCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type responseProbeUpstream struct {
+	stubProbeUpstream
+	body *trackingReadCloser
+}
+
+func (r *responseProbeUpstream) Forward(ctx context.Context, nq *common.NormalizedRequest, byPass, isHedge bool) (*common.NormalizedResponse, error) {
+	r.calls.Add(1)
+	return common.NewNormalizedResponse().WithRequest(nq).WithBody(r.body), nil
+}
+
+func TestProber_MirrorReleasesSuccessfulResponse(t *testing.T) {
+	const network = "evm:1"
+	deps := &stubEngine{}
+	body := &trackingReadCloser{Reader: strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`)}
+	up := &responseProbeUpstream{
+		stubProbeUpstream: stubProbeUpstream{id: "cov-release"},
+		body:              body,
+	}
+	deps.setExcluded(network, []common.Upstream{up})
+	p, _ := newTestProber(t, deps, &ProbeConfig{SampleRate: 1, MaxConcurrent: 1})
+	defer p.Stop()
+
+	p.Publish(makeProbeReq(t, "eth_blockNumber"))
+	require.Eventually(t, func() bool { return up.calls.Load() == 1 && body.closed.Load() }, 5*time.Second, 5*time.Millisecond,
+		"mirror must call resp.Release() on successful probes so response buffers and bodies do not leak")
 }
 
 func TestProber_StoppedProberIgnoresPublishAndStopIsIdempotent(t *testing.T) {

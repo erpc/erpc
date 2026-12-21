@@ -544,6 +544,7 @@ func (c *GenericHttpJsonRpcClient) processBatch(alreadyLocked bool) {
 	hc := c.getHttpClient()
 	resp, err := hc.Do(httpReq)
 	if err != nil {
+		batchCtxErr := batchCtx.Err()
 		if batchCause := effectiveCause(batchCtx); batchCause != nil {
 			err = batchCause
 		}
@@ -553,6 +554,10 @@ func (c *GenericHttpJsonRpcClient) processBatch(alreadyLocked bool) {
 		// earliest-deadline plain DeadlineExceeded. Prefer the per-request cause
 		// so the sentinel survives upstream-level error classification.
 		batchTimedOut := errors.Is(err, context.DeadlineExceeded)
+		// Only tag bystanders when the shared batchCtx itself expired
+		// (batchCtxErr != nil). When batchCtxErr == nil, hc.Timeout / transport
+		// timed out and the upstream genuinely failed to answer in time.
+		batchDeadlineFired := batchCtxErr != nil && batchTimedOut
 		for _, req := range requests {
 			reqErr := err
 			// Race fix: batchCtx and the per-request failsafe ctx are
@@ -576,8 +581,17 @@ func (c *GenericHttpJsonRpcClient) processBatch(alreadyLocked bool) {
 			}
 			if rc := context.Cause(req.ctx); rc != nil {
 				reqErr = rc
+			} else if batchDeadlineFired && req.ctx.Err() == nil {
+				// Bystander request: its own deadline did not expire, so the
+				// shared batch failed only because another request carried an
+				// earlier deadline. Wrap ErrSharedBatchDeadlineExceeded inside
+				// ErrEndpointRequestTimeout so network retry still retries it
+				// while upstream circuit breakers ignore it.
+				reqErr = common.ErrSharedBatchDeadlineExceeded
 			}
-			if errors.Is(reqErr, context.DeadlineExceeded) || errors.Is(reqErr, common.ErrDynamicTimeoutExceeded) {
+			if errors.Is(reqErr, context.DeadlineExceeded) ||
+				errors.Is(reqErr, common.ErrDynamicTimeoutExceeded) ||
+				errors.Is(reqErr, common.ErrSharedBatchDeadlineExceeded) {
 				req.err <- common.NewErrEndpointRequestTimeout(time.Since(reqStartTime), reqErr)
 			} else if errors.Is(reqErr, context.Canceled) {
 				req.err <- common.NewErrEndpointRequestCanceled(reqErr)

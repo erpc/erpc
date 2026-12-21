@@ -198,13 +198,17 @@ still release the permit the attempt consumed — see `Record` below.
 
 **What counts as a failure.** The `upstreamBreakerOutcome` function classifies each
 completed attempt from its (response, error) pair:
-<SourceLink file="upstream/upstream_executor.go" lines="391-421" />
+<SourceLink file="upstream/upstream_executor.go" lines="414-463" />
 
 - **OutcomeFailure**: `ErrCodeEndpointServerSideException` (5xx), `ErrCodeEndpointTransportFailure`,
-  `ErrCodeEndpointUnauthorized`, `ErrCodeEndpointBillingIssue`, and a syncing upstream that
-  returns an absent/null response (`EvmSyncingStateSyncing && resp.ResultPresence() == ResultAbsent`).
-- **OutcomeIgnore**: request-canceled, request-skipped, rate-limit errors, timeout errors,
-  client-side errors, hedge cancellations — these do not affect the window.
+  `ErrCodeEndpointUnauthorized`, `ErrCodeEndpointBillingIssue`, `ErrCodeEndpointRequestTimeout`
+  (when the endpoint accepted the request and never answered within our timeout, excluding
+  timeouts caused solely by the parent/caller context deadline expiring or another caller's
+  earlier deadline aborting a shared HTTP batch), and a syncing upstream that returns an
+  absent/null response (`EvmSyncingStateSyncing && resp.ResultPresence() == ResultAbsent`).
+- **OutcomeIgnore**: request-canceled, request-skipped, rate-limit errors, parent/caller-deadline
+  timeouts, shared HTTP batch earliest-deadline bystander timeouts, client-side errors, hedge
+  cancellations — these do not affect the window.
 - **OutcomeSuccess**: all non-error, non-syncing-empty responses.
 
 **What bypasses the breaker entirely.** Hedge attempts (`isHedge == true`), internal
@@ -246,7 +250,7 @@ definition of "too slow"; there is no separate slowness threshold, and with a
 recent latency. Otherwise transport errors are `OutcomeFailure`; cache misses
 (`RecordNotFound`) are `OutcomeIgnore`; success is `OutcomeSuccess`. The error produced
 uses scope `"connector"` rather than `"upstream"`.
-<SourceLink file="data/cache_executor.go" lines="279-309" />
+<SourceLink file="data/cache_executor.go" lines="424-442" />
 
 The `isTransportError` helper (used by the cache breaker outcome classifier) matches:
 `ErrCodeEndpointTransportFailure`; `net.Error` with `Timeout()`; `io.EOF`,
@@ -551,7 +555,7 @@ window and require a high success ratio. This pairs well with the fast-trip brea
    the `*` catch-all breaker.
 8. **EVM syncing state triggers a failure.** A syncing upstream that returns an empty/null
    response is classified as `OutcomeFailure` — a syncing node can trip the breaker even without
-   an error code. <SourceLink file="upstream/upstream_executor.go" lines="436-444" />
+   an error code. <SourceLink file="upstream/upstream_executor.go" lines="454-461" />
 9. **Window reset on every open/close.** Both tripping Closed→Open and closing HalfOpen→Closed
    call `resetWindowLocked()` — a flapping upstream starts each cycle with a clean slate.
 10. **Cordon and circuit breaker are orthogonal.** A cordoned upstream also has its circuit
@@ -573,18 +577,23 @@ window and require a high success ratio. This pairs well with the fast-trip brea
     `Validate`, so omitting the field from YAML is safe. If you call `Validate` before
     `SetDefaults` in custom tooling, the zero value will be rejected.
     [`common/validation.go:L1038-L1040`](https://github.com/erpc/erpc/blob/main/common/validation.go#L1038-L1040)
-15. **Own-timeouts are failures at connector scope only.** A cache read the executor's own
+15. **Own-timeouts are failures at both scopes.** A cache read the executor's own
     failsafe timeout had to kill is classified `OutcomeFailure` — on a best-effort layer it
     is pure tax (the caller pays the wait and falls through to upstreams anyway). Sustained
     timeouts open the breaker: the connector is excluded — cache reads fail fast — until a
-    half-open probe completes in time and re-admits it. The timeout policy is the sole
-    definition of "too slow"; there is no separate slowness threshold. At upstream scope
-    timeout errors remain `OutcomeIgnore`: benching capacity is the selection policy's job,
-    and upstream slowness already feeds scoring. Attempts that did not complete on their own
-    never count at either scope: interrupted / canceled / skipped attempts are ignored —
-    their duration reflects the canceller, not the target.
-    <SourceLink file="data/cache_executor.go" lines="292-309" />,
-    <SourceLink file="upstream/upstream_executor.go" lines="399-414" />
+    half-open probe completes in time and re-admits it. At upstream scope an endpoint
+    timeout (`ErrCodeEndpointRequestTimeout`) is a failure too when it is not solely a
+    parent/caller deadline expiry: a node whose worker pool is saturated keeps answering
+    `eth_blockNumber` in milliseconds while every state read is accepted and never answered,
+    so scoring sees a healthy head and only the breaker can take it out of rotation. The
+    timeout policy is the sole definition of "too slow"; there is no separate slowness
+    threshold, and a short per-attempt timeout on a slow-but-healthy node needs
+    `failureThresholdCount` of `failureThresholdCapacity` before it opens anything.
+    Attempts that did not complete on their own never count at either scope: interrupted /
+    canceled / skipped attempts and parent/caller-deadline timeouts are ignored — their
+    duration reflects the canceller or caller budget, not the target.
+    <SourceLink file="data/cache_executor.go" lines="424-442" />,
+    <SourceLink file="upstream/upstream_executor.go" lines="414-451" />
 16. **Ignored outcomes release HalfOpen trial permits.** `Record(OutcomeIgnore)` moves no
     thresholds but decrements `halfOpenInflight` when the breaker is HalfOpen. Without the
     release, a run of ignored outcomes (e.g. cache misses during a probe window) would pin
@@ -615,9 +624,9 @@ Reason strings: `"failure_threshold"` (Closed→Open), `"half_open_delay_elapsed
 ### Source code entry points
 
 - [`failsafe/breaker.go`](https://github.com/erpc/erpc/blob/main/failsafe/breaker.go#L107) — self-contained circuit breaker state machine: ring buffer, `TryAcquirePermit`, `Record`, `transitionLocked`, `OnTransition` hook, `State`/`Metrics` accessors
-- [`upstream/upstream_executor.go:L352-L429`](https://github.com/erpc/erpc/blob/main/upstream/upstream_executor.go#L352-L429) — `callBreakerWithTimeout` wrapper; `upstreamBreakerEligible` and `upstreamBreakerOutcome` classifiers
+- [`upstream/upstream_executor.go:L365-L463`](https://github.com/erpc/erpc/blob/main/upstream/upstream_executor.go#L365-L463) — `callBreakerWithTimeout` wrapper; `upstreamBreakerEligible` and `upstreamBreakerOutcome` classifiers
 - [`upstream/upstream.go:L87-L99`](https://github.com/erpc/erpc/blob/main/upstream/upstream.go#L87-L99) — `makeBreakerTransitionHook` wires `OnTransition` to the Prometheus counter; `classifyUpstreamOutcome` maps `ErrCodeFailsafeCircuitBreakerOpen` to `UpstreamOutcomeBreakerOpen`
-- [`data/cache_executor.go:L279-L309`](https://github.com/erpc/erpc/blob/main/data/cache_executor.go#L279-L309) — `breakerOutcome` classifier for cache connector breakers: interrupted/own-timeout/transport/miss classification
+- [`data/cache_executor.go:L424-L442`](https://github.com/erpc/erpc/blob/main/data/cache_executor.go#L424-L442) — `breakerOutcome` classifier for cache connector breakers: interrupted/own-timeout/transport/miss classification
 - [`data/failsafe.go:L21-L160`](https://github.com/erpc/erpc/blob/main/data/failsafe.go#L21-L160) — `FailsafeConnector` wrapper for cache connectors; `isTransportError` helper
 - [`common/config.go:L1594-L1609`](https://github.com/erpc/erpc/blob/main/common/config.go#L1594-L1609) — `CircuitBreakerPolicyConfig` struct and `Copy()`
 - [`common/defaults.go:L2833-L2877`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2833-L2877) — `CircuitBreakerPolicyConfig.SetDefaults()` including the double-assignment dead-code bug at L2869-L2875

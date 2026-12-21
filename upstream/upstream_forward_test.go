@@ -3,7 +3,10 @@ package upstream
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -556,6 +559,212 @@ func TestUpstreamForward_CircuitBreakerOpensAndBlocks(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// A node that accepts requests and never answers is the breaker's main case:
+// its own timeout opens the circuit, while a caller walking away or bringing
+// an already-short deadline does not.
+func TestUpstreamForward_CircuitBreakerOpensOnHungUpstream(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestCanceled(context.Canceled)
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{
+		Id:       "cb-hung",
+		Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+	}, sc)
+
+	_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-side cancellation never moves the breaker")
+
+	sc.fn = func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestTimeout(time.Second, context.DeadlineExceeded)
+	}
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an endpoint timeout is a breaker failure")
+	assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeCircuitBreakerOpen), "%v", err)
+	assert.Equal(t, int32(2), sc.calls.Load(), "an open breaker never dials")
+
+	t.Run("caller deadline expiry does not open breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-caller-deadline",
+			Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+		}, sc)
+
+		callerCtx, cancel := context.WithDeadline(env.ctx, time.Now().Add(5*time.Millisecond))
+		defer cancel()
+
+		_, err := u.Forward(callerCtx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout), "%v", err)
+		assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-expired deadline must not poison a healthy upstream's breaker")
+		assert.False(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+
+	t.Run("upstream failsafe timeout opens breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(10*time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id: "cb-own-timeout",
+			Failsafe: []*common.FailsafeConfig{{
+				Timeout:        &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(10 * time.Millisecond)},
+				CircuitBreaker: breakerCfg(),
+			}},
+		}, sc)
+
+		_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "%v", err)
+		assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an upstream failsafe timeout opens the breaker")
+		assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+
+	t.Run("outer network timeout does not open breaker", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			upstreamTimeout *common.TimeoutPolicyConfig
+		}{
+			{
+				name:            "without upstream timeout",
+				upstreamTimeout: nil,
+			},
+			{
+				name:            "with longer upstream timeout",
+				upstreamTimeout: &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(5 * time.Second)},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newFwdEnv(t, nil)
+				sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+					<-ctx.Done()
+					return nil, common.NewErrEndpointRequestTimeout(15*time.Millisecond, context.Cause(ctx))
+				})
+				u := env.mustUpstream(t, &common.UpstreamConfig{
+					Id: "cb-outer-net-timeout",
+					Failsafe: []*common.FailsafeConfig{{
+						Timeout:        tc.upstreamTimeout,
+						CircuitBreaker: breakerCfg(),
+					}},
+				}, sc)
+
+				netCtx, cancel := context.WithTimeoutCause(env.ctx, 15*time.Millisecond, common.ErrDynamicTimeoutExceeded)
+				defer cancel()
+
+				_, err := u.Forward(netCtx, fwdReq("eth_call"), false, false)
+				require.Error(t, err)
+				assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(),
+					"outer network timeout (ErrDynamicTimeoutExceeded) must not open upstream breaker")
+				assert.False(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+			})
+		}
+	})
+
+	t.Run("shared HTTP batch mixed deadlines do not open breaker while hung batch does", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		env := newFwdEnv(t, nil)
+		batchCfg := &common.JsonRpcUpstreamConfig{
+			SupportsBatch: util.BoolPtr(true),
+			BatchMaxSize:  2,
+			BatchMaxWait:  common.Duration(time.Second),
+		}
+
+		// Mixed-deadline batch: 1 short caller deadline + 1 healthy bystander.
+		// Neither request should trip the upstream circuit breaker.
+		uMixed, err := env.newUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-batch-mixed",
+			Endpoint: srv.URL,
+			JsonRpc:  batchCfg,
+			Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+		})
+		require.NoError(t, err)
+
+		shortCtx, shortCancel := context.WithTimeout(env.ctx, 40*time.Millisecond)
+		defer shortCancel()
+		longCtx, longCancel := context.WithTimeout(env.ctx, 5*time.Second)
+		defer longCancel()
+
+		req1 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}`))
+		req2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[]}`))
+
+		var wg sync.WaitGroup
+		var err1, err2 error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err1 = uMixed.Forward(shortCtx, req1, false, false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err2 = uMixed.Forward(longCtx, req2, false, false)
+		}()
+		wg.Wait()
+
+		require.Error(t, err1)
+		assert.True(t, common.HasErrorCode(err1, common.ErrCodeEndpointRequestTimeout), "got %v", err1)
+		require.Error(t, err2)
+		assert.True(t, common.HasErrorCode(err2, common.ErrCodeEndpointRequestTimeout), "got %v", err2)
+		assert.True(t, errors.Is(err2, common.ErrSharedBatchDeadlineExceeded),
+			"bystander error must wrap ErrSharedBatchDeadlineExceeded: %v", err2)
+		assert.Equal(t, failsafe.StateClosed, uMixed.CircuitBreakerState(),
+			"shared HTTP batch earliest-deadline bystander must not poison upstream breaker")
+		assert.False(t, uMixed.IsDown("eth_call", common.DataFinalityStateUnknown))
+
+		// Genuine hung batched upstream where upstream failsafe timeout fires
+		// must still open the breaker.
+		uHung, err := env.newUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-batch-hung",
+			Endpoint: srv.URL,
+			JsonRpc:  batchCfg,
+			Failsafe: []*common.FailsafeConfig{{
+				Timeout:        &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(30 * time.Millisecond)},
+				CircuitBreaker: breakerCfg(),
+			}},
+		})
+		require.NoError(t, err)
+
+		req3 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[]}`))
+		req4 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[]}`))
+
+		var err3, err4 error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err3 = uHung.Forward(env.ctx, req3, false, false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err4 = uHung.Forward(env.ctx, req4, false, false)
+		}()
+		wg.Wait()
+
+		require.Error(t, err3)
+		require.Error(t, err4)
+		assert.Equal(t, failsafe.StateOpen, uHung.CircuitBreakerState(),
+			"hung batched upstream hitting its own timeout must open breaker")
+		assert.True(t, uHung.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+}
+
 func TestUpstreamForward_HedgeWinsOverSlowPrimary(t *testing.T) {
 	env := newFwdEnv(t, nil)
 	sc := newStubClient(func(ctx context.Context, req *common.NormalizedRequest, call int32) (*common.NormalizedResponse, error) {
@@ -679,7 +888,7 @@ func TestUpstreamExecutor_PermanentMissingData_NoRetryAndNoBreakerFailure(t *tes
 
 	assert.False(t, exec.shouldRetry(req, nil, md, 0),
 		"permanent missing-data verdict must not retry against the same upstream even when RetryEmpty=true")
-	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(nil, md),
+	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(context.Background(), nil, md),
 		"permanent missing-data verdict must not count as a circuit-breaker failure")
 
 	// Transient missing data with RetryEmpty=true still retries.

@@ -380,7 +380,7 @@ func (e *upstreamExecutor) callBreakerWithTimeout(
 	resp, err := e.callWithTimeout(ctx, req, inner, isHedge)
 
 	if e.breaker != nil && upstreamBreakerEligible(req, isHedge) {
-		e.breaker.Record(upstreamBreakerOutcome(resp, err))
+		e.breaker.Record(upstreamBreakerOutcome(ctx, resp, err))
 	}
 	return resp, err
 }
@@ -400,9 +400,18 @@ func upstreamBreakerEligible(req *common.NormalizedRequest, isHedge bool) bool {
 
 // upstreamBreakerOutcome classifies a (resp, err) pair for the upstream
 // breaker. Most ignorable errors return OutcomeIgnore so they don't move
-// the breaker; transport / 5xx / sync-empty open the circuit; success
-// closes it.
-func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe.Outcome {
+// the breaker; transport / 5xx / endpoint timeout / sync-empty open the
+// circuit; success closes it.
+//
+// ctx is the parent context passed into callBreakerWithTimeout (before any
+// per-upstream timeout wrapper). A timeout while the parent context is
+// already done (ctx.Err() != nil — caller deadline or outer network timeout)
+// or caused solely by another request's earlier deadline in a shared HTTP
+// batch (ErrSharedBatchDeadlineExceeded) is ignored so a tight outer deadline
+// does not poison a healthy upstream's breaker. Any endpoint or
+// upstream-failsafe timeout while the parent context is still alive opens the
+// breaker.
+func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse, err error) failsafe.Outcome {
 	if err != nil {
 		// Cancellations / capacity / known-soft errors are ignored.
 		if common.HasErrorCode(err, common.ErrCodeEndpointRequestCanceled) {
@@ -412,6 +421,21 @@ func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe
 			return failsafe.OutcomeIgnore
 		}
 		if errors.Is(err, common.ErrSharedResponseLimitExceeded) {
+			return failsafe.OutcomeIgnore
+		}
+		if errors.Is(err, common.ErrSharedBatchDeadlineExceeded) {
+			return failsafe.OutcomeIgnore
+		}
+		// Endpoint timeouts open the breaker when the endpoint accepted the
+		// request and never answered within our timeout (e.g. a node whose
+		// worker pool is saturated keeps answering eth_blockNumber while
+		// every state read times out). When the parent context itself expired
+		// (caller or network-level deadline), ignore it so a tight outer
+		// deadline does not poison a healthy upstream.
+		if common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout) {
+			if ctx == nil || ctx.Err() == nil {
+				return failsafe.OutcomeFailure
+			}
 			return failsafe.OutcomeIgnore
 		}
 		// 5xx, transport, unauthorized, billing → breaker failure.
