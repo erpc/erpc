@@ -587,6 +587,15 @@ func (e *ErrEndpointResponseTooLarge) ErrorStatusCode() int {
 // and circuit breakers ignore it instead of penalizing a healthy upstream.
 var ErrSharedResponseLimitExceeded = errors.New("shared upstream response exceeded maxResponseBytes")
 
+// ErrSharedBatchDeadlineExceeded is wrapped as the plain cause of an
+// ErrEndpointRequestTimeout when a shared HTTP JSON-RPC batch is aborted by
+// another request's earlier deadline before this request's own deadline
+// expired. Because it stays wrapped in ErrEndpointRequestTimeout, bystanders
+// remain retryable toward the network while upstream circuit breakers ignore
+// it instead of penalizing a healthy upstream for an unrelated tight caller
+// deadline.
+var ErrSharedBatchDeadlineExceeded = errors.New("shared http batch deadline exceeded before this request's own deadline")
+
 type ErrInvalidUrlPath struct{ BaseError }
 
 const ErrCodeInvalidUrlPath ErrorCode = "ErrInvalidUrlPath"

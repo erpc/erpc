@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -457,6 +458,69 @@ func TestHttpJsonRpcClient_BatchUpstreamTimeout(t *testing.T) {
 		require.Error(t, out[id].err)
 		assert.True(t, common.HasErrorCode(out[id].err, common.ErrCodeEndpointRequestTimeout), "got %v", out[id].err)
 	}
+}
+
+// When a shared HTTP batch aborts because one request had an earlier deadline,
+// healthy bystanders whose own deadlines did not expire receive a retryable
+// ErrEndpointRequestTimeout wrapping ErrSharedBatchDeadlineExceeded so
+// upstream circuit breakers ignore them. When hc.Timeout fires instead
+// (batchCtx.Err() == nil), callers do NOT get the bystander tag because the
+// endpoint genuinely timed out.
+func TestHttpJsonRpcClient_BatchMixedDeadlineTagsBystander(t *testing.T) {
+	t.Run("earliest caller deadline tags bystander only", func(t *testing.T) {
+		release := make(chan struct{})
+		up := newRecordingUpstream(t, func(w http.ResponseWriter, _ []byte) { <-release })
+		t.Cleanup(func() { close(release) })
+		c := newHttpTestClient(t, up.URL, batchCfg(2, time.Minute), nil, nil)
+
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer shortCancel()
+		longCtx, longCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer longCancel()
+
+		var wg sync.WaitGroup
+		var shortErr, bystanderErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, shortErr = c.SendRequest(shortCtx, rpcReq(1, "eth_blockNumber"))
+		}()
+		go func() {
+			defer wg.Done()
+			_, bystanderErr = c.SendRequest(longCtx, rpcReq(2, "eth_blockNumber"))
+		}()
+		wg.Wait()
+
+		require.Error(t, shortErr)
+		assert.True(t, common.HasErrorCode(shortErr, common.ErrCodeEndpointRequestTimeout), "got %v", shortErr)
+		assert.False(t, errors.Is(shortErr, common.ErrSharedBatchDeadlineExceeded),
+			"request whose own deadline expired must not be tagged as bystander: %v", shortErr)
+
+		require.Error(t, bystanderErr)
+		assert.True(t, common.HasErrorCode(bystanderErr, common.ErrCodeEndpointRequestTimeout), "got %v", bystanderErr)
+		assert.True(t, errors.Is(bystanderErr, common.ErrSharedBatchDeadlineExceeded),
+			"bystander whose own deadline did not expire must carry ErrSharedBatchDeadlineExceeded: %v", bystanderErr)
+		assert.True(t, common.IsRetryableTowardNetwork(bystanderErr),
+			"bystander error must remain retryable toward the network")
+	})
+
+	t.Run("http client timeout does not tag bystander", func(t *testing.T) {
+		release := make(chan struct{})
+		up := newRecordingUpstream(t, func(w http.ResponseWriter, _ []byte) { <-release })
+		t.Cleanup(func() { close(release) })
+		c := newHttpTestClient(t, up.URL, batchCfg(2, time.Minute), nil, nil)
+		c.httpClient.Timeout = 40 * time.Millisecond
+
+		longCtx, longCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer longCancel()
+		out := sendConcurrently(t, c, longCtx, []int{1, 2})
+		for _, id := range []int{1, 2} {
+			require.Error(t, out[id].err)
+			assert.True(t, common.HasErrorCode(out[id].err, common.ErrCodeEndpointRequestTimeout), "got %v", out[id].err)
+			assert.False(t, errors.Is(out[id].err, common.ErrSharedBatchDeadlineExceeded),
+				"genuine hc.Timeout must not be misclassified as shared batch bystander: %v", out[id].err)
+		}
+	})
 }
 
 // An unreachable endpoint is a transport failure for every batched caller.

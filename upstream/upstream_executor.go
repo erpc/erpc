@@ -406,9 +406,11 @@ func upstreamBreakerEligible(req *common.NormalizedRequest, isHedge bool) bool {
 // ctx is the parent context passed into callBreakerWithTimeout (before any
 // per-upstream timeout wrapper). A timeout while the parent context is
 // already done (ctx.Err() != nil — caller deadline or outer network timeout)
-// is ignored so a tight outer deadline does not poison a healthy upstream's
-// breaker. Any endpoint or upstream-failsafe timeout while the parent
-// context is still alive opens the breaker.
+// or caused solely by another request's earlier deadline in a shared HTTP
+// batch (ErrSharedBatchDeadlineExceeded) is ignored so a tight outer deadline
+// does not poison a healthy upstream's breaker. Any endpoint or
+// upstream-failsafe timeout while the parent context is still alive opens the
+// breaker.
 func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse, err error) failsafe.Outcome {
 	if err != nil {
 		// Cancellations / capacity / known-soft errors are ignored.
@@ -419,6 +421,9 @@ func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse
 			return failsafe.OutcomeIgnore
 		}
 		if errors.Is(err, common.ErrSharedResponseLimitExceeded) {
+			return failsafe.OutcomeIgnore
+		}
+		if errors.Is(err, common.ErrSharedBatchDeadlineExceeded) {
 			return failsafe.OutcomeIgnore
 		}
 		// Endpoint timeouts open the breaker when the endpoint accepted the

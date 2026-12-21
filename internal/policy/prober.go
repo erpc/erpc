@@ -428,10 +428,11 @@ func (p *Prober) mirror(req *common.NormalizedRequest, u common.Upstream, cfg *P
 	telemetry.MetricSelectionProbeRequests.WithLabelValues(p.networkID, u.Id(), method).Inc()
 	p.tracker.RecordUpstreamRequest(u, method, finality)
 
-	// byPassMethodExclusion=true: an excluded upstream that returned
-	// method-not-supported errors might still be tagged as
-	// non-supporting; we want probe traffic to reach the upstream so
-	// it can prove (or disprove) itself. isHedgeAttempt=false — probes
+	// byPassMethodExclusion=true is kept to bypass shouldSkip's
+	// UseUpstream / SkipWhenSyncing / IsShadow checks so probes can
+	// reach excluded upstreams, while method eligibility
+	// (ignoreMethods/allowMethods/autoIgnored) is checked upfront via
+	// common.ServesMethod in onRequest. isHedgeAttempt=false — probes
 	// are not hedge fan-outs.
 	resp, err := u.Forward(ctx, req, true, false)
 	duration := time.Since(start)
