@@ -526,6 +526,7 @@ func TestInit_MetricsBindsConfiguredHostOnly(t *testing.T) {
 	mainMutex.Lock()
 	defer mainMutex.Unlock()
 	t.Cleanup(telemetry.ResetHandleCache)
+	t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
 
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -601,6 +602,7 @@ func TestInit_MetricsIPv6OnlyDoesNotBindIPv4(t *testing.T) {
 	mainMutex.Lock()
 	defer mainMutex.Unlock()
 	t.Cleanup(telemetry.ResetHandleCache)
+	t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
 
 	probe6, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
@@ -681,6 +683,7 @@ func TestInit_MetricsDualStackSamePort(t *testing.T) {
 	mainMutex.Lock()
 	defer mainMutex.Unlock()
 	t.Cleanup(telemetry.ResetHandleCache)
+	t.Cleanup(func() { common.SetErrorLabelMode(common.ErrorLabelModeVerbose) })
 
 	probe6, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
