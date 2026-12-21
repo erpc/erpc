@@ -259,8 +259,16 @@ func TestRemoveFieldsByPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := removeFieldsByPaths(tc.input, tc.paths)
-			assert.Equal(t, tc.expected, result)
+			inputBytes, err := SonicCfg.Marshal(tc.input)
+			assert.NoError(t, err)
+			expectedBytes, err := SonicCfg.Marshal(tc.expected)
+			assert.NoError(t, err)
+
+			gotHash, err := canonicalHashJSONBytes(inputBytes, false, tc.paths)
+			assert.NoError(t, err)
+			wantHash, err := canonicalHashJSONBytes(expectedBytes, false, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, wantHash, gotHash)
 		})
 	}
 }
