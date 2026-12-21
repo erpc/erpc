@@ -103,7 +103,7 @@ compact labels. Reference: https://docs.erpc.cloud/operation/monitoring.llms.txt
 
 ### How it works
 
-The metrics HTTP server binds `:<port>` (all interfaces) and registers the Prometheus
+The metrics HTTP server binds `metrics.hostV4:<port>` (and `metrics.hostV6:<port>` when `metrics.listenV6` is true) and registers the Prometheus
 handler as the root handler. Because there is no path routing, every URL path on the metrics
 port — `GET /`, `GET /metrics`, `GET /health` — returns the identical full Prometheus text
 exposition. There is no TLS, no auth, and no gzip on the metrics endpoint.
@@ -160,17 +160,17 @@ labels and will coexist until they expire naturally.
 
 ### Config schema
 
-All fields under `metrics.` in the YAML root config. Struct: <SourceLink file="common/config.go" lines="2898-2970" />. Defaults: <SourceLink file="common/defaults.go" lines="908-931" />. Validation: <SourceLink file="common/validation.go" lines="139-170" />.
+All fields under `metrics.` in the YAML root config. Struct: <SourceLink file="common/config.go" lines="2898-2970" />. Defaults: <SourceLink file="common/defaults.go" lines="986-1015" />. Validation: <SourceLink file="common/validation.go" lines="205-243" />.
 
 | Field | Type | Default | Behavior / footguns |
 |---|---|---|---|
-| `metrics.enabled` | `*bool` | `true` in production; `nil` (disabled) under `go test` | Whether to start the `/metrics` HTTP server. When false or nil, no server starts; metrics still accumulate in-process. Source: <SourceLink file="common/defaults.go" lines="909-911" /> |
-| `metrics.port` | `*int` | `4001` | TCP port for the metrics HTTP server. Required when `enabled=true`; `erpc.Init` aborts if nil. Default `4001` = main HTTP port (4000) + 1. Source: <SourceLink file="common/defaults.go" lines="918-920" /> |
-| `metrics.hostV4` | `*string` | `"0.0.0.0"` | **Defined but not used.** The server always binds `":<port>"` (all interfaces) regardless of this value. Use a firewall or network policy to restrict scrape access. Source: <SourceLink file="erpc/init.go" lines="189" /> |
-| `metrics.listenV4` | `*bool` | `nil` | **Dead field.** Defined in struct but never read in production code. |
-| `metrics.hostV6` | `*string` | `"[::]"` | **Defined but not used.** Same caveat as `hostV4`. Source: <SourceLink file="common/defaults.go" lines="915-917" /> |
-| `metrics.listenV6` | `*bool` | `nil` | **Dead field.** Defined in struct but never read in production code. |
-| `metrics.errorLabelMode` | `string` | `"compact"` | Controls the `error` label via `common.ErrorSummary`. `"compact"` → short stable codes (bounded cardinality, recommended). `"verbose"` → full human-readable messages including block numbers / IPs (unbounded cardinality risk). Applied at `erpc.Init`. Note: the in-code default before `Init` runs is `verbose` — a mix of both modes appears until verbose series expire. Source: <SourceLink file="common/defaults.go" lines="921-923" /> |
+| `metrics.enabled` | `*bool` | `true` in production; `nil` (disabled) under `go test` | Whether to start the `/metrics` HTTP server. When false or nil, no server starts; metrics still accumulate in-process. Source: <SourceLink file="common/defaults.go" lines="987-989" /> |
+| `metrics.port` | `*int` | `4001` | TCP port for the metrics HTTP server. Required when `enabled=true`; `erpc.Init` aborts if nil. Default `4001` = main HTTP port (4000) + 1. Source: <SourceLink file="common/defaults.go" lines="1002-1004" /> |
+| `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host for the metrics server, honoured the same way `server.httpHostV4` is. Set `127.0.0.1` to keep `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="199-240" /> |
+| `metrics.listenV4` | `*bool` | `true` | Enables the IPv4 metrics listener. Validation requires `hostV4` when true. |
+| `metrics.hostV6` | `*string` | `"[::]"` | IPv6 bind host; brackets are optional (`"::1"` and `"[::1]"` are the same). Source: <SourceLink file="common/defaults.go" lines="993-1001" /> |
+| `metrics.listenV6` | `*bool` | `nil` (OFF) | IPv6 must be opted in, as with `server.listenV6`. Validation requires `hostV6` when true; `Init` fails if neither listener is enabled. |
+| `metrics.errorLabelMode` | `string` | `"compact"` | Controls the `error` label via `common.ErrorSummary`. `"compact"` → short stable codes (bounded cardinality, recommended). `"verbose"` → full human-readable messages including block numbers / IPs (unbounded cardinality risk). Applied at `erpc.Init`. Note: the in-code default before `Init` runs is `verbose` — a mix of both modes appears until verbose series expire. Source: <SourceLink file="common/defaults.go" lines="1005-1007" /> |
 | `metrics.histogramBuckets` | `string` | `""` → `[0.05, 0.5, 5, 30]` | Comma-separated float64 bucket boundaries for every histogram that does not declare its own buckets: `upstream_request_duration_seconds`, `network_request_duration_seconds`, `consensus_duration_seconds`, `cache_set_success/error_duration_seconds`, `cache_get_success_hit/miss/error_duration_seconds`. Invalid float → warning + fallback to defaults. Source: <SourceLink file="telemetry/metrics.go" lines="943-948" /> |
 | `metrics.customizations` | `[]object` | `nil` | The single knob for shaping `/metrics`. Each entry is `{subject, action?, labels?, buckets?}`. Startup-only — everything is resolved before the first registration, so a change needs a restart. Overlapping entries resolve by specificity (exact name > longer prefix > shorter prefix > `*`), not by list order. Source: <SourceLink file="telemetry/policy.go" /> |
 | `metrics.customizations[].subject` | `string` | required | An exact family name (`"upstream_request_total"`), a prefix ending in `*` (`"consensus_*"`), or `*` for everything. The `erpc_` prefix is optional. Stock collectors are named in full (`"go_goroutines"`, `"process_*"`, `"promhttp_*"`) and obey the same rules. `*` is only legal as the final character; a subject may not be repeated. |
@@ -182,11 +182,10 @@ All fields under `metrics.` in the YAML root config. Struct: <SourceLink file="c
 | `metrics.histogramDropLabels`, `metrics.histogramLabelOverrides`, `metrics.counterDropLabels`, `metrics.counterLabelOverrides` | `[]string` / `map[string][]string` | `nil` | **Deprecated** — replaced by `customizations`. Still honored: each is desugared onto the same rule engine (the `*DropLabels` pair as kind-scoped `*` label drops, the `*Overrides` pair as exact-subject keeps). An equally broad `customizations` entry outranks them. Source: <SourceLink file="common/config.go" lines="2928-2944" /> |
 
 **Hardcoded server constants (not configurable):**
-- Bind address: `":<port>"` (all interfaces) — <SourceLink file="erpc/init.go" lines="189" />
-- Handler: the Prometheus handler registered as root, over a gatherer wrapped by `telemetry.Gatherer`; every URL path returns full metrics output — <SourceLink file="erpc/init.go" lines="190-195" />
+- Handler: the Prometheus handler registered as root, over a gatherer wrapped by `telemetry.Gatherer`; every URL path returns full metrics output — <SourceLink file="erpc/init.go" lines="243-251" />
 - Protocol: plain HTTP only — no TLS, no auth, no gzip
 - `ReadHeaderTimeout`: 10 seconds
-- Graceful shutdown budget: 5 seconds — <SourceLink file="erpc/init.go" lines="207" />
+- Graceful shutdown budget: 5 seconds — <SourceLink file="erpc/init.go" lines="289" />
 
 **Histogram bucket constants** — only `DefaultHistogramBuckets` are configurable via `metrics.histogramBuckets`. The rest are compiled in, but any of them can be overridden per family with `customizations[].buckets`:
 
@@ -479,9 +478,9 @@ Ingestion lag (`maxShredInsertSlot − processedSlot`) has **no gauge** — it i
 
 ### Edge cases & gotchas
 
-1. **`hostV4`/`hostV6` are unused.** The server always binds all interfaces (`":<port>"`). Setting `metrics.hostV4: 127.0.0.1` does NOT restrict scrape access to loopback. Use a firewall or network policy instead. (<SourceLink file="erpc/init.go" lines="189" />)
+1. **`hostV4`/`hostV6` used to be ignored** (through 0.4.0 the metrics server bound all interfaces, `":<port>"`). They are honoured now: `metrics.hostV4: 127.0.0.1` with `listenV6` unset binds loopback only. (<SourceLink file="erpc/init.go" lines="199-240" />)
 
-2. **`metrics.enabled` defaults to `nil` (disabled) under `go test`.** Integration tests that start a full `erpc.Init` will NOT spin up a metrics server unless they set `Enabled: true` explicitly. (<SourceLink file="common/defaults.go" lines="909-911" />)
+2. **`metrics.enabled` defaults to `nil` (disabled) under `go test`.** Integration tests that start a full `erpc.Init` will NOT spin up a metrics server unless they set `Enabled: true` explicitly. (<SourceLink file="common/defaults.go" lines="987-989" />)
 
 3. **`errorLabelMode` change does not retroactively fix accumulated series.** Any series created before `erpc.Init` sets the mode carry `verbose` labels; subsequent series carry `compact` labels. Both appear as parallel label-value sets until the verbose series expire.
 
@@ -630,7 +629,7 @@ Top-20 operational metrics:
 - [`telemetry/policy.go`](https://github.com/erpc/erpc/blob/main/telemetry/policy.go) — `metrics.customizations` parsing, validation and precedence; `MetricPolicy`
 - [`telemetry/gather_filter.go`](https://github.com/erpc/erpc/blob/main/telemetry/gather_filter.go) — `FilteredGatherer`, applying drop rules to collectors the manager does not own
 - [`erpc/init.go`](https://github.com/erpc/erpc/blob/main/erpc/init.go) — metric initialization sequence: `metricsOptions` → `telemetry.Configure` → exposure logging → network alias resolver install
-- [`erpc/init.go`](https://github.com/erpc/erpc/blob/main/erpc/init.go) — metrics HTTP server construction: the Prometheus handler over `telemetry.Gatherer` on `:<port>`, `ReadHeaderTimeout` 10s, graceful shutdown 5s
+- [`erpc/init.go`](https://github.com/erpc/erpc/blob/main/erpc/init.go) — metrics HTTP server construction: the Prometheus handler over `telemetry.Gatherer` on configured `hostV4`/`hostV6`:`<port>`, `ReadHeaderTimeout` 10s, graceful shutdown 5s
 - [`telemetry/labeled_histogram.go:L58-L190`](https://github.com/erpc/erpc/blob/main/telemetry/labeled_histogram.go#L58-L190) — `LabeledHistogram` struct, `WithLabelValues`/`DeleteLabelValues`/`ActiveLabelValues`, label filter projection
 - [`telemetry/handles.go:L86-L105`](https://github.com/erpc/erpc/blob/main/telemetry/handles.go#L86-L105) — `CounterHandle`/`GaugeHandle`/`ObserverHandle` label-bound child caches; `ResetHandleCache`
 - [`health/tracker.go:L481-L667`](https://github.com/erpc/erpc/blob/main/health/tracker.go#L481-L667) — `DefaultIdleEvictionAfter`; `rotateMetricsLoop`, `sweepIdle`, `sweepIdleObservers` — idle-series eviction for `upstream_request_duration_seconds` and `rate_limits_total`

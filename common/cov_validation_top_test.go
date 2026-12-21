@@ -138,6 +138,15 @@ func TestCovValidation_Metrics(t *testing.T) {
 	cvRunCases(t, baseline, (*MetricsConfig).Validate, []cvCase[MetricsConfig]{
 		{"enabled without any host", func(m *MetricsConfig) { m.HostV4 = nil }, "metrics.hostV4 or metrics.hostV6 is required when metrics.enabled is true"},
 		{"enabled with only v6 host", func(m *MetricsConfig) { m.HostV4, m.HostV6 = nil, util.StringPtr("::") }, ""},
+		{"listenV4 true without hostV4", func(m *MetricsConfig) {
+			m.ListenV4, m.HostV4, m.HostV6 = util.BoolPtr(true), nil, util.StringPtr("::")
+		}, "metrics.listenV4 is true but metrics.hostV4 is not set"},
+		{"listenV6 true without hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), nil
+		}, "metrics.listenV6 is true but metrics.hostV6 is not set"},
+		{"listenV6 true with hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), util.StringPtr("::1")
+		}, ""},
 		{"enabled without port", func(m *MetricsConfig) { m.Port = nil }, "metrics.port is required when metrics.enabled is true"},
 		{"disabled needs no host or port", func(m *MetricsConfig) {
 			m.Enabled, m.HostV4, m.Port = util.BoolPtr(false), nil, nil
