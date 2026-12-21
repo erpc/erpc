@@ -404,10 +404,11 @@ func upstreamBreakerEligible(req *common.NormalizedRequest, isHedge bool) bool {
 // circuit; success closes it.
 //
 // ctx is the parent context passed into callBreakerWithTimeout (before any
-// per-upstream timeout wrapper). A timeout that came only from the parent
-// context expiring (ctx.Err() != nil without our failsafe
-// ErrDynamicTimeoutExceeded sentinel) is ignored so an already-short caller
-// deadline does not poison a healthy upstream's breaker.
+// per-upstream timeout wrapper). A timeout while the parent context is
+// already done (ctx.Err() != nil — caller deadline or outer network timeout)
+// is ignored so a tight outer deadline does not poison a healthy upstream's
+// breaker. Any endpoint or upstream-failsafe timeout while the parent
+// context is still alive opens the breaker.
 func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse, err error) failsafe.Outcome {
 	if err != nil {
 		// Cancellations / capacity / known-soft errors are ignored.
@@ -423,11 +424,11 @@ func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse
 		// Endpoint timeouts open the breaker when the endpoint accepted the
 		// request and never answered within our timeout (e.g. a node whose
 		// worker pool is saturated keeps answering eth_blockNumber while
-		// every state read times out). When the parent/caller context
-		// expired on its own without our failsafe timeout sentinel, ignore
-		// it so a tight client deadline does not poison a healthy upstream.
+		// every state read times out). When the parent context itself expired
+		// (caller or network-level deadline), ignore it so a tight outer
+		// deadline does not poison a healthy upstream.
 		if common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout) {
-			if errors.Is(err, common.ErrDynamicTimeoutExceeded) || ctx == nil || ctx.Err() == nil {
+			if ctx == nil || ctx.Err() == nil {
 				return failsafe.OutcomeFailure
 			}
 			return failsafe.OutcomeIgnore
