@@ -556,6 +556,79 @@ func TestUpstreamForward_CircuitBreakerOpensAndBlocks(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// A node that accepts requests and never answers is the breaker's main case:
+// its own timeout opens the circuit, while a caller walking away or bringing
+// an already-short deadline does not.
+func TestUpstreamForward_CircuitBreakerOpensOnHungUpstream(t *testing.T) {
+	env := newFwdEnv(t, nil)
+	sc := newStubClient(func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestCanceled(context.Canceled)
+	})
+	u := env.mustUpstream(t, &common.UpstreamConfig{
+		Id:       "cb-hung",
+		Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+	}, sc)
+
+	_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-side cancellation never moves the breaker")
+
+	sc.fn = func(context.Context, *common.NormalizedRequest, int32) (*common.NormalizedResponse, error) {
+		return nil, common.NewErrEndpointRequestTimeout(time.Second, context.DeadlineExceeded)
+	}
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an endpoint timeout is a breaker failure")
+	assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+
+	_, err = u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeCircuitBreakerOpen), "%v", err)
+	assert.Equal(t, int32(2), sc.calls.Load(), "an open breaker never dials")
+
+	t.Run("caller deadline expiry does not open breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id:       "cb-caller-deadline",
+			Failsafe: []*common.FailsafeConfig{{CircuitBreaker: breakerCfg()}},
+		}, sc)
+
+		callerCtx, cancel := context.WithDeadline(env.ctx, time.Now().Add(5*time.Millisecond))
+		defer cancel()
+
+		_, err := u.Forward(callerCtx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout), "%v", err)
+		assert.Equal(t, failsafe.StateClosed, u.CircuitBreakerState(), "a caller-expired deadline must not poison a healthy upstream's breaker")
+		assert.False(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+
+	t.Run("upstream failsafe timeout opens breaker", func(t *testing.T) {
+		env := newFwdEnv(t, nil)
+		sc := newStubClient(func(ctx context.Context, _ *common.NormalizedRequest, _ int32) (*common.NormalizedResponse, error) {
+			<-ctx.Done()
+			return nil, common.NewErrEndpointRequestTimeout(10*time.Millisecond, context.Cause(ctx))
+		})
+		u := env.mustUpstream(t, &common.UpstreamConfig{
+			Id: "cb-own-timeout",
+			Failsafe: []*common.FailsafeConfig{{
+				Timeout:        &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(10 * time.Millisecond)},
+				CircuitBreaker: breakerCfg(),
+			}},
+		}, sc)
+
+		_, err := u.Forward(env.ctx, fwdReq("eth_call"), false, false)
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeFailsafeTimeoutExceeded), "%v", err)
+		assert.Equal(t, failsafe.StateOpen, u.CircuitBreakerState(), "an upstream failsafe timeout opens the breaker")
+		assert.True(t, u.IsDown("eth_call", common.DataFinalityStateUnknown))
+	})
+}
+
 func TestUpstreamForward_HedgeWinsOverSlowPrimary(t *testing.T) {
 	env := newFwdEnv(t, nil)
 	sc := newStubClient(func(ctx context.Context, req *common.NormalizedRequest, call int32) (*common.NormalizedResponse, error) {
@@ -679,7 +752,7 @@ func TestUpstreamExecutor_PermanentMissingData_NoRetryAndNoBreakerFailure(t *tes
 
 	assert.False(t, exec.shouldRetry(req, nil, md, 0),
 		"permanent missing-data verdict must not retry against the same upstream even when RetryEmpty=true")
-	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(nil, md),
+	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(context.Background(), nil, md),
 		"permanent missing-data verdict must not count as a circuit-breaker failure")
 
 	// Transient missing data with RetryEmpty=true still retries.

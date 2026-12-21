@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"context"
 	"net/url"
 	"testing"
 
@@ -16,7 +17,7 @@ func TestUpstreamResponseTooLarge_OutcomeAndBreaker(t *testing.T) {
 	plainTransportErr := common.NewErrEndpointTransportFailure(u, assert.AnError)
 
 	assert.Equal(t, common.UpstreamOutcomeClientError, classifyUpstreamOutcome(nil, capErr))
-	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(nil, capErr))
-	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(nil, sharedErr), "shared batch/WS response cap must not trip circuit breaker")
-	assert.Equal(t, failsafe.OutcomeFailure, upstreamBreakerOutcome(nil, plainTransportErr), "genuine transport failures must still trip circuit breaker")
+	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(context.Background(), nil, capErr))
+	assert.Equal(t, failsafe.OutcomeIgnore, upstreamBreakerOutcome(context.Background(), nil, sharedErr), "shared batch/WS response cap must not trip circuit breaker")
+	assert.Equal(t, failsafe.OutcomeFailure, upstreamBreakerOutcome(context.Background(), nil, plainTransportErr), "genuine transport failures must still trip circuit breaker")
 }

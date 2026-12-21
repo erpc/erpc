@@ -380,7 +380,7 @@ func (e *upstreamExecutor) callBreakerWithTimeout(
 	resp, err := e.callWithTimeout(ctx, req, inner, isHedge)
 
 	if e.breaker != nil && upstreamBreakerEligible(req, isHedge) {
-		e.breaker.Record(upstreamBreakerOutcome(resp, err))
+		e.breaker.Record(upstreamBreakerOutcome(ctx, resp, err))
 	}
 	return resp, err
 }
@@ -400,9 +400,15 @@ func upstreamBreakerEligible(req *common.NormalizedRequest, isHedge bool) bool {
 
 // upstreamBreakerOutcome classifies a (resp, err) pair for the upstream
 // breaker. Most ignorable errors return OutcomeIgnore so they don't move
-// the breaker; transport / 5xx / sync-empty open the circuit; success
-// closes it.
-func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe.Outcome {
+// the breaker; transport / 5xx / endpoint timeout / sync-empty open the
+// circuit; success closes it.
+//
+// ctx is the parent context passed into callBreakerWithTimeout (before any
+// per-upstream timeout wrapper). A timeout that came only from the parent
+// context expiring (ctx.Err() != nil without our failsafe
+// ErrDynamicTimeoutExceeded sentinel) is ignored so an already-short caller
+// deadline does not poison a healthy upstream's breaker.
+func upstreamBreakerOutcome(ctx context.Context, resp *common.NormalizedResponse, err error) failsafe.Outcome {
 	if err != nil {
 		// Cancellations / capacity / known-soft errors are ignored.
 		if common.HasErrorCode(err, common.ErrCodeEndpointRequestCanceled) {
@@ -412,6 +418,18 @@ func upstreamBreakerOutcome(resp *common.NormalizedResponse, err error) failsafe
 			return failsafe.OutcomeIgnore
 		}
 		if errors.Is(err, common.ErrSharedResponseLimitExceeded) {
+			return failsafe.OutcomeIgnore
+		}
+		// Endpoint timeouts open the breaker when the endpoint accepted the
+		// request and never answered within our timeout (e.g. a node whose
+		// worker pool is saturated keeps answering eth_blockNumber while
+		// every state read times out). When the parent/caller context
+		// expired on its own without our failsafe timeout sentinel, ignore
+		// it so a tight client deadline does not poison a healthy upstream.
+		if common.HasErrorCode(err, common.ErrCodeEndpointRequestTimeout) {
+			if errors.Is(err, common.ErrDynamicTimeoutExceeded) || ctx == nil || ctx.Err() == nil {
+				return failsafe.OutcomeFailure
+			}
 			return failsafe.OutcomeIgnore
 		}
 		// 5xx, transport, unauthorized, billing → breaker failure.

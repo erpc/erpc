@@ -218,6 +218,17 @@ func (p *Prober) onRequest(ctx context.Context, req *common.NormalizedRequest) {
 	}
 
 	for _, u := range excluded {
+		if u == nil {
+			continue
+		}
+		// The upstream's own ignoreMethods/allowMethods veto a probe: mirror
+		// bypasses shouldSkip, and nothing un-learns a method, so a probe of
+		// an ignored method can never re-admit the upstream. An error is not
+		// a verdict - one bad glob must not end re-admission.
+		if !common.ServesMethod(u, method) {
+			telemetry.MetricSelectionProbeSkipped.WithLabelValues(p.networkID, "method_ignored").Inc()
+			continue
+		}
 		if !p.tryReserveProbe(u, cfg) {
 			continue
 		}
@@ -422,8 +433,11 @@ func (p *Prober) mirror(req *common.NormalizedRequest, u common.Upstream, cfg *P
 	// non-supporting; we want probe traffic to reach the upstream so
 	// it can prove (or disprove) itself. isHedgeAttempt=false — probes
 	// are not hedge fan-outs.
-	_, err := u.Forward(ctx, req, true, false)
+	resp, err := u.Forward(ctx, req, true, false)
 	duration := time.Since(start)
+	if resp != nil {
+		resp.Release()
+	}
 
 	isSuccess := err == nil
 	// "probe" composite-type label keeps probe samples grouped under
