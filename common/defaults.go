@@ -2687,6 +2687,11 @@ const DefaultServedTipQuorum = 2
 // Separate from MaxAttempts, which governs genuine-error failover.
 const DefaultEmptyResultMaxAttempts = 2
 
+// DefaultIntegrityFollowInterval is the follow tap's pace when its config
+// sets none. Kept out of tygo's inputs: tygo can't translate time.Second and
+// would write `= any` into the generated TypeScript as a runtime value.
+const DefaultIntegrityFollowInterval = time.Second
+
 // mergeSvmNetworkDefaults copies project-level SVM defaults into a network config.
 // Cluster is never copied — it is network identity (like chainId for EVM), so one
 // networkDefaults.svm block can front many clusters. Everything else is policy and

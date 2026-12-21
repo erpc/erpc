@@ -86,10 +86,6 @@ type IntegritySettings struct {
 	MisbehaviorsDestination *MisbehaviorsDestinationConfig `yaml:"misbehaviorsDestination,omitempty" json:"misbehaviorsDestination,omitempty"`
 }
 
-// DefaultIntegrityFollowInterval is the follow tap's pace when its config
-// sets none.
-const DefaultIntegrityFollowInterval = time.Second
-
 // IntegrityFollowConfig configures the integrity follow tap.
 type IntegrityFollowConfig struct {
 	// Enabled opens the follow tap for this network. Default false.
