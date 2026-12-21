@@ -285,9 +285,11 @@ func TestSendRequest_HappyPath_GetBlockByNumber(t *testing.T) {
 
 // TestSendRequest_HeadersPassedAsMetadata verifies SetHeaders entries
 // become outgoing gRPC metadata, on requests and on the pool's own ChainId
-// verification probes. Authentication / routing logic depends on this —
-// silently dropping headers would be a P0 production bug (an auth gateway
-// rejects every unauthenticated maintainer probe).
+// verification probes, and that x-erpc-user-id is only forwarded when opted in
+// via SetForwardUserId(true) (with a pinned grpc.headers entry still winning).
+// Authentication / routing logic depends on this — silently dropping headers
+// would be a P0 production bug (an auth gateway rejects every unauthenticated
+// maintainer probe).
 func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
 	addr, server, stop := startHappyServer(t, 1, 0)
 	defer stop()
@@ -303,6 +305,44 @@ func TestSendRequest_HeadersPassedAsMetadata(t *testing.T) {
 	vals := md.Get("x-test-header")
 	require.Equal(t, []string{"deadbeef"}, vals,
 		"client-set header must reach the server as gRPC metadata")
+	require.Empty(t, md.Get("x-erpc-user-id"), "a request with no user must not send a user id")
+
+	// Default (forwardUserId=false): caller identity must NOT leak on the wire.
+	req = common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}`))
+	req.SetUserFromTrustedHeader("cust-1")
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Empty(t, md.Get("x-erpc-user-id"),
+		"with forwardUserId disabled (default), req.User().Id must not be sent")
+	require.Equal(t, []string{"deadbeef"}, md.Get("x-test-header"),
+		"configured headers must still arrive when forwardUserId is disabled")
+
+	// Opt-in (forwardUserId=true): caller identity rides along next to grpc.headers.
+	client.SetForwardUserId(true)
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Equal(t, []string{"cust-1"}, md.Get("x-erpc-user-id"),
+		"with forwardUserId enabled, the request's user id must reach the server as gRPC metadata")
+	require.Equal(t, []string{"deadbeef"}, md.Get("x-test-header"),
+		"configured headers must still arrive next to the user id")
+
+	// Absent user with forwardUserId=true still sends no x-erpc-user-id.
+	anonReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`))
+	_, err = client.SendRequest(context.Background(), anonReq)
+	require.NoError(t, err)
+	require.Empty(t, server.snapshotMetadata().Get("x-erpc-user-id"),
+		"an anonymous request must not send x-erpc-user-id even when forwardUserId is enabled")
+
+	// An operator-pinned x-erpc-user-id in grpc.headers wins over req.User().Id.
+	client.SetHeaders(map[string]string{"x-erpc-user-id": "pinned-caller"})
+	_, err = client.SendRequest(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pinned-caller"}, server.snapshotMetadata().Get("x-erpc-user-id"),
+		"a pinned x-erpc-user-id in grpc.headers must win over req.User().Id")
 
 	// The pool's chain-identity probe (maintainer tick, recycle, construction)
 	// must carry the same headers. SetHeaders ran after construction, so this
@@ -347,12 +387,30 @@ func TestSendRequest_ConfigHeadersReachWireAsMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+	req.SetUserFromTrustedHeader("cust-config")
 	_, err = client.SendRequest(ctx, req)
 	require.NoError(t, err)
 
 	md := server.snapshotMetadata()
 	require.Equal(t, []string{"Bearer secret-token"}, md.Get("authorization"),
 		"grpc.headers configured on the upstream must reach the server as gRPC metadata")
+	require.Empty(t, md.Get("x-erpc-user-id"),
+		"grpc.forwardUserId defaults to false and must not leak req.User().Id")
+
+	upsOptIn := common.NewFakeUpstream("test-ups-optin", common.WithGrpcConfig(&common.GrpcUpstreamConfig{
+		Headers:       map[string]string{"authorization": "Bearer secret-token"},
+		ForwardUserId: true,
+	}))
+	optInClient, err := NewGrpcBdsClient(ctx, &logger, "test-project", upsOptIn, parsedURL, 0, "")
+	require.NoError(t, err)
+
+	_, err = optInClient.SendRequest(ctx, req)
+	require.NoError(t, err)
+
+	md = server.snapshotMetadata()
+	require.Equal(t, []string{"Bearer secret-token"}, md.Get("authorization"))
+	require.Equal(t, []string{"cust-config"}, md.Get("x-erpc-user-id"),
+		"grpc.forwardUserId=true on the upstream config must wire x-erpc-user-id onto the wire")
 }
 
 // TestSendRequest_ConcurrentRequests_AllSucceed fires many simultaneous

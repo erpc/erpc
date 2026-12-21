@@ -59,6 +59,8 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeRateLimited
 		case common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
 			return common.UpstreamOutcomeMissingData
+		case common.HasErrorCode(err, common.ErrCodeEndpointUnsupported):
+			return common.UpstreamOutcomeUnsupported
 		case common.HasErrorCode(err, common.ErrCodeEndpointExecutionException):
 			return common.UpstreamOutcomeExecRevert
 		case common.HasErrorCode(err, common.ErrCodeUpstreamBlockUnavailable):
@@ -67,12 +69,12 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeTransportError
 		case common.HasErrorCode(err, common.ErrCodeEndpointServerSideException):
 			return common.UpstreamOutcomeServerError
-		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException):
+		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException, common.ErrCodeEndpointResponseTooLarge):
 			return common.UpstreamOutcomeClientError
 		}
 		return common.UpstreamOutcomeServerError
 	}
-	if resp != nil && resp.IsResultEmptyish() {
+	if resp != nil && resp.ResultPresence() != common.ResultPresent {
 		return common.UpstreamOutcomeEmpty
 	}
 	return common.UpstreamOutcomeSuccess
@@ -200,9 +202,11 @@ type Upstream struct {
 	cfgMu  sync.RWMutex
 	vendor common.Vendor
 
-	networkId            atomic.Value
-	networkLabel         atomic.Value
+	networkId               atomic.Value
+	networkLabel            atomic.Value
+	initialMaxResponseBytes atomic.Int64
 	supportedMethods     sync.Map
+	autoIgnored          sync.Map // method -> time.Time until which it stays ignored
 	metricsTracker       *health.Tracker
 	sharedStateRegistry  data.SharedStateRegistry
 	failsafeExecutors    []*upstreamExecutor
@@ -214,6 +218,14 @@ type Upstream struct {
 	evmMulticall3        *evm.Multicall3Batcher
 	// True after successful chainId detection/validation; enables short-circuit in EvmGetChainId.
 	chainIdValidated atomic.Bool
+	// chainIdUnsupportedLogged: the configured chainId stood in for an
+	// eth_chainId the endpoint does not serve, and that was logged.
+	chainIdUnsupportedLogged atomic.Bool
+	// permanentChainIdFailures counts consecutive unauthorized/billing failures
+	// during eth_chainId detection so revoked keys or suspended accounts stop
+	// retrying once confirmed across multiple attempts, while single-attempt
+	// provider blips still recover.
+	permanentChainIdFailures atomic.Int32
 	// Highest block at which the integrity state probe PROVED this upstream
 	// holds the state trie (0 = never proven). See EvmStateProvenBlock.
 	stateProvenBlock atomic.Int64
@@ -223,11 +235,35 @@ type Upstream struct {
 	// it in-process. Created once, lazily (see operatorCordonVar).
 	operatorCordon     atomic.Value // data.CounterInt64SharedVariable
 	operatorCordonOnce sync.Once
+	// operatorRecovery is a monotonic shared epoch bumped by UncordonAdmin
+	// when the operator counter is already zero. A single TryUpdate(0) is a
+	// no-op in that case, and a zero→epoch→zero pulse can coalesce so peers
+	// never see OnValue — this counter's sole job is "clear every class".
+	operatorRecovery     atomic.Value // data.CounterInt64SharedVariable
+	operatorRecoveryOnce sync.Once
+	// adminCordonMu serializes local CordonAdmin/UncordonAdmin clears with
+	// peer OnValue callbacks. TryUpdate may invoke OnValue synchronously, so
+	// callers must release this mutex before publishing shared-state updates.
+	adminCordonMu sync.Mutex
 	// operatorCordonReason is the reason given on this replica for the
 	// in-flight CordonAdmin/UncordonAdmin call; it is cleared when that
 	// call returns. Peers and restarted pods only see that an operator
 	// cordon exists.
 	operatorCordonReason atomic.Value
+	// uncordonInFlight is set for the window after UncordonAdmin snapshots
+	// generations and before it finishes the clear. A CordonAdmin in that
+	// window must publish a new shared timestamp; a local-only refresh would
+	// be wiped by the in-flight zero.
+	uncordonInFlight atomic.Bool
+	// uncordonMaxOperatorGen is the operator-class generation UncordonAdmin
+	// snapshotted. OnValue(0) must not clear a later re-assert (gen above this).
+	// Index 2 matches health.Tracker.CordonGens: [punishment, availability, operator].
+	uncordonMaxOperatorGen atomic.Uint64
+	// uncordonSnap is the full per-class generation snapshot for this
+	// UncordonAdmin. The recovery callback uses it so a detector cordon that
+	// lands during the clock wait (it does not take adminCordonMu) is kept.
+	// Nil on peers, which fall back to the time watermark.
+	uncordonSnap atomic.Pointer[[3]uint64]
 }
 
 func NewUpstream(
@@ -240,6 +276,21 @@ func NewUpstream(
 	logger *zerolog.Logger,
 	mt *health.Tracker,
 	ssr data.SharedStateRegistry,
+) (*Upstream, error) {
+	return newUpstreamWithNetworkConfig(appCtx, projectId, cfg, cr, rlr, vr, logger, mt, ssr, nil)
+}
+
+func newUpstreamWithNetworkConfig(
+	appCtx context.Context,
+	projectId string,
+	cfg *common.UpstreamConfig,
+	cr *clients.ClientRegistry,
+	rlr *RateLimitersRegistry,
+	vr *thirdparty.VendorsRegistry,
+	logger *zerolog.Logger,
+	mt *health.Tracker,
+	ssr data.SharedStateRegistry,
+	initialNetCfg *common.NetworkConfig,
 ) (*Upstream, error) {
 	lg := logger.With().Str("upstreamId", cfg.Id).Logger()
 
@@ -281,12 +332,12 @@ func NewUpstream(
 		supportedMethods:     sync.Map{},
 		networkLabel:         atomic.Value{},
 	}
-	pup.networkLabel.Store("n/a")
-
 	pup.initRateLimitAutoTuner()
 
 	if vn != nil {
-		cfgs, err := vn.GenerateConfigs(appCtx, &lg, cfg, nil)
+		// A vendor keeps this logger for async refreshes; lg is rewritten below.
+		vendorLg := lg
+		cfgs, err := vn.GenerateConfigs(appCtx, &vendorLg, cfg, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -311,6 +362,10 @@ func NewUpstream(
 
 	lg = pup.logger.With().Str("vendorName", pup.VendorName()).Logger()
 	pup.logger = &lg
+
+	if initialNetCfg != nil {
+		pup.initialMaxResponseBytes.Store(initialNetCfg.MaxResponseBytesLimit())
+	}
 
 	if client, err := cr.GetOrCreateClient(appCtx, pup); err != nil {
 		return nil, err
@@ -347,6 +402,7 @@ func (u *Upstream) Bootstrap(ctx context.Context) error {
 		}
 	})
 	u.operatorCordonVar()
+	u.operatorRecoveryVar()
 
 	if u.evmStatePoller != nil {
 		err = u.evmStatePoller.Bootstrap(ctx)
@@ -398,11 +454,10 @@ func (u *Upstream) NetworkLabel() string {
 	if u == nil {
 		return "n/a"
 	}
-	lbl, ok := u.networkLabel.Load().(string)
-	if !ok {
-		return u.NetworkId()
+	if lbl, ok := u.networkLabel.Load().(string); ok {
+		return lbl
 	}
-	return lbl
+	return u.NetworkId()
 }
 
 func (u *Upstream) VendorName() string {
@@ -504,9 +559,25 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		u.evmStatePoller.SetNetworkConfig(cfg)
 	}
 	if cfg.Svm != nil && u.svmStatePoller != nil {
-		// StatePollerDebounce is a network-level SVM setting; the per-upstream
-		// poller has no direct network reference, so push the cadence in here.
-		u.svmStatePoller.SetDebounceInterval(cfg.Svm.StatePollerDebounce.Duration())
+		// Network-level SVM settings pushed into the per-upstream poller,
+		// which has no direct network reference. SkipProcessedSlotProbe is
+		// opt-in (default false = poll), the inverse of the old nil-true
+		// statePollerProcessedSlot framing.
+		//
+		// Debounce: upstream.svm.statePollerDebounce > 0 is a hard override
+		// (same shape as EVM); zero/omit inherits the network gate.
+		debounce := cfg.Svm.StatePollerDebounce.Duration()
+		if u.config != nil && u.config.Svm != nil {
+			if d := u.config.Svm.StatePollerDebounce.Duration(); d > 0 {
+				debounce = d
+			}
+		}
+		u.svmStatePoller.SetDebounceInterval(debounce)
+		u.svmStatePoller.SetSkipProcessedSlotProbe(cfg.Svm.SkipProcessedSlotProbe)
+	}
+	u.initialMaxResponseBytes.Store(cfg.MaxResponseBytesLimit())
+	if setter, ok := u.Client.(interface{ SetMaxResponseBytes(int64) }); ok {
+		setter.SetMaxResponseBytes(cfg.MaxResponseBytesLimit())
 	}
 	// Always set networkId from the provided config
 	nid := cfg.NetworkId()
@@ -514,19 +585,42 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		u.networkId.Store(nid)
 	}
 
-	// Prefer alias as label when provided; otherwise default to networkId if label is empty or "n/a"
+	// Alias, when set, names the network in metrics; otherwise NetworkLabel
+	// falls back to the network id stored above.
 	if cfg.Alias != "" {
 		u.networkLabel.Store(cfg.Alias)
-	} else {
-		if lbl, ok := u.networkLabel.Load().(string); !ok || lbl == "" || lbl == "n/a" {
-			u.networkLabel.Store(nid)
-		}
 	}
+}
+
+// InitialMaxResponseBytes returns the pre-seeded network maxResponseBytes cap
+// (if known at client construction time) so HTTP and WebSocket clients bound
+// bootstrap probes, state pollers, and frame #1 before onUpstreamRegistered runs.
+func (u *Upstream) InitialMaxResponseBytes() int64 {
+	if u == nil {
+		return 0
+	}
+	return u.initialMaxResponseBytes.Load()
 }
 
 func (u *Upstream) getFailsafeExecutor(req *common.NormalizedRequest) *upstreamExecutor {
 	method, _ := req.Method()
 	return u.failsafeExecutorFor(method, req.Finality(context.Background()))
+}
+
+// CircuitBreakerOpen reports whether the breaker that would serve this
+// method and finality is open. Matching follows getFailsafeExecutor
+// (method+finality, then method, then finality, then catch-all). The
+// catch-all CircuitBreakerState is the simulator's per-upstream pill, not
+// the breaker for one request.
+func (u *Upstream) CircuitBreakerOpen(method string, finality common.DataFinalityState) bool {
+	if u == nil {
+		return false
+	}
+	fe := u.failsafeExecutorFor(method, finality)
+	if fe == nil || fe.Breaker() == nil {
+		return false
+	}
+	return fe.Breaker().State() == failsafe.StateOpen
 }
 
 // failsafeExecutorFor picks the policy the same way getFailsafeExecutor does,
@@ -582,7 +676,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 	)
 	defer span.End()
 
-	if common.IsTracingDetailed {
+	if common.IsTracingDetailed() {
 		span.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", nrq.ID())),
 		)
@@ -626,7 +720,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 
 	lg := u.logger.With().Str("method", method).Str("networkId", u.NetworkId()).Interface("id", nrq.ID()).Logger()
 
-	if limitersBudget != nil {
+	if limitersBudget != nil && nrq.UpstreamPolicies() != common.UpstreamPoliciesHeadAsk {
 		lg.Trace().Str("budget", cfg.RateLimitBudget).Msgf("checking upstream-level rate limiters budget")
 		rules, err := limitersBudget.GetRulesByMethod(method)
 		if err != nil {
@@ -634,7 +728,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 			return nil, err
 		}
 		if len(rules) > 0 {
-			allowed, err := limitersBudget.TryAcquirePermit(ctx, u.ProjectId, nrq, method, u.VendorName(), cfg.Id, "", "upstream", u.rateLimitCost(nrq))
+			acquire := limitersBudget.TryAcquirePermit
+			if nrq.UpstreamPolicies() == common.UpstreamPoliciesTrackerFill {
+				acquire = limitersBudget.TryAcquireSparePermit
+			}
+			allowed, err := acquire(ctx, u.ProjectId, nrq, method, u.VendorName(), cfg.Id, "", "upstream", u.rateLimitCost(nrq))
 			if err != nil {
 				common.SetTraceSpanError(span, err)
 				return nil, err
@@ -665,9 +763,12 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 		tryForward := func(
 			ctx context.Context,
 			isHedge bool,
+			attempt int,
 		) (resp *common.NormalizedResponse, retErr error) {
 			st := nrq.ExecState()
 			snap := st.Snapshot()
+			upstreamRetries := snap.UpstreamRetries + snap.NetworkRetries
+			upstreamHedges := snap.UpstreamHedges + snap.NetworkHedges
 			attemptStart := time.Now()
 			// Defer the participant record. We capture the named-return
 			// (resp, retErr) at exit so the outcome reflects the actual
@@ -677,7 +778,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					return
 				}
 				outcome := classifyUpstreamOutcome(resp, retErr)
-				reason := deriveSelectionReason(ctx, isHedge, snap.Retries)
+				reason := deriveSelectionReason(ctx, isHedge, upstreamRetries)
 				errCode := ""
 				errDetail := ""
 				if retErr != nil {
@@ -706,27 +807,30 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					Outcome:     outcome,
 					Reason:      reason,
 					IsHedge:     isHedge || isHedgeAttempt,
-					IsRetry:     snap.Retries > 0,
-					AttemptIdx:  snap.Attempts,
+					IsRetry:     upstreamRetries > 0,
+					AttemptIdx:  attempt,
 					ErrorCode:   errCode,
 					ErrorDetail: errDetail,
 					CreditUnits: creditUnits,
 				})
 				// Prometheus: one outcome counter increment per attempt.
+				// Network label comes from the upstream, not the request:
+				// internal calls (state polls) carry no request network and
+				// would land under "n/a".
 				finality := nrq.Finality(ctx)
 				telemetry.MetricUpstreamAttemptOutcomeTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(outcome),
 					boolStr(isHedge || isHedgeAttempt),
-					boolStr(snap.Retries > 0),
+					boolStr(upstreamRetries > 0),
 					finality.String(),
 				).Inc()
 				telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(reason),
@@ -742,7 +846,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				if vendorName := u.VendorName(); creditUnits > 0 && vendorName != "" {
 					telemetry.MetricUpstreamCreditUnitsTotal.WithLabelValues(
 						u.ProjectId,
-						nrq.NetworkLabel(),
+						u.NetworkLabel(),
 						cfg.Id,
 						vendorName,
 						method,
@@ -787,7 +891,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				u.NetworkLabel(),
 				cfg.Id,
 				method,
-				strconv.Itoa(snap.Attempts),
+				strconv.Itoa(attempt),
 				nrq.CompositeType(),
 				finality.String(),
 				nrq.UserId(),
@@ -802,11 +906,15 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					attribute.String("client.type", string(clientType)),
 				),
 			)
+			sentAt := time.Now()
 			nrs, errCall := u.Client.SendRequest(ctx, nrq)
+			tryDuration := time.Since(sentAt)
 			sendSpan.End()
 			isSuccess := false
 			if errCall == nil && nrs != nil {
 				nrs.SetUpstream(u)
+				nrs.SetSentAt(sentAt)
+				nrs.SetTryDuration(tryDuration)
 				jrr, _ := nrs.JsonRpcResponse()
 				if jrr != nil && jrr.Error == nil {
 					nrq.SetLastValidResponse(ctx, nrs)
@@ -874,11 +982,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					// Hedge discards are accounted at the network layer
 					// via MetricNetworkHedgeDiscardsTotal.
 					//
-					// Latency observation is also skipped (see the
-					// ObserveDuration call below) — elapsed-by-cancel is
-					// not a natural latency sample. Probe traffic from
-					// `probeExcluded` provides successful samples for
-					// upstreams that never win the hedge race.
+					// Latency: see timer.ObserveCancelled below.
 				} else {
 					if common.HasErrorCode(errCall, common.ErrCodeEndpointCapacityExceeded) {
 						u.recordRemoteRateLimit(ctx, method, nrq)
@@ -910,32 +1014,27 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				// quantile — the upstream did real work; the duration
 				// reflects actual response time.
 				//
-				// Cancellations (hedge-lost / client gave up / engine
-				// timeout) are deliberately excluded: the elapsed-by-
-				// cancel time is not natural latency. An upstream that
-				// only ever loses hedge races (e.g. always sees
-				// hedge-fired slow methods because the primary handles
-				// the fast ones) would otherwise accumulate a quantile
-				// of 100% cancellation observations, biasing its p70
-				// toward "however long the winner of the race took
-				// before cancellation." Cross-upstream comparisons
-				// (e.g. `latencyDeviationAbove`) would trip on this
-				// artificial signal even when per-method latencies are
-				// identical.
-				//
-				// With probeExcluded in the chain (default), excluded
-				// upstreams accumulate real successful samples via
-				// shadow-mirrored traffic — so the "every-hedge-loser
-				// stays optimistic forever" concern is handled without
-				// polluting the quantile. Without probeExcluded, rely
-				// on absolute thresholds (`latencyAbove(N)`) +
-				// non-latency signals (error rate, throttle rate, lag).
+				// A cancelled primary attempt records its elapsed time as a
+				// latency lower bound, whatever cancelled it: it did not
+				// answer within that time, so the bound never exceeds its
+				// real latency. The bound is kept apart from
+				// ResponseQuantiles (which also drives adaptive timeouts and
+				// hedge delays) and read only by the selection policy.
+				// Without it, an upstream that hangs some reads until clients
+				// give up keeps an empty sketch and the policy ranks it
+				// fastest. Hedge attempts are skipped: a losing hedge is
+				// cancelled when the earlier primary answers, so its elapsed
+				// time says little about its own latency.
 				//
 				// All other errors fired before / instead of a meaningful
 				// response and would conflate "broken" with "slow" if
 				// counted; they stay out of the quantile.
 				isRevert := common.HasErrorCode(errCall, common.ErrCodeEndpointExecutionException)
-				timer.ObserveDuration(isRevert)
+				if !hedgeAttempt && common.HasErrorCode(errCall, common.ErrCodeEndpointRequestCanceled) {
+					timer.ObserveCancelled()
+				} else {
+					timer.ObserveDuration(isRevert)
+				}
 				if isRevert {
 					nrq.ClearLastValidResponse()
 				}
@@ -949,13 +1048,22 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					u.NetworkId(),
 					method,
 					time.Since(startTime),
-					snap.Attempts,
-					snap.Retries,
-					snap.Hedges,
+					attempt,
+					upstreamRetries,
+					upstreamHedges,
 				)
 			} else {
-				emptyish := nrs.IsResultEmptyish()
-				if emptyish {
+				presence := nrs.ResultPresence(ctx)
+				telemetry.CounterHandle(telemetry.MetricUpstreamResultPresenceTotal,
+					u.ProjectId,
+					u.VendorName(),
+					u.NetworkLabel(),
+					cfg.Id,
+					method,
+					finality.String(),
+					presence.String(),
+				).Inc()
+				if presence != common.ResultPresent {
 					telemetry.MetricUpstreamEmptyResponseTotal.WithLabelValues(
 						u.ProjectId,
 						u.VendorName(),
@@ -967,9 +1075,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 						nrq.AgentName(),
 					).Inc()
 				}
-				// Empty responses shouldn't contribute to latency quantiles — fast empty
-				// returns reflect data absence, not superior upstream performance.
-				timer.ObserveDuration(isSuccess && !emptyish)
+				// Absent (null) responses reflect missing data rather than genuine execution
+				// speed, so exclude them from latency quantiles; valid scalar zeros and empty
+				// sets (ResultPresent / ResultEmptySet) are real work and DO update quantiles,
+				// preventing empty-sketch scoring inversions.
+				timer.ObserveDuration(isSuccess && presence != common.ResultAbsent)
 			}
 
 			if isSuccess {
@@ -1012,7 +1122,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				finality := nrq.Finality(ctx)
 				telemetry.MetricNetworkTimeoutFiredTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					method,
 					finality.String(),
 					string(common.ScopeUpstream),
@@ -1039,8 +1149,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 }
 
 // resolveAvailabilityBounds computes effective [min,max] based on BlockAvailabilityConfig.
-// Returns MinInt64/MaxInt64 when a side is unbounded.
-func (u *Upstream) resolveAvailabilityBounds() (int64, int64) {
+// Returns MinInt64/MaxInt64 when a side is unbounded. upperTolerance is added
+// to an upper bound relative to the head: the gate's head predicate
+// (common.EvmHeadReaches) passes the upstream's headLagToleranceBlocks; its
+// vote and the ceiling pass 0 and keep the configured bound (spec §6.4).
+func (u *Upstream) resolveAvailabilityBounds(upperTolerance int64) (int64, int64) {
 	cfg := u.Config()
 	if cfg == nil || cfg.Evm == nil {
 		return math.MinInt64, math.MaxInt64
@@ -1103,6 +1216,9 @@ func (u *Upstream) resolveAvailabilityBounds() (int64, int64) {
 			}
 			if latest > 0 {
 				val = latest - *bound.LatestBlockMinus
+				if !isLower {
+					val += upperTolerance
+				}
 				u.logger.Debug().
 					Int64("latestBlock", latest).
 					Int64("minus", *bound.LatestBlockMinus).
@@ -1160,7 +1276,7 @@ func (u *Upstream) EvmEffectiveLatestBlock() int64 {
 		return 0
 	}
 
-	_, maxBound := u.resolveAvailabilityBounds()
+	_, maxBound := u.resolveAvailabilityBounds(0)
 	if maxBound != math.MaxInt64 && maxBound < latestBlock {
 		return maxBound
 	}
@@ -1178,7 +1294,7 @@ func (u *Upstream) EvmEffectiveFinalizedBlock() int64 {
 		return 0
 	}
 
-	_, maxBound := u.resolveAvailabilityBounds()
+	_, maxBound := u.resolveAvailabilityBounds(0)
 	if maxBound != math.MaxInt64 && maxBound < finalizedBlock {
 		return maxBound
 	}
@@ -1191,7 +1307,7 @@ func (u *Upstream) EvmEffectiveFinalizedBlock() int64 {
 // This is used post-forward to determine if an upstream's MissingData response
 // is expected (block outside configured range) vs. a genuine wrong-empty misbehavior.
 func (u *Upstream) EvmBlockAvailabilityBounds() (int64, int64) {
-	return u.resolveAvailabilityBounds()
+	return u.resolveAvailabilityBounds(common.EvmHeadLagTolerance(u))
 }
 
 // assertUpstreamLowerBound checks if a full node can handle a block based on its lower bound.
@@ -1242,17 +1358,50 @@ func (u *Upstream) assertUpstreamLowerBound(ctx context.Context, statePoller com
 	return available, nil
 }
 
+// autoIgnoreExpiry is how long a method the upstream answered as
+// unsupported stays ignored, so a vendor that refused it during a deploy
+// serves it again (spec §10, §13.1).
+var autoIgnoreExpiry = 10 * time.Minute
+
+// methodFilterEpoch moves whenever a network's upstream set or an upstream's
+// method filter changes, so a view built from them (a network's served-tip
+// voter sets) knows to rebuild with one atomic load.
+var methodFilterEpoch atomic.Uint64
+
+// MethodFilterEpoch returns the current methodFilterEpoch.
+func MethodFilterEpoch() uint64 { return methodFilterEpoch.Load() }
+
+// MethodFilter returns copies of the upstream's ignoreMethods, with its
+// auto-ignored methods appended in order, and allowMethods; every is
+// false when its client serves only some methods (a BDS server's,
+// configMethodSupport).
+func (u *Upstream) MethodFilter() (ignore, allow []string, every bool) {
+	u.cfgMu.RLock()
+	ignore, allow = slices.Clone(u.config.IgnoreMethods), slices.Clone(u.config.AllowMethods)
+	u.cfgMu.RUnlock()
+	var auto []string
+	u.autoIgnored.Range(func(m, _ any) bool {
+		auto = append(auto, m.(string))
+		return true
+	})
+	slices.Sort(auto)
+	return append(ignore, auto...), allow, !u.servesSome()
+}
+
+// servesSome reports whether the upstream's client serves only some
+// methods: a BDS server serves those its client maps.
+func (u *Upstream) servesSome() bool {
+	return u.Client != nil && u.Client.GetType() == clients.ClientTypeGrpcBds
+}
+
 func (u *Upstream) IgnoreMethod(method string) {
 	ai := u.config.AutoIgnoreUnsupportedMethods
 	if ai == nil || !*ai {
 		return
 	}
-	u.logger.Warn().Str("method", method).Msgf("upstream does not support method, dynamically adding to ignoreMethods")
-
-	u.cfgMu.Lock()
-	u.config.IgnoreMethods = append(u.config.IgnoreMethods, method)
-	u.cfgMu.Unlock()
-	u.supportedMethods.Store(method, false)
+	u.logger.Warn().Str("method", method).Dur("for", autoIgnoreExpiry).Msg("upstream does not support method, ignoring it for a while")
+	u.autoIgnored.Store(method, time.Now().Add(autoIgnoreExpiry))
+	methodFilterEpoch.Add(1)
 }
 
 func (u *Upstream) initRateLimitAutoTuner() {
@@ -1295,13 +1444,46 @@ func (u *Upstream) recordRemoteRateLimit(ctx context.Context, method string, nrq
 	}
 }
 
-func (u *Upstream) ShouldHandleMethod(method string) (v bool, err error) {
-	cfg := u.Config()
-	if s, ok := u.supportedMethods.Load(method); ok {
-		return s.(bool), nil
-	}
+// methodSupport is what the upstream's config says of a method: handled, and
+// whether an allowMethods entry names it.
+type methodSupport struct {
+	handled, allowListed bool
+}
 
-	v = true
+// ShouldHandleMethod applies ignoreMethods, then allowMethods, then an
+// unexpired auto-ignore entry, which never overrides an allowMethods entry.
+func (u *Upstream) ShouldHandleMethod(method string) (bool, error) {
+	s, err := u.configMethodSupport(method)
+	if err != nil || !s.handled || s.allowListed {
+		return s.handled, err
+	}
+	if until, ok := u.autoIgnored.Load(method); ok {
+		if time.Now().Before(until.(time.Time)) {
+			return false, nil
+		}
+		if u.autoIgnored.CompareAndDelete(method, until) {
+			methodFilterEpoch.Add(1)
+		}
+	}
+	return true, nil
+}
+
+func (u *Upstream) configMethodSupport(method string) (methodSupport, error) {
+	if s, ok := u.supportedMethods.Load(method); ok {
+		return s.(methodSupport), nil
+	}
+	cfg := u.Config()
+	s := methodSupport{handled: true}
+
+	// A BDS server serves only the methods its client maps (servesSome):
+	// counted as a server of another, it would make a block only it holds
+	// that method's Head, which no upstream that serves the method can
+	// answer yet.
+	if u.servesSome() && !clients.GrpcBdsServes(method) {
+		s.handled = false
+		u.supportedMethods.Store(method, s)
+		return s, nil
+	}
 
 	// First check if method is ignored, and then check if it is explicitly mentioned to be allowed.
 	// This order allows an upstream for example to define "ignore all except eth_getLogs".
@@ -1309,36 +1491,47 @@ func (u *Upstream) ShouldHandleMethod(method string) (v bool, err error) {
 	u.cfgMu.RLock()
 	defer u.cfgMu.RUnlock()
 
-	if cfg.IgnoreMethods != nil {
-		for _, m := range cfg.IgnoreMethods {
-			match, err := common.WildcardMatch(m, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				v = false
-				break
-			}
+	for _, m := range cfg.IgnoreMethods {
+		match, err := common.WildcardMatch(m, method)
+		if err != nil {
+			return methodSupport{}, err
+		}
+		if match {
+			s.handled = false
+			break
 		}
 	}
 
-	if cfg.AllowMethods != nil {
-		for _, m := range cfg.AllowMethods {
-			match, err := common.WildcardMatch(m, method)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				v = true
-				break
-			}
+	for _, m := range cfg.AllowMethods {
+		match, err := common.WildcardMatch(m, method)
+		if err != nil {
+			return methodSupport{}, err
+		}
+		if match {
+			s = methodSupport{handled: true, allowListed: true}
+			break
 		}
 	}
 
-	u.supportedMethods.Store(method, v)
-	u.logger.Debug().Bool("allowed", v).Str("method", method).Msg("method support result")
+	u.supportedMethods.Store(method, s)
+	u.logger.Debug().Bool("allowed", s.handled).Str("method", method).Msg("method support result")
 
-	return v, nil
+	return s, nil
+}
+
+// permanentChainIdFailureThreshold is the number of consecutive authorization
+// or billing failures during eth_chainId bootstrap before the upstream task is
+// marked fatal. Requiring multiple consecutive attempts keeps transient
+// gateway/CDN auth blips recoverable while stopping permanently revoked keys
+// or suspended accounts from hammering upstream endpoints indefinitely.
+const permanentChainIdFailureThreshold = 3
+
+func isPermanentChainIdError(err error) bool {
+	return common.HasErrorCode(
+		err,
+		common.ErrCodeEndpointUnauthorized,
+		common.ErrCodeEndpointBillingIssue,
+	)
 }
 
 func (u *Upstream) detectFeatures(ctx context.Context) error {
@@ -1354,19 +1547,39 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 			cfg.Evm = &common.EvmUpstreamConfig{}
 		}
 		nid, err := u.EvmGetChainId(ctx)
+		if err != nil && cfg.Evm.ChainId > 0 && common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			// A send-only endpoint (e.g. a sequencer) refuses eth_chainId; the
+			// configured chain id stands, as no answer contradicts it.
+			if u.chainIdUnsupportedLogged.CompareAndSwap(false, true) {
+				u.logger.Info().Err(err).Int64("chainId", cfg.Evm.ChainId).
+					Msg("upstream does not support eth_chainId, registering it with the configured chainId")
+			}
+			nid, err = strconv.FormatInt(cfg.Evm.ChainId, 10), nil
+		}
 		if err != nil {
-			// RPC / network failure — potentially transient (provider outage,
-			// rate limit during startup, DNS blip). Leave the init error
-			// unwrapped so the Initializer's auto-retry loop can keep trying;
-			// the upstream will self-heal if the provider recovers.
-			return common.NewErrUpstreamClientInitialization(
+			initErr := common.NewErrUpstreamClientInitialization(
 				&common.BaseError{
 					Code:  "ErrUpstreamChainIdDetectionFailed",
 					Cause: err,
 				},
 				u,
 			)
+			if isPermanentChainIdError(err) {
+				if u.permanentChainIdFailures.Add(1) >= permanentChainIdFailureThreshold {
+					// Sustained authorization/billing failure won't self-heal without
+					// operator/key intervention; mark fatal so the Initializer stops
+					// hammering the dead endpoint indefinitely.
+					return common.NewTaskFatal(initErr)
+				}
+			} else {
+				u.permanentChainIdFailures.Store(0)
+			}
+			// Transient RPC/network failure (provider outage, startup rate limit,
+			// DNS blip, or first auth hiccup). Leave unwrapped so the Initializer's
+			// auto-retry loop can self-heal if the provider recovers.
+			return initErr
 		}
+		u.permanentChainIdFailures.Store(0)
 		realChainID, err := strconv.ParseInt(nid, 0, 64)
 		if err != nil {
 			// Upstream returned a non-numeric chainId — won't self-heal on
@@ -1390,8 +1603,12 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 				u,
 			))
 		}
-		cfg.Evm.ChainId = realChainID
-		u.networkId.Store(util.EvmNetworkId(cfg.Evm.ChainId))
+		// Only an unset chainId is written: a Bootstrap re-run on a registered
+		// upstream must not write the config its readers hold.
+		if cfg.Evm.ChainId == 0 {
+			cfg.Evm.ChainId = realChainID
+		}
+		u.networkId.Store(util.EvmNetworkId(realChainID))
 		u.chainIdValidated.Store(true)
 
 		// Arm chain-identity enforcement on clients that support it (the gRPC
@@ -1467,7 +1684,7 @@ func (u *Upstream) guessVendorName() string {
 }
 
 func (u *Upstream) shouldSkip(ctx context.Context, req *common.NormalizedRequest) (reason error, skip bool) {
-	if u.config.Shadow != nil && u.config.Shadow.Enabled {
+	if u.config.IsShadow() {
 		return common.NewErrUpstreamShadowing(u.config.Id), true
 	}
 	method, _ := req.Method()
@@ -1529,21 +1746,39 @@ func (u *Upstream) MarshalJSON() ([]byte, error) {
 	return sonic.Marshal(uppub)
 }
 
+// operatorCordonGenIndex is the operator slot in health.Tracker.CordonGens
+// ([punishment, availability, operator]).
+const operatorCordonGenIndex = 2
+
 // Cordon / Uncordon flip the tracker cell for (upstream, method) on this pod:
 // in-process detectors (consensus sit-out, state-poller checks) and
 // method-scoped operator cordons use them.
+// Cordon is the stable Upstream method. It records an operator-class cordon.
 func (u *Upstream) Cordon(method string, reason string) {
-	u.metricsTracker.Cordon(u, method, reason)
+	u.CordonClass(method, reason, common.CordonClassOperator)
 }
 
-// Uncordon lifts a pod-local cordon. While the operator holds the shared
-// whole-upstream cordon, a detector cannot lift the "*" cell; only
-// UncordonAdmin can.
+// Uncordon is the stable Upstream method. It clears only the operator class.
 func (u *Upstream) Uncordon(method string, reason string) {
-	if v, ok := u.operatorCordon.Load().(data.CounterInt64SharedVariable); ok && method == "*" && v.GetValue() > 0 {
-		return
+	u.UncordonClass(method, reason, common.CordonClassOperator)
+}
+
+func (u *Upstream) CordonClass(method string, reason string, class common.CordonClass) {
+	u.metricsTracker.CordonClass(u, method, reason, class)
+}
+
+// Uncordon lifts a pod-local cordon of one class. While the operator holds the
+// shared whole-upstream cordon, a detector cannot clear the operator class on
+// "*" via this path — only UncordonAdmin can. Punishment/availability owners
+// must still clear their own bits while an operator cordon is held; otherwise
+// a later UncordonAdmin (operator bit only) would leave a stale sitout cordon.
+func (u *Upstream) UncordonClass(method string, reason string, class common.CordonClass) {
+	if class == common.CordonClassOperator {
+		if v, ok := u.operatorCordon.Load().(data.CounterInt64SharedVariable); ok && method == "*" && v.GetValue() > 0 {
+			return
+		}
 	}
-	u.metricsTracker.Uncordon(u, method, reason)
+	u.metricsTracker.UncordonClass(u, method, reason, class)
 }
 
 // CordonedReason returns the cordon reason and whether the (upstream,
@@ -1556,23 +1791,150 @@ func (u *Upstream) CordonedReason(method string) (string, bool) {
 // the shared counter (value = unix-ms, kept while already held). Local-first
 // and pushed in the background, like every other shared counter.
 func (u *Upstream) CordonAdmin(ctx context.Context, reason string) {
+	u.adminCordonMu.Lock()
 	u.operatorCordonReason.Store(reason)
+	v := u.operatorCordonVar()
+	cur := v.GetValue()
+	inFlight := u.uncordonInFlight.Load()
+	if cur != 0 && !inFlight {
+		// Already held and no uncordon is between snapshot and publish.
+		// Refresh the local bit only so a duplicate admin call does not move
+		// the shared start time.
+		u.metricsTracker.CordonClass(u, "*", reason, common.CordonClassOperator)
+		u.operatorCordonReason.Store("")
+		u.adminCordonMu.Unlock()
+		return
+	}
+	u.adminCordonMu.Unlock()
+
+	// TryUpdate may invoke OnValue synchronously; that callback takes
+	// adminCordonMu, so we must not hold it across the call.
+	// An in-flight UncordonAdmin has already snapshotted the old generation.
+	// Publish a fresh timestamp so that zero cannot be the last shared value
+	// for this re-assert, then retry once if the zero landed first.
+	// Monotonic on the shared counter, not this pod's clock. A slow replica
+	// must not publish a value older than the last cordon or the last
+	// recovery epoch, or a peer will treat the new cordon as already cleared.
+	publish := time.Now().UnixMilli()
+	floor := cur
+	// Read a recovery epoch only when UncordonAdmin already created the
+	// counter. Creating it here would deliver a stored epoch and clear the
+	// cordon this call is setting.
+	if loaded := u.operatorRecovery.Load(); loaded != nil {
+		if rec := loaded.(data.CounterInt64SharedVariable).GetValue(); rec > floor {
+			floor = rec
+		}
+	}
+	if publish <= floor {
+		publish = floor + 1
+	}
+	v.TryUpdate(ctx, publish, time.Now())
+	if v.GetValue() == 0 {
+		retryAt := time.Now().UnixMilli()
+		if retryAt <= publish {
+			retryAt = publish + 1
+		}
+		v.TryUpdate(ctx, retryAt, time.Now())
+	}
+	u.operatorCordonReason.Store("")
+}
+
+// UncordonAdmin lifts the shared operator cordon fleet-wide and clears every
+// cordon class on "*" locally (and on peers via shared-state callbacks): the
+// operator call overrides a detector verdict. A detector that still sees its
+// fault cordons again (the chain-identity recheck does). Class-scoped
+// Uncordon still clears one bit only (feature §4.5).
+func (u *Upstream) UncordonAdmin(ctx context.Context, reason string) {
+	u.adminCordonMu.Lock()
+	u.operatorCordonReason.Store(reason)
+	// Snapshot per-class gens before publishing so a detector cordon that
+	// lands after this recovery cannot be wiped by our local clear (or by a
+	// delayed recovery OnValue that races the same pod).
+	gens := u.metricsTracker.CordonGens(u, "*")
+	snap := gens
+	u.uncordonSnap.Store(&snap)
+	u.uncordonMaxOperatorGen.Store(gens[operatorCordonGenIndex])
+	u.uncordonInFlight.Store(true)
+	v := u.operatorCordonVar()
+	// Recovery epoch is the shared operator generation being cleared, not
+	// this pod's wall clock. Peers compare their copy of the same counter.
+	clearedGen := v.GetValue()
+	u.adminCordonMu.Unlock()
+
+	// TryUpdate may invoke OnValue synchronously under adminCordonMu — never
+	// hold the mutex across these publishes.
+	//
+	// Always publish TryUpdate(0), even when this replica's mirror already
+	// reads zero: a peer may still hold a positive operator counter that our
+	// local view has not caught up to. Equal local 0→0 is a no-op here; the
+	// recovery epoch below also lifts a still-positive peer counter.
+	v.TryUpdate(ctx, 0, time.Now())
+	rv := u.operatorRecoveryVar()
+	next := clearedGen
+	if next < 1 {
+		// Local mirror may already be 0 while a peer still holds a positive
+		// generation. A positive epoch is what makes that peer run the clear.
+		next = 1
+	}
+	if cur := rv.GetValue(); next <= cur {
+		next = cur + 1
+	}
+	rv.TryUpdate(ctx, next, time.Now())
+
+	u.adminCordonMu.Lock()
+	defer u.adminCordonMu.Unlock()
 	defer u.operatorCordonReason.Store("")
-	if v := u.operatorCordonVar(); v.GetValue() == 0 {
-		v.TryUpdate(ctx, time.Now().UnixMilli())
-	} else {
-		u.metricsTracker.Cordon(u, "*", reason)
+	defer u.uncordonInFlight.Store(false)
+	defer u.uncordonMaxOperatorGen.Store(0)
+	defer u.uncordonSnap.Store(nil)
+	// A CordonAdmin that re-asserted after the snapshot bumped the operator
+	// generation. Our zero must not be the value that sticks, and the gated
+	// clear below must not run against that newer bit.
+	if u.metricsTracker.CordonGens(u, "*")[operatorCordonGenIndex] > gens[operatorCordonGenIndex] {
+		if v.GetValue() == 0 {
+			restore := time.Now().UnixMilli()
+			if restore < 1 {
+				restore = 1
+			}
+			u.adminCordonMu.Unlock()
+			v.TryUpdate(ctx, restore, time.Now())
+			u.adminCordonMu.Lock()
+		}
+		return
+	}
+	// A concurrent CordonAdmin that won after our publish must keep its bit.
+	if v.GetValue() != 0 {
+		return
+	}
+	cleared := u.metricsTracker.UncordonClassesAtMostGens(u, "*", reason, gens)
+
+	// Reset the sit-out only when the recovery actually cleared its
+	// punishment: a punishment that landed after the snapshot keeps its bit
+	// AND its sit-out timer.
+	if slices.Contains(cleared, common.CordonClassPunishment) {
+		resetSitout(u.ProjectId, u.Id())
 	}
 }
 
-// UncordonAdmin lifts the operator's cordon fleet-wide; on this pod that
-// also clears any automatic wildcard cordon — the operator call is the
-// override for a detector verdict.
-func (u *Upstream) UncordonAdmin(ctx context.Context, reason string) {
-	u.operatorCordonReason.Store(reason)
-	defer u.operatorCordonReason.Store("")
-	u.operatorCordonVar().TryUpdate(ctx, 0)
-	u.metricsTracker.Uncordon(u, "*", reason)
+// resetSitoutHook is wired to consensus.ResetSitout from erpc init so
+// upstream does not import consensus. No-op until set.
+var resetSitoutHook atomic.Pointer[func(projectId, upstreamId string)]
+
+// SetSitoutResetHook installs the callback invoked on a full admin uncordon
+// (issuing pod and peers) to clear the consensus sit-out timer for the
+// upstream. Called once at startup.
+func SetSitoutResetHook(fn func(projectId, upstreamId string)) {
+	if fn == nil {
+		resetSitoutHook.Store(nil)
+		return
+	}
+	resetSitoutHook.Store(&fn)
+}
+
+func resetSitout(projectId, upstreamId string) {
+	if fn := resetSitoutHook.Load(); fn != nil && *fn != nil {
+		(*fn)(projectId, upstreamId)
+	}
 }
 
 // operatorCordonVar creates the shared counter on first use; every value it
@@ -1582,17 +1944,89 @@ func (u *Upstream) operatorCordonVar() data.CounterInt64SharedVariable {
 		key := data.CounterValueSchemaVersion + "/operatorCordon/" + u.ProjectId + "/" + common.UniqueUpstreamKey(u)
 		v := u.sharedStateRegistry.GetCounterInt64(key, 0)
 		v.OnValue(func(cordonedAtMs int64) {
+			u.adminCordonMu.Lock()
+			defer u.adminCordonMu.Unlock()
 			reason := "operator cordon (set on another replica)"
 			if r, ok := u.operatorCordonReason.Load().(string); ok && r != "" {
 				reason = r
 			}
 			if cordonedAtMs > 0 {
-				u.metricsTracker.Cordon(u, "*", reason)
+				u.metricsTracker.CordonClass(u, "*", reason, common.CordonClassOperator)
 			} else {
-				u.metricsTracker.Uncordon(u, "*", reason)
+				// Lift the operator bit only. Skip when a CordonAdmin re-asserted
+				// after this uncordon snapshotted generations: that call already
+				// published a newer timestamp, and clearing here would drop it
+				// when our zero arrives late.
+				maxGen := u.uncordonMaxOperatorGen.Load()
+				if maxGen > 0 && u.metricsTracker.CordonGens(u, "*")[operatorCordonGenIndex] > maxGen {
+					return
+				}
+				u.metricsTracker.UncordonClass(u, "*", reason, common.CordonClassOperator)
 			}
 		})
 		u.operatorCordon.Store(v)
 	})
 	return u.operatorCordon.Load().(data.CounterInt64SharedVariable)
+}
+
+// operatorRecoveryVar creates the shared recovery-epoch counter used by
+// UncordonAdmin to clear classes fleet-wide. The epoch is the shared
+// operator generation being cleared (or the next monotonic value), never a
+// wall clock. Peers must not compare it with their own cordonSetAtMs.
+func (u *Upstream) operatorRecoveryVar() data.CounterInt64SharedVariable {
+	u.operatorRecoveryOnce.Do(func() {
+		key := data.CounterValueSchemaVersion + "/operatorCordonRecovery/" + u.ProjectId + "/" + common.UniqueUpstreamKey(u)
+		v := u.sharedStateRegistry.GetCounterInt64(key, 0)
+		v.OnValue(func(epoch int64) {
+			if epoch <= 0 {
+				return
+			}
+			reason := "operator cordon recovery (set on another replica)"
+			if r, ok := u.operatorCordonReason.Load().(string); ok && r != "" {
+				reason = r
+			}
+
+			// Skip when the shared operator counter has already moved past
+			// this epoch: that is a newer CordonAdmin, on this counter's own
+			// sequence, not a comparison of two pods' clocks.
+			op := u.operatorCordonVar()
+			if opVal := op.GetValue(); opVal > 0 {
+				if opVal > epoch {
+					return
+				}
+				op.TryUpdate(u.appCtx, 0, time.Now())
+			}
+
+			u.adminCordonMu.Lock()
+			defer u.adminCordonMu.Unlock()
+			// A newer CordonAdmin that won after TryUpdate(0) must keep its bit.
+			if op.GetValue() > 0 {
+				return
+			}
+			// Issuing pod: clear by the snapshot taken before publish, so a
+			// detector cordon during the publish is kept. Fire the sit-out
+			// reset for a punishment actually cleared here, since the explicit
+			// UncordonAdmin tail may then find nothing left to clear.
+			if snap := u.uncordonSnap.Load(); snap != nil {
+				cleared := u.metricsTracker.UncordonClassesAtMostGens(u, "*", reason, *snap)
+				if slices.Contains(cleared, common.CordonClassPunishment) {
+					resetSitout(u.ProjectId, u.Id())
+				}
+				return
+			}
+			// Peer: this callback is the causal cut. Clear classes present
+			// now. A detector cordon after this snapshot has a higher local
+			// generation and is kept. Do not compare wall clocks.
+			gens := u.metricsTracker.CordonGens(u, "*")
+			cleared := u.metricsTracker.UncordonClassesAtMostGens(u, "*", reason, gens)
+			// Peers reset detector state only for a class actually cleared
+			// (same race guard as the issuer): a newer punishment keeps its
+			// bit and sit-out timer.
+			if slices.Contains(cleared, common.CordonClassPunishment) {
+				resetSitout(u.ProjectId, u.Id())
+			}
+		})
+		u.operatorRecovery.Store(v)
+	})
+	return u.operatorRecovery.Load().(data.CounterInt64SharedVariable)
 }

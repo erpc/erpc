@@ -21,6 +21,8 @@ import (
 // wss://host/ (common with domain aliasing) was served as health and never
 // upgraded.
 func TestHttpServer_WebSocketUpgradeReachesDispatch(t *testing.T) {
+	setupGock()
+	t.Cleanup(util.ResetGock)
 	logger := log.Logger
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -60,10 +62,11 @@ func TestHttpServer_WebSocketUpgradeReachesDispatch(t *testing.T) {
 	require.NoError(t, err)
 
 	erpcInstance, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+	stopERPCAtEnd(t, erpcInstance, ctx)
 	require.NoError(t, err)
 	erpcInstance.Bootstrap(ctx)
 
-	httpServer, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, cfg.Indexer, erpcInstance)
+	httpServer, err := NewHttpServer(ctx, &logger, cfg.Server, cfg.HealthCheck, cfg.Admin, erpcInstance)
 	require.NoError(t, err)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

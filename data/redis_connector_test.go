@@ -122,7 +122,7 @@ func TestRedisConnector_List(t *testing.T) {
 	require.NoError(t, c.Set(ctx, "b", "2", []byte("vb"), nil))
 	require.NoError(t, c.Set(rctx, "evm:1:100", "rk", []byte("vblock"), nil))
 
-	t.Run("main index lists primary keys split on the first colon", func(t *testing.T) {
+	t.Run("main index lists primary keys split on the last colon", func(t *testing.T) {
 		items, next, err := c.List(ctx, ConnectorMainIndex, 100, "")
 		require.NoError(t, err)
 		assert.Empty(t, next)
@@ -132,7 +132,7 @@ func TestRedisConnector_List(t *testing.T) {
 		}
 		assert.Equal(t, "va", got["a|1"])
 		assert.Equal(t, "vb", got["b|2"])
-		assert.Equal(t, "vblock", got["evm|1:100:rk"])
+		assert.Equal(t, "vblock", got["evm:1:100|rk"])
 	})
 
 	t.Run("reverse index lists only reverse entries", func(t *testing.T) {
@@ -177,39 +177,58 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	ctx, c, s := newReadyRedisConnector(t, nil)
 
 	t.Run("held lock fails fast once tries are exhausted", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "held", 300*time.Millisecond)
+		lock, err := c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.NoError(t, err)
 		assert.False(t, lock.IsNil())
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		start := time.Now()
-		_, err = c.Lock(ctx, "held", 300*time.Millisecond)
+		_, err = c.Lock(ctx, "held", 300*time.Millisecond, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to acquire lock for key 'held'")
 		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
-	t.Run("deadline shorter than the operation buffer still bounds the wait", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second)
+	t.Run("the deadline bounds the wait for a held lock", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "short-deadline", 5*time.Second, 0)
 		require.NoError(t, err)
 		defer func() { _ = lock.Unlock(ctx) }()
 
 		dctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		_, err = c.Lock(dctx, "short-deadline", 5*time.Second)
+		_, err = c.Lock(dctx, "short-deadline", 5*time.Second, 5*time.Second)
 		require.Error(t, err)
 	})
 
-	t.Run("long deadline is capped by the lock ttl", func(t *testing.T) {
-		dctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		lock, err := c.Lock(dctx, "long-deadline", time.Second)
+	t.Run("a held lock is retried for wait, on the same connection", func(t *testing.T) {
+		lock, err := c.Lock(ctx, "contended", 5*time.Second, 0)
 		require.NoError(t, err)
-		require.NoError(t, lock.Unlock(ctx))
+		defer func() { _ = lock.Unlock(ctx) }()
+
+		dials, cmds := c.client.Load().PoolStats().Misses, s.CommandCount()
+		start := time.Now()
+		_, err = c.Lock(ctx, "contended", 5*time.Second, 300*time.Millisecond)
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "lock already taken")
+		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "retries every 50ms for the 300ms wait")
+		assert.Less(t, elapsed, time.Second, "stops once the wait has passed")
+		assert.Equal(t, dials, c.client.Load().PoolStats().Misses, "contention must not redial")
+		// Up to 7 tries; miniredis counts each script call and its SET and GET.
+		assert.LessOrEqual(t, s.CommandCount()-cmds, 7*3, "one lock script call per try, nothing to undo")
+	})
+
+	t.Run("an error other than a held lock ends the wait at once", func(t *testing.T) {
+		// go-redis itself retries READONLY and LOADING; a plain ERR it does not.
+		s.SetError("ERR injected failure")
+		defer s.SetError("")
+		start := time.Now()
+		_, err := c.Lock(ctx, "erroring", 5*time.Second, 5*time.Second)
+		require.ErrorContains(t, err, "injected failure")
+		assert.Less(t, time.Since(start), 200*time.Millisecond, "no lock retry after a non-contention error")
 	})
 
 	t.Run("unlocking an expired lock reports an error", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "expires", time.Second)
+		lock, err := c.Lock(ctx, "expires", time.Second, 0)
 		require.NoError(t, err)
 		s.FastForward(2 * time.Second)
 		err = lock.Unlock(ctx)
@@ -217,7 +236,7 @@ func TestRedisConnector_LockSemantics(t *testing.T) {
 	})
 
 	t.Run("unlocking a lock taken over by another owner is refused", func(t *testing.T) {
-		lock, err := c.Lock(ctx, "stolen", 5*time.Second)
+		lock, err := c.Lock(ctx, "stolen", 5*time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, s.Set("lock:stolen", "someone-else"))
 		require.Error(t, lock.Unlock(ctx))
@@ -240,33 +259,20 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 	require.NoError(t, err)
 	defer cleanup()
 
-	select {
-	case st := <-updates:
-		assert.Equal(t, stored, st, "subscriber receives the stored value first")
-	case <-time.After(5 * time.Second):
-		t.Fatal("no initial value")
-	}
+	awaitCounter(t, updates, stored, stored, "subscriber receives the stored value first")
 
 	pub := CounterInt64State{Value: 6, UpdatedAt: 200, UpdatedBy: "pub"}
 	require.NoError(t, c.PublishCounterInt64(ctx, key, pub))
-	select {
-	case st := <-updates:
-		assert.Equal(t, pub, st)
-	case <-time.After(5 * time.Second):
-		t.Fatal("published value not delivered")
-	}
+	awaitCounter(t, updates, pub, stored, "published value is delivered")
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, "garbage").Err())
-		require.NoError(t, c.client.Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
+		malformed := rejectedTotal(rejectMalformed)
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, "garbage").Err())
+		require.NoError(t, c.client.Load().Publish(ctx, "counter:"+key, `{"v":9,"t":0}`).Err())
 		valid := CounterInt64State{Value: 7, UpdatedAt: 300}
 		require.NoError(t, c.PublishCounterInt64(ctx, key, valid))
-		select {
-		case st := <-updates:
-			assert.Equal(t, valid, st, "only the valid message reaches the subscriber")
-		case <-time.After(5 * time.Second):
-			t.Fatal("valid publish not delivered")
-		}
+		awaitCounter(t, updates, valid, stored, "only the valid message reaches the subscriber")
+		assert.GreaterOrEqual(t, rejectedTotal(rejectMalformed)-malformed, 2.0, "both bad messages are counted malformed")
 	})
 
 	t.Run("poll pushes the stored value to subscribers", func(t *testing.T) {
@@ -275,13 +281,62 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, c.Set(ctx, key, "value", b, nil))
 		c.pubsubManager.pollAllKeys()
+		awaitCounter(t, updates, polled, stored, "poll delivers the stored value")
+	})
+}
+
+// awaitCounter waits for want, skipping re-deliveries of seed: Subscribe's
+// initial GET and the poll that start() fires both read the stored seed, and
+// either can land after a newer published value. The shared-state consumer
+// rejects such stale states (shared_state_variable.go), so the transport need not.
+func awaitCounter(t *testing.T, updates <-chan CounterInt64State, want, seed CounterInt64State, msg string) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
 		select {
 		case st := <-updates:
-			assert.Equal(t, polled, st)
-		case <-time.After(5 * time.Second):
-			t.Fatal("poll did not deliver")
+			if st == seed && want != seed {
+				continue
+			}
+			assert.Equal(t, want, st, msg)
+			return
+		case <-timer.C:
+			t.Fatalf("%s: not delivered", msg)
 		}
-	})
+	}
+}
+
+func TestRedisPubSubManager_PollAllKeysRefreshesHeadSubscribersWithoutCounters(t *testing.T) {
+	ctx, c, _ := newReadyRedisConnector(t, nil)
+	key := "v1/stage/latestHead/evm:42161/blockpi"
+
+	// Register ONLY a head subscriber (zero counter subscribers).
+	updates, cleanup, err := c.WatchSharedHead(ctx, key)
+	require.NoError(t, err)
+	defer cleanup()
+
+	polled := SharedHeadState{
+		Number:    123456,
+		Hash:      "0xabc",
+		RawHeader: []byte(`{"number":"0x1e240","hash":"0xabc"}`),
+		SentAt:    time.Now().UnixNano(),
+		RecvAt:    time.Now().UnixNano(),
+		UpdatedBy: "peer-pod",
+	}
+	payload, err := common.SonicCfg.Marshal(polled)
+	require.NoError(t, err)
+	require.NoError(t, c.client.Load().Set(ctx, "head:"+key, payload, time.Minute).Err())
+
+	c.pubsubManager.pollAllKeys()
+	select {
+	case st := <-updates:
+		assert.Equal(t, polled.Number, st.Number)
+		assert.Equal(t, polled.Hash, st.Hash)
+		assert.Equal(t, polled.UpdatedBy, st.UpdatedBy)
+	case <-time.After(5 * time.Second):
+		t.Fatal("pollAllKeys did not deliver stored shared head without counter subscribers")
+	}
 }
 
 func TestRedisPubSubManager_GetCurrentValue(t *testing.T) {
@@ -426,9 +481,9 @@ func TestRedisConnector_MarkConnectionLost(t *testing.T) {
 	assert.Error(t, c.checkReady())
 
 	// The retry finds the existing client healthy and keeps it.
-	client := c.client
+	client := c.client.Load()
 	require.Eventually(t, func() bool { return c.initializer.State() == util.StateReady }, 20*time.Second, 50*time.Millisecond)
-	assert.Same(t, client, c.client, "a healthy client must be reused, not replaced")
+	assert.Same(t, client, c.client.Load(), "a healthy client must be reused, not replaced")
 
 	(&RedisConnector{}).markConnectionAsLostIfNecessary(errors.New("connection refused")) // nil initializer is a no-op
 }
@@ -439,14 +494,13 @@ func TestRedisConnector_NotReadyEntryPoints(t *testing.T) {
 	cases := map[string]*RedisConnector{
 		"nil initializer": {logger: &lg},
 		"no client":       {logger: &lg, initializer: readyInitializer(t)},
-		"no redsync":      {logger: &lg, initializer: readyInitializer(t), client: redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			assert.Error(t, c.Set(ctx, "pk", "rk", nil, nil))
 			_, err := c.Get(ctx, ConnectorMainIndex, "pk", "rk", nil)
 			assert.Error(t, err)
-			_, err = c.Lock(ctx, "k", time.Second)
+			_, err = c.Lock(ctx, "k", time.Second, 0)
 			assert.Error(t, err)
 			assert.Error(t, c.Delete(ctx, "pk", "rk"))
 			_, _, err = c.List(ctx, ConnectorMainIndex, 1, "")

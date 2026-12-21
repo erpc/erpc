@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -210,13 +211,34 @@ func (f *FailsafeConnector) Id() string {
 	return f.wrapped.Id()
 }
 
-// CacheLatestBlockTimestamp forwards to the wrapped connector when it is head-aware, so the realtime
-// cache age guard keeps working through the failsafe wrapper. Returns (0, false) otherwise.
-func (f *FailsafeConnector) CacheLatestBlockTimestamp(networkId string) (int64, bool) {
+// Unwrap returns the underlying connector wrapped by this FailsafeConnector.
+func (f *FailsafeConnector) Unwrap() Connector {
+	return f.wrapped
+}
+
+// CacheLatestBlock forwards to the wrapped connector when it is head-aware, so the realtime cache
+// age guard and the network's cache head keep working through the failsafe wrapper.
+func (f *FailsafeConnector) CacheLatestBlock(networkId string) (int64, int64, bool) {
 	if r, ok := f.wrapped.(CacheHeadReporter); ok {
-		return r.CacheLatestBlockTimestamp(networkId)
+		return r.CacheLatestBlock(networkId)
 	}
-	return 0, false
+	return 0, 0, false
+}
+
+// RefreshLatestBlock forwards to the wrapped connector when it is head-aware.
+func (f *FailsafeConnector) RefreshLatestBlock(ctx context.Context, networkId string) ([]byte, time.Time) {
+	if r, ok := f.wrapped.(CacheHeadReporter); ok {
+		return r.RefreshLatestBlock(ctx, networkId)
+	}
+	return nil, time.Time{}
+}
+
+// CacheServer forwards to the wrapped connector when it is head-aware.
+func (f *FailsafeConnector) CacheServer(networkId string) string {
+	if r, ok := f.wrapped.(CacheHeadReporter); ok {
+		return r.CacheServer(networkId)
+	}
+	return ""
 }
 
 // ReadOnly forwards to the wrapped connector so cache policies skip writes to a read-only connector
@@ -320,8 +342,8 @@ func (f *FailsafeConnector) List(ctx context.Context, index string, limit int, p
 	return f.wrapped.List(ctx, index, limit, paginationToken)
 }
 
-func (f *FailsafeConnector) Lock(ctx context.Context, key string, ttl time.Duration) (DistributedLock, error) {
-	return f.wrapped.Lock(ctx, key, ttl)
+func (f *FailsafeConnector) Lock(ctx context.Context, key string, ttl, wait time.Duration) (DistributedLock, error) {
+	return f.wrapped.Lock(ctx, key, ttl, wait)
 }
 
 func (f *FailsafeConnector) WatchCounterInt64(ctx context.Context, key string) (<-chan CounterInt64State, func(), error) {
@@ -330,4 +352,47 @@ func (f *FailsafeConnector) WatchCounterInt64(ctx context.Context, key string) (
 
 func (f *FailsafeConnector) PublishCounterInt64(ctx context.Context, key string, value CounterInt64State) error {
 	return f.wrapped.PublishCounterInt64(ctx, key, value)
+}
+
+// DeleteByPattern forwards admin cache purge to the wrapped connector when supported.
+func (f *FailsafeConnector) DeleteByPattern(ctx context.Context, opts PatternDeleteOpts) (int64, int64, error) {
+	if d, ok := f.wrapped.(PatternDeleter); ok {
+		return d.DeleteByPattern(ctx, opts)
+	}
+	return 0, 0, fmt.Errorf("connector %q: %w", f.wrapped.Id(), ErrPatternDeleteUnsupported)
+}
+
+// Expire forwards atomic expiry-only TTL renewal to the wrapped connector when supported.
+func (f *FailsafeConnector) Expire(ctx context.Context, partitionKey, rangeKey string, ttl time.Duration) (bool, error) {
+	if e, ok := f.wrapped.(valueExpirer); ok {
+		return e.Expire(ctx, partitionKey, rangeKey, ttl)
+	}
+	return false, ErrUnsupportedAtomicKV
+}
+
+// CompareAndSet forwards atomic lock-fenced CAS to the wrapped connector when supported.
+func (f *FailsafeConnector) CompareAndSet(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld, newValue []byte,
+	ttl time.Duration,
+	lock DistributedLock,
+) (bool, error) {
+	if c, ok := f.wrapped.(valueCompareAndSetter); ok {
+		return c.CompareAndSet(ctx, partitionKey, rangeKey, expectedOld, newValue, ttl, lock)
+	}
+	return false, ErrUnsupportedAtomicKV
+}
+
+// CompareAndDelete forwards atomic lock-fenced CAD to the wrapped connector when supported.
+func (f *FailsafeConnector) CompareAndDelete(
+	ctx context.Context,
+	partitionKey, rangeKey string,
+	expectedOld []byte,
+	lock DistributedLock,
+) (bool, error) {
+	if d, ok := f.wrapped.(valueCompareAndDeleter); ok {
+		return d.CompareAndDelete(ctx, partitionKey, rangeKey, expectedOld, lock)
+	}
+	return false, ErrUnsupportedAtomicKV
 }

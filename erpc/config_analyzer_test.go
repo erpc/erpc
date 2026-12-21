@@ -19,7 +19,7 @@ func TestGenerateValidationReport_WarnsOnFailoverWithoutFallbackTier(t *testing.
 		}
 		return false
 	}
-	newCfg := func(tags []string) *common.Config {
+	newCfg := func(tags []string, failover *common.FailoverConfig) *common.Config {
 		return &common.Config{
 			Metrics: &common.MetricsConfig{},
 			Projects: []*common.ProjectConfig{{
@@ -27,7 +27,7 @@ func TestGenerateValidationReport_WarnsOnFailoverWithoutFallbackTier(t *testing.
 				Networks: []*common.NetworkConfig{{
 					Architecture: common.ArchitectureEvm,
 					Evm:          &common.EvmNetworkConfig{ChainId: 1},
-					Failover:     &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(true)},
+					Failover:     failover,
 				}},
 				Providers: []*common.ProviderConfig{{
 					Id:        "p",
@@ -37,6 +37,9 @@ func TestGenerateValidationReport_WarnsOnFailoverWithoutFallbackTier(t *testing.
 		}
 	}
 
-	assert.True(t, hasWarning(GenerateValidationReport(context.Background(), newCfg(nil))))
-	assert.False(t, hasWarning(GenerateValidationReport(context.Background(), newCfg([]string{common.TagTierFallback}))))
+	explicitOn := &common.FailoverConfig{OnDefaultsExhausted: util.BoolPtr(true)}
+	assert.True(t, hasWarning(GenerateValidationReport(context.Background(), newCfg(nil, explicitOn))))
+	assert.False(t, hasWarning(GenerateValidationReport(context.Background(), newCfg([]string{common.TagTierFallback}, explicitOn))))
+	assert.False(t, hasWarning(GenerateValidationReport(context.Background(), newCfg(nil, nil))),
+		"omitted failover config must not warn when no upstream is tagged tier:fallback")
 }

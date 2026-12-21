@@ -6,8 +6,11 @@ import (
 	"testing"
 
 	"github.com/erpc/erpc/common"
+	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func init() { util.ConfigureTestLogger() }
@@ -50,25 +53,25 @@ func guaranteedForNetwork(t *testing.T, ctx context.Context, fx []servedTipFixtu
 // Unset is today's behaviour, exactly: the network-wide majority stands.
 func TestGuaranteedFor_UnsetIsNoOp(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority})
-	assert.Equal(t, int64(1000), n.EvmHighestLatestBlockNumber(ctx))
+	assert.Equal(t, int64(1000), servedHead(n, ctx).Latest)
 }
 
 // The advertised tip is one the named group can actually serve.
 func TestGuaranteedFor_ClampsToTheNamedGroupsMajority(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
-	assert.Equal(t, int64(993), n.EvmHighestLatestBlockNumber(ctx),
+	assert.Equal(t, int64(993), servedHead(n, ctx).Latest,
 		"network majority is 1000, but the internals only have 993")
 }
 
@@ -76,7 +79,7 @@ func TestGuaranteedFor_ClampsToTheNamedGroupsMajority(t *testing.T) {
 // step with the fleet.
 func TestGuaranteedFor_TracksTheActualLag(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -93,22 +96,39 @@ func TestGuaranteedFor_TracksTheActualLag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, tc.internal),
 				&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
-			assert.Equal(t, tc.want, n.EvmHighestLatestBlockNumber(ctx))
+			assert.Equal(t, tc.want, servedHead(n, ctx).Latest)
 		})
 	}
+
+	// A group member leaving the ballot lowers the cap below the pinned Head:
+	// the view follows the cap, which is no regression of the view.
+	t.Run("cap drops below the pinned head", func(t *testing.T) {
+		util.SetupMocksForEvmStatePoller()
+		n, ups := setupServedTipNetworkWith(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{1000, 1000, 993}),
+			&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
+		voteChain(t, n, 1000, 1000, 1000, 1000, 1000, 993)
+		require.Equal(t, int64(1000), servedHead(n, ctx).Latest)
+		regressed := telemetry.MetricChainTrackerInvariantViolationsTotal.WithLabelValues("test", "evm:123", string(common.InvariantLatestRegressed))
+		before := testutil.ToFloat64(regressed)
+
+		ups[3].EvmStatePoller().SetSyncingState(common.EvmSyncingStateSyncing)
+		voteHead(t, n, ups[0], 1001) // a message makes the tracker read its voters
+		assert.Equal(t, int64(993), servedHead(n, ctx).Latest)
+		assert.Equal(t, before, testutil.ToFloat64(regressed), "latest_regressed counts a guarantee cap")
+	})
 }
 
 // The clamp is a group MAJORITY, not a group minimum: one frozen member is
 // outvoted inside its own group and cannot pin the network.
 func TestGuaranteedFor_StuckMemberDoesNotPinTheNetwork(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993, 400}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
-	assert.Equal(t, int64(993), n.EvmHighestLatestBlockNumber(ctx),
+	assert.Equal(t, int64(993), servedHead(n, ctx).Latest,
 		"int3 frozen at 400 is outvoted by its own group")
 }
 
@@ -117,32 +137,32 @@ func TestGuaranteedFor_StuckMemberDoesNotPinTheNetwork(t *testing.T) {
 // one upstream supports — naming a single upstream IS declaring it mandatory.
 func TestGuaranteedFor_SingleMemberGroupSetsTheTip(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{400}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
-	assert.Equal(t, int64(400), n.EvmHighestLatestBlockNumber(ctx))
+	assert.Equal(t, int64(400), servedHead(n, ctx).Latest)
 }
 
 // A selector matching nothing constrains nothing — it never pins the tip to 0.
 func TestGuaranteedFor_UnmatchedGroupConstrainsNothing(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{"type:nonexistent"}})
-	assert.Equal(t, int64(1000), n.EvmHighestLatestBlockNumber(ctx))
+	assert.Equal(t, int64(1000), servedHead(n, ctx).Latest)
 }
 
 // Several groups fold to the LOWEST of their majorities — the tip must be
 // servable by every named group, not just one.
 func TestGuaranteedFor_MultipleGroupsTakeTheLowest(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -159,7 +179,7 @@ func TestGuaranteedFor_MultipleGroupsTakeTheLowest(t *testing.T) {
 		Quorum:        common.ServedTipQuorumMajority,
 		GuaranteedFor: []string{tagInternal, "role:archive"},
 	})
-	assert.Equal(t, int64(980), n.EvmHighestLatestBlockNumber(ctx),
+	assert.Equal(t, int64(980), servedHead(n, ctx).Latest,
 		"lowest group majority wins: archives at 980 below internals at 993")
 }
 
@@ -167,65 +187,45 @@ func TestGuaranteedFor_MultipleGroupsTakeTheLowest(t *testing.T) {
 // use-upstream and consensus.requiredParticipants.
 func TestGuaranteedFor_MatchesByUpstreamIdGlob(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
 		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{"int*"}})
-	assert.Equal(t, int64(993), n.EvmHighestLatestBlockNumber(ctx))
+	assert.Equal(t, int64(993), servedHead(n, ctx).Latest)
 }
 
 // The guarantee applies to the finalized axis on its own terms: the finalized
 // tip is clamped to the group's finalized majority, not to its latest one.
+// A group member leaving the ballot cannot pull it back down while a live
+// member still reports it finalized (#1353).
 func TestGuaranteedFor_AppliesToTheFinalizedAxis(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	util.SetupMocksForEvmStatePoller()
-	fx := mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993})
+	fx := mixedPool([]int64{1000, 1000, 1000, 1000}, []int64{993, 993, 993})
 	network, ups := setupServedTipNetworkWith(t, ctx, fx, &common.EvmServedTipConfig{
 		Quorum:        common.ServedTipQuorumMajority,
 		GuaranteedFor: []string{tagInternal},
 	})
 
-	finalized := []int64{900, 900, 900, 880, 880} // externals first, then internals
+	finalized := []int64{900, 900, 900, 900, 880, 880, 850} // externals first, then internals
 	for i, u := range ups {
 		setServedTipFinalized(t, u, finalized[i])
 	}
 
-	assert.Equal(t, int64(880), network.EvmHighestFinalizedBlockNumber(ctx),
+	assert.Equal(t, int64(880), servedHead(network, ctx).Finalized,
 		"finalized majority is 900; the internals have only finalized 880")
-}
 
-// A head already delivered to a WebSocket subscriber floors "latest", but it
-// can never lift the tip past a guarantee: the named group still cannot serve
-// the delivered block, and the guarantee is the operator's hard clamp.
-func TestGuaranteedFor_DeliveredHeadFloorDoesNotLiftPastTheGuarantee(t *testing.T) {
-	util.ResetGock()
-	defer util.ResetGock()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	network.PinUpstreamOrderForTest("ext1", "ext2", "ext3", "ext4", "int1", "int3")
+	assert.Equal(t, int64(880), servedHead(network, ctx).Finalized,
+		"the internals' majority is now 850, but int1 still reports 880 finalized")
 
-	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
-		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority, GuaranteedFor: []string{tagInternal}})
-	n.NoteObservedLatestBlock(ctx, 1000)
-	assert.Equal(t, int64(993), n.EvmHighestLatestBlockNumber(ctx),
-		"the internals only have 993; a delivered 1000 must not override the guarantee")
-}
-
-// Without a guarantee the delivered-head floor still applies on top of the
-// majority served tip.
-func TestGuaranteedFor_DeliveredHeadFloorAppliesWhenUnset(t *testing.T) {
-	util.ResetGock()
-	defer util.ResetGock()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	n := guaranteedForNetwork(t, ctx, mixedPool([]int64{1000, 1000, 1000}, []int64{993, 993}),
-		&common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority})
-	n.NoteObservedLatestBlock(ctx, 1001)
-	assert.Equal(t, int64(1001), n.EvmHighestLatestBlockNumber(ctx))
+	network.PinUpstreamOrderForTest("ext1", "ext2", "ext3", "ext4", "int3")
+	assert.Equal(t, int64(850), servedHead(network, ctx).Finalized,
+		"no internal reports 880 finalized any more: the guarantee binds")
 }

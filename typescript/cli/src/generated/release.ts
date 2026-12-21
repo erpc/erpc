@@ -2,6 +2,6 @@
 import type { ReleaseInfo } from "../types";
 
 export const RELEASE_INFO: ReleaseInfo = {
-  version: '0.4.0',
-  commitSha: 'ad00e1308e71f1ad2053476e779386a404b33ee9',
+  version: '0.7.0',
+  commitSha: '665d7353c98c4c121e9c4deecb02d9dc7e61d2f1',
 };

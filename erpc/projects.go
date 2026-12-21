@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -136,6 +137,75 @@ func (p *PreparedProject) AcceptsConsumerPayload(ctx context.Context, req *commo
 	return nil
 }
 
+// networkLabelIfKnown resolves the metric label for an already-configured or
+// prepared network without triggering lazy network bootstrap. Unconfigured
+// network IDs collapse to "<unknown>" to bound network label cardinality.
+func (p *PreparedProject) networkLabelIfKnown(networkId string) string {
+	if nw := p.networksRegistry.GetPreparedNetwork(networkId); nw != nil {
+		return nw.Label()
+	}
+	if canonicalId, ok := util.CanonicalNetworkId(networkId); ok {
+		if cfg := p.FindNetworkConfig(canonicalId); cfg != nil {
+			if cfg.Alias != "" {
+				return cfg.Alias
+			}
+			return canonicalId
+		}
+	}
+	return "<unknown>"
+}
+
+// CheckMethodAllowed enforces project-level ignoreMethods / allowMethods after
+// authentication and network ID parsing, but before lazy network bootstrap so
+// denied requests never trigger upstream probing or poller startup. Denied
+// calls are attributed to user, known network, and agent_name on the standard
+// network request counters without consuming project rate-limit permits or
+// skewing request duration histograms.
+func (p *PreparedProject) CheckMethodAllowed(networkId string, nq *common.NormalizedRequest, method string, headers http.Header, queryArgs map[string][]string) error {
+	allowed, err := isMethodAllowed(p, method)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+	deniedErr := common.NewErrProjectMethodIgnored(p.Config.Id, method)
+	if nq != nil {
+		uaMode := common.UserAgentTrackingModeSimplified
+		if p.Config != nil && p.Config.UserAgentMode != "" {
+			uaMode = p.Config.UserAgentMode
+		}
+		nq.EnrichFromHttp(headers, queryArgs, uaMode)
+		networkLabel := p.networkLabelIfKnown(networkId)
+		finality := common.DataFinalityStateUnknown.String()
+		// Keep raw method attribution for identified callers (auth strategy or
+		// trusted header), but collapse anonymous denials on no-auth projects to
+		// "<ignored>" so unauthenticated random methods cannot explode Prometheus
+		// series cardinality in either compact or verbose errorLabelMode.
+		category := method
+		metricErr := deniedErr
+		if nq.User() == nil {
+			category = "<ignored>"
+			metricErr = common.NewErrProjectMethodIgnored(p.Config.Id, "<ignored>")
+		}
+		telemetry.CounterHandle(telemetry.MetricNetworkRequestsReceived,
+			p.Config.Id, networkLabel, category, finality, nq.UserId(), nq.AgentName(),
+		).Inc()
+		telemetry.CounterHandle(telemetry.MetricNetworkFailedRequests,
+			p.Config.Id,
+			networkLabel,
+			category,
+			"0",
+			common.ErrorFingerprint(metricErr),
+			string(common.ClassifySeverity(deniedErr)),
+			finality,
+			nq.UserId(),
+			nq.AgentName(),
+		).Inc()
+	}
+	return deniedErr
+}
+
 func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	start := time.Now()
 	ctx, span := common.StartDetailSpan(ctx, "Project.Forward")
@@ -148,7 +218,18 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 	// Ensure project label is available for budget decision metrics by setting network on request early
 	nq.SetNetwork(network)
+	network.ClientRequested()
 	if err := p.AcquireRateLimitPermit(ctx, nq); err != nil {
+		common.SetTraceSpanError(span, err)
+		if m, _ := nq.Method(); canonicalQueryMethod(m) != "" {
+			return nil, queryJsonRpcError(err)
+		}
+		return nil, err
+	}
+	// The safe-block source picks the request's lane, so it routes before
+	// the first Head read (finality, the pre-forward hooks): a request takes
+	// its lane's Head once (spec §7).
+	if err := evm.ApplySafeBlockSource(ctx, network, nq); err != nil {
 		common.SetTraceSpanError(span, err)
 		return nil, err
 	}
@@ -179,35 +260,6 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 		telemetry.ObserverHandle(telemetry.MetricIntegrityOverhead, p.Config.Id, network.Label(), method).Observe(oh.Seconds())
 	}
 
-	shadowUpstreams := network.ShadowUpstreams()
-	if len(shadowUpstreams) > 0 {
-		if resp != nil {
-			jrr, jerr := resp.JsonRpcResponse(ctx)
-			if jerr != nil || jrr == nil {
-				if jerr != nil {
-					lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
-				} else {
-					lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
-				}
-			} else {
-				jrc, cerr := jrr.Clone()
-				if cerr != nil {
-					lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
-				} else {
-					cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
-					cloneResp.SetUpstream(resp.Upstream())
-					cloneResp.SetFromCache(resp.FromCache())
-					cloneResp.SetAttempts(resp.Attempts())
-					cloneResp.SetRetries(resp.Retries())
-					cloneResp.SetHedges(resp.Hedges())
-					cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
-					cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
-					go p.executeShadowRequests(ctx, network, shadowUpstreams, cloneResp)
-				}
-			}
-		}
-	}
-
 	if err != nil {
 		common.SetTraceSpanError(span, err)
 	}
@@ -219,6 +271,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	if err == nil && resp != nil {
+		p.dispatchShadow(ctx, &lg, network, method, nq, resp, nil, finality)
 		// Saved: an integrity check rejected a bad response earlier in this request
 		// and the failover ultimately returned a good one — without the module the
 		// client would have gotten the wrong/invalid response.
@@ -229,7 +282,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			// Reliable here (IntegrityCaught is set, the outcome is known) unlike the
 			// racy hedged pass. The IsTracingDetailed gate short-circuits before any
 			// body copy, so it's zero-cost when tracing is off.
-			if common.IsTracingDetailed {
+			if common.IsTracingDetailed() {
 				if jrr, jerr := resp.JsonRpcResponse(ctx); jerr == nil && jrr != nil {
 					body := jrr.GetResultBytes()
 					if len(body) > maxIntegrityTraceResponseBytes {
@@ -239,16 +292,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 				}
 			}
 		}
-		upstream := resp.Upstream()
-		vendor := "n/a"
-		upstreamId := "n/a"
-		if resp.FromCache() {
-			vendor = "<cache>"
-			upstreamId = "<cache>"
-		} else if upstream != nil {
-			vendor = upstream.VendorName()
-			upstreamId = upstream.Id()
-		}
+		vendor, upstreamId := resp.SourceLabels()
 
 		if network.cfg.Architecture == common.ArchitectureEvm {
 			if _, bn, e := evm.ExtractBlockReferenceFromResponse(ctx, resp); e == nil && bn > 0 {
@@ -264,7 +308,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			method,
 			strconv.FormatInt(int64(resp.Attempts()), 10),
 			finality.String(),
-			strconv.FormatBool(resp.IsResultEmptyish(ctx)),
+			strconv.FormatBool(resp.ResultPresence(ctx) != common.ResultPresent),
 			nq.UserId(),
 			nq.AgentName(),
 		).Inc()
@@ -284,6 +328,19 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			finality.String(),
 			nq.UserId(),
 		).Observe(dur.Seconds())
+		// Only an answer an upstream sent now has a try to time; a cache hit
+		// or a multiplexed copy, which caused no try, is left out.
+		if try, ok := resp.TryDuration(); ok {
+			telemetry.ObserverHandle(telemetry.MetricNetworkAnswerDuration,
+				p.Config.Id,
+				network.Label(),
+				vendor,
+				upstreamId,
+				method,
+				finality.String(),
+				nq.UserId(),
+			).Observe(try.Seconds())
+		}
 		return resp, err
 	} else {
 		// FALLBACK SERVE: a fallback-eligible rejection (recordOnly verdict
@@ -294,6 +351,11 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 		// terminal failure while a stash exists is strictly worse for the
 		// client than the stashed answer the policy already deemed serveable.
 		if fb := nq.TakeIntegrityFallbackResponse(); fb != nil && fb.Response != nil {
+			fbFinality := reqFinality
+			if f := fb.Response.Finality(ctx); f != common.DataFinalityStateUnknown {
+				fbFinality = f
+			}
+			p.dispatchShadow(ctx, &lg, network, method, nq, fb.Response, nil, fbFinality)
 			telemetry.MetricIntegrityFallbackServed.WithLabelValues(
 				p.Config.Id, network.Label(), method, fb.CheckID, fb.Finality,
 			).Inc()
@@ -306,6 +368,7 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 			fb.Response.SetDuration(time.Since(start))
 			return fb.Response, nil
 		}
+		p.dispatchShadow(ctx, &lg, network, method, nq, nil, err, finality)
 		// Failed due to integrity: a check rejected a response and no good one was
 		// found (every candidate failed), so the request errored rather than serving
 		// bad data. The rejecting check is the "why".
@@ -361,6 +424,64 @@ func (p *PreparedProject) Forward(ctx context.Context, networkId string, nq *com
 	}
 
 	return nil, err
+}
+
+// dispatchShadow mirrors the final client-visible outcome (after integrity
+// fallback selection) to any sampled shadow upstreams. Cloning runs
+// synchronously so callers may safely release resp after Forward returns.
+func (p *PreparedProject) dispatchShadow(
+	ctx context.Context,
+	lg *zerolog.Logger,
+	network *Network,
+	method string,
+	nq *common.NormalizedRequest,
+	resp *common.NormalizedResponse,
+	err error,
+	finality common.DataFinalityState,
+) {
+	// Skip eRPC-managed virtual filter methods because shadows would create
+	// unrelated filter IDs and cannot be meaningfully compared on polls or uninstalls.
+	if network.isVirtualFilterMethod(method) {
+		return
+	}
+	shadows := p.shadowTargets(network, nq, method, network.ShadowUpstreams())
+	if len(shadows) == 0 {
+		return
+	}
+	if resp != nil {
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		if jerr != nil || jrr == nil {
+			if jerr != nil {
+				lg.Error().Err(jerr).Msgf("failed to parse response for shadow requests")
+			} else {
+				lg.Error().Msgf("failed to parse response for shadow requests: nil jsonRpcResponse")
+			}
+			return
+		}
+		if common.IsTxBroadcastMethod(method) && jrr.Error != nil {
+			return
+		}
+		jrc, cerr := jrr.Clone()
+		if cerr != nil {
+			lg.Error().Err(cerr).Msgf("failed to clone json-rpc response for shadow requests")
+			return
+		}
+		cloneResp := common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrc)
+		cloneResp.WithSourceOf(resp)
+		cloneResp.SetAttempts(resp.Attempts())
+		cloneResp.SetRetries(resp.Retries())
+		cloneResp.SetHedges(resp.Hedges())
+		cloneResp.SetEvmBlockRef(resp.EvmBlockRef())
+		cloneResp.SetEvmBlockNumber(resp.EvmBlockNumber())
+		go p.executeShadowRequests(ctx, network, shadows, nq, cloneResp, nil, finality)
+		return
+	}
+	if common.IsTxBroadcastMethod(method) {
+		return
+	}
+	if shouldMirrorPrimaryError(nq, err) {
+		go p.executeShadowRequests(ctx, network, shadows, nq, nil, err, finality)
+	}
 }
 
 func (p *PreparedProject) doForward(ctx context.Context, network *Network, nq *common.NormalizedRequest) (*common.NormalizedResponse, error) {
@@ -430,4 +551,43 @@ func (p *PreparedProject) AcquireRateLimitPermit(ctx context.Context, req *commo
 	}
 
 	return nil
+}
+
+// shouldMirrorPrimaryError reports whether a failed primary request should be
+// mirrored to shadow upstreams for error -> present/empty_set transition
+// tracking. Pre-dispatch denials (client errors, auth, network/project/auth
+// rate-limit budgets, uninitialized/unsupported networks, block-availability
+// skips, local upstream rate-limit denials, and open circuit breakers) never
+// dial an upstream transport and must never trigger billable shadow calls.
+func shouldMirrorPrimaryError(nq *common.NormalizedRequest, err error) bool {
+	if err == nil || nq == nil || common.IsClientError(err) {
+		return false
+	}
+	if common.HasErrorCode(
+		err,
+		common.ErrCodeNetworkRateLimitRuleExceeded,
+		common.ErrCodeProjectRateLimitRuleExceeded,
+		common.ErrCodeAuthRateLimitRuleExceeded,
+		common.ErrCodeAuthUnauthorized,
+		common.ErrCodeNetworkInitializing,
+		common.ErrCodeNetworkNotSupported,
+		common.ErrCodeNetworkNotFound,
+		common.ErrCodeProjectNotFound,
+		common.ErrCodeNetworkNoUpstreamsAvailable,
+	) {
+		return false
+	}
+	st := nq.ExecState()
+	if st == nil {
+		return false
+	}
+	for _, attempt := range st.UpstreamAttemptLog() {
+		switch attempt.Outcome {
+		case common.UpstreamOutcomeSkipped, common.UpstreamOutcomeBreakerOpen:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }

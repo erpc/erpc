@@ -436,6 +436,15 @@ func TestInitializer_StopWithDestroyFn(t *testing.T) {
 	err := init.Stop(destroyFn)
 	require.NoError(t, err)
 	assert.True(t, destroyed, "destroyFn should have been called")
+
+	// Post-Stop ExecuteTasks must refuse — otherwise a raced caller can
+	// register work against destroyFn'd resources.
+	err = init.ExecuteTasks(appCtx, NewBootstrapTask("after-stop", func(ctx context.Context) error {
+		t.Fatal("task must not run after Stop")
+		return nil
+	}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stopped")
 }
 
 func TestInitializer_MultipleRapidFailures(t *testing.T) {
@@ -1330,4 +1339,122 @@ func TestInitializer_CancelledAppCtxDoesNotWedge(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Stop hung on tasksMu")
 	}
+}
+
+// A persistently-failing task backed off to RetryMaxDelay must not force a
+// newly added failing task to wait RetryMaxDelay before its first retry, nor
+// must waking the loop for the new task run the backed-off task early.
+func TestInitializer_PerTaskBackoffDoesNotStarveNewTask(t *testing.T) {
+	appCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	init := setupInitializer(t, appCtx, &InitializerConfig{
+		TaskTimeout:   time.Second,
+		AutoRetry:     true,
+		RetryFactor:   2.0,
+		RetryMinDelay: 15 * time.Millisecond,
+		RetryMaxDelay: 400 * time.Millisecond,
+	})
+	defer init.Stop(nil)
+
+	var oldRuns atomic.Int32
+	oldTask := NewBootstrapTask("old-failing", func(context.Context) error {
+		oldRuns.Add(1)
+		return errors.New("still dead")
+	})
+
+	_ = init.ExecuteTasks(appCtx, oldTask)
+	// Let oldTask back off to RetryMaxDelay (15ms -> 30ms -> 60ms -> 120ms -> 240ms -> 400ms).
+	require.Eventually(t, func() bool { return oldRuns.Load() >= 5 }, 2*time.Second, 5*time.Millisecond)
+	oldRunsBeforeNew := oldRuns.Load()
+
+	var newRuns atomic.Int32
+	newTask := NewBootstrapTask("new-flaky", func(context.Context) error {
+		if newRuns.Add(1) == 1 {
+			return errors.New("transient blip")
+		}
+		return nil
+	})
+
+	start := time.Now()
+	_ = init.ExecuteTasks(appCtx, newTask)
+	require.Eventually(t, func() bool {
+		return TaskState(newTask.state.Load()) == TaskSucceeded
+	}, 200*time.Millisecond, 5*time.Millisecond, "new task should retry on its own RetryMinDelay without waiting for old task's RetryMaxDelay")
+
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
+	assert.Equal(t, int32(2), newRuns.Load())
+	assert.LessOrEqual(t, oldRuns.Load()-oldRunsBeforeNew, int32(1), "waking the loop for newTask must not hammer backed-off oldTask")
+}
+
+// Backoff must be measured from when an attempt finishes, not when it started,
+// so an attempt whose runtime exceeds RetryMinDelay does not immediately spin.
+func TestInitializer_AttemptDurationDoesNotSkipBackoff(t *testing.T) {
+	appCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	init := setupInitializer(t, appCtx, &InitializerConfig{
+		TaskTimeout:   time.Second,
+		AutoRetry:     true,
+		RetryFactor:   1.5,
+		RetryMinDelay: 60 * time.Millisecond,
+		RetryMaxDelay: 200 * time.Millisecond,
+	})
+	defer init.Stop(nil)
+
+	var finish1, start2 atomic.Int64
+	var runs atomic.Int32
+	task := NewBootstrapTask("slow-fail", func(context.Context) error {
+		n := runs.Add(1)
+		if n == 1 {
+			time.Sleep(80 * time.Millisecond) // longer than RetryMinDelay
+			finish1.Store(time.Now().UnixNano())
+			return errors.New("slow failure")
+		}
+		if n == 2 {
+			start2.Store(time.Now().UnixNano())
+		}
+		return nil
+	})
+
+	_ = init.ExecuteTasks(appCtx, task)
+	require.Eventually(t, func() bool { return runs.Load() >= 2 }, time.Second, 5*time.Millisecond)
+
+	gap := time.Duration(start2.Load() - finish1.Load())
+	assert.GreaterOrEqual(t, gap, 45*time.Millisecond, "retry must wait RetryMinDelay after the slow attempt finished, got gap %v", gap)
+}
+
+// Re-requesting an already-fatal task must return the cached error immediately
+// without re-running the task or restarting the background auto-retry loop.
+func TestInitializer_FatalTaskDoesNotRestartAutoRetryLoop(t *testing.T) {
+	appCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	init := setupInitializer(t, appCtx, &InitializerConfig{
+		TaskTimeout:   time.Second,
+		AutoRetry:     true,
+		RetryFactor:   1.5,
+		RetryMinDelay: 10 * time.Millisecond,
+		RetryMaxDelay: 50 * time.Millisecond,
+	})
+	defer init.Stop(nil)
+
+	var runs atomic.Int32
+	fatalErr := &testFatalError{error: errors.New("permanent")}
+	fn := func(context.Context) error {
+		runs.Add(1)
+		return fatalErr
+	}
+
+	err := init.ExecuteTasks(appCtx, NewBootstrapTask("unsupported", fn))
+	require.Error(t, err)
+	require.Equal(t, StateFatal, init.State())
+	require.Eventually(t, func() bool { return !init.autoRetryActive.Load() }, time.Second, 5*time.Millisecond)
+
+	for range 10 {
+		err = init.ExecuteTasks(appCtx, NewBootstrapTask("unsupported", fn))
+		require.Error(t, err)
+		assert.False(t, init.autoRetryActive.Load(), "auto-retry loop must not restart for an already-fatal task")
+	}
+	assert.Equal(t, int32(1), runs.Load())
 }

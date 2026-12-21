@@ -103,4 +103,8 @@ func TestQuicknodeCreditUnits_ColdStartFallback(t *testing.T) {
 		CreditUnits: map[string]int64{"eth_call": 7},
 	}
 	assert.Equal(t, int64(7), v.CreditUnits(qnCuReq(t, "eth_call"), over), "operator override wins")
+
+	svm := &common.UpstreamConfig{Type: common.UpstreamTypeSvm}
+	assert.Equal(t, int64(30), v.CreditUnits(qnCuReq(t, "getSlot"), svm), "SVM upstream uses the Solana table")
+	assert.Equal(t, int64(60), v.CreditUnits(qnCuReq(t, "getAssetsByOwner"), svm), "Solana DAS cost")
 }

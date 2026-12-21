@@ -158,6 +158,7 @@ func setupLowerOnlyRaceNetwork(t *testing.T, ctx context.Context, fixtures []low
 	// like the issue's config.
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
@@ -195,7 +196,7 @@ func setupLowerOnlyRaceNetwork(t *testing.T, ctx context.Context, fixtures []low
 // ErrUpstreamBlockUnavailable) without ever querying the upstream for the block.
 func TestNetworkAvailability_Issue934_LowerOnly_FreshBlockAboveStaleTip_Forward(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -230,7 +231,7 @@ func TestNetworkAvailability_Issue934_LowerOnly_FreshBlockAboveStaleTip_Forward(
 // style of the existing direct checkUpstreamBlockAvailability tests.
 func TestNetworkAvailability_Issue934_LowerOnly_DoesNotTriggerImplicitUpperBound_Direct(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -258,7 +259,7 @@ func TestNetworkAvailability_Issue934_LowerOnly_DoesNotTriggerImplicitUpperBound
 // below the configured lower bound must still be skipped (non-retryable).
 func TestNetworkAvailability_Issue934_LowerBound_StillEnforced(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -339,6 +340,7 @@ func setupDirectAvailabilityNetwork(t *testing.T, ctx context.Context, upEvm *co
 		ntwCfg = &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: 123}}
 	}
 	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
 	require.NoError(t, network.Bootstrap(ctx))
@@ -366,7 +368,7 @@ func balanceReqAt(network *Network, blockHex string, bn int64) *common.Normalize
 // awareness is owned by served-tip + enforceHighestBlock, not this path.
 func TestNetworkAvailability_Issue934_NoBounds_EnforceTrue_AboveTip_Allowed(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -383,12 +385,13 @@ func TestNetworkAvailability_Issue934_NoBounds_EnforceTrue_AboveTip_Allowed(t *t
 		"an upstream with no configured bounds must not be head-gated, even with enforceBlockAvailability:true (issue #934)")
 }
 
-// (2) An explicit upper cap (latestBlockMinus:5) is a real structural bound: a block
-// above the cap but still at/below the live head must be rejected (non-retryable,
-// since waiting will not help), while a block at/below the cap is served.
+// (2) An explicit upper cap is a real structural bound: a block above the cap is
+// skipped and a block at/below it is served. A latestBlockMinus cap moves with the
+// head, so a block 3 above it is servable 3 blocks later (retryable); an exactBlock
+// cap never moves, so the same skip is final.
 func TestNetworkAvailability_Issue934_ExplicitUpperCap_BelowHead_Enforced(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -402,12 +405,12 @@ func TestNetworkAvailability_Issue934_ExplicitUpperCap_BelowHead_Enforced(t *tes
 		}, nil,
 	)
 
-	// tip-2 (0x11118886) is above the cap (tip-5) but at/below the head → reject, not retryable.
+	// tip-2 (0x11118886) is above the cap (tip-5): skipped, reopens as the head advances.
 	above := balanceReqAt(network, "0x11118886", issue934MockTip-2)
 	skipErr, retryable := network.checkUpstreamBlockAvailability(ctx, ups, above, "eth_getBalance")
 	require.Error(t, skipErr, "block above the configured upper cap must be skipped")
 	require.True(t, common.HasErrorCode(skipErr, common.ErrCodeUpstreamBlockUnavailable))
-	require.False(t, retryable, "above the cap but not ahead of the live head → not retryable")
+	require.True(t, retryable, "a moving cap 3 below the block reaches it within MaxRetryableBlockDistance")
 
 	// tip-8 (0x11118880) is at/below the cap → served.
 	below := balanceReqAt(network, "0x11118880", issue934MockTip-8)
@@ -415,12 +418,9 @@ func TestNetworkAvailability_Issue934_ExplicitUpperCap_BelowHead_Enforced(t *tes
 	require.NoError(t, skipErr2, "block within the configured upper cap must be served")
 }
 
-// (3) The migration path / opt-in head gating: blockAvailability.upper.latestBlockMinus:0
-// reproduces the old "serve only blocks the node has actually synced" behavior. At the
-// head is allowed; one block ahead is a retryable skip; far ahead is non-retryable.
-func TestNetworkAvailability_Issue934_UpperLatestMinusZero_OptInHeadGating(t *testing.T) {
+func TestNetworkAvailability_Issue934_ExactUpperCap_NeverRetryable(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -429,35 +429,60 @@ func TestNetworkAvailability_Issue934_UpperLatestMinusZero_OptInHeadGating(t *te
 	network, ups := setupDirectAvailabilityNetwork(t, ctx,
 		&common.EvmUpstreamConfig{
 			BlockAvailability: &common.EvmBlockAvailabilityConfig{
-				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)}, // cap = tip
+				Upper: &common.EvmAvailabilityBoundConfig{ExactBlock: i64(issue934MockTip - 5)},
 			},
 		}, nil,
 	)
 
-	// at the head → allowed
-	atHead := balanceReqAt(network, "0x11118888", issue934MockTip)
-	skipErr, _ := network.checkUpstreamBlockAvailability(ctx, ups, atHead, "eth_getBalance")
-	require.NoError(t, skipErr, "a block at the head is within upper=latestBlockMinus:0 and must be served")
+	above := balanceReqAt(network, "0x11118886", issue934MockTip-2)
+	skipErr, retryable := network.checkUpstreamBlockAvailability(ctx, ups, above, "eth_getBalance")
+	require.Error(t, skipErr)
+	require.False(t, retryable, "a fixed cap never reaches the block, so waiting cannot help")
+}
 
-	// one block ahead → retryable skip
-	ahead := balanceReqAt(network, "0x11118889", issue934MockTip+1)
-	skipErr2, retryable2 := network.checkUpstreamBlockAvailability(ctx, ups, ahead, "eth_getBalance")
-	require.Error(t, skipErr2)
-	require.True(t, common.HasErrorCode(skipErr2, common.ErrCodeUpstreamBlockUnavailable))
-	require.True(t, retryable2, "one block ahead of the head is retryable (node may catch up)")
+// (3) Live head guard: blockAvailability.upper.latestBlockMinus:0 never
+// hard-refuses an upstream before trying it — polled heads can lag on fast
+// chains, so routing orders unproved head-guarded upstreams after proved and
+// unbounded upstreams instead of rejecting with 0 attempts. Non-zero lag
+// margins (latestBlockMinus > 0) and exactBlock caps above remain hard bounds.
+func TestNetworkAvailability_UpperLatestMinusZero_NeverHardRefuses(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
 
-	// far ahead (> MaxRetryableBlockDistance) → non-retryable
-	farAhead := balanceReqAt(network, "0x11119999", issue934MockTip+0x1111)
-	skipErr3, retryable3 := network.checkUpstreamBlockAvailability(ctx, ups, farAhead, "eth_getBalance")
-	require.Error(t, skipErr3)
-	require.False(t, retryable3, "far ahead of the head (> MaxRetryableBlockDistance) is not retryable")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	network, ups := setupDirectAvailabilityNetwork(t, ctx,
+		&common.EvmUpstreamConfig{
+			BlockAvailability: &common.EvmBlockAvailabilityConfig{
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+			},
+		}, nil,
+	)
+
+	for _, tc := range []struct {
+		name string
+		hex  string
+		bn   int64
+	}{
+		{"atHead", "0x11118888", issue934MockTip},
+		{"oneAhead", "0x11118889", issue934MockTip + 1},
+		{"farAhead", "0x11119999", issue934MockTip + 0x1111},
+	} {
+		req := balanceReqAt(network, tc.hex, tc.bn)
+		skipErr, _ := network.checkUpstreamBlockAvailability(ctx, ups, req, "eth_getBalance")
+		require.NoError(t, skipErr, "upper.latestBlockMinus:0 must never hard-refuse (%s)", tc.name)
+		require.Nil(t, network.eligibleUpstreamIDsForBoundary(ctx, "eth_getBalance", req),
+			"upper.latestBlockMinus:0 must not drop the upstream from the boundary lane (%s)", tc.name)
+	}
 }
 
 // (4) An explicit method-level enforceBlockAvailability:false is an operator opt-out
 // that disables bound enforcement even on an upstream that has bounds configured.
 func TestNetworkAvailability_Issue934_MethodLevelEnforceFalse_DisablesBounds(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -494,7 +519,7 @@ func TestNetworkAvailability_Issue934_MethodLevelEnforceFalse_DisablesBounds(t *
 // lower-only.
 func TestNetworkAvailability_Issue934_Window_AboveTipWithinWindow_Allowed(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -522,7 +547,7 @@ func TestNetworkAvailability_Issue934_Window_AboveTipWithinWindow_Allowed(t *tes
 // this path must defer to the hook (return no skip).
 func TestNetworkAvailability_Issue934_RangeMethod_DeferredToHook(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -586,7 +611,7 @@ func mockIssue934Node(endpoint, chainIDHex, staleTipHex, finalizedHex, freshBloc
 // rather than rejected with ErrUpstreamBlockUnavailable.
 func TestNetworkAvailability_Issue934_ExactConfigFromYAML_ServesFreshBlock(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -665,6 +690,7 @@ projects:
 
 	ntwCfg := &common.NetworkConfig{Architecture: common.ArchitectureEvm, Evm: &common.EvmNetworkConfig{ChainId: chainID}}
 	network, err := NewNetwork(ctx, &log.Logger, "my-chain", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(chainID)))
 	require.NoError(t, network.Bootstrap(ctx))
@@ -711,7 +737,7 @@ projects:
 // eth_subscribe are not part of this flow.
 func TestNetworkAvailability_Issue934_ArcSyncFlow_CustomMethodAndFreshBlock(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -756,4 +782,523 @@ func TestNetworkAvailability_Issue934_ArcSyncFlow_CustomMethodAndFreshBlock(t *t
 	require.NoError(t, jerr)
 	require.Contains(t, jrrCert.GetResultString(), "0xcert", "the custom method response must be served from the upstream")
 	respCert.Release()
+}
+
+type upperOrderFixture struct {
+	id            string
+	staleTip      int64
+	upperZero     bool
+	ignoreMethods []string
+	callReply     string
+	callStatus    int
+}
+
+func setupUpperOrderNetwork(t *testing.T, ctx context.Context, fixtures []upperOrderFixture) (*Network, map[string]*int64) {
+	t.Helper()
+
+	calls := make(map[string]*int64, len(fixtures))
+	upCfgs := make([]*common.UpstreamConfig, 0, len(fixtures))
+	order := make([]string, 0, len(fixtures))
+
+	for _, f := range fixtures {
+		fx := f
+		var cnt int64
+		calls[fx.id] = &cnt
+		order = append(order, fx.id)
+
+		host := fx.id + ".localhost"
+		tipHex := fmt.Sprintf("0x%x", fx.staleTip)
+		finHex := fmt.Sprintf("0x%x", fx.staleTip-64)
+		util.SetupMocksForUpstream("http://"+host, map[string]interface{}{
+			"latestBlock":    tipHex,
+			"finalizedBlock": finHex,
+		})
+		if fx.callReply != "" {
+			status := fx.callStatus
+			if status == 0 {
+				status = 200
+			}
+			gock.New("http://" + host).Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != host {
+						return false
+					}
+					if strings.Contains(util.SafeReadBody(r), "eth_call") {
+						cnt++
+						return true
+					}
+					return false
+				}).
+				Reply(status).
+				JSON([]byte(fx.callReply))
+		}
+
+		evmCfg := &common.EvmUpstreamConfig{
+			ChainId:             123,
+			StatePollerInterval: common.Duration(30 * time.Second),
+			StatePollerDebounce: common.Duration(30 * time.Second),
+		}
+		if fx.upperZero {
+			evmCfg.BlockAvailability = &common.EvmBlockAvailabilityConfig{
+				Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+			}
+		}
+		upCfgs = append(upCfgs, &common.UpstreamConfig{
+			Id:            fx.id,
+			Type:          common.UpstreamTypeEvm,
+			Endpoint:      "http://" + host,
+			IgnoreMethods: fx.ignoreMethods,
+			Evm:           evmCfg,
+		})
+	}
+
+	rlr, _ := upstream.NewRateLimitersRegistry(context.Background(), &common.RateLimiterConfig{}, &log.Logger)
+	mt := health.NewTracker(&log.Logger, "prjA", 2*time.Second)
+	vr := thirdparty.NewVendorsRegistry()
+	pr, _ := thirdparty.NewProvidersRegistry(&log.Logger, vr, nil, nil)
+	sharedStateCfg := &common.SharedStateConfig{
+		Connector: &common.ConnectorConfig{
+			Driver: common.DriverMemory,
+			Memory: &common.MemoryConnectorConfig{MaxItems: 100_000, MaxTotalSize: "1GB"},
+		},
+		LockMaxWait:     common.Duration(200 * time.Millisecond),
+		UpdateMaxWait:   common.Duration(200 * time.Millisecond),
+		FallbackTimeout: common.Duration(3 * time.Second),
+		LockTtl:         common.Duration(4 * time.Second),
+	}
+	sharedStateCfg.SetDefaults("test")
+	ssr, _ := data.NewSharedStateRegistry(ctx, &log.Logger, sharedStateCfg)
+	upr := upstream.NewUpstreamsRegistry(ctx, &log.Logger, "prjA", upCfgs, ssr, rlr, vr, pr, nil, mt, nil)
+	upr.Bootstrap(ctx)
+	time.Sleep(100 * time.Millisecond)
+
+	ntwCfg := &common.NetworkConfig{
+		Architecture: common.ArchitectureEvm,
+		Evm: &common.EvmNetworkConfig{
+			ChainId: 123,
+		},
+	}
+	network, err := NewNetwork(ctx, &log.Logger, "prjA", ntwCfg, rlr, upr, mt, nil)
+	stopAtEnd(t, network)
+	require.NoError(t, err)
+	require.NoError(t, upr.PrepareUpstreamsForNetwork(ctx, util.EvmNetworkId(123)))
+	require.NoError(t, network.Bootstrap(ctx))
+	network.PinUpstreamOrderForTest(order...)
+
+	ups := upr.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
+	for _, f := range fixtures {
+		for _, u := range ups {
+			if u.Id() == f.id {
+				uu := u
+				want := f.staleTip
+				require.Eventually(t, func() bool { return uu.EvmStatePoller().LatestBlock() == want },
+					3*time.Second, 25*time.Millisecond, "poller for %s should settle on %d", f.id, want)
+			}
+		}
+	}
+	return network, calls
+}
+
+// TestNetworkAvailability_UpperLatestMinusZero_AllVendorsStalePoll_ServesInsteadOfZeroAttempts
+// reproduces the production failure where every vendor carries
+// blockAvailability.upper.latestBlockMinus: 0 and polls every few seconds:
+// a client requesting eth_call at a fresh block above the stale polled tip
+// must reach the vendors instead of exhausting with 0 upstream attempts.
+func TestNetworkAvailability_UpperLatestMinusZero_AllVendorsStalePoll_ServesInsteadOfZeroAttempts(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const staleTip = int64(0x1e8480)
+	network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+		{id: "vendor-a", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}`},
+		{id: "vendor-b", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xfeedface"}`},
+	})
+
+	for _, delta := range []int64{1, 4} {
+		bn := staleTip + delta
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, bn)))
+		req.SetNetwork(network)
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err, "eth_call at staleTip+%d must not fail with 0-attempt exhaustion", delta)
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		require.Equal(t, `"0xdeadbeef"`, jrr.GetResultString())
+		resp.Release()
+	}
+	require.Equal(t, int64(2), *calls["vendor-a"])
+	require.Equal(t, int64(0), *calls["vendor-b"])
+}
+
+// TestNetworkAvailability_UpperLatestMinusZero_FirstVendorMisses_RetriesNextVendor
+// verifies that when all eth_call vendors carry latestBlockMinus: 0 with stale
+// polled heads (while a non-eth_call observer already saw staleTip+1, mirroring
+// fast-polled block readers beside slower-polled RPC vendors) and the first
+// vendor genuinely lacks the block, eRPC immediately retries the next vendor.
+func TestNetworkAvailability_UpperLatestMinusZero_FirstVendorMisses_RetriesNextVendor(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const staleTip = int64(0x1e8480)
+	network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+		{id: "vendor-a", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`},
+		{id: "vendor-b", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xcafe"}`},
+		{id: "reader-observer", staleTip: staleTip + 1, upperZero: true, ignoreMethods: []string{"eth_call"}},
+	})
+
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+1)))
+	req.SetNetwork(network)
+
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err, "miss on first guarded vendor must retry next vendor")
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	require.Equal(t, `"0xcafe"`, jrr.GetResultString())
+	resp.Release()
+
+	require.GreaterOrEqual(t, *calls["vendor-a"], int64(1))
+	require.Equal(t, int64(1), *calls["vendor-b"])
+}
+
+// TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenGuarded
+// verifies the 3-tier proof order:
+//  1. upstreams with proof of the block (mayHold) run first
+//  2. unproved upstreams without latestBlockMinus: 0 run second
+//  3. unproved upstreams with latestBlockMinus: 0 run last (still tried as fallback)
+func TestNetworkAvailability_UpperLatestMinusZero_OrdersProvedThenUnboundedThenGuarded(t *testing.T) {
+	t.Run("ProvedHolderRunsBeforeUnboundedAndGuarded", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const staleTip = int64(0x1e8480)
+		network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+			{id: "guarded-stale", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x01"}`},
+			{id: "unbounded-stale", staleTip: staleTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x02"}`},
+			{id: "proved-holder", staleTip: staleTip + 2, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x03"}`},
+		})
+
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+1)))
+		req.SetNetwork(network)
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		require.Equal(t, `"0x03"`, jrr.GetResultString())
+		resp.Release()
+
+		require.Equal(t, int64(0), *calls["guarded-stale"])
+		require.Equal(t, int64(0), *calls["unbounded-stale"])
+		require.Equal(t, int64(1), *calls["proved-holder"])
+	})
+
+	t.Run("UnboundedRunsBeforeUnprovedGuarded", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const staleTip = int64(0x1e8480)
+		network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+			{id: "guarded-stale", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x01"}`},
+			{id: "unbounded-stale", staleTip: staleTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x02"}`},
+		})
+
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+1)))
+		req.SetNetwork(network)
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		require.Equal(t, `"0x02"`, jrr.GetResultString())
+		resp.Release()
+
+		require.Equal(t, int64(0), *calls["guarded-stale"], "unproved guarded upstream must stay behind unbounded upstream")
+		require.Equal(t, int64(1), *calls["unbounded-stale"])
+	})
+
+	t.Run("UnprovedGuardedServesAsFallbackWhenUnboundedMisses", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const staleTip = int64(0x1e8480)
+		network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+			{id: "guarded-stale", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xbeef"}`},
+			{id: "unbounded-stale", staleTip: staleTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`},
+			{id: "reader-observer", staleTip: staleTip + 1, upperZero: true, ignoreMethods: []string{"eth_call"}},
+		})
+
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+1)))
+		req.SetNetwork(network)
+
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, jerr := resp.JsonRpcResponse(ctx)
+		require.NoError(t, jerr)
+		require.Equal(t, `"0xbeef"`, jrr.GetResultString())
+		resp.Release()
+
+		require.GreaterOrEqual(t, *calls["unbounded-stale"], int64(1), "unbounded upstream must be tried first")
+		require.Equal(t, int64(1), *calls["guarded-stale"], "unproved guarded upstream must serve as fallback")
+	})
+
+	t.Run("ZeroHeadGuardedRanksBehindProvedAndUnbounded", func(t *testing.T) {
+		ctx := context.Background()
+		n := pathsBareNetwork(nil)
+		guardedUnknown := pathsFakeUpstream("guarded-unknown", 0, 0, func(u *common.FakeUpstream) {
+			u.Config().Evm = &common.EvmUpstreamConfig{
+				BlockAvailability: &common.EvmBlockAvailabilityConfig{
+					Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+				},
+			}
+		})
+		unboundedStale := pathsFakeUpstream("unbounded-stale", 100, 90)
+		provedHolder := pathsFakeUpstream("proved-holder", 105, 90)
+
+		ups := []common.Upstream{guardedUnknown, unboundedStale, provedHolder}
+		front, back := n.splitHolders(ups, 102, 105, nil)
+		ordered := append(front, back...)
+		require.Equal(t, []string{"proved-holder", "unbounded-stale", "guarded-unknown"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id()},
+			"unknown-head guarded upstream must rank behind proved and unbounded peers")
+
+		// bandOrder must keep the exact same 3-tier preference for zero-head guarded peers.
+		req := balanceReqAt(n, "0x66", 102)
+		bandOrdered := n.bandOrder(req, []common.Upstream{guardedUnknown, unboundedStale, provedHolder}, 102, 105, 0)
+		require.Equal(t, []string{"proved-holder", "unbounded-stale", "guarded-unknown"},
+			[]string{bandOrdered[0].Id(), bandOrdered[1].Id(), bandOrdered[2].Id()})
+		_ = ctx
+	})
+
+	t.Run("AwaitHolderRanksUnboundedWithHoldWaitAheadOfUnprovedGuarded", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const staleTip = int64(0x1e8480)
+		network, _ := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+			{id: "guarded-unmeasured", staleTip: staleTip, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x01"}`},
+			{id: "unbounded-known", staleTip: staleTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0x02"}`},
+			{id: "observer", staleTip: staleTip + 1, upperZero: true, ignoreMethods: []string{"eth_call"}},
+		})
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(123))
+		var guardedU, unboundedU, observerU *upstream.Upstream
+		for _, u := range ups {
+			switch u.Id() {
+			case "guarded-unmeasured":
+				guardedU = u
+			case "unbounded-known":
+				unboundedU = u
+			case "observer":
+				observerU = u
+			}
+		}
+		require.NotNil(t, guardedU)
+		require.NotNil(t, unboundedU)
+		require.NotNil(t, observerU)
+
+		// Pin staleTip+1 in the lane tracker and give unbounded-known a short
+		// HoldKnown sample while guarded-unmeasured has no hold sample at all.
+		voteHead(t, network, observerU, staleTip)
+		voteHead(t, network, observerU, staleTip+1)
+		voteHead(t, network, unboundedU, staleTip)
+		time.Sleep(15 * time.Millisecond)
+		voteHead(t, network, unboundedU, staleTip+1)
+
+		// Now test awaitHolder on staleTip+2 pinned by observerU: unbounded-known
+		// has a HoldKnown estimate (~15ms) while guarded-unmeasured has none.
+		voteHead(t, network, observerU, staleTip+2)
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x%x"]}`, staleTip+2)))
+		req.SetNetwork(network)
+
+		ordered := network.awaitHolder(ctx, req, []common.Upstream{guardedU, unboundedU}, staleTip+2, false)
+		require.Len(t, ordered, 2)
+		require.Equal(t, "unbounded-known", ordered[0].Id(),
+			"unbounded peer with HoldKnown wait must rank ahead of unproved guarded peer in awaitHolder")
+		require.Equal(t, "guarded-unmeasured", ordered[1].Id())
+	})
+
+	t.Run("NearTipGetBlockByNumberKeepsUnprovedGuardedLeaderBehindUnbounded", func(t *testing.T) {
+		n := pathsBareNetwork(nil)
+		makeGuarded := func(id string, head int64) common.Upstream {
+			return pathsFakeUpstream(id, head, head-10, func(u *common.FakeUpstream) {
+				u.Config().Evm = &common.EvmUpstreamConfig{
+					BlockAvailability: &common.EvmBlockAvailabilityConfig{
+						Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+					},
+				}
+			})
+		}
+		unbounded := pathsFakeUpstream("unbounded", 99, 90)
+		guardedOther := makeGuarded("guarded-other", 99)
+		guardedLeader := makeGuarded("guarded-leader", 100)
+
+		// Split + preferTipLeaderForNearTipGetBlock for bn=101 (leader tip+1):
+		// neither peer has proof for 101, so guarded-leader promotes ahead of
+		// guarded-other within the guarded tier, never ahead of unbounded.
+		ups := []common.Upstream{guardedOther, guardedLeader, unbounded}
+		front, back := n.splitHolders(ups, 101, 100, nil)
+		ordered := n.preferTipLeaderForNearTipGetBlock(append(front, back...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"unbounded", "guarded-leader", "guarded-other"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id()})
+
+		// For bn=100 (leader's own tip), guarded-leader HAS proof and runs first.
+		frontAtTip, backAtTip := n.splitHolders(ups, 100, 100, nil)
+		orderedAtTip := n.preferTipLeaderForNearTipGetBlock(append(frontAtTip, backAtTip...), "eth_getBlockByNumber", 100, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-leader", "unbounded", "guarded-other"},
+			[]string{orderedAtTip[0].Id(), orderedAtTip[1].Id(), orderedAtTip[2].Id()})
+
+		// Mixed partition: a guarded peer with hold proof for 101 via noteHeld
+		// stays in the proved prefix; unproved guarded-leader must stay behind
+		// both guarded-proved and unbounded, promoting only before guarded-other.
+		guardedProved := makeGuarded("guarded-proved", 99)
+		n.noteHeld(guardedProved, 101)
+
+		mixed3 := []common.Upstream{guardedProved, unbounded, guardedLeader}
+		f3, b3 := n.splitHolders(mixed3, 101, 100, nil)
+		ordered3 := n.preferTipLeaderForNearTipGetBlock(append(f3, b3...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-proved", "unbounded", "guarded-leader"},
+			[]string{ordered3[0].Id(), ordered3[1].Id(), ordered3[2].Id()})
+
+		mixed4 := []common.Upstream{guardedProved, guardedOther, guardedLeader, unbounded}
+		f4, b4 := n.splitHolders(mixed4, 101, 100, nil)
+		ordered4 := n.preferTipLeaderForNearTipGetBlock(append(f4, b4...), "eth_getBlockByNumber", 101, guardedLeader, 100, nil)
+		require.Equal(t, []string{"guarded-proved", "unbounded", "guarded-leader", "guarded-other"},
+			[]string{ordered4[0].Id(), ordered4[1].Id(), ordered4[2].Id(), ordered4[3].Id()})
+	})
+
+	t.Run("InterpolatedLatestTagWithZeroNamedBlockDemotesLaggingGuardedStore", func(t *testing.T) {
+		ctx := context.Background()
+		n := pathsBareNetwork(nil)
+		makeGuarded := func(id string, head int64, pinLatest bool) common.Upstream {
+			return pathsFakeUpstream(id, head, head-10, func(u *common.FakeUpstream) {
+				u.Config().Evm = &common.EvmUpstreamConfig{
+					BlockAvailability: &common.EvmBlockAvailabilityConfig{
+						Upper: &common.EvmAvailabilityBoundConfig{LatestBlockMinus: i64(0)},
+					},
+				}
+				if pinLatest {
+					pt := true
+					u.Config().Evm.PinLatestTag = &pt
+				}
+			})
+		}
+
+		// Selection order ranks a lagging guarded store ahead of two live unbounded
+		// peers, and a lagging unbounded peer ahead of a live unbounded peer.
+		guardedLagging := makeGuarded("guarded-lagging", 90, false)
+		guardedAtTip := makeGuarded("guarded-at-tip", 100, false)
+		unboundedLagging := pathsFakeUpstream("unbounded-lagging", 95, 85)
+		unboundedLive := pathsFakeUpstream("unbounded-live", 100, 90)
+		ups := []common.Upstream{guardedLagging, unboundedLagging, unboundedLive, guardedAtTip}
+
+		// Anchored/interpolated "latest" request: routingBlockNumber returned 0,
+		// while prepareRequest already resolved req.EvmBlockNumber() = 100.
+		reqLatest := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x64",false]}`))
+		reqLatest.SetEvmBlockNumber(int64(100))
+		reqLatest.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90, Anchored: true})
+
+		ordered := n.preferUpstreams(ctx, reqLatest, "eth_getBlockByNumber", ups, 0, false)
+		require.Equal(t, []string{"unbounded-lagging", "unbounded-live", "guarded-at-tip", "guarded-lagging"},
+			[]string{ordered[0].Id(), ordered[1].Id(), ordered[2].Id(), ordered[3].Id()},
+			"unbounded peers must keep selection order (P15) while unproved guarded-lagging moves behind them")
+
+		// Historical block within guarded-lagging's head (bn=85): guarded-lagging
+		// has hold proof and stays first.
+		reqHist := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["0x55",false]}`))
+		reqHist.SetEvmBlockNumber(int64(85))
+		reqHist.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90, Anchored: true})
+
+		orderedHist := n.preferUpstreams(ctx, reqHist, "eth_getBlockByNumber", ups, 0, false)
+		require.Equal(t, []string{"guarded-lagging", "unbounded-lagging", "unbounded-live", "guarded-at-tip"},
+			[]string{orderedHist[0].Id(), orderedHist[1].Id(), orderedHist[2].Id(), orderedHist[3].Id()},
+			"proved guarded store must keep its first-place selection rank for blocks it holds")
+
+		// Non-block method (eth_chainId): effBn == 0, order stays untouched.
+		reqNoBlock := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`))
+		reqNoBlock.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90})
+		orderedNoBlock := n.preferUpstreams(ctx, reqNoBlock, "eth_chainId", ups, 0, false)
+		require.Equal(t, []string{"guarded-lagging", "unbounded-lagging", "unbounded-live", "guarded-at-tip"},
+			[]string{orderedNoBlock[0].Id(), orderedNoBlock[1].Id(), orderedNoBlock[2].Id(), orderedNoBlock[3].Id()})
+
+		// PinLatestTag + upper.latestBlockMinus: 0 on an uninterpolated "latest"
+		// eth_call (bn == 0, effBn == 0): PinLatestTag pins height=100, so the
+		// lagging guarded peer moves behind unbounded peers.
+		guardedPinLagging := makeGuarded("guarded-pin-lagging", 90, true)
+		reqCallLatest := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`))
+		reqCallLatest.TakeEvmHead(&common.EvmHead{Latest: 100, Firm: 100, Finalized: 90})
+		orderedPin := n.preferUpstreams(ctx, reqCallLatest, "eth_call", []common.Upstream{guardedPinLagging, unboundedLive}, 0, false)
+		require.Equal(t, []string{"unbounded-live", "guarded-pin-lagging"},
+			[]string{orderedPin[0].Id(), orderedPin[1].Id()})
+	})
+}
+
+// TestNetworkAvailability_UpperLatestMinusZero_InterpolatedLatestSkipsLaggingGuardedStore
+// verifies end-to-end through Network.Forward that an interpolated "latest"
+// eth_call where routingBlockNumber returns 0 (Firm == Latest) dispatches first
+// to a live unbounded upstream instead of a higher-ranked lagging upstream
+// carrying upper.latestBlockMinus: 0.
+func TestNetworkAvailability_UpperLatestMinusZero_InterpolatedLatestSkipsLaggingGuardedStore(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const liveTip = int64(0x1e8480)
+	network, calls := setupUpperOrderNetwork(t, ctx, []upperOrderFixture{
+		{id: "guarded-store-lagging", staleTip: liveTip - 10, upperZero: true, callReply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"block not found"}}`},
+		{id: "live-node-a", staleTip: liveTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xabc123"}`},
+		{id: "live-node-b", staleTip: liveTip, upperZero: false, callReply: `{"jsonrpc":"2.0","id":1,"result":"0xdef456"}`},
+	})
+
+	// Seed hashed headers so the network Head has Firm == Latest == liveTip,
+	// matching live production where prepareRequest interpolates "latest" to
+	// liveTip after routingBlockNumber returned 0.
+	for _, u := range network.upstreamsRegistry.GetNetworkUpstreams(ctx, util.EvmNetworkId(123)) {
+		head := liveTip
+		if u.Id() == "guarded-store-lagging" {
+			head = liveTip - 10
+		}
+		for b := liveTip - 10; b <= head; b++ {
+			voteHead(t, network, u, b)
+		}
+	}
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`))
+	req.SetNetwork(network)
+
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	jrr, jerr := resp.JsonRpcResponse(ctx)
+	require.NoError(t, jerr)
+	require.Equal(t, `"0xabc123"`, jrr.GetResultString())
+	resp.Release()
+
+	require.Equal(t, int64(0), *calls["guarded-store-lagging"],
+		"lagging upper.latestBlockMinus: 0 store must not be tried ahead of live unbounded node on interpolated latest")
+	require.Equal(t, int64(1), *calls["live-node-a"])
+	require.Equal(t, int64(0), *calls["live-node-b"])
 }

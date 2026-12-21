@@ -40,3 +40,17 @@ func TestJsonRpcResponse_CanonicalHashWithIgnoredFields_AllocsCached(t *testing.
 		t.Fatalf("expected ~0 allocs on cached CanonicalHashWithIgnoredFields, got %.2f", allocs)
 	}
 }
+
+// BenchmarkCanonicalHash_ColdReceiptArray measures cold canonical hashing on a
+// representative receipt/log array payload (no cache reuse across iterations).
+func BenchmarkCanonicalHash_ColdReceiptArray(b *testing.B) {
+	raw := []byte(ethGetLogsResponse)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r := &JsonRpcResponse{result: raw}
+		if _, err := r.CanonicalHash(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

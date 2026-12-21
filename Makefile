@@ -7,6 +7,9 @@ help:
 	@echo " build                         Build the eRPC server + simulator"
 	@echo " fmt                           Format source code"
 	@echo " test                          Run unit tests"
+	@echo " test-realworld                Run the chain tracker real-world suite, every tier (eRPC pods, redis-server); REALWORLD_LOADED_HOST=1 starts at any host load, REALWORLD_RACE=1 builds pods with -race"
+	@echo " test-realworld-long           Run only the real-world suite's long tier (C17, ~40 min)"
+	@echo " verify-fast                   Build, vet, -race every package, chaos once, real-world fast tier; prints a pass/fail table (VERIFY_DIR=<dir> for logs)"
 	@echo
 	@echo " run-k6                        Run k6 tests"
 	@echo " run-pprof                     Run the eRPC server with pprof"
@@ -66,6 +69,8 @@ cover_out = -coverprofile=$(COVER_DIR)/$(1).out
 cover_bin = -test.coverprofile=$(COVER_DIR)/$(1).out
 endif
 
+ERPC_TEST_SHARDS ?= 8
+
 .PHONY: test-fast
 test-fast:
 	@go clean -testcache
@@ -73,38 +78,37 @@ test-fast:
 	@go test ./cmd/... -count 1 -parallel 1 -v $(COVER_FLAGS) $(call cover_out,cmd)
 	@# Compile erpc test binary once
 	@go test -c -o /tmp/erpc.test $(COVER_FLAGS) ./erpc
-	@# Run erpc shards in parallel (each process has isolated gock state)
-	@# DSL shard (requires OpenAI API key, non-blocking)
+	@# Run erpc shards in parallel (each process has isolated gock state).
+	@# DSL shard (requires OpenAI API key, non-blocking).
 	@/tmp/erpc.test -test.v -test.timeout 5m -test.run "^TestConsensusPolicy_DSL" || true &
-	@# Named shards run in parallel (each process has isolated gock state)
-	@# Shard definitions are only for the known-slow test groups.
-	@# The catch-all shard picks up any new/unassigned tests: its skip list is
-	@# composed from the shard regexes themselves (plus the two standalone
-	@# phases) so the shards and the skip can never drift apart. A previous
-	@# hand-maintained prefix list skipped MORE than the shards ran — e.g. all
-	@# of TestNetwork_* was skipped while SHARD_NETWORK only ran an enumerated
-	@# subset — so any test under a skipped prefix but outside a shard ran
-	@# NOWHERE in CI (which is how a deterministically-failing test merged).
-	@# SHARD_CONTAINER_CACHE isolates the testcontainers-backed cache tests:
-	@# their duration is dominated by docker (image pull + dynamodb-local JVM
-	@# startup) and swings from ~15s to 9m+ on degraded runners. In the serial
-	@# catch-all that variance ate the entire 10m process budget and starved
-	@# every test scheduled after them; in a dedicated shard with extra
-	@# headroom it can't take anyone else down.
+	@# Isolate only tests with distinct runtime or environment constraints:
+	@# - SHARD_CONTAINER_CACHE: testcontainers-backed DynamoDB/Redis tests whose
+	@#   duration is dominated by Docker pull + JVM startup (15m headroom).
+	@# - SHARD_CHAOS: 11-seed live chain feed chaos test (~3.5m on its own).
+	@# - TestConsensusPolicy_DSL (above) and TestHttp_ (load-sensitive, below).
+	@# All remaining ./erpc tests are discovered from the compiled binary via
+	@# -test.list, sorted, and dealt round-robin across ERPC_TEST_SHARDS shards
+	@# so new tests distribute automatically without an unbounded catch-all or
+	@# hand-maintained regexes drifting out of sync.
 	@bash -c '\
-	  SHARD_CONSENSUS="^(TestConsensusPolicy$$|TestConsensusGoroutine|TestConsensusSelectsLargest|TestInterpolation_)"; \
-	  SHARD_NETWORK="^(TestNetwork_Forward$$|TestNetwork_(SelectionScenarios|InFlightRequests|SkippingUpstreams|EvmGetLogs|ThunderingHerd|HighestFinalizedBlockNumber|HighestLatestBlockNumber|CacheEmptyBehavior|BatchRequests|SingleRequestErrors|CapacityExceededErrors|TraceExecutionTimeout|Multiplexer|SendRawTransaction))"; \
-	  SHARD_HTTPSERVER="^TestHttpServer_"; \
-	  SHARD_INTEGRITY="^(TestNetworkRetry_|TestNetworkForward_|TestNetworkIntegrity_|TestHedgeConsensus_|TestEmptyResultAcceptShortCircuit$$|TestNetworkFailsafe_|TestNetworksBootstrap_|TestNetworkAvailability_|TestNetwork_Forward_InfiniteLoopWithAllUpstreamsSkipping$$|TestNetwork_HedgePolicy)"; \
+	  SHARDS=$(ERPC_TEST_SHARDS); \
+	  if ! [ "$$SHARDS" -ge 1 ] 2>/dev/null; then echo "ERPC_TEST_SHARDS must be >= 1" >&2; exit 1; fi; \
 	  SHARD_CONTAINER_CACHE="^TestEvmJsonRpcCache_(DynamoDB|Redis)$$"; \
-	  SKIP_ALL="$$SHARD_CONSENSUS|$$SHARD_NETWORK|$$SHARD_HTTPSERVER|$$SHARD_INTEGRITY|$$SHARD_CONTAINER_CACHE|^TestConsensusPolicy_DSL|^TestHttp_"; \
+	  SHARD_CHAOS="^TestChainFeed_ConvergesUnderFaults$$"; \
+	  ISOLATED="^TestConsensusPolicy_DSL|^TestHttp_|$$SHARD_CONTAINER_CACHE|$$SHARD_CHAOS"; \
+	  TESTS=$$(/tmp/erpc.test -test.list "^Test" | grep -E "^Test" | grep -Ev "$$ISOLATED" | LC_ALL=C sort); \
+	  if [ -z "$$TESTS" ]; then echo "no ./erpc tests discovered" >&2; exit 1; fi; \
 	  pids=(); \
-	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_CONSENSUS" -test.parallel 4 $(call cover_bin,erpc-consensus) & pids+=($$!); \
-	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_NETWORK" $(call cover_bin,erpc-network) & pids+=($$!); \
-	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_HTTPSERVER" $(call cover_bin,erpc-httpserver) & pids+=($$!); \
-	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_INTEGRITY" $(call cover_bin,erpc-integrity) & pids+=($$!); \
 	  /tmp/erpc.test -test.v -test.timeout 15m -test.run "$$SHARD_CONTAINER_CACHE" $(call cover_bin,erpc-container-cache) & pids+=($$!); \
-	  /tmp/erpc.test -test.v -test.timeout 10m -test.skip "$$SKIP_ALL" $(call cover_bin,erpc-rest) & pids+=($$!); \
+	  /tmp/erpc.test -test.v -test.timeout 10m -test.run "$$SHARD_CHAOS" $(call cover_bin,erpc-chaos) & pids+=($$!); \
+	  i=0; \
+	  while [ "$$i" -lt "$$SHARDS" ]; do \
+	    pat=$$(printf "%s\n" "$$TESTS" | awk -v n="$$SHARDS" -v idx="$$i" '\''((NR - 1) % n) == idx { printf "%s%s", sep, $$0; sep="|" }'\''); \
+	    if [ -n "$$pat" ]; then \
+	      /tmp/erpc.test -test.v -test.timeout 10m -test.parallel 4 -test.run "^($$pat)$$" $(call cover_bin,erpc-shard-$$i) & pids+=($$!); \
+	    fi; \
+	    i=$$((i + 1)); \
+	  done; \
 	  fail=0; for pid in "$${pids[@]}"; do wait "$$pid" || fail=1; done; \
 	  exit $$fail'
 	@# TestHttp_ tests run after parallel shards (sensitive to system load, only ~5s)
@@ -117,6 +121,18 @@ test-race:
 	@go clean -testcache
 	@go test ./cmd/... -count 5 -parallel 5 -v -race
 	@go test $$(ls -d */ | grep -v "cmd/" | grep -v "test/" | awk '{print "./" $$1 "..."}') -count 15 -parallel 15 -v -timeout 30m -race
+
+.PHONY: test-realworld
+test-realworld:
+	@go test ./test/realworld/... -count=1 -v -timeout 60m
+
+.PHONY: test-realworld-long
+test-realworld-long:
+	@REALWORLD_TIER=long go test ./test/realworld/... -count=1 -v -timeout 60m
+
+.PHONY: verify-fast
+verify-fast:
+	@./scripts/verify-fast.sh
 
 .PHONY: bench
 bench:

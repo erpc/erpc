@@ -18,7 +18,7 @@ func init() {
 	// block hash. Catches subtle receipt corruption (e.g. a plausible-but-wrong
 	// logIndex) that intrinsic checks cannot see without the block context.
 	register(&Check{
-		ID: "receiptVsBlock", Family: FamilyStructural, Class: ReorgSensitive,
+		ID: "receiptVsBlock", Family: FamilyStructural, Class: ReorgSensitive, History: true,
 		Methods: []string{MethodGetTransactionReceipt},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			receipts := d.Receipts()
@@ -50,7 +50,7 @@ func init() {
 			if resolver == nil {
 				return Skipped // corroboration unavailable — no-op
 			}
-			block, ok := resolver.CanonicalReceipts(ctx, want.BlockHash)
+			block, ok := resolver.CanonicalReceipts(ctx, want.BlockHash, d.BlockNumber())
 			if !ok || len(block) == 0 {
 				// Canonical unavailable OR empty. An empty by-hash receipts response
 				// is what a tip-lagged corroboration node returns for a brand-new
@@ -85,6 +85,21 @@ func init() {
 			for j := range want.Logs {
 				if !eqInt(want.Logs[j].LogIndex, match.Logs[j].LogIndex) {
 					return failf("receipt log %d logIndex %q differs from canonical %q", j, want.Logs[j].LogIndex, match.Logs[j].LogIndex)
+				}
+				got, canonical := &want.Logs[j], &match.Logs[j]
+				if !eqHex(got.Address, canonical.Address) {
+					return failf("receipt log %d address %q differs from canonical %q", j, got.Address, canonical.Address)
+				}
+				if !eqHex(got.Data, canonical.Data) {
+					return failf("receipt log %d data differs from canonical", j)
+				}
+				if len(got.Topics) != len(canonical.Topics) {
+					return failf("receipt log %d has %d topics but canonical has %d", j, len(got.Topics), len(canonical.Topics))
+				}
+				for k := range got.Topics {
+					if !eqHex(got.Topics[k], canonical.Topics[k]) {
+						return failf("receipt log %d topic %d differs from canonical", j, k)
+					}
 				}
 			}
 			return nil

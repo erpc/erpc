@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/erpc/erpc/telemetry"
 	"github.com/erpc/erpc/util"
+	"github.com/grafana/sobek"
 	"github.com/rs/zerolog/log"
 )
 
@@ -44,6 +46,11 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.Validate(); err != nil {
+			return err
+		}
+	}
 	if c.Projects != nil {
 		for _, project := range c.Projects {
 			if err := project.Validate(c); err != nil {
@@ -52,6 +59,9 @@ func (c *Config) Validate() error {
 		}
 	} else {
 		return fmt.Errorf("projects config is required")
+	}
+	if err := c.validateVirtualFiltersBackend(); err != nil {
+		return err
 	}
 	if c.RateLimiters != nil {
 		if err := c.RateLimiters.Validate(); err != nil {
@@ -65,21 +75,43 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if c.Indexer != nil {
-		if err := c.Indexer.Validate(); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
-// Validate rejects nonsensical values; zeros pass through and resolve to
-// internal defaults inside the indexer.
-func (i *IndexerConfig) Validate() error {
-	if i.DedupWindowSize < 0 {
-		return fmt.Errorf("indexer.dedupWindowSize must be >= 0 (0 uses the default)")
+func (c *Config) validateVirtualFiltersBackend() error {
+	enabled := false
+	for _, p := range c.Projects {
+		if p == nil {
+			continue
+		}
+		if p.NetworkDefaults != nil && p.NetworkDefaults.Evm != nil && p.NetworkDefaults.Evm.VirtualFilters != nil && p.NetworkDefaults.Evm.VirtualFilters.Enabled {
+			enabled = true
+			break
+		}
+		for _, n := range p.Networks {
+			if n != nil && n.Evm != nil && n.Evm.VirtualFilters != nil && n.Evm.VirtualFilters.Enabled {
+				enabled = true
+				break
+			}
+		}
+		if enabled {
+			break
+		}
 	}
-	return nil
+	if !enabled {
+		return nil
+	}
+	if c.Database == nil || c.Database.SharedState == nil || c.Database.SharedState.Connector == nil {
+		return nil
+	}
+	driver := c.Database.SharedState.Connector.Driver
+	if driver == "" || driver == DriverMemory || driver == DriverRedis {
+		return nil
+	}
+	return fmt.Errorf(
+		"evm.virtualFilters requires database.sharedState.connector.driver to be 'memory' or 'redis' (got %q): atomic TTL renewal and lock-fenced CAS are not supported on other backends",
+		driver,
+	)
 }
 
 func (s *ServerConfig) Validate() error {
@@ -106,6 +138,9 @@ func (s *ServerConfig) Validate() error {
 	if s.MaxTimeout == nil || *s.MaxTimeout == 0 {
 		return fmt.Errorf("server.maxTimeout is required")
 	}
+	if s.MaxRequestBodySize != nil && *s.MaxRequestBodySize < 0 {
+		return fmt.Errorf("server.maxRequestBodySize must be 0 (no limit) or greater, got %d", *s.MaxRequestBodySize)
+	}
 	if ws := s.WebSocket; ws != nil {
 		if ws.PingInterval == nil || *ws.PingInterval <= 0 {
 			return fmt.Errorf("server.webSocket.pingInterval must be greater than 0")
@@ -118,9 +153,6 @@ func (s *ServerConfig) Validate() error {
 		}
 		if ws.MaxConcurrentRequestsPerConnection < 1 {
 			return fmt.Errorf("server.webSocket.maxConcurrentRequestsPerConnection must be at least 1")
-		}
-		if ws.SubscriptionBufferSize < 1 {
-			return fmt.Errorf("server.webSocket.subscriptionBufferSize must be at least 1")
 		}
 		if ws.MaxConnections < 0 || ws.MaxConnectionsPerIP < 0 || ws.MaxSubscriptions < 0 {
 			return fmt.Errorf("server.webSocket.maxConnections, maxConnectionsPerIP and maxSubscriptions must not be negative")
@@ -217,12 +249,26 @@ func (r *RateLimiterConfig) Validate() error {
 		if r.Store.NearLimitRatio != 0 && (r.Store.NearLimitRatio <= 0 || r.Store.NearLimitRatio >= 1) {
 			return fmt.Errorf("rateLimiters.store.nearLimitRatio must be > 0 and < 1")
 		}
+		switch r.Store.OnFailure {
+		case "", RateLimitStoreFailureAllow, RateLimitStoreFailureDeny:
+			if r.Store.LocalLimitFactor != 0 {
+				return fmt.Errorf("rateLimiters.store.localLimitFactor is only used with onFailure: %s", RateLimitStoreFailureLocal)
+			}
+		case RateLimitStoreFailureLocal:
+			if r.Store.LocalLimitFactor <= 0 || r.Store.LocalLimitFactor > 1 {
+				return fmt.Errorf("rateLimiters.store.localLimitFactor must be > 0 and <= 1 when onFailure is %s", RateLimitStoreFailureLocal)
+			}
+		default:
+			return fmt.Errorf("rateLimiters.store.onFailure '%s' is invalid, must be one of: %s, %s, %s", r.Store.OnFailure, RateLimitStoreFailureAllow, RateLimitStoreFailureDeny, RateLimitStoreFailureLocal)
+		}
 		// Validate redis connector
 		if err := r.Store.Redis.Validate(); err != nil {
 			return fmt.Errorf("rateLimiters.store.redis is invalid: %w", err)
 		}
 	case "memory":
-		// No validation for memory store
+		if r.Store.OnFailure != "" || r.Store.LocalLimitFactor != 0 {
+			return fmt.Errorf("rateLimiters.store.onFailure and localLimitFactor apply only to driver: redis")
+		}
 	case "":
 		fallthrough
 	default:
@@ -240,7 +286,8 @@ func (r *RateLimiterConfig) Validate() error {
 }
 
 func (b *RateLimitBudgetConfig) Validate() error {
-	if len(b.Rules) == 0 {
+	hasGetLogsLimits := b.GetLogsMaxAllowedRange > 0 || len(b.GetLogsMaxAllowedRangeByNetwork) > 0
+	if len(b.Rules) == 0 && !hasGetLogsLimits {
 		return fmt.Errorf("rateLimiter.*.budget.rules is required, add at least one rule")
 	}
 	for _, rule := range b.Rules {
@@ -251,6 +298,17 @@ func (b *RateLimitBudgetConfig) Validate() error {
 	for method, units := range b.CreditUnits {
 		if units < 0 {
 			return fmt.Errorf("rateLimiter.*.budget.creditUnits.%s must not be negative", method)
+		}
+	}
+	if b.GetLogsMaxAllowedRange < 0 {
+		return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRange must not be negative, got %d", b.GetLogsMaxAllowedRange)
+	}
+	for pattern, maxRange := range b.GetLogsMaxAllowedRangeByNetwork {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork pattern must not be empty")
+		}
+		if maxRange <= 0 {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork.%s must be > 0, got %d", pattern, maxRange)
 		}
 	}
 	return nil
@@ -376,9 +434,9 @@ func (s *SharedStateConfig) Validate() error {
 			lockTtl, fallbackTimeout)
 	}
 
-	// LockMaxWait and UpdateMaxWait are foreground budgets and should be much smaller than network timeouts
+	// A held lock delays the counter's next publish by up to lockMaxWait
 	if lockMaxWait >= fallbackTimeout {
-		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v) as it's a foreground latency budget",
+		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v): it is how long a counter push waits for a lock another instance holds, delaying the next publish",
 			lockMaxWait, fallbackTimeout)
 	}
 
@@ -387,10 +445,35 @@ func (s *SharedStateConfig) Validate() error {
 			updateMaxWait, fallbackTimeout)
 	}
 
+	if s.HeadMesh != nil {
+		if err := s.HeadMesh.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (h *HeadMeshConfig) Validate() error {
+	if h == nil || !h.IsEnabled() {
+		return nil
+	}
+	if h.LeaseTtl.Duration() < 2*time.Second {
+		return fmt.Errorf("sharedState.headMesh.leaseTtl (%v) should be at least 2s", h.LeaseTtl.Duration())
+	}
+	if h.FallbackAfter.Duration() < 500*time.Millisecond {
+		return fmt.Errorf("sharedState.headMesh.fallbackAfter (%v) should be at least 500ms", h.FallbackAfter.Duration())
+	}
 	return nil
 }
 
 func (c *CacheConfig) Validate() error {
+	switch c.CachingStrategy {
+	case "", CachingStrategyDefaultAllow, CachingStrategyDefaultIgnore:
+		// empty is fine pre-SetDefaults; after SetDefaults it is defaultAllow
+	default:
+		return fmt.Errorf("cache.*.cachingStrategy must be 'defaultAllow' or 'defaultIgnore', got %q", c.CachingStrategy)
+	}
 	existingIds := make(map[string]bool)
 	for _, connector := range c.Connectors {
 		if err := connector.Validate(); err != nil {
@@ -615,6 +698,36 @@ func validateGrpcHealthCheckMount(scope, endpoint, healthCheckService string) er
 	return nil
 }
 
+// validateGrpcMetadataHeaders rejects keys or values that grpc-go refuses at
+// send time (empty, uppercase, pseudo-header, invalid token bytes, or
+// non-printable ASCII on non-binary values), failing at config load instead of
+// turning every cache Get() into a client-side error.
+func validateGrpcMetadataHeaders(scope string, headers map[string]string) error {
+	for k, v := range headers {
+		if k == "" {
+			return fmt.Errorf("%s contains an empty header key", scope)
+		}
+		if k[0] == ':' {
+			return fmt.Errorf("%s key %q must not start with ':'", scope, k)
+		}
+		for i := 0; i < len(k); i++ {
+			b := k[i]
+			valid := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+			if !valid {
+				return fmt.Errorf("%s key %q must contain only lowercase ASCII letters, digits, '.', '_', or '-'", scope, k)
+			}
+		}
+		if !strings.HasSuffix(k, "-bin") {
+			for i := 0; i < len(v); i++ {
+				if v[i] < 0x20 || v[i] > 0x7E {
+					return fmt.Errorf("%s value for key %q must contain only printable ASCII characters", scope, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Validate checks the gRPC cache-connector knobs. A zero PoolSize is valid and
 // means "use the built-in default".
 func (g *GrpcConnectorConfig) Validate() error {
@@ -625,6 +738,9 @@ func (g *GrpcConnectorConfig) Validate() error {
 		if err := validateGrpcHealthCheckMount("database.*.connector.grpc", server, g.HealthCheckService); err != nil {
 			return err
 		}
+	}
+	if err := validateGrpcMetadataHeaders("database.*.connector.grpc.getHeaders", g.GetHeaders); err != nil {
+		return err
 	}
 	return nil
 }
@@ -836,11 +952,19 @@ func (p *ProjectConfig) Validate(c *Config) error {
 				return fmt.Errorf("project.*.upstreamDefaults: failsafe.matchCommitment is only supported for network-level failsafe")
 			}
 		}
+		if p.UpstreamDefaults.Evm != nil && p.UpstreamDefaults.Evm.FinalizedPollerDebounce.Duration() < 0 {
+			return fmt.Errorf("project.*.upstreamDefaults.evm.finalizedPollerDebounce must be greater than or equal to 0")
+		}
 	}
 	if p.NetworkDefaults != nil {
 		if err := p.NetworkDefaults.Validate(); err != nil {
 			return err
 		}
+	}
+	// Before the networks: each network's block already carries the project's
+	// folded in, so a project error must be reported as the project's.
+	if err := p.Integrity.Validate(); err != nil {
+		return fmt.Errorf("project.*: %w", err)
 	}
 	if p.Networks != nil {
 		existingIds := make(map[string]bool)
@@ -886,9 +1010,6 @@ func (p *ProjectConfig) Validate(c *Config) error {
 		if !c.HasRateLimiterBudget(p.RateLimitBudget) {
 			return fmt.Errorf("project.*.rateLimitBudget '%s' does not exist in config.rateLimiters", p.RateLimitBudget)
 		}
-	}
-	if err := p.Integrity.Validate(); err != nil {
-		return fmt.Errorf("project.*: %w", err)
 	}
 	return nil
 }
@@ -1089,6 +1210,20 @@ func (u *UpstreamConfig) Validate(c *Config, skipEndpointCheck bool) error {
 	if !skipEndpointCheck && u.Endpoint == "" {
 		return fmt.Errorf("upstream.*.endpoint is required")
 	}
+	// routing.probe is compared by value against the two constants, so an
+	// unrecognised spelling — a YAML boolean such as `probe: false` lands here
+	// as the string "false" — silently means "not off", i.e. probing stays on
+	// while the config reads as though it were disabled.
+	if u.Routing != nil && u.Routing.Probe != "" {
+		allowed := []ProbeMode{ProbeModeOn, ProbeModeOff}
+		if !slices.Contains(allowed, u.Routing.Probe) {
+			return fmt.Errorf("upstream '%s': routing.probe '%s' is invalid, must be one of: %v",
+				u.Id, u.Routing.Probe, allowed)
+		}
+	}
+	if ca := u.CreditAllowance; ca != nil && (ca.Credits <= 0 || ca.ApiKey == "") {
+		return fmt.Errorf("upstream '%s': creditAllowance needs credits > 0 and apiKey", u.Id)
+	}
 	if u.Evm != nil {
 		if err := u.Evm.Validate(u); err != nil {
 			return err
@@ -1158,9 +1293,28 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 			return fmt.Errorf("upstream.*.evm.chainId must be 0 for non-http endpoints, but '%d' is provided for %s", e.ChainId, util.RedactEndpoint(u.Endpoint))
 		}
 	}
+	switch e.SubscriptionSource {
+	case "", SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways:
+	default:
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource '%s' is invalid, must be one of: %s, %s, %s", u.Id, e.SubscriptionSource, SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways)
+	}
+	pushes := e.SubscriptionSource != "" && e.SubscriptionSource != SubscriptionSourceOff
+	// A source is push only (spec §5.1): heads of any other endpoint come
+	// from the block clock.
+	if pushes && !util.IsWsEndpoint(u.Endpoint) {
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource %s needs a ws or wss endpoint, %s is not one", u.Id, e.SubscriptionSource, util.RedactEndpoint(u.Endpoint))
+	}
 
 	if e.StatePollerInterval == 0 {
 		return fmt.Errorf("upstream.*.evm.statePollerInterval is required")
+	}
+	if e.FinalizedPollerDebounce.Duration() < 0 {
+		return fmt.Errorf("upstream.*.evm.finalizedPollerDebounce must be greater than or equal to 0")
+	}
+	// Shadow upstreams never join the network's upstreams, so intake would
+	// drop every header they feed.
+	if pushes && u.IsShadow() {
+		return fmt.Errorf("upstream '%s': evm.subscriptionSource %s is invalid on a shadow upstream, only off", u.Id, e.SubscriptionSource)
 	}
 	// NodeType deprecated; keep syntax validation for back-compat only
 	if e.NodeType != "" {
@@ -1305,9 +1459,11 @@ func (f *FailsafeConfig) Validate() error {
 	}
 
 	switch f.MatchRequestKind {
-	case "", "*", "user", "internal":
+	case "", "*", "user":
+	case "internal":
+		return fmt.Errorf("failsafe.matchRequestKind 'internal' is deleted: no eRPC-own request (tracker fetch, head poll, probe) goes through a failsafe policy; remove it")
 	default:
-		return fmt.Errorf("failsafe.matchRequestKind '%s' is invalid, must be one of: user | internal | *", f.MatchRequestKind)
+		return fmt.Errorf("failsafe.matchRequestKind '%s' is invalid, must be one of: user | *", f.MatchRequestKind)
 	}
 
 	for _, c := range f.MatchCommitment {
@@ -1338,6 +1494,11 @@ func (f *FailsafeConfig) Validate() error {
 			return err
 		}
 	}
+	if f.Consensus != nil {
+		if err := f.Consensus.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1361,6 +1522,11 @@ func (r *RetryPolicyConfig) Validate() error {
 func (h *HedgePolicyConfig) Validate() error {
 	if h.Delay == nil || h.Delay.IsZero() {
 		return fmt.Errorf("failsafe.hedge.delay is required")
+	}
+	for i, tag := range h.SkipTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("failsafe.hedge.skipTags[%d] must not be empty", i)
+		}
 	}
 	return h.Delay.validate("failsafe.hedge.delay")
 }
@@ -1390,6 +1556,31 @@ func (c *CircuitBreakerPolicyConfig) Validate() error {
 	return nil
 }
 
+// lookupMethodFields resolves a per-method field list with the same
+// exact-first / case-insensitive precedence used at runtime for
+// blockEvidenceFields and ignoreFields. Returns the matched key so callers
+// can cite it in errors.
+func lookupMethodFields(defs map[string][]string, method string) ([]string, string, bool) {
+	if len(defs) == 0 || method == "" {
+		return nil, "", false
+	}
+	if fields, ok := defs[method]; ok {
+		return fields, method, true
+	}
+	var bestKey string
+	var best []string
+	var found bool
+	for k, v := range defs {
+		if !strings.EqualFold(k, method) {
+			continue
+		}
+		if !found || k < bestKey {
+			bestKey, best, found = k, v, true
+		}
+	}
+	return best, bestKey, found
+}
+
 func (c *ConsensusPolicyConfig) Validate() error {
 	if c.MaxParticipants <= 0 {
 		return fmt.Errorf("consensus.maxParticipants must be greater than 0")
@@ -1399,6 +1590,14 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	}
 	if c.MaxParticipants < c.AgreementThreshold {
 		return fmt.Errorf("consensus.maxParticipants must be greater than or equal to agreementThreshold")
+	}
+	if c.TiebreakerDelay != nil {
+		if c.TiebreakerDelay.Base < 0 || c.TiebreakerDelay.Min < 0 || c.TiebreakerDelay.Max < 0 {
+			return fmt.Errorf("consensus.tiebreakerDelay durations must not be negative")
+		}
+		if err := c.TiebreakerDelay.validate("consensus.tiebreakerDelay"); err != nil {
+			return err
+		}
 	}
 	if c.PunishMisbehavior != nil {
 		if err := c.PunishMisbehavior.Validate(); err != nil {
@@ -1413,6 +1612,8 @@ func (c *ConsensusPolicyConfig) Validate() error {
 		}
 	}
 
+	anyWaivable := false
+	haveNeverWaivableFloor := false
 	for i, rp := range c.RequiredParticipants {
 		if rp == nil {
 			return fmt.Errorf("consensus.requiredParticipants[%d] must not be null", i)
@@ -1432,9 +1633,263 @@ func (c *ConsensusPolicyConfig) Validate() error {
 		if rp.MinAgreement > rp.MinParticipants {
 			return fmt.Errorf("consensus.requiredParticipants[%d].minAgreement (%d) cannot exceed minParticipants (%d): the pool quota must invite at least as many matching upstreams as the winning group is required to contain", i, rp.MinAgreement, rp.MinParticipants)
 		}
+		if rp.RetentionBlocks < 0 {
+			return fmt.Errorf("consensus.requiredParticipants[%d].retentionBlocks must not be negative", i)
+		}
+		if rp.WaiveAgreementOnEmptyOutsideRetention && rp.RetentionBlocks <= 0 {
+			return fmt.Errorf("consensus.requiredParticipants[%d] uses waiveAgreementOnEmptyOutsideRetention but sets no retentionBlocks > 0: without a retention boundary the empty-waiver can never prove a block is outside range and would never fire", i)
+		}
+		if rp.WaiveAgreementOnMissingData || rp.WaiveAgreementOnEmptyOutsideRetention {
+			anyWaivable = true
+		} else if rp.MinAgreement > 0 {
+			// A never-waivable entry that actually enforces a quota. Entries with
+			// minAgreement<=0 are skipped by anyAgreementQuota /
+			// resultsSatisfyAgreementQuotas (consensus/quota.go), so they enforce
+			// nothing and cannot serve as the floor.
+			haveNeverWaivableFloor = true
+		}
+	}
+	// R9: a policy that opts into a waiver (MissingData or empty-outside-retention)
+	// must keep a floor — at least one never-waivable entry with minAgreement>0 —
+	// so the round can never be reduced to only-waivable quotas that all release
+	// at once.
+	if anyWaivable && !haveNeverWaivableFloor {
+		return fmt.Errorf("consensus.requiredParticipants: a policy using waiveAgreementOnMissingData or waiveAgreementOnEmptyOutsideRetention must also keep at least one never-waivable entry with minAgreement > 0 (the waivable quotas cannot be the only floor)")
+	}
+	// An evidence path that is also ignored would let differing block numbers
+	// collapse into one winner group while the waiver reads the block from a
+	// size-selected response. An ignore path that is an ancestor of the
+	// evidence path strips it too (ignoreFields["receipt"] removes
+	// receipt.blockNumber). Method lookup matches runtime methodFields.
+	for method, evidencePaths := range c.BlockEvidenceFields {
+		ignored, ignoreKey, found := lookupMethodFields(c.IgnoreFields, method)
+		if !found {
+			continue
+		}
+		for _, ep := range evidencePaths {
+			for _, ip := range ignored {
+				if ip == ep || strings.HasPrefix(ep, ip+".") {
+					return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is also listed in ignoreFields[%q]: evidence fields must not be ignored or the waiver's block can disagree with the winning group", method, ep, ignoreKey)
+				}
+			}
+		}
+	}
+	// extractFieldValues reads only "result", a flat field of a result object,
+	// or "*.field" over an array result. A nested path resolves to nothing at
+	// runtime and would silently never waive.
+	for method, paths := range c.BlockEvidenceFields {
+		for _, ep := range paths {
+			if ep == "result" || strings.HasPrefix(ep, "*.") {
+				continue
+			}
+			if strings.Contains(ep, ".") {
+				return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is unsupported: use \"result\", a flat field (e.g. \"blockNumber\"), or an array wildcard \"*.field\"", method, ep)
+			}
+		}
+	}
+	// Smoke-compile the custom-policy eval function so a syntactically broken
+	// selector fails at load time rather than falling closed on every request.
+	if c.CustomPolicy != nil {
+		if strings.TrimSpace(c.CustomPolicy.EvalFunction) == "" {
+			return fmt.Errorf("consensus.customPolicy.evalFunction is required when customPolicy is set")
+		}
+		// Zero is the SetDefaults sentinel (→ 50ms). Negative would disable the
+		// hard wall-clock cap and let a runaway eval hang request goroutines.
+		if c.CustomPolicy.EvalTimeout < 0 {
+			return fmt.Errorf("consensus.customPolicy.evalTimeout must be >= 0 (got %s); omit or use 0 for the default", c.CustomPolicy.EvalTimeout)
+		}
+		if _, err := sobek.Compile("consensus-policy.js", "("+c.CustomPolicy.EvalFunction+")", false); err != nil {
+			return fmt.Errorf("consensus.customPolicy.evalFunction failed to compile: %w", err)
+		}
+	}
+
+	// Validate every named policy the selector can choose from. Selection is
+	// top-level only, so a nested customPolicy/policies on a named policy is
+	// inert — reject it so operators are not misled into thinking it nests.
+	// Extends is resolved in SetDefaults before Validate runs on a live config;
+	// at validation time Extends should already be cleared, but an unresolved
+	// Extends pointing at an unknown/nested base is still rejected here for
+	// callers that Validate without SetDefaults.
+	for name, p := range c.Policies {
+		if p == nil {
+			return fmt.Errorf("consensus.policies[%q] must not be null", name)
+		}
+		if trimmed := strings.TrimSpace(name); trimmed != name {
+			return fmt.Errorf("consensus.policies[%q] has surrounding whitespace: the header value is trimmed on the wire to %q, so it would be indistinguishable from %q — pick a canonical name", name, trimmed, ConsensusDefaultPolicyName)
+		}
+		if name == ConsensusDefaultPolicyName {
+			return fmt.Errorf("consensus.policies[%q] uses the reserved name %q, which labels the fail-closed inline default in the consensus_policy metric and X-ERPC-Consensus-Policy header; pick another name", name, ConsensusDefaultPolicyName)
+		}
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("consensus.policies keys must be non-empty: an empty name is reserved for the inline default selector result and can never be selected")
+		}
+		if p.CustomPolicy != nil || len(p.Policies) > 0 {
+			return fmt.Errorf("consensus.policies[%q] must not itself define customPolicy or policies: selection happens once at the top level", name)
+		}
+		if base := strings.TrimSpace(p.Extends); base != "" {
+			if base == ConsensusDefaultPolicyName {
+				// ok — inline default
+			} else if b, ok := c.Policies[base]; !ok || b == nil {
+				return fmt.Errorf("consensus.policies[%q].extends references unknown base %q", name, base)
+			} else if strings.TrimSpace(b.Extends) != "" {
+				return fmt.Errorf("consensus.policies[%q].extends %q is itself an extends policy; only one-level extends is supported in v1", name, base)
+			}
+		}
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("consensus.policies[%q] is invalid: %w", name, err)
+		}
+	}
+
+	// R10: two policies (the inline default + any named policy) must not share
+	// an S3 misbehaviorsDestination.path unless each colliding policy's
+	// filePattern carries {timestampMs} — without it two exporters resolve the
+	// same object key and overwrite each other.
+	if err := validateConsensusS3PathCollisions(c); err != nil {
+		return err
+	}
+
+	// Named policies share one misbehavior limiter + sitout map (feature §4.4).
+	// Differing punishMisbehavior settings would make first-touch win for the
+	// shared rate limiter — reject that at load so every selectable policy
+	// enforces the same disputeThreshold / disputeWindow / sitOutPenalty.
+	if err := validateConsensusSharedPunishMisbehavior(c); err != nil {
+		return err
 	}
 
 	return nil
+}
+
+// validateConsensusSharedPunishMisbehavior requires the inline default and every
+// named policy to carry identical PunishMisbehavior (including all-nil).
+func validateConsensusSharedPunishMisbehavior(c *ConsensusPolicyConfig) error {
+	if len(c.Policies) == 0 {
+		return nil
+	}
+	type named struct {
+		name string
+		cfg  *PunishMisbehaviorConfig
+	}
+	all := []named{{name: "<default>", cfg: c.PunishMisbehavior}}
+	for name, p := range c.Policies {
+		if p == nil {
+			continue
+		}
+		all = append(all, named{name: name, cfg: p.PunishMisbehavior})
+	}
+	ref := all[0]
+	for _, other := range all[1:] {
+		if punishMisbehaviorEqual(ref.cfg, other.cfg) {
+			continue
+		}
+		return fmt.Errorf("consensus.policies[%q].punishMisbehavior must match consensus.punishMisbehavior (and every other named policy): the misbehavior limiter is shared across policies, so disputeThreshold / disputeWindow / sitOutPenalty cannot differ", other.name)
+	}
+	return nil
+}
+
+func punishMisbehaviorEqual(a, b *PunishMisbehaviorConfig) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.DisputeThreshold == b.DisputeThreshold &&
+		a.DisputeWindow == b.DisputeWindow &&
+		a.SitOutPenalty == b.SitOutPenalty
+}
+
+// validateConsensusS3PathCollisions enforces R10 across the inline default
+// policy and every named policy for both S3 and file destinations that share
+// a path. Shared destinations require `{timestampMs}` and `{policy}` so
+// concurrent exporters cannot overwrite or interleave into the same object/file.
+func validateConsensusS3PathCollisions(c *ConsensusPolicyConfig) error {
+	type policyDest struct {
+		name string
+		dest *MisbehaviorsDestinationConfig
+		kind string // "s3" or "file"
+	}
+	var dests []policyDest
+	collect := func(name string, cfg *ConsensusPolicyConfig) {
+		if cfg == nil || cfg.MisbehaviorsDestination == nil {
+			return
+		}
+		t := strings.ToLower(string(cfg.MisbehaviorsDestination.Type))
+		switch t {
+		case string(MisbehaviorsDestinationTypeS3):
+			dests = append(dests, policyDest{name: name, dest: cfg.MisbehaviorsDestination, kind: "s3"})
+		case string(MisbehaviorsDestinationTypeFile), "":
+			dests = append(dests, policyDest{name: name, dest: cfg.MisbehaviorsDestination, kind: "file"})
+		}
+	}
+	collect(ConsensusDefaultPolicyName, c)
+	for name, p := range c.Policies {
+		collect(name, p)
+	}
+
+	byPath := make(map[string][]policyDest, len(dests))
+	for _, d := range dests {
+		key := d.kind + ":"
+		if d.kind == "s3" {
+			key += canonicalizeS3MisbehaviorPath(d.dest.Path)
+		} else {
+			key += filepath.Clean(d.dest.Path)
+		}
+		byPath[key] = append(byPath[key], d)
+	}
+	for path, group := range byPath {
+		if len(group) < 2 {
+			continue
+		}
+		// {policy} is substituted via ConsensusPolicyObjectKeyComponent —
+		// injective over the raw policy name — so sanitizeForFilename
+		// collisions (e.g. "a/b" vs "a_b") cannot collapse keys/filenames.
+		seenHex := make(map[string]string, len(group))
+		for _, d := range group {
+			label := "S3"
+			if d.kind == "file" {
+				label = "file"
+			}
+			if !strings.Contains(d.dest.FilePattern, "{timestampMs}") {
+				return fmt.Errorf("consensus policies %q and others share the %s misbehaviorsDestination.path %q but %q's filePattern %q does not contain {timestampMs}; without it the exporters overwrite each other's objects", d.name, label, path, d.name, d.dest.FilePattern)
+			}
+			if !strings.Contains(d.dest.FilePattern, "{policy}") {
+				return fmt.Errorf("consensus policies %q and others share the %s misbehaviorsDestination.path %q but %q's filePattern %q does not contain {policy}; without a policy discriminator concurrent exporters can write the same file/object even with {timestampMs}", d.name, label, path, d.name, d.dest.FilePattern)
+			}
+			hexName := ConsensusPolicyObjectKeyComponent(d.name)
+			if prev, ok := seenHex[hexName]; ok {
+				return fmt.Errorf("consensus policies %q and %q share the %s misbehaviorsDestination.path %q and resolve to the same {policy} discriminator %q (ConsensusPolicyObjectKeyComponent must stay injective)", prev, d.name, label, path, hexName)
+			}
+			seenHex[hexName] = d.name
+		}
+	}
+	return nil
+}
+
+// canonicalizeS3MisbehaviorPath normalizes an S3 URI for R10 collision
+// grouping the same way the exporter's parseS3Path treats destinations:
+// lowercase scheme/bucket only, preserve key-prefix case, ensure a non-empty
+// prefix ends with "/". Lowercasing the prefix would falsely collide
+// `s3://bucket/Logs` with `s3://bucket/logs`.
+func canonicalizeS3MisbehaviorPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "s3://") {
+		return lower
+	}
+	rest := trimmed[len("s3://"):] // keep original case for the path portion
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) == 0 || parts[0] == "" {
+		return lower
+	}
+	bucket := strings.ToLower(parts[0])
+	if len(parts) == 1 || parts[1] == "" {
+		return "s3://" + bucket
+	}
+	prefix := parts[1]
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return "s3://" + bucket + "/" + prefix
 }
 
 // Validate validates the MisbehaviorsDestinationConfig
@@ -1620,6 +2075,12 @@ func (n *NetworkConfig) Validate(c *Config) error {
 	if err := validateCacheKeySuffix("network.*.cacheKeySuffix", n.CacheKeySuffix); err != nil {
 		return err
 	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("network.*.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("network.*.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
+	}
 	for i, sr := range n.StaticResponses {
 		if err := sr.Validate(); err != nil {
 			return fmt.Errorf("network.*.staticResponses[%d]: %w", i, err)
@@ -1634,6 +2095,20 @@ func (n *NetworkConfig) Validate(c *Config) error {
 func (n *NetworkDefaults) Validate() error {
 	if n == nil {
 		return nil
+	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("networkDefaults.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("networkDefaults.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
+	}
+	if n.Evm != nil {
+		if err := n.Evm.VirtualFilters.Validate("networkDefaults.evm.virtualFilters"); err != nil {
+			return err
+		}
+		if n.Evm.HeadClockMinInterval.Duration() < 0 {
+			return fmt.Errorf("networkDefaults.evm.headClockMinInterval must be greater than or equal to 0")
+		}
 	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
@@ -1676,16 +2151,19 @@ func (e *EvmNetworkConfig) Validate() error {
 	if e.FallbackFinalityDepth == 0 {
 		return fmt.Errorf("network.*.evm.fallbackFinalityDepth must be greater than 0")
 	}
-	if e.FallbackStatePollerDebounce == 0 {
-		return fmt.Errorf("network.*.evm.fallbackStatePollerDebounce is required")
-	}
 	if e.GetLogsMaxAllowedRange == 0 {
 		return fmt.Errorf("network.*.evm.getLogsMaxAllowedRange must be greater than 0")
+	}
+	if e.HeadClockMinInterval.Duration() < 0 {
+		return fmt.Errorf("network.*.evm.headClockMinInterval must be greater than or equal to 0")
 	}
 	for method := range e.LocalAnswers {
 		if !slices.Contains(LocalAnswerMethods(), method) {
 			return fmt.Errorf("network.*.evm.localAnswers.%s: eRPC has no local answer for this method; one of %v", method, LocalAnswerMethods())
 		}
+	}
+	if q := e.CallGasCapQuorum; q < 0 && q != ServedTipQuorumMajority {
+		return fmt.Errorf("network.*.evm.callGasCapQuorum must be an integer >= 1 or \"majority\"")
 	}
 	if e.ServedTip != nil {
 		if q := e.ServedTip.Quorum; q < 0 && q != ServedTipQuorumMajority {
@@ -1705,10 +2183,37 @@ func (e *EvmNetworkConfig) Validate() error {
 			}
 		}
 	}
+	if ct := e.ChainTracker; ct != nil {
+		if ct.ReorgWindow < 0 {
+			return fmt.Errorf("network.*.evm.chainTracker.reorgWindow must be >= 0")
+		}
+		if ct.MaxBackfill < 0 {
+			return fmt.Errorf("network.*.evm.chainTracker.maxBackfill must be >= 0")
+		}
+	}
+	if err := e.VirtualFilters.Validate("network.*.evm.virtualFilters"); err != nil {
+		return err
+	}
 	if e.SafeBlockSource != "" {
 		if err := ValidatePattern(e.SafeBlockSource); err != nil {
 			return fmt.Errorf("network.*.evm.safeBlockSource has invalid selector %q: %w", e.SafeBlockSource, err)
 		}
+	}
+	return nil
+}
+
+func (vf *EvmVirtualFiltersConfig) Validate(prefix string) error {
+	if vf == nil {
+		return nil
+	}
+	if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
+		return fmt.Errorf("%s.ttl must be >= 1s", prefix)
+	}
+	if vf.MaxBlockSpan < 0 {
+		return fmt.Errorf("%s.maxBlockSpan must be >= 0", prefix)
+	}
+	if vf.ReorgWindow < 0 {
+		return fmt.Errorf("%s.reorgWindow must be >= 0", prefix)
 	}
 	return nil
 }
@@ -1784,6 +2289,9 @@ func (s *SvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 	}
 	if !isValidSvmSegment(s.Cluster) {
 		return fmt.Errorf("upstream.*.svm.cluster '%s' is invalid, must contain only alphanumeric characters, dash, underscore, or dot", s.Cluster)
+	}
+	if s.StatePollerDebounce.Duration() < 0 {
+		return fmt.Errorf("upstream.*.svm.statePollerDebounce must be greater than or equal to 0")
 	}
 	if s.BlockAvailability != nil {
 		if err := s.BlockAvailability.Validate(); err != nil {
@@ -1999,6 +2507,38 @@ func (s *IntegritySettings) validate() error {
 		if oc != nil && oc.OnFailure != "" && !isIntegrityBehavior(oc.OnFailure) {
 			return fmt.Errorf("integrity.checks.%s.onFailure '%s' is invalid (an unknown value silently keeps the default), must be one of: recordOnly | hardReject | off", id, oc.OnFailure)
 		}
+		if id == "nullTxLookup" && oc != nil && len(oc.Params) > 0 {
+			for k, v := range oc.Params {
+				if k != "quorum" {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.%s is not a known param; supported params: quorum", k)
+				}
+				raw := strings.TrimSpace(v)
+				if raw == "" {
+					continue
+				}
+				q, err := strconv.Atoi(raw)
+				if err != nil || q < 2 {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.quorum '%s' is invalid; must be an integer >= 2", v)
+				}
+			}
+		}
+		if id == "getLogsEmptyGate" && oc != nil && len(oc.Params) > 0 {
+			for k, v := range oc.Params {
+				if k != "deprioritizeTags" {
+					return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.%s is not a known param; supported params: deprioritizeTags", k)
+				}
+				raw := strings.TrimSpace(v)
+				if raw == "" {
+					continue
+				}
+				for _, tok := range strings.Split(raw, ",") {
+					tag := strings.TrimSpace(tok)
+					if tag == "" || strings.ContainsAny(tag, " \t\r\n") {
+						return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.deprioritizeTags '%s' is invalid; must be a comma-separated list of non-empty tags without internal whitespace", v)
+					}
+				}
+			}
+		}
 	}
 	if ib := s.InvalidBehavior; ib != nil {
 		if ib.Finalized != "" && !isIntegrityBehavior(ib.Finalized) {
@@ -2011,8 +2551,8 @@ func (s *IntegritySettings) validate() error {
 	if b := s.Budget; b != nil && (b.MaxPerSecond < 0 || b.MaxConcurrent < 0) {
 		return fmt.Errorf("integrity.budget.maxPerSecond/maxConcurrent must be >= 0")
 	}
-	if s.ReorgWindow < 0 {
-		return fmt.Errorf("integrity.reorgWindow must be >= 0")
+	if f := s.Follow; f != nil && f.Interval < 0 {
+		return fmt.Errorf("integrity.follow.interval must be >= 0")
 	}
 	if s.MisbehaviorsDestination != nil {
 		if err := s.MisbehaviorsDestination.Validate(); err != nil {

@@ -13,6 +13,7 @@ package erpc
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"strings"
@@ -73,8 +74,8 @@ func svmCountedMock(host, method string, times int, status int, body string) *at
 // ──────────────────────────────────────────────────────────────────────
 
 // TestSvm_NonRetryableWrite_NeverDispatchedToSecondUpstream is the duplicate-mint
-// / duplicate-broadcast guard, asserted where it actually matters: the network
-// sweep, not the hook in isolation.
+// guard, asserted where it actually matters: the network sweep, not the hook in
+// isolation.
 //
 // HandleUpstreamPostForward gates on svm.IsNonRetryableWriteMethod, which wraps
 // the upstream error as a ClientSideException with retryableTowardNetwork=false
@@ -83,12 +84,13 @@ func svmCountedMock(host, method string, times int, status int, body string) *at
 // was produced, so "the server failed" is NOT permission to run it again.
 //
 //   - requestAirdrop MINTS lamports per call. A second dispatch is a real
-//     duplicate mint. This is the method the fix generalized TO, and it shipped
-//     with no network-level test.
-//   - sendTransaction is the method the fix generalized FROM — kept here so the
-//     generalization cannot silently drop it.
+//     duplicate mint.
 //   - The match is case-insensitive, so a mis-cased method name cannot walk past
 //     the guard.
+//   - Signed transaction broadcasts (sendTransaction / sendRawTransaction) are
+//     cryptographically signature-idempotent and covered by
+//     TestSvm_SendTransaction_FailsOverOnTransientInfraError and
+//     TestSvm_ConsensusBroadcast_SendTransaction, matching EVM eth_sendRawTransaction.
 func TestSvm_NonRetryableWrite_NeverDispatchedToSecondUpstream(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -97,14 +99,12 @@ func TestSvm_NonRetryableWrite_NeverDispatchedToSecondUpstream(t *testing.T) {
 		params string
 	}{
 		{"requestAirdrop", "airdrop", "requestAirdrop", `["pubkey", 1000000000]`},
-		{"sendTransaction", "sendtx", "sendTransaction", `["base64tx"]`},
 		{"mis-cased requestairdrop", "aircase", "requestairdrop", `["pubkey", 1000000000]`},
-		{"sendRawTransaction", "sendraw", "sendRawTransaction", `["base64tx"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// No t.Parallel: gock's mock registry is process-global.
 			util.ResetGock()
-			defer util.ResetGock()
+			t.Cleanup(util.ResetGock)
 
 			h1 := "svm-nrw-" + tc.host + "-rpc1.localhost"
 			h2 := "svm-nrw-" + tc.host + "-rpc2.localhost"
@@ -156,7 +156,7 @@ func TestSvm_NonRetryableWrite_NeverDispatchedToSecondUpstream(t *testing.T) {
 // architecture.
 func TestSvm_ReadMethod_StillFailsOverInTheSameSetup(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	h1 := "svm-nrw-read-rpc1.localhost"
 	h2 := "svm-nrw-read-rpc2.localhost"
@@ -244,7 +244,7 @@ func svmMinimalCachePolicyNetwork(t *testing.T, ctx context.Context, net *Networ
 //     against the same policy — a fix in either direction alone fails this test.
 func TestSvm_MinimalCachePolicy_MovingHeadReadNeverGoesStaleForever(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	host := "svm-stale-rpc1.localhost"
 	util.SetupMocksForSvmStatePoller(host, 1000, 990)
@@ -371,6 +371,7 @@ func setupSvmSelectionPolicyNetwork(t *testing.T, ctx context.Context, upstreamC
 		ctx, &log.Logger, "test", networkConfig,
 		rateLimitersRegistry, upstreamsRegistry, metricsTracker, policyEngine,
 	)
+	stopAtEnd(t, network)
 	require.NoError(t, err)
 
 	upstreamsRegistry.Bootstrap(ctx)
@@ -453,8 +454,9 @@ func svmRepolicy(t *testing.T, net *Network, reg *upstream.UpstreamsRegistry, ct
 //
 // The degradation is a runaway shred-insert lag: the node keeps ingesting shreds
 // (maxShredInsertSlot races ahead) while replay stalls at the processed slot, so
-// getHealth still answers "ok" while every read it serves is stale. That is
-// exactly the failure mode getHealth alone cannot catch.
+// the state probes still answer "ok" while every read it serves is stale. That
+// is exactly the failure mode probe liveness alone cannot catch — the shred-lag
+// clause is what fires here.
 //
 // Recovery is driven by SuggestLatestSlot — the production signal that live
 // traffic observed the node's replay catching up to the shred watermark —
@@ -462,7 +464,7 @@ func svmRepolicy(t *testing.T, net *Network, reg *upstream.UpstreamsRegistry, ct
 // against the 400ms background ticker.
 func TestSvm_UnhealthyUpstream_ExcludedFromRouting(t *testing.T) {
 	util.ResetGock()
-	defer util.ResetGock()
+	t.Cleanup(util.ResetGock)
 
 	h1 := "svm-cordon-rpc1.localhost"
 	h2 := "svm-cordon-rpc2.localhost"
@@ -625,7 +627,7 @@ func TestSvm_HttpStatusClassification_WithJsonRpcErrorBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// No t.Parallel: gock's mock registry is process-global.
 			util.ResetGock()
-			defer util.ResetGock()
+			t.Cleanup(util.ResetGock)
 
 			host := "svm-http-" + tc.host + ".localhost"
 			util.SetupMocksForSvmStatePoller(host, 1000, 990)
@@ -746,7 +748,7 @@ func TestSvm_BareHttpFailure_ClassifiedFromStatusAndFailsOver(t *testing.T) {
 			func() {
 				// No t.Parallel: gock's mock registry is process-global.
 				util.ResetGock()
-				defer util.ResetGock()
+				t.Cleanup(util.ResetGock)
 
 				host := "svm-bare-" + tc.host + ".localhost"
 				util.SetupMocksForSvmStatePoller(host, 1000, 990)
@@ -785,7 +787,7 @@ func TestSvm_BareHttpFailure_ClassifiedFromStatusAndFailsOver(t *testing.T) {
 
 			// --- routing consequence: the request must reach a healthy node ---
 			util.ResetGock()
-			defer util.ResetGock()
+			t.Cleanup(util.ResetGock)
 
 			h1 := "svm-bare-" + tc.host + "-p.localhost"
 			h2 := "svm-bare-" + tc.host + "-s.localhost"
@@ -816,4 +818,382 @@ func TestSvm_BareHttpFailure_ClassifiedFromStatusAndFailsOver(t *testing.T) {
 			require.EqualValues(t, 1, secondary.Load(), "the healthy upstream must serve the request")
 		})
 	}
+}
+
+// TestSvm_ReadMethod_32003CacheUnavailable_FailsOver verifies that a -32003
+// proxy cache outage on a read method (such as getProgramAccounts) fails over
+// to a healthy upstream, while -32003 on sendTransaction still stops failover.
+func TestSvm_ReadMethod_32003CacheUnavailable_FailsOver(t *testing.T) {
+	t.Run("getProgramAccounts fails over on -32003 cache unavailable", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-32003-gpa-rpc1.localhost"
+		h2 := "svm-32003-gpa-rpc2.localhost"
+		util.SetupMocksForSvmStatePoller(h1, 1000, 990)
+		util.SetupMocksForSvmStatePoller(h2, 1000, 990)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		primary := svmCountedMock(h1, "getProgramAccounts", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Cache not available for: getProgramAccounts"}}`)
+		secondary := svmCountedMock(h2, "getProgramAccounts", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":[{"pubkey":"11111111111111111111111111111111"}]}}`)
+
+		net := setupTestSvmNetwork(t, ctx, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"getProgramAccounts","params":["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",{"encoding":"base64","withContext":true}]}`))
+		resp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err, "getProgramAccounts -32003 cache error must fail over to healthy upstream")
+		require.NotNil(t, resp)
+
+		jrr, jerr := resp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		require.Contains(t, string(jrr.GetResultBytes()), "11111111111111111111111111111111")
+		require.EqualValues(t, 1, primary.Load(), "primary must be tried once")
+		require.EqualValues(t, 1, secondary.Load(), "healthy secondary must serve the failover request")
+	})
+
+	t.Run("sendTransaction -32003 stays non-retryable", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-32003-tx-rpc1.localhost"
+		h2 := "svm-32003-tx-rpc2.localhost"
+		util.SetupMocksForSvmStatePoller(h1, 1000, 990)
+		util.SetupMocksForSvmStatePoller(h2, 1000, 990)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		primary := svmCountedMock(h1, "sendTransaction", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"Transaction signature verification failure"}}`)
+		secondary := svmCountedMock(h2, "sendTransaction", 0, 200,
+			`{"jsonrpc":"2.0","id":1,"result":"DuplicateSig"}`)
+
+		net := setupTestSvmNetwork(t, ctx, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx"]}`))
+		_, err := svmProjectForward(ctx, net, req)
+		require.Error(t, err)
+		require.EqualValues(t, 1, primary.Load())
+		require.Zero(t, secondary.Load(), "sendTransaction -32003 must never fail over to a second upstream")
+		require.EqualValues(t, -32003, svmClientErrorCode(t, req, err))
+	})
+}
+
+// TestSvm_ConsensusBroadcast_SendTransaction verifies the full network pipeline for
+// Solana 1-of-3 broadcast consensus:
+//   - Fast transient errors (503 / 429) on sibling consensus slots stay retryable
+//     infra faults and never short-circuit a slower valid signature from another
+//     broadcast slot.
+//   - An AlreadyProcessed preflight rejection converts to an idempotent success
+//     carrying the signed transaction's primary base58 signature.
+func TestSvm_ConsensusBroadcast_SendTransaction(t *testing.T) {
+	broadcastFailsafe := func(cfg *common.NetworkConfig) {
+		cfg.Failsafe = []*common.FailsafeConfig{
+			{
+				MatchMethod: "sendTransaction|sendRawTransaction",
+				Hedge:       &common.HedgePolicyConfig{MaxCount: -1},
+				Retry:       &common.RetryPolicyConfig{MaxAttempts: 3},
+				Consensus: &common.ConsensusPolicyConfig{
+					MaxParticipants:         3,
+					AgreementThreshold:      1,
+					FireAndForget:           true,
+					DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
+					LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+				},
+			},
+		}
+	}
+
+	t.Run("fast 503 and 429 do not short-circuit slower acceptance", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-cb-rpc1.localhost"
+		h2 := "svm-cb-rpc2.localhost"
+		h3 := "svm-cb-rpc3.localhost"
+		for _, h := range []string{h1, h2, h3} {
+			util.SetupMocksForSvmStatePoller(h, 1000, 990)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wantSig := "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+		h1Hits := svmCountedMock(h1, "sendTransaction", 0, http.StatusServiceUnavailable,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Service unavailable"}}`)
+		h2Hits := &atomic.Int64{}
+		gock.New("http://" + h2).Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != h2 || !strings.Contains(util.SafeReadBody(r), `"method":"sendTransaction"`) {
+					return false
+				}
+				h2Hits.Add(1)
+				return true
+			}).
+			Reply(http.StatusOK).
+			Delay(80 * time.Millisecond).
+			BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, wantSig))
+		h3Hits := svmCountedMock(h3, "sendTransaction", 0, http.StatusTooManyRequests,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`)
+
+		net := setupTestSvmNetworkWithConfig(t, ctx, broadcastFailsafe, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+			svmUpstreamConfig("rpc3", h3),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2", "rpc3")
+
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx",{"encoding":"base64"}]}`))
+		resp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		jrr, jerr := resp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		assert.Equal(t, fmt.Sprintf("%q", wantSig), string(jrr.GetResultBytes()))
+		assert.GreaterOrEqual(t, h2Hits.Load(), int64(1), "slower accepting lane must be awaited")
+		require.Eventually(t, func() bool {
+			return h1Hits.Load() >= 1 && h3Hits.Load() >= 1
+		}, time.Second, 10*time.Millisecond)
+		// Let fire-and-forget sibling goroutines finish against gock before ResetGock.
+		time.Sleep(50 * time.Millisecond)
+	})
+
+	t.Run("AlreadyProcessed converts to idempotent success with signed primary signature", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		h1 := "svm-cb-idem-rpc1.localhost"
+		h2 := "svm-cb-idem-rpc2.localhost"
+		for _, h := range []string{h1, h2} {
+			util.SetupMocksForSvmStatePoller(h, 1000, 990)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// Minimal signed Solana wire tx: 1 signature (64 bytes of 0x01) + 4-byte message stub.
+		wire := make([]byte, 1+64+4)
+		wire[0] = 1
+		for i := 1; i <= 64; i++ {
+			wire[i] = 0x01
+		}
+		wire[65] = 0x01
+		txB64 := base64.StdEncoding.EncodeToString(wire)
+
+		alreadyProcessedBody := `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Transaction simulation failed: This transaction has already been processed","data":{"err":"AlreadyProcessed"}}}`
+		svmCountedMock(h1, "sendTransaction", 0, http.StatusOK, alreadyProcessedBody)
+		svmCountedMock(h2, "sendTransaction", 0, http.StatusOK, alreadyProcessedBody)
+
+		net := setupTestSvmNetworkWithConfig(t, ctx, broadcastFailsafe, []*common.UpstreamConfig{
+			svmUpstreamConfig("rpc1", h1),
+			svmUpstreamConfig("rpc2", h2),
+		})
+		net.PinUpstreamOrderForTest("rpc1", "rpc2")
+
+		req := common.NewNormalizedRequest(fmt.Appendf(nil,
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":[%q,{"encoding":"base64"}]}`, txB64))
+		resp, err := svmProjectForward(ctx, net, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		jrr, jerr := resp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		rawSig := jrr.GetResultBytes()
+		// 64 bytes of 0x01 encoded in base58.
+		const wantIdempotentSig = `"2AXDGYSE4f2sz7tvMMzyHvUfcoJmxudvdhBcmiUSo6ijwfYmfZYsKRxboQMPh3R4kUhXRVdtSXFXMheka4Rc4P2"`
+		assert.Equal(t, wantIdempotentSig, string(rawSig))
+		assert.True(t, common.IsValidTxBroadcastAck("sendTransaction", rawSig),
+			"expected valid base58 signature, got %s", string(rawSig))
+	})
+}
+
+// TestSvm_ConsensusBroadcast_RequiredParticipants_ThreeLanes proves the full
+// unified consensus broadcast path end-to-end:
+//   - A write-only staked upstream (skipStatePoller, routing.probe: off,
+//     ignoreMethods: ["*"], allowMethods: ["sendTransaction", "sendRawTransaction"])
+//     remains eligible for sends and receives zero read traffic.
+//   - consensus.requiredParticipants front-loads all three tagged write lanes
+//     ahead of higher-ranked untagged upstreams without custom selectionPolicy JS.
+//   - When tagged lanes fail transiently (429/503), consensus degrades gracefully
+//     (best-effort quota) and fails over to the remaining healthy standby lane.
+func TestSvm_ConsensusBroadcast_RequiredParticipants_ThreeLanes(t *testing.T) {
+	const validSig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+
+	threeLaneConfig := func(cfg *common.NetworkConfig) {
+		cfg.SelectionPolicy = &common.SelectionPolicyConfig{
+			EvalInterval:         common.Duration(50 * time.Millisecond),
+			DisableTickerForTest: true,
+			EvalFunc: `(upstreams, ctx) => upstreams
+				.removeCordoned()
+				.excludeIf(blockNumberLagAbove(16), { probe: false })
+				.whenEmpty(() => upstreams)
+				.sortByScore(PREFER_FASTEST)`,
+		}
+		cfg.Failsafe = []*common.FailsafeConfig{
+			{
+				MatchMethod: "sendTransaction|sendRawTransaction",
+				Hedge:       &common.HedgePolicyConfig{MaxCount: -1},
+				Retry:       &common.RetryPolicyConfig{MaxAttempts: 3},
+				Consensus: &common.ConsensusPolicyConfig{
+					MaxParticipants:         3,
+					AgreementThreshold:      1,
+					FireAndForget:           true,
+					DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
+					LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+					RequiredParticipants: []*common.ConsensusRequiredParticipant{
+						{Tag: "send:staked", MinParticipants: 1},
+						{Tag: "send:primary", MinParticipants: 1},
+						{Tag: "send:independent", MinParticipants: 1},
+					},
+				},
+			},
+			{
+				MatchMethod: "*",
+				Retry:       &common.RetryPolicyConfig{MaxAttempts: 2},
+			},
+		}
+	}
+
+	makeUpstreams := func(stakedHost, primaryHost, indepHost, standbyHost string) []*common.UpstreamConfig {
+		skipPoller := true
+		staked := svmUpstreamConfig("lane-staked", stakedHost)
+		staked.Tags = []string{"send:staked"}
+		staked.IgnoreMethods = []string{"*"}
+		staked.AllowMethods = []string{"sendTransaction", "sendRawTransaction"}
+		staked.Svm.SkipStatePoller = &skipPoller
+		staked.Routing = &common.UpstreamRoutingConfig{Probe: common.ProbeModeOff}
+
+		primary := svmUpstreamConfig("lane-primary", primaryHost)
+		primary.Tags = []string{"send:primary"}
+
+		indep := svmUpstreamConfig("lane-independent", indepHost)
+		indep.Tags = []string{"send:independent"}
+
+		standby := svmUpstreamConfig("lane-standby", standbyHost)
+
+		// Put standby first intentionally to prove requiredParticipants overrides score order.
+		return []*common.UpstreamConfig{standby, indep, primary, staked}
+	}
+
+	t.Run("front-loads three tagged lanes for writes and keeps staked off reads", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		hStaked := "svm-3lane-staked.localhost"
+		hPrimary := "svm-3lane-primary.localhost"
+		hIndep := "svm-3lane-indep.localhost"
+		hStandby := "svm-3lane-standby.localhost"
+		// Only non-skipStatePoller upstreams need full state poller mocks; the
+		// write-only staked upstream only answers bootstrap getGenesisHash and
+		// must issue zero getSlot polls when skipStatePoller is true.
+		for _, h := range []string{hPrimary, hIndep, hStandby} {
+			util.SetupMocksForSvmStatePoller(h, 1000, 990)
+		}
+		svmCountedMock(hStaked, "getGenesisHash", 0, http.StatusOK,
+			`{"jsonrpc":"2.0","id":1,"result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}`)
+		stakedSlotPolls := svmCountedMock(hStaked, "getSlot", 0, http.StatusOK,
+			`{"jsonrpc":"2.0","id":1,"result":1000}`)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		stakedReadHits := svmCountedMock(hStaked, "getBalance", 0, http.StatusOK,
+			`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":1}}`)
+		standbyReadHits := svmCountedMock(hStandby, "getBalance", 0, http.StatusOK,
+			`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1000},"value":42}}`)
+
+		stakedSendHits := svmCountedMock(hStaked, "sendTransaction", 0, http.StatusOK,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
+		primarySendHits := svmCountedMock(hPrimary, "sendTransaction", 0, http.StatusOK,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
+		indepSendHits := svmCountedMock(hIndep, "sendTransaction", 0, http.StatusOK,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
+		standbySendHits := svmCountedMock(hStandby, "sendTransaction", 0, http.StatusOK,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
+
+		net := setupTestSvmNetworkWithConfig(t, ctx, threeLaneConfig, makeUpstreams(hStaked, hPrimary, hIndep, hStandby))
+		net.PinUpstreamOrderForTest("lane-standby", "lane-independent", "lane-primary", "lane-staked")
+
+		// 1. Read traffic must never touch the write-only staked upstream.
+		readResp, readErr := svmProjectForward(ctx, net, common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["11111111111111111111111111111111"]}`)))
+		require.NoError(t, readErr)
+		require.NotNil(t, readResp)
+		assert.Zero(t, stakedReadHits.Load(), "write-only staked upstream must never receive read traffic")
+		assert.EqualValues(t, 1, standbyReadHits.Load(), "read should follow pinned selection order")
+
+		// 2. Write traffic must fan out upfront to all three requiredParticipants lanes.
+		writeResp, writeErr := svmProjectForward(ctx, net, common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx",{"encoding":"base64"}]}`)))
+		require.NoError(t, writeErr)
+		require.NotNil(t, writeResp)
+		jrr, jerr := writeResp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		assert.Equal(t, fmt.Sprintf("%q", validSig), string(jrr.GetResultBytes()))
+
+		require.Eventually(t, func() bool {
+			return stakedSendHits.Load() >= 1 && primarySendHits.Load() >= 1 && indepSendHits.Load() >= 1
+		}, time.Second, 10*time.Millisecond,
+			"fireAndForget 3-lane consensus must dispatch to staked, primary, and independent lanes upfront")
+		assert.Zero(t, stakedSlotPolls.Load(), "skipStatePoller staked upstream must issue zero getSlot polls")
+		assert.Zero(t, standbySendHits.Load(), "untagged standby lane should not take happy-path traffic when 3 tagged lanes succeed")
+	})
+
+	t.Run("degrades gracefully to untagged standby when all three tagged lanes fail transiently", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		hStaked := "svm-3lane-fo-staked.localhost"
+		hPrimary := "svm-3lane-fo-primary.localhost"
+		hIndep := "svm-3lane-fo-indep.localhost"
+		hStandby := "svm-3lane-fo-standby.localhost"
+		for _, h := range []string{hPrimary, hIndep, hStandby} {
+			util.SetupMocksForSvmStatePoller(h, 1000, 990)
+		}
+		svmCountedMock(hStaked, "getGenesisHash", 0, http.StatusOK,
+			`{"jsonrpc":"2.0","id":1,"result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}`)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		stakedHits := svmCountedMock(hStaked, "sendTransaction", 0, http.StatusTooManyRequests,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`)
+		primaryHits := svmCountedMock(hPrimary, "sendTransaction", 0, http.StatusServiceUnavailable,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"service unavailable"}}`)
+		indepHits := svmCountedMock(hIndep, "sendTransaction", 0, http.StatusBadGateway,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"bad gateway"}}`)
+		standbyHits := svmCountedMock(hStandby, "sendTransaction", 0, http.StatusOK,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%q}`, validSig))
+
+		net := setupTestSvmNetworkWithConfig(t, ctx, threeLaneConfig, makeUpstreams(hStaked, hPrimary, hIndep, hStandby))
+		net.PinUpstreamOrderForTest("lane-standby", "lane-independent", "lane-primary", "lane-staked")
+
+		writeResp, writeErr := svmProjectForward(ctx, net, common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":["base64tx",{"encoding":"base64"}]}`)))
+		require.NoError(t, writeErr, "best-effort requiredParticipants must fail over to healthy untagged standby")
+		require.NotNil(t, writeResp)
+		jrr, jerr := writeResp.JsonRpcResponse()
+		require.NoError(t, jerr)
+		assert.Equal(t, fmt.Sprintf("%q", validSig), string(jrr.GetResultBytes()))
+		assert.GreaterOrEqual(t, stakedHits.Load(), int64(1))
+		assert.GreaterOrEqual(t, primaryHits.Load(), int64(1))
+		assert.GreaterOrEqual(t, indepHits.Load(), int64(1))
+		assert.GreaterOrEqual(t, standbyHits.Load(), int64(1), "standby peer must serve the failover send")
+		// Let fire-and-forget sibling goroutines finish against gock before ResetGock.
+		time.Sleep(50 * time.Millisecond)
+	})
 }

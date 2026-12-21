@@ -43,13 +43,27 @@ func setupTest(clusterKey string) (*sharedStateRegistry, *MockConnector, context
 	return registry, connector, context.Background()
 }
 
+// waitBackgroundPush waits until the counter's background push loop has
+// ended with no push pending, so mock expectations on its remote calls hold
+// however slowly the scheduler runs it.
+func waitBackgroundPush(t *testing.T, c *counterInt64) {
+	t.Helper()
+	assert.Eventually(t, func() bool {
+		if !c.bgPushInProgress.TryLock() {
+			return false
+		}
+		c.bgPushInProgress.Unlock()
+		return !c.bgPushRequested.Load()
+	}, 10*time.Second, time.Millisecond, "background push never ended")
+}
+
 func TestSharedStateRegistry_UpdateCounter_Success(t *testing.T) {
 	registry, connector, ctx := setupTest("my-dev")
 
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -60,9 +74,9 @@ func TestSharedStateRegistry_UpdateCounter_Success(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	assert.Equal(t, int64(10), result)
 
 	// Wait for background push goroutine to complete all operations (Lock, Get, Set, Unlock)
@@ -76,7 +90,7 @@ func TestSharedStateRegistry_UpdateCounter_Success(t *testing.T) {
 func TestSharedStateRegistry_UpdateCounter_LockFailure(t *testing.T) {
 	registry, connector, ctx := setupTest("my-dev")
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).
 		Return(nil, errors.New("lock acquisition failed"))
 	// Background push now publishes the current value even if lock acquisition fails.
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test", mock.Anything).Return(nil)
@@ -86,9 +100,9 @@ func TestSharedStateRegistry_UpdateCounter_LockFailure(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	assert.Equal(t, int64(10), result) // Should fall back to local update
 
 	// Remote push happens asynchronously.
@@ -103,7 +117,7 @@ func TestSharedStateRegistry_UpdateCounter_GetFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(""), errors.New("get failed"))
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -114,9 +128,9 @@ func TestSharedStateRegistry_UpdateCounter_GetFailure(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	assert.Equal(t, int64(10), result) // Should fall back to local update
 
 	// Remote push happens asynchronously.
@@ -132,7 +146,7 @@ func TestSharedStateRegistry_UpdateCounter_SetFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).
@@ -145,9 +159,9 @@ func TestSharedStateRegistry_UpdateCounter_SetFailure(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	assert.Equal(t, int64(10), result) // Should fall back to local update
 
 	time.Sleep(10 * time.Millisecond)
@@ -162,7 +176,7 @@ func TestSharedStateRegistry_UpdateCounter_PublishFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -174,9 +188,9 @@ func TestSharedStateRegistry_UpdateCounter_PublishFailure(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	assert.Equal(t, int64(10), result) // Should fall back to local update
 
 	time.Sleep(10 * time.Millisecond)
@@ -192,7 +206,7 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 	lock.On("Unlock", mock.Anything).Return(nil)
 
 	remoteUpdatedAt := time.Now().UnixMilli() + 10_000
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(fmt.Sprintf(`{"v":15,"t":%d,"b":"test"}`, remoteUpdatedAt)), nil)
 	// Background publish is best-effort and may run multiple times.
@@ -203,9 +217,9 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
-	result := counter.TryUpdate(ctx, 10)
+	result := counter.TryUpdate(ctx, 10, time.Now())
 	// Foreground path is local-only; remote reconciliation happens in background.
 	assert.Equal(t, int64(10), result)
 
@@ -213,6 +227,10 @@ func TestSharedStateRegistry_UpdateCounter_RemoteHigherValue(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return counter.GetValue() == int64(15)
 	}, 500*time.Millisecond, 10*time.Millisecond)
+	// The remote writer's clock runs 10s ahead; freshness reads this
+	// instance's receive time (spec §14).
+	assert.WithinDuration(t, time.Now(), counter.ReportAt(), time.Second)
+	assert.Less(t, counter.ReportAt().UnixMilli(), remoteUpdatedAt-5_000)
 
 	connector.AssertExpectations(t)
 	lock.AssertExpectations(t)
@@ -223,7 +241,7 @@ func TestSharedStateRegistry_UpdateCounter_ConcurrentUpdates(t *testing.T) {
 
 	// Remote push is best-effort and deduped; for this test we only care about local correctness.
 	// Provide an optional Lock expectation to avoid unexpected-call panics if a background push runs.
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).
 		Return(nil, errors.New("lock acquisition failed")).Maybe()
 	// Background push also publishes best-effort for fast propagation.
 	connector.On("PublishCounterInt64", mock.Anything, "my-dev/test", mock.Anything).
@@ -234,20 +252,20 @@ func TestSharedStateRegistry_UpdateCounter_ConcurrentUpdates(t *testing.T) {
 		key:              "my-dev/test",
 		ignoreRollbackOf: 1024,
 	}
-	counter.value.Store(5)
+	counter.storeValue(5)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func(val int64) {
 			defer wg.Done()
-			counter.TryUpdate(ctx, val)
+			counter.TryUpdate(ctx, val, time.Now())
 		}(int64(i + 10))
 	}
 
 	wg.Wait()
 
-	assert.Equal(t, int64(19), counter.value.Load())
+	assert.Equal(t, int64(19), counter.GetValue())
 }
 
 func TestSharedStateRegistry_GetCounterInt64_WatchSetup(t *testing.T) {
@@ -276,7 +294,7 @@ func TestSharedStateRegistry_GetCounterInt64_WatchFailure(t *testing.T) {
 	lock := &MockLock{}
 	lock.On("Unlock", mock.Anything).Return(nil).Times(1)
 
-	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything).Return(lock, nil)
+	connector.On("Lock", mock.Anything, "my-dev/test", mock.Anything, mock.Anything).Return(lock, nil)
 	connector.On("Get", mock.Anything, ConnectorMainIndex, "my-dev/test", "value", nil).
 		Return([]byte(`{"v":5,"t":1,"b":"test"}`), nil)
 	connector.On("Set", mock.Anything, "my-dev/test", "value", mock.Anything, mock.Anything).Return(nil)
@@ -287,6 +305,6 @@ func TestSharedStateRegistry_GetCounterInt64_WatchFailure(t *testing.T) {
 
 	counter := registry.GetCounterInt64("test", 1024)
 	assert.NotNil(t, counter)
-	counter.TryUpdate(context.Background(), 42)
+	counter.TryUpdate(context.Background(), 42, time.Now())
 	assert.Equal(t, int64(42), counter.GetValue()) // Should still work with local value
 }

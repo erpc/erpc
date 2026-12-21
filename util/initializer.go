@@ -45,14 +45,15 @@ func (s TaskState) String() string {
 }
 
 type BootstrapTask struct {
-	Name        string
-	Fn          func(ctx context.Context) error // Must respect ctx.Done()
-	state       atomic.Int32                    // TaskState
-	lastErr     atomic.Value                    // error
-	lastAttempt atomic.Value                    // time.Time
-	ctxCancel   atomic.Value                    // context.CancelFunc
-	doneVal     atomic.Value                    // chan struct{}
-	attempts    atomic.Int32
+	Name         string
+	Fn           func(ctx context.Context) error // Must respect ctx.Done()
+	state        atomic.Int32                    // TaskState
+	lastErr      atomic.Value                    // error
+	lastAttempt  atomic.Value                    // time.Time
+	lastFinished atomic.Value                    // time.Time
+	ctxCancel    atomic.Value                    // context.CancelFunc
+	doneVal      atomic.Value                    // chan struct{}
+	attempts     atomic.Int32
 	// attemptMu makes "claim Running + bump attempts" and "check attempt id +
 	// leave Running" atomic, so a superseded attempt cannot finish the next one.
 	attemptMu sync.Mutex
@@ -164,15 +165,15 @@ func (t *BootstrapTask) startAttempt(from TaskState) (int32, bool) {
 func (t *BootstrapTask) finishAttempt(attemptID int32, terminal TaskState, err error) bool {
 	t.attemptMu.Lock()
 	defer t.attemptMu.Unlock()
-	if t.attempts.Load() != attemptID {
-		return false
-	}
-	// #nosec G115 - We know TaskState is small enough that int->int32 won't overflow
-	if !t.state.CompareAndSwap(int32(TaskRunning), int32(terminal)) {
+	if t.attempts.Load() != attemptID || TaskState(t.state.Load()) != TaskRunning {
 		return false
 	}
 	t.lastErr.Store(wrappedError{err: err})
-	return true
+	if terminal == TaskFailed || terminal == TaskTimedOut {
+		t.lastFinished.Store(time.Now())
+	}
+	// #nosec G115 - We know TaskState is small enough that int->int32 won't overflow
+	return t.state.CompareAndSwap(int32(TaskRunning), int32(terminal))
 }
 
 type InitializerConfig struct {
@@ -189,14 +190,30 @@ type Initializer struct {
 	attempts atomic.Int32
 	tasks    sync.Map
 	tasksMu  sync.Mutex
+	// runs runs every task attempt; Wait waits for them.
+	runs Goroutines
 
 	autoRetryActive atomic.Bool
 	cancelAutoRetry atomic.Value // context.CancelFunc
+	wakeAutoRetry   chan struct{}
 	autoRetryWg     sync.WaitGroup
+	stopMu          sync.Mutex
+	stopped         atomic.Bool
 
 	conf *InitializerConfig
 
 	StateUpdates chan InitializationState
+}
+
+// Wait waits, once appCtx ended, until no task attempt or auto-retry loop
+// runs; none starts after.
+func (i *Initializer) Wait() {
+	// Marked under stopMu, as Stop does, so no loop is added once Wait runs.
+	i.stopMu.Lock()
+	i.stopped.Store(true)
+	i.stopMu.Unlock()
+	i.autoRetryWg.Wait()
+	i.runs.Wait()
 }
 
 func NewInitializer(appCtx context.Context, logger *zerolog.Logger, conf *InitializerConfig) *Initializer {
@@ -214,6 +231,7 @@ func NewInitializer(appCtx context.Context, logger *zerolog.Logger, conf *Initia
 		logger:          logger,
 		attempts:        atomic.Int32{},
 		autoRetryActive: atomic.Bool{},
+		wakeAutoRetry:   make(chan struct{}, 1),
 		conf:            conf,
 	}
 }
@@ -224,21 +242,36 @@ func (i *Initializer) ExecuteTasks(ctx context.Context, tasks ...*BootstrapTask)
 	if len(tasks) == 0 {
 		return nil
 	}
+	if i.stopped.Load() {
+		return fmt.Errorf("initializer stopped")
+	}
 
 	i.tasksMu.Lock()
+	if i.stopped.Load() {
+		i.tasksMu.Unlock()
+		return fmt.Errorf("initializer stopped")
+	}
 	tasksToWait := make([]*BootstrapTask, 0, len(tasks))
+	addedNew := false
 	for _, task := range tasks {
 		actual, existed := i.tasks.LoadOrStore(task.Name, task)
+		if !existed {
+			addedNew = true
+		}
 		bts := actual.(*BootstrapTask)
 		i.logger.Debug().Bool("existed", existed).Int32("state", bts.state.Load()).Str("task", task.Name).Msg("executing task")
 		tasksToWait = append(tasksToWait, bts)
 	}
 	i.tasksMu.Unlock()
 
-	i.ensureAutoRetryIfEnabled()
-	i.attemptRemainingTasks(true)
+	started := i.attemptRemainingTasks(true)
+	if addedNew || len(started) > 0 {
+		i.ensureAutoRetryIfEnabled()
+		i.notifyAutoRetry()
+		return i.waitForTasks(ctx, true, tasksToWait...)
+	}
 
-	return i.waitForTasks(ctx, tasksToWait...)
+	return i.waitForTasks(ctx, false, tasksToWait...)
 }
 
 func (i *Initializer) WaitForTasks(ctx context.Context) error {
@@ -247,12 +280,12 @@ func (i *Initializer) WaitForTasks(ctx context.Context) error {
 		allTasks = append(allTasks, value.(*BootstrapTask))
 		return true
 	})
-	return i.waitForTasks(ctx, allTasks...)
+	return i.waitForTasks(ctx, true, allTasks...)
 }
 
 // Wait for a set of tasks to complete or ctx to expire. Waits run in
 // parallel so one hung task cannot consume the budget of the others.
-func (i *Initializer) waitForTasks(ctx context.Context, tasks ...*BootstrapTask) error {
+func (i *Initializer) waitForTasks(ctx context.Context, logWarn bool, tasks ...*BootstrapTask) error {
 	if len(tasks) == 0 {
 		return nil
 	}
@@ -292,7 +325,11 @@ func (i *Initializer) waitForTasks(ctx context.Context, tasks ...*BootstrapTask)
 	}
 	if len(errs) > 0 {
 		total := len(tasks)
-		i.logger.Warn().Errs("tasks", errs).Msgf("initialization failed: %d/%d tasks failed", len(errs), total)
+		if logWarn {
+			i.logger.Warn().Errs("tasks", errs).Msgf("initialization failed: %d/%d tasks failed", len(errs), total)
+		} else {
+			i.logger.Debug().Errs("tasks", errs).Msgf("initialization failed (cached): %d/%d tasks failed", len(errs), total)
+		}
 		// Keep the tasks' own errors reachable for typed error checks.
 		if len(errs) == 1 {
 			return errs[0]
@@ -329,31 +366,114 @@ func (i *Initializer) retryBackoff(attempts int32) time.Duration {
 	return time.Duration(d)
 }
 
-// taskReadyForRetry reports whether a failed/timed-out task's backoff has
-// elapsed since its last attempt. A task with no recorded attempt is always
-// ready (it has effectively never run).
-func (i *Initializer) taskReadyForRetry(t *BootstrapTask) bool {
-	lastAttempt, ok := t.lastAttempt.Load().(time.Time)
-	if !ok || lastAttempt.IsZero() {
-		return true
+// taskBackoffAnchor returns when the task's last attempt finished (falling back
+// to when it started if no finish time was recorded). Anchoring backoff on finish
+// prevents a task whose attempt duration exceeds RetryMinDelay from retrying with
+// zero delay.
+func (i *Initializer) taskBackoffAnchor(t *BootstrapTask) time.Time {
+	if finished, ok := t.lastFinished.Load().(time.Time); ok && !finished.IsZero() {
+		return finished
 	}
-	return time.Since(lastAttempt) >= i.retryBackoff(t.attempts.Load())
+	if started, ok := t.lastAttempt.Load().(time.Time); ok {
+		return started
+	}
+	return time.Time{}
 }
 
-// attemptRemainingTasks tries to run any tasks in Pending, Failed or TimedOut states again.
+// taskReadyForRetry reports whether a failed/timed-out task's backoff has
+// elapsed since its last attempt finished. A task with no recorded attempt is
+// always ready (it has effectively never run).
+func (i *Initializer) taskReadyForRetry(t *BootstrapTask) bool {
+	anchor := i.taskBackoffAnchor(t)
+	if anchor.IsZero() {
+		return true
+	}
+	return time.Since(anchor) >= i.retryBackoff(t.attempts.Load())
+}
+
+// nextRetryDelay computes how long the auto-retry loop should sleep before the
+// earliest non-terminal task becomes eligible for another attempt. Using per-task
+// backoff keeps a newly added failing task on a short initial retry cadence even
+// when an older persistently-failing task has backed off to RetryMaxDelay.
+func (i *Initializer) nextRetryDelay() time.Duration {
+	minDelay := i.conf.RetryMinDelay
+	if minDelay <= 0 {
+		minDelay = 3 * time.Second
+	}
+	maxDelay := i.conf.RetryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = 130 * time.Second
+	}
+
+	var best time.Duration
+	haveDelay := false
+	haveRunning := false
+	now := time.Now()
+
+	i.tasks.Range(func(_, value interface{}) bool {
+		t := value.(*BootstrapTask)
+		switch TaskState(t.state.Load()) {
+		case TaskPending:
+			best = 0
+			haveDelay = true
+			return false
+		case TaskFailed, TaskTimedOut:
+			anchor := i.taskBackoffAnchor(t)
+			var rem time.Duration
+			if !anchor.IsZero() {
+				rem = i.retryBackoff(t.attempts.Load()) - now.Sub(anchor)
+				if rem < 0 {
+					rem = 0
+				}
+			}
+			if !haveDelay || rem < best {
+				best = rem
+				haveDelay = true
+			}
+		case TaskRunning:
+			haveRunning = true
+		}
+		return true
+	})
+
+	if !haveDelay {
+		if haveRunning {
+			return minDelay
+		}
+		return 0
+	}
+	if best > maxDelay {
+		return maxDelay
+	}
+	return best
+}
+
+func (i *Initializer) notifyAutoRetry() {
+	if i.wakeAutoRetry == nil {
+		return
+	}
+	select {
+	case i.wakeAutoRetry <- struct{}{}:
+	default:
+	}
+}
+
+// attemptRemainingTasks tries to run any tasks in Pending, Failed or TimedOut states again,
+// returning the slice of tasks actually started by this call.
 // This function must use appContext to avoid premature cancellation of tasks when caller context is cancelled.
 // The correct way to enforce timeout is to pass appropriate context to "waitForTasks()" function.
 // To enforce timeout of task execution set proper TaskTimeout in InitializerConfig.
 // To cancel a running task, use MarkTaskAsFailed() function instead.
 //
 // respectBackoff gates re-attempts of already-failed/timed-out tasks behind
-// their per-task retry backoff. The request path (ExecuteTasks) sets it true so
-// a flood of requests for a not-yet-ready network cannot re-execute a failing
-// task on every request. The auto-retry loop sets it false because it already
-// paces itself, so it remains the authoritative driver of retry cadence.
-func (i *Initializer) attemptRemainingTasks(respectBackoff bool) {
+// their per-task retry backoff so both the request path (ExecuteTasks) and the
+// background auto-retry loop pace each task independently.
+func (i *Initializer) attemptRemainingTasks(respectBackoff bool) []*BootstrapTask {
 	i.tasksMu.Lock()
 	defer i.tasksMu.Unlock()
+	if i.stopped.Load() {
+		return nil
+	}
 
 	var tasksToRun []*BootstrapTask
 
@@ -363,14 +483,6 @@ func (i *Initializer) attemptRemainingTasks(respectBackoff bool) {
 		t := value.(*BootstrapTask)
 		state := TaskState(t.state.Load())
 		if state == TaskPending || state == TaskFailed || state == TaskTimedOut {
-			// Gate re-attempts of already-failed/timed-out tasks behind their
-			// retry backoff. ExecuteTasks (hence this function) runs on every
-			// request for a not-yet-ready network, so without this gate a
-			// permanently-failing task (e.g. a lazy-loaded network that resolves
-			// to zero upstreams) is re-executed on every single request — burning
-			// CPU and flooding logs. Pending tasks have never run, so they always
-			// start immediately. The auto-retry loop passes respectBackoff=false
-			// because it already paces its own cadence.
 			if respectBackoff && (state == TaskFailed || state == TaskTimedOut) && !i.taskReadyForRetry(t) {
 				wg.Done()
 				return true
@@ -383,66 +495,11 @@ func (i *Initializer) attemptRemainingTasks(respectBackoff bool) {
 				doneCh := t.createNewDoneChannel()
 				tasksToRun = append(tasksToRun, t)
 
-				go func(bt *BootstrapTask, doneCh chan struct{}, attemptID int32) {
-					// Close the channel when the function finishes
-					defer close(doneCh)
-
-					if i.appCtx.Err() != nil {
-						if bt.finishAttempt(attemptID, TaskFailed, i.appCtx.Err()) {
-							i.logger.Warn().Str("task", bt.Name).Err(i.appCtx.Err()).Msg("initialization task context error")
-						}
-						wg.Done()
-						return
-					}
-
-					tctx, cancel := context.WithTimeout(i.appCtx, i.conf.TaskTimeout)
-					bt.ctxCancel.Store(cancel)
+				if !i.runs.Go(func() { i.runAttempt(t, doneCh, attemptID, &wg) }) {
+					t.finishAttempt(attemptID, TaskFailed, errInitializerStopped)
 					wg.Done()
-					err := bt.Fn(tctx)
-					if err == nil {
-						// If the function returns nil but context says we're canceled, treat it as an error
-						err = tctx.Err()
-					}
-
-					if err != nil {
-						// Detect fatal control errors without importing the common package to avoid cycles
-						var fatal interface{ IsTaskFatal() bool }
-						if errors.As(err, &fatal) {
-							// Fatal errors should stop retries
-							// Unwrap underlying error if available
-							underlying := err
-							if uw, ok := err.(interface{ Unwrap() error }); ok && uw.Unwrap() != nil {
-								underlying = uw.Unwrap()
-							}
-							if bt.finishAttempt(attemptID, TaskFatal, underlying) {
-								i.logger.Error().Str("task", bt.Name).Err(underlying).Msg("initialization task fatal error")
-							}
-							return
-						}
-						if !errors.Is(err, context.Canceled) {
-							if cause := context.Cause(tctx); cause != nil {
-								err = cause
-							}
-						} else {
-							// Preserve a reason already set (e.g. by reap) when canceled.
-							if wr, ok := bt.lastErr.Load().(wrappedError); ok && wr.err != nil {
-								err = wr.err
-							}
-						}
-						terminal := TaskFailed
-						if errors.Is(err, context.DeadlineExceeded) {
-							terminal = TaskTimedOut
-						}
-						if bt.finishAttempt(attemptID, terminal, err) {
-							i.logger.Warn().Str("task", bt.Name).Err(err).Str("state", terminal.String()).Msg("initialization task failed")
-						}
-					} else {
-						if bt.finishAttempt(attemptID, TaskSucceeded, nil) {
-							lastAttempt, _ := bt.lastAttempt.Load().(time.Time)
-							i.logger.Info().Str("task", bt.Name).Dur("durationMs", time.Since(lastAttempt)).Msg("initialization task succeeded")
-						}
-					}
-				}(t, doneCh, attemptID)
+					close(doneCh)
+				}
 			} else {
 				wg.Done()
 			}
@@ -454,6 +511,73 @@ func (i *Initializer) attemptRemainingTasks(respectBackoff bool) {
 
 	// Wait for tasks to "start" running. To wait for them to finish, use WaitForTasks()
 	wg.Wait()
+	return tasksToRun
+}
+
+// errInitializerStopped fails an attempt the initializer can no longer
+// start: Wait began.
+var errInitializerStopped = errors.New("initializer stopped")
+
+// runAttempt runs attempt attemptID of bt and closes doneCh when it ends;
+// started is done once the attempt runs or failed to.
+func (i *Initializer) runAttempt(bt *BootstrapTask, doneCh chan struct{}, attemptID int32, started *sync.WaitGroup) {
+	defer close(doneCh)
+
+	if i.appCtx.Err() != nil {
+		if bt.finishAttempt(attemptID, TaskFailed, i.appCtx.Err()) {
+			i.logger.Warn().Str("task", bt.Name).Err(i.appCtx.Err()).Msg("initialization task context error")
+		}
+		started.Done()
+		return
+	}
+
+	tctx, cancel := context.WithTimeout(i.appCtx, i.conf.TaskTimeout)
+	bt.ctxCancel.Store(cancel)
+	started.Done()
+	err := bt.Fn(tctx)
+	if err == nil {
+		// If the function returns nil but context says we're canceled, treat it as an error
+		err = tctx.Err()
+	}
+
+	if err == nil {
+		if bt.finishAttempt(attemptID, TaskSucceeded, nil) {
+			lastAttempt, _ := bt.lastAttempt.Load().(time.Time)
+			i.logger.Info().Str("task", bt.Name).Dur("durationMs", time.Since(lastAttempt)).Msg("initialization task succeeded")
+		}
+		return
+	}
+	// Detect fatal control errors without importing the common package to avoid cycles
+	var fatal interface{ IsTaskFatal() bool }
+	if errors.As(err, &fatal) {
+		// Fatal errors should stop retries
+		// Unwrap underlying error if available
+		underlying := err
+		if uw, ok := err.(interface{ Unwrap() error }); ok && uw.Unwrap() != nil {
+			underlying = uw.Unwrap()
+		}
+		if bt.finishAttempt(attemptID, TaskFatal, underlying) {
+			i.logger.Error().Str("task", bt.Name).Err(underlying).Msg("initialization task fatal error")
+		}
+		return
+	}
+	if !errors.Is(err, context.Canceled) {
+		if cause := context.Cause(tctx); cause != nil {
+			err = cause
+		}
+	} else {
+		// Preserve a reason already set (e.g. by reap) when canceled.
+		if wr, ok := bt.lastErr.Load().(wrappedError); ok && wr.err != nil {
+			err = wr.err
+		}
+	}
+	terminal := TaskFailed
+	if errors.Is(err, context.DeadlineExceeded) {
+		terminal = TaskTimedOut
+	}
+	if bt.finishAttempt(attemptID, terminal, err) {
+		i.logger.Warn().Str("task", bt.Name).Err(err).Str("state", terminal.String()).Msg("initialization task failed")
+	}
 }
 
 func (i *Initializer) State() InitializationState {
@@ -544,13 +668,20 @@ func (i *Initializer) reapOverdueRunningTasks() {
 		if cancel, ok := t.ctxCancel.Load().(context.CancelFunc); ok && cancel != nil {
 			cancel()
 		}
-		if t.state.CompareAndSwap(int32(TaskRunning), int32(TaskTimedOut)) {
+		t.attemptMu.Lock()
+		if TaskState(t.state.Load()) == TaskRunning {
 			t.lastErr.Store(wrappedError{err: context.DeadlineExceeded})
-			i.logger.Warn().
-				Str("task", t.Name).
-				Dur("runningFor", now.Sub(lastAttempt)).
-				Msg("initialization task timed out while still running; reaped for retry")
+			t.lastFinished.Store(now)
+			if t.state.CompareAndSwap(int32(TaskRunning), int32(TaskTimedOut)) {
+				t.attemptMu.Unlock()
+				i.logger.Warn().
+					Str("task", t.Name).
+					Dur("runningFor", now.Sub(lastAttempt)).
+					Msg("initialization task timed out while still running; reaped for retry")
+				return true
+			}
 		}
+		t.attemptMu.Unlock()
 		return true
 	})
 }
@@ -566,9 +697,9 @@ func (i *Initializer) Status() *InitializerStatus {
 func (i *Initializer) Errors() error {
 	var errs []error
 	i.tasks.Range(func(key, value interface{}) bool {
-		t := value.(*BootstrapTask)
-		if t.Error() != nil {
-			errs = append(errs, t.Error().Err)
+		// One load: a retry can clear lastErr between two Error() calls.
+		if te := value.(*BootstrapTask).Error(); te != nil {
+			errs = append(errs, te.Err)
 		}
 		return true
 	})
@@ -580,27 +711,38 @@ func (i *Initializer) MarkTaskAsFailed(name string, err error) {
 	i.tasks.Range(func(key, value interface{}) bool {
 		t := value.(*BootstrapTask)
 		if t.Name == name {
+			t.attemptMu.Lock()
+			t.lastErr.Store(wrappedError{err: err})
+			t.lastFinished.Store(time.Now())
 			previousState := TaskState(t.state.Swap(int32(TaskFailed)))
+			t.attemptMu.Unlock()
 			if previousState == TaskRunning {
 				if ctxCancel, ok := t.ctxCancel.Load().(context.CancelFunc); ok && ctxCancel != nil {
 					ctxCancel()
 				}
 			}
-			t.lastErr.Store(wrappedError{err: err})
 			return false
 		}
 		return true
 	})
 
 	i.ensureAutoRetryIfEnabled()
+	i.notifyAutoRetry()
 }
 
 func (i *Initializer) Stop(destroyFn func() error) error {
 	i.logger.Debug().Msg("stopping initializer")
 
-	// Stop the auto-retry loop before taking tasksMu, which the loop also
-	// acquires.
-	if cancel := i.cancelAutoRetry.Load(); cancel != nil {
+	// Mark stopped under stopMu before cancelling so ensureAutoRetryIfEnabled
+	// cannot Add a new loop after Wait returns (or while Wait sees a zero
+	// count). ExecuteTasks / attemptRemainingTasks also refuse work once
+	// stopped so they cannot start tasks against destroyFn'd resources.
+	i.stopMu.Lock()
+	i.stopped.Store(true)
+	cancel := i.cancelAutoRetry.Load()
+	i.stopMu.Unlock()
+
+	if cancel != nil {
 		cancel.(context.CancelFunc)()
 	}
 	i.autoRetryWg.Wait()
@@ -699,6 +841,14 @@ func (i *Initializer) ensureAutoRetryIfEnabled() {
 	if !i.conf.AutoRetry {
 		return
 	}
+	i.stopMu.Lock()
+	defer i.stopMu.Unlock()
+	if i.stopped.Load() {
+		return
+	}
+	if !i.hasPendingWork() {
+		return
+	}
 	if i.autoRetryActive.Load() {
 		return
 	}
@@ -707,7 +857,7 @@ func (i *Initializer) ensureAutoRetryIfEnabled() {
 	rctx, cancel := context.WithCancel(i.appCtx)
 	i.cancelAutoRetry.Store(cancel)
 
-	// Add to wait group
+	// Add to wait group under stopMu so Stop cannot Wait between Add and go.
 	i.autoRetryWg.Add(1)
 	go func() {
 		defer i.autoRetryWg.Done()
@@ -742,61 +892,85 @@ func (i *Initializer) hasPendingWork() bool {
 }
 
 // Continually attempt tasks until every task is terminal (succeeded or fatal)
-// or the context is canceled.
+// or the context is canceled. Each task follows its own exponential backoff so
+// persistently failing tasks calm down without starving newly added tasks or
+// re-logging already-fatal/sleeping tasks on every cycle.
 func (i *Initializer) autoRetryLoop(ctx context.Context) {
 	if cancel := i.cancelAutoRetry.Load(); cancel != nil {
 		defer cancel.(context.CancelFunc)()
 	}
-	// Nothing to retry once every task is terminal. A fatal task must not end
-	// the loop on its own — recoverable siblings must keep retrying.
-	if !i.hasPendingWork() {
-		i.autoRetryActive.Store(false)
-		return
-	}
+	defer i.autoRetryActive.Store(false)
 
-	delay := i.conf.RetryMinDelay
-	// Wait for the first delay before doing the first retry
-	<-time.After(delay)
 	for {
 		if ctx.Err() != nil {
 			i.logger.Debug().Err(ctx.Err()).Msg("initialization auto-retry interrupted")
-			i.autoRetryActive.Store(false)
 			return
 		}
+		if !i.hasPendingWork() {
+			return
+		}
+
+		delay := i.nextRetryDelay()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				i.logger.Debug().Err(ctx.Err()).Msg("initialization auto-retry interrupted")
+				return
+			case <-i.wakeAutoRetry:
+				timer.Stop()
+				// A new task was registered or marked failed; re-evaluate nextRetryDelay
+				// before attempting so newly added tasks do not wait behind old backoffs.
+				continue
+			case <-timer.C:
+			}
+		}
+
+		if ctx.Err() != nil {
+			i.logger.Debug().Err(ctx.Err()).Msg("initialization auto-retry interrupted")
+			return
+		}
+
+		started := i.attemptRemainingTasks(true)
+		if len(started) == 0 {
+			i.reapOverdueRunningTasks()
+			if !i.hasPendingWork() {
+				return
+			}
+			// Guard against tight spin if a timer fired slightly early or all
+			// non-terminal tasks are still running.
+			pause := i.nextRetryDelay()
+			if pause <= 0 {
+				pause = time.Millisecond
+			}
+			timer := time.NewTimer(pause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-i.wakeAutoRetry:
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
+		}
+
 		i.attempts.Add(1)
-		i.attemptRemainingTasks(false)
-		// Bound the wait so a Fn that ignores its ctx cannot stop retries of
-		// every other task.
+		// Wait only for the tasks actually started in this retry cycle so
+		// already-fatal or still-sleeping tasks are not re-logged every tick.
 		waitCtx, waitCancel := context.WithTimeout(ctx, i.conf.TaskTimeout)
-		err := i.WaitForTasks(waitCtx)
+		err := i.waitForTasks(waitCtx, true, started...)
 		waitCancel()
 		i.reapOverdueRunningTasks()
+
 		state := i.State()
-		// Stop only once no task can benefit from another attempt (every task
-		// succeeded or is fatal). Fatal tasks are skipped by
-		// attemptRemainingTasks, so a permanently-failing task cannot wedge the
-		// retries of its still-recoverable siblings.
 		if !i.hasPendingWork() {
-			i.autoRetryActive.Store(false)
 			return
 		}
 		if err != nil {
-			i.logger.Warn().Err(err).Str("state", state.String()).Msgf("initialization auto-retry failed, will retry in %v", delay)
-		}
-
-		select {
-		case <-ctx.Done():
-			i.logger.Debug().Err(ctx.Err()).Msg("initialization auto-retry cancelled")
-			i.autoRetryActive.Store(false)
-			return
-		case <-time.After(delay):
-		}
-
-		delay = time.Duration(float64(delay) * i.conf.RetryFactor)
-		if delay > i.conf.RetryMaxDelay {
-			delay = i.conf.RetryMaxDelay
-		} else if delay < i.conf.RetryMinDelay {
-			delay = i.conf.RetryMinDelay
+			nextDelay := i.nextRetryDelay()
+			i.logger.Warn().Err(err).Str("state", state.String()).Msgf("initialization auto-retry failed, will retry in %v", nextDelay)
 		}
 	}
 }

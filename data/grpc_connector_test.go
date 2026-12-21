@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -27,22 +29,53 @@ import (
 // does: each tag maps to a fixed block (number, timestamp).
 type bdsTestServer struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chainID  uint64
-	chainErr error
-	blocks   map[string][2]uint64
-	calls    atomic.Int64
+	chainID     uint64
+	chainErr    error
+	blocks      map[string][2]uint64
+	coldBlocks  map[string]bool
+	calls       atomic.Int64
+	mdMu        sync.Mutex
+	lastMD      metadata.MD
+	lastChainMD metadata.MD
 }
 
-func (s *bdsTestServer) ChainId(context.Context, *evm.ChainIdRequest) (*evm.ChainIdResponse, error) {
+func (s *bdsTestServer) recordMD(ctx context.Context) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	s.mdMu.Lock()
+	s.lastMD = md.Copy()
+	s.mdMu.Unlock()
+}
+
+func (s *bdsTestServer) snapshotMD() metadata.MD {
+	s.mdMu.Lock()
+	defer s.mdMu.Unlock()
+	return s.lastMD.Copy()
+}
+
+func (s *bdsTestServer) ChainId(ctx context.Context, _ *evm.ChainIdRequest) (*evm.ChainIdResponse, error) {
 	s.calls.Add(1)
+	s.recordMD(ctx)
+	md, _ := metadata.FromIncomingContext(ctx)
+	s.mdMu.Lock()
+	s.lastChainMD = md.Copy()
+	s.mdMu.Unlock()
 	if s.chainErr != nil {
 		return nil, s.chainErr
 	}
 	return &evm.ChainIdResponse{ChainId: s.chainID}, nil
 }
 
-func (s *bdsTestServer) GetBlockByNumber(_ context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
+func (s *bdsTestServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
 	s.calls.Add(1)
+	s.recordMD(ctx)
+	if s.coldBlocks[req.GetBlockNumber()] {
+		md, _ := metadata.FromIncomingContext(ctx)
+		for _, v := range md.Get("x-read-tier") {
+			if v == "memory-only" {
+				return nil, status.Error(codes.OutOfRange, "block outside memory tier")
+			}
+		}
+	}
 	b, ok := s.blocks[req.GetBlockNumber()]
 	if !ok {
 		return &evm.GetBlockResponse{}, nil
@@ -96,16 +129,16 @@ func TestGrpcConnector_ProbesChainIdAndPollsHeads(t *testing.T) {
 	gc.mu.RUnlock()
 	require.True(t, ok, "probed chainId 1 registers the server as evm:1")
 
-	_, known := gc.CacheLatestBlockTimestamp("evm:1")
+	_, _, known := gc.CacheLatestBlock("evm:1")
 	assert.False(t, known, "head unknown before the first poll")
 
 	gc.pollBlockHeadsOnce(context.Background())
-	ts, known := gc.CacheLatestBlockTimestamp("evm:1")
+	number, ts, known := gc.CacheLatestBlock("evm:1")
 	assert.True(t, known)
+	assert.Equal(t, int64(500), number)
 	assert.Equal(t, int64(5_000), ts)
 	gc.mu.RLock()
 	assert.Equal(t, uint64(100), gc.earliestByNetwork["evm:1"])
-	assert.Equal(t, uint64(500), gc.latestByNetwork["evm:1"])
 	assert.Equal(t, uint64(400), gc.finalizedByNetwork["evm:1"])
 	gc.mu.RUnlock()
 
@@ -155,10 +188,13 @@ func TestGrpcConnector_PollKeepsPriorHeadsWhenTagsAreMissing(t *testing.T) {
 	gc.pollBlockHeadsOnce(context.Background())
 
 	gc.mu.RLock()
-	defer gc.mu.RUnlock()
 	assert.Equal(t, uint64(3), gc.earliestByNetwork["evm:1"], "a null earliest block leaves the prior value")
 	assert.Equal(t, uint64(6), gc.finalizedByNetwork["evm:1"], "a null finalized block leaves the prior value")
-	assert.Equal(t, uint64(7), gc.latestByNetwork["evm:1"])
+	gc.mu.RUnlock()
+	number, ts, known := gc.CacheLatestBlock("evm:1")
+	assert.True(t, known)
+	assert.Equal(t, int64(7), number)
+	assert.Equal(t, int64(70), ts)
 }
 
 func TestGrpcConnector_ConfiguredNetworkIdSkipsProbe(t *testing.T) {
@@ -263,6 +299,13 @@ func TestGrpcConnector_GetOutcomes(t *testing.T) {
 		assert.ErrorIs(t, err, sendErr)
 	})
 
+	t.Run("reader refusal is a miss, not an error", func(t *testing.T) {
+		refused := common.NewErrEndpointUnsupported(errors.New("only callTracer without config is served"))
+		gc := newBlockNumberConnector(t, &scriptedClient{err: refused})
+		_, err := gc.Get(context.Background(), ConnectorMainIndex, "pk", "rk", getReq())
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound))
+	})
+
 	t.Run("nil response without error is an empty miss", func(t *testing.T) {
 		gc := newBlockNumberConnector(t, &scriptedClient{})
 		got, err := gc.Get(context.Background(), ConnectorMainIndex, "pk", "rk", getReq())
@@ -298,7 +341,7 @@ func TestGrpcConnector_WriteSideIsUnsupported(t *testing.T) {
 	assert.Equal(t, "g", g.Id())
 	assert.ErrorContains(t, g.Set(ctx, "pk", "rk", nil, nil), "read-only")
 	assert.ErrorContains(t, g.Delete(ctx, "pk", "rk"), "read-only")
-	_, err := g.Lock(ctx, "k", time.Second)
+	_, err := g.Lock(ctx, "k", time.Second, 0)
 	assert.ErrorContains(t, err, "read-only")
 	_, _, err = g.List(ctx, ConnectorMainIndex, 1, "")
 	assert.ErrorContains(t, err, "List")
@@ -306,4 +349,129 @@ func TestGrpcConnector_WriteSideIsUnsupported(t *testing.T) {
 	assert.ErrorContains(t, err, "WatchCounterInt64")
 	cleanup() // the returned cleanup is safe to call even on error
 	assert.ErrorContains(t, g.PublishCounterInt64(ctx, "k", CounterInt64State{}), "PublishCounterInt64")
+}
+
+func TestGrpcConnector_ForwardUserId_IsOptIn(t *testing.T) {
+	srv := &bdsTestServer{chainID: 1, blocks: map[string][2]uint64{
+		"0x10": {16, 1_000},
+	}}
+	addr := startBdsTestServer(t, srv)
+
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+	req.SetNetwork(fakeBlockNumberNetwork{})
+	req.SetUserFromTrustedHeader("edge-user-42")
+
+	// Default (ForwardUserId: false): cache reads must not forward x-erpc-user-id.
+	gcDefault := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers: []string{addr},
+		Headers: map[string]string{"x-goldsky-caller": "edge-rpc"},
+	})
+	_, err := gcDefault.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", req)
+	require.NoError(t, err)
+	md := srv.snapshotMD()
+	assert.Equal(t, []string{"edge-rpc"}, md.Get("x-goldsky-caller"))
+	assert.Empty(t, md.Get("x-erpc-user-id"), "gRPC cache connector must not forward user id by default")
+
+	// Opt-in (ForwardUserId: true): cache reads forward x-erpc-user-id alongside static headers.
+	gcOptIn := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers:       []string{addr},
+		Headers:       map[string]string{"x-goldsky-caller": "edge-rpc"},
+		ForwardUserId: true,
+	})
+	_, err = gcOptIn.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", req)
+	require.NoError(t, err)
+	md = srv.snapshotMD()
+	assert.Equal(t, []string{"edge-rpc"}, md.Get("x-goldsky-caller"))
+	assert.Equal(t, []string{"edge-user-42"}, md.Get("x-erpc-user-id"),
+		"gRPC cache connector must forward user id when forwardUserId is true")
+}
+
+func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *testing.T) {
+	srv := &bdsTestServer{
+		chainID: 1,
+		blocks: map[string][2]uint64{
+			"earliest":  {10, 100},
+			"latest":    {500, 5_000},
+			"finalized": {400, 4_000},
+			"0x10":      {16, 1_000},
+			"0x14":      {20, 2_000},
+		},
+		coldBlocks: map[string]bool{
+			"earliest": true,
+			"0x10":     true,
+		},
+	}
+	addr := startBdsTestServer(t, srv)
+
+	gc := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers:       []string{addr},
+		Headers:       map[string]string{"x-caller": "cache-client"},
+		GetHeaders:    map[string]string{"x-read-tier": "memory-only"},
+		ForwardUserId: true,
+	})
+
+	// Bootstrap ChainId probe must not attach getHeaders.
+	srv.mdMu.Lock()
+	chainMD := srv.lastChainMD.Copy()
+	srv.mdMu.Unlock()
+	assert.Empty(t, chainMD.Get("x-read-tier"))
+
+	// Background head poller must not attach getHeaders (so cold earliest resolves).
+	gc.pollBlockHeadsOnce(context.Background())
+	gc.mu.RLock()
+	assert.Equal(t, uint64(10), gc.earliestByNetwork["evm:1"])
+	gc.mu.RUnlock()
+
+	makeReq := func(blockHex string) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["%s",false]}`, blockHex,
+		)))
+		req.SetNetwork(fakeBlockNumberNetwork{})
+		req.SetUserFromTrustedHeader("user-42")
+		return req
+	}
+
+	// Wrap in FailsafeConnector to verify OUT_OF_RANGE / MissingData responses
+	// surface as ErrRecordNotFound misses through the cache executor path.
+	lg := zerolog.Nop()
+	fc, err := NewFailsafeConnector(context.Background(), &lg, gc, []*common.FailsafeConfig{{
+		MatchMethod: "*",
+		Timeout:     &common.TimeoutPolicyConfig{Duration: common.NewStaticDuration(250 * time.Millisecond)},
+		CircuitBreaker: &common.CircuitBreakerPolicyConfig{
+			FailureThresholdCount:    2,
+			FailureThresholdCapacity: 2,
+			HalfOpenAfter:            common.Duration(time.Minute),
+		},
+	}}, nil)
+	require.NoError(t, err)
+
+	// Repeated misses must all return ErrRecordNotFound.
+	for range 5 {
+		_, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:16", "rk", makeReq("0x10"))
+		require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "expected miss, got %v", err)
+	}
+	md := srv.snapshotMD()
+	assert.Equal(t, []string{"memory-only"}, md.Get("x-read-tier"))
+	assert.Equal(t, []string{"cache-client"}, md.Get("x-caller"))
+	assert.Equal(t, []string{"user-42"}, md.Get("x-erpc-user-id"))
+
+	// Present block hits immediately after repeated misses.
+	got, err := fc.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"number":"0x14"`)
+
+	// Precedence: operator-pinned grpc.headers override matching getHeaders keys.
+	gcPinned := newTestGrpcConnector(t, &common.GrpcConnectorConfig{
+		Servers: []string{addr},
+		Headers: map[string]string{
+			"x-caller":    "cache-client",
+			"x-read-tier": "any",
+		},
+		GetHeaders: map[string]string{
+			"x-read-tier": "memory-only",
+		},
+	})
+	_, err = gcPinned.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"any"}, srv.snapshotMD().Get("x-read-tier"))
 }

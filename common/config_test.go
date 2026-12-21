@@ -49,30 +49,6 @@ logLevel: DEBUG
 	}
 }
 
-// Configs that still set the ignored indexer.canonicalChainDepth must load
-// under strict decoding.
-func TestLoadConfig_DeprecatedIndexerCanonicalChainDepthAccepted(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	cfg, err := afero.TempFile(fs, "", "erpc.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.WriteString(`
-logLevel: error
-indexer:
-  canonicalChainDepth: 256
-  dedupWindowSize: 1024
-`)
-
-	loaded, err := LoadConfig(fs, cfg.Name(), &DefaultOptions{})
-	if err != nil {
-		t.Fatalf("config setting the deprecated field must still load: %v", err)
-	}
-	if loaded.Indexer == nil || loaded.Indexer.DedupWindowSize != 1024 {
-		t.Fatalf("indexer block must still parse, got %+v", loaded.Indexer)
-	}
-}
-
 // TestLoadConfig_LegacyFieldsAccepted pins the back-compat contract:
 // a prod-shape YAML carrying legacy `routing.scoreMultipliers` on
 // upstreams + `scoreMetricsWindowSize` at the project level loads
@@ -1282,19 +1258,11 @@ func TestNetworkConfig_SetDefaults_FailoverInheritsFromDefaults(t *testing.T) {
 
 func TestFailoverConfig_Enabled(t *testing.T) {
 	var nilCfg *FailoverConfig
-	assert.False(t, nilCfg.Enabled())
-	assert.False(t, (&FailoverConfig{}).Enabled())
+	assert.True(t, nilCfg.Enabled())
+	assert.True(t, (&FailoverConfig{}).Enabled())
 	disabled, enabled := false, true
 	assert.False(t, (&FailoverConfig{OnDefaultsExhausted: &disabled}).Enabled())
 	assert.True(t, (&FailoverConfig{OnDefaultsExhausted: &enabled}).Enabled())
-}
-
-func TestNetworkConfig_SetDefaults_StripSubscribeFromBlockZeroInheritsFromDefaults(t *testing.T) {
-	strip := true
-	defaults := &NetworkDefaults{Evm: &EvmNetworkConfig{StripSubscribeFromBlockZero: &strip}}
-	n := &NetworkConfig{Architecture: ArchitectureEvm, Evm: &EvmNetworkConfig{ChainId: 1}}
-	assert.NoError(t, n.SetDefaults(nil, defaults))
-	assert.Equal(t, &strip, n.Evm.StripSubscribeFromBlockZero)
 }
 
 func TestNetworkConfig_SetDefaults_ShortCircuitFutureBlocksInheritsFromDefaults(t *testing.T) {
@@ -1500,4 +1468,134 @@ func TestUpstreamConfig_ValidateCreditSourceConflict(t *testing.T) {
 		CreditUnits: map[string]int64{"*": 20},
 		Rules:       []*RateLimitRuleConfig{{Method: "*", MaxCount: 10, Period: RateLimitPeriodSecond, CountMode: RateLimitCountModeCredit}},
 	}), false))
+}
+
+func TestRateLimitBudgetConfig_ValidateGetLogsMaxAllowedRange(t *testing.T) {
+	t.Run("range-only budget without rules is valid", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                              "public-tier",
+			GetLogsMaxAllowedRangeByNetwork: map[string]int64{"evm:123": 2000},
+		}
+		assert.NoError(t, b.Validate())
+	})
+
+	t.Run("budget-wide default range without rules is valid", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                     "public-tier",
+			GetLogsMaxAllowedRange: 5000,
+		}
+		assert.NoError(t, b.Validate())
+	})
+
+	t.Run("empty rules and no range limits still fails", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{Id: "empty"}
+		err := b.Validate()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "budget.rules is required")
+	})
+
+	t.Run("negative budget-wide range is rejected", func(t *testing.T) {
+		b := &RateLimitBudgetConfig{
+			Id:                     "bad",
+			Rules:                  []*RateLimitRuleConfig{{Method: "*", MaxCount: 10, Period: RateLimitPeriodMinute}},
+			GetLogsMaxAllowedRange: -1,
+		}
+		err := b.Validate()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "getLogsMaxAllowedRange")
+	})
+
+	t.Run("empty pattern or non-positive per-network range is rejected", func(t *testing.T) {
+		for _, m := range []map[string]int64{
+			{"": 1000},
+			{"   ": 1000},
+			{"evm:1": 0},
+			{"evm:1": -10},
+		} {
+			b := &RateLimitBudgetConfig{
+				Id:                              "bad",
+				GetLogsMaxAllowedRangeByNetwork: m,
+			}
+			err := b.Validate()
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "getLogsMaxAllowedRangeByNetwork")
+		}
+	})
+}
+
+func TestRateLimitBudgetConfig_ResolveGetLogsMaxAllowedRange(t *testing.T) {
+	b := &RateLimitBudgetConfig{
+		Id:                     "tier-a",
+		GetLogsMaxAllowedRange: 5000,
+		GetLogsMaxAllowedRangeByNetwork: map[string]int64{
+			"evm:100":      1000,
+			"chain-alias":  1500,
+			"evm:2*":       3000,
+			"evm:*":        4000,
+			"exact-unused": 500,
+		},
+	}
+
+	// Exact network ID wins over alias, wildcards, and budget default.
+	assert.Equal(t, int64(1000), b.ResolveGetLogsMaxAllowedRange("evm:100", "chain-alias"))
+	// Exact label/alias wins over wildcards and budget default.
+	assert.Equal(t, int64(1500), b.ResolveGetLogsMaxAllowedRange("evm:200", "chain-alias"))
+	// Multiple matching wildcards resolve deterministically to the smallest positive limit.
+	assert.Equal(t, int64(3000), b.ResolveGetLogsMaxAllowedRange("evm:201", "evm:201"))
+	// Single wildcard match wins over budget-wide default.
+	assert.Equal(t, int64(4000), b.ResolveGetLogsMaxAllowedRange("evm:999", "evm:999"))
+	// Non-matching network falls back to budget-wide default.
+	assert.Equal(t, int64(5000), b.ResolveGetLogsMaxAllowedRange("svm:1", "svm:1"))
+
+	// Budget with only per-network overrides returns 0 on non-matching networks so
+	// callers fall back to the network's own evm.getLogsMaxAllowedRange.
+	perChainOnly := &RateLimitBudgetConfig{
+		Id:                              "single-chain",
+		GetLogsMaxAllowedRangeByNetwork: map[string]int64{"evm:100": 2000},
+	}
+	assert.Equal(t, int64(2000), perChainOnly.ResolveGetLogsMaxAllowedRange("evm:100", "evm:100"))
+	assert.Equal(t, int64(0), perChainOnly.ResolveGetLogsMaxAllowedRange("evm:1", "evm:1"))
+	assert.Equal(t, int64(0), (*RateLimitBudgetConfig)(nil).ResolveGetLogsMaxAllowedRange("evm:100", "evm:100"))
+}
+
+func TestNormalizedRequest_SetUserFromTrustedHeaders(t *testing.T) {
+	t.Run("sets user id and budget", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("  alice  ", "  public-tier  ")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "alice", u.Id)
+			assert.Equal(t, "public-tier", u.RateLimitBudget)
+			assert.Nil(t, u.AllowClientDirectives)
+		}
+		assert.Equal(t, "alice", nq.UserId())
+	})
+
+	t.Run("budget alone keeps UserId fallback n/a", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("", "public-tier")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "", u.Id)
+			assert.Equal(t, "public-tier", u.RateLimitBudget)
+		}
+		assert.Equal(t, "n/a", nq.UserId())
+	})
+
+	t.Run("auth user always wins over trusted headers", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUser(&User{Id: "auth-user", RateLimitBudget: "auth-budget"})
+		nq.SetUserFromTrustedHeaders("spoofed-user", "spoofed-budget")
+		u := nq.User()
+		if assert.NotNil(t, u) {
+			assert.Equal(t, "auth-user", u.Id)
+			assert.Equal(t, "auth-budget", u.RateLimitBudget)
+		}
+	})
+
+	t.Run("empty headers leave user nil", func(t *testing.T) {
+		nq := NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_chainId","id":1}`))
+		nq.SetUserFromTrustedHeaders("  ", "  ")
+		assert.Nil(t, nq.User())
+	})
 }

@@ -135,8 +135,12 @@ so a "block slightly ahead" is classified retryable rather than short-circuited.
 relative to the detected earliest block (`earliestBlockPlus`), or fixed (`exactBlock`).
 When a request targets a block outside the window, eRPC skips the upstream and tries
 the next rather than failing the request. The network layer turns an unavailable-block
-skip into `ErrUpstreamBlockUnavailable`, retryable when the block is within 128 blocks
-of the tip (configurable via `networks[].evm.maxRetryableBlockDistance`).
+skip into `ErrUpstreamBlockUnavailable`. An upper-bound skip is retried only when the
+bound moves (`latestBlockMinus`, `earliestBlockPlus` with `updateRate`), the block is a
+fixed number, and it sits within 128 blocks of the bound (configurable via
+`networks[].evm.maxRetryableBlockDistance`); otherwise the skip is final and the
+request fails at once. SVM applies the same rule; an open `getBlocks` end or a
+`getBlocksWithLimit` follows the tip, so its skip is always final.
 (<SourceLink file="erpc/networks.go" lines="1919-1987" />)
 
 **SVM slot availability.** Solana upstreams declare the same kind of window as
@@ -198,6 +202,7 @@ Fixed transport parameters (not user-configurable; same values for direct and pr
 | `MaxConnsPerHost` | `0` (unlimited) — prevents connection queuing under high RPS / high latency |
 | `IdleConnTimeout` | `90s` |
 | `ResponseHeaderTimeout` | `30s` |
+| `defaultBodyIdleTimeout` (per-read body stall) | `10s` |
 | `TLSHandshakeTimeout` | `10s` |
 | `ExpectContinueTimeout` | `1s` |
 | `http.Client.Timeout` (end-to-end) | `60s` |
@@ -219,11 +224,12 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].vendorName` | string | `""`; at runtime filled by URL pattern match or `guessVendorName()` | When non-empty, forces name-lookup only — `OwnsUpstream` URL matching is skipped. Mismatch silently applies the wrong error normalizer. No warning is logged. |
 | `upstreams[*].ignoreMethods` | `[]string` | nil; **forced to `["*"]` when `allowMethods` set and `ignoreMethods` nil** (<SourceLink file="common/defaults.go" lines="1706-1712" />) | Evaluated first in `ShouldHandleMethod`. Glob wildcards + `\|` OR + `&` AND + `!` NOT. Result cached per method forever. |
 | `upstreams[*].allowMethods` | `[]string` | nil | Evaluated after `ignoreMethods`; a match forces support to true. Setting this alone implicitly blocks all other methods via injected `ignoreMethods: ["*"]`. |
-| `upstreams[*].autoIgnoreUnsupportedMethods` | `*bool` | nil (no global default); `true` for repository-provider upstreams (<SourceLink file="thirdparty/repository.go" lines="89-91" />) | When true, `ErrCodeEndpointUnsupported` reply triggers `IgnoreMethod` (appends to `IgnoreMethods`; permanent for process lifetime). |
+| `upstreams[*].autoIgnoreUnsupportedMethods` | `*bool` | nil (no global default); `true` for repository-provider upstreams (<SourceLink file="thirdparty/repository.go" lines="89-91" />) | When true, an `ErrCodeEndpointUnsupported` reply ignores that method on this upstream for 10 min. An `allowMethods` entry for the method wins over it. |
 | `upstreams[*].failsafe[]` | `[]*FailsafeConfig` | nil; deep-copied from `upstreamDefaults.failsafe` when absent (all-or-nothing) | Per-entry `matchMethod` defaults to `"*"`. Match priority: method+finality &gt; method &gt; finality &gt; catch-all. `consensus` rejected at upstream scope. |
 | `upstreams[*].rateLimitBudget` | string | `""` | References `rateLimiters.budgets[].id`. Checked before each `Forward`; trips `ErrUpstreamRateLimitRuleExceeded`. |
 | `upstreams[*].rateLimitCountMode` | `"request"` \| `"credit"` | `"request"` | How the upstream's `rateLimitBudget` counts a call. `"request"` charges a flat 1 hit; `"credit"` charges the request's resolved vendor credit-unit cost (same table as `X-ERPC-Credits`), so a heavy `eth_getLogs` drains the budget faster than a cheap `eth_blockNumber` — a `0`-CU method consumes nothing. Uses the pre-flight table estimate (real cost isn't known until after the call). In `"credit"` the budget is one pool shared by all methods rather than a counter per method. The referenced budget must not define its own `creditUnits` or rule-level `countMode`, which is a second cost source for the same counter and fails validation; budgets outside the upstream scope use those instead. |
 | `upstreams[*].creditUnits` | `map[string]int64` | `nil` | Per-method credit-unit overrides for the cost accounting behind `X-ERPC-Credits` (`server.costHeaders`) and `rateLimitCountMode: credit`, merged over the vendor's built-in `CreditUnitsProvider` table (`"*"` = fallback for unlisted methods). Usually set once per provider via `providers[].settings.creditUnits` instead of per upstream. |
+| `upstreams[*].creditAllowance` | `{credits: int64, apiKey: string}` | `nil` | Prepaid credits per billing period of the vendor account behind `apiKey` (that account's admin key). For vendors that report account usage, exposes `u.creditPace` and `u.creditRemaining` to the selection policy: account-wide credits used this period ÷ allowance pro-rated to when the vendor's count is complete (QuickNode: 3 h before the reading; Alchemy: its `freshness.dataThrough`; no pace until the count covers part of the period), and allowance − used. Readers, all off the request path: QuickNode reads `GET /v0/usage/rpc` every 5m and the account's endpoint list from `GET /v0/endpoints` hourly; Alchemy reads the team's `monthToDate` CU from `GET /v1/usage/summary` every 5m and the team's app keys from `GET /v1/apps` hourly (access key with Usage read and App Management read). Fields are set only when the upstream's endpoint is on that account (Alchemy: its `/v2/<key>` is a team app); an endpoint on another account bills elsewhere and is never paced. Pair with the `creditPace*` / `creditRemaining*` predicates. `apiKey` is redacted in config dumps. |
 | `upstreams[*].rateLimitAutoTune.enabled` | `*bool` | `true` (<SourceLink file="common/defaults.go" lines="2490-2492" />) | Auto-created when `rateLimitBudget != ""`. |
 | `upstreams[*].rateLimitAutoTune.adjustmentPeriod` | Duration | `1m` (<SourceLink file="common/defaults.go" lines="2493-2495" />) | Tuning cadence. |
 | `upstreams[*].rateLimitAutoTune.errorRateThreshold` | float64 | `0.1` (<SourceLink file="common/defaults.go" lines="2496-2498" />) | Error-rate trigger for decrease. |
@@ -241,23 +247,28 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].shadow.enabled` | bool | `false` | Registers into `networkShadowUpstreams`; never serves real traffic; receives async mirrored traffic post-response. |
 | `upstreams[*].shadow.sampleRate` | `*float64` | nil → effective `1.0` | Probability a real response triggers a mirror to this upstream. |
 | `upstreams[*].shadow.ignoreFields` | `map[string][]string` | nil | Per-method response fields ignored during shadow comparison. |
+| `upstreams[*].shadow.txBroadcasts` | bool | `false` | Also mirrors transaction broadcasts (`eth_sendRawTransaction`, Solana `sendTransaction` / `sendRawTransaction`) to this shadow only when the primary returns a successful result (no primary or JSON-RPC error) and the shadow matches any `UseUpstream` selector; the shadow's answer never reaches the client. For a send-only destination such as a block builder. |
 | `upstreams[*].routing` | object | nil; cloned wholesale from `upstreamDefaults.routing` when absent (all-or-nothing) | Routing hints for the selection-policy engine. |
 | `upstreams[*].routing.scoreMultipliers[].overall` | `*float64` | unset = 1 | Scales the upstream's final score. `2` = twice as preferred. |
 | `upstreams[*].routing.scoreMultipliers[].errorRate` / `respLatency` / `throttledRate` / `blockHeadLag` / `finalizationLag` / `misbehaviors` | `*float64` | unset = inherit preset | Per-dimension weight overrides for `sortByScore`. `0` removes contribution. |
 | `upstreams[*].routing.scoreLatencyQuantile` | float64 | `0` → policy default p70 | Which response-time quantile feeds the score. |
 | `upstreams[*].routing.probe` | `"on"` \| `"off"` | `""` → `on` | `off` opts this upstream out of probe-excluded shadow-mirror traffic. |
-| `upstreams[*].evm.chainId` | int64 | `0` → auto-detected via `eth_chainId` at bootstrap | Mismatch against detected value is **fatal** (no retry). Must be `0` for vendor-shorthand endpoints. |
-| `upstreams[*].evm.statePollerInterval` | Duration | `30s` (<SourceLink file="common/defaults.go" lines="1718-1724" />) | Background latest/finalized poll cadence. Non-zero required. |
+| `upstreams[*].evm.chainId` | int64 | `0` → auto-detected via `eth_chainId` at bootstrap | Mismatch against detected value is **fatal** (no retry). Must be `0` for vendor-shorthand endpoints. When set and the endpoint answers `eth_chainId` as unsupported (`-32601`, e.g. a send-only sequencer), the configured value is used. |
+| `upstreams[*].evm.statePollerInterval` | Duration | `30s` (<SourceLink file="common/defaults.go" lines="1718-1724" />) | Background latest/finalized poll cadence. `0` is unset and becomes `30s`; to turn polling off use `evm.skipStatePoller`. |
 | `upstreams[*].evm.statePollerDebounce` | Duration | `0` → inferred from chain block time | Minimum spacing between forced polls. |
+| `upstreams[*].evm.finalizedPollerDebounce` | Duration | `0` → use regular finalized debounce | Minimum spacing (floor) between finalized block polls for this upstream. Periodic polls take `max(regular finalized debounce, finalizedPollerDebounce, head backoff when benched/idle)` (so longer `statePollerDebounce`, `finalizedDebounceDepthMultiplier`, or backoff still wins). On-demand refreshes take `max(pollCadence, finalizedPollerDebounce)`, and step rounds take `max(caller maxAge, finalizedPollerDebounce)` without consulting depth-derived debounce or backoff. `health.Tracker` credits `finalizationLag` through `max(finalizedPollerDebounce, statePollerDebounce) + statePollerInterval` so skipped boundary ticks do not accrue false lag. |
 | `upstreams[*].evm.skipWhenSyncing` | `*bool` | `false` (<SourceLink file="common/defaults.go" lines="1766-1772" />) | Skip requests with `ErrUpstreamSyncing` while the poller reports syncing state. |
 | `upstreams[*].evm.skipSyncingCheck` | `*bool` | `false` | Disable `eth_syncing` polling for this upstream and hard-set syncing state to `NotSyncing`. Use for nodes that always return a syncing object (e.g. Pharos/Antora) even when fully caught up, which would otherwise cause permanent circuit-breaker false positives. |
-| `upstreams[*].evm.pinLatestTag` | `*bool` | `false` (inherits `upstreamDefaults.evm.pinLatestTag`) | For `eth_call`, `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_getStorageAt` asking `"latest"` (or omitting the block): this upstream receives the network head as a hex number; other upstreams, the cache and the response keep `"latest"`. Skipped when the head is above its `blockAvailability.upper` bound or unknown. For an upstream whose own head lags the network: a block it lacks fails as missing data and the next upstream answers. |
+| `upstreams[*].evm.pinLatestTag` | `*bool` | `false` (inherits `upstreamDefaults.evm.pinLatestTag`) | For `eth_call`, `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_getStorageAt` asking `"latest"` (or omitting the block): this upstream receives the network head as a hex number; other upstreams, the cache and the response keep `"latest"`. Skipped when the head is above a hard `blockAvailability.upper` bound (`exactBlock`, `earliestBlockPlus`, `latestBlockMinus > 0`) or unknown; for `latestBlockMinus: 0`, upstreams with proof of the head and unbounded upstreams run first. For an upstream whose own head lags the network: a block it lacks fails as missing data and the next upstream answers. Never applies to a request whose tag reaches upstreams as is (`translateLatestTag: false`, `skip-interpolation`): this upstream gets the tag too. |
+| `upstreams[*].evm.subscriptionSource` | `off` \| `onDemand` \| `always` | unset: `onDemand` for `ws://` / `wss://` endpoints, `off` otherwise | When this WebSocket upstream pushes `newHeads` to the network's [chain tracker](/operation/websocket#how-heads-reach-subscribers). `onDemand`: while a client needs every block (`eth_subscribe` `newHeads` or `logs`, a gRPC block stream), and 60s after the last one leaves. `always`: from network init, for nodes that push for free. `off`: never. Without pushes the block clock fetches the upstream's head, as for an HTTP upstream, and a pushed head spares the upstream's own latest poll. `onDemand` or `always` on any other endpoint is refused at load: the block clock fetches every upstream's head, source or not. A source that refuses `newHeads` as unsupported is fetched by the clock until a subscribe succeeds. Every upstream the selection policy routes to votes on the head whether or not it is a source. |
+| `upstreams[*].evm.skipStatePoller` | `*bool` | `false`; inherited from `upstreamDefaults.evm` (<SourceLink file="common/defaults.go" lines="2217-2220" />) | eRPC sends this upstream no request of its own: no latest/finalized/`eth_syncing`/earliest-block polls, no initial poll, no block-clock head asks, no finalized refreshes, no tag-state or `probeExcluded` probes. Its head is then unknown: it casts no served-tip vote, its head lag reads `0`, and block availability treats it as "can serve", so it stays selectable; heads pushed over a WebSocket `newHeads` subscription still update it. Use it for a `tier:fallback` provider that bills every request, or a send-only endpoint (with `allowMethods: [eth_sendRawTransaction]`). `chainId` detection still runs once at bootstrap. (<SourceLink file="architecture/evm/evm_state_poller.go" lines="295-298" />) |
 | `upstreams[*].evm.multicall3` | object | nil = off (inherits `upstreamDefaults.evm.multicall3`) | Packs `eth_call`s sent to this upstream for the same block into one [Multicall3](https://github.com/mds1/multicall3) `aggregate3` call at `0xcA11…CA11`, so a vendor billed per request bills once per pack. Below retries, hedging, consensus and cache: each call keeps its own. Packed: `{to, data\|input, gas?}` calls with no `from`, `value` or state override; a call with `gas` packs only with calls of the same `gas`, which the multicall carries. A call is sent alone, exactly as without packing, when no other call joins its pack, the multicall fails or is malformed, its inner call reverts, runs out of gas or returns no data, or its block predates Multicall3 on this upstream. Not invisible: a packed call runs with `msg.sender` = Multicall3 instead of the zero address and with less gas left, so a view that returns data based on `msg.sender` or `gasleft()` can answer differently; enable it where the callers' calls do not depend on either. Metrics: `erpc_upstream_multicall3_calls_total{outcome}`, `erpc_upstream_multicall3_batch_size`; requests saved = `packed` − batches. |
 | `upstreams[*].evm.multicall3.maxWait` | Duration | `10ms` | A pack is sent this long after its first call. |
 | `upstreams[*].evm.multicall3.maxCalls` | int | `20` (min `2`) | A pack is sent at once when it holds this many calls. |
 | `upstreams[*].evm.multicall3.bypassContracts` | `[]string` | `[]` | Target addresses never packed: contracts that answer differently, without reverting, when the caller is Multicall3 (`msg.sender` or caller-code checks). A contract whose call reverts inside a pack but succeeds alone is learned at runtime (logged once, for the process lifetime) and needs no entry. |
+| `upstreams[*].evm.callGasCap` | `uint64` | `0` = measured (inherits `upstreamDefaults.evm.callGasCap`) | Most `gas` the upstream lets one `eth_call` or `eth_simulateV1` use, in place of the cap eRPC measures (`erpc_upstream_call_gas_cap`). Set it for a node that refuses `gas` above its cap, which the probe cannot measure (Monad), or to correct a measure. The network's `callGasCap` (`eth_call`) and the gas order of upstreams (`eth_call` and `eth_simulateV1`) read it. |
 | `upstreams[*].evm.blockAvailability.lower` / `.upper` | object | nil = unbounded side | Each bound sets exactly one of `exactBlock`, `latestBlockMinus`, `earliestBlockPlus`. Cross-bound validation: `latestBlockMinus` lower value must be ≥ upper value. |
-| `upstreams[*].evm.blockAvailability.{lower,upper}.latestBlockMinus` | `*int64` | nil | Bound = latest − N. Recomputed on each check from state poller. |
+| `upstreams[*].evm.blockAvailability.{lower,upper}.latestBlockMinus` | `*int64` | nil | Bound = latest − N. Recomputed on each check from state poller. On `upper`, `latestBlockMinus: 0` acts as a proof-order preference (unproved upstreams run after proved holders and unbounded upstreams, never hard-refused before an attempt on single-block reads); `latestBlockMinus > 0` remains a hard moving cap. Range hooks (`eth_getLogs`, `trace_filter`) still gate `toBlock` against live head evidence. |
 | `upstreams[*].evm.blockAvailability.{lower,upper}.earliestBlockPlus` | `*int64` | nil | Bound = detected earliest block + N via probe. Earliest `0` before detection computes `0+N`. |
 | `upstreams[*].evm.blockAvailability.{lower,upper}.exactBlock` | `*int64` | nil | Fixed block bound. `probe` and `updateRate` must be unset/zero. |
 | `upstreams[*].evm.blockAvailability.{lower,upper}.probe` | enum | `""` → `blockHeader` | One of `blockHeader`, `eventLogs`, `callState`, `traceData`. Only relevant for `earliestBlockPlus`. |
@@ -274,6 +285,8 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `upstreams[*].svm.cluster` | string | `""`; inherited from `upstreamDefaults.svm.cluster` | The cluster this upstream serves. Must match the network-level `svm.cluster` for the upstream to be eligible for that network. Unlike the network side, cluster **is** inherited here — on an upstream it only says "which cluster do I serve", and a pool homogeneous across one cluster is the common case. |
 | `upstreams[*].svm.chain` | string | `""` → treated as `"solana"`; inherited from `upstreamDefaults.svm.chain` | Which SVM chain this upstream serves. Must match the network-level `svm.chain`. |
 | `upstreams[*].svm.checkGenesisHash` | bool | `false` | Opts an **unknown** `(chain, cluster)` pair into `getGenesisHash` validation at bootstrap. Known Solana clusters (`mainnet-beta`, `devnet`, `testnet`) are always validated regardless of this flag: a mismatch **or a fetch failure** fails the upstream, catching nodes mis-pointed at the wrong cluster and refusing to register one that could not be verified. For unknown clusters the same check (with no table comparison) runs only when this flag is set, so private and local clusters with no published genesis hash still work. |
+| `upstreams[*].svm.statePollerDebounce` | Duration | `0` / omit → inherit `networks[*].svm.statePollerDebounce`; also filled from `upstreamDefaults.svm.statePollerDebounce` when the upstream omits it | Hard per-upstream override for the SVM poll fan-out gate (same precedence as `upstreams[*].evm.statePollerDebounce`). Non-zero short-circuits the network debounce for this upstream only; zero/omit inherits. Does **not** disable the poller. Prefer setting it on individual archive/tip-excluded vendors (e.g. `5s`), not via `upstreamDefaults.svm` — a raised default ages every shred snapshot while `tipStalenessMargin` stays on the network value. The upstream still votes in the majority served tip (`blockAvailability` tip-exclusion is routing-only); whenever slow pollers are ≥ half the pool the advertised head can follow them. Dead-detection counts polls (`deadPollsBeforeUnhealthy = 2`), so a 5s gate cordons after ~10s. Details: [SVM slot tracking](/reference/svm/slot-tracking). |
+| `upstreams[*].svm.skipStatePoller` | `*bool` | `false`; inherited from `upstreamDefaults.svm` (<SourceLink file="common/defaults.go" lines="1934-1937" />) | Turns off background polling for this upstream: no `getSlot`, `getHealth`, `getMaxShredInsertSlot` or first-available-slot probe. Its slots are then unknown, which the slot-lag and `minContextSlot` filters treat as included, so it stays selectable. `checkGenesisHash` validation still runs once at bootstrap. (<SourceLink file="architecture/svm/svm_state_poller.go" lines="287-290" />) |
 | `upstreams[*].svm.blockAvailability.lower` / `.upper` | object | nil = unbounded side | Operator restriction on the slot window this upstream may serve. Each bound sets exactly one of `exactSlot`, `latestSlotMinus`, `firstAvailableSlotPlus`. Only declared bounds are enforced; the observed floor is probed for every upstream but skips nothing unless a bound uses `firstAvailableSlotPlus`. Gated by `networks[*].svm.enforceBlockAvailability`. (<SourceLink file="common/config.go" lines="2660-2699" />) |
 | `upstreams[*].svm.blockAvailability.{lower,upper}.exactSlot` | `*int64` | nil | Fixed slot bound. Must be ≥ 0. |
 | `upstreams[*].svm.blockAvailability.{lower,upper}.latestSlotMinus` | `*int64` | nil | Bound = poller's `LatestSlot()` − N. Recomputed on each check. Cold poller (latest ≤ 0) fail-opens that side. |
@@ -283,7 +296,7 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 | `proxyPools[*].id` | string | required | Pool name referenced by `upstreams[*].jsonRpc.proxyPool`. |
 | `proxyPools[*].urls` | `[]string` | required, min 1 | Proxy URLs. Accepted schemes: `http://`, `https://`, `socks5://` (case-insensitive prefix check — `socks4://` rejected at startup). |
 | `networks[*].evm.enforceBlockAvailability` | `*bool` | nil → enabled by default | Network-level override for block availability enforcement. |
-| `networks[*].evm.maxRetryableBlockDistance` | `*int64` | nil → `128` | Block-ahead distance within which `ErrUpstreamBlockUnavailable` is retryable vs terminal. |
+| `networks[*].evm.maxRetryableBlockDistance` | `*int64` | nil → `128` | Distance above a moving upper bound within which `ErrUpstreamBlockUnavailable` is retryable vs final. |
 
 **`upstreamDefaults` inheritance semantics — scalar vs composite fields differ critically:**
 
@@ -291,8 +304,8 @@ All paths relative to `projects[*]`. "Default" = value after `SetDefaults`/`Appl
 - **`tags`**: all-or-nothing — if the upstream declares even one tag, no defaults tags are inherited.
 - **`failsafe`**: all-or-nothing — any `failsafe` entry on the upstream means none from defaults apply.
 - **`routing`**: all-or-nothing — same rule.
-- **EVM sub-fields** (`statePollerInterval`, `statePollerDebounce`, `maxAvailableRecentBlocks`, auto-splitting thresholds, `integrity`): per-field merge when both sides are non-nil.
-- **SVM sub-fields** (`chain`, `cluster`, `checkGenesisHash`, `blockAvailability`): an upstream with no `svm` block inherits `upstreamDefaults.svm` **wholesale** (copied, not pointer-shared); one with a partial block fills only its empty fields, including copying `blockAvailability` when the upstream omitted it. This is the field set that lets a homogeneous pool declare `chain`/`cluster` (and a shared slot window) once instead of repeating it per upstream.
+- **EVM sub-fields** (`statePollerInterval`, `statePollerDebounce`, `finalizedPollerDebounce`, `maxAvailableRecentBlocks`, auto-splitting thresholds, `integrity`): per-field merge when both sides are non-nil.
+- **SVM sub-fields** (`chain`, `cluster`, `checkGenesisHash`, `statePollerDebounce`, `blockAvailability`): an upstream with no `svm` block inherits `upstreamDefaults.svm` **wholesale** (copied, not pointer-shared); one with a partial block fills only its empty fields, including copying `blockAvailability` when the upstream omitted it and filling `statePollerDebounce` when the upstream left it at zero. This is the field set that lets a homogeneous pool declare `chain`/`cluster` (and a shared slot window / debounce) once instead of repeating it per upstream.
 - **`jsonRpc`**: shallow-copied from defaults only when the upstream has no `jsonRpc` block at all; even `jsonRpc: {}` blocks inheritance.
 
 **Block-availability bound kinds and probe types** (for `earliestBlockPlus` bounds):
@@ -312,8 +325,8 @@ non-obvious choices.
 **1. Full node + archive node pool with explicit block windows.** Route recent
 blocks to a cheap full node and archive queries to a dedicated archive node. In
 production, internal nodes run at a 5-second state-poller cadence for tight head
-tracking, and `latestBlockMinus: 0` on the upper bound prevents the cache upstream
-from serving stale-head responses:
+tracking, and `latestBlockMinus: 0` on the upper bound keeps unproved tip reads
+off the full node until proved or unbounded upstreams are tried:
 
 <ConfigTabs
   path="projects[].upstreams[]"
@@ -330,8 +343,8 @@ from serving stale-head responses:
             lower:
               latestBlockMinus: 128
             upper:
-              # latestBlockMinus: 0 = "no blocks beyond current head" —
-              # prevents sending future/reorg blocks to a lagging node
+              # latestBlockMinus: 0 = prefer proved/unbounded peers first for blocks
+              # above this node's polled head, without 0-attempt refusals
               latestBlockMinus: 0
               probe: blockHeader
       - id: archive-node
@@ -354,7 +367,7 @@ export default createConfig({
           statePollerInterval: "5000ms",
           blockAvailability: {
             lower: { latestBlockMinus: 128 },
-            // latestBlockMinus: 0 = cap at current head; prevents stale-head responses
+            // latestBlockMinus: 0 = order behind proved/unbounded peers when head poll lags
             upper: { latestBlockMinus: 0, probe: "blockHeader" },
           },
         },
@@ -416,10 +429,10 @@ re-evaluated hourly as the cache fills:
           - matchMethod: "*"
             timeout:
               # tight cap: cache reads must be fast or it's not worth it
-              duration: 1s
-              quantile: 0.8
-              minDuration: 200ms
-              maxDuration: 1s
+              duration:
+                quantile: 0.8
+                min: 200ms
+                max: 1s
             hedge:
               # race a second cache read quickly — latency is stable enough
               # for static-style floor here (50ms)
@@ -454,7 +467,7 @@ export default createConfig({
       ],
       failsafe: [{
         matchMethod: "*",
-        timeout: { duration: "1s", quantile: 0.8, minDuration: "200ms", maxDuration: "1s" },
+        timeout: { duration: { quantile: 0.8, min: "200ms", max: "1s" } },
         hedge: { quantile: 0.9, maxCount: 1, minDelay: "50ms", maxDelay: "100ms" },
       }],
     }],
@@ -574,27 +587,27 @@ internal gRPC reader) override the whole `failsafe` slice — all-or-nothing:
         - matchMethod: "eth_getLogs|eth_getBlockReceipts"
           timeout:
             # 2s floor: big-range queries legitimately take seconds on archive nodes
-            duration: 15s
-            quantile: 0.9
-            minDuration: 2s
-            maxDuration: 15s
+            duration:
+              quantile: 0.9
+              min: 2s
+              max: 15s
           hedge: null
           retry: null
         - matchMethod: "eth_get*"
           timeout:
             # 200ms floor: light point-lookups should be fast
-            duration: 5s
-            quantile: 0.9
-            minDuration: 200ms
-            maxDuration: 5s
+            duration:
+              quantile: 0.9
+              min: 200ms
+              max: 5s
           hedge: null
           retry: null
         - matchMethod: "*"
           timeout:
-            duration: 60s
-            quantile: 0.8
-            minDuration: 500ms
-            maxDuration: 60s
+            duration:
+              quantile: 0.8
+              min: 500ms
+              max: 60s
           hedge: null
           retry: null
 
@@ -625,10 +638,10 @@ internal gRPC reader) override the whole `failsafe` slice — all-or-nothing:
           # retry races cheaper upstreams instead of bouncing back to the reader
           - matchMethod: "*"
             timeout:
-              duration: 500ms
-              quantile: 0.8
-              minDuration: 100ms
-              maxDuration: 500ms
+              duration:
+                quantile: 0.8
+                min: 100ms
+                max: 500ms
             retry:
               maxAttempts: 1`}
   ts={`import { createConfig } from "@erpc-cloud/config";
@@ -650,17 +663,17 @@ export default createConfig({
       failsafe: [
         {
           matchMethod: "eth_getLogs|eth_getBlockReceipts",
-          timeout: { duration: "15s", quantile: 0.9, minDuration: "2s", maxDuration: "15s" },
+          timeout: { duration: { quantile: 0.9, min: "2s", max: "15s" } },
           hedge: null, retry: null,
         },
         {
           matchMethod: "eth_get*",
-          timeout: { duration: "5s", quantile: 0.9, minDuration: "200ms", maxDuration: "5s" },
+          timeout: { duration: { quantile: 0.9, min: "200ms", max: "5s" } },
           hedge: null, retry: null,
         },
         {
           matchMethod: "*",
-          timeout: { duration: "60s", quantile: 0.8, minDuration: "500ms", maxDuration: "60s" },
+          timeout: { duration: { quantile: 0.8, min: "500ms", max: "60s" } },
           hedge: null, retry: null,
         },
       ],
@@ -685,7 +698,7 @@ export default createConfig({
       // retry races cheaper upstreams instead of bouncing back to the reader
       failsafe: [{
         matchMethod: "*",
-        timeout: { duration: "500ms", quantile: 0.8, minDuration: "100ms", maxDuration: "500ms" },
+        timeout: { duration: { quantile: 0.8, min: "100ms", max: "500ms" } },
         retry: { maxAttempts: 1 },
       }],
     }],
@@ -899,8 +912,14 @@ SVM upstream gets its own slot/health poller automatically:
 13. **`UniqueUpstreamKey` is order-unstable with ≥2 `jsonRpc.headers`** — Go map
     iteration is randomized, so two calls may produce different keys and re-create the
     client on each call.
-14. **Negative or zero block numbers pass block-availability checks** — extracted block
-    ≤ 0 is treated as "block not present in request" and the check is skipped (fail-open).
+14. **Negative or zero block numbers pass block-availability checks (with hash and pending-tag memory)** — extracted block
+    ≤ 0 fails open unless the request carries a 32-byte block hash whose number was learned by the
+    chain tracker or the bounded passive `blockHash -> blockNumber` index (`blockHashIndexGenCap = 32768` per generation),
+    or a bounded upstream recently returned a real `ErrEndpointMissingData` error for that `(method, blockHash)` while a sibling answered
+    (`missingBlockHashTTL = 60s`, bypassed when `UseUpstream` is pinned). Separately, upstreams that return real `ErrEndpointMissingData`
+    errors (never valid zero or empty results like `"0x0"`) on `"pending"` requests `pendingMissingThreshold = 3` times within
+    `pendingStreakWindow = 1m` while a sibling succeeds are backed off for that method for `pendingTagOffFor = 10m`
+    (failing open if none remain or `UseUpstream` is pinned).
 15. **Method-support results are cached forever per process.** `ShouldHandleMethod` caches
     per method name; later edits to Ignore/Allow lists don't invalidate existing entries.
     Only `IgnoreMethod` explicitly writes a `false` entry for its own case.
@@ -935,8 +954,8 @@ SVM upstream gets its own slot/health poller automatically:
     fetch failure fail the upstream — eRPC refuses to register one it could not verify.
     `checkGenesisHash` only affects *unknown* `(chain, cluster)` pairs.
 24. **SVM upstreams are cordoned by their own state poller.** Beyond manual and
-    breaker-driven cordons, a failing `getHealth` or a shred-insert lag above 100 slots
-    removes an SVM upstream from selection until it recovers. See
+    breaker-driven cordons, two consecutive all-silent state polls or a shred-insert
+    lag above 100 slots removes an SVM upstream from selection until it recovers. See
     [SVM slot tracking & health](/reference/svm/slot-tracking).
 
 25. **SVM never gates on a vendor-reported floor by default.** An upstream's

@@ -38,6 +38,7 @@ packages:
       - "request.go"
       - "response.go"
       - "duration.go"
+      - "poll_demand.go"
       - "defaults.go"
       - "matcher.go"
       - "runtime.go"
@@ -45,3 +46,7 @@ packages:
       - "vendors.go"
       - "tracing_core.go"
       - "tracing_util.go"
+      # common/user.go is server-internal: the auth strategy name lives on the
+      # request's ExecState, not on User, so the generated TS type must not
+      # advertise it.
+      - "user.go"
