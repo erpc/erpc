@@ -595,6 +595,175 @@ func TestInit_MetricsBindsConfiguredHostOnly(t *testing.T) {
 	}
 }
 
+// Configuring listenV6: true without setting listenV4 must bind IPv6 only
+// (even after SetDefaults) and must NOT silently open an IPv4 listener.
+func TestInit_MetricsIPv6OnlyDoesNotBindIPv4(t *testing.T) {
+	mainMutex.Lock()
+	defer mainMutex.Unlock()
+	t.Cleanup(telemetry.ResetHandleCache)
+
+	probe6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	metricsPort := probe6.Addr().(*net.TCPAddr).Port
+	require.NoError(t, probe6.Close())
+
+	metricsCfg := &common.MetricsConfig{
+		Enabled:  util.BoolPtr(true),
+		ListenV6: util.BoolPtr(true),
+		HostV6:   util.StringPtr("::1"),
+		Port:     &metricsPort,
+	}
+	require.NoError(t, metricsCfg.SetDefaults())
+	require.Nil(t, metricsCfg.ListenV4, "SetDefaults must leave listenV4 nil when listenV6 is true")
+	require.NoError(t, metricsCfg.Validate())
+
+	cfg := &common.Config{
+		LogLevel: "ERROR",
+		Server: &common.ServerConfig{
+			HttpHostV4: util.StringPtr("127.0.0.1"),
+			ListenV4:   util.BoolPtr(true),
+			HttpPortV4: util.IntPtr(0),
+		},
+		Metrics: metricsCfg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	initDone := make(chan error, 1)
+	go func() { initDone <- Init(ctx, cfg, log.Logger) }()
+
+	loopback6 := net.JoinHostPort("::1", fmt.Sprint(metricsPort))
+	initReturned := false
+	var earlyExit error
+	require.Eventually(t, func() bool {
+		select {
+		case earlyExit = <-initDone:
+			initReturned = true
+			return true
+		default:
+		}
+		resp, err := http.Get("http://" + loopback6 + "/metrics")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 10*time.Second, 20*time.Millisecond, "metrics never answered on %s", loopback6)
+	require.False(t, initReturned, "Init returned before metrics came up: %v", earlyExit)
+
+	refused := func(addr string) {
+		t.Helper()
+		c, err := net.DialTimeout("tcp4", addr, 500*time.Millisecond)
+		if err == nil {
+			c.Close()
+			t.Errorf("IPv6-only metrics port unexpectedly reachable on IPv4 %s", addr)
+		}
+	}
+	refused(net.JoinHostPort("127.0.0.1", fmt.Sprint(metricsPort)))
+	for _, ip := range nonLoopbackIPv4s(t) {
+		refused(net.JoinHostPort(ip, fmt.Sprint(metricsPort)))
+	}
+
+	cancel()
+	select {
+	case err := <-initDone:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Init did not return after cancel")
+	}
+}
+
+// Dual-stack metrics (listenV4: true + listenV6: true on the same port) must
+// serve /metrics on both listeners and shut down cleanly.
+func TestInit_MetricsDualStackSamePort(t *testing.T) {
+	mainMutex.Lock()
+	defer mainMutex.Unlock()
+	t.Cleanup(telemetry.ResetHandleCache)
+
+	probe6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	require.NoError(t, probe6.Close())
+
+	// Pick a port free on both 127.0.0.1 and [::1].
+	var metricsPort int
+	for range 10 {
+		l4, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := l4.Addr().(*net.TCPAddr).Port
+		l6, err6 := net.Listen("tcp6", net.JoinHostPort("::1", fmt.Sprint(port)))
+		require.NoError(t, l4.Close())
+		if err6 == nil {
+			require.NoError(t, l6.Close())
+			metricsPort = port
+			break
+		}
+	}
+	require.NotZero(t, metricsPort, "failed to find free dual-stack loopback port")
+
+	metricsCfg := &common.MetricsConfig{
+		Enabled:  util.BoolPtr(true),
+		ListenV4: util.BoolPtr(true),
+		HostV4:   util.StringPtr("127.0.0.1"),
+		ListenV6: util.BoolPtr(true),
+		HostV6:   util.StringPtr("::1"),
+		Port:     &metricsPort,
+	}
+	require.NoError(t, metricsCfg.SetDefaults())
+	require.NoError(t, metricsCfg.Validate())
+
+	cfg := &common.Config{
+		LogLevel: "ERROR",
+		Server: &common.ServerConfig{
+			HttpHostV4: util.StringPtr("127.0.0.1"),
+			ListenV4:   util.BoolPtr(true),
+			HttpPortV4: util.IntPtr(0),
+		},
+		Metrics: metricsCfg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	initDone := make(chan error, 1)
+	go func() { initDone <- Init(ctx, cfg, log.Logger) }()
+
+	addr4 := net.JoinHostPort("127.0.0.1", fmt.Sprint(metricsPort))
+	addr6 := net.JoinHostPort("::1", fmt.Sprint(metricsPort))
+	initReturned := false
+	var earlyExit error
+	require.Eventually(t, func() bool {
+		select {
+		case earlyExit = <-initDone:
+			initReturned = true
+			return true
+		default:
+		}
+		for _, addr := range []string{addr4, addr6} {
+			resp, err := http.Get("http://" + addr + "/metrics")
+			if err != nil {
+				return false
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 20*time.Millisecond, "dual-stack metrics never answered on both %s and %s", addr4, addr6)
+	require.False(t, initReturned, "Init returned before metrics came up: %v", earlyExit)
+
+	cancel()
+	select {
+	case err := <-initDone:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Init did not return after cancel")
+	}
+}
+
 // nonLoopbackIPv4s lists the host's unicast IPv4 addresses other than loopback:
 // the LAN addresses a wildcard bind would expose.
 func nonLoopbackIPv4s(t *testing.T) []string {

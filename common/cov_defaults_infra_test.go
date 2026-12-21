@@ -177,6 +177,15 @@ func TestCovDefaults_MetricsAndTracingDefaults(t *testing.T) {
 	assert.Equal(t, ErrorLabelModeCompact, m.ErrorLabelMode)
 	assert.Equal(t, covDefaultsDur(24*time.Hour), *m.CounterIdleEvictionAfter)
 
+	ipv6Only := &MetricsConfig{
+		ListenV6: util.BoolPtr(true),
+		HostV6:   util.StringPtr("::1"),
+	}
+	require.NoError(t, ipv6Only.SetDefaults())
+	assert.Nil(t, ipv6Only.ListenV4, "IPv6-only metrics config must not silently default listenV4 to true")
+	assert.True(t, *ipv6Only.ListenV6)
+	assert.Equal(t, "::1", *ipv6Only.HostV6)
+
 	explicit := &MetricsConfig{
 		ListenV4:       util.BoolPtr(false),
 		ListenV6:       util.BoolPtr(true),

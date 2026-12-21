@@ -204,6 +204,9 @@ func (a *AdminConfig) Validate() error {
 
 func (m *MetricsConfig) Validate() error {
 	if m.Enabled != nil && *m.Enabled {
+		if !(m.ListenV4 != nil && *m.ListenV4) && !(m.ListenV6 != nil && *m.ListenV6) {
+			return fmt.Errorf("metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is true")
+		}
 		if m.HostV4 == nil && m.HostV6 == nil {
 			return fmt.Errorf("metrics.hostV4 or metrics.hostV6 is required when metrics.enabled is true")
 		}

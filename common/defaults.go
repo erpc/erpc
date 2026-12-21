@@ -987,10 +987,12 @@ func (m *MetricsConfig) SetDefaults() error {
 	if m.Enabled == nil && !util.IsTest() {
 		m.Enabled = util.BoolPtr(true)
 	}
-	// Mirrors ServerConfig: IPv4 on by default, IPv6 opt-in. Unlike the
+	// Mirrors ServerConfig: IPv4 on by default, IPv6 opt-in. If the caller
+	// explicitly turns on IPv6 without setting listenV4, leave listenV4 nil so
+	// an IPv6-only config does not silently expose 0.0.0.0 on IPv4. Unlike the
 	// server there is no test gate here, because Enabled already stays nil
 	// under go test, so nothing binds unless a test asks for it.
-	if m.ListenV4 == nil {
+	if m.ListenV4 == nil && (m.ListenV6 == nil || !*m.ListenV6) {
 		m.ListenV4 = util.BoolPtr(true)
 	}
 	if m.HostV4 == nil {

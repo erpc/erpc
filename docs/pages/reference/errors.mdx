@@ -228,7 +228,7 @@ Legend:
 | 71 | `ErrGetLogsExceededMaxAllowedTopics` | yes | yes | 200 | −32012 | — |
 | 72 | `ErrEndpointContentValidation` | no | yes | 200 | −32603 | try different upstream |
 | 73 | `ErrEndpointNonceException` | yes | no | 200 | −32003 | reason: `already_known` or `nonce_too_low`; idempotency |
-| 74 | `ErrJsonRpcRequestInvalidId` | no | no | 400 | −32600 | numeric `id` not exactly representable as a 64-bit integer (`1.5`, `1e19`, `18446744073709551616`, `-9223372036854775809`); body is well-formed, so Invalid Request rather than Parse error; message names the id |
+| 74 | `ErrJsonRpcRequestInvalidId` | no | no | 400 (200 on SVM) | −32600 | numeric `id` must be a base-10 64-bit integer (`int64` or `uint64`) — rejects fractional, exponent-form, or out-of-range values (`1.0`, `1.5`, `1e3`, `1e19`, `18446744073709551616`, `-9223372036854775809`); body is well-formed, so Invalid Request rather than Parse error; message names the id |
 
 Non-`StandardError` types: `ErrJsonRpcExceptionExternal` (normalizer input), `TaskFatalError` (initializer stop signal), `ErrDynamicTimeoutExceeded` (sentinel distinguishing failsafe-policy timeout from HTTP server deadline).
 
@@ -257,7 +257,7 @@ All defined at [`common/errors.go:L2151-L2174`](https://github.com/erpc/erpc/blo
 
 | Wire HTTP | Triggered by (`HasErrorCode` anywhere in chain) |
 |---|---|
-| 400 | `ErrInvalidUrlPath`, `ErrJsonRpcRequestUnmarshal`, `ErrInvalidRequest` |
+| 400 | `ErrInvalidUrlPath`, `ErrJsonRpcRequestUnmarshal`, `ErrJsonRpcRequestInvalidId`, `ErrInvalidRequest` (SVM returns 200 for all except `ErrInvalidUrlPath`) |
 | 401 | `ErrAuthUnauthorized`, `ErrEndpointUnauthorized` |
 | 404 | `ErrProjectNotFound`, `ErrNetworkNotFound`, `ErrNetworkNotSupported`, `ErrNetworkNoUpstreamsAvailable` |
 | 429 | `ErrAuthRateLimitRuleExceeded`, `ErrProjectRateLimitRuleExceeded`, `ErrNetworkRateLimitRuleExceeded`, `ErrEndpointCapacityExceeded` |

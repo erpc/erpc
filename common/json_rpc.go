@@ -214,6 +214,10 @@ func (r *JsonRpcResponse) parseIDLocked() error {
 			r.id = idInt
 			return nil
 		}
+		if idUint, err := strconv.ParseUint(util.B2Str(trimmed), 10, 64); err == nil {
+			r.id = idUint
+			return nil
+		}
 	}
 	var rawID interface{}
 	if err := SonicCfg.Unmarshal(r.idBytes, &rawID); err != nil {
@@ -223,11 +227,11 @@ func (r *JsonRpcResponse) parseIDLocked() error {
 	case float64:
 		// Sonic hands every JSON number back as float64, and a plain int64(v)
 		// cast silently truncates fractions and clamps out-of-range values to
-		// MinInt64 or MaxInt64. Plain int64 integers are already handled above;
-		// a float that round-trips to an int64 unchanged (1.0, 1e3) becomes
-		// that integer too. Anything else (1.5, 1e19) stays the float64 it
-		// decoded to: distinct ids stay distinct, and the wire output echoes
-		// idBytes rather than this typed view.
+		// MinInt64 or MaxInt64. Plain int64 and uint64 integers are already
+		// handled above; a float that round-trips to an int64 unchanged (1.0,
+		// 1e3) becomes that integer too. Anything else (1.5, 1e19) stays the
+		// float64 it decoded to: distinct ids stay distinct, and the wire
+		// output echoes idBytes rather than this typed view.
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("id must be a finite number")
 		}
@@ -275,12 +279,11 @@ func (r *JsonRpcResponse) ID() interface{} {
 	r.idMu.Lock()
 	defer r.idMu.Unlock()
 
-	if len(r.idBytes) == 0 {
-		return nil
+	if r.id != nil || len(r.idBytes) == 0 {
+		return r.id
 	}
 
-	err := SonicCfg.Unmarshal(r.idBytes, &r.id)
-	if err != nil {
+	if err := r.parseIDLocked(); err != nil {
 		log.Error().Err(err).Bytes("idBytes", r.idBytes).Msg("failed to unmarshal JsonRpcResponse.ID")
 	}
 

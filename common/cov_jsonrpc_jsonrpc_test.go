@@ -46,6 +46,9 @@ func TestCovJsonrpc_NewFromBytes_IdForms(t *testing.T) {
 	}{
 		{"number", `42`, int64(42), ""},
 		{"int above 2^53 exact", `9007199254740993`, int64(9007199254740993), ""},
+		{"uint64 maxInt64+1 exact", `9223372036854775808`, uint64(9223372036854775808), ""},
+		{"uint64 maxInt64+2 exact", `9223372036854775809`, uint64(9223372036854775809), ""},
+		{"uint64 max exact", `18446744073709551615`, uint64(math.MaxUint64), ""},
 		{"exact float is int", `1e3`, int64(1000), ""},
 		{"fractional stays float", `1.5`, float64(1.5), ""},
 		{"beyond int64 stays float", `1e19`, float64(1e19), ""},
@@ -71,10 +74,19 @@ func TestCovJsonrpc_NewFromBytes_IdForms(t *testing.T) {
 		})
 	}
 
-	t.Run("large id keeps verbatim bytes on wire", func(t *testing.T) {
-		r, err := NewJsonRpcResponseFromBytes([]byte(`18446744073709551615`), []byte(`1`), nil)
+	t.Run("large uint64 ids stay distinct and keep verbatim bytes on wire", func(t *testing.T) {
+		r1, err := NewJsonRpcResponseFromBytes([]byte(`9223372036854775808`), []byte(`1`), nil)
 		require.NoError(t, err)
-		assert.Contains(t, covJsonrpcWrite(t, r), `"id":18446744073709551615,`)
+		r2, err := NewJsonRpcResponseFromBytes([]byte(`9223372036854775809`), []byte(`1`), nil)
+		require.NoError(t, err)
+		assert.NotEqual(t, r1.ID(), r2.ID(), "adjacent uint64 ids must not collapse to equal float64")
+		assert.Equal(t, uint64(9223372036854775808), r1.ID())
+		assert.Equal(t, uint64(9223372036854775809), r2.ID())
+
+		rMax, err := NewJsonRpcResponseFromBytes([]byte(`18446744073709551615`), []byte(`1`), nil)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(math.MaxUint64), rMax.ID())
+		assert.Contains(t, covJsonrpcWrite(t, rMax), `"id":18446744073709551615,`)
 	})
 
 	t.Run("no id at all", func(t *testing.T) {
@@ -96,9 +108,11 @@ func TestCovJsonrpc_SetIDAndSetIDBytes(t *testing.T) {
 	assert.Equal(t, `{"jsonrpc":"2.0","id":1.0}`, covJsonrpcWrite(t, r2), "fractional id written verbatim")
 	assert.Error(t, r2.SetIDBytes([]byte(`[1]`)))
 
-	// ID() lazily decodes idBytes when no typed id is set.
+	// ID() lazily decodes idBytes via parseIDLocked when no typed id is set.
 	r3 := &JsonRpcResponse{idBytes: []byte(`"lazy"`)}
 	assert.Equal(t, "lazy", r3.ID())
+	r3u := &JsonRpcResponse{idBytes: []byte(`9223372036854775809`)}
+	assert.Equal(t, uint64(9223372036854775809), r3u.ID())
 	r4 := &JsonRpcResponse{idBytes: []byte(`{bad`)}
 	assert.Nil(t, r4.ID(), "undecodable id bytes yield nil")
 }
@@ -815,6 +829,7 @@ func TestCovJsonrpc_TranslateToJsonRpcException(t *testing.T) {
 		{"method ignored", NewErrUpstreamMethodIgnored("eth_x", "u1"), JsonRpcErrorUnsupportedException, "method ignored by upstream"},
 		{"subscription not found", NewErrSubscriptionNotFound("0x1"), JsonRpcErrorCallException, "subscription not found"},
 		{"request unmarshal", NewErrJsonRpcRequestUnmarshal(errors.New("bad"), []byte("{")), JsonRpcErrorParseException, "failed to parse json-rpc request"},
+		{"invalid request id", NewErrJsonRpcRequestInvalidId([]byte("1.5")), JsonRpcErrorClientSideException, "cannot be represented as a 64-bit integer"},
 		{"invalid request", NewErrInvalidRequest(errors.New("bad")), JsonRpcErrorInvalidArgument, "invalid request url and/or body"},
 		{"invalid url path", NewErrInvalidUrlPath("bad", "/x"), JsonRpcErrorInvalidArgument, "invalid request url and/or body"},
 		{"getLogs range", NewErrGetLogsExceededMaxAllowedRange(100, 10), JsonRpcErrorEvmLargeRange, "getLogs request exceeded max allowed range"},

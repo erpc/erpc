@@ -264,6 +264,24 @@ func TestHttpPaths_MainServerRouting(t *testing.T) {
 			assert.Contains(t, resp, `"id":`+id+`,`, id)
 			assert.Contains(t, resp, `"result":"0x2a"`, id)
 		}
+		// In a mixed batch, an unrepresentable id fails only that item with
+		// -32600 and id:null while the valid sibling still succeeds.
+		mixedBatch := `[{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]},{"jsonrpc":"2.0","id":1.5,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}]`
+		status, _, resp := post("/test_project/evm/123", mixedBatch, nil)
+		assert.Equal(t, http.StatusOK, status)
+		var batchOut []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp), &batchOut), resp)
+		require.Len(t, batchOut, 2)
+		assert.Equal(t, float64(1), batchOut[0]["id"])
+		assert.Equal(t, "0x2a", batchOut[0]["result"])
+		assert.Nil(t, batchOut[0]["error"])
+		idVal, hasID := batchOut[1]["id"]
+		assert.True(t, hasID, "error item must carry an id field: %s", resp)
+		assert.Nil(t, idVal, "error item must carry id:null: %s", resp)
+		assert.Nil(t, batchOut[1]["result"])
+		errObj, ok := batchOut[1]["error"].(map[string]any)
+		require.True(t, ok, "item 1 must carry an error object: %s", resp)
+		assert.Equal(t, float64(common.JsonRpcErrorClientSideException), errObj["code"])
 	})
 
 	t.Run("ForwardHeadersReachUpstream", func(t *testing.T) {

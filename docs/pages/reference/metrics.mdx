@@ -94,17 +94,17 @@ The define/register split is forced by Prometheus: a registry freezes a family's
 
 ### Config schema
 
-All fields are under `metrics.` in the root YAML config. Source: <SourceLink file="common/config.go" lines="2899-3016" /> (struct), <SourceLink file="common/defaults.go" lines="986-1015" /> (defaults), <SourceLink file="common/validation.go" lines="205-243" /> (validation).
+All fields are under `metrics.` in the root YAML config. Source: <SourceLink file="common/config.go" lines="2899-3016" /> (struct), <SourceLink file="common/defaults.go" lines="986-1017" /> (defaults), <SourceLink file="common/validation.go" lines="205-246" /> (validation).
 
 | Field | Type | Default | Behavior / footguns |
 |---|---|---|---|
 | `metrics.enabled` | `*bool` | `true` in production; `nil` (disabled) under `go test` | Whether to start the `/metrics` HTTP server. Metrics are still registered and counted when false — they just are not scraped. Source: <SourceLink file="common/defaults.go" lines="987-989" /> |
-| `metrics.port` | `*int` | `4001` | TCP port for the metrics server. Required when `enabled=true`; `erpc.Init` aborts if nil. Source: <SourceLink file="common/defaults.go" lines="1002-1004" /> |
+| `metrics.port` | `*int` | `4001` | TCP port for the metrics server. Required when `enabled=true`; `erpc.Init` aborts if nil. Source: <SourceLink file="common/defaults.go" lines="1004-1006" /> |
 | `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host, honoured like `server.httpHostV4`. `127.0.0.1` keeps `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="199-240" /> |
-| `metrics.hostV6` | `*string` | `"[::]"` | IPv6 bind host; brackets optional. Source: <SourceLink file="common/defaults.go" lines="993-1001" /> |
-| `metrics.listenV4` | `*bool` | `true` | Enables the IPv4 metrics listener; validation requires `hostV4` when true. |
-| `metrics.listenV6` | `*bool` | `nil` (OFF) | IPv6 is opt-in, like `server.listenV6`; validation requires `hostV6` when true. `Init` fails if neither listener is enabled. |
-| `metrics.errorLabelMode` | `string` | `"compact"` | Controls the `error` label on all error-labeled metrics. `"compact"` → short stable codes (bounded cardinality, recommended). `"verbose"` → full human messages including block numbers and IP addresses (unbounded cardinality risk). Must be `""`, `"compact"`, or `"verbose"`. Source: <SourceLink file="common/defaults.go" lines="1005-1007" /> |
+| `metrics.hostV6` | `*string` | `"[::]"` | IPv6 bind host; brackets optional. Source: <SourceLink file="common/defaults.go" lines="995-1003" /> |
+| `metrics.listenV4` | `*bool` | `true` (unless `listenV6` is `true`) | Enables the IPv4 metrics listener; left unset when `listenV6: true` is configured alone so IPv6-only configs do not silently expose IPv4. Validation requires `hostV4` when true. |
+| `metrics.listenV6` | `*bool` | `nil` (OFF) | IPv6 is opt-in, like `server.listenV6`; validation requires `hostV6` when true and rejects `enabled: true` when neither listener is enabled. |
+| `metrics.errorLabelMode` | `string` | `"compact"` | Controls the `error` label on all error-labeled metrics. `"compact"` → short stable codes (bounded cardinality, recommended). `"verbose"` → full human messages including block numbers and IP addresses (unbounded cardinality risk). Must be `""`, `"compact"`, or `"verbose"`. Source: <SourceLink file="common/defaults.go" lines="1007-1009" /> |
 | `metrics.histogramBuckets` | `string` | `""` → `[0.05, 0.5, 5, 30]` | Comma-separated float64 bucket boundaries for every histogram that does not declare its own buckets. Empty → use defaults. Parsed and sorted by `ParseHistogramBuckets`. Invalid float → warning + fallback to defaults. Source: <SourceLink file="telemetry/metrics.go" lines="943-948" /> |
 | `metrics.customizations` | `[]object` | `nil` (nothing customized) | The one knob for shaping `/metrics`. Each entry has a `subject`, an optional `action`, an optional `labels` list, and optional `buckets`. Startup-only — every field is resolved before the first registration, so a change needs a restart. Source: <SourceLink file="telemetry/policy.go" /> |
 | `metrics.customizations[].subject` | `string` | required | Selects metric families: an exact name (`"upstream_request_total"`), a prefix ending in `*` (`"consensus_*"`), or `*` for every family. The `erpc_` prefix is optional. Stock collectors are named in full (`"go_goroutines"`, `"process_cpu_seconds_total"`, `"promhttp_metric_handler_requests_total"`) and obey the same rules, so `subject: "*"` with `action: drop` drops them too. `*` is only legal as the final character, and the same subject may not appear twice. |
@@ -275,7 +275,7 @@ metrics:
 
 ### Edge cases & gotchas
 
-1. **`hostV4`/`hostV6` were ignored through 0.4.0** — the bind address was always `":%d"` (all interfaces). They are honoured now; upgrade and set `hostV4: 127.0.0.1` instead of relying on firewall rules alone. (<SourceLink file="erpc/init.go" lines="199-240" />)
+1. **`hostV4`/`hostV6` were ignored through 0.4.0 (upgrade note for IPv6 scrapers).** The bind address used to be a dual-stack wildcard (`":%d"`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default — set `hostV4: 127.0.0.1` to bind loopback only, and set `listenV6: true` if Prometheus scrapes over IPv6 (setting `listenV6: true` without `listenV4` binds IPv6 only). (<SourceLink file="erpc/init.go" lines="199-240" />)
 2. **`metrics.enabled` is `nil` (disabled) under `go test`.** Integration tests that call `erpc.Init` will not spin up a metrics server unless `Enabled: true` is set explicitly. (<SourceLink file="common/defaults.go" lines="987-989" />)
 3. **Changing `errorLabelMode` does not retroactively relabel existing series.** Counter Vec children are created lazily on first `WithLabelValues`. Any series created before `erpc.Init` sets the mode carry verbose labels; subsequent series carry compact labels. Both sets coexist in Prometheus until the verbose series naturally expire.
 4. **Label-set, bucket and exposure changes need a restart.** Prometheus keeps a family's label-set hash for the registry's lifetime, so a second `Configure` leaves already-registered families exactly as they are — a changed `customizations` list or `histogramBuckets` is silently not applied to them. (<SourceLink file="telemetry/manager.go" />)
