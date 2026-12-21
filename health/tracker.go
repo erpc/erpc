@@ -3133,6 +3133,33 @@ func (t *Tracker) GetNetworkFinalizedBlock(networkId string) int64 {
 	return t.getMetadata(metadataKey{nil, networkId}).evmFinalizedBlockNumber.Load()
 }
 
+// BlockHeadMissing reports whether the network has a corroborated head while
+// this upstream has never reported a positive one. updateNetworkLagMetrics
+// skips a non-positive head, so such an upstream's BlockHeadLag is never
+// written and reads 0 — the same value as "at the tip". Selection lag gates
+// read this to treat the missing head as ineligible instead. Before any
+// upstream on the network has reported, nothing is missing: there is no head
+// to lag behind yet. Upstreams with skipStatePoller enabled are exempt because
+// eRPC deliberately never polls them for a head.
+func (t *Tracker) BlockHeadMissing(up common.Upstream) bool {
+	if up == nil {
+		return false
+	}
+	if cfg := up.Config(); cfg != nil && (cfg.Evm.StatePollerSkipped() || (cfg.Svm != nil && cfg.Svm.SkipStatePoller != nil && *cfg.Svm.SkipStatePoller)) {
+		return false
+	}
+	net := up.NetworkId()
+	ntwVal, ok := t.metadata.Load(metadataKey{nil, net})
+	if !ok || ntwVal.(*NetworkMetadata).evmLatestBlockNumber.Load() <= 0 {
+		return false
+	}
+	upsVal, ok := t.metadata.Load(metadataKey{up, net})
+	if !ok {
+		return true
+	}
+	return upsVal.(*NetworkMetadata).evmLatestBlockNumber.Load() <= 0
+}
+
 func (t *Tracker) SetFinalizedBlockNumber(upstream common.Upstream, blockNumber int64) {
 	// The network id goes on each event, not on a child logger built per
 	// report: most reports log nothing.

@@ -202,6 +202,7 @@ const _upstreamHelpers: SelectionPolicyEvalFunction = (upstreams) =>
     const _alias: boolean = u.is("region:us-east");
     const _p95Ms: number = u.metrics.latencyP(95);
     const _lagSec: number = u.metrics.blockHeadLagSeconds;
+    const _headMissing: boolean = u.metrics.blockHeadMissing;
     return u.metrics.errorRate < 0.5;
   }) as unknown as PolicyEvalUpstreamArray;
 

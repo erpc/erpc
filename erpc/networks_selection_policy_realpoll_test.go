@@ -62,6 +62,9 @@ type realPollFixture struct {
 	// pollsFail, while it holds true, makes the upstream's latest and
 	// finalized polls answer a server error.
 	pollsFail *atomic.Bool
+	// skipStatePoller configures evm.skipStatePoller: true so eRPC never polls
+	// this upstream for a head.
+	skipStatePoller bool
 }
 
 // mockPollerHostWithLatest mocks one upstream host's state-poller RPCs with a
@@ -115,24 +118,35 @@ func setupRealPollLagNetwork(t *testing.T, ctx context.Context, fixtures []realP
 		if finalized < 1 {
 			finalized = 1
 		}
-		mockPollerHostWithLatest(host, f.latest, finalized, f.pollsFail)
+		if !f.skipStatePoller {
+			mockPollerHostWithLatest(host, f.latest, finalized, f.pollsFail)
+		} else {
+			gock.New(host).Post("").Persist().
+				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), "eth_chainId") }).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x7b"}`)) // chainId 123
+		}
 		pollEvery := f.pollEvery
 		if pollEvery == 0 {
 			pollEvery = time.Hour
+		}
+		evmCfg := &common.EvmUpstreamConfig{
+			ChainId:             123,
+			StatePollerInterval: common.Duration(pollEvery),
+			// Tiny (non-zero) debounce so each explicit re-poll actually
+			// re-fetches instead of returning the cached value. A zero
+			// debounce would fall through resolveDebounce to a ~block-time
+			// / 1s floor and skip our rapid re-polls.
+			StatePollerDebounce: common.Duration(time.Nanosecond),
+		}
+		if f.skipStatePoller {
+			evmCfg.SkipStatePoller = util.BoolPtr(true)
 		}
 		upstreamConfigs = append(upstreamConfigs, &common.UpstreamConfig{
 			Type:     common.UpstreamTypeEvm,
 			Id:       f.id,
 			Endpoint: host,
-			Evm: &common.EvmUpstreamConfig{
-				ChainId:             123,
-				StatePollerInterval: common.Duration(pollEvery),
-				// Tiny (non-zero) debounce so each explicit re-poll actually
-				// re-fetches instead of returning the cached value. A zero
-				// debounce would fall through resolveDebounce to a ~block-time
-				// / 1s floor and skip our rapid re-polls.
-				StatePollerDebounce: common.Duration(time.Nanosecond),
-			},
+			Evm:      evmCfg,
 			// Keep excluded upstreams off probe traffic so HTTP-hit assertions
 			// measure routing, not probeExcluded shadow-mirroring.
 			Routing: &common.UpstreamRoutingConfig{Probe: common.ProbeModeOff},
@@ -212,6 +226,9 @@ func setupRealPollLagNetwork(t *testing.T, ctx context.Context, fixtures []realP
 	})
 	for pass := 0; pass < 2; pass++ {
 		for _, ups := range upsList {
+			if cfg := ups.Config(); cfg != nil && cfg.Evm.StatePollerSkipped() {
+				continue
+			}
 			_, perr := ups.EvmStatePoller().PollLatestBlockNumber(ctx)
 			require.NoError(t, perr)
 		}
@@ -298,6 +315,97 @@ func TestNetworkPolicy_RealPoll_LaggingUpstreamExcluded(t *testing.T) {
 
 	assert.Equal(t, 0, gockHits(upstreamHostFromID("frozen")),
 		"frozen upstream must receive zero traffic — excluded by the lag predicate")
+}
+
+// TestNetworkPolicy_RealPoll_NeverReportedHeadExcluded (erpc#1129): a node
+// syncing from genesis answers eth_chainId and reports block 0 as `latest`.
+// The poller discards 0, the tracker never writes its lag, and its {*, All}
+// BlockHeadLag reads 0 — the same value a node at the tip reads — so the
+// default policy's blockNumberLagAbove(16) could never exclude it and it
+// served at rank 1. The policy must treat "never reported" as unbounded lag,
+// while exempting upstreams configured with skipStatePoller: true.
+func TestNetworkPolicy_RealPoll_NeverReportedHeadExcluded(t *testing.T) {
+	t.Run("GenesisExcluded", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupRealPollLagNetwork(t, ctx, []realPollFixture{
+			{id: "healthy-a", latest: 1000},
+			{id: "healthy-b", latest: 1000},
+			{id: "genesis", latest: 0},
+		})
+
+		// The value the policy reads cannot tell genesis from the tip.
+		require.EqualValues(t, 0, blockHeadLagOf(t, network, "genesis"),
+			"a never-reported head leaves the {*, All} rollup at its zero value")
+		require.EqualValues(t, 0, blockHeadLagOf(t, network, "healthy-a"))
+		require.True(t, network.metricsTracker.BlockHeadMissing(upstreamByID(t, network, "genesis")))
+
+		order, excluded := policy.LatestDecisionOutputForTest(network.policyEngine, network.networkId, "*")
+		assert.Contains(t, excluded, "genesis",
+			"an upstream that never reported a head must be excluded by the lag gate")
+		assert.NotContains(t, order, "genesis")
+		assert.Contains(t, order, "healthy-a")
+		assert.Contains(t, order, "healthy-b")
+
+		mockClean(t, upstreamHostFromID("healthy-a"), "eth_getBalance", "0xaaa")
+		mockClean(t, upstreamHostFromID("healthy-b"), "eth_getBalance", "0xbbb")
+		mockClean(t, upstreamHostFromID("genesis"), "eth_getBalance", "0x000")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xabc","latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		assert.Equal(t, 0, gockHits(upstreamHostFromID("genesis")),
+			"an upstream with no reported head must receive zero traffic")
+	})
+
+	t.Run("SkipStatePollerStaysSelectable", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupRealPollLagNetwork(t, ctx, []realPollFixture{
+			{id: "healthy-a", latest: 1000},
+			{id: "healthy-b", latest: 1000},
+			{id: "metered-skip", skipStatePoller: true},
+		})
+
+		require.EqualValues(t, 0, blockHeadLagOf(t, network, "metered-skip"))
+		require.False(t, network.metricsTracker.BlockHeadMissing(upstreamByID(t, network, "metered-skip")),
+			"skipStatePoller: true must exempt the upstream from BlockHeadMissing")
+
+		order, excluded := policy.LatestDecisionOutputForTest(network.policyEngine, network.networkId, "*")
+		assert.NotContains(t, excluded, "metered-skip",
+			"an upstream with skipStatePoller: true must not be excluded by the lag gate")
+		assert.Contains(t, order, "metered-skip")
+		assert.Contains(t, order, "healthy-a")
+		assert.Contains(t, order, "healthy-b")
+
+		// Fail the polled peers so failover exercises the skipStatePoller upstream end-to-end.
+		for _, id := range []string{"healthy-a", "healthy-b"} {
+			gock.New(upstreamHostFromID(id)).Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+				}).
+				Reply(503).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unavailable"}}`))
+		}
+		mockClean(t, upstreamHostFromID("metered-skip"), "eth_getBalance", "0x555")
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xabc","latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.GreaterOrEqual(t, gockHits(upstreamHostFromID("metered-skip")), 1,
+			"skipStatePoller upstream must remain selectable and serve traffic")
+	})
 }
 
 // TestNetworkPolicy_RealPoll_FrozenUpstreamServesFinalizedBlocks: a node whose
