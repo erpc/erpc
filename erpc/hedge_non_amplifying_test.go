@@ -535,7 +535,7 @@ func TestNetwork_HedgeSkipOnRetryAndStopOnFastFailure(t *testing.T) {
 				Delay:             common.NewStaticDuration(20 * time.Millisecond),
 				StopOnFastFailure: true,
 			},
-		}, &log.Logger, nil, nil)
+		}, &log.Logger, nil, nil, nil)
 		require.NoError(t, err)
 
 		var calls atomic.Int32

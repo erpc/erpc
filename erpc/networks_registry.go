@@ -164,6 +164,26 @@ func NewNetwork(
 
 	// Build one networkExecutor per Failsafe config entry, plus a no-op
 	// catch-all so unmatched (method, finality) pairs always resolve.
+	// The executors read the cache through the Network: cacheDal is set
+	// after NewNetwork returns (prepareNetwork), so the closure resolves it
+	// per call rather than capturing a nil.
+	network := &Network{}
+	cacheRecheck := func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+		if network.cacheDal == nil || req.ShouldSkipCacheRead("") {
+			return nil, nil
+		}
+		resp, err := network.cacheDal.Get(ctx, req)
+		if err != nil || resp == nil {
+			return nil, err
+		}
+		if _, off := evm.OffViewBlock(ctx, req, resp, req.EvmHead()); network.cfg != nil && network.cfg.Architecture == common.ArchitectureEvm && off {
+			// A cached block at the view's number from another branch is a
+			// miss, as an upstream's is (spec §7 family 2).
+			resp.Release()
+			return nil, nil
+		}
+		return resp, nil
+	}
 	var failsafeExecutors []*networkExecutor
 	if len(nwCfg.Failsafe) > 0 {
 		for _, fsCfg := range nwCfg.Failsafe {
@@ -175,7 +195,7 @@ func NewNetwork(
 				}
 				cons = c
 			}
-			ex, err := NewNetworkExecutor(fsCfg, &lg, cons, dynamicBlockUnavailableDelay)
+			ex, err := NewNetworkExecutor(fsCfg, &lg, cons, dynamicBlockUnavailableDelay, cacheRecheck)
 			if err != nil {
 				return nil, err
 			}
@@ -185,7 +205,7 @@ func NewNetwork(
 
 	// Catch-all no-op executor; timeout-only requests take it whatever the
 	// config matches.
-	noop, _ := NewNetworkExecutor(nil, &lg, nil, dynamicBlockUnavailableDelay)
+	noop, _ := NewNetworkExecutor(nil, &lg, nil, dynamicBlockUnavailableDelay, cacheRecheck)
 	failsafeExecutors = append(failsafeExecutors, noop)
 
 	lg.Debug().Interface("config", nwCfg.Failsafe).Msgf("created %d failsafe executors", len(failsafeExecutors))
@@ -198,7 +218,7 @@ func NewNetwork(
 		netLabel = a
 	}
 
-	network := &Network{
+	*network = Network{
 		cfg:          nwCfg,
 		logger:       &lg,
 		projectId:    projectId,

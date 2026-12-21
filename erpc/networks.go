@@ -4980,8 +4980,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// module voted — typically a sibling failsafe entry without consensus.
 		// Skip Set so defaultAllow cannot admit those into the selector-shared
 		// store. Cache.Set still applies strategy × mark for stamped responses.
+		// A retry-time cache recheck hit is already in the cache: don't write it back.
 		skipUnmarkedSelectorSet := selectorOn && resp.Cacheable() == nil
-		if n.cacheDal != nil && !uncached && !skipUnmarkedSelectorSet && !(tagReads && servesAnotherBlock(ctx, req, resp)) {
+		if resp.FromCache() {
+			forwardSpan.SetAttributes(attribute.Bool("cache.hit", true))
+		} else if n.cacheDal != nil && !uncached && !skipUnmarkedSelectorSet && !(tagReads && servesAnotherBlock(ctx, req, resp)) {
 			n.storeInCache(ctx, forwardSpan.SpanContext(), &lg, method, req, resp)
 		} else if skipUnmarkedSelectorSet {
 			lg.Debug().Msg("skipping cache write: unmarked response on selector-enabled network")
@@ -5021,74 +5024,76 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if n.cfg.Architecture == common.ArchitectureEvm && winner != nil && evm.RequestBlockTag(ctx, req) == "pending" {
 			n.pendingTagOff.noteSuccess(winner.Id(), method)
 		}
-		req.ErrorsByUpstream.Range(func(key, value any) bool {
-			// The winner's own earlier empty answer was a retry that later succeeded.
-			if key == winner {
-				return true
-			}
-			upstreamErr, ok := value.(error)
-			if !ok || !common.HasErrorCode(upstreamErr, common.ErrCodeEndpointMissingData) {
-				return true
-			}
-			if u, ok := key.(common.Upstream); ok {
-				if _, isRealErr := realMissingUpstreams.Load(u.Id()); isRealErr {
-					if !targetResolved {
-						targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+		if !resp.FromCache() {
+			req.ErrorsByUpstream.Range(func(key, value any) bool {
+				// The winner's own earlier empty answer was a retry that later succeeded.
+				if key == winner {
+					return true
+				}
+				upstreamErr, ok := value.(error)
+				if !ok || !common.HasErrorCode(upstreamErr, common.ErrCodeEndpointMissingData) {
+					return true
+				}
+				if u, ok := key.(common.Upstream); ok {
+					if _, isRealErr := realMissingUpstreams.Load(u.Id()); isRealErr {
+						if !targetResolved {
+							targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+						}
+						n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
 					}
-					n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
 				}
-			}
-			// SVM history sweep uses MissingData to continue a sweep after an
-			// incomplete 200 — not evidence this upstream disagreed with the winner.
-			// Permanent missing-data verdicts (e.g. a Filecoin null round on a
-			// minority fork or a Solana skipped slot) are explicit protocol
-			// answers, not silent wrong-empty responses.
-			if common.IsHistorySweepContinuation(upstreamErr) || common.IsPermanentlyMissingData(upstreamErr) {
-				return true
-			}
-			upstream := key.(*upstream.Upstream)
-			if !targetResolved {
-				targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
-			}
-			// An upstream whose head was below the target block when it answered
-			// was behind, or the data did not exist yet (e.g. a tx not yet mined).
-			// An unknown head (0) proves neither, so it still counts.
-			if head := req.HeadAtError(upstream); targetBlock > 0 && head > 0 && head < targetBlock {
-				return true
-			}
-			// A miss outside the range an operator declared for this upstream
-			// (blockAvailability) is expected, never misbehavior. A request by
-			// block hash names no number, so a bounded upstream (a pruned full
-			// node) cannot be shown to have missed data it should hold.
-			minBound, maxBound := upstream.EvmBlockAvailabilityBounds()
-			if (minBound != math.MinInt64 || maxBound != math.MaxInt64) &&
-				(targetBlock <= 0 || targetBlock < minBound || targetBlock > maxBound) {
-				return true
-			}
-			finality := req.Finality(ctx)
-			telemetry.CounterHandle(telemetry.MetricUpstreamWrongEmptyResponseTotal,
-				n.projectId,
-				upstream.VendorName(),
-				n.Label(),
-				upstream.Id(),
-				method,
-				finality.String(),
-				req.UserId(),
-				req.AgentName()).Inc()
+				// SVM history sweep uses MissingData to continue a sweep after an
+				// incomplete 200 — not evidence this upstream disagreed with the winner.
+				// Permanent missing-data verdicts (e.g. a Filecoin null round on a
+				// minority fork or a Solana skipped slot) are explicit protocol
+				// answers, not silent wrong-empty responses.
+				if common.IsHistorySweepContinuation(upstreamErr) || common.IsPermanentlyMissingData(upstreamErr) {
+					return true
+				}
+				upstream := key.(*upstream.Upstream)
+				if !targetResolved {
+					targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+				}
+				// An upstream whose head was below the target block when it answered
+				// was behind, or the data did not exist yet (e.g. a tx not yet mined).
+				// An unknown head (0) proves neither, so it still counts.
+				if head := req.HeadAtError(upstream); targetBlock > 0 && head > 0 && head < targetBlock {
+					return true
+				}
+				// A miss outside the range an operator declared for this upstream
+				// (blockAvailability) is expected, never misbehavior. A request by
+				// block hash names no number, so a bounded upstream (a pruned full
+				// node) cannot be shown to have missed data it should hold.
+				minBound, maxBound := upstream.EvmBlockAvailabilityBounds()
+				if (minBound != math.MinInt64 || maxBound != math.MaxInt64) &&
+					(targetBlock <= 0 || targetBlock < minBound || targetBlock > maxBound) {
+					return true
+				}
+				finality := req.Finality(ctx)
+				telemetry.CounterHandle(telemetry.MetricUpstreamWrongEmptyResponseTotal,
+					n.projectId,
+					upstream.VendorName(),
+					n.Label(),
+					upstream.Id(),
+					method,
+					finality.String(),
+					req.UserId(),
+					req.AgentName()).Inc()
 
-			// Wrong-empty is a misbehavior (data disagreement with other upstreams),
-			// not an error. The upstream responded correctly, it just lacked data
-			// that others had. Only record misbehavior, not failure. `finality` was
-			// resolved a few lines up for the wrong-empty telemetry metric — reuse it
-			// here so per-(method, finality) misbehavior counters stratify
-			// consistently with the rest of the tracker writes.
-			if upstream != nil {
-				if mt := upstream.MetricsTracker(); mt != nil {
-					mt.RecordUpstreamMisbehavior(upstream, method, finality)
+				// Wrong-empty is a misbehavior (data disagreement with other upstreams),
+				// not an error. The upstream responded correctly, it just lacked data
+				// that others had. Only record misbehavior, not failure. `finality` was
+				// resolved a few lines up for the wrong-empty telemetry metric — reuse it
+				// here so per-(method, finality) misbehavior counters stratify
+				// consistently with the rest of the tracker writes.
+				if upstream != nil {
+					if mt := upstream.MetricsTracker(); mt != nil {
+						mt.RecordUpstreamMisbehavior(upstream, method, finality)
+					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
 
 	if mlx != nil {

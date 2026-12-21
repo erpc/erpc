@@ -1162,7 +1162,7 @@ func TestResultPresence_RetryRetentionKeepsRankedFallbackAlive(t *testing.T) {
 			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
 		req.SetLastValidResponse(rctx, r2)
 		return r2, nil
-	}, &common.SlotPace{})
+	}, &common.SlotPace{}, nil)
 
 	require.Error(t, err, "context deadline should expire during round 2 delay")
 	require.NotNil(t, resp, "runRetry must return the retained ranked fallback")
@@ -2176,7 +2176,7 @@ func TestResultPresence_TerminalRetryExhaustionKeepsHigherRankedEmptyArray(t *te
 			common.MustNewJsonRpcResponseFromBytes([]byte(`1`), []byte(`null`), nil))
 		req.SetLastValidResponse(rctx, r2)
 		return r2, nil
-	}, &common.SlotPace{})
+	}, &common.SlotPace{}, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -2763,7 +2763,7 @@ func TestResultPresence_CatchUpDelaySurvivesRankedRelease(t *testing.T) {
 			req.SetLastValidResponse(rctx, r3)
 			return r3, nil
 		}
-	}, &common.SlotPace{})
+	}, &common.SlotPace{}, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)

@@ -40,7 +40,7 @@ func TestShouldRetryWithReason_ConsensusSlotRespectsRetryEmptyFalse(t *testing.T
 			AgreementThreshold: 2,
 		},
 	}
-	exec, err := NewNetworkExecutor(fsCfg, &lg, stubConsensusRunner{}, nil)
+	exec, err := NewNetworkExecutor(fsCfg, &lg, stubConsensusRunner{}, nil, nil)
 	require.NoError(t, err)
 
 	missingErr := common.NewErrEndpointMissingData(
