@@ -46,6 +46,11 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if c.Mesh != nil {
+		if err := c.Mesh.Validate(); err != nil {
+			return err
+		}
+	}
 	if c.Projects != nil {
 		for _, project := range c.Projects {
 			if err := project.Validate(c); err != nil {
@@ -54,6 +59,9 @@ func (c *Config) Validate() error {
 		}
 	} else {
 		return fmt.Errorf("projects config is required")
+	}
+	if err := c.validateVirtualFiltersBackend(); err != nil {
+		return err
 	}
 	if c.RateLimiters != nil {
 		if err := c.RateLimiters.Validate(); err != nil {
@@ -68,6 +76,42 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *Config) validateVirtualFiltersBackend() error {
+	enabled := false
+	for _, p := range c.Projects {
+		if p == nil {
+			continue
+		}
+		if p.NetworkDefaults != nil && p.NetworkDefaults.Evm != nil && p.NetworkDefaults.Evm.VirtualFilters != nil && p.NetworkDefaults.Evm.VirtualFilters.Enabled {
+			enabled = true
+			break
+		}
+		for _, n := range p.Networks {
+			if n != nil && n.Evm != nil && n.Evm.VirtualFilters != nil && n.Evm.VirtualFilters.Enabled {
+				enabled = true
+				break
+			}
+		}
+		if enabled {
+			break
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	if c.Database == nil || c.Database.SharedState == nil || c.Database.SharedState.Connector == nil {
+		return nil
+	}
+	driver := c.Database.SharedState.Connector.Driver
+	if driver == "" || driver == DriverMemory || driver == DriverRedis {
+		return nil
+	}
+	return fmt.Errorf(
+		"evm.virtualFilters requires database.sharedState.connector.driver to be 'memory' or 'redis' (got %q): atomic TTL renewal and lock-fenced CAS are not supported on other backends",
+		driver,
+	)
 }
 
 func (s *ServerConfig) Validate() error {
@@ -93,6 +137,9 @@ func (s *ServerConfig) Validate() error {
 	}
 	if s.MaxTimeout == nil || *s.MaxTimeout == 0 {
 		return fmt.Errorf("server.maxTimeout is required")
+	}
+	if s.MaxRequestBodySize != nil && *s.MaxRequestBodySize < 0 {
+		return fmt.Errorf("server.maxRequestBodySize must be 0 (no limit) or greater, got %d", *s.MaxRequestBodySize)
 	}
 	if ws := s.WebSocket; ws != nil {
 		if ws.PingInterval == nil || *ws.PingInterval <= 0 {
@@ -239,7 +286,8 @@ func (r *RateLimiterConfig) Validate() error {
 }
 
 func (b *RateLimitBudgetConfig) Validate() error {
-	if len(b.Rules) == 0 {
+	hasGetLogsLimits := b.GetLogsMaxAllowedRange > 0 || len(b.GetLogsMaxAllowedRangeByNetwork) > 0
+	if len(b.Rules) == 0 && !hasGetLogsLimits {
 		return fmt.Errorf("rateLimiter.*.budget.rules is required, add at least one rule")
 	}
 	for _, rule := range b.Rules {
@@ -250,6 +298,17 @@ func (b *RateLimitBudgetConfig) Validate() error {
 	for method, units := range b.CreditUnits {
 		if units < 0 {
 			return fmt.Errorf("rateLimiter.*.budget.creditUnits.%s must not be negative", method)
+		}
+	}
+	if b.GetLogsMaxAllowedRange < 0 {
+		return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRange must not be negative, got %d", b.GetLogsMaxAllowedRange)
+	}
+	for pattern, maxRange := range b.GetLogsMaxAllowedRangeByNetwork {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork pattern must not be empty")
+		}
+		if maxRange <= 0 {
+			return fmt.Errorf("rateLimiter.*.budget.getLogsMaxAllowedRangeByNetwork.%s must be > 0, got %d", pattern, maxRange)
 		}
 	}
 	return nil
@@ -375,9 +434,9 @@ func (s *SharedStateConfig) Validate() error {
 			lockTtl, fallbackTimeout)
 	}
 
-	// LockMaxWait and UpdateMaxWait are foreground budgets and should be much smaller than network timeouts
+	// A held lock delays the counter's next publish by up to lockMaxWait
 	if lockMaxWait >= fallbackTimeout {
-		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v) as it's a foreground latency budget",
+		return fmt.Errorf("sharedState.lockMaxWait (%v) should be less than fallbackTimeout (%v): it is how long a counter push waits for a lock another instance holds, delaying the next publish",
 			lockMaxWait, fallbackTimeout)
 	}
 
@@ -386,6 +445,25 @@ func (s *SharedStateConfig) Validate() error {
 			updateMaxWait, fallbackTimeout)
 	}
 
+	if s.HeadMesh != nil {
+		if err := s.HeadMesh.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (h *HeadMeshConfig) Validate() error {
+	if h == nil || !h.IsEnabled() {
+		return nil
+	}
+	if h.LeaseTtl.Duration() < 2*time.Second {
+		return fmt.Errorf("sharedState.headMesh.leaseTtl (%v) should be at least 2s", h.LeaseTtl.Duration())
+	}
+	if h.FallbackAfter.Duration() < 500*time.Millisecond {
+		return fmt.Errorf("sharedState.headMesh.fallbackAfter (%v) should be at least 500ms", h.FallbackAfter.Duration())
+	}
 	return nil
 }
 
@@ -620,6 +698,36 @@ func validateGrpcHealthCheckMount(scope, endpoint, healthCheckService string) er
 	return nil
 }
 
+// validateGrpcMetadataHeaders rejects keys or values that grpc-go refuses at
+// send time (empty, uppercase, pseudo-header, invalid token bytes, or
+// non-printable ASCII on non-binary values), failing at config load instead of
+// turning every cache Get() into a client-side error.
+func validateGrpcMetadataHeaders(scope string, headers map[string]string) error {
+	for k, v := range headers {
+		if k == "" {
+			return fmt.Errorf("%s contains an empty header key", scope)
+		}
+		if k[0] == ':' {
+			return fmt.Errorf("%s key %q must not start with ':'", scope, k)
+		}
+		for i := 0; i < len(k); i++ {
+			b := k[i]
+			valid := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+			if !valid {
+				return fmt.Errorf("%s key %q must contain only lowercase ASCII letters, digits, '.', '_', or '-'", scope, k)
+			}
+		}
+		if !strings.HasSuffix(k, "-bin") {
+			for i := 0; i < len(v); i++ {
+				if v[i] < 0x20 || v[i] > 0x7E {
+					return fmt.Errorf("%s value for key %q must contain only printable ASCII characters", scope, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Validate checks the gRPC cache-connector knobs. A zero PoolSize is valid and
 // means "use the built-in default".
 func (g *GrpcConnectorConfig) Validate() error {
@@ -630,6 +738,9 @@ func (g *GrpcConnectorConfig) Validate() error {
 		if err := validateGrpcHealthCheckMount("database.*.connector.grpc", server, g.HealthCheckService); err != nil {
 			return err
 		}
+	}
+	if err := validateGrpcMetadataHeaders("database.*.connector.grpc.getHeaders", g.GetHeaders); err != nil {
+		return err
 	}
 	return nil
 }
@@ -840,6 +951,9 @@ func (p *ProjectConfig) Validate(c *Config) error {
 			if fs != nil && len(fs.MatchCommitment) > 0 {
 				return fmt.Errorf("project.*.upstreamDefaults: failsafe.matchCommitment is only supported for network-level failsafe")
 			}
+		}
+		if p.UpstreamDefaults.Evm != nil && p.UpstreamDefaults.Evm.FinalizedPollerDebounce.Duration() < 0 {
+			return fmt.Errorf("project.*.upstreamDefaults.evm.finalizedPollerDebounce must be greater than or equal to 0")
 		}
 	}
 	if p.NetworkDefaults != nil {
@@ -1096,6 +1210,17 @@ func (u *UpstreamConfig) Validate(c *Config, skipEndpointCheck bool) error {
 	if !skipEndpointCheck && u.Endpoint == "" {
 		return fmt.Errorf("upstream.*.endpoint is required")
 	}
+	// routing.probe is compared by value against the two constants, so an
+	// unrecognised spelling — a YAML boolean such as `probe: false` lands here
+	// as the string "false" — silently means "not off", i.e. probing stays on
+	// while the config reads as though it were disabled.
+	if u.Routing != nil && u.Routing.Probe != "" {
+		allowed := []ProbeMode{ProbeModeOn, ProbeModeOff}
+		if !slices.Contains(allowed, u.Routing.Probe) {
+			return fmt.Errorf("upstream '%s': routing.probe '%s' is invalid, must be one of: %v",
+				u.Id, u.Routing.Probe, allowed)
+		}
+	}
 	if ca := u.CreditAllowance; ca != nil && (ca.Credits <= 0 || ca.ApiKey == "") {
 		return fmt.Errorf("upstream '%s': creditAllowance needs credits > 0 and apiKey", u.Id)
 	}
@@ -1168,19 +1293,28 @@ func (e *EvmUpstreamConfig) Validate(u *UpstreamConfig) error {
 			return fmt.Errorf("upstream.*.evm.chainId must be 0 for non-http endpoints, but '%d' is provided for %s", e.ChainId, util.RedactEndpoint(u.Endpoint))
 		}
 	}
+	switch e.SubscriptionSource {
+	case "", SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways:
+	default:
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource '%s' is invalid, must be one of: %s, %s, %s", u.Id, e.SubscriptionSource, SubscriptionSourceOff, SubscriptionSourceOnDemand, SubscriptionSourceAlways)
+	}
+	pushes := e.SubscriptionSource != "" && e.SubscriptionSource != SubscriptionSourceOff
 	// A source is push only (spec §5.1): heads of any other endpoint come
 	// from the block clock.
-	if e.SubscriptionSource != nil && *e.SubscriptionSource && !util.IsWsEndpoint(u.Endpoint) {
-		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource needs a ws or wss endpoint, %s is not one", u.Id, util.RedactEndpoint(u.Endpoint))
+	if pushes && !util.IsWsEndpoint(u.Endpoint) {
+		return fmt.Errorf("upstream '%s': upstreams[].evm.subscriptionSource %s needs a ws or wss endpoint, %s is not one", u.Id, e.SubscriptionSource, util.RedactEndpoint(u.Endpoint))
 	}
 
 	if e.StatePollerInterval == 0 {
 		return fmt.Errorf("upstream.*.evm.statePollerInterval is required")
 	}
+	if e.FinalizedPollerDebounce.Duration() < 0 {
+		return fmt.Errorf("upstream.*.evm.finalizedPollerDebounce must be greater than or equal to 0")
+	}
 	// Shadow upstreams never join the network's upstreams, so intake would
 	// drop every header they feed.
-	if e.SubscriptionSource != nil && *e.SubscriptionSource && u.Shadow != nil && u.Shadow.Enabled {
-		return fmt.Errorf("upstream '%s': evm.subscriptionSource cannot be true on a shadow upstream", u.Id)
+	if pushes && u.IsShadow() {
+		return fmt.Errorf("upstream '%s': evm.subscriptionSource %s is invalid on a shadow upstream, only off", u.Id, e.SubscriptionSource)
 	}
 	// NodeType deprecated; keep syntax validation for back-compat only
 	if e.NodeType != "" {
@@ -1389,6 +1523,11 @@ func (h *HedgePolicyConfig) Validate() error {
 	if h.Delay == nil || h.Delay.IsZero() {
 		return fmt.Errorf("failsafe.hedge.delay is required")
 	}
+	for i, tag := range h.SkipTags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("failsafe.hedge.skipTags[%d] must not be empty", i)
+		}
+	}
 	return h.Delay.validate("failsafe.hedge.delay")
 }
 
@@ -1452,6 +1591,14 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	if c.MaxParticipants < c.AgreementThreshold {
 		return fmt.Errorf("consensus.maxParticipants must be greater than or equal to agreementThreshold")
 	}
+	if c.TiebreakerDelay != nil {
+		if c.TiebreakerDelay.Base < 0 || c.TiebreakerDelay.Min < 0 || c.TiebreakerDelay.Max < 0 {
+			return fmt.Errorf("consensus.tiebreakerDelay durations must not be negative")
+		}
+		if err := c.TiebreakerDelay.validate("consensus.tiebreakerDelay"); err != nil {
+			return err
+		}
+	}
 	if c.PunishMisbehavior != nil {
 		if err := c.PunishMisbehavior.Validate(); err != nil {
 			return err
@@ -1466,7 +1613,6 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	}
 
 	anyWaivable := false
-	anyEmptyWaiver := false
 	haveNeverWaivableFloor := false
 	for i, rp := range c.RequiredParticipants {
 		if rp == nil {
@@ -1502,9 +1648,6 @@ func (c *ConsensusPolicyConfig) Validate() error {
 			// nothing and cannot serve as the floor.
 			haveNeverWaivableFloor = true
 		}
-		if rp.WaiveAgreementOnEmptyOutsideRetention {
-			anyEmptyWaiver = true
-		}
 	}
 	// R9: a policy that opts into a waiver (MissingData or empty-outside-retention)
 	// must keep a floor — at least one never-waivable entry with minAgreement>0 —
@@ -1513,51 +1656,37 @@ func (c *ConsensusPolicyConfig) Validate() error {
 	if anyWaivable && !haveNeverWaivableFloor {
 		return fmt.Errorf("consensus.requiredParticipants: a policy using waiveAgreementOnMissingData or waiveAgreementOnEmptyOutsideRetention must also keep at least one never-waivable entry with minAgreement > 0 (the waivable quotas cannot be the only floor)")
 	}
-	// R11: the empty-outside-retention waiver needs a block proof, which comes
-	// from blockEvidenceFields. Opting in without configuring it is a config
-	// error — the waiver could never fire and the operator's intent is silently
-	// dropped.
-	if anyEmptyWaiver && len(c.BlockEvidenceFields) == 0 {
-		return fmt.Errorf("consensus.requiredParticipants uses waiveAgreementOnEmptyOutsideRetention but consensus.blockEvidenceFields is empty: the waiver needs a per-method block-evidence field to prove the winner's block is outside retention")
-	}
-	// A block-evidence path that is also ignored would let differing block
-	// numbers collapse into one winner group while waiver proof is taken from
-	// a size-selected response — reject that overlap at load time. An ignore
-	// path that is an ancestor of the evidence path strips it too
-	// (ignoreFields["receipt"] removes receipt.blockNumber), so reject any
-	// ignore path equal to or a dot-delimited ancestor of an evidence path.
-	// Method lookup matches runtime methodFields (exact first, then EqualFold).
+	// An evidence path that is also ignored would let differing block numbers
+	// collapse into one winner group while the waiver reads the block from a
+	// size-selected response. An ignore path that is an ancestor of the
+	// evidence path strips it too (ignoreFields["receipt"] removes
+	// receipt.blockNumber). Method lookup matches runtime methodFields.
 	for method, evidencePaths := range c.BlockEvidenceFields {
 		ignored, ignoreKey, found := lookupMethodFields(c.IgnoreFields, method)
-		if !found || len(evidencePaths) == 0 {
+		if !found {
 			continue
 		}
 		for _, ep := range evidencePaths {
 			for _, ip := range ignored {
 				if ip == ep || strings.HasPrefix(ep, ip+".") {
-					return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is also listed in ignoreFields[%q]: evidence fields must not be ignored or waiver proof can disagree with the winning group", method, ep, ignoreKey)
+					return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is also listed in ignoreFields[%q]: evidence fields must not be ignored or the waiver's block can disagree with the winning group", method, ep, ignoreKey)
 				}
 			}
 		}
 	}
-
-	// blockEvidenceFields only supports the shapes extractFieldValues reads:
-	// "result", a flat top-level field of a result object ("blockNumber",
-	// "number"), or an array wildcard "*.field" for array results (eth_getLogs,
-	// eth_getBlockReceipts — max across elements). Nested dotted paths ("a.b")
-	// resolve to nil at runtime and would silently disable the waiver — reject
-	// them at load time.
+	// extractFieldValues reads only "result", a flat field of a result object,
+	// or "*.field" over an array result. A nested path resolves to nothing at
+	// runtime and would silently never waive.
 	for method, paths := range c.BlockEvidenceFields {
 		for _, ep := range paths {
 			if ep == "result" || strings.HasPrefix(ep, "*.") {
 				continue
 			}
 			if strings.Contains(ep, ".") {
-				return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is unsupported: use \"result\", a flat top-level field (e.g. \"blockNumber\"), or an array wildcard \"*.field\"; nested paths cannot prove the winner's block and would silently disable the empty-outside-retention waiver", method, ep)
+				return fmt.Errorf("consensus.blockEvidenceFields[%q] path %q is unsupported: use \"result\", a flat field (e.g. \"blockNumber\"), or an array wildcard \"*.field\"", method, ep)
 			}
 		}
 	}
-
 	// Smoke-compile the custom-policy eval function so a syntactically broken
 	// selector fails at load time rather than falling closed on every request.
 	if c.CustomPolicy != nil {
@@ -1946,6 +2075,12 @@ func (n *NetworkConfig) Validate(c *Config) error {
 	if err := validateCacheKeySuffix("network.*.cacheKeySuffix", n.CacheKeySuffix); err != nil {
 		return err
 	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("network.*.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("network.*.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
+	}
 	for i, sr := range n.StaticResponses {
 		if err := sr.Validate(); err != nil {
 			return fmt.Errorf("network.*.staticResponses[%d]: %w", i, err)
@@ -1960,6 +2095,20 @@ func (n *NetworkConfig) Validate(c *Config) error {
 func (n *NetworkDefaults) Validate() error {
 	if n == nil {
 		return nil
+	}
+	if n.MaxClientBatchSize != nil && *n.MaxClientBatchSize < 0 {
+		return fmt.Errorf("networkDefaults.maxClientBatchSize must be 0 (no limit) or greater, got %d", *n.MaxClientBatchSize)
+	}
+	if n.MaxResponseBytes != nil && *n.MaxResponseBytes < 0 {
+		return fmt.Errorf("networkDefaults.maxResponseBytes must be 0 (no limit) or greater, got %d", *n.MaxResponseBytes)
+	}
+	if n.Evm != nil {
+		if err := n.Evm.VirtualFilters.Validate("networkDefaults.evm.virtualFilters"); err != nil {
+			return err
+		}
+		if n.Evm.HeadClockMinInterval.Duration() < 0 {
+			return fmt.Errorf("networkDefaults.evm.headClockMinInterval must be greater than or equal to 0")
+		}
 	}
 	return validateCacheKeySuffix("networkDefaults.cacheKeySuffix", n.CacheKeySuffix)
 }
@@ -2005,10 +2154,16 @@ func (e *EvmNetworkConfig) Validate() error {
 	if e.GetLogsMaxAllowedRange == 0 {
 		return fmt.Errorf("network.*.evm.getLogsMaxAllowedRange must be greater than 0")
 	}
+	if e.HeadClockMinInterval.Duration() < 0 {
+		return fmt.Errorf("network.*.evm.headClockMinInterval must be greater than or equal to 0")
+	}
 	for method := range e.LocalAnswers {
 		if !slices.Contains(LocalAnswerMethods(), method) {
 			return fmt.Errorf("network.*.evm.localAnswers.%s: eRPC has no local answer for this method; one of %v", method, LocalAnswerMethods())
 		}
+	}
+	if q := e.CallGasCapQuorum; q < 0 && q != ServedTipQuorumMajority {
+		return fmt.Errorf("network.*.evm.callGasCapQuorum must be an integer >= 1 or \"majority\"")
 	}
 	if e.ServedTip != nil {
 		if q := e.ServedTip.Quorum; q < 0 && q != ServedTipQuorumMajority {
@@ -2036,10 +2191,29 @@ func (e *EvmNetworkConfig) Validate() error {
 			return fmt.Errorf("network.*.evm.chainTracker.maxBackfill must be >= 0")
 		}
 	}
+	if err := e.VirtualFilters.Validate("network.*.evm.virtualFilters"); err != nil {
+		return err
+	}
 	if e.SafeBlockSource != "" {
 		if err := ValidatePattern(e.SafeBlockSource); err != nil {
 			return fmt.Errorf("network.*.evm.safeBlockSource has invalid selector %q: %w", e.SafeBlockSource, err)
 		}
+	}
+	return nil
+}
+
+func (vf *EvmVirtualFiltersConfig) Validate(prefix string) error {
+	if vf == nil {
+		return nil
+	}
+	if vf.Ttl < 0 || (vf.Ttl > 0 && vf.Ttl.Duration() < time.Second) {
+		return fmt.Errorf("%s.ttl must be >= 1s", prefix)
+	}
+	if vf.MaxBlockSpan < 0 {
+		return fmt.Errorf("%s.maxBlockSpan must be >= 0", prefix)
+	}
+	if vf.ReorgWindow < 0 {
+		return fmt.Errorf("%s.reorgWindow must be >= 0", prefix)
 	}
 	return nil
 }
@@ -2332,6 +2506,38 @@ func (s *IntegritySettings) validate() error {
 		}
 		if oc != nil && oc.OnFailure != "" && !isIntegrityBehavior(oc.OnFailure) {
 			return fmt.Errorf("integrity.checks.%s.onFailure '%s' is invalid (an unknown value silently keeps the default), must be one of: recordOnly | hardReject | off", id, oc.OnFailure)
+		}
+		if id == "nullTxLookup" && oc != nil && len(oc.Params) > 0 {
+			for k, v := range oc.Params {
+				if k != "quorum" {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.%s is not a known param; supported params: quorum", k)
+				}
+				raw := strings.TrimSpace(v)
+				if raw == "" {
+					continue
+				}
+				q, err := strconv.Atoi(raw)
+				if err != nil || q < 2 {
+					return fmt.Errorf("integrity.checks.nullTxLookup.params.quorum '%s' is invalid; must be an integer >= 2", v)
+				}
+			}
+		}
+		if id == "getLogsEmptyGate" && oc != nil && len(oc.Params) > 0 {
+			for k, v := range oc.Params {
+				if k != "deprioritizeTags" {
+					return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.%s is not a known param; supported params: deprioritizeTags", k)
+				}
+				raw := strings.TrimSpace(v)
+				if raw == "" {
+					continue
+				}
+				for _, tok := range strings.Split(raw, ",") {
+					tag := strings.TrimSpace(tok)
+					if tag == "" || strings.ContainsAny(tag, " \t\r\n") {
+						return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.deprioritizeTags '%s' is invalid; must be a comma-separated list of non-empty tags without internal whitespace", v)
+					}
+				}
+			}
 		}
 	}
 	if ib := s.InvalidBehavior; ib != nil {

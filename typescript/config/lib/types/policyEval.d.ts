@@ -103,13 +103,17 @@ export type PolicyEvalUpstream = {
     readonly config: UpstreamConfig;
     readonly metrics: PolicyEvalUpstreamMetrics;
     /**
-     * Account credits used this billing period over the pro-rata
-     * `creditAllowance` (1.0 = on track). Absent without an allowance,
-     * before the vendor's first usage reading, or when the reading is over
-     * 30 minutes old.
+     * Account credits used this billing period over the `creditAllowance`
+     * pro-rated to when the vendor's count is complete (1.0 = on track;
+     * vendors count usage late). Absent without an allowance, before the
+     * vendor's first usage reading, when the reading is over 30 minutes old,
+     * or until the count covers part of the period.
      */
     readonly creditPace?: number;
-    /** `creditAllowance.credits` minus account credits used; absent like `creditPace`. */
+    /**
+     * `creditAllowance.credits` minus account credits used; absent like
+     * `creditPace`, except before the count covers the period, where it is present.
+     */
     readonly creditRemaining?: number;
     /**
      * Per-method latency snapshot for this upstream — keyed by method
@@ -480,6 +484,11 @@ export interface PolicyEvalUpstreamArray extends ReadonlyArray<PolicyEvalUpstrea
     sortByMisbehavior(): PolicyEvalUpstreamArray;
     sortByHeadLag(): PolicyEvalUpstreamArray;
     sortByFinalizationLag(): PolicyEvalUpstreamArray;
+    /**
+     * Stable partition that moves upstreams matching `predicate` to the end of
+     * the array while preserving relative order inside both groups.
+     */
+    demoteIf(predicate: PolicyEvalPredicate | ((u: PolicyEvalUpstream, upstreams: readonly PolicyEvalUpstream[]) => boolean)): PolicyEvalUpstreamArray;
     shuffle(seed?: number): PolicyEvalUpstreamArray;
     rotateBy(n: number): PolicyEvalUpstreamArray;
     stickyPrimary(opts?: StickyPrimaryOptions): PolicyEvalUpstreamArray;

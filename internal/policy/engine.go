@@ -402,7 +402,8 @@ func (e *Engine) UpstreamsChanged(networkID string) {
 // is the SAME backing array the slot stores atomically — callers MUST
 // treat it as read-only.
 func (e *Engine) GetOrdered(networkID, method, finality string) []common.Upstream {
-	return e.getOrdered(networkID, method, finality, nil)
+	ordered, _ := e.getOrdered(networkID, method, finality, nil)
+	return ordered
 }
 
 // GetOrderedInLane is GetOrdered scoped to a block-availability lane.
@@ -415,11 +416,77 @@ func (e *Engine) GetOrdered(networkID, method, finality string) []common.Upstrea
 // keyed by that set: an upstream that cannot serve the range is absent
 // from the pool (capability), and per-lane health/exclusion state is kept
 // separate from other lanes.
-func (e *Engine) GetOrderedInLane(networkID, method, finality string, laneUpstreamIDs []string) []common.Upstream {
+//
+// `held` is the held ranking of the same tick (Slot.heldRun), nil when
+// that slot ran none. A slot that has not ticked yet borrows the
+// wildcard's tip ranking only: the wildcard's held ranking ranks another
+// pool. Both slices are read-only.
+func (e *Engine) GetOrderedInLane(networkID, method, finality string, laneUpstreamIDs []string) (ordered, held []common.Upstream) {
 	return e.getOrdered(networkID, method, finality, laneUpstreamIDs)
 }
 
-func (e *Engine) getOrdered(networkID, method, finality string, laneIDs []string) []common.Upstream {
+// GetOrderedForSubset evaluates the network's selection policy against the
+// subset of registered upstreams identified by subsetIDs (for example, the
+// upstreams that serve a method none of the primary selection order supports).
+// The subset gets a cached lane slot keyed by the canonical subset IDs, with
+// slot-local stickiness so it never disturbs the network-wide sticky primary
+// or full-pool gauges, and is swept by the idle-slot loop when unused. On
+// first miss, the initial tick runs synchronously outside e.mu so even the
+// first request receives the policy's order.
+func (e *Engine) GetOrderedForSubset(networkID, method, finality string, subsetIDs []string) (ordered, held []common.Upstream) {
+	if len(subsetIDs) == 0 {
+		return nil, nil
+	}
+	bKey := "subset:" + boundaryKey(subsetIDs)
+
+	e.mu.RLock()
+	reg, hasReg := e.networks[networkID]
+	var key slotKey
+	if hasReg {
+		key = effectiveKey(reg.cfg, networkID, method, finality, "*")
+		key.boundary = bKey
+	}
+	slot := e.slots[key]
+	e.mu.RUnlock()
+
+	if !hasReg || reg.cfg == nil {
+		return nil, nil
+	}
+
+	if slot == nil {
+		label := reg.networkLabel
+		if label == "" {
+			label = networkID
+		}
+		upstreamsFn := subsetPool(reg.upstreamsFn, subsetIDs)
+		if key.method != "*" {
+			upstreamsFn = methodPool(upstreamsFn, key.method)
+		}
+		cand := newSlot(e, networkID, label, key.method, key.finality, key.boundary, upstreamsFn, reg.cfg)
+		cand.localSticky = true
+		cand.tickOnce()
+
+		e.mu.Lock()
+		if existing, ok := e.slots[key]; ok {
+			slot = existing
+		} else if e.networks[networkID] == reg && e.appCtx.Err() == nil {
+			e.slots[key] = cand
+			cand.start(e.appCtx)
+			slot = cand
+		} else {
+			slot = cand
+		}
+		e.mu.Unlock()
+	}
+
+	slot.lastAccessedAtMs.Store(time.Now().UnixMilli())
+	if r := slot.cache.Load(); r != nil {
+		return slot.methodBlocks.Load().filter(r.tip, method), r.heldFor(method)
+	}
+	return nil, nil
+}
+
+func (e *Engine) getOrdered(networkID, method, finality string, laneIDs []string) (ordered, held []common.Upstream) {
 	slot, wildcard := e.lookupSlotWithFallback(networkID, method, finality, laneIDs)
 	// Refresh both slots' idle timestamps — a request hitting THIS
 	// (method, finality) keeps both the narrow slot AND the wildcard
@@ -427,17 +494,29 @@ func (e *Engine) getOrdered(networkID, method, finality string, laneIDs []string
 	nowMs := time.Now().UnixMilli()
 	if slot != nil {
 		slot.lastAccessedAtMs.Store(nowMs)
-		if ordered := slot.cache.Load(); ordered != nil && len(*ordered) > 0 {
-			return slot.methodBlocks.Load().filter(*ordered, method)
+		if r := slot.cache.Load(); r != nil && len(r.tip) > 0 {
+			return slot.methodBlocks.Load().filter(r.tip, method), r.heldFor(method)
 		}
 	}
 	if wildcard != nil {
 		wildcard.lastAccessedAtMs.Store(nowMs)
-		if ordered := wildcard.cache.Load(); ordered != nil {
-			return wildcard.methodBlocks.Load().filter(*ordered, method)
+		if r := wildcard.cache.Load(); r != nil {
+			ordered = wildcard.methodBlocks.Load().filter(r.tip, method)
+			if slot == wildcard {
+				held = r.heldFor(method)
+			}
+			return ordered, held
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// heldFor is the held ranking without the upstreams it blocked for method.
+func (r *ranking) heldFor(method string) []common.Upstream {
+	if r.held == nil {
+		return nil
+	}
+	return r.heldBlocks.filter(r.held, method)
 }
 
 // LastEvalAt returns the wall-clock timestamp of the slot's most recent
@@ -795,28 +874,15 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 		label = networkID
 	}
 	// For a lane (boundary != "*") the slot's pool is the network's
-	// upstreams filtered to the eligible set. The membership is resolved
-	// at every tick from the LIVE upstreams list, so a restarted upstream
-	// (new pointer, same id) is picked up and a removed one drops out; a
-	// genuinely different membership produces a different boundary key and
-	// therefore a different slot (this one ages out via the idle sweep).
+	// upstreams filtered to the eligible set. For a method-scoped slot
+	// (method != "*"), non-serving upstreams are also filtered out so
+	// policy rules and whenEmpty see only upstreams that serve the method.
 	upstreamsFn := reg.upstreamsFn
 	if key.boundary != "*" {
-		laneSet := make(map[string]struct{}, len(laneIDs))
-		for _, id := range laneIDs {
-			laneSet[id] = struct{}{}
-		}
-		base := reg.upstreamsFn
-		upstreamsFn = func() []common.Upstream {
-			all := base()
-			out := make([]common.Upstream, 0, len(laneSet))
-			for _, u := range all {
-				if _, ok := laneSet[u.Id()]; ok {
-					out = append(out, u)
-				}
-			}
-			return out
-		}
+		upstreamsFn = subsetPool(upstreamsFn, laneIDs)
+	}
+	if key.method != "*" {
+		upstreamsFn = methodPool(upstreamsFn, key.method)
 	}
 	s := newSlot(e, networkID, label, key.method, key.finality, key.boundary, upstreamsFn, reg.cfg)
 	e.slots[key] = s
@@ -826,6 +892,30 @@ func (e *Engine) lookupSlotWithFallback(networkID, method, finality string, lane
 	// tick completes, hence the wildcard fallback in `GetOrdered`.
 	s.start(e.appCtx)
 	return s, wildcard
+}
+
+func subsetPool(base func() []common.Upstream, ids []string) func() []common.Upstream {
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return func() []common.Upstream {
+		all := base()
+		out := make([]common.Upstream, 0, len(set))
+		for _, u := range all {
+			if _, ok := set[u.Id()]; ok {
+				out = append(out, u)
+			}
+		}
+		return out
+	}
+}
+
+func methodPool(base func() []common.Upstream, method string) func() []common.Upstream {
+	return func() []common.Upstream {
+		eligible, _ := common.FilterMethodEligible(base(), method)
+		return eligible
+	}
 }
 
 // SetPaused gates every slot's ticker. While paused, the goroutine still

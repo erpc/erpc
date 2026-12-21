@@ -54,13 +54,15 @@ func p12Policy(method string) map[string]interface{} {
 
 // P12: a 0.3s chain behind three https vendors, eth_getLogs and
 // eth_getBlockByNumber through 1-of-3 consensus slots and a hedge. Clients
-// ask 1–5 blocks above every vendor's head: each is answered once the
-// chain reaches its block, within W, never with a block-unavailable error
-// (§6.4 near future), first with fresh reports, then with http-c's
-// reports older than 1 bt. http-c lags, so its slot misses blocks the
-// others serve: its siblings are not stopped (§6.4 every leg). A block
-// more than W of chain ahead gets an error: refused at once, counted
-// future, or, with a stale report, after the band's retry.
+// ask 1–5 blocks above every vendor's head: eth_getLogs is answered once
+// the chain reaches its block, within W, never with a block-unavailable
+// error (§6.4 near future); eth_getBlockByNumber never waits, as a node
+// does not: it answers null while no vendor served its block, else the
+// block; first with fresh reports, then with http-c's reports older than
+// 1 bt. http-c lags, so its slot misses blocks the others serve: its
+// siblings are not stopped (§6.4 every leg). A block more than W of chain
+// ahead gets an error: refused at once, counted future, or, with a stale
+// report, after the band's retry.
 func p12() spec {
 	bound := map[string]interface{}{"upper": map[string]interface{}{"latestBlockMinus": 0, "probe": "blockHeader"}}
 	return spec{name: "P12", bound: healthyDelivery, sim: chainsim.Config{BlockTime: p12BlockTime},
@@ -132,6 +134,7 @@ func (s *scenario) p12Probe(label string, stale bool, empty []float64) {
 				unavailable[method]++
 			}
 			s.violate(s.name, "%s, pod-%d: %s(%d), %d above the tip, answered %v after %s", label, pod+1, method, n, k, err, took.Round(time.Millisecond))
+		case method == "eth_getBlockByNumber" && got == "null" && (want == nil || s.p23FirstServe(want, method).After(start)):
 		case want == nil:
 			s.violate(s.name, "%s, pod-%d: %s(%d) answered %s before the chain reached it", label, pod+1, method, n, got)
 		case got != p12Want(method, want):
@@ -152,7 +155,7 @@ func (s *scenario) p12Probe(label string, stale bool, empty []float64) {
 
 	future := func(pod int) float64 {
 		total := 0.0
-		for _, rule := range []string{"future", "future_after_refresh"} {
+		for _, rule := range []string{"future"} {
 			v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": rule})
 			total += v
 		}
@@ -193,12 +196,19 @@ func (s *scenario) p12Probe(label string, stale bool, empty []float64) {
 	}
 }
 
-// p12Read is a read of block n: eth_getLogs over [n, n] as the block hash
-// and the count of its logs, or eth_getBlockByNumber's hash.
+// p12Read is a read of block n on pod: eth_getLogs over [n, n] as the
+// block hash and the count of its logs, or eth_getBlockByNumber's hash.
 func (s *scenario) p12Read(pod int, method string, n uint64) (string, error) {
+	return blockRead(func(result interface{}, method string, args ...interface{}) error {
+		return s.call(pod, result, method, args...)
+	}, method, n)
+}
+
+// blockRead is p12Read through call.
+func blockRead(call func(result interface{}, method string, args ...interface{}) error, method string, n uint64) (string, error) {
 	if method == "eth_getBlockByNumber" {
 		var raw json.RawMessage
-		err := s.call(pod, &raw, method, hexutil.EncodeUint64(n), false)
+		err := call(&raw, method, hexutil.EncodeUint64(n), false)
 		if err != nil {
 			return "", err
 		}
@@ -209,7 +219,7 @@ func (s *scenario) p12Read(pod int, method string, n uint64) (string, error) {
 		BlockNumber hexutil.Uint64 `json:"blockNumber"`
 	}
 	q := map[string]interface{}{"fromBlock": hexutil.EncodeUint64(n), "toBlock": hexutil.EncodeUint64(n)}
-	if err := s.call(pod, &logs, method, q); err != nil {
+	if err := call(&logs, method, q); err != nil {
 		return "", err
 	}
 	var hashes []string

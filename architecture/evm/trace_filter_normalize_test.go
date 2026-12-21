@@ -7,6 +7,7 @@ import (
 
 	"github.com/erpc/erpc/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newMockEvmUpstream(id string) *mockEvmUpstream {
@@ -15,15 +16,13 @@ func newMockEvmUpstream(id string) *mockEvmUpstream {
 	return m
 }
 
-func TestUpstreamPostForward_TraceFilter_NormalizesNullToEmptyArray(t *testing.T) {
+func TestNetworkPostForward_TraceFilter_NormalizesFinalNullToEmptyArray(t *testing.T) {
 	cases := []struct {
 		name    string
 		method  string
 		rawBody []byte
 	}{
 		{"trace_filter null", "trace_filter", []byte("null")},
-		{"trace_filter empty string", "trace_filter", []byte(`""`)},
-		{"trace_filter empty object", "trace_filter", []byte("{}")},
 		{"arbtrace_filter null", "arbtrace_filter", []byte("null")},
 	}
 
@@ -35,19 +34,27 @@ func TestUpstreamPostForward_TraceFilter_NormalizesNullToEmptyArray(t *testing.T
 				`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":[{"fromBlock":"0x1","toBlock":"0x1"}]}`,
 			))
 			jrr, err := common.NewJsonRpcResponseFromBytes([]byte(`1`), tc.rawBody, nil)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 
-			out, outErr := HandleUpstreamPostForward(
+			// Upstream post-forward must preserve null as ResultAbsent so failover
+			// and consensus can distinguish a missing-block null from [].
+			upOut, upErr := HandleUpstreamPostForward(
 				context.Background(), network, newMockEvmUpstream("mock-up"), req, resp, nil, false,
 			)
-			assert.NoError(t, outErr)
-			assert.NotNil(t, out)
+			require.NoError(t, upErr)
+			assert.Same(t, resp, upOut)
+			assert.Equal(t, common.ResultAbsent, upOut.ResultPresence())
+
+			// Network post-forward normalizes a final absent result to [] for array clients.
+			out, outErr := HandleNetworkPostForward(context.Background(), network, req, upOut, nil)
+			require.NoError(t, outErr)
+			require.NotNil(t, out)
 
 			outJrr, err := out.JsonRpcResponse(context.Background())
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, "[]", outJrr.GetResultString(),
-				"expected emptyish result to be normalized to []")
+				"expected final absent trace_filter result to be normalized to []")
 		})
 	}
 }

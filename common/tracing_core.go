@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -200,6 +201,11 @@ func SetTraceSpanError(span trace.Span, err any) {
 	}
 }
 
+func hasExplicitOTLPTraceCompressionEnv() bool {
+	return strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION")) != "" ||
+		strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_COMPRESSION")) != ""
+}
+
 func createTracingGRPCExporter(ctx context.Context, cfg *TracingConfig) (*otlptrace.Exporter, error) {
 	secureOption := otlptracegrpc.WithInsecure()
 	if cfg.TLS != nil && cfg.TLS.Enabled {
@@ -214,6 +220,9 @@ func createTracingGRPCExporter(ctx context.Context, cfg *TracingConfig) (*otlptr
 		otlptracegrpc.WithEndpoint(cfg.Endpoint),
 		secureOption,
 	}
+	if !hasExplicitOTLPTraceCompressionEnv() {
+		opts = append(opts, otlptracegrpc.WithCompressor("gzip"))
+	}
 	if len(cfg.Headers) > 0 {
 		opts = append(opts, otlptracegrpc.WithHeaders(cfg.Headers))
 	}
@@ -226,6 +235,9 @@ func createTracingHTTPExporter(ctx context.Context, cfg *TracingConfig) (*otlptr
 	opts, err := tracingHTTPEndpointOptions(cfg.Endpoint, tlsEnabled)
 	if err != nil {
 		return nil, err
+	}
+	if !hasExplicitOTLPTraceCompressionEnv() {
+		opts = append(opts, otlptracehttp.WithCompression(otlptracehttp.GzipCompression))
 	}
 	if tlsEnabled {
 		tlsConfig, err := CreateTLSConfig(cfg.TLS)

@@ -59,6 +59,8 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeRateLimited
 		case common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
 			return common.UpstreamOutcomeMissingData
+		case common.HasErrorCode(err, common.ErrCodeEndpointUnsupported):
+			return common.UpstreamOutcomeUnsupported
 		case common.HasErrorCode(err, common.ErrCodeEndpointExecutionException):
 			return common.UpstreamOutcomeExecRevert
 		case common.HasErrorCode(err, common.ErrCodeUpstreamBlockUnavailable):
@@ -67,12 +69,12 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 			return common.UpstreamOutcomeTransportError
 		case common.HasErrorCode(err, common.ErrCodeEndpointServerSideException):
 			return common.UpstreamOutcomeServerError
-		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException):
+		case common.HasErrorCode(err, common.ErrCodeEndpointClientSideException, common.ErrCodeEndpointResponseTooLarge):
 			return common.UpstreamOutcomeClientError
 		}
 		return common.UpstreamOutcomeServerError
 	}
-	if resp != nil && resp.IsResultEmptyish() {
+	if resp != nil && resp.ResultPresence() != common.ResultPresent {
 		return common.UpstreamOutcomeEmpty
 	}
 	return common.UpstreamOutcomeSuccess
@@ -200,8 +202,9 @@ type Upstream struct {
 	cfgMu  sync.RWMutex
 	vendor common.Vendor
 
-	networkId            atomic.Value
-	networkLabel         atomic.Value
+	networkId               atomic.Value
+	networkLabel            atomic.Value
+	initialMaxResponseBytes atomic.Int64
 	supportedMethods     sync.Map
 	autoIgnored          sync.Map // method -> time.Time until which it stays ignored
 	metricsTracker       *health.Tracker
@@ -215,6 +218,14 @@ type Upstream struct {
 	evmMulticall3        *evm.Multicall3Batcher
 	// True after successful chainId detection/validation; enables short-circuit in EvmGetChainId.
 	chainIdValidated atomic.Bool
+	// chainIdUnsupportedLogged: the configured chainId stood in for an
+	// eth_chainId the endpoint does not serve, and that was logged.
+	chainIdUnsupportedLogged atomic.Bool
+	// permanentChainIdFailures counts consecutive unauthorized/billing failures
+	// during eth_chainId detection so revoked keys or suspended accounts stop
+	// retrying once confirmed across multiple attempts, while single-attempt
+	// provider blips still recover.
+	permanentChainIdFailures atomic.Int32
 	// Highest block at which the integrity state probe PROVED this upstream
 	// holds the state trie (0 = never proven). See EvmStateProvenBlock.
 	stateProvenBlock atomic.Int64
@@ -266,6 +277,21 @@ func NewUpstream(
 	mt *health.Tracker,
 	ssr data.SharedStateRegistry,
 ) (*Upstream, error) {
+	return newUpstreamWithNetworkConfig(appCtx, projectId, cfg, cr, rlr, vr, logger, mt, ssr, nil)
+}
+
+func newUpstreamWithNetworkConfig(
+	appCtx context.Context,
+	projectId string,
+	cfg *common.UpstreamConfig,
+	cr *clients.ClientRegistry,
+	rlr *RateLimitersRegistry,
+	vr *thirdparty.VendorsRegistry,
+	logger *zerolog.Logger,
+	mt *health.Tracker,
+	ssr data.SharedStateRegistry,
+	initialNetCfg *common.NetworkConfig,
+) (*Upstream, error) {
 	lg := logger.With().Str("upstreamId", cfg.Id).Logger()
 
 	// Build one upstreamExecutor per Failsafe config entry, plus a no-op
@@ -306,8 +332,6 @@ func NewUpstream(
 		supportedMethods:     sync.Map{},
 		networkLabel:         atomic.Value{},
 	}
-	pup.networkLabel.Store("n/a")
-
 	pup.initRateLimitAutoTuner()
 
 	if vn != nil {
@@ -338,6 +362,10 @@ func NewUpstream(
 
 	lg = pup.logger.With().Str("vendorName", pup.VendorName()).Logger()
 	pup.logger = &lg
+
+	if initialNetCfg != nil {
+		pup.initialMaxResponseBytes.Store(initialNetCfg.MaxResponseBytesLimit())
+	}
 
 	if client, err := cr.GetOrCreateClient(appCtx, pup); err != nil {
 		return nil, err
@@ -426,11 +454,10 @@ func (u *Upstream) NetworkLabel() string {
 	if u == nil {
 		return "n/a"
 	}
-	lbl, ok := u.networkLabel.Load().(string)
-	if !ok {
-		return u.NetworkId()
+	if lbl, ok := u.networkLabel.Load().(string); ok {
+		return lbl
 	}
-	return lbl
+	return u.NetworkId()
 }
 
 func (u *Upstream) VendorName() string {
@@ -548,20 +575,31 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 		u.svmStatePoller.SetDebounceInterval(debounce)
 		u.svmStatePoller.SetSkipProcessedSlotProbe(cfg.Svm.SkipProcessedSlotProbe)
 	}
+	u.initialMaxResponseBytes.Store(cfg.MaxResponseBytesLimit())
+	if setter, ok := u.Client.(interface{ SetMaxResponseBytes(int64) }); ok {
+		setter.SetMaxResponseBytes(cfg.MaxResponseBytesLimit())
+	}
 	// Always set networkId from the provided config
 	nid := cfg.NetworkId()
 	if nid != "" {
 		u.networkId.Store(nid)
 	}
 
-	// Prefer alias as label when provided; otherwise default to networkId if label is empty or "n/a"
+	// Alias, when set, names the network in metrics; otherwise NetworkLabel
+	// falls back to the network id stored above.
 	if cfg.Alias != "" {
 		u.networkLabel.Store(cfg.Alias)
-	} else {
-		if lbl, ok := u.networkLabel.Load().(string); !ok || lbl == "" || lbl == "n/a" {
-			u.networkLabel.Store(nid)
-		}
 	}
+}
+
+// InitialMaxResponseBytes returns the pre-seeded network maxResponseBytes cap
+// (if known at client construction time) so HTTP and WebSocket clients bound
+// bootstrap probes, state pollers, and frame #1 before onUpstreamRegistered runs.
+func (u *Upstream) InitialMaxResponseBytes() int64 {
+	if u == nil {
+		return 0
+	}
+	return u.initialMaxResponseBytes.Load()
 }
 
 func (u *Upstream) getFailsafeExecutor(req *common.NormalizedRequest) *upstreamExecutor {
@@ -725,9 +763,12 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 		tryForward := func(
 			ctx context.Context,
 			isHedge bool,
+			attempt int,
 		) (resp *common.NormalizedResponse, retErr error) {
 			st := nrq.ExecState()
 			snap := st.Snapshot()
+			upstreamRetries := snap.UpstreamRetries + snap.NetworkRetries
+			upstreamHedges := snap.UpstreamHedges + snap.NetworkHedges
 			attemptStart := time.Now()
 			// Defer the participant record. We capture the named-return
 			// (resp, retErr) at exit so the outcome reflects the actual
@@ -737,7 +778,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					return
 				}
 				outcome := classifyUpstreamOutcome(resp, retErr)
-				reason := deriveSelectionReason(ctx, isHedge, snap.Retries)
+				reason := deriveSelectionReason(ctx, isHedge, upstreamRetries)
 				errCode := ""
 				errDetail := ""
 				if retErr != nil {
@@ -766,27 +807,30 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					Outcome:     outcome,
 					Reason:      reason,
 					IsHedge:     isHedge || isHedgeAttempt,
-					IsRetry:     snap.Retries > 0,
-					AttemptIdx:  snap.Attempts,
+					IsRetry:     upstreamRetries > 0,
+					AttemptIdx:  attempt,
 					ErrorCode:   errCode,
 					ErrorDetail: errDetail,
 					CreditUnits: creditUnits,
 				})
 				// Prometheus: one outcome counter increment per attempt.
+				// Network label comes from the upstream, not the request:
+				// internal calls (state polls) carry no request network and
+				// would land under "n/a".
 				finality := nrq.Finality(ctx)
 				telemetry.MetricUpstreamAttemptOutcomeTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(outcome),
 					boolStr(isHedge || isHedgeAttempt),
-					boolStr(snap.Retries > 0),
+					boolStr(upstreamRetries > 0),
 					finality.String(),
 				).Inc()
 				telemetry.MetricUpstreamSelectionTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					cfg.Id,
 					method,
 					string(reason),
@@ -802,7 +846,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				if vendorName := u.VendorName(); creditUnits > 0 && vendorName != "" {
 					telemetry.MetricUpstreamCreditUnitsTotal.WithLabelValues(
 						u.ProjectId,
-						nrq.NetworkLabel(),
+						u.NetworkLabel(),
 						cfg.Id,
 						vendorName,
 						method,
@@ -847,7 +891,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				u.NetworkLabel(),
 				cfg.Id,
 				method,
-				strconv.Itoa(snap.Attempts),
+				strconv.Itoa(attempt),
 				nrq.CompositeType(),
 				finality.String(),
 				nrq.UserId(),
@@ -864,11 +908,13 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 			)
 			sentAt := time.Now()
 			nrs, errCall := u.Client.SendRequest(ctx, nrq)
+			tryDuration := time.Since(sentAt)
 			sendSpan.End()
 			isSuccess := false
 			if errCall == nil && nrs != nil {
 				nrs.SetUpstream(u)
 				nrs.SetSentAt(sentAt)
+				nrs.SetTryDuration(tryDuration)
 				jrr, _ := nrs.JsonRpcResponse()
 				if jrr != nil && jrr.Error == nil {
 					nrq.SetLastValidResponse(ctx, nrs)
@@ -968,25 +1014,23 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				// quantile — the upstream did real work; the duration
 				// reflects actual response time.
 				//
-				// A primary attempt cancelled because another attempt won
-				// the hedge race records its elapsed time as a latency
-				// lower bound, kept apart from ResponseQuantiles (which
-				// also drives adaptive timeouts and hedge delays) and read
-				// only by the selection policy. Without it, an upstream
-				// whose every attempt loses the hedge race keeps an empty
-				// sketch and the policy ranks it fastest. Client cancels
-				// and deadlines record nothing: their elapsed time is the
-				// caller's patience, not this upstream's speed. Hedge
-				// attempts are skipped: a losing hedge is cancelled when
-				// the earlier primary answers, so its elapsed time says
-				// little about its own latency.
+				// A cancelled primary attempt records its elapsed time as a
+				// latency lower bound, whatever cancelled it: it did not
+				// answer within that time, so the bound never exceeds its
+				// real latency. The bound is kept apart from
+				// ResponseQuantiles (which also drives adaptive timeouts and
+				// hedge delays) and read only by the selection policy.
+				// Without it, an upstream that hangs some reads until clients
+				// give up keeps an empty sketch and the policy ranks it
+				// fastest. Hedge attempts are skipped: a losing hedge is
+				// cancelled when the earlier primary answers, so its elapsed
+				// time says little about its own latency.
 				//
 				// All other errors fired before / instead of a meaningful
 				// response and would conflate "broken" with "slow" if
 				// counted; they stay out of the quantile.
 				isRevert := common.HasErrorCode(errCall, common.ErrCodeEndpointExecutionException)
-				if !hedgeAttempt && common.HasErrorCode(errCall, common.ErrCodeEndpointRequestCanceled) &&
-					errors.Is(context.Cause(ctx), failsafe.ErrHedgeLost) {
+				if !hedgeAttempt && common.HasErrorCode(errCall, common.ErrCodeEndpointRequestCanceled) {
 					timer.ObserveCancelled()
 				} else {
 					timer.ObserveDuration(isRevert)
@@ -1004,13 +1048,22 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					u.NetworkId(),
 					method,
 					time.Since(startTime),
-					snap.Attempts,
-					snap.Retries,
-					snap.Hedges,
+					attempt,
+					upstreamRetries,
+					upstreamHedges,
 				)
 			} else {
-				emptyish := nrs.IsResultEmptyish()
-				if emptyish {
+				presence := nrs.ResultPresence(ctx)
+				telemetry.CounterHandle(telemetry.MetricUpstreamResultPresenceTotal,
+					u.ProjectId,
+					u.VendorName(),
+					u.NetworkLabel(),
+					cfg.Id,
+					method,
+					finality.String(),
+					presence.String(),
+				).Inc()
+				if presence != common.ResultPresent {
 					telemetry.MetricUpstreamEmptyResponseTotal.WithLabelValues(
 						u.ProjectId,
 						u.VendorName(),
@@ -1022,9 +1075,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 						nrq.AgentName(),
 					).Inc()
 				}
-				// Empty responses shouldn't contribute to latency quantiles — fast empty
-				// returns reflect data absence, not superior upstream performance.
-				timer.ObserveDuration(isSuccess && !emptyish)
+				// Absent (null) responses reflect missing data rather than genuine execution
+				// speed, so exclude them from latency quantiles; valid scalar zeros and empty
+				// sets (ResultPresent / ResultEmptySet) are real work and DO update quantiles,
+				// preventing empty-sketch scoring inversions.
+				timer.ObserveDuration(isSuccess && presence != common.ResultAbsent)
 			}
 
 			if isSuccess {
@@ -1067,7 +1122,7 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 				finality := nrq.Finality(ctx)
 				telemetry.MetricNetworkTimeoutFiredTotal.WithLabelValues(
 					u.ProjectId,
-					nrq.NetworkLabel(),
+					u.NetworkLabel(),
 					method,
 					finality.String(),
 					string(common.ScopeUpstream),
@@ -1464,6 +1519,21 @@ func (u *Upstream) configMethodSupport(method string) (methodSupport, error) {
 	return s, nil
 }
 
+// permanentChainIdFailureThreshold is the number of consecutive authorization
+// or billing failures during eth_chainId bootstrap before the upstream task is
+// marked fatal. Requiring multiple consecutive attempts keeps transient
+// gateway/CDN auth blips recoverable while stopping permanently revoked keys
+// or suspended accounts from hammering upstream endpoints indefinitely.
+const permanentChainIdFailureThreshold = 3
+
+func isPermanentChainIdError(err error) bool {
+	return common.HasErrorCode(
+		err,
+		common.ErrCodeEndpointUnauthorized,
+		common.ErrCodeEndpointBillingIssue,
+	)
+}
+
 func (u *Upstream) detectFeatures(ctx context.Context) error {
 	cfg := u.Config()
 
@@ -1477,19 +1547,39 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 			cfg.Evm = &common.EvmUpstreamConfig{}
 		}
 		nid, err := u.EvmGetChainId(ctx)
+		if err != nil && cfg.Evm.ChainId > 0 && common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			// A send-only endpoint (e.g. a sequencer) refuses eth_chainId; the
+			// configured chain id stands, as no answer contradicts it.
+			if u.chainIdUnsupportedLogged.CompareAndSwap(false, true) {
+				u.logger.Info().Err(err).Int64("chainId", cfg.Evm.ChainId).
+					Msg("upstream does not support eth_chainId, registering it with the configured chainId")
+			}
+			nid, err = strconv.FormatInt(cfg.Evm.ChainId, 10), nil
+		}
 		if err != nil {
-			// RPC / network failure — potentially transient (provider outage,
-			// rate limit during startup, DNS blip). Leave the init error
-			// unwrapped so the Initializer's auto-retry loop can keep trying;
-			// the upstream will self-heal if the provider recovers.
-			return common.NewErrUpstreamClientInitialization(
+			initErr := common.NewErrUpstreamClientInitialization(
 				&common.BaseError{
 					Code:  "ErrUpstreamChainIdDetectionFailed",
 					Cause: err,
 				},
 				u,
 			)
+			if isPermanentChainIdError(err) {
+				if u.permanentChainIdFailures.Add(1) >= permanentChainIdFailureThreshold {
+					// Sustained authorization/billing failure won't self-heal without
+					// operator/key intervention; mark fatal so the Initializer stops
+					// hammering the dead endpoint indefinitely.
+					return common.NewTaskFatal(initErr)
+				}
+			} else {
+				u.permanentChainIdFailures.Store(0)
+			}
+			// Transient RPC/network failure (provider outage, startup rate limit,
+			// DNS blip, or first auth hiccup). Leave unwrapped so the Initializer's
+			// auto-retry loop can self-heal if the provider recovers.
+			return initErr
 		}
+		u.permanentChainIdFailures.Store(0)
 		realChainID, err := strconv.ParseInt(nid, 0, 64)
 		if err != nil {
 			// Upstream returned a non-numeric chainId — won't self-heal on
@@ -1594,7 +1684,7 @@ func (u *Upstream) guessVendorName() string {
 }
 
 func (u *Upstream) shouldSkip(ctx context.Context, req *common.NormalizedRequest) (reason error, skip bool) {
-	if u.config.Shadow != nil && u.config.Shadow.Enabled {
+	if u.config.IsShadow() {
 		return common.NewErrUpstreamShadowing(u.config.Id), true
 	}
 	method, _ := req.Method()

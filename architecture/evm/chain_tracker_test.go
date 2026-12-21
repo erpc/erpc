@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"math/big"
 	"runtime"
+	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,12 +65,15 @@ func (logOnlyNetwork) Label() string                 { return "" }
 func (logOnlyNetwork) Config() *common.NetworkConfig { return nil }
 
 // servedChain serves header fetches by number and by hash from the blocks
-// it was given; a fetch of a held ref waits until the ref is released.
-// Sources a and b, of two vendors, are its hash voters.
+// it was given; a fetch of a held ref waits until the ref is released, and
+// a ref with an error answers it. Sources a and b, of two vendors, are its
+// hash voters.
 type servedChain struct {
 	mockNetwork
 	mu      sync.Mutex
 	blocks  map[string]json.RawMessage // number or hash -> header
+	errs    map[string]error           // number or hash -> the upstream's error
+	asked   []string                   // every ref fetched, in order
 	gates   map[string]chan struct{}
 	refuse  map[string]int // ref -> answers left refused for capacity
 	fetches atomic.Int32
@@ -73,7 +81,7 @@ type servedChain struct {
 }
 
 func newServedChain(t testing.TB, id string) *servedChain {
-	n := &servedChain{blocks: map[string]json.RawMessage{}, gates: map[string]chan struct{}{}, refuse: map[string]int{}}
+	n := &servedChain{blocks: map[string]json.RawMessage{}, errs: map[string]error{}, gates: map[string]chan struct{}{}, refuse: map[string]int{}}
 	n.On("Forward", mock.Anything, mock.Anything).Return(
 		func(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 			n.fetches.Add(1)
@@ -93,11 +101,15 @@ func newServedChain(t testing.TB, id string) *servedChain {
 				}
 			}
 			n.mu.Lock()
-			body, refused := n.blocks[ref], n.refuse[ref] > 0
+			n.asked = append(n.asked, ref)
+			body, refused, answer := n.blocks[ref], n.refuse[ref] > 0, n.errs[ref]
 			if refused {
 				n.refuse[ref]--
 			}
 			n.mu.Unlock()
+			if answer != nil {
+				return nil, answer
+			}
 			if refused {
 				return nil, common.NewErrUpstreamsExhaustedWithCause(common.NewErrEndpointCapacityExceeded(errors.New("vendor-a: 429")))
 			}
@@ -229,6 +241,47 @@ func TestChainTracker(t *testing.T) {
 		c.Sync(context.Background())
 		v, _ = c.HashAt(11)
 		assert.Equal(t, testHash("b", 11), v, "a tie keeps the pinned child")
+	})
+
+	// The move to 11bb is weighed against the pins it makes: c's vote on
+	// 11aa, pinned until then, disputes 11bb, which only 2 of q=3 votes
+	// back, so the Head stays on 10 (spec §6.5).
+	t.Run("a move's head is disputed by the vote on the branch it left", func(t *testing.T) {
+		ids := []string{"a", "b", "c", "d", "e"}
+		vendors := map[string]string{}
+		for _, u := range ids {
+			vendors[u] = "vendor-" + u
+		}
+		aa := testHeader(11, testHash("aa", 11), testHash("0", 10))
+		bb := testHeader(11, testHash("bb", 11), testHash("0", 10))
+		ten := testHeader(10, testHash("0", 10), testHash("0", 9))
+		net := newSettleNetwork(t, HashVoters{Voters: ids, Hash: ids, Need: 3, Vendors: &Vendors{Of: vendors, Distinct: 5}},
+			map[string]json.RawMessage{"a": bb, "b": bb, "c": aa, "d": ten, "e": ten})
+		c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+		for _, u := range ids {
+			voteChain(t, c, u, "0", 0, 10, testHash("f", 0))
+		}
+		for _, u := range []string{"a", "b", "c"} {
+			c.Observe(u, aa, true)
+		}
+		c.Sync(context.Background())
+		h, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, testHash("aa", 11), fmt.Sprintf("0x%x", h.Hash), "3 votes back 11aa")
+
+		c.Observe("a", bb, true)
+		c.Observe("b", bb, true)
+		// a's vote alone may start a round over 11aa|11bb that holds the
+		// pins until its answers are in.
+		require.Eventually(t, func() bool {
+			c.Sync(context.Background())
+			v, _ := c.HashAt(11)
+			return v == testHash("bb", 11)
+		}, 5*time.Second, 5*time.Millisecond, "2 votes against 1 move the pins")
+		h, ok = c.View().Head()
+		require.True(t, ok)
+		assert.Equal(t, uint64(10), h.Number, "c's vote on 11aa disputes 11bb")
 	})
 
 	// Both voters' votes decide the tie and no other upstream is eligible:
@@ -791,6 +844,37 @@ func TestChainTracker_Receipts(t *testing.T) {
 		_, ok := c.receiptsByHash(context.Background(), testHash("b", 0), 0) // oldest → evicted, nil network
 		assert.False(t, ok, "oldest receipts should be evicted")
 	})
+
+	t.Run("historical receipts outside reorg window do not arm tip prefetch", func(t *testing.T) {
+		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 4, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+		c.Sync(context.Background())
+		require.False(t, c.receiptsDemanded())
+
+		// Head is 20, window is 4 -> heights < 16 are classFill (historical).
+		_, _ = c.receiptsByHash(context.Background(), testHash("old", 10), 10)
+		assert.False(t, c.receiptsDemanded(), "historical block outside reorg window must not arm tip prefetch")
+		assert.Zero(t, c.receiptsReadAt.Load())
+
+		// Unknown unheld hash with number < 0 also resolves as classFill.
+		_, _ = c.receiptsByHash(context.Background(), testHash("unknown", 5), -1)
+		assert.False(t, c.receiptsDemanded(), "unheld hash with unknown height must not arm tip prefetch")
+		assert.Zero(t, c.receiptsReadAt.Load())
+
+		// A block within the reorg window arms tip prefetch demand.
+		_, _ = c.receiptsByHash(context.Background(), testHash("a", 18), 18)
+		assert.True(t, c.receiptsDemanded(), "block within reorg window must arm tip prefetch")
+	})
+
+	t.Run("unknown height for a held tip header arms tip prefetch", func(t *testing.T) {
+		c := newChainTracker(t.Context(), &logOnlyNetwork{}, 4, 0, "", "", "", nil, newFetchScheduler(t.Context(), &logOnlyNetwork{}))
+		voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+		c.Sync(context.Background())
+
+		// Caller passes number=-1, but the hash is a held near-tip header (block 19).
+		_, _ = c.receiptsByHash(context.Background(), testHash("a", 19), -1)
+		assert.True(t, c.receiptsDemanded(), "held header within reorg window must arm tip prefetch even with number=-1")
+	})
 }
 
 func TestChainTracker_NarrowAnchors(t *testing.T) {
@@ -1299,7 +1383,8 @@ type settleNetwork struct {
 	hv     HashVoters
 	latest map[string]json.RawMessage // target -> its latest header
 	smu    sync.Mutex
-	forks  int // head Asks with a fork need
+	forks  int     // head Asks with a fork need
+	views  []int64 // each view Head the tracker published, in order
 }
 
 func newSettleNetwork(t *testing.T, hv HashVoters, latest map[string]json.RawMessage) *settleNetwork {
@@ -1325,6 +1410,18 @@ func (n *settleNetwork) forkAsks() int {
 	return n.forks
 }
 
+func (n *settleNetwork) EvmViewHeadMoved(number, _ int64) {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	n.views = append(n.views, number)
+}
+
+func (n *settleNetwork) viewHeads() []int64 {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	return slices.Clone(n.views)
+}
+
 // A non-voter's settle answer is one more vote for its decision only
 // (spec §6.5 rule 5): once the voters leave that tie for a branch that forks
 // below it, the answers no longer hold the pins on the old winner. A tap
@@ -1340,14 +1437,24 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
 
 	// bb is pinned first and the tie keeps it while the round is out, so
-	// only the round's decision pins aa.
+	// only the round's decision pins aa. The move to aa publishes aa at
+	// once: its view counts the round's answers, so b's vote on bb never
+	// disputes it and the Head never steps back to 10.
 	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Sync(context.Background())
 	c.Observe("a", x, true)
 	require.Eventually(t, func() bool {
 		c.Sync(context.Background())
 		v, _ := c.HashAt(11)
 		return v == testHash("aa", 11)
 	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// The pins swap before the move's view Head is reported: the update
+	// that made them reports it before the next Sync returns.
+	c.Sync(context.Background())
+	views := net.viewHeads()
+	first := slices.Index(views, 11)
+	require.GreaterOrEqual(t, first, 0, "bb was the Head: %v", views)
+	assert.Equal(t, []int64{11, 11}, views[first:], "Head 11bb, then 11aa, nothing between")
 
 	z := testHeader(11, testHash("cc", 11), testHash("0", 10))
 	c.Observe("a", z, true)
@@ -1355,6 +1462,115 @@ func TestSettleAnswersCountForTheirDecisionOnly(t *testing.T) {
 	c.Sync(context.Background())
 	v, _ := c.HashAt(11)
 	assert.Equal(t, testHash("cc", 11), v, "both voters left the tie: its answers no longer count")
+}
+
+// A move off the block a settle decided counts its view on the pins it
+// makes: the decided round's key no longer stands there, so its
+// non-voters' answers back none of them. Counted on the pins it left,
+// they backed the new pins below the fork, and a Head they lifted over a
+// dispute stayed by rule 5's ratchet. The view is counted after the move
+// evicted what left the window: a round whose answers or key it evicts
+// decides and backs nothing. A move whose publish panics is published by
+// the next send.
+func TestSettleAnswersCountOnTheMovesPins(t *testing.T) {
+	x := testHeader(11, testHash("aa", 11), testHash("0", 10))
+	net := newSettleNetwork(t, HashVoters{Voters: []string{"a", "b"}, Hash: []string{"a", "b"}, Need: 2, Others: []string{"c", "d", "e"},
+		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a", "b": "vendor-b", "c": "vendor-c", "d": "vendor-d", "e": "vendor-e"}, Distinct: 5}},
+		map[string]json.RawMessage{"c": x, "d": x, "e": x})
+	c := newChainTracker(t.Context(), net, 32, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	t.Cleanup(c.Want(indexer.ReadOpts{}))
+	voteChain(t, c, "a", "0", 0, 10, testHash("f", 0))
+	voteChain(t, c, "b", "0", 0, 10, testHash("f", 0))
+	c.Observe("b", testHeader(11, testHash("bb", 11), testHash("0", 10)), true)
+	c.Observe("a", x, true)
+	require.Eventually(t, func() bool {
+		c.Sync(context.Background())
+		v, _ := c.HashAt(11)
+		return v == testHash("aa", 11)
+	}, 5*time.Second, 5*time.Millisecond, "3 non-voters' answers settle the 1-vs-1 tie")
+	// 12aa is held, an answer, so no vote moves the pins to it.
+	c.Observe("c", testHeader(12, testHash("aa", 12), testHash("aa", 11)), false)
+	c.Sync(context.Background())
+
+	held := func(tag string, n uint64) *node {
+		var k [32]byte
+		require.True(t, decodeHex32(testHash(tag, n), &k))
+		return c.nodes[k]
+	}
+	var answers int
+	var recovered any
+	var republished, recorded bool
+	var backs []pinBack
+	var evicted *settleState
+	var doomedHead *chainHeader
+	onTracker(c, func() {
+		decided := c.settle
+		answers = len(c.decidedAnswers(c.baseVotes()))
+		aa11, aa12, bb11 := held("aa", 11), held("aa", 12), held("bb", 11)
+
+		// The move to 11bb counts a's and b's votes only.
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), bb11))
+		backs = c.state.Load().backing.backs
+
+		// A re-check of 11bb whose answer, 12aa, moves the pins there and
+		// decides it; the move's publish panics (a need of 5 reads the
+		// network's config for a proof, which panics). The round's
+		// outcome is recorded before the publish, and the next send
+		// publishes the moved pins.
+		round := &settleState{key: keyOf(bb11, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": aa12}}
+		c.settle, c.retryAt[keyOf(aa11, nil).name] = round, time.Now().Add(time.Hour)
+		need := c.voters.Need
+		c.voters.Need, c.network = 5, configPanics{net}
+		func() {
+			defer func() { recovered = recover() }()
+			c.endSettle(round)
+		}()
+		c.voters.Need, c.network, c.settle = need, net, decided
+		_, waits := c.retryAt[round.key.name]
+		recorded = round.decided && !waits
+		c.gateSend()
+		republished = c.state.Load().shows(c.pins) && c.head() == aa12.h
+
+		// Both voters on 11bb: a re-check whose one answer, block 2, the
+		// move it ends in evicts (a window of 3 leaves only the blocks
+		// from 9) has no answer: it is not decided.
+		evicted = &settleState{key: keyOf(nil, nil), reason: settleRecheck, inflight: true, asked: 1,
+			answers: map[string]*node{"c": held("0", 2)}}
+		c.votes["a"], c.votes["b"] = bb11, bb11
+		c.settle, c.window = evicted, 3
+		c.endSettle(evicted)
+
+		// A decided tie of 11aa and 11bb with no pinned side, whose
+		// answers back 12aa: a window of 0 evicts both sides and both
+		// votes, so the move to 12aa counts no answer and no Head.
+		c.votes["a"] = aa11
+		c.settle = &settleState{decided: true, key: keyOf(nil, []*node{aa11, bb11}), head: aa12,
+			answers: map[string]*node{"c": aa12, "d": aa12, "e": aa12}}
+		c.window = 0
+		c.apply(append(slices.Clone(c.pins[:len(c.pins)-1]), aa11, aa12))
+		c.gateSend()
+		doomedHead = c.state.Load().viewHead()
+		c.settle, c.window = decided, 32
+	})
+	require.Equal(t, 3, answers, "the decided answers back 11aa")
+	assert.Len(t, backs, 2, "the move to 11bb counts a's and b's votes, no answer of the round it left")
+	require.Equal(t, "proof", recovered, "the move's publish panicked")
+	assert.True(t, recorded, "the round was decided and recorded before the publish")
+	assert.True(t, republished, "the next send publishes the moved pins")
+	assert.False(t, evicted.decided, "a round whose answers the move evicted is not decided")
+	assert.Nil(t, doomedHead, "the evicted tie backs no Head")
+}
+
+// configPanics is settleNetwork whose config read panics inside a header
+// proof.
+type configPanics struct{ *settleNetwork }
+
+func (n configPanics) Config() *common.NetworkConfig {
+	if strings.Contains(string(debug.Stack()), ".servesAlone(") {
+		panic("proof")
+	}
+	return n.settleNetwork.Config()
 }
 
 // rewindNetwork records the network-wide tracker's rollback writes; its
@@ -1490,4 +1706,736 @@ func TestSettleRefreshRunsOncePerForkPoint(t *testing.T) {
 	assert.Equal(t, 5, net.forkAsks(), "c's refresh at its fork point already ran")
 	v, _ := c.HashAt(10)
 	assert.Equal(t, testHash("0", 10), v, "the refreshed votes keep the pins")
+}
+
+// pendingHeights are the numbers above floor whose by-number header fetch
+// the scheduler holds, queued or in flight, and those of them still
+// queued, each ascending.
+func pendingHeights(s *fetchScheduler, floor uint64) (all, queued []uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, r := range s.pending {
+		var params []any
+		if k.method != "eth_getBlockByNumber" || json.Unmarshal([]byte(k.params), &params) != nil || len(params) == 0 {
+			continue
+		}
+		ref, _ := params[0].(string)
+		if n, err := strconv.ParseUint(strings.TrimPrefix(ref, "0x"), 16, 64); err == nil && n > floor {
+			all = append(all, n)
+			if !r.started {
+				queued = append(queued, n)
+			}
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(queued)
+	return all, queued
+}
+
+// walkGap pins a1..a20 on voters a and b, serves a21..a<top>, holds every
+// fetch of the gap's heights, and has both voters vote a<top>: a vote
+// whose walk the gap keeps waiting.
+func walkGap(t *testing.T, id string, window int, top uint64) (*servedChain, *ChainTracker) {
+	t.Helper()
+	net := newServedChain(t, id)
+	c := newChainTracker(t.Context(), net, window, time.Hour, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	t.Cleanup(c.Want(indexer.ReadOpts{}))
+	voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+	voteChain(t, c, "b", "a", 1, 20, testHash("f", 0))
+	for n := uint64(21); n <= top; n++ {
+		net.serve(n, testHash("a", n), testHeader(n, testHash("a", n), testHash("a", n-1)))
+		if n < top {
+			net.hold(fmt.Sprintf("0x%x", n))
+		}
+	}
+	vote := testHeader(top, testHash("a", top), testHash("a", top-1))
+	c.Observe("a", vote, true)
+	c.Observe("b", vote, true)
+	c.Sync(t.Context())
+	return net, c
+}
+
+// A walk fetches the heights it lacks together (spec §6.5 rule 1, §8),
+// links them top-down, and fetches no height twice.
+func TestChainTracker_WalkAhead(t *testing.T) {
+	heights := func(from, to uint64) (hs []uint64) {
+		for n := from; n <= to; n++ {
+			hs = append(hs, n)
+		}
+		return hs
+	}
+	ref := func(n uint64) string { return fmt.Sprintf("0x%x", n) }
+
+	t.Run("a walk step asks the heights below it at once", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			window int
+			top    uint64
+			want   []uint64
+		}{
+			{"down to the highest held header", 32, 26, heights(21, 25)},
+			{"at most the walk's remaining blocks", 4, 30, heights(26, 29)},
+			{"at most class 1's share", 64, 60, heights(60-uint64(fetchSlots), 59)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, c := walkGap(t, "evm:walk-ahead", tc.window, tc.top)
+				// Every pending height but fill's of block 0, below the pins.
+				all, _ := pendingHeights(c.fetch, 0)
+				assert.Equal(t, tc.want, all)
+			})
+		}
+	})
+
+	t.Run("a step takes its height's answered fetch and sends no second", func(t *testing.T) {
+		ctx := t.Context()
+		net, c := walkGap(t, "evm:walk-reuse", 32, 26)
+		for n := uint64(21); n <= 24; n++ {
+			net.release(ref(n))
+		}
+		require.Eventually(t, func() bool { all, _ := pendingHeights(c.fetch, 20); return slices.Equal(all, []uint64{25}) },
+			5*time.Second, 5*time.Millisecond, "21-24 answer while the walk waits on 25")
+		net.release(ref(25))
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			v, _ := c.HashAt(26)
+			return v == testHash("a", 26)
+		}, 5*time.Second, 5*time.Millisecond, "the walk links the gap and the votes move")
+		for n := uint64(21); n <= 25; n++ {
+			assert.Len(t, net.askedOf(ref(n)), 1, "height %d fetched once", n)
+		}
+	})
+
+	t.Run("a by-number answer that does not link is fetched by hash", func(t *testing.T) {
+		ctx := t.Context()
+		net, c := walkGap(t, "evm:walk-mismatch", 32, 26)
+		net.mu.Lock()
+		net.blocks[ref(24)] = testHeader(24, testHash("e", 24), testHash("a", 23))
+		net.mu.Unlock()
+		for n := uint64(21); n <= 25; n++ {
+			net.release(ref(n))
+		}
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			v, _ := c.HashAt(26)
+			return v == testHash("a", 26)
+		}, 5*time.Second, 5*time.Millisecond, "the walk links the gap")
+		v, _ := c.HashAt(24)
+		assert.Equal(t, testHash("a", 24), v, "the block 25 names is pinned, not the number's answer")
+		assert.Len(t, net.askedOf(testHash("a", 24)), 1, "24 is fetched by hash once")
+	})
+
+	t.Run("fetches the walk will not reach are left", func(t *testing.T) {
+		slots := fetchSlots
+		fetchSlots = 4
+		t.Cleanup(func() { fetchSlots = slots })
+		ctx := t.Context()
+		net, c := walkGap(t, "evm:walk-left", 32, 30)
+		all, queued := pendingHeights(c.fetch, 20)
+		require.Equal(t, heights(26, 29), all, "the step and 3 more")
+		require.Len(t, queued, 2, "a share of 4 starts 2 of one class while the others are idle")
+		// Both voters vote on the pins' branch again: no vote waits on
+		// the walk, which ends at its next step.
+		voteChain(t, c, "a", "a", 21, 21, testHash("a", 20))
+		voteChain(t, c, "b", "a", 21, 21, testHash("a", 20))
+		net.release(ref(29))
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			_, held := c.HeldNumber(testHash("a", 29))
+			return held
+		}, 5*time.Second, 5*time.Millisecond, "29 answers")
+		c.Sync(ctx)
+		// The step's slot starts the higher queued fetch as it frees; the
+		// lower one is still queued when the walk ends, and goes with it.
+		all, _ = pendingHeights(c.fetch, 20)
+		assert.NotContains(t, all, queued[0], "the queued fetch is left")
+		assert.Empty(t, net.askedOf(ref(queued[0])), "the queued fetch never went")
+	})
+
+	t.Run("a height known to be a null round is not asked", func(t *testing.T) {
+		ctx := t.Context()
+		net := newServedChain(t, "evm:walk-null")
+		c := newChainTracker(t.Context(), net, 32, time.Hour, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+		voteChain(t, c, "a", "a", 1, 20, testHash("f", 0))
+		voteChain(t, c, "b", "a", 1, 20, testHash("f", 0))
+		onTracker(c, func() { c.nullRound(23) })
+		parent := testHash("a", 20)
+		for _, n := range []uint64{21, 22, 24, 25, 26} {
+			net.serve(n, testHash("a", n), testHeader(n, testHash("a", n), parent))
+			parent = testHash("a", n)
+			if n < 26 {
+				net.hold(ref(n))
+			}
+		}
+		vote := testHeader(26, testHash("a", 26), testHash("a", 25))
+		c.Observe("a", vote, true)
+		c.Observe("b", vote, true)
+		c.Sync(ctx)
+		all, _ := pendingHeights(c.fetch, 20)
+		assert.Equal(t, []uint64{21, 22, 24, 25}, all, "the walk asks around the null round")
+		for _, n := range []uint64{21, 22, 24, 25} {
+			net.release(ref(n))
+		}
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			v, _ := c.HashAt(26)
+			return v == testHash("a", 26)
+		}, 5*time.Second, 5*time.Millisecond, "24 links to 22 across the null round")
+		assert.Empty(t, net.askedOf(ref(23)), "23 is never asked")
+	})
+}
+
+// null makes the chain answer each height in ns as Lotus answers a null
+// round.
+func (n *servedChain) null(t testing.TB, ns ...uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, x := range ns {
+		n.errs[fmt.Sprintf("0x%x", x)] = lotusNull(t, x)
+	}
+}
+
+// askedOf is every fetch of refs, in order.
+func (n *servedChain) askedOf(refs ...string) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []string
+	for _, r := range n.asked {
+		if slices.Contains(refs, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// onTracker runs fn on the tracker's goroutine and waits for it.
+func onTracker(c *ChainTracker, fn func()) {
+	done := make(chan struct{})
+	c.mb.put(trackerMsg{kind: msgCall, fn: func() { fn(); close(done) }})
+	<-done
+}
+
+func TestNullRounds_Links(t *testing.T) {
+	cases := []struct {
+		name  string
+		p, h  uint64
+		nulls nullRounds
+		links bool
+	}{
+		{"the next height", 10, 11, nil, true},
+		{"across one null round", 9, 11, nullRounds{10}, true},
+		{"across two null rounds", 8, 11, nullRounds{9, 10}, true},
+		{"a height between not known to be null", 8, 11, nullRounds{10}, false},
+		{"no null round between", 8, 11, nil, false},
+		// One fork's node answered null at p's own height; the block another
+		// branch holds there is still h's parent.
+		{"a null round at p's own height", 10, 11, nullRounds{10}, true},
+		{"a null round at p's height and between", 9, 11, nullRounds{9, 10}, true},
+		{"null rounds outside the gap", 9, 11, nullRounds{5, 10, 11, 12}, true},
+		{"a parent at h's height", 11, 11, nullRounds{10}, false},
+		{"a parent above h", 12, 11, nil, false},
+		// U12: a voter's tip header under a number 30M ahead.
+		{"a header far ahead of its held parent", 21, 30_000_021, nullRounds{22, 23, 24}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.nulls.links(&chainHeader{number: tc.p}, &chainHeader{number: tc.h})
+			assert.Equal(t, tc.links, got)
+		})
+	}
+}
+
+func TestPosition(t *testing.T) {
+	run := func(ns ...uint64) []*chainHeader {
+		out := make([]*chainHeader, len(ns))
+		for i, n := range ns {
+			out[i] = &chainHeader{number: n}
+		}
+		return out
+	}
+	dense := run(10, 11, 12, 13, 14)
+	gapped := run(10, 11, 13, 16, 17) // 12, 14 and 15 are null rounds
+	cases := []struct {
+		name string
+		run  []*chainHeader
+		n    uint64
+		i    int
+		ok   bool
+	}{
+		{"dense: the first", dense, 10, 0, true},
+		{"dense: inside", dense, 12, 2, true},
+		{"dense: the last", dense, 14, 4, true},
+		{"dense: below", dense, 9, 0, false},
+		{"dense: above", dense, 15, 5, false},
+		{"gapped: below the gap", gapped, 11, 1, true},
+		{"gapped: a null height", gapped, 12, 2, false},
+		{"gapped: above one null round", gapped, 13, 2, true},
+		{"gapped: inside two null rounds", gapped, 15, 3, false},
+		{"gapped: above two null rounds", gapped, 16, 3, true},
+		{"gapped: the last", gapped, 17, 4, true},
+		{"empty", nil, 10, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i, ok := position(tc.run, tc.n)
+			assert.Equal(t, tc.i, i, "index")
+			assert.Equal(t, tc.ok, ok, "found")
+		})
+	}
+}
+
+// A vote whose held parent sits more than one height below it asks its
+// sender the heights between, one at a time from the top (spec §6.5 rule
+// 1, §19 U12).
+func TestChainTracker_NullRoundProbe(t *testing.T) {
+	ctx := context.Background()
+	newTracker := func(t *testing.T, id string) (*servedChain, *ChainTracker) {
+		net := newServedChain(t, id)
+		c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+		voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+		return net, c
+	}
+
+	t.Run("links across null rounds, asked from the top", func(t *testing.T) {
+		net, c := newTracker(t, "evm:null-probe")
+		net.null(t, 11, 12)
+		h13 := testHeader(13, testHash("a", 13), testHash("a", 10))
+		c.Observe("a", h13, true)
+		c.Observe("b", h13, true)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			v, ok := c.HashAt(13)
+			return ok && v == testHash("a", 13)
+		}, 5*time.Second, 10*time.Millisecond, "13 links to 10 across 11 and 12")
+		assert.Equal(t, []string{"0xc", "0xb"}, net.askedOf("0xb", "0xc"), "each height asked once, from the top")
+		v, ok := c.HashAt(10)
+		require.True(t, ok)
+		assert.Equal(t, testHash("a", 10), v)
+	})
+
+	t.Run("a block between ends the probe; the header asks nothing again", func(t *testing.T) {
+		net, c := newTracker(t, "evm:null-probe-block")
+		net.null(t, 12)
+		net.serve(11, testHash("c", 11), testHeader(11, testHash("c", 11), testHash("a", 10)))
+		bogus := testHash("d", 13)
+		c.Observe("a", testHeader(13, bogus, testHash("a", 10)), true)
+		require.Eventually(t, func() bool {
+			var judged bool
+			onTracker(c, func() { _, judged = c.notGaps[[32]byte(gethcommon.HexToHash(bogus))] })
+			return judged
+		}, 5*time.Second, 10*time.Millisecond, "the probe judges 13 no gap of null rounds")
+		assert.Equal(t, []string{"0xc", "0xb"}, net.askedOf("0xb", "0xc"))
+		_, ok := c.HashAt(13)
+		assert.False(t, ok, "13 does not link to 10")
+
+		c.Observe("a", testHeader(13, bogus, testHash("a", 10)), true)
+		c.Sync(ctx)
+		assert.Equal(t, []string{"0xc", "0xb"}, net.askedOf("0xb", "0xc"), "the judged header's next vote asks nothing")
+
+		// The window moves past both: the null round and the judgment go.
+		voteChain(t, c, "a", "a", 11, 60, testHash("a", 10))
+		voteChain(t, c, "b", "a", 60, 60, testHash("a", 59))
+		var nulls nullRounds
+		var judged int
+		lowest := uint64(math.MaxUint64)
+		onTracker(c, func() {
+			nulls, judged = c.nulls, len(c.notGaps)
+			for r := range c.exts {
+				lowest = min(lowest, r.h.number)
+			}
+		})
+		require.Greater(t, lowest, uint64(12+16), "the lowest root leaves 12 a window below")
+		assert.Empty(t, nulls, "null rounds below the window are pruned")
+		assert.Zero(t, judged, "judged headers below the window are pruned")
+	})
+}
+
+// forkWatch is servedChain that records each set of forked voters the
+// tracker hands the network (EvmVotesForked).
+type forkWatch struct {
+	*servedChain
+	mu  sync.Mutex
+	got []map[string]int64
+}
+
+func (n *forkWatch) EvmVotesForked(at map[string]int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.got = append(n.got, maps.Clone(at))
+}
+
+func (n *forkWatch) last() (map[string]int64, int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.got) == 0 {
+		return nil, 0
+	}
+	return n.got[len(n.got)-1], len(n.got)
+}
+
+// A voter on a fork where the pinned chain's 9 was a null round runs a
+// height ahead of the chain; routing learns at once that it holds no
+// pinned block above 8, its newest pinned ancestor, and forgets it once
+// its vote is back on the pins. A branch whose parent is not held shares
+// the pins up to the height below its root, never none of them (spec §6.1
+// reached N, §19 C20).
+func TestChainTracker_ForkedVotes(t *testing.T) {
+	ctx := context.Background()
+	newTracker := func(t *testing.T, id string) (*forkWatch, *ChainTracker) {
+		net := &forkWatch{servedChain: newServedChain(t, id)}
+		c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+		voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+		return net, c
+	}
+	forkedTo := func(t *testing.T, c *ChainTracker, net *forkWatch, want map[string]int64, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			got, _ := net.last()
+			return maps.Equal(got, want)
+		}, 5*time.Second, 10*time.Millisecond, msg)
+	}
+
+	t.Run("a fork over a null round", func(t *testing.T) {
+		net, c := newTracker(t, "evm:forked-votes")
+		voteChain(t, c, "b", "a", 1, 8, testHash("f", 0))
+		_, before := net.last()
+
+		net.null(t, 9)
+		c.Observe("b", testHeader(10, testHash("b", 10), testHash("a", 8)), true)
+		c.Observe("b", testHeader(11, testHash("b", 11), testHash("b", 10)), true)
+		forkedTo(t, c, net, map[string]int64{"b": 8}, "b's vote leaves the pins above 8")
+		v, ok := c.HashAt(10)
+		require.True(t, ok)
+		assert.Equal(t, testHash("a", 10), v, "the pins keep a's chain")
+		_, during := net.last()
+		assert.Equal(t, before+1, during, "one hand-over for the fork")
+
+		voteChain(t, c, "b", "a", 11, 11, testHash("a", 10))
+		got, _ := net.last()
+		assert.Empty(t, got, "back on the pins, b is no longer forked")
+	})
+
+	t.Run("a branch whose parent is not held", func(t *testing.T) {
+		net, c := newTracker(t, "evm:forked-root")
+		c.Observe("b", testHeader(9, testHash("c", 9), testHash("e", 8)), true)
+		forkedTo(t, c, net, map[string]int64{"b": 8}, "b shares the pins up to 8, below its root")
+	})
+
+	// b's branch links under the pins' head at a height no pin holds: the
+	// pins' 9 was a null round, or b's 9 was one and the pins end at 9. It
+	// disputes the pins all the same (spec §6.3, §19 C20), and once a
+	// follows it, both votes move the pins there: the fork is 8's second
+	// child, though no height holds two blocks.
+	t.Run("a fork at a height the pins do not hold", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			pin, forkAt uint64
+			forkMsg     string
+		}{
+			{"the pins' null round", 10, 9, "b's 9 disputes the pins' 10 over their null round 9"},
+			{"above the pins' head", 9, 10, "b's 10 over its null round 9 disputes the pins' 9"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				net := &forkWatch{servedChain: newServedChain(t, "evm:forked-unheld")}
+				c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+				net.null(t, 9)
+				for _, u := range []string{"a", "b"} {
+					voteChain(t, c, u, "a", 1, 8, testHash("f", 0))
+					c.Observe(u, testHeader(tc.pin, testHash("a", tc.pin), testHash("a", 8)), true)
+				}
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					h, ok := c.View().Head()
+					return ok && h.Number == tc.pin
+				}, 5*time.Second, 10*time.Millisecond, "a and b pin %d", tc.pin)
+
+				fork := testHeader(tc.forkAt, testHash("b", tc.forkAt), testHash("a", 8))
+				c.Observe("b", fork, true)
+				forkedTo(t, c, net, map[string]int64{"b": 8}, tc.forkMsg)
+
+				c.Observe("a", fork, true)
+				require.Eventually(t, func() bool {
+					c.Sync(ctx)
+					v, _ := c.HashAt(int64(tc.forkAt))
+					return v == testHash("b", tc.forkAt)
+				}, 5*time.Second, 10*time.Millisecond, "a and b on b's %d move the pins there", tc.forkAt)
+				forkedTo(t, c, net, map[string]int64{}, "on the pins, no voter is forked")
+			})
+		}
+	})
+}
+
+// rewindWatch records EvmRewindHeads calls from the tracker.
+type rewindWatch struct {
+	*servedChain
+	mu  sync.Mutex
+	got []map[string]int64
+}
+
+func (n *rewindWatch) EvmRewindHeads(votes map[string]int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.got = append(n.got, maps.Clone(votes))
+}
+
+func (n *rewindWatch) calls() []map[string]int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.got)
+}
+
+// A move whose publish panicked before swapping the view leaves pins ahead of
+// state; gateSend then publishes the move and delivers its signals (including
+// EvmRewindHeads) instead of dropping them.
+func TestChainTracker_GateSendPublishesPendingMoveSignals(t *testing.T) {
+	net := &rewindWatch{servedChain: newServedChain(t, "evm:pending-move-signals")}
+	c := newChainTracker(t.Context(), net, 16, 0, "", "", "", nil, newFetchScheduler(t.Context(), net))
+	voteChain(t, c, "a", "a", 1, 10, testHash("f", 0))
+	voteChain(t, c, "b", "a", 1, 10, testHash("f", 0))
+	require.Equal(t, uint64(10), c.state.Load().head().number)
+
+	// Commit a rewinding move to a shorter branch at 8 without running publish,
+	// as if publish panicked before swapping state.
+	var rewound bool
+	onTracker(c, func() {
+		old := c.pins[:8] // 1..8
+		h8 := mustParseHeader(t, testHeader(8, testHash("b", 8), hexHash(old[6].h.hash)))
+		n8 := &node{h: h8, parent: old[6]}
+		path := append(slices.Clone(old[:7]), n8)
+		c.votes["a"] = n8
+		c.voteAt["a"] = time.Now()
+		rewound = c.movePins(path)
+		require.True(t, rewound)
+		require.NotNil(t, c.pendingMove)
+		require.Equal(t, uint64(10), c.state.Load().head().number, "state not yet swapped")
+		c.gateSend()
+		require.Nil(t, c.pendingMove, "pendingMove cleared after gateSend publishes it")
+	})
+
+	require.Equal(t, uint64(8), c.state.Load().head().number, "gateSend published the committed pins")
+	calls := net.calls()
+	require.Len(t, calls, 1, "EvmRewindHeads delivered once by gateSend")
+	assert.Equal(t, map[string]int64{"a": 8}, calls[0])
+}
+
+func mustParseHeader(t *testing.T, raw json.RawMessage) *chainHeader {
+	t.Helper()
+	h, err := parseChainHeader(raw)
+	require.NoError(t, err)
+	return h
+}
+
+type singleVendorChain struct {
+	*servedChain
+	cfg          *common.NetworkConfig
+	hasCacheHead bool
+}
+
+func (n *singleVendorChain) Config() *common.NetworkConfig {
+	if n.cfg != nil {
+		return n.cfg
+	}
+	return n.servedChain.Config()
+}
+
+func (n *singleVendorChain) HasCacheHead() bool {
+	return n.hasCacheHead
+}
+
+func (n *singleVendorChain) EvmHashVoters(string, time.Duration) HashVoters {
+	return HashVoters{
+		Voters:  []string{"a"},
+		Hash:    []string{"a"},
+		Need:    1,
+		Vendors: &Vendors{Of: map[string]string{"a": "vendor-a"}, Distinct: 1},
+	}
+}
+
+func TestChainTracker_UnservedWalkCap(t *testing.T) {
+	t.Run("multi-block poll jump on unserved HTTP lane triggers zero ancestor fetches", func(t *testing.T) {
+		ctx := t.Context()
+		net := newServedChain(t, "evm:unserved-gap")
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("a", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 30; n++ {
+			h := testHash("a", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Observe("b", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		// 10 -> 20 (9 skipped blocks): unserved HTTP lane must not walk backwards.
+		c.Observe("a", raws[20], true)
+		c.Observe("b", raws[20], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 20
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "wide poll jump must not trigger ancestor walks on unserved lane")
+	})
+
+	t.Run("single-vendor unserved HTTP lane skips even 1-block walks", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{servedChain: newServedChain(t, "evm:unserved-single")}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("b", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("b", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		// 10 -> 12 (1 skipped block) on 1-vendor chain: single voter is already quorum.
+		c.Observe("a", raws[12], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 12
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "single-vendor unserved lane needs zero ancestor walks")
+	})
+
+	t.Run("served streaming lane still walks multi-block gaps in full", func(t *testing.T) {
+		ctx := t.Context()
+		net := newServedChain(t, "evm:served-gap")
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		t.Cleanup(c.Want(indexer.ReadOpts{}))
+
+		parent := testHash("c", 0)
+		raws := make(map[uint64]json.RawMessage)
+		hashes := make(map[uint64]string)
+		for n := uint64(1); n <= 20; n++ {
+			h := testHash("c", n)
+			raw := testHeader(n, h, parent)
+			hashes[n] = h
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Observe("b", raws[10], true)
+		c.Sync(ctx)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[15], true)
+		c.Observe("b", raws[15], true)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			got, ok := c.HashAt(12)
+			return ok && got == hashes[12]
+		}, 5*time.Second, 5*time.Millisecond, "served lane must still walk ancestor chain")
+		assert.GreaterOrEqual(t, net.fetches.Load()-before, int32(4), "served lane walks blocks 14..11")
+	})
+
+	t.Run("virtual filters without cache head skip single-vendor unserved walks", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{
+			servedChain: newServedChain(t, "evm:unserved-vf-nocache"),
+			cfg: &common.NetworkConfig{
+				Evm: &common.EvmNetworkConfig{
+					VirtualFilters: &common.EvmVirtualFiltersConfig{Enabled: true},
+				},
+			},
+			hasCacheHead: false,
+		}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("d", 0)
+		raws := make(map[uint64]json.RawMessage)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("d", n)
+			raw := testHeader(n, h, parent)
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[13], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			h, ok := c.View().Head()
+			return ok && h.Number == 13
+		}, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, before, net.fetches.Load(), "virtual filters without a configured cache head must not trigger single-vendor ancestor walks")
+	})
+
+	t.Run("virtual filters with cache head walk short skips on single-vendor unserved lane", func(t *testing.T) {
+		ctx := t.Context()
+		net := &singleVendorChain{
+			servedChain: newServedChain(t, "evm:unserved-vf-cache"),
+			cfg: &common.NetworkConfig{
+				Evm: &common.EvmNetworkConfig{
+					VirtualFilters: &common.EvmVirtualFiltersConfig{Enabled: true},
+				},
+			},
+			hasCacheHead: true,
+		}
+		c := newChainTracker(ctx, net, 32, time.Hour, "", "", "", nil, newFetchScheduler(ctx, net))
+		c.MarkRead()
+
+		parent := testHash("e", 0)
+		raws := make(map[uint64]json.RawMessage)
+		hashes := make(map[uint64]string)
+		for n := uint64(1); n <= 15; n++ {
+			h := testHash("e", n)
+			raw := testHeader(n, h, parent)
+			hashes[n] = h
+			raws[n] = raw
+			net.serve(n, h, raw)
+			parent = h
+		}
+		c.Observe("a", raws[10], true)
+		c.Sync(ctx)
+		head, ok := c.View().Head()
+		require.True(t, ok)
+		require.Equal(t, uint64(10), head.Number)
+
+		before := net.fetches.Load()
+		c.Observe("a", raws[13], true)
+		c.Sync(ctx)
+		require.Eventually(t, func() bool {
+			c.Sync(ctx)
+			got, ok := c.HashAt(11)
+			return ok && got == hashes[11]
+		}, 5*time.Second, 5*time.Millisecond, "virtual filters with a cache head must pin intermediate blocks on short skips")
+		got12, ok12 := c.HashAt(12)
+		require.True(t, ok12)
+		assert.Equal(t, hashes[12], got12)
+		assert.GreaterOrEqual(t, net.fetches.Load()-before, int32(2), "single-vendor lane with cache head walks skipped blocks 12..11")
+	})
 }

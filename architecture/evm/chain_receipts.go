@@ -25,6 +25,10 @@ import (
 var (
 	bloomTrustRun = 8 // matching blocks with transactions in a row before the bloom skip
 	bloomSeenCap  = 1024
+	// bloomTrustCheck: a trust check starts at most this often per
+	// network, so keeping trust fresh costs at most one block's receipts
+	// per interval while the logs gate relies on it.
+	bloomTrustCheck = time.Minute
 )
 
 // Receipts timings (spec §10); exported so end-to-end tests can scale them.
@@ -79,13 +83,19 @@ const (
 // skipping" (spec §6.9, §11), shared by its trackers. Trust allows the
 // bloom skip: set after bloomTrustRun matching blocks with transactions
 // in a row, cleared by any mismatch. The bloom check's suspension is the
-// network's checkSuspensions, which never touches trust.
+// network's checkSuspensions, which never touches trust. A logs gate
+// verdict trust decides makes a trust check due (dueTrust): one in flight
+// network-wide, at most one every bloomTrustCheck.
 type bloomGate struct {
 	network common.Network
 	once    sync.Once
 	profile bloomProfile // read from the network's config on first use
 
 	trusted atomic.Bool
+	// trustBusy: a trust check runs; trustAt: unix nanos before which
+	// none starts.
+	trustBusy atomic.Bool
+	trustAt   atomic.Int64
 
 	mu    sync.Mutex
 	txRun int
@@ -104,9 +114,10 @@ type bloomProfile struct {
 	// roots are not Ethereum's trie (Hedera, Kaia), so gasUsed 0, not the
 	// empty-trie root, marks an empty block.
 	foreignRoots bool
-	// agreeLogs: integrity is on, so logs from eth_getLogs by blockHash,
-	// which stand in for receipts that keep failing, are held only once
-	// vendors that meet the evidence quorum answered the same logs.
+	// agreeLogs: integrity validates responses (CheckSet.Validates), so
+	// logs from eth_getLogs by blockHash, which stand in for receipts that
+	// keep failing, are held only once vendors that meet the evidence
+	// quorum answered the same logs.
 	agreeLogs bool
 	// logIndexes: integrity checks logIndexContiguity, so logs from
 	// eth_getLogs by blockHash must run 0..N-1 as receipts' do.
@@ -139,7 +150,7 @@ func (g *bloomGate) prof() *bloomProfile {
 			}
 		}
 		cs, _, _, _ := resolveIntegrity(n, nil)
-		g.profile.agreeLogs = len(cs) > 0
+		g.profile.agreeLogs = cs.Validates()
 		g.profile.logIndexes = cs.For("logIndexContiguity").Enabled
 	})
 	return &g.profile
@@ -155,11 +166,17 @@ func (g *bloomGate) checking() bool {
 	return s == nil || s.mode(bloomCheckID) == integrity.CheckEnforced
 }
 
-// bloomSkips: a block no registered MayMatch wants need not be fetched.
-// Only for a header whose hash recomputes, so its bloom is the block's.
-func (g *bloomGate) bloomSkips(h *chainHeader) bool {
+// trustable: h's bloom may be trusted for skipping once trust is earned:
+// the chain profile keeps the check and both skips, and h's hash
+// recomputes, so its bloom is the block's.
+func (g *bloomGate) trustable(h *chainHeader) bool {
 	p := g.prof()
-	return !p.checkOff && !p.skipsOff && g.trusted.Load() && h.hashRecomputes()
+	return !p.checkOff && !p.skipsOff && h.hashRecomputes()
+}
+
+// bloomSkips: a block no registered MayMatch wants need not be fetched.
+func (g *bloomGate) bloomSkips(h *chainHeader) bool {
+	return g.trusted.Load() && g.trustable(h)
 }
 
 // empty reports whether block h has no transactions, so no receipts (spec
@@ -168,6 +185,9 @@ func (g *bloomGate) bloomSkips(h *chainHeader) bool {
 func (g *bloomGate) empty(h *chainHeader) bool {
 	if h == nil {
 		return false
+	}
+	if vh := h.verifiedCopy.Load(); vh != nil {
+		h = vh
 	}
 	if g.prof().foreignRoots {
 		gas, err := common.HexToInt64(h.parsed.GasUsed)
@@ -184,6 +204,49 @@ func (g *bloomGate) emptySkips(h *chainHeader) bool {
 	p := g.prof()
 	return !p.checkOff && g.empty(h) && (p.foreignRoots || !p.skipsOff && !p.emptyOff && h.hashRecomputes())
 }
+
+// provesNoLogs reports whether block h's header proves that none of its
+// logs passes may (spec §6.4 logs gate): the block is empty (emptySkips),
+// its logsBloom is all zero where the chain profile keeps the bloom
+// check, or its bloom is trusted for skipping (bloomSkips) and fails may.
+// byTrust reports that bloom trust decides the verdict: a trustable bloom
+// that fails may, whether or not trust is earned yet.
+func (g *bloomGate) provesNoLogs(h *chainHeader, may func([]byte) bool) (no, byTrust bool) {
+	if g.emptySkips(h) {
+		return true, false
+	}
+	if !g.prof().checkOff && bytes.Equal(h.bloom, zeroBloom[:]) {
+		return true, false
+	}
+	if len(h.bloom) == 0 || !g.trustable(h) || may(h.bloom) {
+		return false, false
+	}
+	return g.trusted.Load(), true
+}
+
+// dueTrust reports whether a trust check may start now, and claims it:
+// none runs and the time the last one set passed. The caller runs it and
+// ends it with endTrust.
+func (g *bloomGate) dueTrust() bool {
+	return time.Now().UnixNano() >= g.trustAt.Load() && g.trustBusy.CompareAndSwap(false, true)
+}
+
+// endTrust ends the trust check in flight; the next may start after.
+func (g *bloomGate) endTrust(after time.Duration) {
+	g.trustAt.Store(time.Now().Add(after).UnixNano())
+	g.trustBusy.Store(false)
+}
+
+// judged reports whether block hash's bloom verdict is noted.
+func (g *bloomGate) judged(hash [32]byte) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.seen[hash]
+	return ok
+}
+
+// zeroBloom is a logsBloom no log set a bit of.
+var zeroBloom [logfilter.BloomLen]byte
 
 // newLocked reports whether v is a new outcome for block h; a block counts
 // once per outcome.
@@ -243,6 +306,9 @@ type heldReceipts struct {
 
 	view     sync.Once
 	receipts []integrity.Receipt
+
+	txOnce   sync.Once
+	txByHash map[string]json.RawMessage
 }
 
 // logsIndex is one block's logs, verbatim, by address and topic0.
@@ -594,6 +660,21 @@ func (r *heldReceipts) match(f *logfilter.LogsFilter) []json.RawMessage {
 	return out
 }
 
+// matchNoMemo evaluates f against the block's address/topic0 index without
+// memoizing one-off HTTP filter keys in r.matches.
+func (r *heldReceipts) matchNoMemo(f *logfilter.LogsFilter) []json.RawMessage {
+	x := r.index()
+	if x == nil {
+		return nil
+	}
+	pos := x.positions(f)
+	out := make([]json.RawMessage, len(pos))
+	for i, p := range pos {
+		out[i] = x.logs[p]
+	}
+	return out
+}
+
 func (x *logsIndex) positions(f *logfilter.LogsFilter) []int32 {
 	var cand []int32
 	switch addrs, t0 := f.Addresses(), f.Topic0(); {
@@ -709,18 +790,52 @@ func (t *ChainTracker) holdReceipts(r *heldReceipts, upstreamId string) {
 		t.receiptsDown = time.Time{}
 	}
 	key := hexHash(r.hash)
+	var txHashes []string
+	if t.indexTxReceipts.Load() && !r.fromLogs && len(r.raw) > 0 {
+		txHashes = extractReceiptTxHashes(r.raw)
+		for _, txH := range txHashes {
+			t.txIndex.Store(txH, key)
+		}
+	}
 	if _, seen := t.receipts.Load(key); !seen {
-		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number})
+		t.receiptsOrder = append(t.receiptsOrder, receiptsEntry{key: key, number: r.number, txHashes: txHashes})
+	} else if len(txHashes) > 0 {
+		for i := range t.receiptsOrder {
+			if t.receiptsOrder[i].key == key {
+				t.receiptsOrder[i].txHashes = txHashes
+				break
+			}
+		}
 	}
 	t.receipts.Store(key, r)
 	t.evictReceipts()
 	for len(t.receiptsOrder) > t.receiptsCap() {
-		t.receipts.Delete(t.receiptsOrder[0].key)
+		ev := t.receiptsOrder[0]
+		t.receipts.Delete(ev.key)
+		for _, txH := range ev.txHashes {
+			t.txIndex.CompareAndDelete(txH, ev.key)
+		}
 		t.receiptsOrder = t.receiptsOrder[1:]
 	}
 	if r.bloom != bloomUnknown {
 		t.fetch.bloom.noted(r.h, r.bloom)
 		t.recordBloom(upstreamId, r.h, r.bloom == bloomMatch)
+	}
+	if !r.fromLogs && len(r.raw) > 0 && upstreamId != "" && r.h != nil {
+		r.h.verify(t.chainID())
+		if r.h.verified.Load() {
+			if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+				// r.raw is immutable after holdReceipts; pass directly to avoid a
+				// synchronous block-sized allocation/copy on the tracker goroutine.
+				raw := r.raw
+				hash := r.hash
+				projID := t.projectId()
+				netID := t.network.Id()
+				t.fetch.bg.Go(func() {
+					hub.NotifyHeld(t.ctx, projID, netID, hash, raw)
+				})
+			}
+		}
 	}
 	t.receiptsDirty = true
 }
@@ -736,6 +851,9 @@ func (t *ChainTracker) evictReceipts() {
 	t.receiptsOrder = slices.DeleteFunc(t.receiptsOrder, func(e receiptsEntry) bool {
 		if e.number >= 0 && e.number < lo {
 			t.receipts.Delete(e.key)
+			for _, txH := range e.txHashes {
+				t.txIndex.CompareAndDelete(txH, e.key)
+			}
 			return true
 		}
 		return false
@@ -854,6 +972,104 @@ func (t *ChainTracker) runJob(j *receiptsJob) {
 	j.cancel = cancel
 	j.attempt++
 	attempt := j.attempt
+	// Before hitting external vendors on a job's first attempt, try pulling
+	// verified receipts from a mesh peer (hard <=5ms cap, full local parse +
+	// bloom verification). Non-owners wait briefly (up to min(blockTime/2, 400ms))
+	// for the single HRW owner's instant avail hint so N instances issue 1
+	// background eth_getBlockReceipts RPC instead of N.
+	if attempt == 1 && !j.logs && !j.fresh {
+		if hub := t.receiptHub.Load(); hub != nil && t.network != nil {
+			hdr := j.h
+			gate := t.fetch.bloom
+			if hdr != nil {
+				hdr.verify(t.chainID())
+			}
+			// Only stagger/pull from peers when the local header is hash-verified
+			// and the chain uses standard receipt roots; otherwise fetch directly
+			// from upstream without wasting stagger delay or shadow slots.
+			if hdr != nil && hdr.verified.Load() && (gate == nil || !gate.prof().foreignRoots) {
+				projID := t.projectId()
+				netID := t.network.Id()
+				wantIdx := t.needsOf(hdr, t.wantsSnapshot())
+				stagger := min(t.BlockTime()/2, 400*time.Millisecond)
+				if stagger < 50*time.Millisecond {
+					stagger = 50 * time.Millisecond
+				}
+				if hub.IsObserveOnly() {
+					// Observe-only shadow mode: never stagger or suppress live
+					// upstream fetches; measure peer job deduplication asynchronously
+					// for non-owners without mutating ChainTracker state.
+					if !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && hub.TryAcquireShadowSlot() {
+						t.fetch.bg.Go(func() {
+							defer hub.ReleaseShadowSlot()
+							tryPull := func() bool {
+								pctx, pcancel := context.WithTimeout(t.ctx, hub.BackgroundPullBudget())
+								r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+								pcancel()
+								return hit && r != nil
+							}
+							hit := false
+							if hub.HasAvail(projID, netID, hdr.hash) {
+								hit = tryPull()
+							}
+							if !hit && t.ctx.Err() == nil {
+								wctx, wcancel := context.WithTimeout(t.ctx, stagger)
+								_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+								wcancel()
+								if woke && t.ctx.Err() == nil {
+									hit = tryPull()
+								}
+							}
+							if hit {
+								telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_hit").Inc()
+							} else {
+								telemetry.CounterHandle(telemetry.MetricMeshStoreRequestsTotal, chainReceiptsNamespace, "client", "shadow_job_miss").Inc()
+							}
+						})
+					}
+				} else {
+					t.fetch.bg.Go(func() {
+						tryPull := func() (*heldReceipts, bool) {
+							pctx, pcancel := context.WithTimeout(ctx, hub.BackgroundPullBudget())
+							r, _, hit := hub.PullReceipts(pctx, projID, netID, hdr.hash, hdr, gate, wantIdx)
+							pcancel()
+							return r, hit && r != nil
+						}
+						var r *heldReceipts
+						hit := false
+						if hub.HasAvail(projID, netID, hdr.hash) {
+							r, hit = tryPull()
+						}
+						if !hit && !hub.IsReceiptOwner(ctx, projID, netID, hdr.hash) && ctx.Err() == nil {
+							wctx, wcancel := context.WithTimeout(ctx, stagger)
+							_, woke := hub.WaitForAvail(wctx, projID, netID, hdr.hash)
+							wcancel()
+							if woke && ctx.Err() == nil {
+								r, hit = tryPull()
+							}
+						}
+						if hit {
+							t.mb.put(trackerMsg{kind: msgCall, fn: func() {
+								if t.jobs[hdr.hash] == j && j.attempt == attempt {
+									t.noteReceiptsFetch(true)
+									t.holdReceipts(r, "")
+									t.endJob(j, r)
+								}
+							}})
+							return
+						}
+						if ctx.Err() != nil {
+							return
+						}
+						w := t.fetch.submit(nil, spec)
+						res := w.wait(ctx)
+						t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.jobResult(j, attempt, spec, res) }})
+					})
+					return
+				}
+			}
+		}
+	}
 	w := t.fetch.submit(nil, spec)
 	t.fetch.bg.Go(func() {
 		res := w.wait(ctx)
@@ -1068,6 +1284,97 @@ func (t *ChainTracker) runProbe() {
 			}
 		}})
 	})
+}
+
+// provesNoLogs is the logs gate's test of block h (bloomGate.provesNoLogs);
+// a verdict bloom trust decides makes a trust check due (wantTrust).
+func (t *ChainTracker) provesNoLogs(h *chainHeader, may func([]byte) bool) bool {
+	no, byTrust := t.fetch.bloom.provesNoLogs(h, may)
+	if byTrust {
+		t.wantTrust()
+	}
+	return no
+}
+
+// wantTrust starts a trust check on the tracker's goroutine when one is
+// due (bloomGate.dueTrust); the caller never waits on it.
+func (t *ChainTracker) wantTrust() {
+	if t.canFetch() && t.ctx.Err() == nil && t.fetch.bloom.dueTrust() {
+		t.mb.put(trackerMsg{kind: msgCall, fn: t.checkTrust})
+	}
+}
+
+// checkTrust is one step of a trust check (spec §11 bloom trust): the
+// receipts of trustBlock through the receipts fetch path, held and noted
+// for trust as any receipts. Untrusted, a match goes on to the next block
+// until trust is earned; trusted, one block keeps it fresh. A mismatch or
+// a failed fetch ends the check. Untrusted with no block left, as on a
+// tracker that has pinned fewer than bloomTrustRun such blocks yet, the
+// next demand goes on a block time later, with the next block.
+func (t *ChainTracker) checkTrust() {
+	g := t.fetch.bloom
+	if len(t.methodUpstreams("eth_getBlockReceipts")) == 0 {
+		g.endTrust(bloomTrustCheck)
+		return
+	}
+	h := t.trustBlock()
+	if h == nil {
+		after := bloomTrustCheck
+		if !g.trusted.Load() {
+			after = t.BlockTime()
+		}
+		g.endTrust(after)
+		return
+	}
+	spec := t.receiptsSpec(classTipReceipts, h.hash, h, false)
+	spec.kind = "bloom_trust"
+	w := t.fetch.submit(nil, spec)
+	if !t.fetch.bg.Go(func() {
+		res := w.wait(t.ctx)
+		t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.trustResult(h, res) }})
+	}) {
+		g.endTrust(bloomTrustCheck)
+	}
+}
+
+// trustResult takes the answer of checkTrust's fetch of block h. A
+// mismatch every upstream answered, so the fetch failed on it, clears
+// trust too: the header's bloom is not its receipts'.
+func (t *ChainTracker) trustResult(h *chainHeader, res fetchResult) {
+	g := t.fetch.bloom
+	t.emitAuxFetch("bloom_trust", "eth_getBlockReceipts", int64(h.number), res)
+	switch {
+	case res.err == nil:
+		r := res.val.(*heldReceipts)
+		t.holdReceipts(r, res.upstream)
+		if r.bloom == bloomMatch && !g.trusted.Load() {
+			t.checkTrust()
+			return
+		}
+	case errors.Is(res.err, errBloomMismatch):
+		g.noted(h, bloomMismatch)
+	}
+	g.endTrust(bloomTrustCheck)
+}
+
+// trustBlock is the newest pin within reorgWindow of the head with
+// transactions and a trustable bloom whose verdict is not noted yet.
+func (t *ChainTracker) trustBlock() *chainHeader {
+	head := t.head()
+	if head == nil {
+		return nil
+	}
+	g := t.fetch.bloom
+	for i := len(t.pins) - 1; i >= 0; i-- {
+		h := t.pins[i].h
+		if h.number+uint64(t.window) < head.number {
+			break
+		}
+		if len(h.bloom) > 0 && !g.empty(h) && g.trustable(h) && !g.judged(h.hash) {
+			return h
+		}
+	}
+	return nil
 }
 
 // usableMethods reports whether an upstream of the group serves
@@ -1311,22 +1618,18 @@ func (t *ChainTracker) logsHeadOf(s *feedState) indexer.Cursor {
 		return indexer.Cursor{}
 	}
 	head := s.head()
-	lo := s.base
+	lo := 0
 	if head.number > uint64(t.window) {
-		lo = max(lo, head.number-uint64(t.window))
+		lo, _ = position(s.pins, head.number-uint64(t.window))
 	}
-	if send.number < lo {
+	if lo > s.view {
 		return send.cursor()
 	}
-	logs := s.pinAt(lo)
-	if lo > s.base {
-		logs = s.pinAt(lo - 1)
-	}
-	for n := lo; n <= send.number; n++ {
-		p := s.pinAt(n)
+	logs := s.pins[max(lo-1, 0)]
+	for i, p := range s.pins[lo : s.view+1] {
 		if t.feedNeeds(p) && t.heldReceiptsOf(p.hash) == nil {
-			if n == lo && lo == s.base {
-				return indexer.Cursor{Number: p.number - min(p.number, 1), Hash: p.parentHash}
+			if i == 0 && lo == 0 {
+				return s.parentOf(0)
 			}
 			return logs.cursor()
 		}

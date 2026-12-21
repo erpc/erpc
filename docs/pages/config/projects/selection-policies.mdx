@@ -46,15 +46,14 @@ the starting point for your own tweaks:
         evm: { chainId: 1 }
         selectionPolicy:
           evalFunc: |
-            (upstreams, ctx) =>
-              upstreams
-                .removeCordoned()
-                // Errors / throttle: drop upstreams that are clearly broken, gated
+            (upstreams, ctx) => {
+              const uncordoned = upstreams.removeCordoned();
+              return uncordoned
+                // Errors: drop upstreams that are clearly broken, gated
                 // on samplesAbove(10) so a single failed call can't evict a fresh-
                 // pod upstream. Thresholds are loose — failsafe (retry/hedge/
                 // consensus) already absorbs occasional failures.
                 .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-                .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 // Latency: only exclude when the upstream is BOTH absolutely slow
                 // AND consistently slower than peers across most of what it
                 // serves. Two-stage check:
@@ -88,9 +87,9 @@ the starting point for your own tweaks:
                 // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
                 // probed: the state poller refreshes lag, probes cannot.
                 .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-                // Outage safety net: if everyone failed the health excludes, fall
-                // back to the raw set rather than failing closed.
-                .whenEmpty(() => upstreams)
+                // Outage safety net: if every uncordoned upstream failed the health
+                // excludes, fall back to the uncordoned set rather than failing closed.
+                .whenEmpty(() => uncordoned)
                 // Tier split: prefer non-fallback; fall back to tier:fallback if no
                 // primary survives.
                 .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
@@ -99,26 +98,30 @@ the starting point for your own tweaks:
                 // Hold the primary stable across ticks unless a meaningfully better
                 // option exists for ≥30s.
                 .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
+                // Throttle: demote heavily rate-limited synced peers to the tail instead
+                // of excluding them, so primary traffic avoids them while per-request
+                // failover can still retry on them if the primary returns HTTP 429.
+                .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
                 // Shadow-mirror sampled real traffic to upstreams excluded for
-                // errors, throttling or latency, in the background, so they
+                // errors or latency, in the background, so they
                 // accumulate fresh tracker samples without touching real user
                 // traffic. Per-upstream opt-out via \`routing.probe: off\`.
-                .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })`}
+                .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+            }`}
   ts={`projects: [{
   id: "main",
   networks: [{
     architecture: "evm",
     evm: { chainId: 1 },
     selectionPolicy: {
-      evalFunc: (upstreams, ctx) =>
-        upstreams
-          .removeCordoned()
-          // Errors / throttle: drop upstreams that are clearly broken, gated
+      evalFunc: (upstreams, ctx) => {
+        const uncordoned = upstreams.removeCordoned();
+        return uncordoned
+          // Errors: drop upstreams that are clearly broken, gated
           // on samplesAbove(10) so a single failed call can't evict a fresh-
           // pod upstream. Thresholds are loose — failsafe (retry/hedge/
           // consensus) already absorbs occasional failures.
           .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-          .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
           // Latency: two-stage check — absolute floor (3s p70) AND consistently
           // slower than peers (3× majority), with a catastrophic >10s safety net.
           // samplesAbove(20) gates cold-start pods. (Full rationale: see the
@@ -127,16 +130,19 @@ the starting point for your own tweaks:
           // Block-head lag: drop if behind tip by ≥16 blocks or ≥30s. Not
           // probed: the state poller refreshes lag, probes cannot.
           .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-          // Outage safety net: fall back to the raw set rather than failing closed.
-          .whenEmpty(() => upstreams)
+          // Outage safety net: fall back to uncordoned upstreams rather than failing closed.
+          .whenEmpty(() => uncordoned)
           // Tier split: prefer non-fallback; use tier:fallback when no primary survives.
           .preferTag("!tier:fallback", { minHealthy: 1, fallback: "tier:fallback" })
           // Rank survivors by p70 latency.
           .sortByScore(PREFER_FASTEST)
           // Hold the primary stable unless a meaningfully better option exists ≥30s.
           .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: "30s" })
+          // Throttle: demote heavily rate-limited synced peers to the tail.
+          .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
           // Background-probe excluded upstreams with sampled real traffic.
-          .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: "60s", maxConcurrent: 4, timeout: "10s" }),
+          .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: "60s", maxConcurrent: 4, timeout: "10s" });
+      },
     },
   }],
 }]`}
@@ -214,31 +220,43 @@ The default `evalScope: "network"` creates one slot per network. Setting `evalSc
 
 `errorRate` counts only genuine upstream-quality failures: connection refused, 5xx, genuine timeouts. EVM reverts, rate-limit 429s, oversized-request rejections (`ErrEndpointRequestTooLarge`), client disconnects, and hedge cancellations are deliberately excluded so a misbehaving caller or aggressive hedger cannot inflate a healthy upstream's error rate.
 
-`throttledRate` counts remote 429 responses specifically — vendor quota exhaustion. `misbehaviorRate` tracks upstreams returning semantically wrong data. Latency quantiles come from successful responses plus primary attempts cancelled because another attempt won the hedge race, which count at their elapsed time as a lower bound. Client cancels and deadlines record nothing. An upstream whose every attempt loses the hedge race therefore reads at least the hedge delay, not `0`. A fast-failing upstream that rejects connections in 1ms has empty quantile sketches and reports `p70 = 0` (unknown quality, not ultra-fast). A well-written policy should guard `latencyAbove` with `samplesAbove(N)`.
+`throttledRate` counts remote 429 responses specifically — vendor quota exhaustion. `misbehaviorRate` tracks upstreams returning semantically wrong data. Latency quantiles come from successful responses plus cancelled primary attempts (another attempt won the hedge race, or the client gave up), which count at their elapsed time as a lower bound. Deadlines count as errors, not latency. An upstream that never answers before the hedge or the client gives up therefore reads at least that elapsed time, not `0`. A client that cancels early (one that races several providers and drops the loser) caps the bound at its own wait: the order of upstreams holds, but an absolute bar such as `latencyAbove(1000)` trips only when clients wait longer than the bar. A fast-failing upstream that rejects connections in 1ms has empty quantile sketches and reports `p70 = 0` (unknown quality, not ultra-fast). A well-written policy should guard `latencyAbove` with `samplesAbove(N)`.
 
 `blockHeadLag` and `finalizationLag` are atomic point-in-time state, not rolling counters. They persist across window rotations and stay non-zero until the upstream catches up to the network tip. `blockHeadLagSeconds` and `finalizationLagSeconds` multiply the block count by the tracker's EMA-estimated block time (alpha 0.1, minimum 3 samples before publishing). Until the EMA is warm, both seconds fields are `0` — pair `blockSecondsLagAbove` with `blockNumberLagAbove` for cold-start coverage.
+
+**Held ranking (frozen upstreams).** A lag rule such as `blockNumberLagAbove(16)` drops an upstream whose head stopped far behind, for every request, also for old blocks it still holds. When a slot's upstreams include a **frozen** one (its head is benched, unchanged for its stall window, and it still answers its head polls; see [Block tracking](/reference/evm/block-tracking)), the tick runs the eval a second time:
+- **When it runs:** only in a tick with at least one frozen upstream, and only in a slot whose finality is not `realtime` or `unfinalized`. With no frozen upstream, nothing runs and the request path pays one nil check.
+- **What it reads:** a copy of the tick's metric snapshot with `blockHeadLag`, `finalizationLag`, `blockHeadLagSeconds` and `finalizationLagSeconds` set to `0` for the frozen upstreams only (`u.metrics` and `u.metricsAcrossMethods`). Every other rule (errors, latency, throttle, cordon, tiers, multipliers, `blockMethods`) acts as in the tip run, so the other upstreams keep their order.
+- **Its state:** its own previous order and last primary switch on the slot; its sticky primary starts as the tip ranking's. It passes no shared sticky register, so `stickyPrimary({scope})` falls back to slot-local state.
+- **What it never changes:** the tip ranking (`GetOrdered`, `erpc_selection_position`), the excluded set and probes, `excludedSince`, the shared sticky register, the decision metrics, and upstream-change notifications. The tip and held rankings are published in one atomic value, so a request never pairs one tick's tip ranking with another tick's held ranking.
+- **Which requests use it:** an EVM client request (not eRPC's own tracker fetches) without consensus, whose block parameters are all numbers (`EvmRequestedBlockNumber`: no tag, hash or omitted range bound; methods configured `finalized` or `realtime` never qualify), and whose highest block is at or below the network-wide `Finalized`, the chain's. A `use-upstream` selector that names only held-only upstreams qualifies too: its own Head has no voter, so no `Finalized`. The list is the held ranking's order: each upstream of the tip list keeps its place in it, and a held-only upstream joins only if, at request time, it is still frozen, not `eth_syncing`, not on a minority fork, and its own finalized block (lowered by a configured `upper` bound) is at or above the requested block. Every tip-list upstream the held ranking lacks follows. When no upstream joins, the tip list is used unchanged, so a request never has fewer upstreams than the tip list gives it.
+- A lane slot (`evalPerBoundary`) or a narrow slot that has not ticked yet serves the wildcard's tip ranking and no held ranking.
+- Code: [`internal/policy/slot.go:heldRun`](https://github.com/erpc/erpc/blob/main/internal/policy/slot.go), [`erpc/networks.go:heldOrder`](https://github.com/erpc/erpc/blob/main/erpc/networks.go); covered by `TestNetworkPolicy_RealPoll_FrozenUpstreamServesFinalizedBlocks`.
 
 **The default policy chain.** Omitting `evalFunc` applies the production-hardened default embedded at compile time:
 
 ```js
-(upstreams, ctx) =>
-  upstreams
-    .removeCordoned()
+(upstreams, ctx) => {
+  const uncordoned = upstreams.removeCordoned();
+  return uncordoned
     .excludeIf(all(samplesAbove(10), errorRateAbove(0.7)))
-    .excludeIf(all(samplesAbove(10), throttleRateAbove(0.4)))
     .excludeIf(any(
         all(samplesAbove(20), latencyAbove(3000), latencyDeviationAbove(3, { mode: 'majority' })),
         latencyAbove(10_000)
     ))
     .excludeIf(any(blockNumberLagAbove(16), blockSecondsLagAbove(30)), { probe: false })
-    .whenEmpty(() => upstreams)
+    .whenEmpty(() => uncordoned)
     .preferTag('!tier:fallback', { minHealthy: 1, fallback: 'tier:fallback' })
     .sortByScore(PREFER_FASTEST)
     .stickyPrimary({ hysteresis: 0.30, minSwitchInterval: '30s' })
-    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' })
+    .demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))
+    .probeExcluded({ sampleRate: 0.1, minSamples: 10, minSamplesWindow: '60s', maxConcurrent: 4, timeout: '10s' });
+}
 ```
 
-Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. The `whenEmpty` safety net prevents fail-closed behavior during a widespread outage. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors, throttling or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
+Each `excludeIf` step records per-leaf attribution into `erpc_selection_exclusion_total{reason}`. The `whenEmpty(() => uncordoned)` safety net prevents fail-closed behavior during a widespread outage while keeping cordoned upstreams out. `stickyPrimary` prevents flapping: the challenger must score more than 30% above the incumbent AND the last switch must be at least 30 seconds ago. `demoteIf(all(samplesAbove(10), throttleRateAbove(0.4)))` keeps heavily throttled synced peers out of primary traffic while leaving them at the tail of the candidate list so per-request failover can still retry on them if the primary returns HTTP 429. `probeExcluded` shadow-mirrors 10% of real traffic to upstreams excluded for errors or latency, so re-admission happens the moment their metrics recover. Lag exclusions are not probed: the state poller re-admits them as soon as the upstream catches up.
+
+**Method-capability lanes.** Method-scoped slots (`evalScope: 'network-method'` or `'network-method-finality'`) filter their input pool to upstreams that serve that method before evaluating `evalFunc`. At any scope (including the default `evalScope: 'network'`), if the primary selection order contains zero upstreams that serve a non-stateful method (for example, `trace_*` when the primary winner ignores traces), eRPC evaluates the same `evalFunc` on a cached capability-subset lane containing only registered upstreams that serve that method, using slot-local stickiness so the network-wide sticky primary is untouched. Stateful methods (such as `eth_newFilter`) stay on their original target.
 
 **Probe eligibility (which excluded upstreams get shadow traffic).** Not every exclusion benefits from probing, so exclude-family steps record a per-upstream probe verdict: `excludeIf(...)` defaults to probe-**eligible** (the predicate reads traffic metrics that freeze without traffic — probes are how the upstream proves recovery), while `excludeTag(...)` and `removeCordoned()` default to probe-**blocking** (static/admin exclusions don't reverse via traffic data, so probing them only burns quota). Each accepts an override: `excludeTag('tier:reserve', { probe: true })`, `excludeIf(blockNumberLagAbove(16), { probe: false })` — the default policy uses the latter for its lag rule, because the state poller refreshes lag regardless of traffic and probes cannot. Verdicts combine order-insensitively across the whole chain: every exclude step judges every upstream it *would* drop (including upstreams already dropped by earlier steps), and an excluded upstream is probed iff at least one probe-eligible step excludes it **and** no probe-blocking step does — so an upstream that is both erroring and tag-excluded is not probed, regardless of step order. Upstreams excluded only by untracked means (raw `filter`, `take`, …) default to probing. `routing.probe: 'off'` remains the per-upstream hard veto on top. The resolved verdict is visible per upstream in the decision output (`ProbeEligible`).
 
@@ -272,6 +290,7 @@ Per-upstream `routing.scoreMultipliers` on the upstream config merge with the ch
 - **Health filters** (higher-level wrappers): `removeCordoned()`, `removeByErrorRate(threshold)`, `removeByThrottling(threshold)`, `removeByMisbehavior(threshold)`, `removeByLag(blocks)`, `removeByLatency(ms)`, `keepHealthy()`, `removeByMinRequests(n)`.
 - **Tier selection**: `preferTag(pat, opts?)`, `preferVendor(name, opts?)`.
 - **Diversity**: `spreadAcrossTags(prefix)` — interleaves the sorted list so adjacent positions come from different tag-partitions (e.g. `"region:"`).
+- **Reordering / demotion**: `demoteIf(predicate)` — stable partition that moves matching upstreams to the end of the array while preserving relative order inside both groups.
 - **Safety net**: `whenEmpty(fn)` — falls back to `fn()` if the array is empty.
 - **Conditional/finality branching**: `when(mask, fn)`, `byFinality(handlers)`, `if(cond, fn)`, `unless(cond, fn)`, `fallbackTo(fn)`, `ensureMin(n, fn)`.
 
@@ -346,14 +365,17 @@ Global JS helpers available inside every `evalFunc`:
 
 `error_rate_above`, `error_rate_below`, `throttle_rate_above`, `throttle_rate_below`, `misbehavior_rate_above`, `credit_pace_above`, `credit_pace_below`, `credit_remaining_above`, `credit_remaining_below`, `latency_p<Q>_above`, `latency_p<Q>_deviation_above`, `block_head_lag_above`, `finalization_lag_above`, `block_head_lag_seconds_above`, `finalization_lag_seconds_above`, `samples_below`, `samples_above` (guard — not a failure slug), `not_<child_slug>`, `custom`.
 
-**Prepaid credit pacing.** For an upstream with `creditAllowance`, `u.creditPace` is the vendor account's credits used this billing period over the allowance pro-rated to now (`1.0` spends exactly the allowance by period end), and `u.creditRemaining` is allowance minus credits used. Predicates: `creditPaceAbove(x)`, `creditPaceBelow(x)`, `creditRemainingAbove(n)`, `creditRemainingBelow(n)`. Both fields are absent with no allowance, before the first usage reading, or when the reading is over 30 minutes old; every credit predicate is then false, so the policy keeps its usual order. Fill a prepaid vendor ahead of per-call vendors while behind pace, and stop it near the allowance. Only upstreams whose endpoint is on the allowance account get the fields:
+**Prepaid credit pacing.** For an upstream with `creditAllowance`, `u.creditPace` is the vendor account's credits used this billing period over the allowance pro-rated to when the vendor's count is complete, since vendors count usage late (QuickNode: 3 hours before the reading; Alchemy: the reading's `freshness.dataThrough`) (`1.0` spends exactly the allowance by period end), and `u.creditRemaining` is allowance minus credits used. Predicates: `creditPaceAbove(x)`, `creditPaceBelow(x)`, `creditRemainingAbove(n)`, `creditRemainingBelow(n)`. Both fields are absent with no allowance, before the first usage reading, or when the reading is over 30 minutes old, and `u.creditPace` also until the vendor's count covers part of the period; every credit predicate is then false, so the policy keeps its usual order. Fill a prepaid vendor ahead of per-call vendors while behind pace, and stop it near the allowance. Only upstreams whose endpoint is on the allowance account get the fields:
 
 ```js
 const live = upstreams.excludeIf(creditRemainingBelow(4e9), { probe: false });
-return live.filter(creditPaceBelow(1.0)).union(live);
+const hangs = all(samplesAbove(20), latencyAbove(1000, 90), latencyDeviationAbove(3, { mode: 'veto', quantile: 90 }));
+return live.filter(all(creditPaceBelow(1.0), not(hangs))).union(live);
 ```
 
-Size the `creditRemainingBelow` margin above the credits the account bills during the vendor's usage-reporting lag (QuickNode: 2-3 h of hourly buckets) plus the stale window.
+`hangs` keeps a prepaid upstream out of the fill while its p90 is over 1 s and over 3× a peer's on some method; it then ranks by score like the rest. Without it, the fill puts an upstream that hangs some reads first even when a peer answers them in a fraction of the time.
+
+Size the `creditRemainingBelow` margin above the credits the account bills during the vendor's usage-reporting lag (QuickNode: up to 3 h of hourly buckets; Alchemy: about 1 minute) plus the 5-minute refresh and the stale window. The gauges `erpc_upstream_credit_remaining` and `erpc_upstream_credit_pace` export both fields, so an alert can warn before the policy acts on them.
 
 Note: `samplesAbove`/`samplesBelow` predicates are marked `isGuard=true` so they do not appear as primary exclusion reasons when they do NOT trip; they only appear when they are the leaf that fires.
 
@@ -737,7 +759,7 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 
 2. **`blockHeadLagSeconds` / `finalizationLagSeconds` are `0` until block-time EMA warms.** The EMA requires ≥3 `(blockNumber, blockTimestamp)` pairs with differing timestamps. Predicates like `blockSecondsLagAbove(30)` silently no-op until then. Use `blockNumberLagAbove(16)` as the primary guard. [`internal/policy/eval.go:L89-96`](https://github.com/erpc/erpc/blob/main/internal/policy/eval.go#L89-L96)
 
-3. **`whenEmpty(() => upstreams)` prevents fail-closed.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the full unfiltered set. The network sends traffic to degraded upstreams rather than returning `ErrUpstreamsExhausted`. [`internal/policy/default_policy.js:L46`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js#L46)
+3. **`whenEmpty(() => uncordoned)` prevents fail-closed without reviving cordoned upstreams.** If every `excludeIf` rule fires simultaneously (project-wide outage), the safety net restores the uncordoned set. The network sends traffic to degraded uncordoned upstreams rather than returning `ErrUpstreamsExhausted`, while keeping cordoned upstreams out. [`internal/policy/default_policy.js`](https://github.com/erpc/erpc/blob/main/internal/policy/default_policy.js)
 
 4. **No time-based re-admission.** An excluded upstream stays excluded until its tracker metrics actually improve. `probeExcluded` accelerates re-admission by feeding fresh samples; arbitrary time passage does not. [`erpc/networks_selection_policy_test.go:TestNetworkPolicy_NoTimeBasedReadmit_OnlyMetricsHeal`](https://github.com/erpc/erpc/blob/main/erpc/networks_selection_policy_test.go)
 
@@ -765,11 +787,14 @@ reserve upstreams to also keep shadow-probe traffic off them while benched:
 
 16. **Idle slot eviction sweep runs every 1 minute.** The engine's `sweepIdleSlots` fires every `engineSweepInterval = 1 minute`. A narrow slot with `idleEvictionAfter = 1 h` may persist for up to 1 h + 1 min after its last access. The health tracker's own idle eviction threshold is separate and shorter: `DefaultIdleEvictionAfter = 30 minutes` for per-`(upstream, method, finality)` metric entries. [`internal/policy/engine.go:engineSweepInterval:L208`](https://github.com/erpc/erpc/blob/main/internal/policy/engine.go#L208)
 
+17. **A lag-excluded frozen upstream still serves finalized block numbers.** `erpc_selection_position` stays `-1` for it (the tip ranking excludes it), while `erpc_selection_held_position` shows its place in the held ranking. It serves only requests whose highest block is at or below both the network's finalized block and its own; `latest`, tags, hashes, blocks above its own finalized block and consensus requests never reach it. A node whose polls stop answering stops joining requests once two fetch cadences pass, with no tick needed: the frozen check runs per request. [`erpc/networks_selection_policy_realpoll_test.go:TestNetworkPolicy_RealPoll_FrozenUpstreamServesFinalizedBlocks`](https://github.com/erpc/erpc/blob/main/erpc/networks_selection_policy_realpoll_test.go)
+
 ### Observability
 
 | Metric | Type | Labels | When it fires |
 |---|---|---|---|
 | `erpc_selection_position` | Gauge | `project, network, method, upstream` | Every tick; `0`=primary, `1+`=runner-up, `-1`=excluded. |
+| `erpc_selection_held_position` | Gauge | `project, network, method, finality, upstream` | Ticks that ran the held ranking; `0`=primary, `1+`=runner-up, `-1`=excluded. `finality` is the slot's (`*` unless `evalScope` splits by finality). Full-pool slots only: lane slots (`evalPerBoundary`) set none. Series deleted while the slot runs no held ranking, and when the slot stops. |
 | `erpc_selection_score` | Gauge | `project, network, method, upstream` | Every tick; value is `u.score` from `sortByScore`. |
 | `erpc_selection_eligible_upstreams` | Gauge | `project, network, method` | Every successful tick; count of in-rotation upstreams. |
 | `erpc_selection_eval_duration_seconds` | Histogram | `project, network, method` | Every tick; JS eval wall-clock time. |

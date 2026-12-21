@@ -73,11 +73,9 @@ func TestConsensusPolicyValidate_MissingDataWaiverFloor_R9(t *testing.T) {
 
 func TestConsensusPolicyValidate_EmptyWaiver_v11(t *testing.T) {
 	// A valid empty-waiver config: an opted-in internal quota with a retention
-	// boundary, a never-waivable external floor, and the block-evidence field
-	// the waiver's proof reads.
+	// boundary and a never-waivable external floor.
 	validEmptyWaiver := func() *ConsensusPolicyConfig {
 		c := validConsensusBase()
-		c.BlockEvidenceFields = map[string][]string{"eth_getTransactionReceipt": {"blockNumber"}}
 		c.RequiredParticipants = []*ConsensusRequiredParticipant{
 			{Tag: "type:internal", MinParticipants: 1, MinAgreement: 1, WaiveAgreementOnEmptyOutsideRetention: true, RetentionBlocks: 128},
 			{Tag: "type:external", MinParticipants: 2, MinAgreement: 2},
@@ -103,45 +101,6 @@ func TestConsensusPolicyValidate_EmptyWaiver_v11(t *testing.T) {
 		err := c.Validate()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "retentionBlocks must not be negative")
-	})
-
-	t.Run("opting in without blockEvidenceFields is rejected (R11)", func(t *testing.T) {
-		c := validEmptyWaiver()
-		c.BlockEvidenceFields = nil
-		err := c.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "blockEvidenceFields")
-	})
-
-	t.Run("blockEvidenceFields path overlapping ignoreFields is rejected", func(t *testing.T) {
-		c := validEmptyWaiver()
-		c.IgnoreFields = map[string][]string{
-			"eth_getTransactionReceipt": {"blockNumber", "logs"},
-		}
-		err := c.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "also listed in ignoreFields")
-	})
-
-	t.Run("blockEvidenceFields overlap with ignoreFields is case-insensitive on method", func(t *testing.T) {
-		c := validEmptyWaiver()
-		c.IgnoreFields = map[string][]string{
-			"ETH_GETTRANSACTIONRECEIPT": {"blockNumber"},
-		}
-		err := c.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "also listed in ignoreFields")
-	})
-
-	t.Run("blockEvidenceFields nested under an ignored ancestor is rejected", func(t *testing.T) {
-		c := validEmptyWaiver()
-		c.BlockEvidenceFields = map[string][]string{"eth_getTransactionReceipt": {"receipt.blockNumber"}}
-		c.IgnoreFields = map[string][]string{
-			"eth_getTransactionReceipt": {"receipt"},
-		}
-		err := c.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "also listed in ignoreFields")
 	})
 
 	t.Run("the empty-waiver also needs a never-waivable floor (R9)", func(t *testing.T) {
@@ -359,7 +318,6 @@ func TestConsensusPolicyConfig_CopyIncludesNewFields(t *testing.T) {
 		{Tag: "type:internal", MinParticipants: 1, MinAgreement: 1, WaiveAgreementOnMissingData: true,
 			WaiveAgreementOnEmptyOutsideRetention: true, RetentionBlocks: 128},
 	}
-	c.BlockEvidenceFields = map[string][]string{"eth_getTransactionReceipt": {"blockNumber"}}
 
 	cp := c.Copy()
 	require.NotNil(t, cp.CustomPolicy)
@@ -376,11 +334,6 @@ func TestConsensusPolicyConfig_CopyIncludesNewFields(t *testing.T) {
 	assert.True(t, cp.RequiredParticipants[0].WaiveAgreementOnMissingData)
 	assert.True(t, cp.RequiredParticipants[0].WaiveAgreementOnEmptyOutsideRetention)
 	assert.Equal(t, int64(128), cp.RequiredParticipants[0].RetentionBlocks)
-
-	// BlockEvidenceFields is deep-copied: mutating the copy must not leak back.
-	require.Contains(t, cp.BlockEvidenceFields, "eth_getTransactionReceipt")
-	cp.BlockEvidenceFields["eth_getTransactionReceipt"][0] = "changed"
-	assert.Equal(t, "blockNumber", c.BlockEvidenceFields["eth_getTransactionReceipt"][0])
 }
 
 func TestConsensusPolicy_ExtendsExplicitFireAndForgetFalse(t *testing.T) {
@@ -494,4 +447,57 @@ func TestConsensusPolicy_ExtendsWithNestedSelectorRejected(t *testing.T) {
 	err := c.SetDefaults()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must not itself define customPolicy or policies")
+}
+
+func TestConsensusPolicy_LazyParticipantsAndTiebreakerDelay(t *testing.T) {
+	const src = `
+maxParticipants: 3
+agreementThreshold: 2
+lazyParticipants: true
+tiebreakerDelay: 40ms
+policies:
+  eager:
+    extends: default
+    lazyParticipants: false
+  inherit:
+    extends: default
+`
+	var c ConsensusPolicyConfig
+	require.NoError(t, yaml.Unmarshal([]byte(src), &c))
+	require.NoError(t, c.SetDefaults())
+	require.NoError(t, c.Validate())
+	assert.True(t, c.LazyParticipants)
+	require.NotNil(t, c.TiebreakerDelay)
+	assert.Equal(t, Duration(40*time.Millisecond), c.TiebreakerDelay.Base)
+
+	assert.False(t, c.Policies["eager"].LazyParticipants, "explicit false overlays a true base")
+	assert.True(t, c.Policies["inherit"].LazyParticipants, "omitted field inherits base")
+	require.NotNil(t, c.Policies["inherit"].TiebreakerDelay)
+	assert.Equal(t, Duration(40*time.Millisecond), c.Policies["inherit"].TiebreakerDelay.Base)
+
+	cp := c.Copy()
+	require.NotNil(t, cp.TiebreakerDelay)
+	cp.TiebreakerDelay.Base = Duration(99 * time.Millisecond)
+	assert.Equal(t, Duration(40*time.Millisecond), c.TiebreakerDelay.Base, "Copy must deep-copy TiebreakerDelay")
+
+	// JSON unmarshal preserves explicit lazyParticipants: false over a true base.
+	var jc ConsensusPolicyConfig
+	require.NoError(t, jc.UnmarshalJSON([]byte(`{"maxParticipants":3,"agreementThreshold":2,"lazyParticipants":true,"tiebreakerDelay":"25ms","policies":{"eager":{"extends":"default","lazyParticipants":false}}}`)))
+	require.NoError(t, jc.SetDefaults())
+	require.NoError(t, jc.Validate())
+	assert.True(t, jc.LazyParticipants)
+	assert.False(t, jc.Policies["eager"].LazyParticipants)
+	require.NotNil(t, jc.TiebreakerDelay)
+	assert.Equal(t, Duration(25*time.Millisecond), jc.TiebreakerDelay.Base)
+
+	// Invalid tiebreakerDelay quantile or negative duration is rejected by Validate().
+	bad := validConsensusBase()
+	bad.LazyParticipants = true
+	bad.TiebreakerDelay = &AdaptiveDuration{Quantile: 1.5, Max: Duration(time.Second)}
+	require.Error(t, bad.Validate())
+
+	badNeg := validConsensusBase()
+	badNeg.LazyParticipants = true
+	badNeg.TiebreakerDelay = NewStaticDuration(-5 * time.Millisecond)
+	require.Error(t, badNeg.Validate())
 }

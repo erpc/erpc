@@ -22,7 +22,7 @@ func voteHead(t testing.TB, n *Network, u *upstream.Upstream, block int64) {
 	t.Helper()
 	h := polledHead(t, "a", uint64(block))
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		n.intake.Polled(u.Id(), h, nil, evm.HeaderPolled, time.Now())
+		n.intake.Observe(evm.Observation{Upstream: u.Id(), Header: h, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
 		if u.EvmStatePoller().LatestBlock() >= block {
 			evm.SyncTrackersForTest(n.appCtx, n)
 			return

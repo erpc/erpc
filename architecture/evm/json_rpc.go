@@ -54,15 +54,20 @@ func deepCopyValue(val interface{}) interface{} {
 	}
 }
 
-// TagBlockNumber is the block number tag interpolates to for nrq (spec §7):
-// the request Head's Latest for "latest", its Finalized for "finalized". 0
-// when the tag reaches upstreams as is: another tag, the method's
-// translateLatestTag/translateFinalizedTag is off, the request skips
-// interpolation, or the Head is unknown. "safe" and "pending" are never
+// TagBlockNumber is the block number nrq's own block tag interpolates to
+// (spec §7): the request Head's Latest for "latest", its Finalized for
+// "finalized". 0 when the tag reaches upstreams as is: any other tag, the
+// method's translateLatestTag/translateFinalizedTag is off, the request
+// skips interpolation, or the Head is unknown; and 0 for a number, a hash
+// or a request that names both tags. "safe" and "pending" are never
 // translated: eRPC tracks neither state.
-func TagBlockNumber(ctx context.Context, nrq *common.NormalizedRequest, tag string) int64 {
+func TagBlockNumber(ctx context.Context, nrq *common.NormalizedRequest) int64 {
+	tag := RequestBlockTag(ctx, nrq)
+	if tag == "" {
+		return 0
+	}
 	method, _ := nrq.Method()
-	return tagBlockNumber(ctx, nrq, getMethodConfig(method, nrq.Network()), tag)
+	return tagBlockNumber(ctx, nrq, common.ResolveMethodConfig(method, nrq.Network()), tag)
 }
 
 func tagBlockNumber(ctx context.Context, nrq *common.NormalizedRequest, cfg *common.CacheMethodConfig, tag string) int64 {
@@ -102,10 +107,13 @@ func NamesFinalizedTag(ctx context.Context, nrq *common.NormalizedRequest) bool 
 
 // ReadsLatest reports whether nrq reads its lane's latest (spec §6.8
 // demand): eth_blockNumber, or erigon_blockNumber on the latest axis,
-// answered from the Head; or any request whose "latest" tag, or absent
-// selector, is interpolated to the Head. A tag that reaches upstreams as
-// is reads no Head. number: a head number, which waits at the idle edge
-// only on a stale view (spec §5).
+// answered from the Head; or any request NormalizeHttpJsonRpc
+// interpolates a selector of to the Head: a "latest" tag or EIP-1898 leaf
+// at any ReqRef, beside a number or another tag too, or an absent selector
+// that means "latest". A tag that reaches upstreams as is reads no Head.
+// It reads the params as the client sent them: the Head is taken before
+// interpolation. number: a head number, which never waits at the idle
+// edge (spec §7).
 func ReadsLatest(ctx context.Context, network common.Network, nrq *common.NormalizedRequest) (reads, number bool) {
 	method, err := nrq.Method()
 	if err != nil {
@@ -117,7 +125,55 @@ func ReadsLatest(ctx context.Context, network common.Network, nrq *common.Normal
 		finalized, ok := headNumberAxis(ctx, nrq)
 		return ok && !finalized && d != nil && d.EnforceHighestBlock, true
 	}
-	return !(d != nil && d.SkipInterpolation) && requestBlockTag(ctx, nrq) == "latest" && !keepsLatestTag(getMethodConfig(method, network)), false
+	if d != nil && d.SkipInterpolation {
+		return false, false
+	}
+	cfg := common.ResolveMethodConfig(method, network)
+	if cfg == nil || len(cfg.ReqRefs) == 0 || keepsLatestTag(cfg) {
+		return false, false
+	}
+	jrq, err := nrq.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return false, false
+	}
+	jrq.RLock()
+	defer jrq.RUnlock()
+	// As NormalizeHttpJsonRpc reads them: a selector a ReqRef holds means
+	// a state method's slot past it is no absent selector (trace_call's
+	// block in its trace types' place).
+	selectorSeen := false
+	for _, ref := range cfg.ReqRefs {
+		v, err := jrq.PeekByPath(ref...)
+		if err != nil {
+			continue
+		}
+		if leaf, ok := eip1898Leaf(ref, v); ok {
+			v = leaf
+		}
+		blockRef, blockNum, err := common.ParseEvmBlockParam(v)
+		if err != nil {
+			continue
+		}
+		if blockRef == "latest" {
+			return true, false
+		}
+		selectorSeen = selectorSeen || blockRef != "" || blockNum > 0
+	}
+	if _, ok := stateBlockParam[method]; ok && selectorSeen {
+		return false, false
+	}
+	return hasAbsentSelector(method, jrq.Params), false
+}
+
+// eip1898Leaf is the blockNumber leaf of an EIP-1898 object at a
+// top-level ReqRef, which selects the block in its place.
+func eip1898Leaf(ref []interface{}, v interface{}) (interface{}, bool) {
+	m, ok := v.(map[string]interface{})
+	if !ok || len(ref) != 1 || m["blockHash"] != nil {
+		return nil, false
+	}
+	leaf, ok := m["blockNumber"]
+	return leaf, ok
 }
 
 func namesFinalized(v interface{}) bool {
@@ -330,7 +386,7 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 	method = jrq.Method
 	reqId = jrq.ID
 	network := nrq.Network()
-	methodCfg := getMethodConfig(method, network)
+	methodCfg := common.ResolveMethodConfig(method, network)
 	if methodCfg == nil || len(methodCfg.ReqRefs) == 0 {
 		jrq.RUnlock()
 		return
@@ -388,12 +444,9 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 			newVal  interface{}
 			changed bool
 		)
-		// An EIP-1898 object selects its block by its blockNumber leaf.
-		if m, ok := p.value.(map[string]interface{}); ok && len(p.path) == 1 && m["blockHash"] == nil {
-			if leaf, ok := m["blockNumber"]; ok {
-				p.path = []interface{}{p.path[0], "blockNumber"}
-				p.value = leaf
-			}
+		if leaf, ok := eip1898Leaf(p.path, p.value); ok {
+			p.path = []interface{}{p.path[0], "blockNumber"}
+			p.value = leaf
 		}
 		// Avoid replacing entire object params; prefer leaf updates when refs include nested keys.
 		isTopLevelParamOfMap := false
@@ -406,7 +459,7 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 		}
 
 		// Use composite parser to distinguish block numbers, tags, and hashes.
-		blockRef, blockNum, err := parseCompositeBlockParam(p.value)
+		blockRef, blockNum, err := common.ParseEvmBlockParam(p.value)
 		if err == nil && (blockRef != "" || blockNum > 0) {
 			selectorSeen = true
 		}

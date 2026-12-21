@@ -8,11 +8,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
+	"github.com/prometheus/client_golang/prometheus"
 	promUtil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -453,6 +455,154 @@ func TestFinalizationLagPersistsAcrossResets(t *testing.T) {
 	tracker.SetFinalizedBlockNumber(ups2, 900) // ups2 catches up
 	metrics2Updated := tracker.GetUpstreamMethodMetrics(ups2, "method1", common.DataFinalityStateAll)
 	assert.Equal(t, int64(0), metrics2Updated.FinalizationLag.Load(), "upstream2 should now be caught up in finalization")
+}
+
+func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
+	upsFastA := common.NewFakeUpstream("fast-a")
+	upsFastB := common.NewFakeUpstream("fast-b")
+	upsSlow := common.NewFakeUpstream("slow-fin")
+	upsSlow.Config().Evm = &common.EvmUpstreamConfig{
+		ChainId:                 123,
+		StatePollerInterval:     common.Duration(10 * time.Second),
+		FinalizedPollerDebounce: common.Duration(5 * time.Minute),
+	}
+
+	// All three report finalized 1000 at t=0.
+	tracker.SetFinalizedBlockNumber(upsFastA, 1000)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1000)
+	tracker.SetFinalizedBlockNumber(upsSlow, 1000)
+
+	// At t=2m (well past 10s StatePollerInterval, inside 5m FinalizedPollerDebounce),
+	// fast peers advance network finalized to 1050. upsSlow keeps full credit: lag stays 0.
+	elapsed = 2 * time.Minute
+	tracker.SetFinalizedBlockNumber(upsFastA, 1050)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1050)
+	assert.Equal(t, int64(0),
+		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"finalizedPollerDebounce credits upstream within its debounce window")
+
+	// At t=6m (past 5m FinalizedPollerDebounce + 10s tick boundary), fast peers advance to 1100.
+	// Credit freezes at the last in-window grant (+50), so the 50 new blocks count as lag.
+	elapsed = 6 * time.Minute
+	tracker.SetFinalizedBlockNumber(upsFastA, 1100)
+	tracker.SetFinalizedBlockNumber(upsFastB, 1100)
+	assert.Equal(t, int64(50),
+		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+		"once past finalizedPollerDebounce, missing reports count as finalization lag")
+
+	// Non-multiple and equal debounce/interval cases: because the periodic ticker
+	// runs independently of when the last attempt completed (or of an off-phase
+	// demand refresh), credit must cover finalizedPollerDebounce + statePollerInterval.
+	t.Run("equal debounce and interval credits across a skipped boundary tick", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("eq-a")
+		b := common.NewFakeUpstream("eq-b")
+		slow := common.NewFakeUpstream("eq-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			FinalizedPollerDebounce: common.Duration(30 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// First tick at +30s can arrive <30s after attempt completion and skip;
+		// next eligible tick is at +60s, so lag stays 0 at +45s.
+		dt = 45 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 while waiting for the next eligible tick past the 30s boundary")
+
+		dt = 65 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past d+interval (60s), missing reports count as finalization lag")
+	})
+
+	t.Run("non-multiple debounce credits through next eligible poll tick", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("tick-a")
+		b := common.NewFakeUpstream("tick-b")
+		slow := common.NewFakeUpstream("tick-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			FinalizedPollerDebounce: common.Duration(45 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// Even after an off-phase demand refresh, d+interval (75s) bounds the wait
+		// until the next eligible periodic tick.
+		dt = 70 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 within d+interval (75s)")
+
+		dt = 80 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past d+interval (75s), missing reports count as finalization lag")
+	})
+
+	t.Run("longer base statePollerDebounce wins tick slack calculation", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("base-a")
+		b := common.NewFakeUpstream("base-b")
+		slow := common.NewFakeUpstream("base-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(30 * time.Second),
+			StatePollerDebounce:     common.Duration(45 * time.Second),
+			FinalizedPollerDebounce: common.Duration(10 * time.Second),
+		}
+
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// Effective periodic debounce is max(10s, 45s) = 45s; +30s tick skips and
+		// next eligible tick is +60s (tight upper bound 45s+30s = 75s).
+		dt = 50 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1040)
+		tr.SetFinalizedBlockNumber(b, 1040)
+		assert.Equal(t, int64(0),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"lag stays 0 at +50s while waiting for the next eligible tick past 45s base debounce")
+
+		dt = 80 * time.Second
+		tr.SetFinalizedBlockNumber(a, 1070)
+		tr.SetFinalizedBlockNumber(b, 1070)
+		assert.Equal(t, int64(30),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"past effective+interval (75s), missing reports count as finalization lag")
+	})
 }
 
 // TestWildcardLagMirroredForPeerUpstreams is the regression test for the
@@ -1737,6 +1887,84 @@ func TestTracker_CordonEventMetrics(t *testing.T) {
 		require.Less(t, metricAfter, metricBefore,
 			"Prometheus registry must release evicted series — without DeleteLabelValues the count stays sticky (got after=%d, before=%d)",
 			metricAfter, metricBefore)
+
+		// A projected label maps several full tuples onto one series:
+		// user on the duration histogram, category on the rate-limit
+		// counter. Releasing an idle tuple must keep that series, which the
+		// other tuples' cached handles still write to.
+		origReg := prometheus.DefaultRegisterer
+		t.Cleanup(func() {
+			prometheus.DefaultRegisterer = prometheus.NewRegistry()
+			require.NoError(t, telemetry.Configure(&telemetry.Options{HistogramBuckets: "0.05,0.5,5,30"}))
+			prometheus.DefaultRegisterer = origReg
+		})
+		reg := prometheus.NewRegistry()
+		prometheus.DefaultRegisterer = reg
+		require.NoError(t, telemetry.Configure(&telemetry.Options{Customizations: []telemetry.Customization{
+			{
+				Subject: "upstream_request_duration_seconds",
+				Labels:  []telemetry.LabelCustomization{{Subject: "user", Action: telemetry.ActionDrop}},
+			},
+			{
+				Subject: "rate_limits_total",
+				Labels:  []telemetry.LabelCustomization{{Subject: "category", Action: telemetry.ActionDrop}},
+			},
+		}}))
+
+		projected := NewTracker(&log.Logger, "test-project-projected", 2*time.Second)
+		projected.SetIdleEvictionAfter(150 * time.Millisecond)
+		projected.Bootstrap(ctx)
+		shared := common.NewFakeUpstream("projected-target")
+		observed, limited := 0, 0
+		record := func(user, method string) {
+			projected.RecordUpstreamDuration(shared, "eth_call", 5*time.Millisecond, true, "none", common.DataFinalityStateUnknown, user)
+			observed++
+			projected.RecordUpstreamRemoteRateLimited(ctx, shared, method, nil)
+			limited++
+		}
+		idleCached := func() bool {
+			found := false
+			projected.urdObsCache.Range(func(k, _ any) bool {
+				found = found || k.(urdoKey).user == "idle-user"
+				return true
+			})
+			projected.remoteRateLimitedCounterCache.Range(func(k, _ any) bool {
+				found = found || k.(rrltKey).category == "eth_idle"
+				return true
+			})
+			return found
+		}
+		record("idle-user", "eth_idle")
+		require.Eventually(t, func() bool {
+			record("busy-user", "eth_call")
+			return !idleCached()
+		}, 5*time.Second, 50*time.Millisecond,
+			"idle tuples' handles should be evicted while the busy tuples keep recording")
+		record("busy-user", "eth_call")
+
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		var sampleCount uint64
+		var limitCount float64
+		for _, mf := range families {
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() != "upstream" || lp.GetValue() != "projected-target" {
+						continue
+					}
+					switch mf.GetName() {
+					case "erpc_upstream_request_duration_seconds":
+						sampleCount += m.GetHistogram().GetSampleCount()
+					case "erpc_rate_limits_total":
+						limitCount += m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		require.EqualValues(t, observed, sampleCount,
+			"the projected histogram series must keep every observation after one of its tuples is evicted")
+		require.EqualValues(t, limited, limitCount,
+			"the projected counter series must keep every increment after one of its tuples is evicted")
 	})
 
 	t.Run("idle_sweep_preserves_cordoned_state", func(t *testing.T) {
@@ -1876,6 +2104,141 @@ func TestGetUpstreamMetrics_DistinctUpstreamsSameID_Buckets(t *testing.T) {
 	assert.Equal(t, int64(13), got["eth_call"].RequestsTotal.Load())
 }
 
+// TestTracker_PollPausedPreservesLagAndPreventsBenching verifies that upstreams
+// whose head pollers are parked for lack of poll demand (spec §6.8):
+//   - do not accrue false latest or finalized lag or get benched while active
+//     push peers keep advancing the network head;
+//   - keep any real lag that existed before the pause instead of erasing it;
+//   - receive one fresh poll period of credit on ResumeHeads so wake polls can
+//     land before pushes count as lag, while still detecting stuck or silent
+//     upstreams immediately once awake.
+func TestTracker_PollPausedPreservesLagAndPreventsBenching(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test", 60*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tracker.Bootstrap(ctx)
+
+	now := time.Unix(1_700_000_000, 0)
+	tracker.SetClockForTest(func() time.Time { return now })
+
+	makeUps := func(id string, pollInterval time.Duration) common.Upstream {
+		u := common.NewFakeUpstream(id)
+		u.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:             123,
+			StatePollerInterval: common.Duration(pollInterval),
+		}
+		return u
+	}
+
+	wsA := makeUps("ws-a", 10*time.Second)
+	wsB := makeUps("ws-b", 10*time.Second)
+	httpOk := makeUps("http-ok", 10*time.Second)
+	httpLag := makeUps("http-lag", 10*time.Second)
+	httpDead := makeUps("http-dead", 10*time.Second)
+
+	var paused atomic.Bool
+	tracker.SetPollPaused(httpOk, paused.Load)
+	tracker.SetPollPaused(httpLag, paused.Load)
+	tracker.SetPollPaused(httpDead, paused.Load)
+
+	lagOf := func(u common.Upstream) int64 {
+		return tracker.GetUpstreamMethodMetrics(u, "*", common.DataFinalityStateAll).BlockHeadLag.Load()
+	}
+	finLagOf := func(u common.Upstream) int64 {
+		return tracker.GetUpstreamMethodMetrics(u, "*", common.DataFinalityStateAll).FinalizationLag.Load()
+	}
+
+	// All upstreams report initially at block 1000 (finalized 900); http-lag is
+	// genuinely 50 blocks behind.
+	ts := now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1000, ts)
+	tracker.SetLatestBlockNumber(wsB, 1000, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1000, ts)
+	tracker.SetLatestBlockNumber(httpDead, 1000, ts)
+	tracker.SetLatestBlockNumber(httpLag, 950, ts-50)
+	for _, u := range []common.Upstream{wsA, wsB, httpOk, httpDead} {
+		tracker.SetFinalizedBlockNumber(u, 900)
+	}
+	tracker.SetFinalizedBlockNumber(httpLag, 850)
+
+	// Advance 20s while active: http-dead stops reporting so its 10s credit
+	// expires and accrues real lag before the quiet spell starts.
+	now = now.Add(5 * time.Second)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1005, ts)
+	tracker.SetLatestBlockNumber(wsB, 1005, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1005, ts)
+	tracker.SetLatestBlockNumber(httpLag, 955, ts-50)
+
+	now = now.Add(10 * time.Second) // 15s since http-dead reported (>10s pollPeriod)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1015, ts)
+	tracker.SetLatestBlockNumber(wsB, 1015, ts)
+	tracker.SetLatestBlockNumber(httpOk, 1015, ts)
+	tracker.SetLatestBlockNumber(httpLag, 965, ts-50)
+	require.Equal(t, int64(0), lagOf(httpOk))
+	require.Equal(t, int64(50), lagOf(httpLag))
+	require.Equal(t, int64(10), lagOf(httpDead), "http-dead accrued 10 blocks of pre-pause lag after credit froze at 1005")
+
+	// Quiet spell starts: HTTP pollers pause while WS peers keep pushing for 1 hour (500 blocks).
+	paused.Store(true)
+	tracker.PauseHead(httpOk)
+	tracker.PauseHead(httpLag)
+	tracker.PauseHead(httpDead)
+
+	for i := int64(1); i <= 50; i++ {
+		now = now.Add(time.Minute)
+		ts = now.Unix()
+		h := 1015 + i*10
+		tracker.SetLatestBlockNumber(wsA, h, ts)
+		tracker.SetLatestBlockNumber(wsB, h, ts)
+		tracker.SetFinalizedBlockNumber(wsA, 900+i*10)
+		tracker.SetFinalizedBlockNumber(wsB, 900+i*10)
+	}
+
+	assert.Equal(t, int64(0), lagOf(httpOk), "healthy paused upstream stays at 0 lag during quiet spell")
+	assert.Equal(t, int64(0), finLagOf(httpOk), "healthy paused upstream stays at 0 finalization lag during quiet spell")
+	assert.Equal(t, int64(50), lagOf(httpLag), "pre-pause lagging upstream keeps its exact 50-block lag")
+	assert.Equal(t, int64(10), lagOf(httpDead), "pre-pause dead upstream keeps its 10-block pre-pause lag without erasing or inflating it")
+	assert.False(t, tracker.IsHeadBenched(httpOk), "paused upstream must not be benched during quiet spell")
+	assert.False(t, tracker.IsHeadBenched(httpLag), "paused upstream must not be benched during quiet spell")
+	assert.False(t, tracker.IsHeadBenched(httpDead), "paused upstream must not be benched during quiet spell")
+
+	// Wake: ResumeHeads restarts one fresh poll period of credit for paused upstreams.
+	paused.Store(false)
+	tracker.ResumeHeads("evm:123")
+	// Racing PauseHead after wake must be a no-op because paused is now false.
+	tracker.PauseHead(httpOk)
+
+	// Push 3s after wake (within 10s pollPeriod, before wake polls finish): credit holds.
+	now = now.Add(3 * time.Second)
+	ts = now.Unix()
+	tracker.SetLatestBlockNumber(wsA, 1518, ts)
+	tracker.SetLatestBlockNumber(wsB, 1518, ts)
+	assert.Equal(t, int64(0), lagOf(httpOk), "wake grace covers pushes arriving before wake poll finishes")
+	assert.Equal(t, int64(50), lagOf(httpLag))
+	assert.Equal(t, int64(10), lagOf(httpDead))
+
+	// http-ok reports caught up; http-lag reports stuck at 965 -> real lag jumps immediately.
+	tracker.SetLatestBlockNumber(httpOk, 1518, ts)
+	tracker.SetLatestBlockNumber(httpLag, 965, ts-553)
+	assert.Equal(t, int64(0), lagOf(httpOk))
+	assert.Equal(t, int64(553), lagOf(httpLag), "stuck wake poll immediately reports full real lag")
+
+	// http-dead stays silent past the 10s wake grace and 30s stall window -> lag resumes growing and it gets benched.
+	for i := int64(1); i <= 6; i++ {
+		now = now.Add(8 * time.Second)
+		ts = now.Unix()
+		h := 1518 + i*5
+		tracker.SetLatestBlockNumber(wsA, h, ts)
+		tracker.SetLatestBlockNumber(wsB, h, ts)
+		tracker.SetLatestBlockNumber(httpOk, h, ts)
+	}
+	assert.Greater(t, lagOf(httpDead), int64(10), "silent upstream accrues lag again once wake grace expires")
+	assert.True(t, tracker.IsHeadBenched(httpDead), "silent upstream is benched after stall window once awake")
+	assert.False(t, tracker.IsHeadBenched(httpOk))
+}
+
 // BenchmarkGetUpstreamMetrics_IndexScaling proves the optimization:
 // GetUpstreamMetrics per-call cost should NOT scale with the GLOBAL
 // number of tracker entries (which was the bug — `sync.Map.Range` was
@@ -1918,4 +2281,60 @@ func BenchmarkGetUpstreamMetrics_IndexScaling(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestHeadReportCreditCoversPollJitterGraceAndStillFlagsSilentUpstream(t *testing.T) {
+	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+	start := time.Unix(1700000000, 0)
+	var elapsed time.Duration
+	tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+
+	fastA := common.NewFakeUpstream("fast-a")
+	fastA.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	fastB := common.NewFakeUpstream("fast-b")
+	fastB.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(5 * time.Second)}
+	slow := common.NewFakeUpstream("slow-10s")
+	slow.Config().Evm = &common.EvmUpstreamConfig{ChainId: 123, StatePollerInterval: common.Duration(10 * time.Second)}
+
+	// t=0: all three report block 1000 on a 100ms-block chain (~10 blocks/s).
+	tracker.SetLatestBlockNumber(fastA, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(fastB, 1000, start.Unix())
+	tracker.SetLatestBlockNumber(slow, 1000, start.Unix())
+
+	// t=10s and t=11.9s: inside 10s pollPeriod + 2s jitter/failover/wake grace.
+	// Healthy slow poller must keep 0 lag rather than crossing blockNumberLagAbove(16)
+	// on ordinary RTT, wake stagger, or Head Mesh failover.
+	for _, step := range []struct {
+		at    time.Duration
+		block int64
+	}{
+		{10 * time.Second, 1100},
+		{11 * time.Second, 1110},
+		{11900 * time.Millisecond, 1119},
+	} {
+		elapsed = step.at
+		ts := start.Add(elapsed).Unix()
+		tracker.SetLatestBlockNumber(fastA, step.block, ts)
+		tracker.SetLatestBlockNumber(fastB, step.block, ts)
+		assert.Equal(t, int64(0),
+			tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+			"slow poller should retain lag credit within pollPeriod + grace at %v", step.at)
+	}
+
+	// t=14s (2s past the 12s credit window): an upstream whose poller actually stopped
+	// must quickly accrue honest lag rather than staying blind until headBench (30s+).
+	elapsed = 14 * time.Second
+	ts := start.Add(elapsed).Unix()
+	tracker.SetLatestBlockNumber(fastA, 1140, ts)
+	tracker.SetLatestBlockNumber(fastB, 1140, ts)
+	assert.Equal(t, int64(21),
+		tracker.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).BlockHeadLag.Load(),
+		"past pollPeriod + grace, missing reports must accrue lag")
+
+	// Zero-interval unconfigured upstream must keep 0 grace so existing
+	// non-polled lag semantics stay unchanged; finalized axis shares the same grace.
+	noInterval := common.NewFakeUpstream("no-interval")
+	assert.Equal(t, time.Duration(0), headReportCreditPeriod(noInterval, 0))
+	assert.Equal(t, time.Duration(0), finalizedPollPeriod(noInterval, 0))
+	assert.Equal(t, 12*time.Second, finalizedPollPeriod(slow, 0))
 }

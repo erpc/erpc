@@ -64,10 +64,11 @@ func vendorsOf(ups []common.Upstream) int {
 // extension walks or fills one held root downward (§6 rules 1 and 2, §8):
 // by number, each answer checked against the parentHash of the block above,
 // and a mismatch fetched by hash. A walk takes class 1 and at most
-// reorgWindow blocks; fill takes class 3 and runs until the root joins
-// another tree, reaches the window base, or names a parent one full by-hash
-// sweep finds on no upstream. Below reorgWindow blocks under the head, fill
-// waits for demand (fillsBelow) without ending.
+// reorgWindow blocks, and asks the heights below its step together
+// (ahead); fill takes class 3, one fetch per root, and runs until the root
+// joins another tree, reaches the window base, or names a parent one full
+// by-hash sweep finds on no upstream. Below reorgWindow blocks under the
+// head, fill waits for demand (fillsBelow) without ending.
 type extension struct {
 	sender string // the voter a walk asks by hash; "" sweeps
 	walk   int    // blocks left to walk; 0 fills
@@ -79,6 +80,18 @@ type extension struct {
 	// goes on once the tree holds the pins, or while a Read waits on fill
 	// in it (fillRoots).
 	capped bool
+	ahead  *walkAhead // the walk's by-number fetches below its step; nil fills
+}
+
+// walkAhead is a walk's by-number fetches below the height its step asks,
+// carried with the walk as its root moves down: the fetch of each height
+// asked, until the walk reaches it, and the lowest height asked. A step
+// takes its height's fetch, done or not, so an answer is held only when
+// the walk reaches it and it links as the step's own answer would; the
+// fetches the walk passes or never reaches are left.
+type walkAhead struct {
+	out map[uint64]*fetchWaiter
+	low uint64
 }
 
 // canFetch: a tracker without a network to sweep never walks or fills;
@@ -110,12 +123,47 @@ func (t *ChainTracker) extends() bool {
 	return t.served && t.canFetch()
 }
 
+// unservedWalkCap is the maximum number of missing ancestor blocks an unserved
+// HTTP-only tracker (no open subscription tap and no history-reading integrity
+// check) walks backwards to link a vote onto the pins. A single-block skip on
+// an active multi-vendor block clock links in one fetch so one voter can
+// advance the view without waiting for a quorum re-anchor; wider gaps from
+// periodic polls (5s-300s) re-anchor directly via replaceOlder on quorum with
+// zero ancestor fetches.
+const (
+	unservedWalkCap          = 1
+	unservedCacheHeadWalkCap = 8
+)
+
+// followsCacheHead reports whether the network anchors reads to a cache head
+// (via evm.servedTip.followCacheHead or evm.virtualFilters.followCacheHead when
+// a head-aware cache connector is configured), which requires pinning a few
+// blocks behind the view head even on single-vendor or unserved lanes so
+// clamped reads and empty polls resolve pins locally.
+func (t *ChainTracker) followsCacheHead() bool {
+	if t.network == nil {
+		return false
+	}
+	cfg := t.network.Config()
+	if cfg == nil || cfg.Evm == nil {
+		return false
+	}
+	if cfg.Evm.ServedTip != nil && cfg.Evm.ServedTip.FollowCacheHead {
+		return true
+	}
+	if vf := cfg.Evm.VirtualFilters; vf != nil && vf.Enabled && (vf.FollowCacheHead == nil || *vf.FollowCacheHead) {
+		if ch, ok := t.network.(interface{ HasCacheHead() bool }); ok && ch.HasCacheHead() {
+			return true
+		}
+	}
+	return false
+}
+
 // walks reports whether the tracker walks a vote's tree down to the pins:
 // it extends, or its lane has demand (clockDemand). A tracker no history
-// serves walks too while its view is read: a vote that skipped a block
-// the tracker never fetched links by one fetch, where a root at once held
-// the view below it until a voter majority re-anchored the pins. It never
-// fills.
+// serves walks at most unservedWalkCap blocks while its view is read: a vote
+// that skipped one block links by one fetch, whereas wider poll gaps become a
+// root at once (replaceOlder) and re-anchor on quorum. It never fills.
 func (t *ChainTracker) walks() bool {
 	if t.extends() {
 		return true
@@ -209,7 +257,27 @@ func (t *ChainTracker) walkFrom(nd *node, sender string) {
 	if e == nil || e.atBase || e.capped || e.walked || r == t.pinRoot() {
 		return
 	}
-	e.walk, e.walked, e.sender = t.window, true, sender
+	budget := t.window
+	if !t.extends() {
+		capBlocks := uint64(unservedWalkCap)
+		if t.followsCacheHead() {
+			capBlocks = min(uint64(t.window), unservedCacheHeadWalkCap)
+		} else if t.vendorTable().Distinct == 1 {
+			// On a single-vendor unserved lane without followCacheHead, one
+			// voter already forms quorum, so replaceOlder re-anchors the pin at
+			// once without ancestor fetches.
+			return
+		}
+		// On an unserved lane, only bridge short skips above the pinned head;
+		// wider poll gaps and behind-head votes re-anchor on quorum without
+		// firing multi-block eth_getBlockByNumber walks.
+		pinHead := t.head()
+		if pinHead == nil || nd.h.number <= pinHead.number || nd.h.number-pinHead.number > capBlocks+1 {
+			return
+		}
+		budget = int(capBlocks)
+	}
+	e.walk, e.walked, e.sender = budget, true, sender
 }
 
 // endWalks ends each walk whose tree came to hold the pins, so the votes
@@ -389,34 +457,40 @@ func (t *ChainTracker) extend(r *node, e *extension, uncapped bool) {
 		return
 	}
 	// The parent is no newer than r: when even r's time puts its height
-	// outside the window, the parent is outside too.
-	if t.outside(e, r, &chainHeader{number: r.h.number - 1, timestamp: r.h.timestamp}, uncapped) {
+	// outside the window, the parent is outside too. It is at the height
+	// below r that is no known null round.
+	below := t.nulls.below(r.h.number)
+	if t.outside(e, r, &chainHeader{number: below, timestamp: r.h.timestamp}, uncapped) {
 		return
 	}
 	class := classFill
 	if e.walk > 0 {
 		class = classHead
-	} else if !t.fillsBelow(r.h.number - 1) {
+	} else if !t.fillsBelow(below) {
 		return
 	}
 	want := r.h.parentHash
-	method, ref, upstream := "eth_getBlockByNumber", fmt.Sprintf("0x%x", r.h.number-1), ""
+	method, ref, upstream := "eth_getBlockByNumber", fmt.Sprintf("0x%x", below), ""
 	if e.byHash {
 		method, ref, upstream = "eth_getBlockByHash", fmt.Sprintf("0x%x", want), e.sender
 	}
-	e.busy = true
-	t.submitHeader(t.headerSpec(class, method, ref, upstream, false), func(h *chainHeader, err error) {
+	done := func(h *chainHeader, err error) {
 		if t.exts[r] != e {
 			return
 		}
 		e.busy = false
+		epoch, null := NullRoundOf(err)
 		switch {
-		case err == nil && h.hash == want && h.number+1 == r.h.number:
+		case err == nil && h.hash == want && t.nulls.links(h, r.h):
 			t.extended(r, e, h)
 		case err == nil && h.hash == want:
 			// The parent's hash under another number: no answer joins this
 			// root, so its extension ends and it stays a root.
 			e.atBase, e.walk, t.treesDirty = true, 0, true
+		case !e.byHash && null && epoch == below:
+			// No block at that height: the next step asks the one below it,
+			// and the parent links across the null rounds.
+			t.nullRound(below)
 		case !e.byHash && againstNumber(err):
 			e.byHash = true
 		case e.byHash && e.walk > 0:
@@ -428,6 +502,156 @@ func (t *ChainTracker) extend(r *node, e *extension, uncapped bool) {
 			// the root is final (spec §6.5 rule 2), never asked again.
 			e.atBase, t.treesDirty = true, true
 		}
+	}
+	e.busy = true
+	if e.walk == 0 {
+		e.ahead.leave(0)
+		e.ahead = nil
+	} else if !e.byHash {
+		defer t.askAhead(e, below)
+		if w := e.ahead.take(below); w != nil {
+			t.awaitHeader(w, done)
+			return
+		}
+	}
+	t.submitHeader(t.headerSpec(class, method, ref, upstream, false), done)
+}
+
+// take returns the fetch of height n, if asked, and leaves the fetches
+// above n, which the walk passed.
+func (a *walkAhead) take(n uint64) *fetchWaiter {
+	if a == nil {
+		return nil
+	}
+	w := a.out[n]
+	delete(a.out, n)
+	a.leave(n + 1)
+	return w
+}
+
+// leave drops the fetches of height from and above; a queued one drops
+// with its last waiter.
+func (a *walkAhead) leave(from uint64) {
+	if a == nil {
+		return
+	}
+	for k, w := range a.out {
+		if k >= from {
+			w.leave()
+			delete(a.out, k)
+		}
+	}
+}
+
+// askAhead submits, beside walk e's step at height n, by-number fetches of
+// the heights below n the walk will need (spec §6.5 rule 1): down to, not
+// including, the highest held header below n, at most the walk's
+// remaining blocks and class 1's share of the scheduler's limit counted
+// with the step. A height asked before, or known to be a null round, is
+// not asked.
+func (t *ChainTracker) askAhead(e *extension, n uint64) {
+	if e.ahead == nil {
+		e.ahead = &walkAhead{out: make(map[uint64]*fetchWaiter), low: n}
+	}
+	a := e.ahead
+	if a.low > n {
+		a.low = n
+	}
+	span := uint64(min(e.walk, t.fetch.classShare(classHead)))
+	if span > n+1 {
+		span = n + 1
+	}
+	for floor := n + 1 - span; a.low > floor && len(t.heights[a.low-1]) == 0; {
+		if a.low--; !t.nulls.has(a.low) {
+			a.out[a.low] = t.fetch.submit(nil, t.headerSpec(classHead, "eth_getBlockByNumber", fmt.Sprintf("0x%x", a.low), "", false))
+		}
+	}
+}
+
+// nullRound records that height n has no block: roots waiting on a held
+// parent below it may link now.
+func (t *ChainTracker) nullRound(n uint64) {
+	if t.nulls.has(n) {
+		return
+	}
+	t.nulls = t.nulls.with(n)
+	for ph := range t.waiting {
+		if p := t.nodes[ph]; p != nil {
+			t.join(p)
+		}
+	}
+}
+
+// pruneNulls forgets the null rounds more than reorgWindow below every
+// held root, where no header the window holds can link across them any
+// more, and the headers judged no null-round gap below the window.
+func (t *ChainTracker) pruneNulls() {
+	lo := uint64(0)
+	for r := range t.exts {
+		if lo == 0 || r.h.number < lo {
+			lo = r.h.number
+		}
+	}
+	if len(t.nulls) > 0 && lo > uint64(t.window) {
+		t.nulls = t.nulls.from(lo - uint64(t.window))
+	}
+	if ref := t.windowRef(); ref != nil {
+		for hash, n := range t.notGaps {
+			if n+uint64(t.window) < ref.number {
+				delete(t.notGaps, hash)
+			}
+		}
+	}
+}
+
+// probeGap is rule 1 for vote msg whose held parent p sits more than one
+// height below it: its sender is asked the heights between not known to be
+// null rounds, one at a time from the top, by number. Once every one
+// answered a null round the vote is handled again and links; the first
+// other answer ends the probe and drops it, as a parent under a number far
+// below its child is dropped (§19 U12), and the header's later votes ask
+// nothing (notGaps, kept while the window holds its height). A gap wider
+// than reorgWindow is dropped at once. Votes for the same header wait on
+// one probe.
+func (t *ChainTracker) probeGap(msg trackerMsg, p *chainHeader) {
+	h := msg.hdr
+	if _, judged := t.notGaps[h.hash]; judged || h.number <= p.number || h.number-p.number > uint64(t.window) || !t.canFetch() {
+		return
+	}
+	if waiting, ok := t.gaps[h.hash]; ok {
+		t.gaps[h.hash] = append(waiting, msg)
+		return
+	}
+	t.gaps[h.hash] = []trackerMsg{msg}
+	t.probeNext(h, p, msg.upstream)
+}
+
+// probeNext asks sender the highest height between p and h not known to be
+// a null round, or, with none left, hands h's waiting votes back.
+func (t *ChainTracker) probeNext(h, p *chainHeader, sender string) {
+	n := t.nulls.below(h.number)
+	for n > p.number && t.nulls.has(n) {
+		n--
+	}
+	if n <= p.number {
+		msgs := t.gaps[h.hash]
+		delete(t.gaps, h.hash)
+		for _, m := range msgs {
+			t.handleHeader(m)
+		}
+		return
+	}
+	t.submitHeader(t.headerSpec(classHead, "eth_getBlockByNumber", fmt.Sprintf("0x%x", n), sender, false), func(_ *chainHeader, err error) {
+		if _, ok := t.gaps[h.hash]; !ok {
+			return
+		}
+		if epoch, null := NullRoundOf(err); !null || epoch != n {
+			delete(t.gaps, h.hash)
+			t.notGaps[h.hash] = h.number
+			return
+		}
+		t.nullRound(n)
+		t.probeNext(h, p, sender)
 	})
 }
 
@@ -467,7 +691,7 @@ func (t *ChainTracker) extended(r *node, e *extension, h *chainHeader) {
 		return
 	}
 	if ne := t.exts[p]; ne != nil {
-		ne.sender, ne.walked = e.sender, e.walked
+		ne.sender, ne.walked, ne.ahead = e.sender, e.walked, e.ahead
 		ne.walk = max(0, e.walk-1)
 	}
 }
@@ -475,7 +699,11 @@ func (t *ChainTracker) extended(r *node, e *extension, h *chainHeader) {
 // submitHeader queues a tracker-owned header fetch; the tracker waits on it
 // and done runs on the tracker's goroutine with the answer.
 func (t *ChainTracker) submitHeader(spec fetchSpec, done func(h *chainHeader, err error)) {
-	w := t.fetch.submit(nil, spec)
+	t.awaitHeader(t.fetch.submit(nil, spec), done)
+}
+
+// awaitHeader runs done on the tracker's goroutine with w's answer.
+func (t *ChainTracker) awaitHeader(w *fetchWaiter, done func(h *chainHeader, err error)) {
 	t.fetch.bg.Go(func() {
 		res := w.wait(t.ctx)
 		h, _ := res.val.(*chainHeader)
@@ -607,6 +835,29 @@ func (t *ChainTracker) askHead(id string, need common.HeadNeed, pace time.Durati
 	return true
 }
 
+// heldFetcher is the network's fetch of one block by number from one
+// upstream for the block clock (EvmStatePoller.FetchHeld, spec §6.4,
+// §6.8).
+type heldFetcher interface {
+	EvmFetchHeld(ctx context.Context, upstreamId string, number uint64) common.HeadAnswer
+}
+
+// fetchHeld fetches block number from upstream id (heldFetcher) off the
+// tracker's goroutine; done runs on it with the answer, after the vote it
+// carried. A panic in the fetch is a failed answer. false: the network
+// has no such fetch.
+func (t *ChainTracker) fetchHeld(id string, number uint64, done func(common.HeadAnswer)) bool {
+	n, ok := t.network.(heldFetcher)
+	if !ok || t.fetch == nil {
+		return false
+	}
+	return t.fetch.bg.Go(func() {
+		a := common.HeadAnswer{Err: errHeadAskPanicked}
+		t.callNetwork("held-fetch", func() { a = n.EvmFetchHeld(t.ctx, id, number) })
+		t.mb.put(trackerMsg{kind: msgCall, fn: func() { done(a) }})
+	})
+}
+
 // heldAnswer holds an Ask's header; nil for a failed Ask.
 func (t *ChainTracker) heldAnswer(a common.HeadAnswer) *node {
 	sh, ok := a.Header.(SourceHeader)
@@ -687,32 +938,35 @@ func (t *ChainTracker) settleAnswered(s *settleState, id string, a common.HeadAn
 // whose key no longer stands never reports decided: its answers no longer
 // count, and the path came from votes alone. A round whose every Ask was
 // refused or backed off is deferred. A tie, or no answer, allows the next
-// round over its key after the targets' Ask backoff. The pins move before
-// the waiters hear the outcome, so they read the pins it left.
+// round over its key after the targets' Ask backoff. The round is decided,
+// and its outcome recorded, on the pins it moved, after the move evicted
+// what left the window and before their view is published: its answers
+// count there, so the losing vote never disputes the block it chose. The
+// waiters hear the outcome last, so they read the pins it left.
 func (t *ChainTracker) endSettle(s *settleState) {
 	s.inflight = false
 	t.markRefreshed(s.key)
 	stands := t.stands(s.key)
 	path, tie := t.decide()
-	if path != nil {
-		t.apply(path)
-	}
+	moved := path != nil && t.movePins(path)
 	answered := 0
 	for _, a := range s.answers {
 		if t.alive(a) && !t.walking(a) {
 			answered++
 		}
 	}
+	o := settleDecided
 	switch {
 	case !stands:
-		t.undecided(s, settleMoved)
+		o = settleMoved
 	case answered == 0 && s.asked > 0 && s.deferred == s.asked:
-		t.undecided(s, settleDeferred)
+		o = settleDeferred
 	case answered == 0:
-		t.undecided(s, settleUnanswered)
+		o = settleUnanswered
 	case len(tie) > 0:
-		t.undecided(s, settleTied)
-	default:
+		o = settleTied
+	}
+	if o == settleDecided {
 		// The decision is the key now: the block it pinned is its pinned
 		// side, so its answers count while that stands.
 		s.decided, s.key = true, t.rekey(s.key)
@@ -722,15 +976,21 @@ func (t *ChainTracker) endSettle(s *settleState) {
 		delete(t.retryAt, s.key.name)
 		t.settleCount(s, "decided")
 		t.logSettle(s, settleDecided)
+	} else {
+		t.undecided(s, o)
+	}
+	if moved {
+		t.publish()
+	} else if o == settleDecided {
 		// The decided answers back their branch now: waiters read that.
 		t.gateSend()
-		s.notify(settleDecided)
 	}
+	s.notify(o)
 }
 
-// undecided ends s without a decision. The next round over its key waits
-// for the soonest of its targets' Ask backoffs; with none, for one block
-// time.
+// undecided records s as ended without a decision. The next round over its
+// key waits for the soonest of its targets' Ask backoffs; with none, for
+// one block time.
 func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	now := time.Now()
 	for k, at := range t.retryAt {
@@ -745,7 +1005,6 @@ func (t *ChainTracker) undecided(s *settleState, o settleOutcome) {
 	t.retryAt[s.key.name] = at
 	t.settleCount(s, "undecided")
 	t.logSettle(s, o)
-	s.notify(o)
 }
 
 // waits reports whether a round over k waits on its retry time.
@@ -948,41 +1207,49 @@ func (t *ChainTracker) followInterval() time.Duration {
 	return common.DefaultIntegrityFollowInterval
 }
 
-// conflicts reports whether a vote is off the pins at a height they hold
-// (spec §6.3): neither pinned nor above the head on its branch, and its
-// first block off the pins is at a pinned height. A tree that does not
-// link, above the head or below the pins' first block, is no evidence of
-// a fork: a tracker that does not walk holds every poll's vote that way.
+// conflicts reports whether a vote is off the pins (spec §6.3): neither
+// pinned nor above the head on its branch, and its branch disputes a pin
+// (rival). A tree that does not link, above the head or below the pins'
+// first block, is no evidence of a fork: a tracker that does not walk
+// holds every poll's vote that way.
 func (t *ChainTracker) conflicts(nd *node) bool {
 	if len(t.pins) == 0 || t.pinned(nd) || isAncestor(t.pins[len(t.pins)-1], nd) {
 		return false
 	}
-	return t.pinNode(t.branchOf(nd).h.number) != nil
+	return t.rival(t.branchOf(nd)) != nil
 }
 
 // rearm ticks the tracker at its next deadline: the block clock's next
 // fire, the end of a settle round's W or of an undecided round's backoff,
 // the moment the soonest hash voter's hash age passes W, or the moment a
 // vote off the pins has been off for W (minority fork). It runs after
-// every batch, so a deadline that fires never hides a later one.
-func (t *ChainTracker) rearm() {
+// every batch, so a deadline that fires never hides a later one. A
+// deadline that passed during this batch (batchStart <= due <= now) still
+// ticks once so it is never lost until the next message; one already past
+// before the batch began (a recovered panic, an idle retryAt, a frozen
+// clock) is ignored so the tracker never spins.
+func (t *ChainTracker) rearm(batchStart time.Time) {
 	now := time.Now()
-	at := t.clock.due()
+	var at time.Time
+	soonest := func(due time.Time) {
+		if due.IsZero() || due.Before(batchStart) {
+			return
+		}
+		if at.IsZero() || due.Before(at) {
+			at = due
+		}
+	}
+	soonest(t.clock.due())
 	if s := t.settle; s != nil {
-		due := t.retryAt[s.key.name]
 		if s.inflight {
-			due = s.ends
-		}
-		if due.After(now) && (at.IsZero() || due.Before(at)) {
-			at = due
-		}
-	}
-	for _, due := range []time.Time{t.voters.Next, t.forkAt} {
-		if due.After(now) && (at.IsZero() || due.Before(at)) {
-			at = due
+			soonest(s.ends)
+		} else {
+			soonest(t.retryAt[s.key.name])
 		}
 	}
-	if at.Equal(t.wakeAt) {
+	soonest(t.voters.Next)
+	soonest(t.forkAt)
+	if at.Equal(t.wakeAt) && (at.IsZero() || at.After(now)) {
 		return
 	}
 	t.wakeAt = at
@@ -992,9 +1259,9 @@ func (t *ChainTracker) rearm() {
 			t.wake.Stop()
 		}
 	case t.wake == nil:
-		t.wake = time.AfterFunc(at.Sub(now), func() { t.mb.put(trackerMsg{kind: msgTick}) })
+		t.wake = time.AfterFunc(max(at.Sub(now), 0), func() { t.mb.put(trackerMsg{kind: msgTick}) })
 	default:
-		t.wake.Reset(at.Sub(now))
+		t.wake.Reset(max(at.Sub(now), 0))
 	}
 }
 

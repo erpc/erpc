@@ -131,6 +131,7 @@ func newHarness(t *testing.T, dir string, withRedis bool) *harness {
 		latests: make(map[int]map[hash]time.Time)}
 	if withRedis {
 		h.redis = startRedis(t, dir)
+		h.redis.px = h.newProxy("redis", fmt.Sprintf("127.0.0.1:%d", h.redis.port), false)
 	}
 	t.Cleanup(h.stop)
 	return h
@@ -823,9 +824,13 @@ func sumOf(ss []series, name string, match map[string]string) (float64, bool) {
 // --- redis ---
 //
 
+// redisServer is the phase's redis-server. Pods reach it through px, a
+// fault proxy (§19 N6: slow, black-holed, flapping); the harness's own
+// commands (do) go to port directly.
 type redisServer struct {
 	port   int
 	dir    string
+	px     *proxy
 	cmd    *exec.Cmd
 	exited chan struct{}
 }
@@ -999,7 +1004,9 @@ type netSpec struct {
 	prism string
 	ups   []upSpec
 	// integrityOff are pods whose config leaves integrity off (K5);
-	// checks are integrity checks enabled beyond the level's.
+	// checks are integrity checks enabled beyond the level's, or alone,
+	// with no level, when integrity is off. Old pods get none: the old
+	// image may not know their ids.
 	integrityOff []int
 	checks       []string
 }
@@ -1050,18 +1057,24 @@ func podConfig(p *pod, redis *redisServer, nets []*netSpec) []byte {
 				evm["chainTracker"] = m{"reorgWindow": reorgWindow, "maxBackfill": maxBackfill.String()}
 			}
 			for k, v := range n.evm {
+				if k == "chainTracker" && p.old {
+					continue
+				}
 				evm[k] = v
 			}
 			nw := m{"architecture": "evm", "evm": evm}
+			integ := m{}
 			if n.integrity && !slices.Contains(n.integrityOff, p.idx) {
-				integ := m{"level": "authoritative"}
-				if len(n.checks) > 0 {
-					cs := m{}
-					for _, id := range n.checks {
-						cs[id] = m{"enabled": true}
-					}
-					integ["checks"] = cs
+				integ["level"] = "authoritative"
+			}
+			if len(n.checks) > 0 && !p.old && (len(integ) > 0 || !n.integrity) {
+				cs := m{}
+				for _, id := range n.checks {
+					cs[id] = m{"enabled": true}
 				}
+				integ["checks"] = cs
+			}
+			if len(integ) > 0 {
 				nw["integrity"] = integ
 			}
 			for k, v := range n.extra {
@@ -1149,7 +1162,7 @@ func podConfig(p *pod, redis *redisServer, nets []*netSpec) []byte {
 		db["sharedState"] = m{
 			"clusterKey": key,
 			"connector": m{"id": "shared", "driver": "redis", "redis": m{
-				"uri": fmt.Sprintf("redis://127.0.0.1:%d/0", redis.port),
+				"uri": fmt.Sprintf("redis://%s/0", redis.px.ln.Addr()),
 			}},
 		}
 	}

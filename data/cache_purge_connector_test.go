@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,8 +105,9 @@ func TestMemoryConnector_Purge_SuffixIsolation(t *testing.T) {
 	ctx := context.Background()
 	logger := zerolog.Nop()
 	conn, err := NewMemoryConnector(ctx, &logger, "mem", &common.MemoryConnectorConfig{
-		MaxItems:     1000,
-		MaxTotalSize: "10MB",
+		MaxItems:           1000,
+		MaxTotalSize:       "10MB",
+		RetainKeysForPurge: true,
 	})
 	require.NoError(t, err)
 
@@ -148,7 +149,7 @@ func TestMemoryConnector_Purge_ColonInMethod(t *testing.T) {
 	ctx := context.Background()
 	logger := zerolog.Nop()
 	conn, err := NewMemoryConnector(ctx, &logger, "mem-svm", &common.MemoryConnectorConfig{
-		MaxItems: 1000, MaxTotalSize: "10MB",
+		MaxItems: 1000, MaxTotalSize: "10MB", RetainKeysForPurge: true,
 	})
 	require.NoError(t, err)
 
@@ -194,47 +195,95 @@ func TestMemoryConnector_Purge_ColonInMethod(t *testing.T) {
 	require.Equal(t, []byte("sibling"), val)
 }
 
-func TestMemoryConnector_Purge_KeyIndexDropsOnEvict(t *testing.T) {
+func TestMemoryConnector_Purge_NoOrphansUnderEvictionAndRejection(t *testing.T) {
 	ctx := context.Background()
 	logger := zerolog.Nop()
-	// Tiny MaxTotalSize so subsequent Sets force eviction of the first key.
+	// Tiny MaxTotalSize so paced cold writes trigger heavy TinyLFU rejections and evictions.
 	conn, err := NewMemoryConnector(ctx, &logger, "mem-evict", &common.MemoryConnectorConfig{
-		MaxItems: 10, MaxTotalSize: "1KB",
+		MaxItems: 1000, MaxTotalSize: "64KB", RetainKeysForPurge: true,
 	})
 	require.NoError(t, err)
+	defer conn.Close()
 
-	require.NoError(t, conn.Set(ctx, "evm:1:1", "eth_call:aa", []byte("first"), nil))
+	val := make([]byte, 200)
+	for i := 0; i < 200; i++ {
+		require.NoError(t, conn.Set(ctx, fmt.Sprintf("evm:1:%d", i), fmt.Sprintf("eth_call:%064x", i), val, nil))
+	}
 	conn.cache.Wait()
-	h, _ := z.KeyToHash("evm:1:1:eth_call:aa")
-	_, loaded := conn.hashIndex.Load(h)
-	require.True(t, loaded, "key should be indexed after Set")
-
-	payload := make([]byte, 400)
-	for i := 0; i < 20; i++ {
-		pk := fmt.Sprintf("evm:1:%d", i+10)
-		require.NoError(t, conn.Set(ctx, pk, "eth_call:bb", payload, nil))
+	for r := 0; r < 10; r++ {
+		for i := 0; i < 200; i++ {
+			_, _ = conn.Get(ctx, ConnectorMainIndex, fmt.Sprintf("evm:1:%d", i), fmt.Sprintf("eth_call:%064x", i), nil)
+		}
 	}
 	conn.cache.Wait()
 
-	require.Eventually(t, func() bool {
-		conn.cache.Wait()
-		_, still := conn.hashIndex.Load(h)
-		return !still
-	}, 3*time.Second, 50*time.Millisecond, "OnEvict/OnReject should drop evicted keys from the purge index")
+	for i := 0; i < 4000; i++ {
+		require.NoError(t, conn.Set(ctx, fmt.Sprintf("evm:1:%d", 10000+i), fmt.Sprintf("eth_call:%064x", 10000+i), val, nil))
+		if i%8 == 0 {
+			time.Sleep(5 * time.Microsecond)
+		}
+	}
+	conn.cache.Wait()
+
+	live := int64(0)
+	conn.cache.IterValues(func(_ memoryCacheEntry) bool {
+		live++
+		return false
+	})
+	matched, deleted, err := conn.DeleteByPattern(ctx, PatternDeleteOpts{
+		MainPatterns:   []string{"evm:1:*"},
+		DryRun:         true,
+		UnsuffixedOnly: true,
+		NetworkId:      "evm:1",
+	})
+	require.NoError(t, err)
+	require.Zero(t, deleted)
+	require.Equal(t, live, matched, "purge scan must match exact live Ristretto entries with zero orphans")
+}
+
+func TestMemoryConnector_Purge_UnsupportedWithoutKeyRetention(t *testing.T) {
+	ctx := context.Background()
+	logger := zerolog.Nop()
+	conn, err := NewMemoryConnector(ctx, &logger, "mem-lean", &common.MemoryConnectorConfig{
+		MaxItems: 100, MaxTotalSize: "1MB",
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.Set(ctx, "evm:1:10", "eth_call:aa", []byte("payload"), nil))
+	conn.cache.Wait()
+
+	// Stored entry retains zero key bytes when RetainKeysForPurge is false.
+	conn.cache.IterValues(func(e memoryCacheEntry) bool {
+		require.Empty(t, e.key)
+		require.Equal(t, []byte("payload"), e.val)
+		return false
+	})
+
+	_, _, err = conn.DeleteByPattern(ctx, PatternDeleteOpts{
+		MainPatterns: []string{"evm:1:*"},
+		NetworkId:    "evm:1",
+	})
+	require.ErrorIs(t, err, ErrPatternDeleteUnsupported)
 }
 
 func TestPurgeConnectors_UnsupportedReported(t *testing.T) {
 	ctx := context.Background()
 	logger := zerolog.Nop()
 	mem, err := NewMemoryConnector(ctx, &logger, "mem", &common.MemoryConnectorConfig{
-		MaxItems: 100, MaxTotalSize: "1MB",
+		MaxItems: 100, MaxTotalSize: "1MB", RetainKeysForPurge: true,
 	})
 	require.NoError(t, err)
 
 	polMem, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "mem", Network: "*", Method: "*"}, mem)
 	require.NoError(t, err)
 	stub := NewMockConnector("no-purge")
-	stub.On("Lock", ctx, "cache-purge/evm:1", cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
+	// The best-effort lock gets its own deadline, not the whole request's.
+	lockCtx := mock.MatchedBy(func(c context.Context) bool {
+		d, ok := c.Deadline()
+		return ok && time.Until(d) <= cachePurgeLockTTL
+	})
+	stub.On("Lock", lockCtx, "cache-purge/evm:1", cachePurgeLockTTL, cachePurgeLockTTL).Return(nil, fmt.Errorf("no lock"))
 	polStub, err := NewCachePolicy(&common.CachePolicyConfig{Connector: "no-purge", Network: "*", Method: "*"}, stub)
 	require.NoError(t, err)
 

@@ -69,9 +69,10 @@ export type AskReason = string;
 export declare const AskClock: AskReason;
 /**
  * AskPoll: the latest part of an upstream's full poll, every
- * statePollerInterval; a clock fetch within the interval meets it,
- * within the interval plus a block, at most two intervals, while the
- * clock has a turn of the upstream planned (ClockTurn).
+ * statePollerInterval; a head the upstream pushed or a clock fetch
+ * within the interval meets it, within the interval plus a block, at
+ * most two intervals, while the clock has a turn of the upstream
+ * planned (ClockTurn).
  */
 export declare const AskPoll: AskReason;
 export declare const AskRefusal: AskReason;
@@ -98,6 +99,11 @@ export declare const AskInflight: AskOutcome;
  * AskBackoff: the upstream backs off; nothing was fetched.
  */
 export declare const AskBackoff: AskOutcome;
+/**
+ * AskPushed: a head the upstream pushed within the pace met its
+ * poll's latest part; nothing was fetched.
+ */
+export declare const AskPushed: AskOutcome;
 /**
  * HeadAnswer is what a head Ask gives its caller: the fetch's one
  * outcome, the same for every waiter.
@@ -298,6 +304,7 @@ export interface Config {
     healthCheck?: HealthCheckConfig;
     admin?: AdminConfig;
     database?: DatabaseConfig;
+    mesh?: MeshConfig;
     projects?: (ProjectConfig | undefined)[];
     rateLimiters?: RateLimiterConfig;
     metrics?: MetricsConfig;
@@ -334,6 +341,12 @@ export interface ServerConfig {
     responseHeaders?: {
         [key: string]: string;
     };
+    /**
+     * MaxRequestBodySize caps one HTTP request body in bytes, counted after
+     * gzip decompression (0 = unlimited). An over-limit body gets HTTP 413
+     * and none of it runs.
+     */
+    maxRequestBodySize?: number;
     webSocket?: WebSocketServerConfig;
     /**
      * ExecutionHeaders controls the per-request diagnostic headers
@@ -494,7 +507,7 @@ export interface SharedStateConfig {
      */
     connector?: ConnectorConfig;
     /**
-     * FallbackTimeout is the timeout for remote storage operations (get/set/publish).
+     * FallbackTimeout is the timeout for remote storage operations (lock/get/set/publish).
      * It is a seconds-scale network timeout and NOT a foreground latency budget.
      */
     fallbackTimeout?: Duration;
@@ -504,8 +517,8 @@ export interface SharedStateConfig {
      */
     lockTtl?: Duration;
     /**
-     * LockMaxWait caps how long the foreground path will wait to acquire the lock
-     * before proceeding locally and deferring the remote write to background.
+     * LockMaxWait caps how long a background counter push waits for a lock another
+     * instance holds (retrying every lockRetryInterval) before it relies on its publish.
      */
     lockMaxWait?: Duration;
     /**
@@ -513,6 +526,58 @@ export interface SharedStateConfig {
      * (e.g., polling latest block) before returning the current local value.
      */
     updateMaxWait?: Duration;
+    /**
+     * HeadMesh enables regional Redis head sharing and single-leader polling across
+     * replicas so N pods share 1 upstream latest-block poll per interval.
+     */
+    headMesh?: HeadMeshConfig;
+}
+export interface HeadMeshConfig {
+    /**
+     * Enabled turns on shared EVM latest-header pub/sub and single-pod poller leases.
+     * Defaults to false so deployments opt in explicitly.
+     */
+    enabled?: boolean;
+    /**
+     * KeyPrefix overrides the Redis namespace prefix for head mesh keys and pub/sub
+     * channels (defaults to sharedState.clusterKey). Setting a shared regional prefix
+     * lets co-located deployments (e.g. Edge + Internal) share polled headers for
+     * identical upstream endpoints.
+     */
+    keyPrefix?: string;
+    /**
+     * LeaseTtl is the TTL of the single-pod leader lease per upstream key.
+     * Defaults to 15s (minimum 2s).
+     */
+    leaseTtl?: Duration;
+    /**
+     * FallbackAfter is the maximum staleness past an upstream's expected poll pace
+     * before a follower automatically falls back to local HTTP polling.
+     * Defaults to 2s (minimum 500ms).
+     */
+    fallbackAfter?: Duration;
+    /**
+     * FollowerOnly disables leader election and publishing on this deployment so
+     * pods only consume peer-published headers, falling back to local polling when
+     * no fresh shared header arrives within FallbackAfter.
+     */
+    followerOnly?: boolean;
+    /**
+     * ObserveOnly enables shadow sampling: pods receive, validate, and count
+     * peer updates (shadow_follower_skip) without skipping local upstream polls.
+     */
+    observeOnly?: boolean;
+    /**
+     * Per-pipeline enable gates (nil defaults to HeadMeshConfig.IsEnabled()).
+     */
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    svmSlots?: boolean;
+    /**
+     * Optional per-pipeline observe-only shadow overrides (nil falls back to ObserveOnly).
+     */
+    evmFinalizedObserveOnly?: boolean;
+    svmSlotsObserveOnly?: boolean;
 }
 /**
  * CachingStrategy controls write-side admission when combined with a response
@@ -642,6 +707,27 @@ export interface GrpcConnectorConfig {
      * to addresses reporting SERVING. Empty (default) disables health checking.
      */
     healthCheckService?: string;
+    /**
+     * ForwardUserId attaches the request's resolved user id as outgoing
+     * x-erpc-user-id gRPC metadata on every call (unary, streaming, and cache
+     * reads), unless grpc.headers pins that key. The id comes from whichever
+     * auth strategy resolved the caller (client IP or CIDR under network auth,
+     * wallet address under siwe, JWT sub, database user id, secret id) or from
+     * trustUserIdHeader. Enable only for trusted internal BDS backends; default
+     * false prevents leaking caller identities to third-party providers.
+     */
+    forwardUserId?: boolean;
+    /**
+     * GetHeaders are optional gRPC metadata key/value pairs attached only on
+     * cache Get() calls — never on bootstrap eth_chainId probes or background
+     * head polls (earliest/latest/finalized). Use for per-read hints (such as
+     * memory-only read tiers or cache routing tags) that must not affect chain
+     * discovery or head tracking. Keys must be lowercase per gRPC metadata
+     * rules; keys pinned in grpc.headers take precedence on collision.
+     */
+    getHeaders?: {
+        [key: string]: string;
+    };
 }
 export interface MemoryConnectorConfig {
     maxItems: number;
@@ -780,15 +866,18 @@ export interface ProjectConfig {
      */
     userAgentMode?: UserAgentTrackingMode;
     /**
-     * TrustUserIdHeader makes erpc read the caller's user identity from the
-     * X-ERPC-User-Id request header (see common.HeaderUserId) and use it for the
-     * `user` metric/log label — but only when no auth strategy resolved a user
-     * (auth wins) and only for attribution (no rate-limit budget is derived).
-     * This is for deployments that authenticate callers in front of erpc (e.g. a
-     * gateway) and want per-user erpc telemetry without erpc performing auth.
-     * erpc does NOT validate the header, so enable this ONLY when erpc is reachable
-     * solely by a trusted proxy that sets the header and strips any client copy —
-     * otherwise callers can spoof their own attribution. Default false.
+     * TrustUserIdHeader makes erpc read the caller's user identity from
+     * X-ERPC-User-Id (see common.HeaderUserId) and optional rate-limit budget ID
+     * from X-ERPC-Rate-Limit-Budget (see common.HeaderRateLimitBudget) — but only
+     * when no auth strategy resolved a user (auth wins). This is for deployments
+     * that authenticate callers in front of erpc (e.g. an API gateway) and want
+     * per-user telemetry and budget-scoped request policies (such as
+     * getLogsMaxAllowedRange) without erpc performing auth itself. Setting the
+     * budget via header does not enable eRPC auth rate limiting unless an auth
+     * strategy is configured, and never grants strategy capabilities such as
+     * allowClientDirectives. erpc does NOT validate these headers, so enable this
+     * ONLY when erpc is reachable solely by a trusted proxy that sets them and
+     * strips any client copy. Default false.
      */
     trustUserIdHeader?: boolean;
     forwardHeaders?: string[];
@@ -854,6 +943,13 @@ export interface NetworkDefaults {
     multiplexing?: boolean;
     cacheKeySuffix?: string;
     failover?: FailoverConfig;
+    maxClientBatchSize?: number;
+    /**
+     * MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+     * counted after gzip decompression (0 or unset = unlimited). Reading
+     * aborts as soon as the limit is crossed.
+     */
+    maxResponseBytes?: number;
 }
 /**
  * FailoverConfig controls per-request escalation to fallback-tier upstreams,
@@ -864,6 +960,8 @@ export interface FailoverConfig {
      * OnDefaultsExhausted tries upstreams not tagged `tier:fallback` first and
      * advances to the fallback tier within the same request only once every
      * other upstream failed with an error retryable toward the network.
+     * Defaults to true when omitted (no-op if no upstream is tagged
+     * `tier:fallback`); set to false to disable per-request fallback escape.
      */
     onDefaultsExhausted?: boolean;
 }
@@ -966,7 +1064,8 @@ export interface UpstreamConfig {
      * CreditAllowance is the prepaid credit allowance of the vendor account
      * this upstream bills to. When set and the vendor reports account usage
      * (common.CreditUsageProvider), the selection policy sees `u.creditPace`:
-     * credits used this billing period over the pro-rata allowance so far.
+     * credits used this billing period over the allowance pro-rated to when
+     * the vendor's count is complete (common.CreditUsage.CountedThrough).
      */
     creditAllowance?: CreditAllowanceConfig;
     shadow?: ShadowUpstreamConfig;
@@ -1065,15 +1164,26 @@ export interface ShadowUpstreamConfig {
         [key: string]: string[];
     };
     /**
-     * PinBlockTag rewrites a tag block selector ("latest") in the mirrored copy to the block the
-     * primary was sent: its response's own block number when it carries one, else the request's
-     * Latest, or the serving upstream's own head when the tag reached it as is. Without it the
-     * shadow executes the tag at its OWN head wall-clock-later than the primary did, so any read
-     * of volatile state (pool reserves, oracle prices — most visibly large multicalls) diverges by
-     * construction and reports a mismatch that says nothing about correctness. Default false =
-     * mirror byte-identical requests, exactly as before.
+     * PinBlockTag rewrites a "latest" block selector (stated or omitted) of a state read in the
+     * mirrored copy to the block the primary was sent: its response's own block number when it
+     * carries one, else the request's Latest, or the serving upstream's own head when the tag
+     * reached it as is. Without it the shadow executes the tag at its OWN head wall-clock-later
+     * than the primary did, so any read of volatile state (pool reserves, oracle prices — most
+     * visibly large multicalls) diverges by construction and reports a mismatch that says nothing
+     * about correctness. Default false: the shadow is sent the primary's params as they are.
      */
     pinBlockTag?: boolean;
+    /**
+     * TxBroadcasts also sends this shadow each transaction broadcast (EVM eth_sendRawTransaction,
+     * Solana sendTransaction / sendRawTransaction) the client made once the primary returned a
+     * successful result (no primary error and no JSON-RPC error) and the shadow matches any
+     * explicit UseUpstream selector on the request, with the shadow's answer never reaching the
+     * client. It suits a destination whose acceptance proves nothing, such as a block builder
+     * that acknowledges transactions it can never include: joined to the network, it would answer
+     * first and hide every real rejection.
+     * Default false: broadcasts are never mirrored.
+     */
+    txBroadcasts?: boolean;
 }
 /**
  * Deprecated: UpstreamIntegrityConfig is a non-functional legacy stub (never
@@ -1138,6 +1248,10 @@ export interface GrpcUpstreamConfig {
      * HealthCheckService: see GrpcConnectorConfig.HealthCheckService.
      */
     healthCheckService?: string;
+    /**
+     * ForwardUserId: see GrpcConnectorConfig.ForwardUserId.
+     */
+    forwardUserId?: boolean;
 }
 export interface EvmUpstreamConfig {
     chainId: number;
@@ -1150,6 +1264,21 @@ export interface EvmUpstreamConfig {
      * time × dynamicBlockTimeDebounceMultiplier).
      */
     statePollerDebounce?: Duration;
+    /**
+     * FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
+     * block polls for this upstream. Precedence depends on the path:
+     *   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
+     *     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+     *     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
+     *     head backoff still wins.
+     *   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
+     *     max(pollCadence, finalizedPollerDebounce).
+     *   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
+     *     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
+     *     head backoff are not applied on demand refreshes.
+     * When 0 (default), finalized polls keep their existing behavior on every path.
+     */
+    finalizedPollerDebounce?: Duration;
     blockAvailability?: EvmBlockAvailabilityConfig;
     getLogsAutoSplittingRangeThreshold?: number;
     /**
@@ -1166,6 +1295,16 @@ export interface EvmUpstreamConfig {
      * misleading and causes circuit breaker false positives.
      */
     skipSyncingCheck?: boolean;
+    /**
+     * SkipStatePoller stops every request eRPC sends this upstream on its
+     * own (latest/finalized/eth_syncing polls, earliest-block probes, block
+     * clock head asks, selection-policy shadow probes), e.g. a fallback that
+     * bills every request or a send-only endpoint. The upstream then has no
+     * known block and casts no head vote; block-availability treats it as
+     * unknown, so it stays selectable. Heads pushed by a WebSocket
+     * subscription are still accepted.
+     */
+    skipStatePoller?: boolean;
     /**
      * HeadLagToleranceBlocks lets the block-availability gate send requests pinned up to N blocks
      * ABOVE this upstream's observed head instead of rerouting them as stale. Useful for upstreams
@@ -1185,12 +1324,15 @@ export interface EvmUpstreamConfig {
      */
     pinLatestTag?: boolean;
     /**
-     * SubscriptionSource makes this ws/wss upstream a push source of the chain
-     * tracker: it subscribes newHeads from network init. true on any other
-     * endpoint is refused at load: the block clock fetches every upstream's
-     * head. Unset: true for ws/wss endpoints, false otherwise.
+     * SubscriptionSource sets when this ws/wss upstream pushes newHeads to
+     * the chain tracker: off, onDemand (while a client tap needs every
+     * block: eth_subscribe newHeads or logs, a gRPC block stream; it stops
+     * 60s after the last one ends) or always (from network init). Anything
+     * but off on another endpoint is refused at load: the block clock
+     * fetches every upstream's head. Unset: onDemand for ws/wss endpoints,
+     * off otherwise.
      */
-    subscriptionSource?: boolean;
+    subscriptionSource?: SubscriptionSourceMode;
     /**
      * Deprecated: never read at runtime. Configure data integrity via the network
      * `integrity` block instead. Retained only so existing YAML still parses.
@@ -1211,6 +1353,13 @@ export interface EvmUpstreamConfig {
      * per pack. Nil (default) sends every eth_call alone.
      */
     multicall3?: EvmMulticall3Config;
+    /**
+     * CallGasCap is the most gas this upstream lets one eth_call use, in place
+     * of the cap eRPC measures. Set it for a node that refuses gas above its
+     * cap, which the probe cannot measure, or to correct a measure. 0
+     * (default) measures it.
+     */
+    callGasCap?: number;
 }
 /**
  * EvmMulticall3Config bounds one pack. A call joins the open pack for its block,
@@ -1232,7 +1381,7 @@ export interface EvmMulticall3Config {
 }
 /**
  * EvmQueryShimConfig lets an upstream serve the sub-requests (eth_getBlockByNumber,
- * eth_getBlockReceipts, eth_getLogs, trace_block / debug_traceBlockByNumber) the
+ * eth_getBlockReceipts, eth_getLogs, debug_traceBlockByNumber) the
  * eth_query* executor issues when no native QueryService upstream answers. The
  * sub-requests go through the network like any request; the budget bounds the
  * work of one MIP-16 page.
@@ -1278,6 +1427,14 @@ export interface EvmAvailabilityBoundConfig {
     probe?: EvmAvailabilityProbeType;
     updateRate?: Duration;
 }
+/**
+ * SubscriptionSourceMode is when a ws/wss upstream pushes newHeads
+ * (evm.subscriptionSource).
+ */
+export type SubscriptionSourceMode = string;
+export declare const SubscriptionSourceOff: SubscriptionSourceMode;
+export declare const SubscriptionSourceOnDemand: SubscriptionSourceMode;
+export declare const SubscriptionSourceAlways: SubscriptionSourceMode;
 export interface FailsafeConfig {
     matchMethod?: string;
     matchFinality?: DataFinalityState[];
@@ -1330,14 +1487,13 @@ export interface RetryPolicyConfig {
     backoffFactor?: number;
     jitter?: Duration;
     /**
-     * EmptyResultAccept lists methods for which an empty/null result is considered valid
-     * and should NOT be retried (e.g. eth_getLogs, eth_call where empty is a legitimate response).
+     * EmptyResultAccept lists methods for which an absent (`null`) or unverified
+     * empty-set (`[]`) result should be accepted immediately without sweeping or
+     * retrying. Valid scalar zeros ("0x0", "0x", 0, false), range-query empty
+     * sets ("[]"), and verified empty blocks are already accepted automatically
+     * via ResultPresence classification and do not need to be listed here.
      */
     emptyResultAccept?: string[];
-    /**
-     * @deprecated: use EmptyResultAccept instead.
-     */
-    emptyResultIgnore?: string[];
     /**
      * EmptyResultMaxAttempts limits total attempts when retries are triggered due to empty responses.
      */
@@ -1382,6 +1538,26 @@ export interface TimeoutPolicyConfig {
 export interface HedgePolicyConfig {
     delay?: Duration | AdaptiveDuration;
     maxCount: number;
+    /**
+     * SkipTags excludes upstreams carrying any matching tag (exact or glob, e.g.
+     * "tier:expensive") from speculative hedge attempts (idx > 0). Primary and
+     * failover attempts are unaffected, so expensive upstreams remain available
+     * for genuine failover while speculative latency hedges stay on cheaper tiers.
+     */
+    skipTags?: string[];
+    /**
+     * SkipOnRetry, when true, skips hedging on network retry attempts
+     * (attempt > 0). Attempt 0 still hedges for tail-latency protection while
+     * retries run directly without multiplying load by retries × (1 + maxCount).
+     */
+    skipOnRetry?: boolean;
+    /**
+     * StopOnFastFailure, when true, ends the hedge race immediately on a
+     * non-consensus sweep when all in-flight attempts finish (pending == 0)
+     * before the next hedge timer fires, returning straight to the outer retry
+     * policy instead of sleeping for hedgeDelay to run a duplicate full sweep.
+     */
+    stopOnFastFailure?: boolean;
 }
 export type ConsensusLowParticipantsBehavior = string;
 export declare const ConsensusLowParticipantsBehaviorReturnError: ConsensusLowParticipantsBehavior;
@@ -1417,14 +1593,14 @@ export interface ConsensusPolicyConfig {
         [key: string]: string[];
     };
     /**
-     * BlockEvidenceFields names, per method, the response field paths that
-     * carry the winner's own block number (e.g. eth_getTransactionByHash →
-     * ["blockNumber"]). It follows the same shape as PreferHighestValueFor:
-     * "result" for the direct result, or a field name for a nested result
-     * object. This is the block proof consumed by the empty-outside-retention
-     * waiver (requiredParticipants[].waiveAgreementOnEmptyOutsideRetention):
-     * the first resolved value is taken as the winner's block. A method not
-     * listed here has no proof, so the waiver never fires for it (dispute).
+     * BlockEvidenceFields is an opt-in that weakens the empty-outside-retention
+     * waiver. It names, per method, the response field paths that carry the
+     * winning answer's own block number ("result", a flat field such as
+     * "blockNumber", or "*.field" for array results). When neither the request
+     * nor a non-winner gives the waiver a block, it trusts this one. The
+     * agreeing upstreams then vouch for their own claim: two that collude can
+     * get a fabricated hash lookup served. A non-winner that contradicts the
+     * block still fails the waiver closed.
      */
     blockEvidenceFields?: {
         [key: string]: string[];
@@ -1438,6 +1614,28 @@ export interface ConsensusPolicyConfig {
      * An explicit false overlays a true base under extends; an omitted field does not.
      */
     fireAndForget?: boolean;
+    /**
+     * LazyParticipants, when true on a K-of-N policy (maxParticipants > agreementThreshold),
+     * launches only the minimum initial wave required for a strictly unassailable quorum
+     * (max(agreementThreshold, floor(maxParticipants/2) + 1, promotedRequiredParticipants))
+     * and holds remaining tiebreaker slots in reserve. Reserve slots are launched
+     * immediately when the initial wave cannot short-circuit (upstream failure,
+     * empty response, disagreement, composition dispute) or when TiebreakerDelay
+     * (or half of an armed wait cap) elapses while waiting on a slow participant.
+     * Automatically falls back to eager dispatch when fireAndForget,
+     * preferLargerResponses, preferHighestValueFor, tx broadcast, or
+     * requiredParticipants with minAgreement > 0 applies.
+     * Default is false (eager dispatch of all maxParticipants).
+     */
+    lazyParticipants?: boolean;
+    /**
+     * TiebreakerDelay caps how long a lazyParticipants round waits before launching
+     * a reserve tiebreaker slot when the initial wave has not yet short-circuited
+     * (protecting tail latency against a stalled initial-wave upstream). Accepts a
+     * duration scalar ("50ms") or an AdaptiveDuration object ({base, quantile, min, max}).
+     * Ignored when LazyParticipants is false.
+     */
+    tiebreakerDelay?: Duration | AdaptiveDuration;
     /**
      * MaxWaitOnResult caps how long consensus waits for additional participants
      * AFTER at least one non-empty response has arrived. Use this to bound
@@ -1556,34 +1754,39 @@ export interface ConsensusRequiredParticipant {
      * distinct tag-matching participants returned ErrEndpointMissingData and
      * no matching participant returned data. Sibling errors do not block the
      * count; a matching successful result holds the quota so disagreement
-     * cannot be waived away. Default false = the quota is never waived (strict).
+     * cannot be waived away. When no non-empty group meets threshold, releasing
+     * the quota also lets a lone at-threshold permanent MissingData group (e.g.
+     * archive skip -32009) win over waived transient abstainers (e.g. pruned
+     * internals -32001) without weakening the permanence split for unwaived
+     * peers. Default false = the quota is never waived (strict).
      */
     waiveAgreementOnMissingData?: boolean;
     /**
      * WaiveAgreementOnEmptyOutsideRetention, when true, waives this entry's
      * MinAgreement quota for a round in which at least MinAgreement distinct
      * tag-matching participants returned an EMPTY result, no matching
-     * participant returned a non-empty result, AND the winning group's block
-     * (extracted via the policy's blockEvidenceFields) is older than
-     * RetentionBlocks behind the observed chain head. This is the v1.1
-     * empty-waiver: it lets an abstainer that legitimately pruned old history
-     * (e.g. post-EIP-4444) fall out of the quota when the winner proves the
-     * data is outside the abstainer's retained range, without weakening the
-     * quota for recent data — a null on a recent block still holds the quota
-     * and disputes. A matching sibling that returned data also holds the
-     * quota (that is a real vote, not a prune). Sibling errors do not block
-     * the empty count. Requires RetentionBlocks > 0 and a policy-level
-     * blockEvidenceFields entry for the method. Default false = the quota is
-     * never waived on empty (strict).
+     * participant returned a non-empty result, AND the block is older than
+     * RetentionBlocks behind the observed chain head. It lets an abstainer that
+     * legitimately pruned old history (e.g. post-EIP-4444) fall out of the
+     * quota without weakening the quota for recent data — a null on a recent
+     * block still holds the quota and disputes. The block is the one the
+     * client's request names. A hash lookup names none, so its answer's block
+     * counts only once an upstream outside the agreeing set confirms it;
+     * agreeing upstreams cannot fabricate the proof unless the policy opts
+     * into BlockEvidenceFields. Tag requests never waive.
+     * A matching sibling that returned data also holds the quota (that is a
+     * real vote, not a prune). Sibling errors do not block the empty count.
+     * Requires RetentionBlocks > 0.
+     * Default false = the quota is never waived on empty (strict).
      */
     waiveAgreementOnEmptyOutsideRetention?: boolean;
     /**
      * RetentionBlocks is the depth, in blocks behind the observed chain head,
      * that this participant is expected to retain. It defines the boundary for
-     * WaiveAgreementOnEmptyOutsideRetention: a winner block is "outside
-     * retention" when head - winnerBlock > RetentionBlocks. Only meaningful when
-     * WaiveAgreementOnEmptyOutsideRetention is set. Default 0 = no retention
-     * boundary (the empty-waiver never fires).
+     * WaiveAgreementOnEmptyOutsideRetention: a requested block is "outside
+     * retention" when head - requestedBlock > RetentionBlocks. Only meaningful
+     * when WaiveAgreementOnEmptyOutsideRetention is set. Default 0 = no
+     * retention boundary (the empty-waiver never fires).
      */
     retentionBlocks?: number;
 }
@@ -1659,7 +1862,7 @@ export interface RateLimiterConfig {
 }
 export interface RateLimitBudgetConfig {
     id: string;
-    rules: RateLimitRuleConfig[];
+    rules?: RateLimitRuleConfig[];
     /**
      * CreditUnits prices methods for this budget's countMode: credit rules. "*"
      * is the fallback, an unpriced method costs 1, and a method priced 0 is
@@ -1667,6 +1870,23 @@ export interface RateLimitBudgetConfig {
      * instead and may not combine the two.
      */
     creditUnits?: {
+        [key: string]: number;
+    };
+    /**
+     * GetLogsMaxAllowedRange, when > 0, overrides evm.getLogsMaxAllowedRange for
+     * requests whose user is assigned to this budget across all EVM networks
+     * unless a more specific entry in GetLogsMaxAllowedRangeByNetwork matches.
+     */
+    getLogsMaxAllowedRange?: number;
+    /**
+     * GetLogsMaxAllowedRangeByNetwork overrides evm.getLogsMaxAllowedRange for
+     * specific EVM networks (keyed by network ID, network alias, or wildcard
+     * pattern such as "evm:1" or "evm:*") for requests whose user is assigned to
+     * this budget. Exact network ID matches win over exact alias matches, which
+     * win over wildcard patterns; among multiple matching wildcards the smallest
+     * positive limit wins.
+     */
+    getLogsMaxAllowedRangeByNetwork?: {
         [key: string]: number;
     };
 }
@@ -1738,6 +1958,26 @@ export interface NetworkConfig {
      * network id are escaped; see CachePartitionKey.
      */
     cacheKeySuffix?: string;
+    /**
+     * MaxClientBatchSize caps how many requests one client JSON-RPC batch may
+     * address to this network. Unset inherits networkDefaults; unset there or
+     * 0 means no limit. An over-limit batch runs none of its requests.
+     * Distinct from upstream jsonRpc.batchMaxSize, which shapes the batches
+     * eRPC itself sends to an upstream.
+     */
+    maxClientBatchSize?: number;
+    /**
+     * MaxResponseBytes caps one upstream JSON-RPC response body in bytes,
+     * counted after gzip decompression (0 or unset = unlimited). Reading
+     * aborts as soon as the limit is crossed.
+     */
+    maxResponseBytes?: number;
+    /**
+     * PollDemandCooldown is how long the network's upstreams keep their state
+     * polls after its last client request on this instance (spec §6.8 poll
+     * demand).
+     */
+    pollDemandCooldown?: Duration;
 }
 /**
  * StaticResponseConfig declares a canned JSON-RPC response for a specific
@@ -1858,6 +2098,15 @@ export interface SvmNetworkConfig {
      */
     skipProcessedSlotProbe?: boolean;
     /**
+     * IdempotentTransactionBroadcast enables idempotency handling for SVM
+     * sendTransaction / sendRawTransaction. When enabled (default), preflight
+     * AlreadyProcessed rejections are converted into synthetic success responses
+     * carrying the signed transaction's first base58 signature so broadcast
+     * fan-out and client retries remain idempotent.
+     * Set to false to disable this behavior and return raw upstream errors.
+     */
+    idempotentTransactionBroadcast?: boolean;
+    /**
      * MaxFinalizedSlotLag bounds how many slots an upstream's FinalizedSlot may
      * trail the pool's highest FinalizedSlot before it is excluded from
      * consensus voting on finalized data. Only applied when a consensus policy
@@ -1921,6 +2170,14 @@ export interface SvmUpstreamConfig {
      * earliestBlockPlus. Unknown floor = unbounded.
      */
     blockAvailability?: SvmBlockAvailabilityConfig;
+    /**
+     * SkipStatePoller turns off background polling (getSlot, getHealth,
+     * getMaxShredInsertSlot, the first-available-slot probe) for this
+     * upstream, e.g. a fallback that bills every request. The upstream then
+     * has no known slot, which the slot filters treat as unknown, so it stays
+     * selectable. Genesis-hash validation (checkGenesisHash) still runs.
+     */
+    skipStatePoller?: boolean;
 }
 /**
  * SvmBlockAvailabilityConfig is the per-upstream declared slot window.
@@ -1960,6 +2217,13 @@ export interface EvmNetworkConfig {
      * hold the chain and follow reorgs.
      */
     chainTracker?: EvmChainTrackerConfig;
+    /**
+     * VirtualFilters configures eRPC-managed stateful EVM filters
+     * (eth_newFilter, eth_newBlockFilter, eth_getFilterChanges,
+     * eth_getFilterLogs, eth_uninstallFilter) backed by shared state, cache,
+     * and stateless upstream reads.
+     */
+    virtualFilters?: EvmVirtualFiltersConfig;
     getLogsMaxAllowedRange?: number;
     getLogsMaxAllowedAddresses?: number;
     getLogsMaxAllowedTopics?: number;
@@ -1992,6 +2256,23 @@ export interface EvmNetworkConfig {
      */
     traceFilterSplitConcurrency?: number;
     /**
+     * CallGasCap is the most gas one eth_call may use on this network: eRPC
+     * lowers a larger gas to it, as a node lowers it to its own cap. 0
+     * (default) takes the highest cap that CallGasCapQuorum of the network's
+     * upstreams give (upstreams[].evm.callGasCap, else measured); routing
+     * sends a call to those first. A value above it is a promise fewer
+     * upstreams keep, so it fails sooner when they are down.
+     */
+    callGasCap?: number;
+    /**
+     * CallGasCapQuorum is how many upstreams must give the default CallGasCap:
+     * an integer >= 1, or "majority" (floor(N/2)+1 of N). Unset uses
+     * DefaultServedTipQuorum (2), so one node's large cap is never promised
+     * alone. With fewer upstreams than the quorum, the cap is the one all of
+     * them give.
+     */
+    callGasCapQuorum?: number | 'majority';
+    /**
      * EnforceBlockAvailability controls whether the network should enforce per-upstream
      * block availability bounds (upper/lower) for methods by default. Method-level config may override.
      * When nil or true, enforcement is enabled.
@@ -2005,14 +2286,6 @@ export interface EvmNetworkConfig {
      * Default: 128 blocks.
      */
     maxRetryableBlockDistance?: number;
-    /**
-     * MarkEmptyAsErrorMethods lists methods for which an empty/null result from an upstream
-     * should be treated as a "missing data" error, triggering retry on other upstreams.
-     * This is useful for point-lookups (blocks, transactions, receipts, traces) where an
-     * empty result likely means the upstream hasn't indexed that data yet.
-     * Default includes common point-lookup methods like eth_getBlockByNumber, eth_getTransactionByHash, etc.
-     */
-    markEmptyAsErrorMethods?: string[];
     /**
      * LocalAnswers turns off eRPC's own answer for a method on this network:
      * `{net_peerCount: false}` routes net_peerCount to the upstreams. Every
@@ -2057,10 +2330,10 @@ export interface EvmNetworkConfig {
     idempotentTransactionBroadcast?: boolean;
     /**
      * EmptyResultConfidence sets how confirmed a concrete numeric block must be for an
-     * empty/null point-lookup result to be treated as retryable missing-data, versus a
-     * truthful "not yet produced/confirmed" empty returned without retrying. Applies to
-     * MarkEmptyAsErrorMethods when the RetryEmpty directive is on; tags and block-hash
-     * lookups never qualify, and it fails open when the head is unknown.
+     * absent/unverified-empty point-lookup result to be treated as retryable missing-data,
+     * versus a truthful "not yet produced/confirmed" empty returned without retrying.
+     * Applies when the RetryEmpty directive is on; tags and block-hash lookups never
+     * qualify, and it fails open when the head is unknown.
      *   - blockHead (default): retry empties for blocks at/below the latest head; a
      *     block above the head isn't produced yet → return the empty truthfully.
      *   - finalizedBlock: stricter — only retry empties for blocks at/below the
@@ -2104,6 +2377,45 @@ export interface EvmChainTrackerConfig {
     maxBackfill?: Duration;
 }
 /**
+ * EvmVirtualFiltersConfig configures eRPC-managed virtual EVM filters.
+ * When enabled, eRPC manages filter definitions and cursors in SharedStateRegistry
+ * (Redis across replicas, in-process map locally) instead of forwarding stateful
+ * filter RPCs to a single node. Empty polls short-circuit in memory with zero
+ * downstream calls; new blocks are served through the network's normal cache and
+ * multi-upstream eth_getLogs / eth_getBlockByNumber pipeline.
+ */
+export interface EvmVirtualFiltersConfig {
+    /**
+     * Enabled turns on eRPC-managed virtual filters on this network (default false).
+     */
+    enabled?: boolean;
+    /**
+     * Ttl is the sliding idle expiration of a filter cursor in shared state
+     * (default 5m, matching go-ethereum).
+     */
+    ttl?: Duration;
+    /**
+     * MaxBlockSpan caps how many blocks a single eth_getFilterChanges poll
+     * advances in one call (default 1000). A filter that fell further behind
+     * catches up smoothly across subsequent polls.
+     */
+    maxBlockSpan?: number;
+    /**
+     * ReorgWindow caps how many blocks back eth_getFilterChanges walks when a
+     * cursor's recorded block hash diverges from the canonical chain (default
+     * matches evm.chainTracker.reorgWindow, 32).
+     */
+    reorgWindow?: number;
+    /**
+     * FollowCacheHead clamps virtual filter target heads to the network's
+     * head-aware cache connector (CacheHead) while fresh, so steady-state
+     * polls stay inside the cache's live window instead of overshooting into
+     * upstreams. Nil/true: enabled when a CacheHead exists; false: track the
+     * network's served tip directly.
+     */
+    followCacheHead?: boolean;
+}
+/**
  * EvmServedTipConfig controls how the network derives the "latest"/"finalized"
  * block it advertises (and enforces) from its upstreams.
  * Both axes use one rule: among the eligible (selection-policy), non-syncing
@@ -2144,15 +2456,17 @@ export interface EvmServedTipConfig {
     guaranteedFor?: string[];
     /**
      * MaxRegressionBlocks is how far below the corroborated LIVE upstream head
-     * (the second-highest live head) the pick may fall before it is treated as
-     * a poisoned ballot rather than as reality. While a pick is below that
-     * bound the network keeps serving its last corroborated pick (in-process,
-     * for at most one minute, then it fails open and serves the pick as
-     * computed). 0 uses DefaultToleratedBlockHeadRollback (1024) — the same
-     * rollback tolerance the state poller and health tracker apply to a
-     * retreating head, so all three layers agree on what counts as a genuine
-     * deep correction. -1 disables the regression guard entirely; no other
-     * negative value is accepted.
+     * (the second-highest live head) the finalized pick may fall before it is
+     * treated as a poisoned ballot rather than as reality. While a pick is
+     * below that bound the network keeps serving its last corroborated pick
+     * (in-process, for at most one minute, then it fails open and serves the
+     * pick as computed). 0 uses DefaultToleratedBlockHeadRollback (1024) - the
+     * same rollback tolerance the state poller and health tracker apply to a
+     * retreating head - widened to twice the lane's typical finality step
+     * (the lower median of its last eight finalized advances), so a chain
+     * that finalizes in larger batches does not hold when one voter lags a
+     * batch. -1 disables the regression guard entirely; no other negative
+     * value is accepted.
      */
     maxRegressionBlocks?: number;
     /**
@@ -2528,6 +2842,17 @@ export interface MetricsCustomizationConfig {
 export interface MetricLabelCustomizationConfig {
     subject: string;
     action: 'keep' | 'drop';
+    /**
+     * When applies the rule only to series whose value of each named label is
+     * one of the listed values, e.g. `{category: [eth_call], network: [evm-a]}`.
+     * Values are matched exactly against the label's full value, before any
+     * rule drops it, so a key may name a dropped label. A label some series keep
+     * stays on the family; series that drop it carry it as "" and collapse
+     * together as an unconditional drop collapses them.
+     */
+    when?: {
+        [key: string]: string[];
+    };
 }
 /**
  * RateLimitStoreConfig defines where rate limit counters are stored
@@ -2650,10 +2975,11 @@ export interface IntegritySettings {
      * rejects feed — for the selection policy to act on (e.g. the
      * misbehaviorRateAbove predicate); absence of proof has no effect at all,
      * and ObserveOnly suppresses the misbehavior recording like every other
-     * integrity effect. Requires follow to be enabled (the verified header is
-     * the trust anchor). Off by default. The "latest" tag-state probe behind
-     * the tag-state gate runs on every network from its first client
-     * request, whatever this says.
+     * integrity effect. These pinned probes require follow to be enabled
+     * (the verified header is the trust anchor). Off by default. On, it also
+     * runs, from the network's first client request, the "latest" tag-state
+     * probe behind the tag-state gate, with or without follow; off, no probe
+     * runs and that gate skips no upstream.
      */
     stateProbe?: IntegrityStateProbeConfig;
     /**
@@ -2725,6 +3051,17 @@ export interface IntegrityConfig {
     profiles?: {
         [key: string]: IntegritySettings | undefined;
     };
+    /**
+     * TrustUnverifiedEmptyBlockHeaders opts an opaque-header chain (where no
+     * header format has reproduced any block hash, e.g. Flow EVM) into
+     * accepting empty block-collection arrays (eth_getBlockReceipts,
+     * debug_traceBlockByNumber, arbtrace_block) on pinned
+     * transactionsRoot == EmptyTrieRoot and gasUsed == 0 alone. Lives on
+     * IntegrityConfig (not IntegritySettings) so per-request profiles cannot
+     * mix strict and lenient callers across multiplexing and cache; ignored
+     * once any header on the network verifies. Default false.
+     */
+    trustUnverifiedEmptyBlockHeaders?: boolean;
 }
 /**
  * IntegrityCheckConfig overrides a single check by its catalog id.
@@ -2843,6 +3180,11 @@ export declare const UpstreamOutcomeBreakerOpen: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeCancelled: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeTimeout: UpstreamAttemptOutcome;
 export declare const UpstreamOutcomeSkipped: UpstreamAttemptOutcome;
+/**
+ * The upstream answered that it does not serve this method or feature
+ * (ErrEndpointUnsupported). It is not a server fault: the breaker ignores it.
+ */
+export declare const UpstreamOutcomeUnsupported: UpstreamAttemptOutcome;
 /**
  * UpstreamSelectionReason describes WHY a particular upstream was
  * selected for a given attempt. Operators use this to debug skew in
@@ -2976,10 +3318,129 @@ export interface ExecStateSnapshot {
     consensuspolicy: string;
     startedat: any;
 }
+/**
+ * HistoryEvidence is what an architecture tells the consensus history waivers
+ * (waiveAgreementOnEmptyOutsideRetention, waiveAgreementOnMissingData) about
+ * where data sits on its chain. A block is the chain's height unit: an EVM
+ * block number, an SVM slot. Every method fails closed: it answers 0, false or
+ * "" when it cannot tell, and the waiver then holds the quota.
+ */
+export type HistoryEvidence = any;
+/**
+ * MeshConfig enables the opt-in generic peer-to-peer mesh across eRPC instances.
+ * Discovery (static, dns, kubernetes), transport (direct HTTP/2 or redis fallback),
+ * and domain pipelines (chain tracker, state pollers, health hints) are decoupled.
+ */
+export interface MeshConfig {
+    enabled?: boolean;
+    instanceId?: string;
+    region?: string;
+    zone?: string;
+    listen?: string;
+    advertise?: string;
+    followerOnly?: boolean;
+    auth?: MeshAuthConfig;
+    tls?: TLSConfig;
+    discovery?: MeshDiscoveryConfig;
+    transport?: MeshTransportConfig;
+    pipelines?: MeshPipelinesConfig;
+}
+export interface MeshAuthConfig {
+    token?: string;
+}
+export interface MeshDiscoveryConfig {
+    driver?: string;
+    refreshInterval?: Duration;
+    static?: MeshStaticDiscovery;
+    dns?: MeshDNSDiscovery;
+    kubernetes?: MeshKubernetesDiscovery;
+}
+export interface MeshStaticDiscovery {
+    peers?: (MeshStaticPeer | undefined)[];
+}
+export interface MeshStaticPeer {
+    id?: string;
+    addr?: string;
+    region?: string;
+    zone?: string;
+}
+export interface MeshDNSDiscovery {
+    hostname?: string;
+    port?: number;
+    recordType?: string;
+}
+export interface MeshKubernetesDiscovery {
+    apiServer?: string;
+    namespace?: string;
+    service?: string;
+    labelSelector?: string;
+    portName?: string;
+    port?: number;
+}
+export interface MeshTransportConfig {
+    driver?: string;
+    direct?: MeshDirectTransportConfig;
+    redis?: MeshRedisTransportConfig;
+}
+export interface MeshDirectTransportConfig {
+    requestTimeout?: Duration;
+    crossRegionTimeout?: Duration;
+    pushTimeout?: Duration;
+    maxPushBytes?: number;
+    maxStoreBytes?: number;
+    directFanoutLimit?: number;
+    gossipFanout?: number;
+    circuitBreakerThreshold?: number;
+    circuitBreakerCooldown?: Duration;
+}
+export interface MeshRedisTransportConfig {
+    keyPrefix?: string;
+    requestTimeout?: Duration;
+    connector?: ConnectorConfig;
+}
+export interface MeshPipelinesConfig {
+    chainTracker?: MeshChainTrackerPipelineConfig;
+    statePollers?: MeshStatePollersPipelineConfig;
+    healthHints?: MeshHealthHintsPipelineConfig;
+}
+export interface MeshChainTrackerPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    serveHeldAnswers?: boolean;
+    scope?: string;
+    receiptsTtl?: Duration;
+}
+export interface MeshStatePollersPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    evmLatest?: boolean;
+    evmFinalized?: boolean;
+    evmFinalizedObserveOnly?: boolean;
+    svmSlots?: boolean;
+    svmSlotsObserveOnly?: boolean;
+    demandHeartbeats?: boolean;
+    leaseTtl?: Duration;
+    fallbackAfter?: Duration;
+}
+export interface MeshHealthHintsPipelineConfig {
+    enabled?: boolean;
+    observeOnly?: boolean;
+    publishInterval?: Duration;
+    cordonTtl?: Duration;
+    rangeLimitTtl?: Duration;
+    minPeerQuorum?: number;
+}
 export type NetworkArchitecture = string;
 export declare const ArchitectureEvm: NetworkArchitecture;
 export declare const ArchitectureSvm: NetworkArchitecture;
 export type Network = any;
+/**
+ * RateLimitBudgetResolver is an optional interface implemented by networks
+ * backed by a rate-limiter registry so architecture hooks can inspect
+ * budget-scoped request policies (such as getLogsMaxAllowedRange) in O(1)
+ * without importing the upstream package.
+ */
+export type RateLimitBudgetResolver = any;
 /**
  * EvmNetwork is the EVM-specific view of a Network. Callers read the head
  * through EvmHeadOf, which type-asserts and degrades to the zero Head.
@@ -3014,8 +3475,8 @@ export interface EvmHead {
      */
     leader: Upstream;
     /**
-     * Ceiling is the raw max report of the lane's counted upstreams, 0
-     * while any of them has none.
+     * Ceiling is the raw max report of the lane's counted upstreams, at
+     * least Latest, which exists; 0 while any of them has none.
      */
     ceiling: number;
     /**
@@ -3025,6 +3486,15 @@ export interface EvmHead {
      */
     oldestreportat: any;
     /**
+     * Reach and ReachAt are the counted report that puts the chain
+     * furthest once the blocks it made since each report are counted:
+     * Reach its head, ReachAt when its evidence was taken; zero ReachAt
+     * while a report has none. The refusal rule's near future reads them
+     * (ReachNow): no counted upstream can hold a block far above it.
+     */
+    reach: number;
+    reachat: any;
+    /**
      * CeilingPeak is the highest Ceiling this instance published for the
      * lane, and CeilingFellAt when Ceiling last fell below the one before
      * it: a cursor between the two heights names a block no upstream
@@ -3032,6 +3502,13 @@ export interface EvmHead {
      */
     ceilingpeak: number;
     ceilingfellat: any;
+    /**
+     * Anchored is set when the read follows the cache's fresh head
+     * (evm.servedTip.followCacheHead): Latest is at most that head, and a
+     * read of latest is served from the cache or by number, never sent to
+     * an upstream as the tag. Unset with no cache head, or a stale one.
+     */
+    anchored: boolean;
 }
 /**
  * HeadRule is the refusal rule's row for block N on a request (spec §6.4).
@@ -3074,19 +3551,22 @@ export interface HeadRefusal {
      */
     latest: number;
     /**
-     * Ceiling is the ceiling Block was decided against: the one the Ask
-     * returned when Refreshed.
+     * Ceiling is the ceiling Block was decided against: the one the
+     * near-future wait saw when Waited.
      */
     ceiling: number;
-    /**
-     * Refreshed: N was decided again after its stale reports were Asked.
-     */
-    refreshed: boolean;
     /**
      * Waited: N, near the ceiling, waited up to W for it (spec §6.4 near
      * future).
      */
     waited: boolean;
+    /**
+     * Held: Block is pinned in the lane's view, so it exists; only who
+     * holds it is open. Nothing Asks an upstream for it: each attempt
+     * waits for the upstream that most likely holds it soonest (spec §6.4
+     * held).
+     */
+    held: boolean;
 }
 /**
  * RefusalLeg is one execution of a request: a consensus slot, a hedge
@@ -3116,6 +3596,31 @@ export declare const MissFinal: MissVerdict;
 export type SvmNetwork = Network;
 export type QuantileTracker = any;
 export type TrackedMetrics = any;
+/**
+ * ResultPresence classifies the semantic presence of a JSON-RPC result value
+ * (HTTP 200 / non-error response) given the RPC method that produced it.
+ * Replacing the old syntax-only IsBytesEmptyish heuristic (which treated
+ * valid scalar zeros like "0x0" and "0x" identically to null), ResultPresence
+ * distinguishes three fundamentally different outcomes:
+ *   - ResultPresent: a complete, authoritative answer — including valid scalar
+ *     zeros ("0x0", "0x00...0", "0x", 0, false, ""), non-empty objects/arrays,
+ *     and any unlisted/unknown method (safe by default).
+ *   - ResultEmptySet: an empty JSON array ("[]") returned by a collection
+ *     method (range queries or block-scoped receipt/trace collections).
+ *   - ResultAbsent: JSON null, empty result bytes, or an empty JSON object
+ *     ("{}") on a point-object lookup — meaning the upstream has no data for
+ *     the requested entity.
+ */
+export type ResultPresence = number;
+export declare const ResultPresent: ResultPresence;
+export declare const ResultEmptySet: ResultPresence;
+export declare const ResultAbsent: ResultPresence;
+/**
+ * ShadowPresenceError is the presence label emitted on shadow comparison
+ * telemetry when either the primary or shadow request returned an error
+ * instead of a JSON-RPC result.
+ */
+export declare const ShadowPresenceError = "error";
 /**
  * ServedTipPick is the picker's output.
  */

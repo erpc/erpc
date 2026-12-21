@@ -3,13 +3,16 @@ package realworld
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/erpc/erpc/test/chainsim"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/rpc"
 	"google.golang.org/grpc/codes"
 )
 
@@ -371,7 +374,8 @@ func c15() spec {
 // OUT_OF_RANGE; and no read is answered from the old chain, though its
 // finalized block was cached permanently. A read of an old-chain block
 // at or below the Latest the regression guard holds may count
-// served_missing; no other may (§6.4, §14, §10.1, §10.2; §17; §19 C16).
+// served_missing, and tap_promise_broken while the old pins stand; no
+// other may (§6.4, §14, §10.1, §10.2; §17; §19 C16).
 func c16() spec {
 	return spec{name: "C16", cache: true, bound: healthyDelivery, sim: chainsim.Config{First: c16First},
 		allow: []string{"ws:logs-end", "ws:jump", "grpc:OutOfRange"},
@@ -428,9 +432,10 @@ func c16() spec {
 			// Below the old tip by more than reorgWindow: the old tree,
 			// held while its top is inside maxBackfill, no longer holds it.
 			dead := s.chain.CanonAt(was.Number - 2*reorgWindow)
-			missing0 := make([]float64, len(s.h.pods))
+			missing0, promise0 := make([]float64, len(s.h.pods)), make([]float64, len(s.h.pods))
 			for pod := range s.h.pods {
 				missing0[pod], _ = s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "served_missing"})
+				promise0[pod], _ = s.metric(pod, "erpc_tap_promise_broken_total", nil)
 			}
 			at := time.Now()
 			ex := s.excuse(-1, at)
@@ -468,8 +473,10 @@ func c16() spec {
 			time.Sleep(time.Until(last.Add(liveBound)))
 			for pod := range s.h.pods {
 				v, _ := s.metric(pod, "erpc_head_refusal_total", map[string]string{"rule": "served_missing"})
-				s.logf("pod-%d: %v served_missing while the guard held Latest", pod+1, v-missing0[pod])
+				p, _ := s.metric(pod, "erpc_tap_promise_broken_total", nil)
+				s.logf("pod-%d: %v served_missing, %v tap_promise_broken while the guard held Latest", pod+1, v-missing0[pod], p-promise0[pod])
 				s.owe(pod, "served_missing", v-missing0[pod])
+				s.owe(pod, "tap_promise_broken", p-promise0[pod])
 			}
 			// Taps restart once the pins re-anchor, after Latest follows,
 			// within c16Follow; ws logs then close 1013 over
@@ -705,5 +712,493 @@ func c18() spec {
 			}
 			s.requireReorgsTold()
 			s.blocks(25)
+		}}
+}
+
+// C20 bounds (§19 C20): the null rounds in a row, each run c20Gap blocks
+// after the last, then the fork case, then c20Tail blocks, so the vendors'
+// finalized tag (chainsim.FinalizedLag below the head) passes every null
+// height. Reads of latest, eth_blockNumber, finalized and safe every
+// c20ReadEvery per pod. c20Behind: canonical blocks above the served
+// latest at its answer, the baseline's lag with host slack. c20NullRead: a
+// read of a null height answers the upstream's code 12 within it, never a
+// wait (§6.5 View). c20Forked serves the fork with a null round for
+// c20ForkBlocks blocks.
+var c20Runs = []int{1, 2}
+
+const (
+	c20Gap        = 40
+	c20Tail       = chainsim.FinalizedLag + 30
+	c20ReadEvery  = 100 * time.Millisecond
+	c20Behind     = 8
+	c20NullRead   = time.Second
+	c20NullCode   = 12
+	c20Forked     = "ws-b"
+	c20ForkBlocks = 10
+)
+
+// C20: a Filecoin chain whose nodes answer as Lotus does, with a null
+// round, then two in a row: block N+1 names N−1 as its parent. Every tap
+// gets N−1 then N+1, linked, within the delivery bound; latest stays
+// within c20Behind blocks of the chain; no tag read (latest,
+// eth_blockNumber, finalized, safe) answers a null height; a read of the
+// null height answers the upstream's code 12 within c20NullRead; header
+// fetch errors grow by at most one sweep per null height on each pod.
+// Then the fork case: c20Forked alone serves a fork where height e was a
+// null round, so it answers e with code 12, while the other vendors serve
+// the canonical block at e. The canonical chain wins: latest stays within
+// c20Behind of the canonical head, reads by number of e and the heights
+// above it answer the canonical blocks, and every tap gets the canonical
+// blocks from e−1 on, in order, no fork block among them (§6.5 rules 1
+// and 2, View; §9; §10.1; §19 C20).
+func c20() spec {
+	return spec{name: "C20", bound: healthyDelivery, sim: chainsim.Config{Lotus: true}, body: func(s *scenario) {
+		s.blocks(20)
+		fetchErrors := func(pod int) float64 {
+			v, _ := s.metric(pod, "erpc_chain_tracker_fetch_total", map[string]string{"kind": "header", "outcome": "error"})
+			return v
+		}
+		errors0 := make([]float64, len(s.h.pods))
+		for pod := range s.h.pods {
+			errors0[pod] = fetchErrors(pod)
+		}
+		ctx, stop := context.WithCancel(s.ctx)
+		var readers sync.WaitGroup
+		worst := make([]uint64, len(s.h.pods))
+		for pod := range s.h.pods {
+			readers.Go(func() {
+				for ctx.Err() == nil {
+					worst[pod] = max(worst[pod], c20Read(s, pod))
+					sleepCtx(ctx, c20ReadEvery)
+				}
+			})
+		}
+		var nulls []uint64
+		for _, k := range c20Runs {
+			below := s.chain.Tip()
+			s.chain.NullRounds(k)
+			for s.chain.Tip() == below {
+				s.chain.WaitTicks(1)
+			}
+			above := s.chain.Tip()
+			if above.ParentHash() != below.Hash || above.Number != below.Number+uint64(k)+1 {
+				s.violate("harness", "block %d does not follow %d across %d null rounds", above.Number, below.Number, k)
+			}
+			s.logf("null rounds %d…%d: %d %s names %d %s", below.Number+1, above.Number-1, above.Number, short(above.Hash), below.Number, short(below.Hash))
+			for n := below.Number + 1; n < above.Number; n++ {
+				nulls = append(nulls, n)
+				for pod := range s.h.pods {
+					c20ReadNull(s, pod, n)
+				}
+			}
+			s.blocks(c20Gap)
+		}
+		canon, f := s.chain.StartNullSplit(s.vendors[c20Forked])
+		e := canon.Number
+		// e is a null height on the fork: one sweep there too.
+		nulls = append(nulls, e)
+		s.logf("%s on a fork where %d was a null round; the canonical chain has %d %s", s.upstream(c20Forked), e, e, short(canon.Hash))
+		s.blocks(c20ForkBlocks)
+		// The fork's block above its null round names e−1, so a pod that
+		// let the null at e stop canonical e+1 from linking serves the fork.
+		for pod := range s.h.pods {
+			for n := e; n <= e+c20ForkBlocks/2; n++ {
+				want := s.chain.CanonAt(n)
+				if got := s.blockAnswer(pod, "", "eth_getBlockByNumber", hexutil.EncodeUint64(n), false); s.blockOf(got) != want {
+					s.violate(s.name, "pod-%d: block %d by number answered %s, not the canonical %s", pod+1, n, got, short(want.Hash))
+				}
+			}
+		}
+		s.chain.EndFork(f)
+		s.logf("%s back on the canonical chain", s.upstream(c20Forked))
+		s.blocks(c20Tail)
+		c20RequireCanon(s, e-1, e+c20ForkBlocks)
+		stop()
+		readers.Wait()
+		for pod := range s.h.pods {
+			if worst[pod] > c20Behind {
+				s.violate(s.name, "pod-%d: latest stood %d blocks behind the chain, bound %d", pod+1, worst[pod], c20Behind)
+			}
+			if d := fetchErrors(pod) - errors0[pod]; d > float64(len(nulls)) {
+				s.violate(s.name, "pod-%d: %v header fetch errors over %d null heights, at most one sweep each", pod+1, d, len(nulls))
+			} else {
+				s.logf("pod-%d: header fetch errors +%v over %d null heights; latest at most %d behind", pod+1, d, len(nulls), worst[pod])
+			}
+		}
+	}}
+}
+
+// c20Read reads latest, eth_blockNumber, finalized and safe on pod once.
+// Each must answer a block, never a null height; it returns how many
+// canonical blocks stood above the served latest when it answered, above
+// its newest canonical ancestor for a fork block.
+func c20Read(s *scenario, pod int) (behind uint64) {
+	for _, tag := range []string{"latest", "finalized", "safe"} {
+		var b headJSON
+		if err := s.call(pod, &b, "eth_getBlockByNumber", tag, false); err != nil {
+			if s.ctx.Err() == nil {
+				s.violate(s.name, "pod-%d: %s: %v", pod+1, tag, err)
+			}
+			continue
+		}
+		n := uint64(b.Number)
+		if s.chain.NullAt(n) {
+			s.violate(s.name, "pod-%d: %s answered %d, a null round", pod+1, tag, n)
+		}
+		if tag == "latest" {
+			x := s.chain.Block(b.Hash)
+			for x != nil && x.Minority() {
+				x = x.Parent
+			}
+			if x != nil {
+				n = x.Number
+			}
+			tip := s.chain.Tip().Number
+			for x := s.chain.CanonAfter(n); x != nil && x.Number <= tip; x = s.chain.CanonAfter(x.Number) {
+				behind++
+			}
+		}
+	}
+	var bn hexutil.Uint64
+	if err := s.call(pod, &bn, "eth_blockNumber"); err == nil && s.chain.NullAt(uint64(bn)) {
+		s.violate(s.name, "pod-%d: eth_blockNumber answered %d, a null round", pod+1, uint64(bn))
+	}
+	return behind
+}
+
+// c20RequireCanon fails every tap whose deliveries from height from to to
+// are not the canonical blocks there, in order, each once.
+func c20RequireCanon(s *scenario, from, to uint64) {
+	var want []hash
+	for x := s.chain.CanonAt(from); x != nil && x.Number <= to; x = s.chain.CanonAfter(x.Number) {
+		want = append(want, x.Hash)
+	}
+	var cs []*clientBase
+	for _, c := range s.heads {
+		cs = append(cs, &c.clientBase)
+	}
+	for _, g := range s.grpcs {
+		cs = append(cs, &g.clientBase)
+	}
+	for _, c := range cs {
+		c.mu.Lock()
+		var got []delivery
+		for _, d := range c.deliveries {
+			if d.number >= from && d.number <= to {
+				got = append(got, d)
+			}
+		}
+		c.mu.Unlock()
+		for i, d := range got {
+			if i >= len(want) || d.hash != want[i] {
+				s.violate(c.name, "pod-%d: delivery %d in %d…%d is %d %s, not the canonical block (fork block: %v)", d.pod+1, i+1, from, to, d.number, short(d.hash), s.chain.Block(d.hash) != nil && s.chain.Block(d.hash).Minority())
+				break
+			}
+		}
+		if len(got) < len(want) {
+			s.violate(c.name, "got %d of the %d canonical blocks %d…%d", len(got), len(want), from, to)
+		} else {
+			s.logf("%s: canonical blocks %d…%d in order", c.name, from, to)
+		}
+	}
+}
+
+// c20ReadNull reads null height n by number on pod: the upstream's answer,
+// code c20NullCode, within c20NullRead.
+func c20ReadNull(s *scenario, pod int, n uint64) {
+	start := time.Now()
+	var raw json.RawMessage
+	err := s.call(pod, &raw, "eth_getBlockByNumber", hexutil.EncodeUint64(n), false)
+	took := time.Since(start)
+	var re rpc.Error
+	switch {
+	case err == nil:
+		s.violate(s.name, "pod-%d: null round %d answered %.100s, not the upstream's error", pod+1, n, raw)
+	case !errors.As(err, &re) || re.ErrorCode() != c20NullCode:
+		s.violate(s.name, "pod-%d: null round %d answered %v, not the upstream's code %d", pod+1, n, err, c20NullCode)
+	case took > c20NullRead:
+		s.violate(s.name, "pod-%d: null round %d answered after %s, bound %s", pod+1, n, took.Round(time.Millisecond), c20NullRead)
+	default:
+		s.logf("pod-%d: null round %d answered %q in %s", pod+1, n, err, took.Round(time.Millisecond))
+	}
+}
+
+// Bounds of C21 (§19 C21): 3 vendors polled every c21Poll, a network
+// pollDemandCooldown of c21Cooldown; one eth_blockNumber, no client for
+// c21Quiet, then one eth_blockNumber and an eth_getBlockByNumber(latest)
+// every c21TagEvery for c21Woken.
+const (
+	c21Poll     = 30 * time.Second
+	c21Cooldown = 2 * time.Minute
+	c21Quiet    = 10 * time.Minute
+	c21TagEvery = 45 * time.Second
+	c21Woken    = 5 * time.Minute
+	// c21MinPolls: every upstream polls every c21Poll for the cooldown
+	// after the first read (§6.8 full poll, poll demand); the first tick
+	// may fall a full interval after the read.
+	c21MinPolls = int(c21Cooldown/c21Poll) - 1
+	// c21QuietBy: the first tick after the cooldown finds the demand gone
+	// and the spell begins (§6.8 poll demand), plus the tracker's processing.
+	c21QuietBy = c21Cooldown + c21Poll + healthyDelivery
+	// c21WakeWait: the read that ends the spell waits for the idle edge's
+	// fetch at most W (§6.8 quiet spell, §7 family 1), plus the tracker's
+	// processing.
+	c21WakeWait = healthyDelivery
+	// c21Sample is harness: how often pod-1's poll counters and gauges are
+	// scraped; c21PollSlack: a counter move is seen up to a sample late, so
+	// two polls an interval apart may read up to two samples closer.
+	c21Sample    = time.Second
+	c21PollSlack = 2 * c21Sample
+)
+
+// c21Vendors are C21's 3 vendors, each one HTTP upstream: no source
+// pushes, so only polls, the block clock and the reads' own fetches move a
+// head.
+var c21Vendors = []vendorSpec{
+	{"http-a", "vendor-a", false}, {"http-b", "vendor-b", false}, {"http-c", "vendor-c", false},
+}
+
+// c21Counters are the poll counters of C21's upstreams.
+var c21Counters = []string{"erpc_upstream_latest_block_polled_total", "erpc_upstream_finalized_block_polled_total"}
+
+// C21: poll demand's quiet spell and wake (§6.8 full poll, poll demand,
+// quiet spell, no alert from quiet; §7 family 1; §19 C21). No client opens
+// a tap, integrity is off (no follow tap), so only client requests make
+// demand; pod-2 gets no client request at all. Long tier: the spell alone
+// is c21Quiet.
+func c21() spec {
+	upEvm := map[string]map[string]interface{}{}
+	for _, v := range c21Vendors {
+		upEvm[v.key] = map[string]interface{}{"statePollerInterval": c21Poll.String()}
+	}
+	return spec{name: "C21", long: true, idle: true, bound: healthyDelivery, vendors: c21Vendors, upEvm: upEvm,
+		network: map[string]interface{}{"pollDemandCooldown": c21Cooldown.String()},
+		clients: func(*scenario) {},
+		body: func(s *scenario) {
+			match := func(labels map[string]string) map[string]string {
+				m := map[string]string{"project": s.project, "network": s.network()}
+				for k, v := range labels {
+					m[k] = v
+				}
+				return m
+			}
+			// counts are pod's poll counters by "name upstream", nil when
+			// the scrape fails or a counter has no series: an absent
+			// series would read as a flat 0.
+			counts := func(pod int) map[string]float64 {
+				ss, err := s.h.pods[pod].scrape()
+				if err != nil {
+					return nil
+				}
+				out := map[string]float64{}
+				for _, name := range c21Counters {
+					for _, v := range c21Vendors {
+						up := s.upstream(v.key)
+						n, found := sumOf(ss, name, match(map[string]string{"upstream": up}))
+						if !found {
+							return nil
+						}
+						out[name+" "+up] = n
+					}
+				}
+				return out
+			}
+			total := func(c map[string]float64) (n float64) {
+				for _, v := range c {
+					n += v
+				}
+				return n
+			}
+			// pod-2's boot poll ended with its confirmed head (waitServing);
+			// its finalized part runs beside the latest one.
+			time.Sleep(2 * liveBound)
+			idle0 := counts(1)
+			s.logf("pod-2 after its boot poll: %v", idle0)
+
+			// Every move of pod-1's poll counters, as seen by a scrape.
+			type move struct {
+				at time.Time
+				n  float64
+			}
+			moves := map[string][]move{}
+			stop := make(chan struct{})
+			sampled := make(chan struct{})
+			go func() {
+				defer close(sampled)
+				prev := counts(0)
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(c21Sample):
+					}
+					cur := counts(0)
+					if cur == nil {
+						continue
+					}
+					now := time.Now()
+					for k, v := range cur {
+						if prev != nil && v > prev[k] {
+							moves[k] = append(moves[k], move{now, v - prev[k]})
+						}
+					}
+					prev = cur
+				}
+			}()
+			// age is how long before sent the chain had moved past n.
+			age := func(n uint64, sent time.Time) time.Duration {
+				if next := s.chain.CanonAt(n + 1); next != nil && next.MintedAt.Before(sent) {
+					return sent.Sub(next.MintedAt)
+				}
+				return 0
+			}
+
+			// One eth_blockNumber, then no client for c21Quiet.
+			t0 := time.Now()
+			var bn hexutil.Uint64
+			if err := s.call(0, &bn, "eth_blockNumber"); err != nil {
+				s.violate(s.name, "pod-1: the first eth_blockNumber: %v", err)
+			}
+			s.logf("pod-1: first eth_blockNumber answered %d", uint64(bn))
+			if v, ok := s.waitMetric(0, "erpc_network_poll_demand", nil, c21WakeWait, func(v float64) bool { return v == 1 }); !ok {
+				s.violate(s.name, "pod-1: erpc_network_poll_demand %v after the first client request, not 1", v)
+			}
+			time.Sleep(time.Until(t0.Add(c21Cooldown)))
+			if v, ok := s.waitMetric(0, "erpc_network_poll_demand", nil, time.Until(t0.Add(c21QuietBy)), func(v float64) bool { return v == 0 }); !ok {
+				s.violate(s.name, "pod-1: erpc_network_poll_demand still %v %s after the only client request (cooldown %s)", v, c21QuietBy, c21Cooldown)
+			}
+			quietAt := time.Now()
+			s.logf("pod-1: quiet spell from %s after the first read", quietAt.Sub(t0).Round(time.Second))
+			// A poll its tick sent just before the spell began counts at
+			// once; one more W lets it start.
+			time.Sleep(c21WakeWait)
+			spell0 := counts(0)
+			gauges := 0
+			for time.Now().Before(t0.Add(c21Quiet)) {
+				ss, err := s.h.pods[0].scrape()
+				if err != nil {
+					s.violate(s.name, "pod-1: scrape %s into the quiet spell: %v", time.Since(quietAt).Round(time.Second), err)
+				} else {
+					gauges++
+					for _, g := range []struct {
+						name   string
+						labels map[string]string
+					}{
+						{"erpc_network_poll_demand", nil},
+						{"erpc_chain_tracker_confirm_lag_blocks", nil},
+						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "latest"}},
+						{"erpc_network_served_tip_lag_blocks", map[string]string{"axis": "finalized"}},
+					} {
+						switch v, found := sumOf(ss, g.name, match(g.labels)); {
+						case !found:
+							s.violate(s.name, "pod-1: %s%v has no series %s into the quiet spell, not 0", g.name, g.labels, time.Since(quietAt).Round(time.Second))
+						case v != 0:
+							s.violate(s.name, "pod-1: %s%v is %v %s into the quiet spell, not 0", g.name, g.labels, v, time.Since(quietAt).Round(time.Second))
+						}
+					}
+				}
+				time.Sleep(c21Sample)
+			}
+			spell1 := counts(0)
+			if spell0 == nil || spell1 == nil {
+				s.violate(s.name, "pod-1: poll counters not scraped around the quiet spell: %v, %v", spell0, spell1)
+			}
+			for k, v := range spell1 {
+				if d := v - spell0[k]; d != 0 {
+					s.violate(s.name, "pod-1: %s moved %v in the quiet spell (%s)", k, d, time.Since(quietAt).Round(time.Second))
+				}
+			}
+			s.logf("pod-1: quiet spell of %s: %d gauge scrapes, poll counters flat at %v", time.Since(quietAt).Round(time.Second), gauges, spell1)
+			if gauges == 0 {
+				s.violate(s.name, "pod-1: no scrape in the quiet spell")
+			}
+
+			// The wake: one eth_blockNumber, then eth_getBlockByNumber(latest)
+			// every c21TagEvery for c21Woken.
+			bench0, _ := s.metric(0, "erpc_upstream_head_benched_total", nil)
+			refused := func() float64 {
+				v, _ := s.metric(0, "erpc_upstream_tag_state_all_stale_total", map[string]string{"outcome": "refused"})
+				return v
+			}
+			refused0 := refused()
+			// The view is c21Quiet old: a head number read waits for the idle
+			// edge's fetch like a tag read (§7 family 1), so it answers fresh.
+			wake := time.Now()
+			err := s.call(0, &bn, "eth_blockNumber")
+			took := time.Since(wake)
+			switch {
+			case err != nil:
+				s.violate(s.name, "pod-1: eth_blockNumber at the wake: %v", err)
+			case took > c21WakeWait:
+				s.violate(s.name, "pod-1: eth_blockNumber at the wake answered after %s, more than W %s", took.Round(time.Millisecond), c21WakeWait)
+			case age(uint64(bn), wake) > liveBound:
+				s.violate(s.name, "pod-1: eth_blockNumber at the wake answered %d, %s old at the send (tip %d), more than W %s", uint64(bn), age(uint64(bn), wake).Round(time.Millisecond), s.chain.Tip().Number, liveBound)
+			default:
+				s.logf("pod-1: eth_blockNumber at the wake answered %d in %s, %s old at the send", uint64(bn), took.Round(time.Millisecond), age(uint64(bn), wake).Round(time.Millisecond))
+			}
+			for i := 0; time.Since(wake) < c21Woken; i++ {
+				if i > 0 {
+					time.Sleep(c21TagEvery)
+				}
+				sent := time.Now()
+				var b headJSON
+				err := s.call(0, &b, "eth_getBlockByNumber", "latest", false)
+				took := time.Since(sent)
+				if err != nil {
+					s.violate(s.name, "pod-1: eth_getBlockByNumber(latest) %s after the wake: %v", sent.Sub(wake).Round(time.Second), err)
+					continue
+				}
+				n := uint64(b.Number)
+				if a := age(n, sent); a > liveBound {
+					s.violate(s.name, "pod-1: eth_getBlockByNumber(latest) %s after the wake answered %d, %s old at the send, more than W %s", sent.Sub(wake).Round(time.Second), n, a.Round(time.Millisecond), liveBound)
+				}
+				s.logf("pod-1: eth_getBlockByNumber(latest) %s after the wake answered %d in %s, %s old at the send", sent.Sub(wake).Round(time.Second), n, took.Round(time.Millisecond), age(n, sent).Round(time.Millisecond))
+			}
+			if v, _ := s.metric(0, "erpc_upstream_head_benched_total", nil); v != bench0 {
+				s.violate(s.name, "pod-1: erpc_upstream_head_benched_total moved %v -> %v from the wake on", bench0, v)
+			}
+			if v := refused(); v != refused0 {
+				s.violate(s.name, "pod-1: %v tag reads refused all stale from the wake on", v-refused0)
+			}
+			close(stop)
+			<-sampled
+
+			// At most one poll per upstream per c21Poll, by the finalized
+			// counter: only a poll fetches finalized. The latest counter also
+			// counts the block clock's and the reads' own head fetches, which
+			// are not polls (§6.8 full poll, block clock), so it only proves
+			// the spell flat above.
+			for _, v := range c21Vendors {
+				k := c21Counters[1] + " " + s.upstream(v.key)
+				var last time.Time
+				first := 0
+				for _, m := range moves[k] {
+					if m.n > 1 {
+						s.violate(s.name, "pod-1: %s moved %v within %s at %s", k, m.n, c21Sample, m.at.Format("15:04:05"))
+					}
+					if !last.IsZero() && m.at.Sub(last) < c21Poll-c21PollSlack {
+						s.violate(s.name, "pod-1: %s polled %s after its last poll, less than its interval %s", k, m.at.Sub(last).Round(time.Millisecond), c21Poll)
+					}
+					if m.at.After(t0) && !m.at.After(t0.Add(c21Cooldown)) {
+						first++
+					}
+					last = m.at
+				}
+				if first < c21MinPolls {
+					s.violate(s.name, "pod-1: %s polled %d times in the %s after the first read, want at least %d", k, first, c21Cooldown, c21MinPolls)
+				}
+				s.logf("pod-1: %s: %d polls, %d in the cooldown after the first read", k, len(moves[k]), first)
+			}
+
+			// The client-less pod fetches nothing after its boot poll.
+			idle1 := counts(1)
+			if idle0 == nil || idle1 == nil {
+				s.violate(s.name, "pod-2: poll counters not scraped: %v, %v", idle0, idle1)
+			} else if total(idle1) != total(idle0) {
+				s.violate(s.name, "pod-2: poll counters moved with no client: %v -> %v", idle0, idle1)
+			}
+			if v, ok := s.metric(1, "erpc_network_poll_demand", nil); !ok || v != 0 {
+				s.violate(s.name, "pod-2: erpc_network_poll_demand %v (found %t) with no client, not 0", v, ok)
+			}
 		}}
 }

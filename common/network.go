@@ -29,6 +29,14 @@ type Network interface {
 	GetFinality(ctx context.Context, req *NormalizedRequest, resp *NormalizedResponse) DataFinalityState
 }
 
+// RateLimitBudgetResolver is an optional interface implemented by networks
+// backed by a rate-limiter registry so architecture hooks can inspect
+// budget-scoped request policies (such as getLogsMaxAllowedRange) in O(1)
+// without importing the upstream package.
+type RateLimitBudgetResolver interface {
+	GetRateLimitBudgetConfig(budgetId string) *RateLimitBudgetConfig
+}
+
 // EvmNetwork is the EVM-specific view of a Network. Callers read the head
 // through EvmHeadOf, which type-asserts and degrades to the zero Head.
 type EvmNetwork interface {
@@ -59,19 +67,31 @@ type EvmHead struct {
 	Finalized int64
 	// Leader is the highest voter within Latest + maxRetryableBlockDistance.
 	Leader Upstream
-	// Ceiling is the raw max report of the lane's counted upstreams, 0
-	// while any of them has none.
+	// Ceiling is the raw max report of the lane's counted upstreams, at
+	// least Latest, which exists; 0 while any of them has none.
 	Ceiling int64
 	// OldestReportAt is when the oldest counted report's evidence was
 	// taken: a poll's send time, a push's receive time; zero while one has
 	// none.
 	OldestReportAt time.Time
+	// Reach and ReachAt are the counted report that puts the chain
+	// furthest once the blocks it made since each report are counted:
+	// Reach its head, ReachAt when its evidence was taken; zero ReachAt
+	// while a report has none. The refusal rule's near future reads them
+	// (ReachNow): no counted upstream can hold a block far above it.
+	Reach   int64
+	ReachAt time.Time
 	// CeilingPeak is the highest Ceiling this instance published for the
 	// lane, and CeilingFellAt when Ceiling last fell below the one before
 	// it: a cursor between the two heights names a block no upstream
 	// reports any more (spec §10.1, §19 C16).
 	CeilingPeak   int64
 	CeilingFellAt time.Time
+	// Anchored is set when the read follows the cache's fresh head
+	// (evm.servedTip.followCacheHead): Latest is at most that head, and a
+	// read of latest is served from the cache or by number, never sent to
+	// an upstream as the tag. Unset with no cache head, or a stale one.
+	Anchored bool
 }
 
 // HeadRule is the refusal rule's row for block N on a request (spec §6.4).
@@ -94,20 +114,28 @@ const (
 	HeadStale
 )
 
+// Announces reports whether h announces block n: n ≤ Latest, or with no
+// view yet (cold start) n at most the ceiling, any n while it is unknown.
+// A node's null for an announced block is its missing data; for any
+// other, the refusal rule's band or future, the nodes' answer (spec §6.4).
+func (h EvmHead) Announces(n int64) bool {
+	if h.Latest <= 0 {
+		// No view yet (cold start): numbers reach upstreams unchanged,
+		// unless every counted upstream reported one below n.
+		return h.Ceiling <= 0 || n <= h.Ceiling
+	}
+	return n <= h.Latest
+}
+
 // Rule is the refusal rule's row for block n at now, bt the block time (> 0).
 func (h EvmHead) Rule(n int64, bt time.Duration, now time.Time) HeadRule {
 	switch {
-	case h.Latest <= 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
-		// No view yet (cold start): numbers reach upstreams unchanged,
-		// unless every counted upstream reported one below n.
-		return HeadServe
-	case h.Latest <= 0:
-	case n <= h.Latest:
-		if h.Firm <= 0 || n <= h.Firm {
+	case h.Announces(n):
+		if h.Latest <= 0 || h.Firm <= 0 || n <= h.Firm {
 			return HeadServe
 		}
 		return HeadThin
-	case h.Ceiling <= 0 || n <= h.Ceiling:
+	case h.Latest > 0 && (h.Ceiling <= 0 || n <= h.Ceiling):
 		return HeadBand
 	}
 	switch {
@@ -125,11 +153,9 @@ type HeadRefusal struct {
 	// Latest is the Latest Block was decided against, 0 while the head
 	// was unknown: then no block was promised.
 	Latest int64
-	// Ceiling is the ceiling Block was decided against: the one the Ask
-	// returned when Refreshed.
+	// Ceiling is the ceiling Block was decided against: the one the
+	// near-future wait saw when Waited.
 	Ceiling int64
-	// Refreshed: N was decided again after its stale reports were Asked.
-	Refreshed bool
 	// Waited: N, near the ceiling, waited up to W for it (spec §6.4 near
 	// future).
 	Waited bool
@@ -145,21 +171,17 @@ type HeadRefusal struct {
 }
 
 // FutureRule is the refusal counter's rule for a future verdict:
-// future_after_wait when it waited for the ceiling, future_after_refresh
-// when its stale reports were Asked first.
+// future_after_wait when it waited for the ceiling.
 func (r *HeadRefusal) FutureRule() string {
-	switch {
-	case r.Waited:
+	if r.Waited {
 		return "future_after_wait"
-	case r.Refreshed:
-		return "future_after_refresh"
 	}
 	return "future"
 }
 
 // RefusalLeg is one execution of a request: a consensus slot, a hedge
 // leg, or a retry round's. One goroutine runs it.
-type RefusalLeg struct{ missed bool }
+type RefusalLeg struct{ missed, cut bool }
 
 // MissVerdict is what an empty or missing answer above Firm is to the leg
 // that got it.
@@ -191,6 +213,15 @@ func (r *HeadRefusal) Spent() bool {
 	return r != nil && r.answered.Load()
 }
 
+// Unannounced reports whether the request's block is one the Head it was
+// decided against does not announce (EvmHead.Announces) and not pinned:
+// a block we never announced, whose null is the nodes' answer (spec §6.4
+// band sweep). A pinned (Held) block exists: a node's null for it is
+// missing data.
+func (r *HeadRefusal) Unannounced() bool {
+	return r != nil && !r.Held && !(EvmHead{Latest: r.Latest, Ceiling: r.Ceiling}).Announces(r.Block)
+}
+
 // Miss records an empty or missing answer leg got for a block above Firm:
 // each leg's first is its retryable miss, so a miss in one leg never stops
 // another (spec §6.4: every leg gets the one retry); the leg's next is
@@ -205,13 +236,47 @@ func (r *HeadRefusal) Miss(leg *RefusalLeg) MissVerdict {
 	return MissFinal
 }
 
+// MissCut is Miss for an attempt cut at its bound with no answer: the
+// leg's first cut leaves its retry, since a vendor that holds the read
+// until the block exists gave no answer about the block (spec §6.4 band).
+func (r *HeadRefusal) MissCut(leg *RefusalLeg) MissVerdict {
+	if !leg.cut {
+		leg.cut = true
+		r.missed.Store(true)
+		return MissRetry
+	}
+	return r.Miss(leg)
+}
+
+// MissLocal records a per-leg miss without mutating a shared HeadRefusal's
+// missed/answered flags. Tag-filtered hedge legs only inspect a subset of
+// upstreams and must never spend the shared refusal on behalf of the primary.
+func (leg *RefusalLeg) MissLocal() MissVerdict {
+	if !leg.missed {
+		leg.missed = true
+		return MissRetry
+	}
+	return MissFinal
+}
+
+// MissCutLocal is MissLocal for a held read cut at its bound on a tag-filtered
+// hedge leg.
+func (leg *RefusalLeg) MissCutLocal() MissVerdict {
+	if !leg.cut {
+		leg.cut = true
+		return MissRetry
+	}
+	return leg.MissLocal()
+}
+
 // Retried reports whether a leg of the request got its retryable miss.
 func (r *HeadRefusal) Retried() bool {
 	return r != nil && r.missed.Load()
 }
 
-// Refuse records that the request's null was decided with no dispatch (a
-// future block under shortCircuitFutureBlocks): that null is its answer.
+// Refuse records that the request's null is its answer: decided with no
+// dispatch (a future block under shortCircuitFutureBlocks), or a numbered
+// eth_getBlockByNumber above Latest that no upstream served (spec §6.4).
 func (r *HeadRefusal) Refuse() {
 	r.missed.Store(true)
 	r.answered.Store(true)
@@ -224,13 +289,27 @@ type SvmNetwork interface {
 	Network
 	SvmHighestLatestSlot(ctx context.Context) int64
 	SvmHighestFinalizedSlot(ctx context.Context) int64
+	// SvmRefreshFinalized wakes enough stale SVM peers on demand (mirroring
+	// EVM's refreshFinalized / pollFinalized stepRound) to corroborate
+	// observedSlot under the strict all-voter majority when a live
+	// getSlot(finalized) response exceeds SvmHighestFinalizedSlot.
+	SvmRefreshFinalized(ctx context.Context, observedSlot int64)
 	// SvmHighestFinalizedSlotMax is the finalized root of the MOST-ADVANCED
 	// upstream, where SvmHighestFinalizedSlot is the majority tip. Rejection
 	// gates (the getBlock availability guard) need this one: they must not null
 	// out a slot some upstream can already serve. Advertising a head to clients
 	// needs the majority one, so a lone rogue upstream cannot inflate it.
 	SvmHighestFinalizedSlotMax(ctx context.Context) int64
+	// SvmHighestLatestSlotMax is the latest (processed) slot of the
+	// MOST-ADVANCED upstream, harvested answers included. The availability
+	// guards raise the indexed frontier with it: an upstream that answered at
+	// a slot holds it, even before its next shred-insert poll.
+	SvmHighestLatestSlotMax(ctx context.Context) int64
 	SvmHighestIndexedSlot(ctx context.Context) int64
+	// SvmFinalizedIndexingLag reports the pool's minimum observed finalized
+	// indexing lag (finalizedSlot - shredInsertSlot, floored at 0) from paired
+	// state polls. known=false means no upstream has a paired shred observation.
+	SvmFinalizedIndexingLag(ctx context.Context) (lag int64, known bool)
 	SvmEnforceBlockAvailability() bool
 }
 
@@ -241,6 +320,15 @@ func EvmHeadOf(n Network, ctx context.Context, req *NormalizedRequest) EvmHead {
 		return e.EvmHead(ctx, req)
 	}
 	return EvmHead{}
+}
+
+// RunsConsensus reports whether n votes req through a consensus policy;
+// false for a network that cannot say.
+func RunsConsensus(n Network, ctx context.Context, req *NormalizedRequest) bool {
+	c, ok := n.(interface {
+		RunsConsensus(context.Context, *NormalizedRequest) bool
+	})
+	return ok && c.RunsConsensus(ctx, req)
 }
 
 func IsValidArchitecture(architecture string) bool {

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/auth"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/indexer/adapters/wsclient"
@@ -296,7 +297,10 @@ func (wsc *WsConnection) handleMessage(raw []byte) {
 
 	out, notification, open := wsc.handleRequest(ctx, raw, &startedAt, false)
 	if notification {
-		wsc.writeMeteringOnly(wsc.costBlock(ctx, []interface{}{out}))
+		// nil: a dropped keepalive, which ran nothing to meter.
+		if out != nil {
+			wsc.writeMeteringOnly(wsc.costBlock(ctx, []interface{}{out}))
+		}
 		if r, ok := out.(*common.NormalizedResponse); ok {
 			go r.Release()
 		}
@@ -376,12 +380,11 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 	}
 
 	method, _ := nq.Method()
-	allowed, err := isMethodAllowed(project, method)
-	if err != nil {
-		return fail(err, &common.TRUE), notification, nil
-	}
-	if !allowed {
-		return unsupported(fmt.Sprintf("method not supported: %s", method)), notification, nil
+	// Agave drops a Solana client's id-less keepalive ping unrun and
+	// unanswered, so it is not metered here either.
+	if notification && wsc.architecture == common.ArchitectureSvm && method == svm.MethodPing {
+		common.EndRequestSpan(requestCtx, nil, nil)
+		return nil, notification, nil
 	}
 	if inBatch && IsSubscriptionMethod(method) {
 		return unsupported("subscription methods (eth_subscribe, eth_unsubscribe) are not supported in batch requests"), notification, nil
@@ -393,11 +396,21 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 	}
 	user, err := project.AuthenticateConsumer(requestCtx, nq, method, ap)
 	if err != nil {
+		if canonicalQueryMethod(method) != "" {
+			err = queryJsonRpcError(err)
+		}
 		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 	nq.SetUser(user)
 	if project.Config.TrustUserIdHeader && nq.User() == nil {
-		nq.SetUserFromTrustedHeader(headers.Get(common.HeaderUserId))
+		nq.SetUserFromTrustedHeaders(
+			headers.Get(common.HeaderUserId),
+			headers.Get(common.HeaderRateLimitBudget),
+		)
+	}
+
+	if err := project.CheckMethodAllowed(wsc.networkId, nq, method, headers, queryArgs); err != nil {
+		return fail(err, wsc.server.serverCfg.IncludeErrorDetails), notification, nil
 	}
 
 	nw, err := project.GetNetwork(requestCtx, wsc.networkId)
@@ -438,6 +451,13 @@ func (wsc *WsConnection) handleBatch(ctx context.Context, raw []byte, startedAt 
 		wsc.writeError(int(common.JsonRpcErrorClientSideException), "invalid request: empty batch")
 		return
 	}
+	// The connection is bound to one network, so its limit covers the batch.
+	if nw, err := wsc.project.GetNetwork(ctx, wsc.networkId); err == nil {
+		if _, capErr := networkBatchCapError(nw, len(requests)); capErr != nil {
+			wsc.writeError(int(common.JsonRpcErrorClientSideException), capErr.(common.StandardError).DeepestMessage())
+			return
+		}
+	}
 
 	responses := make([]interface{}, len(requests))
 	notifications := make([]bool, len(requests))
@@ -461,8 +481,15 @@ func (wsc *WsConnection) handleBatch(ctx context.Context, raw []byte, startedAt 
 			replies = append(replies, resp)
 		}
 	}
-	// Costs cover notifications too, as on HTTP: they ran.
-	costs := wsc.costBlock(ctx, responses)
+	// Costs cover notifications too, as on HTTP: they ran. A dropped
+	// keepalive (nil) did not.
+	ran := make([]interface{}, 0, len(responses))
+	for _, resp := range responses {
+		if resp != nil {
+			ran = append(ran, resp)
+		}
+	}
+	costs := wsc.costBlock(ctx, ran)
 	if len(replies) > 0 {
 		wsc.writeBatchResponse(costs, replies)
 	} else {

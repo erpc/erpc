@@ -228,7 +228,7 @@ func TestCovDefaults_SharedState(t *testing.T) {
 	assert.Equal(t, DriverMemory, s.Connector.Driver)
 	assert.Equal(t, 100_000, s.Connector.Memory.MaxItems)
 	assert.Equal(t, covDefaultsDur(3*time.Second), s.FallbackTimeout)
-	assert.Equal(t, covDefaultsDur(4*time.Second), s.LockTtl)
+	assert.Equal(t, covDefaultsDur(7*time.Second), s.LockTtl)
 	assert.Equal(t, covDefaultsDur(100*time.Millisecond), s.LockMaxWait)
 	assert.Equal(t, covDefaultsDur(50*time.Millisecond), s.UpdateMaxWait)
 

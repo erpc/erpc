@@ -1,6 +1,6 @@
 # Custom Consensus Policies Engine — Specification
 
-**Status**: Proposal (for core maintainer review)
+**Status**: Implemented ([#1248](https://github.com/erpc/erpc/pull/1248)); phases 6 and 8 deferred, see [plan.md](./plan.md)
 **Issue**: [#1088](https://github.com/erpc/erpc/issues/1088)
 **Direction**: [@aramalipoor](https://github.com/erpc/erpc/issues/1088#issuecomment-5492667906), accepted in [PR #18](https://github.com/andreclaro/erpc/pull/18#discussion_r4082158555)
 **Last revised**: 2026-09-29
@@ -110,7 +110,6 @@ consensus:
   agreementThreshold: 2
   disputeBehavior: returnError
   ignoreFields: { ... }
-  blockEvidenceFields: { ... }       # winner's own block number per method (§7.1)
   requiredParticipants:
     - { tag: "type:internal", minParticipants: 1, minAgreement: 1 }
     - { tag: "type:external", minParticipants: 2, minAgreement: 2 }
@@ -176,9 +175,8 @@ Two integrity grades for data serving (plus `fallback`):
 | `customPolicy.evalFunction` | `string` | JS function. Signature `(ctx) => string \| null`. If omitted, the default/inline policy applies to every request. |
 | `customPolicy.evalTimeout` | `Duration` | Hard wall-clock cap on each eval; default `50ms` (`common/defaults.go`). Fail closed to default on timeout (VM discarded). |
 | `requiredParticipants[].waiveAgreementOnMissingData` | `bool` | Opt-in, default `false`. Put on `waive-missing`, not on the fail-closed default. See §7. |
-| `requiredParticipants[].waiveAgreementOnEmptyOutsideRetention` | `bool` | Opt-in, default `false`. Waives the quota when ≥ `minAgreement` matching participants returned **empty** and the winner's block is proven outside retention. Requires `retentionBlocks > 0` and `blockEvidenceFields`. See §7. |
-| `requiredParticipants[].retentionBlocks` | `int64` | Default `0`. Retained depth behind chain head for the chain-head fallback proof (`head − winnerBlock > retentionBlocks`). Must be `> 0` when the empty-waiver is set. |
-| `blockEvidenceFields` | `map[string][]string` | Per-method field paths carrying the winner's own block number (same shape as `preferHighestValueFor`). The block proof the empty-waiver reads; required when any entry opts into that waiver. |
+| `requiredParticipants[].waiveAgreementOnEmptyOutsideRetention` | `bool` | Opt-in, default `false`. Waives the quota when ≥ `minAgreement` matching participants returned **empty** and the block the client's request names is proven outside retention. Requires `retentionBlocks > 0`. See §7. |
+| `requiredParticipants[].retentionBlocks` | `int64` | Default `0`. Retained depth behind chain head for the chain-head fallback proof (`head − requestedBlock > retentionBlocks`). Must be `> 0` when the empty-waiver is set. |
 
 **Backward compatibility:** an inline `consensus:` block with no `policies` map
 is one anonymous default policy — zero operator migration. All existing fields
@@ -251,6 +249,8 @@ Grow only when forced by observed configs:
 | `upstreams.anyPunished()` | True if any **network** upstream holds a `punishment` cordon — **including nodes selection already dropped** (`removeCordoned`). The eval ctx must carry a separate scan list for punished/operator nodes; otherwise a dropped punished node would be invisible and could not pin the request to default. Not "ever punished" |
 | `upstreams.anyOperatorCordon()` | True if any network upstream holds an `operator` (admin) cordon (same dropped-node scan) — deliberate human action, undifferentiated between maintenance and distrust |
 | `upstreams.allUnavailable()` | True if the set is **non-empty** and every member is either unhealthy-but-uncordoned or holds `availability` cordons and nothing else. **False on an empty set** — a tag matching no upstream is a config error, not an outage. Whitelist of availability only: `punishment`, `operator`, and any future cordon class make it false |
+| `upstreams.allOperatorCordoned()` | True if the set is **non-empty** and every member holds an `operator` cordon. **False on an empty set.** Opt-in full-drain signal (e.g. `withTag("tier:primary").allOperatorCordoned()` → a named looser policy); orthogonal to `anyOperatorCordon()` which fail-closes on a single admin cordon |
+| `upstreams.noneSelected()` | True if the set is **non-empty** and **none** of those members appear in the post-selection candidate list (lag / diversity / `ensureMin` exclusion). **False on an empty set** and **false when the bridge never stamped `selected`**. Opt-in empty-tag-side signal (e.g. `withTag("tier:primary").noneSelected()` → a named looser policy); orthogonal to `allUnavailable()` which inspects registry health, not round membership |
 
 `ctx.user?.auth` needs no helper — it is a plain string compare against the
 strategy names the operator configured.
@@ -525,6 +525,17 @@ Layers that make those grades work:
  unanimous rule over-commits beyond the quota contract and blocks archive
  majorities when a sibling returns a transport error.
 
+ When no non-empty group meets `agreementThreshold`, the waiver also
+ promotes a lone at-threshold `missingdata:permanent` group (e.g. archive
+ externals returning Solana `-32009` on a skipped slot) over competing
+ waived transient `missingdata` abstainers (e.g. pruned internals returning
+ `-32001`), once removing waived-tag participants drops every competing
+ `missingdata` group below threshold and the remaining quotas are satisfied.
+ Keeping the permanence hash split preserves 3-vs-1 transient majorities,
+ prevents pruned internals + one bad archive from short-circuiting a healthy
+ archive, keeps unwaived external permanence ties disputing, and emits the
+ `missing_data` waiver metric.
+
  The waiver is **round-complete**: it reports no waivers while responses can
  still arrive. Because composition disputes deliberately do **not**
  short-circuit while `hasRemaining`, a round with an unanswered required
@@ -539,19 +550,32 @@ Layers that make those grades work:
  one entry is never-waivable **and** carries `minAgreement > 0`.
 
 3. **Empty-waiver with block proof.**
- Null-shaped pruning (`eth_getTransactionByHash` post-EIP-4444) is ambiguous
- at the source — but the winning tx/receipt/log carries its own
- `blockNumber` (wire-stable). `waiveAgreementOnEmptyOutsideRetention` fires
- only when **≥ `minAgreement`** distinct matching participants returned empty,
- **no** matching participant returned non-empty data, **and** the winner's
- block is proven outside retention. Proof prefers each abstainer's finite
- `blockAvailability` lower bound (`winnerBlock < lower`); else chain-head
- depth (`head − winnerBlock > retentionBlocks`), where `head` is trusted from
- the network served tip **only** under majority served-tip mode
- (`evm.servedTip.enabledFor: latest`), otherwise the min of ≥ 2 corroborated
- participant poller latests. Default max-mode tip is **not** trusted. Field
- extraction is config-driven (`blockEvidenceFields`); unlisted method → no
- proof → dispute.
+   Null-shaped pruning is ambiguous at the source, and a block number inside
+   an answer is the answering upstreams' own claim: two upstreams that agree on
+   a fabricated tx can also agree on a fabricated old block (issue 1363). So
+   the proof reads the block the client's request names. A hash lookup
+   (`eth_getTransactionByHash`, `eth_getTransactionReceipt`,
+   `eth_getBlockByHash`) names none: its answer's block number and hash count
+   only once an upstream **outside the agreeing set** returns that block for
+   `eth_getBlockByNumber(n, false)` under the same hash, with the requested
+   hash as the block or one of its transactions. Abstainers are asked first,
+   then the round's other upstreams; the first block returned decides, so a
+   liar cannot shop for a confirmer, and a null or an error moves on.
+   `waiveAgreementOnEmptyOutsideRetention` fires only when **≥ `minAgreement`**
+   distinct matching participants returned empty, **no** matching participant
+   returned non-empty data, **and** that block is proven outside retention.
+   Proof prefers each abstainer's finite `blockAvailability` lower bound
+   (`block < lower`); else chain-head depth (`head − block >
+   retentionBlocks`), where `head` is trusted from the network served tip
+   **only** under majority served-tip mode (`evm.servedTip.enabledFor:
+   latest`), otherwise the min of ≥ 2 corroborated participant poller
+   latests. Default max-mode tip is **not** trusted. A tag request, or a hash
+   lookup whose block no non-winner confirms → no proof → dispute.
+   **Unsafe opt-in:** a policy that lists the method in
+   `blockEvidenceFields` (per-method answer paths, e.g. `blockNumber`) trusts
+   the agreeing answer's block when no non-winner confirms it. Two colluding
+   upstreams can then get a fabricated old tx served. A non-winner that
+   contradicts the block still fails closed.
 
  The synthesized default mixed-node tie (a lone non-empty archive group tying
  an equally-sized empty internal group at `agreementThreshold`) produces an
@@ -586,7 +610,7 @@ check from the eval) with zero extra JS.
 | Old block, `blockAvailability` correct | Guard short-circuit → MissingData. **`waive-missing`**: waiver → external 2-agreement. **default**: composition dispute |
 | Old block, `blockAvailability` stale/wrong | Provider error normalized to MissingData → same split by selected policy |
 | Pruned tx, node returns MissingData error | `waive-missing` (strategy) → waiver; other callers on default → dispute |
-| Pruned tx, node returns `null` | Empty-waiver serves when ≥ `minAgreement` matching nulls + winner block proven outside retention; recent null (inside retention/bounds) → dispute |
+| Pruned block, node returns `null` | Empty-waiver serves when ≥ `minAgreement` matching nulls + block proven outside retention (the request's block, or a hash lookup's answer block confirmed by a non-winner); recent null (inside retention/bounds), or a hash lookup no non-winner confirms → dispute |
 | Data never existed (all null / all MissingData) | `null` served (empty ≥ threshold) / agreed MissingData error — correct |
 | Internal + external both return MissingData, one external returns the value | **Composition dispute** — a matching participant that returned data holds the quota; waiver does not fire |
 | Just-mined tx not yet on internal (internal null) | Dispute → retry succeeds |
@@ -603,7 +627,7 @@ check from the eval) with zero extra JS.
 
 - **R1** waiver fields on `requiredParticipants[]` (opt-in, default off) —
  `waiveAgreementOnMissingData`, `waiveAgreementOnEmptyOutsideRetention` +
- `retentionBlocks` — plus policy-level `blockEvidenceFields`; semantics per
+ `retentionBlocks`; semantics per
  §7.1.2–7.1.3, localized to `enforceWinnerComposition` /
  `promoteAbstentionWinner`.
 - **R2** `blockAvailability` on every internal upstream, so the guard
@@ -639,7 +663,7 @@ Metric names are `erpc_`-prefixed; all carry `project` + `network` labels.
 | `X-ERPC-Consensus-Policy` response header | Chosen policy name; **output-only** (never read from the request), emitted only when a selector is configured |
 | `erpc_consensus_policy_selected_total{consensus_policy}` | Named policy chosen per served round (`default` = inline / `return "default"` / null / fail-closed) |
 | `erpc_consensus_composition_waived_total{tag,reason}` | Waiver fires (`missing_data` / `empty_outside_retention`) |
-| `erpc_consensus_composition_waiver_unproven_total{reason}` | Empty-waiver held for missing proof (`no_winner_block` / `no_avail_bound` / `no_head`); mid-round deferral is **debug-only**, not counted |
+| `erpc_consensus_composition_waiver_unproven_total{reason}` | Empty-waiver held for missing proof (`no_request_block` / `block_unconfirmed` / `block_contradicted` / `no_avail_bound` / `no_head`); mid-round deferral is **debug-only**, not counted |
 | `erpc_consensus_policy_eval_duration_seconds` | Eval latency histogram |
 | `erpc_consensus_policy_eval_failed_total{reason}` | Eval **ran** and failed (`timeout`, `throw`, `unknown_name`) — not for intentional `"default"` |
 | Warn log on unknown policy name | Config typo signal |

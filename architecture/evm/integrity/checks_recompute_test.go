@@ -88,6 +88,211 @@ func TestCheck_BlockHashRecompute(t *testing.T) {
 	})
 }
 
+func TestMonadPragueHeaderVerification(t *testing.T) {
+	wRoot := gethcommon.HexToHash("0x6666666666666666666666666666666666666666666666666666666666666666")
+	bRoot := gethcommon.HexToHash("0x7777777777777777777777777777777777777777777777777777777777777777")
+	rHash := gethcommon.HexToHash("0x8888888888888888888888888888888888888888888888888888888888888888")
+	balHash := gethcommon.HexToHash("0x9999999999999999999999999999999999999999999999999999999999999999")
+	blobUsed := uint64(0)
+	excessBlob := uint64(0)
+	slotNum := uint64(0x1234)
+
+	pragueHeader := sampleHeader()
+	pragueHeader.BaseFee = big.NewInt(50_000_000_000)
+	pragueHeader.WithdrawalsHash = &wRoot
+	pragueHeader.BlobGasUsed = &blobUsed
+	pragueHeader.ExcessBlobGas = &excessBlob
+	pragueHeader.ParentBeaconRoot = &bRoot
+	pragueHeader.RequestsHash = &rHash
+	pragueHash := pragueHeader.Hash().Hex()
+
+	makeBlock := func(claimed string, extra map[string]any) []byte {
+		raw, err := pragueHeader.MarshalJSON()
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		delete(m, "blockAccessListHash")
+		delete(m, "slotNumber")
+		m["hash"] = claimed
+		m["size"] = "0x100"
+		m["transactions"] = []any{}
+		m["uncles"] = []any{}
+		m["withdrawals"] = []any{}
+		for k, v := range extra {
+			m[k] = v
+		}
+		out, err := json.Marshal(m)
+		require.NoError(t, err)
+		return out
+	}
+
+	// 26-key Prism Prague block (21 header fields + 5 RPC meta fields)
+	prism26 := makeBlock(pragueHash, nil)
+	var prismKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(prism26, &prismKeys))
+	require.Len(t, prismKeys, 26)
+
+	// 28-key live Monad RPC block (26 Prism keys + EIP-7928 blockAccessListHash + EIP-7843 slotNumber),
+	// still hashed with the 21-field Prague RLP layout.
+	monad28 := makeBlock(pragueHash, map[string]any{
+		"blockAccessListHash": balHash.Hex(),
+		"slotNumber":          "0x1234",
+	})
+	var monadKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(monad28, &monadKeys))
+	require.Len(t, monadKeys, 28)
+
+	// Confirm go-ethereum itself hashes monad28 as 23-field Amsterdam (different hash).
+	ethGot, ethOK := ethereumBlockHash(143, monadKeys)
+	require.True(t, ethOK)
+	require.NotEqual(t, pragueHash, ethGot, "test must reproduce go-ethereum 23-field Amsterdam mismatch")
+
+	monadIdx := -1
+	for i, hf := range headerFormats {
+		if hf.Name == "monad" {
+			monadIdx = i
+			break
+		}
+	}
+	require.NotEqual(t, -1, monadIdx, "monad header format must be registered")
+
+	for _, chainID := range []int64{143, 10143} {
+		t.Run(fmt.Sprintf("chain_%d", chainID), func(t *testing.T) {
+			lastFormat.Delete(chainID)
+			t.Cleanup(func() { lastFormat.Delete(chainID) })
+
+			// 1. Prism 26-key Prague header arrives first and latches ethereum.
+			format, encodable := VerifyBlockHash(chainID, prism26)
+			assert.Equal(t, "ethereum", format)
+			assert.True(t, encodable)
+
+			// 2. Live Monad 28-key RPC header verifies under monad and latches monad.
+			format, encodable = VerifyBlockHash(chainID, monad28)
+			assert.Equal(t, "monad", format)
+			assert.True(t, encodable)
+			cached, ok := lastFormat.Load(chainID)
+			require.True(t, ok)
+			assert.Equal(t, monadIdx, cached)
+
+			// 3. Alternating Prism 26-key and Monad 28-key headers both stay on monad with zero ping-pong.
+			format, encodable = VerifyBlockHash(chainID, prism26)
+			assert.Equal(t, "monad", format)
+			assert.True(t, encodable)
+			cached, _ = lastFormat.Load(chainID)
+			assert.Equal(t, monadIdx, cached, "Prism 26-key header must verify on first try under monad without ping-pong")
+
+			format, encodable = VerifyBlockHash(chainID, monad28)
+			assert.Equal(t, "monad", format)
+			assert.True(t, encodable)
+			cached, _ = lastFormat.Load(chainID)
+			assert.Equal(t, monadIdx, cached)
+
+			// 4. Tampered Monad header still reports encodable=true and fails blockHashRecompute.
+			tampered := makeBlock(pragueHash, map[string]any{
+				"blockAccessListHash": balHash.Hex(),
+				"slotNumber":          "0x1234",
+				"stateRoot":           "0x3333333333333333333333333333333333333333333333333333333333333333",
+			})
+			format, encodable = VerifyBlockHash(chainID, tampered)
+			assert.Empty(t, format)
+			assert.True(t, encodable)
+
+			cs := only("blockHashRecompute", nil)
+			BindChainId(cs, chainID)
+			require.NoError(t, run(t, MethodGetBlockByNumber, monad28, cs))
+			require.Error(t, run(t, MethodGetBlockByNumber, tampered, cs))
+
+			// 5. Unknown custom field still reports encodable=false and skips.
+			unknownCustom := makeBlock("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddead", map[string]any{
+				"blockAccessListHash": balHash.Hex(),
+				"slotNumber":          "0x1234",
+				"monadFutureCustom":   "0x1",
+			})
+			format, encodable = VerifyBlockHash(chainID, unknownCustom)
+			assert.Empty(t, format)
+			assert.False(t, encodable)
+			res := runRes(t, MethodGetBlockByNumber, unknownCustom, cs)
+			require.NoError(t, res.Err)
+			assert.Equal(t, "skip", outcomeOf(res, "blockHashRecompute"))
+
+			// 6. Pre-Prague historical Monad block (without requestsHash/blob/beacon/Amsterdam keys)
+			// verifies cleanly under monad with zero ping-pong.
+			prePrague := sampleHeader()
+			prePrague.BaseFee = big.NewInt(50_000_000_000)
+			prePrague.WithdrawalsHash = &wRoot
+			prePragueHash := prePrague.Hash().Hex()
+			preRaw, err := prePrague.MarshalJSON()
+			require.NoError(t, err)
+			var preMap map[string]any
+			require.NoError(t, json.Unmarshal(preRaw, &preMap))
+			delete(preMap, "blobGasUsed")
+			delete(preMap, "excessBlobGas")
+			delete(preMap, "parentBeaconBlockRoot")
+			delete(preMap, "requestsHash")
+			delete(preMap, "blockAccessListHash")
+			delete(preMap, "slotNumber")
+			preMap["hash"] = prePragueHash
+			preMap["size"] = "0x100"
+			preMap["transactions"] = []any{}
+			preMap["uncles"] = []any{}
+			preMap["withdrawals"] = []any{}
+			preBytes, err := json.Marshal(preMap)
+			require.NoError(t, err)
+			format, encodable = VerifyBlockHash(chainID, preBytes)
+			assert.Equal(t, "monad", format)
+			assert.True(t, encodable)
+			cached, _ = lastFormat.Load(chainID)
+			assert.Equal(t, monadIdx, cached)
+
+			// 7. Future Amsterdam-hashed Monad block (23-field RLP hashing blockAccessListHash
+			// and slotNumber) transitions lastFormat cleanly from monad back to ethereum.
+			futureAms := gethtypes.CopyHeader(pragueHeader)
+			futureAms.BlockAccessListHash = &balHash
+			futureAms.SlotNumber = &slotNum
+			futureAmsRaw := makeBlock(futureAms.Hash().Hex(), map[string]any{
+				"blockAccessListHash": balHash.Hex(),
+				"slotNumber":          "0x1234",
+			})
+			format, encodable = VerifyBlockHash(chainID, futureAmsRaw)
+			assert.Equal(t, "ethereum", format)
+			assert.True(t, encodable)
+			cached, _ = lastFormat.Load(chainID)
+			assert.Equal(t, 0, cached, "future 23-field Amsterdam Monad block must transition lastFormat to ethereum")
+		})
+	}
+
+	t.Run("non-Monad Amsterdam chain (chainID=1) is never weakened", func(t *testing.T) {
+		lastFormat.Delete(int64(1))
+		t.Cleanup(func() { lastFormat.Delete(int64(1)) })
+
+		// A Prague-hashed block claiming blockAccessListHash+slotNumber must be rejected on Ethereum mainnet.
+		format, encodable := VerifyBlockHash(1, monad28)
+		assert.Empty(t, format)
+		assert.True(t, encodable)
+
+		// A real 23-field Amsterdam-hashed block verifies on Ethereum mainnet, and tampering slotNumber rejects it.
+		amsterdam := gethtypes.CopyHeader(pragueHeader)
+		amsterdam.BlockAccessListHash = &balHash
+		amsterdam.SlotNumber = &slotNum
+		amsterdamHash := amsterdam.Hash().Hex()
+		amsterdamRaw := makeBlock(amsterdamHash, map[string]any{
+			"blockAccessListHash": balHash.Hex(),
+			"slotNumber":          "0x1234",
+		})
+		format, encodable = VerifyBlockHash(1, amsterdamRaw)
+		assert.Equal(t, "ethereum", format)
+		assert.True(t, encodable)
+
+		tamperedSlot := makeBlock(amsterdamHash, map[string]any{
+			"blockAccessListHash": balHash.Hex(),
+			"slotNumber":          "0x9999",
+		})
+		format, encodable = VerifyBlockHash(1, tamperedSlot)
+		assert.Empty(t, format)
+		assert.True(t, encodable)
+	})
+}
+
 func TestCheck_TransactionsRootRecompute(t *testing.T) {
 	tx1, _ := signTx(t, 0)
 	tx2, _ := signTx(t, 1)

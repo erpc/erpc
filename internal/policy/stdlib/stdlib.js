@@ -823,6 +823,21 @@
   define('sortByHeadLag', function () { return this.sortBy(u => u.metrics.blockHeadLag); });
   define('sortByFinalizationLag', function () { return this.sortBy(u => u.metrics.finalizationLag); });
 
+  // demoteIf(predicate) — stable partition that moves upstreams matching
+  // predicate to the end of the array while preserving relative order inside
+  // both groups. Keeps degraded-but-usable peers (e.g. throttled synced
+  // upstreams) out of primary traffic while leaving them available to
+  // per-request retry/failover if every non-demoted peer fails.
+  define('demoteIf', function (predicate) {
+    if (typeof predicate !== 'function') return this.slice();
+    const keep = [], demoted = [];
+    for (let i = 0; i < this.length; i++) {
+      const u = this[i];
+      (predicate(u, this) ? demoted : keep).push(u);
+    }
+    return keep.concat(demoted);
+  });
+
   // ─── 4.6 Randomization & rotation ───────────────────────────────────────
 
   function rngFromSeed(seed) {
@@ -1414,6 +1429,7 @@
   // billing period over the pro-rata `creditAllowance` (1.0 = on track to
   // use it exactly); `u.creditRemaining` is allowance minus credits used.
   // Both are absent without an allowance or before the first usage reading,
+  // and creditPace also until the vendor's count covers part of the period,
   // and every factory here is false on absence: a cold start neither
   // excludes a prepaid vendor nor promotes it.
   globalThis.creditPaceAbove = function (pace) { return _leaf(u => typeof u.creditPace === 'number' && u.creditPace > pace, 'creditPace>' + pace, 'credit_pace_above'); };

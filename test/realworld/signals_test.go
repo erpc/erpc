@@ -35,7 +35,7 @@ const (
 	x8ReportWait = 10 * time.Second
 )
 
-// X7: pod-1 runs the old image (origin/main), pod-2 the branch's, on one
+// X7: pod-1 runs the old image (oldImageRef), pod-2 the branch's, on one
 // redis (§18 rollout stage 2: a canary beside control). Clients that read
 // eth_blockNumber from both, as behind a load balancer, never see it
 // regress by more than x7Regress; both pods' per-upstream latest counters
@@ -149,9 +149,10 @@ next:
 // its row says otherwise); erpc_head_refusal_total{rule=retried_missing}
 // at the scenario's own band probes, each a retried miss by definition;
 // and {rule=served_missing}, a broken head promise, at 0 unless its row
-// owes it (§6.4, §17, §19; owe). The harness runs it on every new-image
-// pod after each scenario; a scrape adds the counts from before each
-// restart of the pod (pod.counted).
+// owes it; erpc_tap_promise_broken_total, a delivered block read null,
+// exported and at 0 unless its row owes it (§6.4, §17, §19; owe). The
+// harness runs it on every new-image pod after each scenario; a scrape
+// adds the counts from before each restart of the pod (pod.counted).
 func (s *scenario) requireNoInvariantViolation(pod int) {
 	ss, err := s.h.pods[pod].scrape()
 	if err != nil {
@@ -177,6 +178,13 @@ func (s *scenario) requireNoInvariantViolation(pod int) {
 		if v, _ := sumOf(ss, "erpc_head_refusal_total", map[string]string{"project": s.project, "network": s.network(), "rule": rule}); v != want {
 			s.violate(s.name, "pod-%d: erpc_head_refusal_total{rule=%s} = %v, not the %v its row owes", pod+1, rule, v, want)
 		}
+	}
+	want := s.owedOn(pod, "tap_promise_broken")
+	switch v, found := sumOf(ss, "erpc_tap_promise_broken_total", map[string]string{"project": s.project, "network": s.network()}); {
+	case !found:
+		s.violate(s.name, "pod-%d does not export erpc_tap_promise_broken_total for %s (§17)", pod+1, s.network())
+	case v != want:
+		s.violate(s.name, "pod-%d: erpc_tap_promise_broken_total = %v, not the %v its row owes", pod+1, v, want)
 	}
 }
 
@@ -219,8 +227,8 @@ func x8() spec {
 			switch d := s.dispatches(n, false, from, time.Now()); {
 			case d == 0:
 				s.violate(s.name, "pod-%d: eth_getBlockByNumber(%d) answered %s with no dispatch, below the ceiling the canary's head raised", pod+1, n, got)
-			case d > refusalDispatches:
-				s.violate(s.name, "pod-%d: eth_getBlockByNumber(%d), in the band, reached upstreams %d times (at most %d)", pod+1, n, d, refusalDispatches)
+			case d > s.refusalDispatches():
+				s.violate(s.name, "pod-%d: eth_getBlockByNumber(%d), in the band, reached upstreams %d times (at most %d)", pod+1, n, d, s.refusalDispatches())
 			}
 			if got != "null" {
 				s.violate(s.name, "pod-%d: eth_getBlockByNumber(%d), a block no vendor has, answered %s", pod+1, n, got)

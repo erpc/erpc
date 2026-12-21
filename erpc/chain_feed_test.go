@@ -953,9 +953,12 @@ func (s *chaosSeed) config() *common.Config {
 	var ups []*common.UpstreamConfig
 	var budgets []*common.RateLimitBudgetConfig
 	for _, v := range s.vendors {
-		var source *bool
+		var source common.SubscriptionSourceMode
 		if !v.WS {
-			source = util.BoolPtr(s.pollSources)
+			source = common.SubscriptionSourceOff
+			if s.pollSources {
+				source = common.SubscriptionSourceAlways
+			}
 		}
 		u := sourceUpstream(v.ID, v.URL(), source)
 		u.Evm.StatePollerInterval = common.Duration(chaosStatePoll)
@@ -1909,7 +1912,7 @@ func (s *chaosSeed) orphanCached() {
 func (s *chaosSeed) mailboxBurst() {
 	v := s.pick(s.wsA, s.wsB)
 	heads := func() (n float64) {
-		for _, o := range []string{"voted", "duplicate", "gated_voter", "gated_identity", "malformed"} {
+		for _, o := range []string{"voted", "duplicate", "gated_voter", "gated_identity", "gated_integrity", "malformed"} {
 			n += testutil.ToFloat64(telemetry.MetricChainTrackerSourceHeadsTotal.WithLabelValues("test_ws", "evm:123", v.ID, o))
 		}
 		return n
@@ -1933,8 +1936,18 @@ func (s *chaosSeed) mailboxBurst() {
 		}
 		burst[i] = b.JSON()
 	}
-	pushed := v.Push(burst...)
-	require.Eventually(s.t, func() bool { return heads()-before >= float64(pushed) }, 5*time.Second, 10*time.Millisecond, "intake takes the burst")
+	// Pace writes in chunks below wsupstream's async push queue cap
+	// (maxQueuedHeads = 64) so the adapter delivers every frame to intake
+	// and fills the stalled tracker's 1024-cap mailbox rather than dropping
+	// frames before intake under scheduler contention.
+	const burstChunk = 32
+	pushed := 0
+	for i := 0; i < len(burst); i += burstChunk {
+		end := min(i+burstChunk, len(burst))
+		pushed += v.Push(burst[i:end]...)
+		require.Eventually(s.t, func() bool { return heads()-before >= float64(pushed) }, 5*time.Second, time.Millisecond, "intake takes the burst")
+	}
+	require.GreaterOrEqual(s.t, pushed, chaosMailboxBurst, "burst pushed above tracker mailbox cap")
 	handled := s.hook.countFrom(v.ID)
 	release()
 	s.addQuiet(interval{from, time.Now()})

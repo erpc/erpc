@@ -766,7 +766,8 @@ func TestNetworkForward_TryAllUpstreams_AllEmpty_DelayBetweenRounds(t *testing.T
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish())
+		assert.Equal(t, `null`, jrr.GetResultString())
+		assert.Equal(t, common.ResultAbsent, resp.ResultPresence())
 
 		t.Logf("Total calls: rpc1=%d", rpc1Calls)
 		assert.GreaterOrEqual(t, rpc1Calls, 1, "rpc1 should be called at least once")
@@ -987,7 +988,7 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 				"error":   map[string]interface{}{"code": -32000, "message": "Internal server error"},
 			})
 
-		// rpc2 returns empty/null (valid response, but emptyish)
+		// rpc2 returns "0x" (valid scalar empty hex -> ResultPresent)
 		gock.New("http://rpc2.localhost").
 			Post("").
 			Filter(func(r *http.Request) bool {
@@ -999,7 +1000,7 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 			JSON(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      1,
-				"result":  nil,
+				"result":  "0x",
 			})
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1024,7 +1025,8 @@ func TestNetworkForward_TryAllUpstreams_MixedErrorAndEmpty(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "should return emptyish result from rpc2")
+		assert.Equal(t, `"0x"`, jrr.GetResultString(), "should return 0x result from rpc2")
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence())
 
 		assert.Equal(t, 1, rpc1Calls, "rpc1 should be called once")
 		assert.Equal(t, 1, rpc2Calls, "rpc2 should be called once")
@@ -1847,7 +1849,7 @@ func TestNetworkForward_WrongEmpty_SkipPunishment_BlockAvailabilityBounds(t *tes
 			[]*common.UpstreamConfig{
 				{Type: common.UpstreamTypeEvm, Id: "rpc1", Endpoint: "http://rpc1.localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}},
 			},
-			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
+			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true), RetryPending: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{MaxAttempts: 3, EmptyResultAccept: []string{}},
 		)
 		network.PinUpstreamOrderForTest("rpc1")
@@ -2072,7 +2074,8 @@ func TestNetworkForward_RetryEmptyDisabled_BlocksMissingData(t *testing.T) {
 // Test: Method-ignored upstream permanently gated, retryable upstream retried.
 // Two upstreams: rpc1 ignores eth_getBlockByNumber, rpc2 returns server error
 // then succeeds on retry. rpc1 should stay gated (never HTTP-called), rpc2
-// should succeed after retry.
+// should succeed after retry. A node-limit or EVM-halt answer is gated the
+// same way: a retry never asks an upstream for the answer it already gave.
 func TestNetworkForward_PermanentErrorGated_RetryableRetried(t *testing.T) {
 	t.Run("MethodIgnored_StaysGated_RetryableSucceeds", func(t *testing.T) {
 		util.ResetGock()
@@ -2143,6 +2146,131 @@ func TestNetworkForward_PermanentErrorGated_RetryableRetried(t *testing.T) {
 
 		// rpc2 should have been called twice (503 then success), rpc1 never HTTP-called
 		assert.Equal(t, 2, rpc2Calls, "rpc2 should be called twice (error then success)")
+	})
+
+	for _, tc := range []struct {
+		name, method, params, message string
+		code                          int
+		// sweep: another upstream may answer differently (node limits), so
+		// every upstream is asked once; else the first answer is final.
+		sweep bool
+	}{
+		{"GasCapOutOfGas", "eth_call", `[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]`,
+			"Failed to call: InvalidTransaction(BasicOutOfGas(30000000))", -32603, true},
+		{"TxFeeCap", "eth_sendRawTransaction", `["` + sampleSignedTx + `"]`,
+			"tx fee (23.81 ether) exceeds the configured cap (1.00 ether)", -32000, true},
+		{"GethInvalidJump", "eth_call", `[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]`,
+			"invalid jump destination", -32000, false},
+	} {
+		t.Run(tc.name+"_NeverAskedTwice", func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			calls := map[string]int{}
+			for _, host := range []string{"rpc1", "rpc2"} {
+				gock.New("http://" + host + ".localhost").
+					Post("").
+					Filter(func(r *http.Request) bool {
+						return strings.Contains(util.SafeReadBody(r), tc.method)
+					}).
+					Persist().
+					Reply(200).
+					Map(func(r *http.Response) *http.Response { calls[host]++; return r }).
+					JSON(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"error":   map[string]interface{}{"code": tc.code, "message": tc.message},
+					})
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			network := setupTestNetworkForMissingDataRetry(t, ctx, nil,
+				&common.RetryPolicyConfig{
+					MaxAttempts: 3,
+					Delay:       common.Duration(10 * time.Millisecond),
+				},
+			)
+
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":` + tc.params + `}`))
+			_, err := network.Forward(ctx, req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.message)
+			assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointExecutionException), "an execution outcome, not an endpoint failure: %v", err)
+			if tc.sweep {
+				assert.Equal(t, map[string]int{"rpc1": 1, "rpc2": 1}, calls, "each upstream asked once")
+			} else {
+				assert.LessOrEqual(t, calls["rpc1"]+calls["rpc2"], 1, "the first answer is final")
+			}
+		})
+	}
+
+	t.Run("ThreadPoolQueueExceeded_CountsAsRateLimitAndFailsOver", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+
+		gock.New("http://rpc1.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_call")
+			}).
+			Persist().
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"error": map[string]interface{}{
+					"code":    -32000,
+					"message": "failure to submit eth_call to thread pool: queue size exceeded",
+				},
+			})
+
+		gock.New("http://rpc2.localhost").
+			Post("").
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), "eth_call")
+			}).
+			Times(1).
+			Reply(200).
+			JSON(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  "0x0001",
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		network := setupTestNetworkForMissingDataRetry(t, ctx, nil,
+			&common.RetryPolicyConfig{
+				MaxAttempts: 2,
+				Delay:       common.Duration(10 * time.Millisecond),
+			},
+		)
+
+		ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.Id())
+		require.Len(t, ups, 2)
+		var rpc1 common.Upstream
+		for _, u := range ups {
+			if u.Id() == "rpc1" {
+				rpc1 = u
+			}
+		}
+		require.NotNil(t, rpc1)
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"latest"]}`))
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x0001"`, jrr.GetResultString())
+
+		m1 := network.metricsTracker.GetUpstreamMethodMetrics(rpc1, "eth_call", common.DataFinalityStateAll)
+		assert.Equal(t, int64(1), m1.RemoteRateLimitedTotal.Load(), "thread-pool queue overflow must count as remote rate limit")
+		assert.Equal(t, int64(0), m1.ErrorsTotal.Load(), "thread-pool queue overflow must not count as server error")
 	})
 }
 
@@ -2383,10 +2511,9 @@ func TestNetworkForward_EmptyResultAccept_StopsRetryForAcceptedMethod(t *testing
 		network := setupTestNetworkForMissingDataRetry(t, ctx,
 			&common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)},
 			&common.RetryPolicyConfig{
-				MaxAttempts:       5,
-				Delay:             common.Duration(50 * time.Millisecond),
-				EmptyResultDelay:  common.Duration(100 * time.Millisecond),
-				EmptyResultAccept: common.DefaultEmptyResultAccept(),
+				MaxAttempts:      5,
+				Delay:            common.Duration(50 * time.Millisecond),
+				EmptyResultDelay: common.Duration(100 * time.Millisecond),
 			},
 		)
 
@@ -2403,7 +2530,8 @@ func TestNetworkForward_EmptyResultAccept_StopsRetryForAcceptedMethod(t *testing
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, common.ResultEmptySet, resp.ResultPresence(), "result should be empty_set")
 
 		// Should NOT retry — empty accepted for eth_getLogs
 		t.Logf("rpc1 called %d times, elapsed %v", rpc1Calls, elapsed)
@@ -2581,7 +2709,8 @@ func TestNetworkForward_EmptyResultAccept_EthCallDefault(t *testing.T) {
 
 		jrr, jrrErr := resp.JsonRpcResponse()
 		require.NoError(t, jrrErr)
-		assert.True(t, jrr.IsResultEmptyish(), "result should be emptyish")
+		assert.Equal(t, `"0x"`, jrr.GetResultString())
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(), "eth_call 0x is ResultPresent")
 
 		t.Logf("rpc1 called %d times, elapsed %v", rpc1Calls, elapsed)
 		// eth_call is in default emptyResultAccept → no retry, no delay

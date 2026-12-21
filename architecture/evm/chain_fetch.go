@@ -62,21 +62,43 @@ type fetchKey struct {
 // a cached answer) into what the tracker holds; an error fails the fetch,
 // and one with ErrCodeEndpointContentValidation only from's attempt.
 type fetchSpec struct {
-	class    fetchClass
-	kind     string // metric label: header, receipts, logs
-	selector string // use-upstream selector of a group tracker
-	upstream string // "" sweeps the selection order
-	method   string
-	params   string // JSON array
-	byHash   bool
-	fresh    bool // a refetch after a wrong answer: never from the cache
-	client   bool // on a client request path: never waits out the key's backoff
+	class            fetchClass
+	kind             string // metric label: header, receipts, logs
+	selector         string // use-upstream selector of a group tracker
+	upstream         string // "" sweeps the selection order
+	fallbackUpstream string // optional upstream appended to a selection-order sweep if not already included
+	method           string
+	params           string // JSON array
+	byHash           bool
+	fresh            bool // a refetch after a wrong answer: never from the cache
+	client           bool // on a client request path: never waits out the key's backoff
 	// deferChecks: the integrity checks run after decode, outside the
 	// upstream attempt, and client waiters take the decoded answer before
 	// them (spec §11); every other waiter, the cache and the tracker get it
 	// only once they pass.
 	deferChecks bool
 	decode      func(result []byte, from common.Upstream) (any, error)
+}
+
+type trackerFallbackUpstreamKey struct{}
+
+// WithTrackerFallbackUpstream attaches an optional fallback upstream ID to ctx
+// so SweepUpstreams appends it at the end of a selection-order sweep when it is
+// not already present.
+func WithTrackerFallbackUpstream(ctx context.Context, upstreamId string) context.Context {
+	if upstreamId == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, trackerFallbackUpstreamKey{}, upstreamId)
+}
+
+// TrackerFallbackUpstream returns the fallback upstream ID attached to ctx, or "".
+func TrackerFallbackUpstream(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(trackerFallbackUpstreamKey{}).(string)
+	return id
 }
 
 // key single-flights fetches; one that names an upstream is shared by every
@@ -111,6 +133,7 @@ func (s fetchSpec) directives() *common.RequestDirectives {
 
 type fetchResult struct {
 	upstream string
+	fallback string // fallbackUpstream included in the sweep that actually ran, if any
 	val      any
 	err      error
 }
@@ -173,6 +196,9 @@ type fetchScheduler struct {
 
 	// bloom is the network's receipts bloom check, shared by its trackers.
 	bloom *bloomGate
+	// hashCache is the network's bounded immutable header-summary cache by
+	// block hash, shared by its trackers.
+	hashCache headerHashCache
 	// counts are the fetch counters, bound once each.
 	counts telemetry.CounterSet[fetchCount]
 }
@@ -387,6 +413,14 @@ func (s *fetchScheduler) pumpLocked() {
 	}
 }
 
+// classShare is class c's share of the limit now: fetchSlots, halved by
+// capacity refusals.
+func (s *fetchScheduler) classShare(c fetchClass) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.share[c]
+}
+
 // mayStartLocked: within the limit and the class's share, and leaving one
 // slot for every other class with none in flight, whether or not it has
 // work yet. A busy class so holds at most fetchSlots-(fetchClasses-1).
@@ -514,9 +548,16 @@ func (s *fetchScheduler) do(r *fetchRequest) (res fetchResult) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + r.spec.method + `","params":` + r.spec.params + `}`))
+	req.SetAgentName(common.AgentNameChainTracker)
 	req.SetDirectives(r.spec.directives())
+	sweepCtx := ctx
+	ranFallback := ""
+	if r.spec.upstream == "" && r.spec.fallbackUpstream != "" {
+		sweepCtx = WithTrackerFallbackUpstream(ctx, r.spec.fallbackUpstream)
+		ranFallback = r.spec.fallbackUpstream
+	}
 	var val any
-	resp, err := s.sweep(ctx, req, r.spec.upstream, func(resp *common.NormalizedResponse) error {
+	resp, err := s.sweep(sweepCtx, req, r.spec.upstream, func(resp *common.NormalizedResponse) error {
 		// A cached answer names no upstream: no vendor answered it.
 		var from common.Upstream
 		if u := resp.Upstream(); u != nil && !resp.FromCache() {
@@ -553,9 +594,9 @@ func (s *fetchScheduler) do(r *fetchRequest) (res fetchResult) {
 		upstreamId = resp.Upstream().Id()
 	}
 	if err != nil {
-		return fetchResult{upstream: upstreamId, err: err}
+		return fetchResult{upstream: upstreamId, fallback: ranFallback, err: err}
 	}
-	return fetchResult{upstream: upstreamId, val: val}
+	return fetchResult{upstream: upstreamId, fallback: ranFallback, val: val}
 }
 
 // fetchOutcome is capacity when every upstream the sweep tried refused for

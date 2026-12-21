@@ -91,16 +91,19 @@ func newNetworkIntake(nw *Network) *networkIntake {
 }
 
 // pushIntake is a push source's channel into intake: its headers are the
-// source's stream (spec §6.2).
+// source's stream (spec §6.2), each an observation received now.
 type pushIntake struct{ *networkIntake }
 
 func (p pushIntake) Header(upstreamId string, raw json.RawMessage) {
 	sh, err := evm.ParseSourceHeader(raw)
-	if err != nil {
-		p.count(upstreamId, "malformed")
-		return
-	}
-	p.header(upstreamId, sh, evm.HeaderStreamed, false, time.Now())
+	at := time.Now()
+	p.Observe(evm.Observation{Upstream: upstreamId, Header: sh, Malformed: err, Kind: evm.HeaderStreamed, SentAt: at, RecvAt: at})
+}
+
+// PushSource is evm.PollIntake's: whether upstreamId pushes its heads now
+// (sourceReconciler.pushSource).
+func (in *networkIntake) PushSource(upstreamId string) bool {
+	return in.nw.sources.pushSource(upstreamId)
 }
 
 var (
@@ -127,32 +130,48 @@ func (in *networkIntake) PendingTx(upstreamId, variant string, raw json.RawMessa
 	in.nw.mempool.Add(variant, raw)
 }
 
-// Polled takes the header a poll of upstreamId's latest, sent at sent,
-// fetched; malformed: it failed intake check 0. A success ends its failing
-// polls and renews the hash vote they expired (PollFailed). passed: the
-// header passed intake's checks (header). A header that passed seeds the
-// cache, unless it lacks the block's transaction hashes (HeaderReadFull).
-func (in *networkIntake) Polled(upstreamId string, sh evm.SourceHeader, malformed error, kind evm.HeaderKind, sent time.Time) (passed bool) {
-	in.mu.Lock()
-	failing := in.polls[upstreamId].failing
-	in.polls[upstreamId] = pollRecord{ok: sent}
-	in.mu.Unlock()
-	if failing {
-		in.nw.headsChanged()
-		if u := in.upstream(upstreamId); !in.nw.sources.pushSource(upstreamId) && u != nil && in.nw.metricsTracker != nil && in.nw.metricsTracker.RenewHashVote(u) {
-			evm.VotersChanged(in.nw)
-			in.nw.sources.wake()
+// Observe takes one head observation of o.Upstream (spec §6.3), the one
+// way a fetched or pushed head enters intake; Malformed: it failed intake
+// check 0. A poll's success ends its failing polls and renews the hash
+// vote they expired (PollFailed); a held fetch leaves them: a block read
+// says nothing of the node's latest, and it brought back a failing
+// upstream's stale report; a push is its socket's, never a poll. passed:
+// the header passed intake's checks (header). A polled header that passed
+// seeds the cache, unless it lacks the block's transaction hashes
+// (HeaderReadFull); a pushed one meets the upstream's next poll
+// (EvmStatePoller.Pushed).
+func (in *networkIntake) Observe(o evm.Observation) (passed bool) {
+	if o.Kind != evm.HeaderHeld && o.Kind != evm.HeaderStreamed {
+		in.mu.Lock()
+		failing := in.polls[o.Upstream].failing
+		in.polls[o.Upstream] = pollRecord{ok: o.SentAt}
+		in.mu.Unlock()
+		if failing {
+			in.nw.headsChanged()
+			if u := in.upstream(o.Upstream); !in.nw.sources.pushSource(o.Upstream) && u != nil && in.nw.metricsTracker != nil && in.nw.metricsTracker.RenewHashVote(u) {
+				evm.VotersChanged(in.nw)
+				in.nw.sources.wake()
+			}
 		}
 	}
-	if malformed != nil {
-		in.count(upstreamId, "malformed")
+	if o.Malformed != nil {
+		in.count(o.Upstream, "malformed")
 		return false
 	}
-	passed = in.header(upstreamId, sh, kind, false, sent)
-	if u := in.upstream(upstreamId); passed && u != nil && kind != evm.HeaderReadFull {
-		in.nw.seedHeadBlock(u, sh)
+	if !in.header(o.Upstream, o.Header, o.Kind, false, o.SentAt) {
+		return false
 	}
-	return passed
+	u := in.upstream(o.Upstream)
+	switch {
+	case u == nil, o.Kind == evm.HeaderReadFull, o.Kind == evm.HeaderShared:
+	case o.Kind == evm.HeaderStreamed:
+		if poller, ok := u.EvmStatePoller().(*evm.EvmStatePoller); ok {
+			poller.Pushed(o.RecvAt)
+		}
+	default:
+		in.nw.seedHeadBlock(u, o.Header)
+	}
+	return true
 }
 
 // PollFailed notes a poll of upstreamId's latest, sent at started, that its
@@ -248,9 +267,12 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		// A header at the counter's height is evidence of the node's head
 		// when it was taken, so it dates the report (spec §6.4 ceiling); on
 		// a halted chain no newer header would. One below the counter never
-		// does (§6.8).
-		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() && int64(cur.Number) >= p.LatestBlock() {
-			p.ObserveHead(int64(cur.Number), at)
+		// does (§6.8), nor a held header at it: the node holds that block,
+		// its head may be above it, and a re-dated report lowered the reach.
+		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
+			if n, c := int64(cur.Number), p.LatestBlock(); n > c || n == c && kind != evm.HeaderHeld {
+				p.ObserveHead(n, at)
+			}
 		}
 		return passed
 	}
@@ -264,8 +286,10 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		in.count(upstreamId, "gated_integrity")
 		return false
 	}
+	// A held header raises the report and never re-dates an equal one: the
+	// counter holding its block already accepts it.
 	poller := u.EvmStatePoller()
-	if poller == nil || poller.IsObjectNull() || !poller.ObserveHead(int64(cur.Number), at) {
+	if poller == nil || poller.IsObjectNull() || !(kind == evm.HeaderHeld && int64(cur.Number) <= poller.LatestBlock()) && !poller.ObserveHead(int64(cur.Number), at) {
 		in.count(upstreamId, "gated_identity")
 		return false
 	}
@@ -430,10 +454,10 @@ func (p votePath) moves(sh evm.SourceHeader) bool {
 				return false
 			}
 			other = true
+		case l.parent == cur.Hash:
+			// sh is the parent of a link: an ancestor, across null rounds too.
+			return false
 		case l.cur.Number == cur.Number+1:
-			if l.parent == cur.Hash {
-				return false
-			}
 			other = true
 		case l.cur.Number+1 == cur.Number:
 			other = other || l.cur.Hash != parent
@@ -449,7 +473,9 @@ func (p votePath) with(sh evm.SourceHeader) votePath {
 	cur, parent := sh.Cursor(), sh.Parent()
 	i, _ := slices.BinarySearchFunc(p, cur.Number, func(l voteLink, n uint64) int { return cmp.Compare(l.cur.Number, n) })
 	p = p[:i]
-	if n := len(p); n > 0 && p[n-1].cur.Number+1 == cur.Number && p[n-1].cur.Hash != parent {
+	if j := slices.IndexFunc(p, func(l voteLink) bool { return l.cur.Hash == parent }); j >= 0 {
+		p = p[:j+1]
+	} else if n := len(p); n > 0 && p[n-1].cur.Number+1 == cur.Number && p[n-1].cur.Hash != parent {
 		p = p[:n-1]
 	}
 	p = append(p, voteLink{cur, parent, sh.Timestamp()})
@@ -610,12 +636,8 @@ func (s voterSet) rank(u common.Upstream) (head int64, rank int, ok bool) {
 		return 0, 0, false
 	}
 	head, rank, ok = tipVoterRank(u, s.q.finalized, s.n.metricsTracker)
-	if !ok && s.q.kind == admissionVote && !syncing(u) {
-		if eu, isEvm := u.(common.EvmUpstream); isEvm {
-			if sp := eu.EvmStatePoller(); sp != nil && !sp.IsObjectNull() {
-				return 0, 0, true
-			}
-		}
+	if !ok && s.q.kind == admissionVote && !syncing(u) && headPolled(u) {
+		return 0, 0, true
 	}
 	return head, rank, ok
 }
@@ -739,6 +761,19 @@ func finalizedTagless(sp common.EvmStatePoller) bool {
 	return ok && p.FinalizedTagless()
 }
 
+// headPolled reports whether u's state poller fetches its head: an EVM
+// upstream with a poller, unless skipStatePoller is set (its head then
+// comes from pushes only).
+func headPolled(u common.Upstream) bool {
+	eu, ok := u.(common.EvmUpstream)
+	if !ok {
+		return false
+	}
+	sp := eu.EvmStatePoller()
+	cfg := u.Config()
+	return sp != nil && !sp.IsObjectNull() && (cfg == nil || !cfg.Evm.StatePollerSkipped())
+}
+
 // tipRanks counts a voter set's candidates by tipVoterRank.
 type tipRanks [2 * taglessRank]int
 
@@ -812,12 +847,13 @@ func (c *upstreamVendors) of(ups []*upstream.Upstream) bool {
 
 // freshVote reports whether a voter with vote v is a hash voter: its hash
 // age is at most w and its socket stayed up since (spec §6.1, §15.1). at
-// is when it stops being one, zero while its age does not run.
-func freshVote(v health.HashVote, voted bool, w time.Duration, now time.Time) (ok bool, at time.Time) {
+// is when it stops being one, zero while its age does not run (runs
+// false, or no age yet).
+func freshVote(v health.HashVote, voted bool, w time.Duration, runs bool, now time.Time) (ok bool, at time.Time) {
 	if !voted || v.Expired || v.Age > w {
 		return false, time.Time{}
 	}
-	if v.Age > 0 {
+	if runs && v.Age > 0 {
 		at = now.Add(w - v.Age)
 	}
 	return true, at
@@ -930,12 +966,17 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 	// network first saw a block above the voter's vote, less that time for
 	// the lane's top vote. A lane whose upstreams all trail the
 	// network-wide reference (a lagging group, §19 P10) would else lose
-	// every hash voter after W, and its view would stand.
-	laneAge := func(v health.HashVote) time.Duration { return v.Age }
+	// every hash voter after W, and its view would stand. That difference
+	// runs only while nothing stands above the lane's top vote; else it
+	// stands, and a wake for it would find the same age.
+	laneAge := func(v health.HashVote) (time.Duration, bool) { return v.Age, true }
 	if selector != "" && laneTop > 0 && n.metricsTracker != nil {
 		mt, topLag := n.metricsTracker, n.metricsTracker.HashAgeAt(n.networkId, laneTop)
-		laneAge = func(v health.HashVote) time.Duration {
-			return min(v.Age, max(0, mt.HashAgeAt(n.networkId, v.Number)-topLag))
+		laneAge = func(v health.HashVote) (time.Duration, bool) {
+			if l := max(0, mt.HashAgeAt(n.networkId, v.Number)-topLag); l < v.Age {
+				return l, topLag == 0
+			}
+			return v.Age, true
 		}
 	}
 	var stale []string
@@ -947,8 +988,9 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 		if voted[i] && (v.Expired || v.Age > w) && n.sources.pushSource(u.Id()) {
 			stale = append(stale, u.Id())
 		}
-		v.Age = laneAge(v)
-		ok, at := freshVote(v, voted[i], w, now)
+		var runs bool
+		v.Age, runs = laneAge(v)
+		ok, at := freshVote(v, voted[i], w, runs, now)
 		if !ok {
 			continue
 		}
@@ -967,7 +1009,7 @@ func (n *Network) EvmHashVoters(selector string, w time.Duration) evm.HashVoters
 		if syncing(c) || chainIdCordoned(c) || slices.Contains(hv.Voters, c.Id()) {
 			continue
 		}
-		if eu, ok := c.(common.EvmUpstream); ok && eu.EvmStatePoller() != nil && !eu.EvmStatePoller().IsObjectNull() {
+		if headPolled(c) {
 			hv.Others = append(hv.Others, c.Id())
 		}
 	}
@@ -1003,6 +1045,30 @@ func (n *Network) EvmForkDemoted(ids []string) {
 		n.forkDemoted.Store(&ids)
 	}
 	n.headsChanged()
+}
+
+// EvmVotesForked takes the network-wide tracker's voters whose hash vote
+// is off the pins, each with the highest number it shares with the pins
+// (spec §6.1): routing reads it at once, before any demotion, and a held
+// read waiting for a holder wakes to read it (awaitHolder).
+func (n *Network) EvmVotesForked(at map[string]int64) {
+	if len(at) == 0 {
+		n.forked.Store(nil)
+	} else {
+		n.forked.Store(&at)
+	}
+	n.headsChanged()
+}
+
+// forkedBelow reports whether u's hash vote left the pins below block bn,
+// so u holds no pinned block bn (EvmVotesForked).
+func (n *Network) forkedBelow(u common.Upstream, bn int64) bool {
+	m := n.forked.Load()
+	if m == nil {
+		return false
+	}
+	at, ok := (*m)[u.Id()]
+	return ok && bn > at
 }
 
 // EvmHashVotersChanged is the network-wide tracker's note that its hash

@@ -678,3 +678,13 @@ func TestSetUserFromTrustedHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestNewProbeRequest_SetsProbeAgentName(t *testing.T) {
+	req := NewProbeRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+	if got := req.AgentName(); got != AgentNameProbe {
+		t.Fatalf("NewProbeRequest AgentName() = %q, want %q", got, AgentNameProbe)
+	}
+	if req.Directives() == nil || req.Directives().UpstreamPolicies != UpstreamPoliciesTimeoutOnly {
+		t.Fatalf("NewProbeRequest must keep UpstreamPoliciesTimeoutOnly, got %+v", req.Directives())
+	}
+}

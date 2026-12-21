@@ -3,6 +3,7 @@ package health
 import (
 	"cmp"
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strings"
@@ -103,6 +104,13 @@ type NetworkMetadata struct {
 	// only; guarded by the network entry's headMu.
 	headReport      headReport
 	finalizedReport headReport
+	// frozenFrom is when the head will have stood unchanged for its stall
+	// window (headChangedAt + stallAfter, set at each evaluateHeadBench);
+	// aliveUntil is two fetch cadences after the last head report. Unix
+	// nanoseconds on the tracker clock, read lock-free by IsHeadFrozen. On
+	// upstream entries only.
+	frozenFrom atomic.Int64
+	aliveUntil atomic.Int64
 	// hashVote is this upstream's newest hash vote's number (spec §6.3): a
 	// header this instance received by push or fetched with cache reads
 	// skipped; 0 before the first. Written under the network entry's
@@ -121,9 +129,14 @@ type NetworkMetadata struct {
 	ageGauges [2]prometheus.Gauge
 	ageLabel  string
 	// cadence reads the upstream's backed-off fetch cadence
-	// (SetFetchCadence); nil until its state poller exists. On upstream
-	// entries only; guarded by the network entry's headMu.
-	cadence func() time.Duration
+	// (SetFetchCadence); nil until its state poller exists. pollPaused reports
+	// whether the upstream's head poller is currently parked for lack of poll
+	// demand (SetPollPaused); headPaused records that it paused during the
+	// current quiet spell so ResumeHeads restarts its credit window on wake.
+	// On upstream entries only; guarded by the network entry's headMu.
+	cadence    func() time.Duration
+	pollPaused func() bool
+	headPaused bool
 
 	// Dynamic block time via EMA on on-chain block timestamps: on the network
 	// entry from the corroborated head, on an upstream entry from that
@@ -172,9 +185,9 @@ func (t *Timer) ObserveDuration(isSuccess bool) {
 	t.tracker.RecordUpstreamDuration(t.upstream, t.method, duration, isSuccess, t.compositeType, t.finality, t.userId)
 }
 
-// ObserveCancelled records a primary attempt cancelled because another
-// attempt won the hedge race: the elapsed time is a lower bound on its
-// latency.
+// ObserveCancelled records a cancelled primary attempt, whether another
+// attempt won the hedge race or the caller gave up: the elapsed time is a
+// lower bound on its latency.
 func (t *Timer) ObserveCancelled() {
 	duration := time.Since(t.start)
 	t.tracker.RecordUpstreamCancelledDuration(t.upstream, t.method, duration, t.compositeType, t.finality, t.userId)
@@ -223,6 +236,10 @@ type TrackedMetrics struct {
 	// snapshots these gens so a delayed same-pod clear cannot remove a class
 	// cordoned after the recovery was issued.
 	cordonGen [3]atomic.Uint64
+	// cordonSeq is a per-class monotonic transition sequence bumped under
+	// cordonMu on BOTH Cordon and Uncordon so peer-mesh receivers can order
+	// concurrent active snapshots against retractions from the same sender.
+	cordonSeq [3]atomic.Uint64
 	// cordonSetAtMs is unix-millis when each class bit was last set. Fleet
 	// recovery epochs compare against this so a delayed peer OnValue cannot
 	// clear a class cordoned after the admin recovery was published.
@@ -253,11 +270,11 @@ type TrackedMetrics struct {
 	// hot-path write.
 	LastAccessedAtMs atomic.Int64 `json:"-"`
 
-	// cancelledQuantiles holds the elapsed time of primary attempts
-	// cancelled because another attempt won the hedge race: lower bounds
-	// on their latency. Kept out of ResponseQuantiles, which also drives
-	// adaptive timeouts and hedge delays; only PolicyQuantiles reads it.
-	// Allocated on the first such cancellation.
+	// cancelledQuantiles holds the elapsed time of cancelled primary
+	// attempts (hedge lost or caller gone): lower bounds on their latency.
+	// Kept out of ResponseQuantiles, which also drives adaptive timeouts
+	// and hedge delays; only PolicyQuantiles reads it. Allocated on the
+	// first such cancellation.
 	cancelledQuantiles atomic.Pointer[QuantileTracker]
 }
 
@@ -299,11 +316,11 @@ func (m *TrackedMetrics) GetResponseQuantiles() common.QuantileTracker {
 }
 
 // PolicyQuantiles reads qtiles off ResponseQuantiles merged with the
-// cancelled-attempt lower bounds. Each answered or hedge-lost primary
+// cancelled-attempt lower bounds. Each answered or cancelled primary
 // attempt then counts as min(latency, elapsed at cancel), so these
 // quantiles never exceed the true ones. Without the lower bounds, an
-// upstream whose every attempt loses a hedge race keeps an empty sketch
-// and reads as 0 s, the fastest.
+// upstream that never answers before the hedge or the caller gives up
+// keeps an empty sketch and reads as 0 s, the fastest.
 func (m *TrackedMetrics) PolicyQuantiles(qtiles []float64) []time.Duration {
 	return m.ResponseQuantiles.quantilesWith(m.cancelledQuantiles.Load(), qtiles)
 }
@@ -443,6 +460,11 @@ type Tracker struct {
 	// Cache of pre-bound Prometheus observers for upstream request duration
 	// Keyed by the full label set to avoid per-request MetricVec map lookups.
 	urdObsCache sync.Map // map[urdoKey]prometheus.Observer
+	// metricCacheMu serializes the miss path (acquire + store) of urdObsCache
+	// and remoteRateLimitedCounterCache against sweep eviction (delete +
+	// release), so each cached full tuple holds its series exactly once
+	// (AcquireLabelValues).
+	metricCacheMu sync.Mutex
 
 	// Caches for other hot-path metrics
 	remoteRateLimitedCounterCache sync.Map // map[rrltKey]prometheus.Counter
@@ -455,6 +477,41 @@ type Tracker struct {
 
 	// now is the clock of the head bench state machine.
 	now func() time.Time
+
+	// lastSuccessMs stores per-upstreamId *atomic.Int64 unix-millis of the most
+	// recent local successful request so peer mesh health hints can never
+	// override fresh local proof of health.
+	lastSuccessMs sync.Map
+
+	// cordonHooks receive edge-triggered notifications on availability and
+	// punishment cordon transitions (invoked outside tm.cordonMu).
+	cordonHooksMu sync.RWMutex
+	cordonHooks   []CordonHook
+
+	// localSuccessHooks receive lock-free notifications when a local request
+	// succeeds on an upstream (stored via copy-on-write atomic pointer so the
+	// hot path avoids locking).
+	localSuccessMu    sync.Mutex
+	localSuccessHooks atomic.Pointer[[]LocalSuccessHook]
+}
+
+// CordonHook observes local cordon/uncordon state transitions.
+// seq is the per-(upstream, method, class) monotonic transition counter bumped
+// under tm.cordonMu on every Cordon and Uncordon.
+type CordonHook func(upstream common.Upstream, method string, class common.CordonClass, cordoned bool, reason string, setAtMs int64, seq uint64)
+
+// LocalSuccessHook observes local request successes recorded on an upstream.
+type LocalSuccessHook func(upstreamId string, nowMs int64)
+
+// ActiveCordonSnapshot captures one active local cordon for periodic mesh broadcast.
+type ActiveCordonSnapshot struct {
+	UpstreamId  string
+	UpstreamKey string
+	Method      string
+	Class       common.CordonClass
+	Reason      string
+	SetAtMs     int64
+	Seq         uint64
 }
 
 // urdoKey uniquely identifies a MetricUpstreamRequestDuration time series.
@@ -509,14 +566,21 @@ func (t *Tracker) getUpstreamRequestDurationObserver(up common.Upstream, method,
 		co.lastAccessedAtMs.Store(nowMs)
 		return co.obs
 	}
+	t.metricCacheMu.Lock()
+	defer t.metricCacheMu.Unlock()
+	if v, ok := t.urdObsCache.Load(key); ok {
+		co := v.(*cachedObserver)
+		co.lastAccessedAtMs.Store(nowMs)
+		return co.obs
+	}
 	co := &cachedObserver{
-		obs: telemetry.MetricUpstreamRequestDuration.WithLabelValues(
+		obs: telemetry.MetricUpstreamRequestDuration.AcquireLabelValues(
 			key.project, key.vendor, key.network, key.upstream, key.category, key.composite, key.finality, key.user,
 		),
 	}
 	co.lastAccessedAtMs.Store(nowMs)
-	actual, _ := t.urdObsCache.LoadOrStore(key, co)
-	return actual.(*cachedObserver).obs
+	t.urdObsCache.Store(key, co)
+	return co.obs
 }
 
 // Reuse the same shape previously used for upstream rate limit counters to keep cache keys stable for remote.
@@ -539,8 +603,15 @@ func (t *Tracker) getRemoteRateLimitedCounter(up common.Upstream, method, userId
 		cc.lastAccessedAtMs.Store(nowMs)
 		return cc.ctr
 	}
+	t.metricCacheMu.Lock()
+	defer t.metricCacheMu.Unlock()
+	if v, ok := t.remoteRateLimitedCounterCache.Load(key); ok {
+		cc := v.(*cachedCounter)
+		cc.lastAccessedAtMs.Store(nowMs)
+		return cc.ctr
+	}
 	cc := &cachedCounter{
-		ctr: telemetry.MetricRateLimitsTotal.WithLabelValues(
+		ctr: telemetry.MetricRateLimitsTotal.AcquireLabelValues(
 			key.project,   // project
 			key.network,   // network
 			key.vendor,    // vendor
@@ -556,8 +627,8 @@ func (t *Tracker) getRemoteRateLimitedCounter(up common.Upstream, method, userId
 		),
 	}
 	cc.lastAccessedAtMs.Store(nowMs)
-	actual, _ := t.remoteRateLimitedCounterCache.LoadOrStore(key, cc)
-	return actual.(*cachedCounter).ctr
+	t.remoteRateLimitedCounterCache.Store(key, cc)
+	return cc.ctr
 }
 
 type ubKey struct {
@@ -825,6 +896,13 @@ func (t *Tracker) sweepIdleObservers(cutoffMs int64) {
 			return true
 		}
 		k := key.(urdoKey)
+		t.metricCacheMu.Lock()
+		defer t.metricCacheMu.Unlock()
+		// Re-check under the lock: a miss may have replaced the entry, or a
+		// hit refreshed it, since Range read it.
+		if v, ok := t.urdObsCache.Load(key); !ok || v.(*cachedObserver).lastAccessedAtMs.Load() >= cutoffMs {
+			return true
+		}
 		t.urdObsCache.Delete(key)
 		telemetry.MetricUpstreamRequestDuration.DeleteLabelValues(
 			k.project, k.vendor, k.network, k.upstream, k.category, k.composite, k.finality, k.user,
@@ -838,6 +916,11 @@ func (t *Tracker) sweepIdleObservers(cutoffMs int64) {
 			return true
 		}
 		k := key.(rrltKey)
+		t.metricCacheMu.Lock()
+		defer t.metricCacheMu.Unlock()
+		if v, ok := t.remoteRateLimitedCounterCache.Load(key); !ok || v.(*cachedCounter).lastAccessedAtMs.Load() >= cutoffMs {
+			return true
+		}
 		t.remoteRateLimitedCounterCache.Delete(key)
 		telemetry.MetricRateLimitsTotal.DeleteLabelValues(
 			k.project, k.network, k.vendor, k.upstream, k.category, k.finality, k.user, k.agentName,
@@ -1119,7 +1202,6 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 	// lookup sees the same cordon flags.
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
 	// Set only this class's bit. Or returns the mask BEFORE the set, so
 	// prev==0 is the empty→non-empty transition. A repeated cordon of the
 	// same class (or another class while already cordoned) is idempotent for
@@ -1134,16 +1216,20 @@ func (t *Tracker) CordonClass(upstream common.Upstream, method, reason string, c
 		// is not cleared by UncordonClassesAtMostGens as if it predated it.
 		idx, _ = cordonClassIndex(common.CordonClassOperator)
 	}
+	nowMs := time.Now().UnixMilli()
 	tm.cordonGen[idx].Add(1)
-	tm.cordonSetAtMs[idx].Store(time.Now().UnixMilli())
+	seq := tm.cordonSeq[idx].Add(1)
+	tm.cordonSetAtMs[idx].Store(nowMs)
 	if prev == 0 {
-		tm.CordonedAtMs.Store(time.Now().UnixMilli())
+		tm.CordonedAtMs.Store(nowMs)
 		telemetry.MetricUpstreamCordonEventTotal.WithLabelValues(
 			t.projectId, upstream.NetworkId(), upstream.Id(), "cordon",
 		).Inc()
 	}
 
 	t.getCordonedGauge(upstream, method, reason).Set(1)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, true, reason, nowMs, seq)
 }
 
 // CordonGens returns the current per-class cordon generations for the
@@ -1167,9 +1253,13 @@ func (t *Tracker) CordonGens(upstream common.Upstream, method string) [3]uint64 
 // lifted — not for a newer punishment that survived the snapshot.
 func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, reason string, maxGens [3]uint64) []common.CordonClass {
 	tm := t.getUpsMetrics(upstreamKey{upstream, method, common.DataFinalityStateAll})
-	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
+	type clearedEvent struct {
+		class common.CordonClass
+		seq   uint64
+	}
+	var events []clearedEvent
 	var cleared []common.CordonClass
+	tm.cordonMu.Lock()
 	for _, class := range []common.CordonClass{
 		common.CordonClassOperator,
 		common.CordonClassPunishment,
@@ -1185,8 +1275,16 @@ func (t *Tracker) UncordonClassesAtMostGens(upstream common.Upstream, method, re
 		if tm.CordonMask.Load()&cordonBit(class) == 0 {
 			continue
 		}
-		t.uncordonLocked(upstream, method, reason, class, tm)
+		seq := t.uncordonLocked(upstream, method, reason, class, tm)
 		cleared = append(cleared, class)
+		events = append(events, clearedEvent{class: class, seq: seq})
+	}
+	tm.cordonMu.Unlock()
+	if len(events) > 0 {
+		nowMs := time.Now().UnixMilli()
+		for _, ev := range events {
+			t.fireCordonHooks(upstream, method, ev.class, false, reason, nowMs, ev.seq)
+		}
 	}
 	return cleared
 }
@@ -1212,12 +1310,14 @@ func (t *Tracker) UncordonClass(upstream common.Upstream, method string, reason 
 		return
 	}
 	tm.cordonMu.Lock()
-	defer tm.cordonMu.Unlock()
-	t.uncordonLocked(upstream, method, reason, class, tm)
+	seq := t.uncordonLocked(upstream, method, reason, class, tm)
+	tm.cordonMu.Unlock()
+	t.fireCordonHooks(upstream, method, class, false, reason, time.Now().UnixMilli(), seq)
 }
 
 // uncordonLocked clears one class bit. Caller must hold tm.cordonMu.
-func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) {
+// Returns the bumped per-class transition sequence.
+func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string, class common.CordonClass, tm *TrackedMetrics) uint64 {
 	// Clear only this class's bit and leave the others (feature §4.5). And
 	// returns the mask BEFORE the clear; the entry returns to "not cordoned"
 	// only when this clear empties the mask (prev held the bit and nothing
@@ -1229,7 +1329,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// fail OPEN. Unknown/future-class uncordons are therefore a no-op.
 	bit, known := cordonClassBits[class]
 	if !known {
-		return
+		return 0
 	}
 	prev := tm.CordonMask.And(^bit)
 	nowEmpty := prev != 0 && prev&^bit == 0
@@ -1237,12 +1337,14 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 	// on a partial uncordon where other class bits remain. Using the stored
 	// cordon reason (not the uncordon reason arg) keeps the label set correct.
 	clearedReason := ""
+	var seq uint64
 	if idx, ok := cordonClassIndex(class); ok {
 		if r, ok := tm.cordonReasons[idx].Load().(string); ok {
 			clearedReason = r
 		}
 		tm.cordonReasons[idx].Store("")
 		tm.cordonSetAtMs[idx].Store(0)
+		seq = tm.cordonSeq[idx].Add(1)
 	}
 	if clearedReason != "" {
 		t.getCordonedGauge(upstream, method, clearedReason).Set(0)
@@ -1267,6 +1369,7 @@ func (t *Tracker) uncordonLocked(upstream common.Upstream, method, reason string
 		// cleared.
 		tm.LastCordonedReason.Store(tm.reasonForMask(prev &^ bit))
 	}
+	return seq
 }
 
 // cordonMaskFor returns the union of the wildcard ("*") and exact-method
@@ -1368,6 +1471,9 @@ func (t *Tracker) RecordUpstreamDuration(up common.Upstream, method string, d ti
 		// throttling) stay out so an upstream that's failing fast
 		// doesn't get crowned "fastest in the pool".
 		nowMs := time.Now().UnixMilli()
+		if up != nil {
+			t.recordLocalSuccessMs(up.Id(), nowMs)
+		}
 		for _, k := range t.getUpsKeys(up, method, finality) {
 			tm := t.getUpsMetrics(k)
 			tm.ResponseQuantiles.Add(sec)
@@ -1384,8 +1490,8 @@ func (t *Tracker) RecordUpstreamDuration(up common.Upstream, method string, d ti
 	obs.Observe(sec)
 }
 
-// RecordUpstreamCancelledDuration records the elapsed time of a primary
-// attempt cancelled because another attempt won the hedge race. It feeds
+// RecordUpstreamCancelledDuration records the elapsed time of a cancelled
+// primary attempt (hedge lost or caller gone). It feeds
 // only the per-upstream lower-bound sketch read by PolicyQuantiles;
 // ResponseQuantiles and the network aggregates stay real-latency only.
 func (t *Tracker) RecordUpstreamCancelledDuration(up common.Upstream, method string, d time.Duration, comp string, finality common.DataFinalityState, userId string) {
@@ -1421,7 +1527,7 @@ func (t *Tracker) RecordUpstreamFailure(up common.Upstream, method string, final
 	//   served window or has not been applied yet. Retry/failover still
 	//   happens; scoring lag is BlockHeadLag, not ErrorRate. Counting these
 	//   as errors punishes a recent-only replica for honest refuses.
-	if common.HasErrorCode(
+	if errors.Is(err, common.ErrSharedResponseLimitExceeded) || common.HasErrorCode(
 		err,
 		common.ErrCodeEndpointExecutionException,
 		common.ErrCodeUpstreamExcludedByPolicy,
@@ -1431,6 +1537,7 @@ func (t *Tracker) RecordUpstreamFailure(up common.Upstream, method string, final
 		common.ErrCodeEndpointCapacityExceeded,
 		common.ErrCodeEndpointClientSideException,
 		common.ErrCodeEndpointRequestTooLarge,
+		common.ErrCodeEndpointResponseTooLarge,
 		common.ErrCodeEndpointRequestCanceled,
 		common.ErrCodeUpstreamHedgeCancelled,
 		common.ErrCodeUpstreamBlockUnavailable,
@@ -1773,17 +1880,22 @@ type headReporter struct {
 }
 
 // addHeadReporter registers reporter as a head reporter on the network and
-// returns its metadata. Caller holds ntwMeta.headMu.
-func (t *Tracker) addHeadReporter(ntwMeta *NetworkMetadata, net string, reporter common.Upstream) *NetworkMetadata {
+// returns its metadata. A shadow upstream only receives copies of served
+// requests, so it is no head reporter (votes false): its head moves no
+// network value. Caller holds ntwMeta.headMu.
+func (t *Tracker) addHeadReporter(ntwMeta *NetworkMetadata, net string, reporter common.Upstream) (meta *NetworkMetadata, votes bool) {
+	if reporter.Config().IsShadow() {
+		return t.getMetadata(metadataKey{reporter, net}), false
+	}
 	id := reporter.Id()
 	for _, r := range ntwMeta.reporters {
 		if r.ups.Id() == id {
-			return r.meta
+			return r.meta, true
 		}
 	}
-	meta := t.getMetadata(metadataKey{reporter, net})
+	meta = t.getMetadata(metadataKey{reporter, net})
 	ntwMeta.reporters = append(ntwMeta.reporters, headReporter{ups: reporter, meta: meta})
-	return meta
+	return meta, true
 }
 
 // corroboratedNetworkHead derives the network head for one axis (the lag
@@ -1852,6 +1964,22 @@ func (t *Tracker) SetFetchCadence(ups common.Upstream, cadence func() time.Durat
 	ntwMeta.headMu.Unlock()
 }
 
+// SetPollPaused registers a lock-free reader reporting whether ups's head
+// poller is currently parked for lack of network poll demand (spec §6.8).
+// Mirrors SetFetchCadence so health never reads poller internals directly.
+func (t *Tracker) SetPollPaused(ups common.Upstream, paused func() bool) {
+	net := ups.NetworkId()
+	ntwMeta := t.getMetadata(metadataKey{nil, net})
+	meta := t.getMetadata(metadataKey{ups, net})
+	ntwMeta.headMu.Lock()
+	meta.pollPaused = paused
+	ntwMeta.headMu.Unlock()
+}
+
+func (m *NetworkMetadata) isPollPaused() bool {
+	return m.pollPaused != nil && m.pollPaused()
+}
+
 // pollPeriod is how often an upstream's head is fetched: the longer of the
 // poll interval and the poll debounce, because a poll inside the debounce
 // reuses the stored head (see EvmStatePoller.resolveDebounce); an unset
@@ -1865,6 +1993,50 @@ func pollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
 		}
 	}
 	return max(period, debounce)
+}
+
+// HeadReportGrace is the bounded jitter margin (20% of period, capped at 2s)
+// shared between headReport lag credit and poll-demand wake stagger so normal
+// HTTP RTT, wake stagger, and Head Mesh failover (default fallbackAfter=2s)
+// do not trigger false lag exclusions on fast chains.
+func HeadReportGrace(period time.Duration) time.Duration {
+	if period <= 0 {
+		return 0
+	}
+	return min(2*time.Second, period/5)
+}
+
+// headReportCreditPeriod is how long headReport.presumed keeps crediting
+// network progress between latest reports: one pollPeriod plus HeadReportGrace,
+// so a stopped poller still accrues lag quickly rather than waiting for headBench.
+func headReportCreditPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	period := pollPeriod(ups, blockTime)
+	return period + HeadReportGrace(period)
+}
+
+// finalizedPollPeriod is how often an upstream's finalized block is fetched:
+// at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
+// poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
+// statePollerInterval, plus HeadReportGrace(pollPeriod) for RTT, wake stagger,
+// and Head Mesh follower offset. Because a periodic pass runs independently of
+// when the last finalized attempt completed (or of an off-phase demand
+// refresh), the first pass after an attempt may arrive before the effective
+// periodic debounce elapses and skip; effective + interval + grace bounds the
+// wait until the next eligible pass.
+func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
+	base := pollPeriod(ups, blockTime)
+	period := base
+	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
+		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
+			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
+				period = max(period, effective+interval)
+			} else {
+				period = max(period, effective)
+			}
+		}
+	}
+	return period + HeadReportGrace(base)
 }
 
 // headReport is an upstream's last head report on one axis: when it came and
@@ -1898,6 +2070,43 @@ func (r *headReport) presumed(head, network int64, now time.Time, period time.Du
 	return head + r.credit
 }
 
+// pause snapshots the credit earned up to now so lag stays fixed at its
+// pre-pause value while the upstream's poller is parked by poll demand, without
+// erasing lag that accrued before the pause.
+func (r *headReport) pause(head, network int64, now time.Time, period time.Duration) {
+	if r.at.IsZero() || head <= 0 || network <= 0 {
+		return
+	}
+	if now.Sub(r.at) <= period {
+		r.credit = max(0, network-r.network)
+	}
+	r.network = network - r.credit
+}
+
+// presumedQuiet is presumed while the upstream's poller is parked by poll
+// demand: network advances during the quiet spell add credit 1-for-1 so lag
+// stays at its pre-pause value instead of growing against active push sources.
+func (r *headReport) presumedQuiet(head, network int64) int64 {
+	if r.at.IsZero() || head <= 0 {
+		return head
+	}
+	r.credit = max(0, network-r.network)
+	return head + r.credit
+}
+
+// resume restarts the poll-period credit window at now when poll demand wakes a
+// paused upstream, carrying forward the credit accrued during the quiet spell
+// until the wake poll reports or expires.
+func (r *headReport) resume(network int64, now time.Time) {
+	if r.at.IsZero() {
+		return
+	}
+	if network > 0 {
+		r.credit = max(r.credit, network-r.network)
+	}
+	r.at = now
+}
+
 // evaluateHeadBench runs the head bench state machine over every reporter of
 // the network after `changed` (if non-nil) stored a new latest head. A
 // reporter is "behind" while its number age runs (numberBehind: the lag
@@ -1929,6 +2138,17 @@ func (t *Tracker) evaluateHeadBench(ntwMeta *NetworkMetadata, changed *NetworkMe
 		ref = 0
 	}
 	for _, u := range reporters {
+		// A hash-vote reporter with no head yet has no change time; it is
+		// never benched, so 0 only keeps the conversion defined.
+		var frozenFrom int64
+		if !u.meta.headChangedAt.IsZero() {
+			frozenFrom = u.meta.headChangedAt.Add(u.stallAfter).UnixNano()
+		}
+		u.meta.frozenFrom.Store(frozenFrom)
+		if u.meta.isPollPaused() && !u.meta.headBenched.Load() {
+			u.meta.headBehindSince = time.Time{}
+			continue
+		}
 		head := u.meta.evmLatestBlockNumber.Load()
 		behind := head > 0 && (numberBehind(u, changed, ref, now, blockTime) || headIsBehind(u, reporters, now, blockTime))
 		switch {
@@ -2132,6 +2352,24 @@ func (t *Tracker) IsHeadBenched(ups common.Upstream) bool {
 	return false
 }
 
+// IsHeadFrozen reports whether the upstream's head is frozen: benched, unchanged
+// for its stall window, and reported within two fetch cadences, so the node
+// still answers. It reads the clock now, so a node that stops answering
+// leaves at once. A push source with no new head reports nothing, so it is
+// not frozen.
+func (t *Tracker) IsHeadFrozen(ups common.Upstream) bool {
+	v, ok := t.metadata.Load(metadataKey{ups, ups.NetworkId()})
+	if !ok {
+		return false
+	}
+	m := v.(*NetworkMetadata)
+	if !m.headBenched.Load() {
+		return false
+	}
+	now := t.now().UnixNano()
+	return now >= m.frozenFrom.Load() && now <= m.aliveUntil.Load()
+}
+
 // RecordHashVote makes number ups's newest hash vote (spec §6.3). Its hash
 // age runs while the lag reference stands above it. replay: the header is
 // one integrity held back earlier, so its arrival time stays the previous
@@ -2144,7 +2382,10 @@ func (t *Tracker) RecordHashVote(ups common.Upstream, number int64, replay bool)
 	ntwMeta := t.getMetadata(metadataKey{nil, net})
 	ntwMeta.headMu.Lock()
 	defer ntwMeta.headMu.Unlock()
-	meta := t.addHeadReporter(ntwMeta, net, ups)
+	meta, votes := t.addHeadReporter(ntwMeta, net, ups)
+	if !votes {
+		return
+	}
 	now := t.now()
 	ntwMeta.firstVotes = firstVoteAt(ntwMeta.firstVotes, number, now)
 	meta.hashVote.Store(number)
@@ -2208,7 +2449,7 @@ func (t *Tracker) ExpireHashVote(ups common.Upstream) {
 	ntwMeta := t.getMetadata(metadataKey{nil, net})
 	ntwMeta.headMu.Lock()
 	defer ntwMeta.headMu.Unlock()
-	meta := t.addHeadReporter(ntwMeta, net, ups)
+	meta, _ := t.addHeadReporter(ntwMeta, net, ups)
 	meta.hashExpired = true
 	t.reportAges(ups, meta, t.now())
 }
@@ -2221,7 +2462,7 @@ func (t *Tracker) RenewHashVote(ups common.Upstream) bool {
 	ntwMeta := t.getMetadata(metadataKey{nil, net})
 	ntwMeta.headMu.Lock()
 	defer ntwMeta.headMu.Unlock()
-	meta := t.addHeadReporter(ntwMeta, net, ups)
+	meta, _ := t.addHeadReporter(ntwMeta, net, ups)
 	if meta.hashVote.Load() == 0 || !meta.hashExpired {
 		return false
 	}
@@ -2415,6 +2656,72 @@ func (t *Tracker) SetLatestBlockNumber(upstream common.Upstream, blockNumber int
 	t.setLatestBlockNumber(upstream, blockNumber, blockTimestamp, false)
 }
 
+// PauseHead snapshots upstream's lag state when its state poller parks for lack
+// of network poll demand (spec §6.8). Guarded by isPollPaused under headMu so a
+// concurrent ResumeHeads wake cannot be overwritten by a racing pause call.
+func (t *Tracker) PauseHead(upstream common.Upstream) {
+	net := upstream.NetworkId()
+	ntwMeta := t.getMetadata(metadataKey{nil, net})
+	upsMeta := t.getMetadata(metadataKey{upstream, net})
+	ntwMeta.headMu.Lock()
+	defer ntwMeta.headMu.Unlock()
+	if !upsMeta.isPollPaused() {
+		return
+	}
+	t.snapshotPausedHeadLocked(upstream, upsMeta, ntwMeta, t.now())
+}
+
+// snapshotPausedHeadLocked captures upstream's pre-pause latest and finalized
+// credit once per quiet spell so lag stays fixed at its pre-pause value while
+// paused without erasing lag that accrued before the pause. Caller holds
+// ntwMeta.headMu.
+func (t *Tracker) snapshotPausedHeadLocked(ups common.Upstream, upsMeta, ntwMeta *NetworkMetadata, now time.Time) {
+	if upsMeta.headPaused {
+		return
+	}
+	blockTime := time.Duration(ntwMeta.evmBlockTime.Load())
+	upsMeta.headPaused = true
+	upsMeta.headReport.pause(
+		upsMeta.evmLatestBlockNumber.Load(),
+		ntwMeta.evmLatestBlockNumber.Load(),
+		now,
+		headReportCreditPeriod(ups, blockTime),
+	)
+	upsMeta.finalizedReport.pause(
+		upsMeta.evmFinalizedBlockNumber.Load(),
+		ntwMeta.evmFinalizedBlockNumber.Load(),
+		now,
+		finalizedPollPeriod(ups, blockTime),
+	)
+	if !upsMeta.headBehindSince.IsZero() {
+		upsMeta.headBehindSince = time.Time{}
+		t.reportAges(ups, upsMeta, now)
+	}
+}
+
+// ResumeHeads ends networkId's behind streaks when its heads resume after a
+// quiet spell, in which nothing polled them (spec §6.8 poll demand): a
+// streak that began before the spell is no evidence its upstream stalled,
+// and would bench it the moment a peer's first report lands. Paused reporters
+// also receive one fresh poll period of lag credit so wake polls can complete
+// before pushes from always-on sources count as lag.
+func (t *Tracker) ResumeHeads(networkId string) {
+	ntwMeta := t.getMetadata(metadataKey{nil, networkId})
+	ntwMeta.headMu.Lock()
+	defer ntwMeta.headMu.Unlock()
+	now := t.now()
+	ntwBn := ntwMeta.evmLatestBlockNumber.Load()
+	ntwFin := ntwMeta.evmFinalizedBlockNumber.Load()
+	for _, u := range ntwMeta.reporters {
+		u.meta.headBehindSince = time.Time{}
+		if u.meta.headPaused {
+			u.meta.headPaused = false
+			u.meta.headReport.resume(ntwBn, now)
+			u.meta.finalizedReport.resume(ntwFin, now)
+		}
+	}
+}
+
 // RewindLatestBlockNumber lowers upstream's head to blockNumber, a
 // hash-proven rollback write (spec §14), whatever the drop: the
 // tolerance SetLatestBlockNumber keeps for lagging reports does not apply,
@@ -2476,7 +2783,15 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 		upsMeta.headTsFloor = max(upsMeta.headTsFloor, min(blockTimestamp, t.now().Unix()))
 	}
 
-	t.addHeadReporter(ntwMeta, net, upstream)
+	_, votes := t.addHeadReporter(ntwMeta, net, upstream)
+	if !votes {
+		// Its own lag still reads against the network head.
+		upsLag := blocksBehind(ntwMeta.evmLatestBlockNumber.Load(), upsMeta.evmLatestBlockNumber.Load())
+		t.getHeadLagGauge(t.projectId, vendor, netLabel, id).Set(float64(upsLag))
+		t.updateSingleUpstreamLag(id, net, upsLag, func(tm *TrackedMetrics, lag int64) { tm.BlockHeadLag.Store(lag) })
+		t.loadOrStoreUpsMetrics(upstreamKey{upstream, "*", common.DataFinalityStateAll}).BlockHeadLag.Store(upsLag)
+		return
+	}
 	var changed *NetworkMetadata
 	if headChanged {
 		changed = upsMeta
@@ -2552,6 +2867,7 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	// network made beyond its last report (headReport).
 	now, blockTime := t.now(), time.Duration(ntwMeta.evmBlockTime.Load())
 	upsMeta.headReport.reported(now, ntwBn)
+	upsMeta.aliveUntil.Store(now.Add(2 * fetchCadence(upstream, upsMeta, blockTime)).UnixNano())
 	// Ages are set for the reporter and for reporters whose hash age started
 	// or ended; every reporter's, which run with time, once a second.
 	allAges := now.Sub(ntwMeta.agesAt) >= reportAgesEvery
@@ -2566,7 +2882,11 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	lagHead := func(ups common.Upstream, meta *NetworkMetadata) int64 {
 		h := meta.evmLatestBlockNumber.Load()
 		if !meta.headBenched.Load() {
-			return meta.headReport.presumed(h, ntwBn, now, pollPeriod(ups, blockTime))
+			if meta.isPollPaused() {
+				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
+				return meta.headReport.presumedQuiet(h, ntwBn)
+			}
+			return meta.headReport.presumed(h, ntwBn, now, headReportCreditPeriod(ups, blockTime))
 		}
 		if meta.headBenchRef > 0 && !meta.movedSinceBench() {
 			return min(h, meta.headBenchRef)
@@ -2852,16 +3172,17 @@ func (t *Tracker) SetFinalizedBlockNumber(upstream common.Upstream, blockNumber 
 			Msg("applied large finalized block rollback for upstream in tracker")
 	}
 
-	t.addHeadReporter(ntwMeta, net, upstream)
-	ntwVal, _ := t.rederiveNetworkFinalized(ntwMeta, net, netLabel, lg)
-	if ntwVal <= 0 {
-		lg.Warn().Str("networkId", net).Int64("value", ntwVal).Msg("ignoring finalization lag tracking for negative block number in tracker")
-		return
+	ntwVal := ntwMeta.evmFinalizedBlockNumber.Load()
+	if _, votes := t.addHeadReporter(ntwMeta, net, upstream); votes {
+		ntwVal, _ = t.rederiveNetworkFinalized(ntwMeta, net, netLabel, lg)
+		if ntwVal <= 0 {
+			lg.Warn().Str("networkId", net).Int64("value", ntwVal).Msg("ignoring finalization lag tracking for negative block number in tracker")
+			return
+		}
+		// The re-derivation above credited this upstream against its previous
+		// report; its lag now is the one at this report.
+		upsMeta.finalizedReport.reported(t.now(), ntwVal)
 	}
-
-	// The re-derivation above credited this upstream against its previous
-	// report; its lag now is the one at this report.
-	upsMeta.finalizedReport.reported(t.now(), ntwVal)
 	upsLag := blocksBehind(ntwVal, upsMeta.evmFinalizedBlockNumber.Load())
 
 	// Update Prometheus for this upstream
@@ -2910,7 +3231,11 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 			if meta.headBenched.Load() {
 				return f
 			}
-			return meta.finalizedReport.presumed(f, ntwVal, now, pollPeriod(ups, blockTime))
+			if meta.isPollPaused() {
+				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
+				return meta.finalizedReport.presumedQuiet(f, ntwVal)
+			}
+			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, blockTime))
 		},
 		func(tm *TrackedMetrics, lag int64) { tm.FinalizationLag.Store(lag) },
 		t.getFinalizationLagGauge,

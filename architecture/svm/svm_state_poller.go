@@ -111,9 +111,11 @@ type SvmStatePoller struct {
 	// peer-seeded observation on the next tick's fast path.
 	firstAvailableSlotPending atomic.Bool
 
-	shredInsertSlot       atomic.Int64
-	maxShredInsertSlotLag atomic.Int64
-	healthy               atomic.Bool
+	shredInsertSlot           atomic.Int64
+	maxShredInsertSlotLag     atomic.Int64
+	finalizedIndexingLag      atomic.Int64
+	finalizedIndexingLagKnown atomic.Bool
+	healthy                   atomic.Bool
 
 	// debounceInterval is the GATE: the minimum wall-clock interval between
 	// network polls (see SvmNetworkConfig.StatePollerDebounce). The ticker fires
@@ -165,6 +167,18 @@ type SvmStatePoller struct {
 	// rotation, making cordon/uncordon edge-triggered and keeping a recovery
 	// from lifting an operator's manual cordon. See applyHealthToRouting.
 	cordonedByHealth atomic.Bool
+
+	// Peer mesh slot sharing (direct P2P or Redis via HeadMeshRegistry).
+	sharedSlot     data.SharedHeadVariable
+	slotMeshCfg    *common.HeadMeshConfig
+	slotMeshMu     sync.RWMutex
+	procLeaderBy   string
+	procLeaderAt   time.Time
+	procLeaderRun  int
+	finLeaderBy    string
+	finLeaderAt    time.Time
+	finLeaderRun   int
+	slotLeaseUntil time.Time
 }
 
 func NewSvmStatePoller(
@@ -178,9 +192,31 @@ func NewSvmStatePoller(
 	networkId := up.NetworkId()
 	lg := logger.With().Str("component", "svmStatePoller").Str("networkId", networkId).Logger()
 
+	e := &SvmStatePoller{
+		projectId: projectId,
+		appCtx:    appCtx,
+		logger:    &lg,
+		upstream:  up,
+		tracker:   tracker,
+	}
+
+	// Start healthy — flipped to false only after deadPollsBeforeUnhealthy
+	// consecutive all-failed polls. "Not yet observed" must never read as
+	// unhealthy (see applyHealthToRouting).
+	e.healthy.Store(true)
+
+	// When skipStatePoller is enabled, keep this upstream strictly slot-unknown:
+	// do not attach shared-state counters (which would restore pre-rollout Redis
+	// slots or receive draining-pod pubsub updates during warm rollouts), do not
+	// join the SVM slot mesh, and do not feed health.Tracker slot callbacks
+	// (which would freeze a positive head and trip blockNumberLagAbove once peer
+	// upstreams advance).
+	if e.skipped() {
+		return e
+	}
+
 	latestKey := fmt.Sprintf("svm/latestSlot/%s", common.UniqueUpstreamKey(up))
 	finalizedKey := fmt.Sprintf("svm/finalizedSlot/%s", common.UniqueUpstreamKey(up))
-
 	firstAvailableKey := fmt.Sprintf("svm/firstAvailableSlot/%s", common.UniqueUpstreamKey(up))
 
 	latestShared := sharedState.GetCounterInt64(latestKey, DefaultToleratedSlotRollback)
@@ -192,17 +228,11 @@ func NewSvmStatePoller(
 	// is normal operation, not the wrong-node signal that callback reports.
 	firstAvailableShared := sharedState.GetCounterInt64(firstAvailableKey, 0)
 
-	e := &SvmStatePoller{
-		projectId:           projectId,
-		appCtx:              appCtx,
-		logger:              &lg,
-		upstream:            up,
-		tracker:             tracker,
-		latestSlotShared:    latestShared,
-		finalizedSlotShared: finalizedShared,
+	e.latestSlotShared = latestShared
+	e.finalizedSlotShared = finalizedShared
+	e.firstAvailableSlotShared = firstAvailableShared
 
-		firstAvailableSlotShared: firstAvailableShared,
-	}
+	e.initSlotMesh(sharedState)
 
 	// Any accepted floor CHANGE marks the floor known and refreshes the gauge,
 	// whatever produced it (this instance's fetch, or a peer's push). OnValue
@@ -213,6 +243,9 @@ func NewSvmStatePoller(
 	// local refresh is still pending a real observation (see
 	// firstAvailableSlotPending).
 	firstAvailableShared.OnValue(func(v int64) {
+		if e.skipped() {
+			return
+		}
 		e.firstAvailableSlotPending.Store(false)
 		e.firstAvailableSlotKnown.Store(true)
 		e.gauge(telemetry.MetricUpstreamSvmFirstAvailableSlot).Set(float64(v))
@@ -226,6 +259,9 @@ func NewSvmStatePoller(
 	// tracker can never be fed a slot the counter itself refused.
 	if tracker != nil {
 		latestShared.OnValue(func(value int64) {
+			if e.skipped() {
+				return
+			}
 			// Processed-slot lag drives score-based upstream selection on every
 			// path, not just the consensus slot-lag pre-filter. Solana slots
 			// carry no block timestamp, so pass 0 (EVM passes 0 here too, to
@@ -233,6 +269,9 @@ func NewSvmStatePoller(
 			e.tracker.SetLatestBlockNumber(e.upstream, value, 0)
 		})
 		finalizedShared.OnValue(func(value int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.SetFinalizedBlockNumber(e.upstream, value)
 		})
 
@@ -240,21 +279,31 @@ func NewSvmStatePoller(
 		// non-canonical / wrong-node signal: a load balancer swapping in a node
 		// on another fork, a snapshot restore, or a cross-wired endpoint.
 		latestShared.OnLargeRollback(func(currentVal, newVal int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.RecordBlockHeadLargeRollback(e.upstream, "latest", currentVal, newVal)
 		})
 		finalizedShared.OnLargeRollback(func(currentVal, newVal int64) {
+			if e.skipped() {
+				return
+			}
 			e.tracker.RecordBlockHeadLargeRollback(e.upstream, "finalized", currentVal, newVal)
 		})
 	}
 
-	// Start healthy — flipped to false only after deadPollsBeforeUnhealthy
-	// consecutive all-failed polls. "Not yet observed" must never read as
-	// unhealthy (see applyHealthToRouting).
-	e.healthy.Store(true)
 	// skipProcessed stays at its zero value (false = poll). Skipping is
 	// correct only on ~1-slot-finality chains and is strictly opt-in
 	// (svm.skipProcessedSlotProbe: true).
 	return e
+}
+
+func (e *SvmStatePoller) skipped() bool {
+	if e == nil || e.upstream == nil {
+		return false
+	}
+	cfg := e.upstream.Config()
+	return cfg != nil && cfg.Svm != nil && cfg.Svm.SkipStatePoller != nil && *cfg.Svm.SkipStatePoller
 }
 
 func (e *SvmStatePoller) IsObjectNull() bool {
@@ -278,6 +327,10 @@ func (e *SvmStatePoller) recoverPanicValue(where string, r interface{}) {
 }
 
 func (e *SvmStatePoller) Bootstrap(ctx context.Context) error {
+	if e.skipped() {
+		e.logger.Debug().Msg("skipping svm state poller for upstream as skipStatePoller is set")
+		return nil
+	}
 	// The debounce gate defaults to one slot when not configured. It may have
 	// already been set via SetDebounceInterval (config can arrive before
 	// Bootstrap), so only fill the default when still unset.
@@ -371,6 +424,9 @@ func (e *SvmStatePoller) loop(interval time.Duration) {
 // outcomes plus the shred-lag cordon, and on a dead endpoint its failure
 // re-probe was the poller's most expensive path.
 func (e *SvmStatePoller) Poll(ctx context.Context) error {
+	if e.skipped() {
+		return nil
+	}
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
 
@@ -382,21 +438,27 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		}
 	}
 
-	skipSlots := false
-	if d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
+	trafficSkip := false
+	meshSkipProc, meshSkipFin, meshLeader := e.trySvmSlotMesh(ctx, d)
+	if !meshSkipProc && !meshSkipFin && d > 0 && e.slotPollSkips < maxConsecutiveSlotPollSkips {
 		nowMs := time.Now().UnixMilli()
-		window := d.Milliseconds()
+		// Cap traffic-gate freshness at FreshnessWindow(DefaultPollInterval) (2s,
+		// ~5 slots) rather than the full statePollerDebounce: under a long
+		// debounce (e.g. 60s or 1h), a traffic suggestion from minutes ago is
+		// stale and must not suppress getSlot probes on the next Poll tick.
+		gateWindow := min(d, health.FreshnessWindow(DefaultPollInterval))
+		window := gateWindow.Milliseconds()
 		latestAt := e.lastExternalLatestAt.Load()
 		finalizedAt := e.lastExternalFinalizedAt.Load()
 		if window > 0 &&
 			latestAt > 0 && nowMs-latestAt < window &&
 			finalizedAt > 0 && nowMs-finalizedAt < window {
-			skipSlots = true
+			trafficSkip = true
 		}
 	}
-	if skipSlots {
+	if trafficSkip {
 		e.slotPollSkips++
-	} else {
+	} else if !meshSkipProc || !meshSkipFin {
 		e.slotPollSkips = 0
 	}
 
@@ -405,46 +467,48 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// Probe outcomes for the liveness verdict: each fan-out goroutine writes
 	// only its own outcome and all are read after wg.Wait() — no atomics
 	// needed, wg.Wait() is the happens-before barrier.
-	var outLatest, outFinalized, outShred probeOutcome
+	outLatest := probeNoSignal
+	outFinalized := probeNoSignal
+	outShred := probeNoSignal
 
 	// Shared variable for shred → filled by the shred goroutine, read after Wait.
 	// Only the shred goroutine writes, so no atomics needed.
 	var shredSlot int64
+	var polledLatest, polledFinalized int64
 
-	if !skipSlots {
-		// skipProcessedSlotProbe:true (Alpenglow mode): the finalized
-		// probe feeds the latest view too, saving one call per poll.
-		// A skipped probe is probeNoSignal — never dispatched — so its
-		// zero-value probeDead cannot invent a dead streak when the
-		// remaining probes are themselves no-signal.
-		skipProcessed := e.skipProcessed.Load()
-		if !skipProcessed {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				defer e.recoverPanic("fetchSlot.processed")
-				slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
-				outLatest = outcome
-				if slot > 0 {
-					e.suggestLatestSlot(slot)
-				}
-			}()
-		} else {
-			outLatest = probeNoSignal
-			wg.Add(1)
-		}
+	skipProcessedCfg := e.skipProcessed.Load()
+	runProcessed := !trafficSkip && !meshSkipProc && !skipProcessedCfg
+	runFinalized := !trafficSkip && !meshSkipFin
 
+	if runProcessed {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer e.recoverPanic("fetchSlot.processed")
+			slot, outcome := e.fetchSlot(ctx, reqGetSlotProcessed)
+			outLatest = outcome
+			if slot > 0 {
+				polledLatest = slot
+				e.suggestLatestSlot(slot)
+			}
+		}()
+	}
+
+	if runFinalized {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer e.recoverPanic("fetchSlot.finalized")
 			slot, outcome := e.fetchSlot(ctx, reqGetSlotFinalized)
 			outFinalized = outcome
 			if slot > 0 {
+				polledFinalized = slot
 				e.suggestFinalizedSlot(slot)
-				if skipProcessed {
+				if skipProcessedCfg {
 					// The root trails the processed tip by ~1 slot, so the
 					// finalized sample is also a valid latest-view
 					// observation (same rule the traffic harvest applies).
+					polledLatest = slot
 					e.suggestLatestSlot(slot)
 				}
 			}
@@ -464,13 +528,21 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 
 	wg.Wait()
 
-	// Liveness verdict from the probe outcomes: see deadPollsBeforeUnhealthy.
-	// probeNoSignal on every probe carries no evidence — the counter and the
-	// last verdict stand.
+	if (runProcessed || runFinalized) && (polledLatest > 0 || polledFinalized > 0) {
+		e.publishSharedSlot(meshLeader, polledLatest, polledFinalized)
+	} else if meshLeader && trafficSkip {
+		// A busy leader that skipped slot probes on fresh local traffic must still
+		// publish those fresh traffic-observed slots so quiet followers earn trust.
+		e.publishSharedSlot(true, e.LatestSlot(), e.FinalizedSlot())
+	}
+
+	// Liveness verdict from the LOCAL probe outcomes only (never a peer mesh skip):
+	// trafficSkip proves local clients just received fresh answers; remote mesh skips
+	// leave local liveness to the remaining local probes (e.g. getMaxShredInsertSlot).
 	anyAnswered := outLatest == probeAnswered || outFinalized == probeAnswered || outShred == probeAnswered
 	anyDead := outLatest == probeDead || outFinalized == probeDead || outShred == probeDead
 	switch {
-	case skipSlots || anyAnswered:
+	case trafficSkip || anyAnswered:
 		e.consecutiveDeadPolls = 0
 		e.healthy.Store(true)
 	case anyDead:
@@ -482,30 +554,46 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 		// probeNoSignal on every probe: hold.
 	}
 
-	// Safe to read LatestSlot() now — the processed-slot goroutine has joined
-	// (and on a skipped tick the shared value is traffic-fed and current).
+	// Update paired lag metrics from same-tick slot observations (or, for a
+	// peer-mesh follower that skipped getSlot(processed) on a fresh leader
+	// report, against that peer-fed LatestSlot so a stalled leader still trips
+	// local recovery). Skipping on trafficSkip and failed local slot probes
+	// prevents skewed traffic-vs-shred comparisons from false-cordoning healthy
+	// upstreams or zeroing finalizedIndexingLag.
 	if shredSlot > 0 {
 		e.shredInsertSlot.Store(shredSlot)
-		if latest := e.LatestSlot(); latest > 0 {
-			// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
-			// structurally >= the replayed (processed) slot, so ingestion lag is
-			// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
-			// That subtraction IS the silent-stale detector: shreds keep arriving
-			// while replay stalls, so the watermark runs away from the processed
-			// slot while the node still answers its state probes "ok". Subtracting the
-			// other way inverts it — a degraded node then yields a negative
-			// number that clamps to zero and the detector can never fire.
-			lag := shredSlot - latest
-			if lag < 0 {
-				// A watermark BEHIND the processed slot is structurally
-				// impossible on one node, so this is a skewed pair of samples:
-				// the processed slot came from a later traffic suggestion, or a
-				// shared-state peer wrote a higher slot for this upstream. Skew
-				// is not evidence of ingestion lag — report none rather than
-				// invent a positive lag out of sampling noise.
-				lag = 0
+		if polledFinalized > 0 {
+			if fin := e.FinalizedSlot(); fin > 0 {
+				var idxLag int64
+				if fin > shredSlot {
+					idxLag = fin - shredSlot
+				}
+				e.finalizedIndexingLag.Store(idxLag)
+				e.finalizedIndexingLagKnown.Store(true)
 			}
-			e.maxShredInsertSlotLag.Store(lag)
+		}
+		if polledLatest > 0 || meshSkipProc {
+			if latest := e.LatestSlot(); latest > 0 {
+				// getMaxShredInsertSlot is the BLOCKSTORE-INGESTION watermark and is
+				// structurally >= the replayed (processed) slot, so ingestion lag is
+				// `maxShredInsertSlot - processedSlot` (DESIGN-MULTI-CHAIN-SOLANA.md §9.2).
+				// That subtraction IS the silent-stale detector: shreds keep arriving
+				// while replay stalls, so the watermark runs away from the processed
+				// slot while the node still answers its state probes "ok". Subtracting the
+				// other way inverts it — a degraded node then yields a negative
+				// number that clamps to zero and the detector can never fire.
+				lag := shredSlot - latest
+				if lag < 0 {
+					// A watermark BEHIND the processed slot is structurally
+					// impossible on one node, so this is a skewed pair of samples:
+					// the processed slot came from a later traffic suggestion, or a
+					// shared-state peer wrote a higher slot for this upstream. Skew
+					// is not evidence of ingestion lag — report none rather than
+					// invent a positive lag out of sampling noise.
+					lag = 0
+				}
+				e.maxShredInsertSlotLag.Store(lag)
+			}
 		}
 	}
 
@@ -600,15 +688,57 @@ func (e *SvmStatePoller) fetchSlot(ctx context.Context, payload []byte) (slot in
 
 func (e *SvmStatePoller) call(ctx context.Context, payload []byte) (*common.NormalizedResponse, error) {
 	req := common.NewNormalizedRequest(payload)
+	req.SetAgentName(common.AgentNameStatePoller)
 	return e.upstream.Forward(ctx, req, true, false)
 }
 
+// RefreshFinalized polls getSlot(finalized) when the stored finalized slot was
+// reported more than maxAge ago (or joins an in-flight refresh) and waits until
+// it finishes or ctx ends — mirroring EvmStatePoller.RefreshFinalized. The
+// underlying RPC runs on the shared counter's app context so a cancelled caller
+// does not abort a refresh other waiters joined.
+func (e *SvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
+	if e.IsObjectNull() || e.skipped() || e.finalizedSlotShared == nil {
+		return false
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultPollInterval
+	}
+	if !e.finalizedSlotShared.IsStale(maxAge) {
+		return false
+	}
+	e.finalizedSlotShared.UpdateIfStale(ctx, maxAge, func(fetchCtx context.Context) (int64, error) {
+		slot, _ := e.fetchSlot(fetchCtx, reqGetSlotFinalized)
+		if slot <= 0 {
+			return 0, fmt.Errorf("svm finalized slot refresh returned no slot")
+		}
+		if e.skipProcessed.Load() {
+			e.suggestLatestSlot(slot)
+		}
+		return slot, nil
+	})
+	return true
+}
+
 func (e *SvmStatePoller) LatestSlot() int64 {
+	if e == nil || e.skipped() || e.latestSlotShared == nil {
+		return 0
+	}
 	return e.latestSlotShared.GetValue()
 }
 
 func (e *SvmStatePoller) FinalizedSlot() int64 {
+	if e == nil || e.skipped() || e.finalizedSlotShared == nil {
+		return 0
+	}
 	return e.finalizedSlotShared.GetValue()
+}
+
+func (e *SvmStatePoller) FinalizedObservedAt() time.Time {
+	if e.IsObjectNull() || e.skipped() || e.finalizedSlotShared == nil {
+		return time.Time{}
+	}
+	return e.finalizedSlotShared.ReportAt()
 }
 
 func (e *SvmStatePoller) ShredInsertSlot() int64 {
@@ -617,6 +747,13 @@ func (e *SvmStatePoller) ShredInsertSlot() int64 {
 
 func (e *SvmStatePoller) MaxShredInsertSlotLag() int64 {
 	return e.maxShredInsertSlotLag.Load()
+}
+
+func (e *SvmStatePoller) FinalizedIndexingLag() (int64, bool) {
+	if !e.finalizedIndexingLagKnown.Load() {
+		return 0, false
+	}
+	return e.finalizedIndexingLag.Load(), true
 }
 
 // IsHealthy reports both probe-derived liveness (see deadPollsBeforeUnhealthy)
@@ -653,6 +790,9 @@ func (e *SvmStatePoller) IsHealthy() bool {
 // on a cold poller and leave firstAvailableSlotPlus enforcing from genesis if
 // the async fetch later fails.
 func (e *SvmStatePoller) refreshFirstAvailableSlot(ctx context.Context) {
+	if e == nil || e.skipped() || e.firstAvailableSlotShared == nil {
+		return
+	}
 	staleness := e.floorUpdateRate()
 	if staleness == 0 {
 		if e.firstAvailableSlotKnown.Load() {
@@ -809,7 +949,7 @@ func (e *SvmStatePoller) gauge(vec *prometheus.GaugeVec) prometheus.Gauge {
 // upstream without the method — and callers MUST read that as "no constraint",
 // never as "nothing available".
 func (e *SvmStatePoller) FirstAvailableSlot() (int64, bool) {
-	if !e.firstAvailableSlotKnown.Load() {
+	if e == nil || e.skipped() || e.firstAvailableSlotShared == nil || !e.firstAvailableSlotKnown.Load() {
 		return 0, false
 	}
 	return e.firstAvailableSlotShared.GetValue(), true
@@ -872,7 +1012,7 @@ func (e *SvmStatePoller) applyHealthToRouting() {
 // evidence for the poll traffic gate; the poller's own fetches use the private
 // variant so a poll never satisfies its own gate.
 func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.latestSlotShared == nil {
 		return
 	}
 	e.lastExternalLatestAt.Store(time.Now().UnixMilli())
@@ -880,10 +1020,14 @@ func (e *SvmStatePoller) SuggestLatestSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
-	if slot <= 0 {
+	e.suggestLatestSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestLatestSlotAt(slot int64, at time.Time) {
+	if e == nil || slot <= 0 || e.skipped() || e.latestSlotShared == nil {
 		return
 	}
-	e.latestSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.latestSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed lives in the counter's OnValue callback (NewSvmStatePoller):
 	// it also covers traffic-fed and cross-instance updates, and skips values
 	// the counter rejected.
@@ -892,7 +1036,7 @@ func (e *SvmStatePoller) suggestLatestSlot(slot int64) {
 // SuggestFinalizedSlot is the finalized-commitment sibling of
 // SuggestLatestSlot; same external-vs-internal split.
 func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
-	if slot <= 0 {
+	if e == nil || slot <= 0 || e.skipped() || e.finalizedSlotShared == nil {
 		return
 	}
 	e.lastExternalFinalizedAt.Store(time.Now().UnixMilli())
@@ -900,9 +1044,13 @@ func (e *SvmStatePoller) SuggestFinalizedSlot(slot int64) {
 }
 
 func (e *SvmStatePoller) suggestFinalizedSlot(slot int64) {
-	if slot <= 0 {
+	e.suggestFinalizedSlotAt(slot, time.Now())
+}
+
+func (e *SvmStatePoller) suggestFinalizedSlotAt(slot int64, at time.Time) {
+	if e == nil || slot <= 0 || e.skipped() || e.finalizedSlotShared == nil {
 		return
 	}
-	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, time.Now())
+	e.finalizedSlotShared.TryUpdate(e.appCtx, slot, at)
 	// Tracker feed: see suggestLatestSlot.
 }

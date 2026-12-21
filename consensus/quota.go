@@ -25,8 +25,13 @@ import "github.com/erpc/erpc/common"
 // Returns the input slice unchanged when there are no upstreams or no
 // requirements (the feature is opt-in and off by default).
 func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) []common.Upstream {
+	out, _ := reorderForParticipantQuotaWithCount(ups, reqs)
+	return out
+}
+
+func reorderForParticipantQuotaWithCount(ups []common.Upstream, reqs []*common.ConsensusRequiredParticipant) ([]common.Upstream, int) {
 	if len(ups) == 0 || len(reqs) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	promoted := make([]common.Upstream, 0, len(ups))
@@ -62,7 +67,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 	}
 
 	if len(promoted) == 0 {
-		return ups
+		return ups, 0
 	}
 
 	// promoted (quota-required, in priority/quality order) first, then the
@@ -75,7 +80,7 @@ func reorderForParticipantQuota(ups []common.Upstream, reqs []*common.ConsensusR
 		}
 		out = append(out, u)
 	}
-	return out
+	return out, len(promoted)
 }
 
 // upstreamMatchesTag reports whether any of the upstream's tags matches the
@@ -138,6 +143,27 @@ func anyMissingDataWaiverOptIn(reqs []*common.ConsensusRequiredParticipant) bool
 		}
 	}
 	return false
+}
+
+// missingDataAbstainers is the set of ids of ups that sit in a quota opting
+// into the MissingData waiver: a MissingData vote from one of them can be
+// released, so it may abstain instead of voting incomplete data. Nil when
+// none do.
+func missingDataAbstainers(reqs []*common.ConsensusRequiredParticipant, ups []common.Upstream) map[string]struct{} {
+	var out map[string]struct{}
+	for _, u := range ups {
+		for _, r := range reqs {
+			if r == nil || !r.WaiveAgreementOnMissingData || r.MinAgreement <= 0 || !upstreamMatchesTag(u, r.Tag) {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[u.Id()] = struct{}{}
+			break
+		}
+	}
+	return out
 }
 
 // resultsSatisfyAgreementQuotas reports whether the result set satisfies

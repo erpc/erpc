@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -817,7 +818,8 @@ func TestGrpcBdsClient_DetailedTracingRecordsResponseMetadata(t *testing.T) {
 
 // The maintainer's recycle swaps a fresh verified conn into the slot; a
 // replacement that proves to serve another chain is discarded and the slot
-// keeps its conn.
+// keeps its conn. A replacement takes the slot connected, so its first call
+// does not wait for DNS and the handshake.
 func TestBdsPool_RecycleConn(t *testing.T) {
 	s := &scriptedBdsServer{chainID: 1}
 	client := newTestClient(t, startScriptedBdsServer(t, s))
@@ -842,6 +844,84 @@ func TestBdsPool_RecycleConn(t *testing.T) {
 	p.recycleConn(old, "age")
 	assert.Same(t, replaced, slot0(), "a conn no longer pooled is not recycled again")
 
+	// No chainId to verify (an SVM client): no probe connects the replacement.
+	p.expectedChainId.Store(0)
+	p.recycleConn(replaced, "age")
+	fresh := slot0()
+	require.NotSame(t, replaced, fresh, "an age recycle installs a replacement")
+	assert.Equal(t, connectivity.Ready, fresh.conn.GetState(), "the replacement took the slot before it connected")
+
 	_, err := bdsCall(t, client, "eth_chainId", `[]`)
 	require.NoError(t, err, "pool keeps serving after a recycle")
+}
+
+// Per-attempt wire param overrides (common.WithWireParams, used by client
+// latest-tag reads and evm.PinLatestTag) must be honored by gRPC BDS handlers
+// without mutating the shared request's parsed params.
+func TestGrpcBdsClient_WireParamsOverride(t *testing.T) {
+	s := &scriptedBdsServer{
+		chainID: 1,
+		block:   &evm.GetBlockResponse{Block: &evm.BlockHeader{Number: 100, Hash: []byte{1}}},
+		balance: &evm.GetBalanceResponse{Balance: []byte{0x0a}},
+		logs:    &evm.GetLogsResponse{},
+		trace:   &evm.TraceResponse{Result: []byte(`[]`)},
+	}
+	client := newTestClient(t, startScriptedBdsServer(t, s))
+
+	t.Run("GetBlockByNumberLatestTagOverride", func(t *testing.T) {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x64",false]}`))
+		ctx := common.WithWireParams(context.Background(), req, []interface{}{"latest", false})
+		_, err := client.SendRequest(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, s.byNumber)
+		assert.Equal(t, "latest", s.byNumber.BlockNumber)
+		assert.False(t, s.byNumber.IncludeTransactions)
+
+		jrq, err := req.JsonRpcRequest()
+		require.NoError(t, err)
+		assert.Equal(t, "0x64", jrq.Params[0], "shared request params must remain unchanged")
+	})
+
+	t.Run("GetBalancePinLatestOverride", func(t *testing.T) {
+		addr := "0x1111111111111111111111111111111111111111"
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":[%q,"latest"]}`, addr)))
+		ctx := common.WithWireParams(context.Background(), req, []interface{}{addr, "0x64"})
+		_, err := client.SendRequest(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, s.balanceReq)
+		require.NotNil(t, s.balanceReq.BlockNumber)
+		assert.Equal(t, "0x64", *s.balanceReq.BlockNumber)
+	})
+
+	t.Run("GetLogsPinLatestOverride", func(t *testing.T) {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x60","toBlock":"latest"}]}`))
+		ctx := common.WithWireParams(context.Background(), req, []interface{}{map[string]interface{}{"fromBlock": "0x60", "toBlock": "0x64"}})
+		_, err := client.SendRequest(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, s.logsReq)
+		require.NotNil(t, s.logsReq.FromBlock)
+		require.NotNil(t, s.logsReq.ToBlock)
+		assert.Equal(t, uint64(0x60), *s.logsReq.FromBlock)
+		assert.Equal(t, uint64(0x64), *s.logsReq.ToBlock)
+	})
+
+	t.Run("TraceBlockPinLatestOverride", func(t *testing.T) {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":4,"method":"debug_traceBlockByNumber","params":["latest"]}`))
+		ctx := common.WithWireParams(context.Background(), req, []interface{}{"0x64"})
+		_, err := client.SendRequest(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, s.traceBlock)
+		require.NotNil(t, s.traceBlock.BlockNumber)
+		assert.Equal(t, "0x64", *s.traceBlock.BlockNumber)
+	})
+
+	t.Run("MismatchedRequestIgnored", func(t *testing.T) {
+		other := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":5,"method":"eth_getBlockByNumber","params":["latest",false]}`))
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":6,"method":"eth_getBlockByNumber","params":["0x64",false]}`))
+		ctx := common.WithWireParams(context.Background(), other, []interface{}{"latest", false})
+		_, err := client.SendRequest(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, s.byNumber)
+		assert.Equal(t, "0x64", s.byNumber.BlockNumber)
+	})
 }

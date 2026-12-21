@@ -2,53 +2,45 @@ package evm
 
 import (
 	"context"
+	"strings"
 
 	"github.com/erpc/erpc/common"
 )
 
-// upstreamPostForward_markUnexpectedEmpty converts empty results for point-lookups
-// (blocks, transactions, receipts, traces, etc.) to missing-data so network retry can rotate.
-func upstreamPostForward_markUnexpectedEmpty(
+// NormalizeRangeAbsentResponse applies the client-boundary compatibility
+// rewrite (`null` -> `[]`) for EVM range queries (eth_getLogs, trace_filter,
+// arbtrace_filter) when an upstream returned JSON null. Both network
+// post-forward hooks and shadow response comparison invoke this so primary and
+// shadow answers are compared at the same client-visible stage.
+func NormalizeRangeAbsentResponse(
 	ctx context.Context,
-	u common.Upstream,
 	rq *common.NormalizedRequest,
 	rs *common.NormalizedResponse,
-	re error,
 ) (*common.NormalizedResponse, error) {
-	if re != nil || rs == nil || rs.IsObjectNull() || !rs.IsResultEmptyish() {
-		return rs, re
+	if rs == nil || rs.IsObjectNull(ctx) || rq == nil {
+		return rs, nil
 	}
-
-	if rq != nil {
-		if rd := rq.Directives(); rd != nil && !rd.RetryEmpty {
-			return rs, re
+	// Preserve JSON-RPC error envelopes (e.g. configured staticResponses error
+	// rules returned with err == nil and a null result) intact.
+	jrr, err := rs.JsonRpcResponse(ctx)
+	if err != nil || jrr == nil || jrr.Error != nil {
+		return rs, nil
+	}
+	method, err := rq.Method()
+	if err != nil {
+		return rs, nil
+	}
+	switch strings.ToLower(method) {
+	case "eth_getlogs", "trace_filter", "arbtrace_filter":
+		// Rewrite ONLY literal JSON null to [] for client compatibility;
+		// preserve malformed non-array payloads (e.g. `{"logs":[]}`) so
+		// downstream decoders surface a protocol error instead of silently
+		// serving an empty range.
+		if jrr.IsNullResult() {
+			return normalizeEmptyArrayResponse(ctx, rs.Upstream(), rq, rs)
 		}
 	}
-
-	// An empty answer the refusal rule calls final (a future block, or a
-	// band block after its one miss) is the truthful answer, not missing
-	// data: return it instead of churning retries.
-	if EmptyResultBeyondConfidence(ctx, rq) {
-		return rs, re
-	}
-
-	// Build a simple message and include raw result in details for diagnostics.
-	method, _ := rq.Method()
-	details := map[string]interface{}{"method": method}
-	if jrr, jerr := rs.JsonRpcResponse(ctx); jerr == nil && jrr != nil {
-		details["rawResult"] = jrr.GetResultString()
-	}
-
-	return rs, common.NewErrEndpointMissingData(
-		common.NewErrJsonRpcExceptionInternal(
-			0,
-			common.JsonRpcErrorMissingData,
-			"upstream returned unexpected empty data",
-			nil,
-			details,
-		),
-		u,
-	)
+	return rs, nil
 }
 
 // normalizeEmptyArrayResponse returns a new NormalizedResponse with result `[]`,
@@ -73,6 +65,8 @@ func normalizeEmptyArrayResponse(
 	nnr.SetHedges(rs.Hedges())
 	nnr.SetUpstream(u)
 	rq.SetLastValidResponse(ctx, nnr)
-	rs.Release()
+	// Release asynchronously so a pending background cache write holding rs
+	// via pendingOps cannot block the client response path.
+	go rs.Release()
 	return nnr, nil
 }

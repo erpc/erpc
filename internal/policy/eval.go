@@ -56,6 +56,9 @@ type healthTracker interface {
 	// operator or automatic, wildcard shadowing the method — independent
 	// of which metrics bucket the slot reads.
 	CordonedReason(up common.Upstream, method string) (string, bool)
+	// IsHeadFrozen: the upstream's head is benched, unchanged for its stall
+	// window, and it still answers; the held ranking reads its lag as 0.
+	IsHeadFrozen(up common.Upstream) bool
 }
 
 // readUpstreamMetrics builds the JS-visible metrics object for one upstream.
@@ -413,12 +416,16 @@ func buildJSUpstreams(vm *sobek.Runtime, ups []common.Upstream, metrics map[stri
 		}
 
 		// creditPace / creditRemaining — account credits used this billing
-		// period over the pro-rata `creditAllowance` (1.0 = on track to use
-		// it exactly), and allowance minus credits used. Present only when
-		// the upstream sets an allowance and its vendor has a usage reading;
-		// the credit* predicates treat absence as false.
+		// period over the `creditAllowance` pro-rated to when the vendor's
+		// count is complete (1.0 = on track to use it exactly), and allowance
+		// minus credits used. Present only when the upstream sets an
+		// allowance and its vendor has a usage reading, creditPace also only
+		// once the count covers part of the period; the credit* predicates
+		// treat absence as false.
 		if usage, allowance, ok := creditUsage(u); ok {
-			_ = obj.Set("creditPace", usage.Pace(allowance, time.UnixMilli(evalCtx.Now)))
+			if pace, ok := usage.Pace(allowance); ok {
+				_ = obj.Set("creditPace", pace)
+			}
 			_ = obj.Set("creditRemaining", allowance-usage.Used)
 		}
 

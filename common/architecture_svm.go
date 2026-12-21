@@ -44,11 +44,21 @@ type SvmStatePoller interface {
 	SetSkipProcessedSlotProbe(v bool)
 
 	Poll(ctx context.Context) error
+	// RefreshFinalized polls getSlot(finalized) when the stored finalized slot
+	// was observed more than maxAge ago (or joins an in-flight refresh) and
+	// waits until it completes or ctx ends — mirroring EvmStatePoller.RefreshFinalized.
+	RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool)
 
 	LatestSlot() int64
 	FinalizedSlot() int64
+	FinalizedObservedAt() time.Time
 	ShredInsertSlot() int64
 	MaxShredInsertSlotLag() int64
+	// FinalizedIndexingLag reports how many slots this upstream's shred-insert
+	// watermark trailed its finalized slot on the last paired poll (0 when the
+	// indexer keeps up with finality). known=false means no paired observation
+	// has landed yet (cold poller or getMaxShredInsertSlot unsupported).
+	FinalizedIndexingLag() (lag int64, known bool)
 	IsHealthy() bool
 
 	// FirstAvailableSlot is the upstream's REPORTED ledger floor, a hint rather
