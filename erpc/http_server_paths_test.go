@@ -241,6 +241,49 @@ func TestHttpPaths_MainServerRouting(t *testing.T) {
 		assert.Contains(t, body, `"id":3`)
 	})
 
+	// A numeric id eRPC cannot hold exactly as a 64-bit integer is an Invalid
+	// Request (-32600, HTTP 400), not a parse error: the body is well-formed
+	// JSON. Previously these ids were silently cast (1.5 -> 1, 1e19 -> MinInt64)
+	// and the request forwarded under a different id (#869).
+	t.Run("UnrepresentableNumericIdIsInvalidRequest", func(t *testing.T) {
+		for _, id := range []string{"1.5", "1e19", "-9.3e18", "18446744073709551616", "-9223372036854775809"} {
+			body := `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`
+			status, _, resp := post("/test_project/evm/123", body, nil)
+			assert.Equal(t, http.StatusBadRequest, status, id)
+			code, msg := httpPathsErrCode(t, resp)
+			assert.Equal(t, int(common.JsonRpcErrorClientSideException), code, id)
+			assert.Contains(t, msg, "cannot be represented as a 64-bit integer", id)
+			assert.NotContains(t, resp, `"result"`, id)
+		}
+		// Exact 64-bit integer ids, including those above 2^53 and u64 ids
+		// above MaxInt64, still pass through.
+		for _, id := range []string{"9007199254740993", "9223372036854775807", "-9223372036854775808", "9223372036854775808"} {
+			body := `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}`
+			status, _, resp := post("/test_project/evm/123", body, nil)
+			assert.Equal(t, http.StatusOK, status, id)
+			assert.Contains(t, resp, `"id":`+id+`,`, id)
+			assert.Contains(t, resp, `"result":"0x2a"`, id)
+		}
+		// In a mixed batch, an unrepresentable id fails only that item with
+		// -32600 and id:null while the valid sibling still succeeds.
+		mixedBatch := `[{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]},{"jsonrpc":"2.0","id":1.5,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}]`
+		status, _, resp := post("/test_project/evm/123", mixedBatch, nil)
+		assert.Equal(t, http.StatusOK, status)
+		var batchOut []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp), &batchOut), resp)
+		require.Len(t, batchOut, 2)
+		assert.Equal(t, float64(1), batchOut[0]["id"])
+		assert.Equal(t, "0x2a", batchOut[0]["result"])
+		assert.Nil(t, batchOut[0]["error"])
+		idVal, hasID := batchOut[1]["id"]
+		assert.True(t, hasID, "error item must carry an id field: %s", resp)
+		assert.Nil(t, idVal, "error item must carry id:null: %s", resp)
+		assert.Nil(t, batchOut[1]["result"])
+		errObj, ok := batchOut[1]["error"].(map[string]any)
+		require.True(t, ok, "item 1 must carry an error object: %s", resp)
+		assert.Equal(t, float64(common.JsonRpcErrorClientSideException), errObj["code"])
+	})
+
 	t.Run("ForwardHeadersReachUpstream", func(t *testing.T) {
 		gock.New("http://rpc1.localhost").
 			Post("").

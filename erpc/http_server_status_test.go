@@ -268,23 +268,27 @@ func TestDetermineResponseStatusCode_NoUpstreamsAvailableIs404(t *testing.T) {
 // and a bad URL path is a routing error on every architecture.
 func TestDetermineResponseStatusCode_SvmRequestErrorsAre200(t *testing.T) {
 	unmarshal := common.NewErrJsonRpcRequestUnmarshal(errors.New("bad json"), []byte(`{"jsonrpc":"2.0",`))
+	invalidId := common.NewErrJsonRpcRequestInvalidId([]byte("1.5"))
 	invalid := common.NewErrInvalidRequest(errors.New("method is required"))
 	badPath := common.NewErrInvalidUrlPath("no project", "/x")
 
 	for _, tc := range []struct {
-		name string
-		err  error
-		nq   *common.NormalizedRequest
-		hint common.NetworkArchitecture
-		want int
+		name     string
+		err      error
+		nq       *common.NormalizedRequest
+		hint     common.NetworkArchitecture
+		want     int
+		wantCode common.JsonRpcErrorNumber
 	}{
-		{name: "svm_url_unparseable_body", err: unmarshal, hint: common.ArchitectureSvm, want: http.StatusOK},
-		{name: "svm_url_invalid_request", err: invalid, hint: common.ArchitectureSvm, want: http.StatusOK},
-		{name: "svm_body_routed", err: invalid, want: http.StatusOK,
+		{name: "svm_url_unparseable_body", err: unmarshal, hint: common.ArchitectureSvm, want: http.StatusOK, wantCode: common.JsonRpcErrorParseException},
+		{name: "svm_url_invalid_id", err: invalidId, hint: common.ArchitectureSvm, want: http.StatusOK, wantCode: common.JsonRpcErrorClientSideException},
+		{name: "svm_url_invalid_request", err: invalid, hint: common.ArchitectureSvm, want: http.StatusOK, wantCode: common.JsonRpcErrorInvalidArgument},
+		{name: "svm_body_routed", err: invalid, want: http.StatusOK, wantCode: common.JsonRpcErrorInvalidArgument,
 			nq: common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"getBalance","params":[],"networkId":"svm:mainnet-beta"}`))},
-		{name: "svm_bad_url_path", err: badPath, hint: common.ArchitectureSvm, want: http.StatusBadRequest},
-		{name: "evm_unparseable_body", err: unmarshal, hint: common.ArchitectureEvm, want: http.StatusBadRequest},
-		{name: "evm_invalid_request", err: invalid, hint: common.ArchitectureEvm, want: http.StatusBadRequest},
+		{name: "svm_bad_url_path", err: badPath, hint: common.ArchitectureSvm, want: http.StatusBadRequest, wantCode: common.JsonRpcErrorInvalidArgument},
+		{name: "evm_unparseable_body", err: unmarshal, hint: common.ArchitectureEvm, want: http.StatusBadRequest, wantCode: common.JsonRpcErrorParseException},
+		{name: "evm_invalid_id", err: invalidId, hint: common.ArchitectureEvm, want: http.StatusBadRequest, wantCode: common.JsonRpcErrorClientSideException},
+		{name: "evm_invalid_request", err: invalid, hint: common.ArchitectureEvm, want: http.StatusBadRequest, wantCode: common.JsonRpcErrorInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.nq != nil {
@@ -292,6 +296,11 @@ func TestDetermineResponseStatusCode_SvmRequestErrorsAre200(t *testing.T) {
 			}
 			body := buildErrorResponseBody(tc.nq, tc.err, tc.err, nil, tc.hint)
 			require.Equal(t, tc.want, determineResponseStatusCode(body, tc.hint))
+			resp, ok := body.(*HttpJsonRpcErrorResponse)
+			require.True(t, ok)
+			errObj, ok := resp.Error.(map[string]interface{})
+			require.True(t, ok)
+			require.Equal(t, tc.wantCode, errObj["code"])
 		})
 	}
 }

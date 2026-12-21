@@ -126,6 +126,7 @@ func TestCovValidation_Metrics(t *testing.T) {
 	baseline := func() *MetricsConfig {
 		return &MetricsConfig{
 			Enabled:          util.BoolPtr(true),
+			ListenV4:         util.BoolPtr(true),
 			HostV4:           util.StringPtr("0.0.0.0"),
 			Port:             util.IntPtr(4001),
 			ErrorLabelMode:   ErrorLabelModeCompact,
@@ -136,8 +137,26 @@ func TestCovValidation_Metrics(t *testing.T) {
 		}
 	}
 	cvRunCases(t, baseline, (*MetricsConfig).Validate, []cvCase[MetricsConfig]{
+		{"enabled with both listeners false", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = util.BoolPtr(false), util.BoolPtr(false)
+		}, "metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is true"},
+		{"enabled with neither listener set", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = nil, nil
+		}, "metrics.enabled is true but neither metrics.listenV4 nor metrics.listenV6 is true"},
 		{"enabled without any host", func(m *MetricsConfig) { m.HostV4 = nil }, "metrics.hostV4 or metrics.hostV6 is required when metrics.enabled is true"},
-		{"enabled with only v6 host", func(m *MetricsConfig) { m.HostV4, m.HostV6 = nil, util.StringPtr("::") }, ""},
+		{"enabled with only v6 listener and host", func(m *MetricsConfig) {
+			m.ListenV4, m.ListenV6 = nil, util.BoolPtr(true)
+			m.HostV4, m.HostV6 = nil, util.StringPtr("::")
+		}, ""},
+		{"listenV4 true without hostV4", func(m *MetricsConfig) {
+			m.ListenV4, m.HostV4, m.HostV6 = util.BoolPtr(true), nil, util.StringPtr("::")
+		}, "metrics.listenV4 is true but metrics.hostV4 is not set"},
+		{"listenV6 true without hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), nil
+		}, "metrics.listenV6 is true but metrics.hostV6 is not set"},
+		{"listenV6 true with hostV6", func(m *MetricsConfig) {
+			m.ListenV6, m.HostV6 = util.BoolPtr(true), util.StringPtr("::1")
+		}, ""},
 		{"enabled without port", func(m *MetricsConfig) { m.Port = nil }, "metrics.port is required when metrics.enabled is true"},
 		{"disabled needs no host or port", func(m *MetricsConfig) {
 			m.Enabled, m.HostV4, m.Port = util.BoolPtr(false), nil, nil

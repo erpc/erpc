@@ -1857,10 +1857,10 @@ func determineResponseStatusCode(res interface{}, architectureHint ...common.Net
 	// 400 Bad Request - malformed requests. Solana clients expect what Agave
 	// does: HTTP 200 with the -32700/-32600/-32602 error in the body. web3.js
 	// and @solana/kit throw a transport error on 400 and never read the code.
-	case common.HasErrorCode(err, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge) &&
+	case common.HasErrorCode(err, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeJsonRpcRequestInvalidId, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge) &&
 		isSvmRequest(extractRequest(res), architectureHint...):
 		return http.StatusOK
-	case common.HasErrorCode(err, common.ErrCodeInvalidUrlPath, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge):
+	case common.HasErrorCode(err, common.ErrCodeInvalidUrlPath, common.ErrCodeJsonRpcRequestUnmarshal, common.ErrCodeJsonRpcRequestInvalidId, common.ErrCodeInvalidRequest, common.ErrCodeClientBatchTooLarge):
 		return http.StatusBadRequest
 	// 413 Content Too Large - the body crossed server.maxRequestBodySize. A
 	// transport limit, not a malformed body, so Solana requests get it too.
@@ -2008,6 +2008,7 @@ func processErrorBody(logger *zerolog.Logger, startedAt *time.Time, nq *common.N
 			common.ErrCodeAuthUnauthorized,
 			common.ErrCodeAuthRateLimitRuleExceeded,
 			common.ErrCodeJsonRpcRequestUnmarshal,
+			common.ErrCodeJsonRpcRequestInvalidId,
 			common.ErrCodeRequestBodyTooLarge,
 			common.ErrCodeEndpointResponseTooLarge,
 			common.ErrCodeClientBatchTooLarge,

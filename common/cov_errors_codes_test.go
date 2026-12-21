@@ -206,6 +206,23 @@ func TestCovErrors_JsonRpcRequestUnmarshal_Branches(t *testing.T) {
 	})
 }
 
+func TestCovErrors_JsonRpcRequestInvalidId_Properties(t *testing.T) {
+	err := NewErrJsonRpcRequestInvalidId([]byte("1.5"))
+	be := err.(*ErrJsonRpcRequestInvalidId)
+	assert.Equal(t, ErrCodeJsonRpcRequestInvalidId, be.Code)
+	assert.Equal(t, 400, be.ErrorStatusCode())
+	assert.Equal(t, "1.5", be.Details["id"])
+	assert.True(t, IsClientError(err))
+	assert.False(t, IsRetryableTowardsUpstream(err))
+	assert.False(t, IsRetryableTowardNetwork(err))
+
+	translated := TranslateToJsonRpcException(err)
+	var jre *ErrJsonRpcExceptionInternal
+	require.True(t, errors.As(translated, &jre))
+	assert.Equal(t, JsonRpcErrorClientSideException, jre.NormalizedCode())
+	assert.Equal(t, -32600, int(jre.NormalizedCode()))
+}
+
 func TestCovErrors_JsonRpcRequestPreparation_RetryableDefault(t *testing.T) {
 	err := NewErrJsonRpcRequestPreparation(covErrorsSentinel, nil)
 	assert.Equal(t, false, err.(*ErrJsonRpcRequestPreparation).Details["retryableTowardNetwork"])
