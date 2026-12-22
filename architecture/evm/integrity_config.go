@@ -113,6 +113,22 @@ func LogsGateOn(n common.Network, req *common.NormalizedRequest) bool {
 // whenever logsProbe runs (including observe/recordOnly modes). Returns nil
 // when unset or getLogsEmptyGate is disabled.
 func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) []string {
+	return logsGateTagParam(n, req, "deprioritizeTags")
+}
+
+// LogsGateTrustTags returns the configured comma-separated upstream tag
+// patterns (integrity.checks.getLogsEmptyGate.params.trustTags) whose explicit
+// empty eth_getLogs (`[]`) answers logsGate trusts without firing logsProbe
+// once the upstream's verified head holds the queried block. Intended for
+// backends whose log index commits atomically with block head advancement.
+// Literal JSON null answers and upstreams whose head has not reached the block
+// are never trusted and still run logsProbe. Returns nil when unset or
+// getLogsEmptyGate is disabled.
+func LogsGateTrustTags(n common.Network, req *common.NormalizedRequest) []string {
+	return logsGateTagParam(n, req, "trustTags")
+}
+
+func logsGateTagParam(n common.Network, req *common.NormalizedRequest, param string) []string {
 	if n == nil {
 		return nil
 	}
@@ -125,7 +141,7 @@ func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) [
 	if !cfg.Enabled || len(cfg.Params) == 0 {
 		return nil
 	}
-	raw := strings.TrimSpace(cfg.Params["deprioritizeTags"])
+	raw := strings.TrimSpace(cfg.Params[param])
 	if raw == "" {
 		return nil
 	}

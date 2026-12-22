@@ -334,4 +334,50 @@ func TestLogsGateDeprioritizeTags(t *testing.T) {
 		assert.False(t, LogsGateOn(net, reqWithSelector("noprobes")))
 		assert.Nil(t, LogsGateDeprioritizeTags(net, reqWithSelector("noprobes")))
 	})
+
+	t.Run("trustTags parses, coexists with deprioritizeTags, merges across project/network/profile, and clears on empty string", func(t *testing.T) {
+		projectCfg := &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					integrity.GetLogsEmptyGate: {
+						Enabled: &tru,
+						Params: map[string]string{
+							"deprioritizeTags": "tier:expensive",
+							"trustTags":        " logs:atomic-with-head , tier:local ",
+						},
+					},
+				},
+			},
+		}
+		networkCfg := &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{},
+			HeaderMode:        "profiles",
+			Profiles: map[string]*common.IntegritySettings{
+				"strict": {
+					Checks: map[string]*common.IntegrityCheckConfig{
+						integrity.GetLogsEmptyGate: {
+							Params: map[string]string{"trustTags": ""},
+						},
+					},
+				},
+				"disabled": {
+					Checks: map[string]*common.IntegrityCheckConfig{
+						integrity.GetLogsEmptyGate: {Enabled: &fls},
+					},
+				},
+			},
+		}
+		net := &integrityConfigTestNet{cfg: &common.NetworkConfig{
+			Evm:       &common.EvmNetworkConfig{ChainId: 137},
+			Integrity: common.MergeIntegrityConfig(projectCfg, networkCfg),
+		}}
+		assert.Equal(t, []string{"tier:expensive"}, LogsGateDeprioritizeTags(net, reqWithSelector("")))
+		assert.Equal(t, []string{"logs:atomic-with-head", "tier:local"}, LogsGateTrustTags(net, reqWithSelector("")))
+		// Profile "strict" clears trustTags without affecting deprioritizeTags.
+		assert.Equal(t, []string{"tier:expensive"}, LogsGateDeprioritizeTags(net, reqWithSelector("strict")))
+		assert.Nil(t, LogsGateTrustTags(net, reqWithSelector("strict")))
+		// Profile "disabled" disables the gate and returns nil for both.
+		assert.Nil(t, LogsGateTrustTags(net, reqWithSelector("disabled")))
+		assert.Nil(t, LogsGateDeprioritizeTags(net, reqWithSelector("disabled")))
+	})
 }

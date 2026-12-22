@@ -93,7 +93,7 @@ func TestIntegrityConfigValidate(t *testing.T) {
 		require.Error(t, c.Validate())
 	})
 
-	t.Run("getLogsEmptyGate deprioritizeTags params validated", func(t *testing.T) {
+	t.Run("getLogsEmptyGate deprioritizeTags and trustTags params validated", func(t *testing.T) {
 		RegisterIntegrityCheckID("getLogsEmptyGate")
 
 		for _, valid := range []map[string]string{
@@ -102,6 +102,12 @@ func TestIntegrityConfigValidate(t *testing.T) {
 			{"deprioritizeTags": "tier:*"},
 			{"deprioritizeTags": ""},
 			{"deprioritizeTags": "   "},
+			{"trustTags": "logs:atomic-with-head"},
+			{"trustTags": "logs:atomic-with-head, tier:local"},
+			{"trustTags": "logs:*"},
+			{"trustTags": ""},
+			{"trustTags": "   "},
+			{"deprioritizeTags": "tier:expensive", "trustTags": "logs:atomic-with-head"},
 		} {
 			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
 				Checks: map[string]*IntegrityCheckConfig{
@@ -115,12 +121,17 @@ func TestIntegrityConfigValidate(t *testing.T) {
 			params  map[string]string
 			wantSub string
 		}{
-			{map[string]string{"unknownParam": "tier:expensive"}, "supported params: deprioritizeTags"},
+			{map[string]string{"unknownParam": "tier:expensive"}, "supported params: deprioritizeTags, trustTags"},
 			{map[string]string{"deprioritizeTags": ","}, "deprioritizeTags"},
 			{map[string]string{"deprioritizeTags": "tier:expensive,"}, "deprioritizeTags"},
 			{map[string]string{"deprioritizeTags": ",tier:expensive"}, "deprioritizeTags"},
 			{map[string]string{"deprioritizeTags": "tier:expensive, ,tier:fallback"}, "deprioritizeTags"},
 			{map[string]string{"deprioritizeTags": "tier:expensive tier:fallback"}, "deprioritizeTags"},
+			{map[string]string{"trustTags": ","}, "trustTags"},
+			{map[string]string{"trustTags": "logs:atomic-with-head,"}, "trustTags"},
+			{map[string]string{"trustTags": ",logs:atomic-with-head"}, "trustTags"},
+			{map[string]string{"trustTags": "logs:atomic-with-head, ,tier:local"}, "trustTags"},
+			{map[string]string{"trustTags": "logs:atomic-with-head tier:local"}, "trustTags"},
 		} {
 			c := &IntegrityConfig{IntegritySettings: IntegritySettings{
 				Checks: map[string]*IntegrityCheckConfig{
