@@ -2546,6 +2546,22 @@ func TestNetwork_SendRawTransaction_FireAndForget(t *testing.T) {
 		assert.Less(t, elapsed, 3*time.Second)
 	})
 
+	t.Run("RejectedByChainPolicyIsNotRetried", func(t *testing.T) {
+		// The sequencer compliance filter is chain configuration: every
+		// correctly-configured upstream refuses the same transaction, so the
+		// broadcast ends after its first round instead of retry-storming and
+		// tripping provider rate limits.
+		calls, elapsed, err := forwardSendEveryUpstreamRefuses(t, -32000, "Transaction rejected by chain policy")
+
+		require.Error(t, err)
+		assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointExecutionException),
+			"client must get the node's refusal, got: %v", err)
+		assert.Contains(t, err.Error(), "Transaction rejected by chain policy")
+		assert.LessOrEqual(t, totalCalls(calls), int64(sendBroadcastParticipants),
+			"a refusal every upstream shares must not be retried: %v", calls)
+		assert.Less(t, elapsed, 3*time.Second)
+	})
+
 	for _, message := range []string{"transaction underpriced", "replacement transaction underpriced", "nonce too high"} {
 		message := message
 		t.Run("NodeLocalRefusalFromEveryUpstreamIsNotRetried/"+message, func(t *testing.T) {

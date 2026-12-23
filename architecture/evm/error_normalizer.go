@@ -862,6 +862,35 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		}
 
 		//----------------------------------------------------------------
+		// "Rejected by chain policy": an on-chain compliance/address filter
+		// refuses the transaction. Arbitrum Orbit chains with the sequencer
+		// compliance filter answer -32000 "Transaction rejected by chain
+		// policy" (nitro's TxFilterErr). The filter is chain configuration, so
+		// every correctly-configured upstream refuses the same transaction:
+		// not retried, not even for eth_sendRawTransaction. Left as the
+		// server-side default, each broadcast was retried and hedged across
+		// every upstream, and providers rate-limit senders that keep
+		// resubmitting a filtered transaction.
+		//
+		// Matched narrowly on "rejected by chain policy" so a reworded subject
+		// ("transaction rejected by chain policy") still lands here, while the
+		// broader "transaction rejected by policy" wording stays on the
+		// server-side default (see TestExtractJsonRpcError_MempoolPolicyRejections).
+		//----------------------------------------------------------------
+
+		if strings.Contains(ml, "rejected by chain policy") {
+			return common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorTransactionRejected,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+		}
+
+		//----------------------------------------------------------------
 		// "User-specified gas exceeds provider limit": the call asks for more
 		// gas than this node allows for eth_call / eth_estimateGas (Monad's
 		// RPC wording for its per-provider gas cap, -32000). The cap is node
