@@ -235,15 +235,14 @@ records the error as a span event; for plain `error` values it calls `span.Recor
 sets the span status to `codes.Error`.
 [<SourceLink file="common/tracing_core.go" lines="163-183" />]
 
-**Force-flush.** `common.ForceFlushTraces(ctx)` calls `tracerProvider.ForceFlush(ctx)`,
-flushing all batched but not-yet-exported spans to the collector immediately. It is called
-automatically on graceful shutdown and exposed for callers that need guaranteed delivery of
-critical traces.
-[<SourceLink file="common/tracing_core.go" lines="237-245" />]
+**Force-flush.** Call `common.ForceFlushTraces(ctx)` to export buffered spans on demand.
+[<SourceLink file="common/tracing_util.go" lines="239-245" />]
 
-**Graceful shutdown.** A goroutine watches `appCtx.Done` and flushes buffered spans with a
-5-second grace period before the process exits.
-[<SourceLink file="erpc/erpc.go" lines="92-99" />]
+**Graceful shutdown.** After HTTP drains, `Init` cancels the core context. A goroutine
+closes the peer mesh and calls `common.ShutdownTracing` with a 5 s timeout.
+`Init` does not wait for that goroutine. With `server.waitAfterShutdown: 0s`, the process
+can exit before the tracer exports the last spans.
+[<SourceLink file="erpc/erpc.go" lines="166-179" />]
 
 ### Config schema
 
@@ -656,7 +655,7 @@ only when `tracing.enabled && tracing.detailed`; "direct" = calls `tracer.Start`
 - [`common/config.go:L397-L503`](https://github.com/erpc/erpc/blob/main/common/config.go#L397-L503) — `MarshalJSON`/`MarshalYAML` redaction overrides for secret-bearing config types
 - [`util/redact.go:L10-L36`](https://github.com/erpc/erpc/blob/main/util/redact.go#L10-L36) — `RedactEndpoint`: SHA-256-based URL sanitization with scheme-aware rules
 - [`cmd/erpc/main.go:L48-L66`](https://github.com/erpc/erpc/blob/main/cmd/erpc/main.go#L48-L66) — zerolog global setup: `TimeFieldFormat`, `ErrorMarshalFunc`, `LOG_WRITER` console mode, `LOG_LEVEL` env override
-- [`erpc/erpc.go:L31-L99`](https://github.com/erpc/erpc/blob/main/erpc/erpc.go#L31-L99) — calls `InitializeTracing` on startup, registers shutdown goroutine with 5-second grace period
+- [`erpc/erpc.go:L166-L179`](https://github.com/erpc/erpc/blob/main/erpc/erpc.go#L166-L179) starts tracer shutdown on core cancellation
 - [`erpc/http_server.go:L285-L288`](https://github.com/erpc/erpc/blob/main/erpc/http_server.go#L285-L288) — network context for force-trace matcher evaluation
 - [`erpc/http_server.go:L701`](https://github.com/erpc/erpc/blob/main/erpc/http_server.go#L701) — W3C traceparent injection into HTTP response headers
 - [`erpc/init.go:L27-L42`](https://github.com/erpc/erpc/blob/main/erpc/init.go#L27-L42) — parses `cfg.LogLevel` into zerolog level; logs full redacted config at info level

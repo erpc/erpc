@@ -82,7 +82,7 @@ The define/register split is forced by Prometheus: a registry freezes a family's
 
 **Idle-series eviction.** The health tracker's `rotateMetricsLoop` fires a sweep every 10 rotation ticks (default 30 s/tick = every 5 minutes). The sweep deletes `upsMetrics` and `ntwMetrics` entries not accessed in the last 30 minutes (`DefaultIdleEvictionAfter`), then calls `DeleteLabelValues` on `erpc_upstream_request_duration_seconds` and `erpc_rate_limits_total`. Cordoned entries and wildcard (`"*"`) rollups are never evicted. All other high-cardinality series are NOT covered — cardinality is bounded only by distinct label tuples seen over the process lifetime. [<SourceLink file="health/tracker.go" lines="557-667" />]
 
-**Metrics HTTP server.** `erpc.Init` starts a minimal `http.Server` bound to `metrics.hostV4:<port>` (and `metrics.hostV6:<port>` when `metrics.listenV6` is true) serving the Prometheus handler at the root path. This means every URL path on the metrics port returns identical Prometheus text output — `GET /`, `GET /metrics`, `GET /health` all work. No TLS, no auth, no gzip. Shutdown is graceful with a 5-second budget. The gatherer is wrapped by `telemetry.Gatherer`, which applies the policy's drop rules to families the manager does not register itself (the stock `go_*`/`process_*`/`promhttp_*` collectors); with no customizations configured it hands the default gatherer straight through. [<SourceLink file="erpc/init.go" lines="192-260" />]
+**Metrics HTTP server.** `erpc.Init` starts a minimal `http.Server` bound to `metrics.hostV4:<port>` (and `metrics.hostV6:<port>` when `metrics.listenV6` is true) serving the Prometheus handler at the root path. This means every URL path on the metrics port returns identical Prometheus text output — `GET /`, `GET /metrics`, `GET /health` all work. No TLS, no auth, no gzip. Shutdown is graceful with a 5-second budget. The gatherer is wrapped by `telemetry.Gatherer`, which applies the policy's drop rules to families the manager does not register itself (the stock `go_*`/`process_*`/`promhttp_*` collectors); with no customizations configured it hands the default gatherer straight through. [<SourceLink file="erpc/init.go" lines="204-272" />]
 
 **`ERPC_NOMETRICS=1` env var.** When set before process start, `initflags.go:init()` replaces `prometheus.DefaultRegisterer` and `DefaultGatherer` with a fresh empty registry. All subsequent registrations succeed but produce no-ops. The default `go_*`/`process_*` collectors are also dropped. [<SourceLink file="cmd/erpc/initflags.go" lines="22-28" />]
 
@@ -100,7 +100,7 @@ All fields are under `metrics.` in the root YAML config. Source: <SourceLink fil
 |---|---|---|---|
 | `metrics.enabled` | `*bool` | `true` in production; `nil` (disabled) under `go test` | Whether to start the `/metrics` HTTP server. Metrics are still registered and counted when false — they just are not scraped. Source: <SourceLink file="common/defaults.go" lines="987-989" /> |
 | `metrics.port` | `*int` | `4001` | TCP port for the metrics server. Required when `enabled=true`; `erpc.Init` aborts if nil. Source: <SourceLink file="common/defaults.go" lines="1004-1006" /> |
-| `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host, honoured like `server.httpHostV4`. `127.0.0.1` keeps `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="199-240" /> |
+| `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host, honoured like `server.httpHostV4`. `127.0.0.1` keeps `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="211-252" /> |
 | `metrics.hostV6` | `*string` | `"[::]"` | IPv6 bind host; brackets optional. Source: <SourceLink file="common/defaults.go" lines="995-1003" /> |
 | `metrics.listenV4` | `*bool` | `true` (unless `listenV6` is `true`) | Enables the IPv4 metrics listener; left unset when `listenV6: true` is configured alone so IPv6-only configs do not silently expose IPv4. Validation requires `hostV4` when true. |
 | `metrics.listenV6` | `*bool` | `nil` (OFF) | IPv6 is opt-in, like `server.listenV6`; validation requires `hostV6` when true and rejects `enabled: true` when neither listener is enabled. |
@@ -127,7 +127,7 @@ so migrating a field off them takes effect immediately.
 
 **Hardcoded server constants (not configurable):**
 
-- Handler: the Prometheus handler registered as root `/`, over a gatherer wrapped by `telemetry.Gatherer` — every path returns full metrics output (<SourceLink file="erpc/init.go" lines="243-251" />)
+- Handler: the Prometheus handler registered as root `/`, over a gatherer wrapped by `telemetry.Gatherer` — every path returns full metrics output (<SourceLink file="erpc/init.go" lines="255-263" />)
 - Protocol: plain HTTP only (no TLS, no auth, no gzip)
 - `ReadHeaderTimeout`: 10 seconds
 - Graceful shutdown budget: 5 seconds
@@ -275,7 +275,7 @@ metrics:
 
 ### Edge cases & gotchas
 
-1. **`hostV4`/`hostV6` were ignored through 0.4.0 (upgrade note for IPv6 scrapers).** The bind address used to be a dual-stack wildcard (`":%d"`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default — set `hostV4: 127.0.0.1` to bind loopback only, and set `listenV6: true` if Prometheus scrapes over IPv6 (setting `listenV6: true` without `listenV4` binds IPv6 only). (<SourceLink file="erpc/init.go" lines="199-240" />)
+1. **`hostV4`/`hostV6` were ignored through 0.4.0 (upgrade note for IPv6 scrapers).** The bind address used to be a dual-stack wildcard (`":%d"`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default — set `hostV4: 127.0.0.1` to bind loopback only, and set `listenV6: true` if Prometheus scrapes over IPv6 (setting `listenV6: true` without `listenV4` binds IPv6 only). (<SourceLink file="erpc/init.go" lines="211-252" />)
 2. **`metrics.enabled` is `nil` (disabled) under `go test`.** Integration tests that call `erpc.Init` will not spin up a metrics server unless `Enabled: true` is set explicitly. (<SourceLink file="common/defaults.go" lines="987-989" />)
 3. **Changing `errorLabelMode` does not retroactively relabel existing series.** Counter Vec children are created lazily on first `WithLabelValues`. Any series created before `erpc.Init` sets the mode carry verbose labels; subsequent series carry compact labels. Both sets coexist in Prometheus until the verbose series naturally expire.
 4. **Label-set, bucket and exposure changes need a restart.** Prometheus keeps a family's label-set hash for the registry's lifetime, so a second `Configure` leaves already-registered families exactly as they are — a changed `customizations` list or `histogramBuckets` is silently not applied to them. (<SourceLink file="telemetry/manager.go" />)

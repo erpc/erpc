@@ -123,36 +123,48 @@ func Init(
 	//
 	logger.Info().Msg("initializing eRPC core")
 	cfg.ApplyMemoryPurgeKeyDefaults()
+	// A signal starts the HTTP drain. Requests still need the pollers,
+	// caches and shared state until the last handler finishes.
+	coreCtx, stopCore := context.WithCancel(context.WithoutCancel(appCtx))
+	defer stopCore()
+	stopStartupCancel := context.AfterFunc(appCtx, stopCore)
+	defer stopStartupCancel()
+
 	var evmJsonRpcCache *evm.EvmJsonRpcCache
 	var svmJsonRpcCache *svm.SvmJsonRpcCache
 	var sharedState data.SharedStateRegistry
 	if cfg.Database != nil {
 		if cfg.Database.EvmJsonRpcCache != nil {
-			evmJsonRpcCache, err = evm.NewEvmJsonRpcCache(appCtx, &logger, cfg.Database.EvmJsonRpcCache)
+			evmJsonRpcCache, err = evm.NewEvmJsonRpcCache(coreCtx, &logger, cfg.Database.EvmJsonRpcCache)
 			if err != nil {
 				logger.Warn().Msgf("failed to initialize evm json rpc cache: %v", err)
 			}
 		}
 		if cfg.Database.SvmJsonRpcCache != nil {
-			svmJsonRpcCache, err = svm.NewSvmJsonRpcCache(appCtx, &logger, cfg.Database.SvmJsonRpcCache)
+			svmJsonRpcCache, err = svm.NewSvmJsonRpcCache(coreCtx, &logger, cfg.Database.SvmJsonRpcCache)
 			if err != nil {
 				logger.Warn().Msgf("failed to initialize svm json rpc cache: %v", err)
 			}
 		}
 		if cfg.Database.SharedState != nil {
-			sharedState, err = data.NewSharedStateRegistry(appCtx, &logger, cfg.Database.SharedState)
+			sharedState, err = data.NewSharedStateRegistry(coreCtx, &logger, cfg.Database.SharedState)
 			if err != nil {
 				logger.Warn().Msgf("failed to initialize shared state registry: %v", err)
 			}
 		}
 	}
-	erpcInstance, err := NewERPC(appCtx, &logger, sharedState, evmJsonRpcCache, svmJsonRpcCache, cfg)
+	erpcInstance, err := NewERPC(coreCtx, &logger, sharedState, evmJsonRpcCache, svmJsonRpcCache, cfg)
 	if err != nil {
 		return err
 	}
 
+	// Keep startup cancellable until we are ready to serve.
+	if !stopStartupCancel() {
+		return nil
+	}
+
 	// Bootstrap core before starting servers so routes are ready
-	erpcInstance.Bootstrap(appCtx)
+	erpcInstance.Bootstrap(coreCtx)
 
 	//
 	// 4) Expose Transports
@@ -270,6 +282,7 @@ func Init(
 	if httpDrained != nil {
 		<-httpDrained
 	}
+	stopCore()
 	// Flush buffered integrity forensics before the process goes away; the S3
 	// exporter otherwise loses everything written since its last interval.
 	// Runs after the drain so catches recorded by its last requests are kept.
