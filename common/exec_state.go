@@ -160,6 +160,11 @@ type ExecState struct {
 	// MissingData abstention only where the waiver can release it.
 	missingDataAbstainers atomic.Pointer[map[string]struct{}]
 
+	// emptyBlockOnce guards the request's one header read that may prove its
+	// block empty; emptyBlockProven is set when it did.
+	emptyBlockOnce   sync.Once
+	emptyBlockProven atomic.Bool
+
 	StartedAt time.Time
 
 	// upstreamAttempts records every (upstream, attempt) tuple in the
@@ -609,4 +614,19 @@ func (h *execStateHolder) get() *ExecState {
 		h.st = &ExecState{StartedAt: time.Now()}
 	})
 	return h.st
+}
+
+// ProveEmptyBlockOnce runs prove at most once per request and keeps whether it
+// proved the request's block empty. Concurrent legs wait for the one running.
+func (s *ExecState) ProveEmptyBlockOnce(prove func() bool) {
+	if s == nil {
+		return
+	}
+	s.emptyBlockOnce.Do(func() { s.emptyBlockProven.Store(prove()) })
+}
+
+// EmptyBlockProven reports whether ProveEmptyBlockOnce proved the request's
+// block empty.
+func (s *ExecState) EmptyBlockProven() bool {
+	return s != nil && s.emptyBlockProven.Load()
 }
