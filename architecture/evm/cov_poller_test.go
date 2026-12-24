@@ -759,7 +759,7 @@ func TestCovPoller_FinalizedPollerDebounce(t *testing.T) {
 	}
 	p, up, ctx := covPollerNew(t, "cov-fin-explicit-debounce", h)
 	covPollerFastDebounce(p)
-	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(80 * time.Millisecond)
+	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(500 * time.Millisecond)
 
 	// Cold start: first poll fetches immediately.
 	v, err := p.PollFinalizedBlockNumber(ctx)
@@ -767,25 +767,65 @@ func TestCovPoller_FinalizedPollerDebounce(t *testing.T) {
 	assert.Equal(t, int64(100), v)
 	assert.Equal(t, int32(1), finCalls.Load())
 
-	// Even when the network finalized head advances ahead of this upstream,
-	// periodic and demand-driven refreshes skip fetching within finalizedPollerDebounce.
+	// While the finality delay is unknown the debounce holds nothing back.
+	finVal.Store(110)
+	time.Sleep(5 * time.Millisecond)
+	assert.True(t, p.RefreshFinalized(ctx, time.Millisecond), "no head yet: no floor")
+	assert.Equal(t, int64(110), p.FinalizedBlock())
+	assert.Equal(t, int32(2), finCalls.Load())
+
+	// Finality far behind the head: periodic and demand-driven refreshes skip
+	// fetching within finalizedPollerDebounce, a newer finalized block or not.
+	feedBlockTime(t, p, up, 1, 12)
 	finVal.Store(120)
-	p.tracker.SetFinalizedBlockNumber(up, 120)
+	time.Sleep(5 * time.Millisecond)
 
 	v, err = p.PollFinalizedBlockNumber(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(100), v)
-	assert.Equal(t, int32(1), finCalls.Load(), "periodic finalized poll debounced")
+	assert.Equal(t, int64(110), v)
+	assert.Equal(t, int32(2), finCalls.Load(), "periodic finalized poll debounced")
 
 	assert.False(t, p.RefreshFinalized(ctx, 0), "RefreshFinalized(0) skips within finalizedPollerDebounce")
 	assert.False(t, p.RefreshFinalized(ctx, time.Millisecond), "RefreshFinalized(1ms) skips within finalizedPollerDebounce")
-	assert.Equal(t, int32(1), finCalls.Load())
+	assert.Equal(t, int32(2), finCalls.Load())
 
 	// Once finalizedPollerDebounce elapses, RefreshFinalized fetches again.
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(550 * time.Millisecond)
 	assert.True(t, p.RefreshFinalized(ctx, time.Millisecond))
-	assert.Equal(t, int32(2), finCalls.Load())
+	assert.Equal(t, int32(3), finCalls.Load())
 	assert.Equal(t, int64(120), p.FinalizedBlock())
+}
+
+// A debounce longer than the chain's own finality delay yields to that delay on
+// every poll path, so a fast-finality chain never serves a block as old as the
+// debounce.
+func TestCovPoller_FinalizedPollerDebounce_YieldsToFastFinality(t *testing.T) {
+	var finVal atomic.Int64
+	h := func(method string, params []interface{}) (*common.NormalizedResponse, error) {
+		return covPollerBlocks(1_000_800, finVal.Load())(method, params)
+	}
+	p, up, ctx := covPollerNew(t, "cov-fin-fast-finality", h)
+	covPollerFastDebounce(p)
+	up.cfg.Evm.FinalizedPollerDebounce = common.Duration(5 * time.Minute)
+	feedBlockTime(t, p, up, 100, 1) // 10ms blocks, head 1_000_800
+
+	// Finality 90 blocks (900ms) deep: polls are at most 300ms apart.
+	finVal.Store(1_000_710)
+	_, err := p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 300*time.Millisecond, p.finalizedPollFloor(), float64(time.Millisecond))
+
+	finVal.Store(1_000_740)
+	assert.False(t, p.RefreshFinalized(ctx, time.Millisecond), "the floor still spaces polls")
+	time.Sleep(320 * time.Millisecond)
+	assert.True(t, p.RefreshFinalized(ctx, time.Millisecond), "demand refresh")
+	assert.Equal(t, int64(1_000_740), p.FinalizedBlock())
+
+	finVal.Store(1_000_770)
+	time.Sleep(320 * time.Millisecond)
+	v, err := p.PollFinalizedBlockNumber(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1_000_770), v, "periodic poll")
 }
 
 // Covers the boundary case where finalizedPollerDebounce equals statePollerInterval
@@ -815,6 +855,8 @@ func TestCovPoller_FinalizedPollerDebounce_SkippedBoundaryTickKeepsLagCredit(t *
 	start := time.Unix(1700000000, 0)
 	var elapsed time.Duration
 	p.tracker.SetClockForTest(func() time.Time { return start.Add(elapsed) })
+	// Finality far behind the head, so the whole debounce applies.
+	feedBlockTime(t, p, up, 1, 12)
 
 	// Two peer reporters advance the corroborated network finalized block.
 	peerA := common.NewFakeUpstream("peer-a")

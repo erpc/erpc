@@ -1619,16 +1619,22 @@ type EvmUpstreamConfig struct {
 	// time × dynamicBlockTimeDebounceMultiplier).
 	StatePollerDebounce Duration `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
 	// FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
-	// block polls for this upstream. Precedence depends on the path:
+	// block polls for this upstream, for chains whose finality takes minutes. The
+	// floor is min(finalizedPollerDebounce, a third of the chain time from the
+	// upstream's finalized block to the network head), so a stored finalized block
+	// is polled again once it is half as old as the chain's own finality delay: a
+	// fast-finality chain stays fresh under any value. While the head or the
+	// finalized block is unknown there is no floor. Precedence depends on the
+	// path:
 	//   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
-	//     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+	//     floor, head backoff while benched and idle), so a longer
 	//     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
 	//     head backoff still wins.
 	//   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
-	//     max(pollCadence, finalizedPollerDebounce).
+	//     max(pollCadence, floor).
 	//   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
-	//     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
-	//     head backoff are not applied on demand refreshes.
+	//     max(caller maxAge, floor); depth-derived debounce and head backoff are
+	//     not applied on demand refreshes.
 	// When 0 (default), finalized polls keep their existing behavior on every path.
 	FinalizedPollerDebounce Duration `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
 	// StrictStatePollerInterval enforces StatePollerInterval as a hard budget

@@ -2014,27 +2014,59 @@ func headReportCreditPeriod(ups common.Upstream, blockTime time.Duration) time.D
 	return period + HeadReportGrace(period)
 }
 
+// finalizedPollFloorShare is the part, one in this many, of the chain time
+// from an upstream's finalized block to the network head that may pass between
+// its finalized polls (finalizedPollFloor).
+const finalizedPollFloorShare = 3
+
+// FinalizedPollFloor is the shortest time between two finalized polls of ups
+// (finalizedPollFloor); 0 while nothing holds them back.
+func (t *Tracker) FinalizedPollFloor(ups common.Upstream) time.Duration {
+	net := ups.NetworkId()
+	return finalizedPollFloor(ups, t.getMetadata(metadataKey{ups, net}), t.getMetadata(metadataKey{nil, net}))
+}
+
+// finalizedPollFloor caps finalizedPollerDebounce at a third of the chain time
+// from ups's finalized block to the network head. On a chain that finalizes d
+// behind its head, a block stored t ago is d+t behind, so the next poll may go
+// once t reaches d/2: the wait never adds more than half the delay finality has
+// anyway. A flat floor has no such bound: 5m saves polls where finality takes
+// 13m, and serves blocks 5m old where it takes 1s. While the head or ups's
+// finalized block is unknown there is no floor: an unmeasured chain is polled,
+// not left stale.
+func finalizedPollFloor(ups common.Upstream, upsMeta, ntwMeta *NetworkMetadata) time.Duration {
+	cfg := ups.Config()
+	if cfg == nil || cfg.Evm == nil || cfg.Evm.FinalizedPollerDebounce <= 0 {
+		return 0
+	}
+	finalized := upsMeta.evmFinalizedBlockNumber.Load()
+	depth := ntwMeta.evmLatestBlockNumber.Load() - finalized
+	if finalized <= 0 || depth <= 0 {
+		return 0
+	}
+	blockTime := time.Duration(ntwMeta.evmBlockTime.Load())
+	if blockTime <= 0 {
+		blockTime = ColdBlockTime
+	}
+	behind := float64(depth) * float64(blockTime)
+	return time.Duration(min(float64(cfg.Evm.FinalizedPollerDebounce.Duration()), behind/finalizedPollFloorShare))
+}
+
 // finalizedPollPeriod is how often an upstream's finalized block is fetched:
-// at least pollPeriod, and when finalizedPollerDebounce is set on a periodic
-// poller, at least max(finalizedPollerDebounce, statePollerDebounce) +
-// statePollerInterval, plus HeadReportGrace(pollPeriod) for RTT, wake stagger,
-// and Head Mesh follower offset. Because a periodic pass runs independently of
-// when the last finalized attempt completed (or of an off-phase demand
-// refresh), the first pass after an attempt may arrive before the effective
-// periodic debounce elapses and skip; effective + interval + grace bounds the
-// wait until the next eligible pass.
-func finalizedPollPeriod(ups common.Upstream, blockTime time.Duration) time.Duration {
-	base := pollPeriod(ups, blockTime)
+// at least pollPeriod, and while finalizedPollFloor holds a periodic poller,
+// at least max(that floor, statePollerDebounce) + statePollerInterval, plus
+// HeadReportGrace(pollPeriod) for RTT, wake stagger, and Head Mesh follower
+// offset. Because a periodic pass runs independently of when the last
+// finalized attempt completed (or of an off-phase demand refresh), the first
+// pass after an attempt may arrive before the effective periodic debounce
+// elapses and skip; effective + interval + grace bounds the wait until the
+// next eligible pass.
+func finalizedPollPeriod(ups common.Upstream, upsMeta, ntwMeta *NetworkMetadata) time.Duration {
+	base := pollPeriod(ups, time.Duration(ntwMeta.evmBlockTime.Load()))
 	period := base
-	if cfg := ups.Config(); cfg != nil && cfg.Evm != nil {
-		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
-			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
-			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
-				period = max(period, effective+interval)
-			} else {
-				period = max(period, effective)
-			}
-		}
+	if d := finalizedPollFloor(ups, upsMeta, ntwMeta); d > 0 {
+		cfg := ups.Config().Evm
+		period = max(period, max(d, cfg.StatePollerDebounce.Duration())+cfg.StatePollerInterval.Duration())
 	}
 	return period + HeadReportGrace(base)
 }
@@ -2691,7 +2723,7 @@ func (t *Tracker) snapshotPausedHeadLocked(ups common.Upstream, upsMeta, ntwMeta
 		upsMeta.evmFinalizedBlockNumber.Load(),
 		ntwMeta.evmFinalizedBlockNumber.Load(),
 		now,
-		finalizedPollPeriod(ups, blockTime),
+		finalizedPollPeriod(ups, upsMeta, ntwMeta),
 	)
 	if !upsMeta.headBehindSince.IsZero() {
 		upsMeta.headBehindSince = time.Time{}
@@ -3249,7 +3281,7 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 			Int64("newValue", ntwVal).
 			Msg("re-derived network finalized block from corroborated upstream heads in tracker")
 	}
-	now, blockTime := t.now(), time.Duration(ntwMeta.evmBlockTime.Load())
+	now := t.now()
 	t.updateNetworkLagMetrics(
 		net,
 		ntwVal,
@@ -3262,7 +3294,7 @@ func (t *Tracker) rederiveNetworkFinalized(ntwMeta *NetworkMetadata, net, netLab
 				t.snapshotPausedHeadLocked(ups, meta, ntwMeta, now)
 				return meta.finalizedReport.presumedQuiet(f, ntwVal)
 			}
-			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, blockTime))
+			return meta.finalizedReport.presumed(f, ntwVal, now, finalizedPollPeriod(ups, meta, ntwMeta))
 		},
 		func(tm *TrackedMetrics, lag int64) { tm.FinalizationLag.Store(lag) },
 		t.getFinalizationLagGauge,
