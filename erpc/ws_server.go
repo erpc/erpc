@@ -295,7 +295,7 @@ func (wsc *WsConnection) handleMessage(raw []byte) {
 		return
 	}
 
-	out, notification, open := wsc.handleRequest(ctx, raw, &startedAt, false)
+	out, notification, open := wsc.handleRequest(ctx, raw, &startedAt, nil)
 	if notification {
 		// nil: a dropped keepalive, which ran nothing to meter.
 		if out != nil {
@@ -330,7 +330,8 @@ func (wsc *WsConnection) handleMessage(raw []byte) {
 // Subscription methods are rejected in batches. A panic becomes an error
 // response carrying the request's id, since WebSocket clients match replies
 // by id. A new subscription comes with open, to call once out is written.
-func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedAt *time.Time, inBatch bool) (out interface{}, notification bool, open func()) {
+// batch is the client batch raw came in, nil for a lone request.
+func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedAt *time.Time, batch *common.ClientBatch) (out interface{}, notification bool, open func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
@@ -351,6 +352,7 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 
 	nq := common.NewNormalizedRequest(raw)
 	nq.ForwardHeaders = make(http.Header)
+	nq.SetClientBatch(batch)
 	requestCtx := common.StartRequestSpan(ctx, nq)
 	nq.SetClientIP(wsc.server.resolveRealClientIP(wsc.httpReq))
 
@@ -386,7 +388,7 @@ func (wsc *WsConnection) handleRequest(ctx context.Context, raw []byte, startedA
 		common.EndRequestSpan(requestCtx, nil, nil)
 		return nil, notification, nil
 	}
-	if inBatch && IsSubscriptionMethod(method) {
+	if batch != nil && IsSubscriptionMethod(method) {
 		return unsupported("subscription methods (eth_subscribe, eth_unsubscribe) are not supported in batch requests"), notification, nil
 	}
 
@@ -462,13 +464,14 @@ func (wsc *WsConnection) handleBatch(ctx context.Context, raw []byte, startedAt 
 	responses := make([]interface{}, len(requests))
 	notifications := make([]bool, len(requests))
 	var wg sync.WaitGroup
+	batch := common.NewClientBatch()
 
 	for i, reqBody := range requests {
 		wg.Add(1)
 		go func(index int, reqRaw json.RawMessage) {
 			defer wg.Done()
 			// Batches refuse subscribe, so nothing opens here.
-			responses[index], notifications[index], _ = wsc.handleRequest(ctx, reqRaw, startedAt, true)
+			responses[index], notifications[index], _ = wsc.handleRequest(ctx, reqRaw, startedAt, batch)
 		}(i, reqBody)
 	}
 
