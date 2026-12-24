@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -47,6 +48,9 @@ type DefaultOptions struct {
 }
 
 func (c *Config) SetDefaults(opts *DefaultOptions) error {
+	if err := c.ResolveSharedRefs(); err != nil {
+		return err
+	}
 	if c.LogLevel == "" {
 		c.LogLevel = "INFO"
 	}
@@ -179,6 +183,37 @@ func (c *Config) SetDefaults(opts *DefaultOptions) error {
 		}
 	}
 
+	if c.Shared != nil {
+		if err := c.Shared.SetDefaults(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *SharedConfig) SetDefaults() error {
+	if s == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Auth)) {
+		authCfg := s.Auth[name]
+		if authCfg == nil {
+			continue
+		}
+		if err := authCfg.SetDefaults(); err != nil {
+			return fmt.Errorf("failed to set defaults for shared.auth['%s']: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.NetworkDefaults)) {
+		ndCfg := s.NetworkDefaults[name]
+		if ndCfg == nil {
+			continue
+		}
+		if err := ndCfg.SetDefaults(); err != nil {
+			return fmt.Errorf("failed to set defaults for shared.networkDefaults['%s']: %w", name, err)
+		}
+	}
 	return nil
 }
 

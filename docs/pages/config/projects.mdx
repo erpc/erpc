@@ -61,8 +61,8 @@ machine-readable companions:
 - [Selection & scoring](/config/projects/selection-policies) · [CORS](/config/projects/cors)
 - [Static responses](/config/projects/static-responses) · [Shadow upstreams](/config/projects/shadow-upstreams)
 
-Project-level config keys: `projects[].id`, `projects[].auth`, `projects[].cors`,
-`projects[].networkDefaults`, `projects[].upstreamDefaults`, `projects[].rateLimitBudget`,
+Project-level config keys: `projects[].id`, `projects[].auth`, `projects[].authRef`, `projects[].cors`,
+`projects[].networkDefaults`, `projects[].networkDefaultsRef`, `projects[].upstreamDefaults`, `projects[].rateLimitBudget`,
 `projects[].healthCheck`, `projects[].providers`, `projects[].upstreams`, `projects[].networks`,
 `projects[].allowClientDirectives`.
 Each is documented exhaustively in the child page whose topic it belongs to; multi-tenant
@@ -105,12 +105,14 @@ behavior (URL shape `/{projectId}/{architecture}/{chainId}`) is covered in
 |---|---|---|---|
 | `projects` | `[]*ProjectConfig` | If empty/nil: a default project `id: "main"` is injected with `server.aliasing.rules: [{matchDomain: "*", serveProject: "main"}]` so `/evm/123` works without a project segment. The injected project carries opinionated `networkDefaults` (`getLogsMaxAllowedRange: 30000`, `getLogsSplitOnError: true`, retry 5 attempts, timeout 120 s, hedge quantile 0.7 max 2) and `upstreamDefaults` (`getLogsAutoSplittingRangeThreshold: 5000`, retry 1 attempt delay 500 ms, timeout 60 s). Validation requires `projects` to be non-nil after defaulting. | Config root |
 | `projects[].id` | string | — (required) | Used as the `project` label on nearly every metric, in URL path routing, gRPC `x-erpc-project`, admin RPC params. Uniqueness enforced at registration: duplicate → `ErrProjectAlreadyExists`. |
-| `projects[].auth` | `*AuthConfig` | `nil` (no auth → all requests allowed; `AuthenticateConsumer` returns `(nil, nil)`) | When set, an auth registry is built at registration. Requires ≥1 strategy. |
+| `projects[].auth` | `*AuthConfig` | `nil` (no auth → all requests allowed; `AuthenticateConsumer` returns `(nil, nil)`) | When set, an auth registry is built at registration. Requires ≥1 strategy. Mutually exclusive with `projects[].authRef`. |
+| `projects[].authRef` | `string` | `""` | References a named profile in top-level `shared.auth.<name>`. Deep-cloned into `projects[].auth` before `SetDefaults`/`Validate`. Mutually exclusive with `projects[].auth`. See [Shared profiles](/config/shared). |
 | `projects[].cors` | `*CORSConfig` | `nil` (no CORS handling at all; OPTIONS not short-circuited) | Checked after project resolution. |
 | `projects[].providers` | `[]*ProviderConfig` | If both `providers` and `upstreams` are empty: one default provider is injected: `{id: "public", vendor: "repository"}`. | Unique ids required. Per-project providers registry. |
 | `projects[].upstreamDefaults` | `*UpstreamConfig` | `nil` | Applied to every upstream via `ApplyDefaults` before that upstream's own `SetDefaults`; also passed to the providers registry. |
 | `projects[].upstreams` | `[]*UpstreamConfig` | `nil` | Shorthand non-http(s)/grpc endpoints (e.g. `alchemy://KEY`) are converted into providers and removed from the list at `SetDefaults` time. Requires ≥1 of `upstreams`/`providers`. Unique ids required. |
-| `projects[].networkDefaults` | `*NetworkDefaults` | `nil` | Applied to statically defined networks at `SetDefaults` and to lazy-loaded networks at first request. Its own `rateLimitBudget` is network-level, distinct from project-level. |
+| `projects[].networkDefaults` | `*NetworkDefaults` | `nil` | Applied to statically defined networks at `SetDefaults` and to lazy-loaded networks at first request. Its own `rateLimitBudget` is network-level, distinct from project-level. Mutually exclusive with `projects[].networkDefaultsRef`. |
+| `projects[].networkDefaultsRef` | `string` | `""` | References a named profile in top-level `shared.networkDefaults.<name>`. Deep-cloned into `projects[].networkDefaults` before `SetDefaults`/`Validate`. Mutually exclusive with `projects[].networkDefaults`. See [Shared profiles](/config/shared). |
 | `projects[].networks` | `[]*NetworkConfig` | `nil` | Networks not listed are lazily created on first request and the resulting config is appended back into `Config.Networks` (visible via admin `erpc_project`). Unique network ids and unique aliases required. |
 | `projects[].rateLimitBudget` | string | `""` (no project-level limiting) | Names a budget id under global `rateLimiters.budgets[]`. Enforced per request in `AcquireRateLimitPermit`. Must exist in `rateLimiters` — unknown budget fails startup. |
 | `projects[].userAgentMode` | `"simplified"` \| `"raw"` | `""` → treated as `simplified` at request time | `simplified` buckets the User-Agent into ~20 low-cardinality names (curl, viem, ethers, chrome, …); `raw` stores it verbatim (high metric cardinality). Used for the `agent_name` metric label. Query param `?user-agent=` takes precedence over the header. Requests eRPC builds itself carry `erpc/state-poller`, `erpc/chain-tracker`, `erpc/integrity` or `erpc/probe`; `unknown` means the client sent no User-Agent. |
