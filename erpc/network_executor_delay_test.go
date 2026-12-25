@@ -820,6 +820,11 @@ func TestNetwork_InvalidArgumentDispatchBoundary(t *testing.T) {
 				blockHash: "0x0000111111111111111111111111111111111111111111111111111111111111",
 				errMsg:    "invalid argument 1: hex number with leading zero digits",
 			},
+			{
+				name:      "hash rejected as bad block tag u64 hex",
+				blockHash: "0x1111111111111111111111111111111111111111111111111111111111111111",
+				errMsg:    `bad block tag "0x1111111111111111111111111111111111111111111111111111111111111111": bad u64 hex "0x1111111111111111111111111111111111111111111111111111111111111111"`,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
