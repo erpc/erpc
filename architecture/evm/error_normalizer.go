@@ -1740,6 +1740,7 @@ func isBareHashBlockNumberRejection(ml string) bool {
 		strings.Contains(ml, "leading zero") ||
 		strings.Contains(ml, "blocknumber") ||
 		strings.Contains(ml, "block number") ||
+		strings.Contains(ml, "block tag") ||
 		strings.Contains(ml, "invalid number") ||
 		strings.Contains(ml, "invalid block") ||
 		strings.Contains(ml, "unknown block") ||

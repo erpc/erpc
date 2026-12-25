@@ -1319,6 +1319,33 @@ func TestExtractJsonRpcError_InvalidArgumentNonRetryable(t *testing.T) {
 		check(`{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["safe",false],"id":1}`, true)
 	})
 
+	t.Run("bare 32-byte hash rejected as bad block tag opts into explicit immediate sweep", func(t *testing.T) {
+		t.Parallel()
+		check := func(reqBody, msg string, wantExplicit bool) {
+			req := common.NewNormalizedRequest([]byte(reqBody))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32602, msg, ""))
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if err == nil {
+				t.Fatalf("expected error for %s", reqBody)
+			}
+			if got := common.IsExplicitlyRetryableTowardNetwork(err); got != wantExplicit {
+				t.Fatalf("IsExplicitlyRetryableTowardNetwork(%s, %q): got %v, want %v", reqBody, msg, got, wantExplicit)
+			}
+		}
+		check(
+			`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0x1111111111111111111111111111111111111111111111111111111111111111"],"id":1}`,
+			`bad block tag "0x1111111111111111111111111111111111111111111111111111111111111111": bad u64 hex "0x1111111111111111111111111111111111111111111111111111111111111111"`,
+			true,
+		)
+		check(
+			`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"0xbad"],"id":1}`,
+			`bad block tag "0xbad": bad u64 hex "0xbad"`,
+			false,
+		)
+	})
+
 	t.Run("scalar hash-expected rejection keeps default retry verdict without forcing unconfigured sweep", func(t *testing.T) {
 		t.Parallel()
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0x10",0,"0x0000000000000000000000000000000000000001","0x00",10],"id":1}`))
