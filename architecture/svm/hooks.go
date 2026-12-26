@@ -1269,6 +1269,13 @@ var preDispatchErrorCodes = []common.ErrorCode{
 	common.ErrCodeFailsafeCircuitBreakerOpen,
 }
 
+// finalizedIndexingLagFallback is the margin getSlot(finalized) keeps below
+// the finalized tip when no upstream reports a finalized indexing lag (cold
+// poller, getMaxShredInsertSlot unsupported, or a watermark the state poller
+// reads as frozen). The poller reuses it as the bound past which a watermark
+// that stopped moving counts as frozen, so the two stay tied.
+const finalizedIndexingLagFallback = 32
+
 // networkPostForward_getSlot enforces the highest-known slot on a getSlot
 // response, including cache hits. When the upstream (or cache) returns a slot
 // below the tip already observed by this instance, the response is replaced
@@ -1333,7 +1340,6 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	// of stale peers needed to corroborate the new finalized slot under strict
 	// majority. Every advertised slot stays at or below the getBlock guard's
 	// pool-max bound.
-	const finalizedIndexingLagFallback = 32
 
 	commitment := effectiveCommitment(ctx, network, nq)
 	var highestSlot int64

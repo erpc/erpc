@@ -1221,6 +1221,64 @@ func TestSvmStatePoller_Poll_ShredWatermarkBehindProcessedClampsToZero(t *testin
 	require.Empty(t, up.cordons(), "skewed samples must not cordon")
 }
 
+// TestSvmStatePoller_Poll_FrozenShredWatermark: a getMaxShredInsertSlot
+// answer that stopped moving while finality moved more than
+// finalizedIndexingLagFallback past where it last changed is not a frontier
+// (seen on a Firedancer-based client): ShredInsertSlot and
+// FinalizedIndexingLag read as unknown, as for a node without the method.
+// Below that margin a repeated answer is a lagging indexer and keeps its
+// growing lag.
+func TestSvmStatePoller_Poll_FrozenShredWatermark(t *testing.T) {
+	t.Parallel()
+
+	type poll struct {
+		finalized string
+		shred     string
+	}
+	cases := []struct {
+		name      string
+		polls     []poll
+		wantShred []int64 // ShredInsertSlot after each poll; nil checks only the last
+		want      int64
+		wantLag   int64
+		wantKnown bool
+	}{
+		{"lagging, repeats once (lag 50)", []poll{{`10064`, `10014`}, {`10065`, `10014`}}, nil, 10014, 51, true},
+		{"lagging, static finalized (lag 50)", []poll{{`10064`, `10014`}, {`10064`, `10014`}, {`10064`, `10014`}}, nil, 10014, 50, true},
+		{"stalled at the margin", []poll{{`9990`, `9000`}, {`10022`, `9000`}}, nil, 9000, 1022, true},
+		{"frozen past the margin", []poll{{`9990`, `9000`}, {`10023`, `9000`}}, nil, 0, 0, false},
+		{"stays unknown", []poll{{`9990`, `9000`}, {`10023`, `9000`}, {`10100`, `9000`}}, nil, 0, 0, false},
+		{"frozen at/above finalized, passed by the margin", []poll{{`100`, `120`}, {`152`, `120`}}, nil, 120, 32, true},
+		{"frozen at/above finalized, passed by more", []poll{{`100`, `120`}, {`153`, `120`}}, nil, 0, 0, false},
+		{"frozen, then moving again", []poll{{`9990`, `9000`}, {`10023`, `9000`}, {`10024`, `10001`}}, nil, 10001, 23, true},
+		{"finalized unknown at the first sample", []poll{{`0`, `9000`}, {`10100`, `9000`}, {`10133`, `9000`}}, []int64{9000, 9000, 0}, 0, 0, false},
+		{"single sample", []poll{{`9990`, `9000`}}, nil, 9000, 990, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			up := newScriptedUpstream()
+			up.script("getSlot:processed", []byte(`10200`))
+			p := newPollerWithUpstream(t, up)
+			for i, pl := range tc.polls {
+				up.script("getSlot:finalized", []byte(pl.finalized))
+				up.script("getMaxShredInsertSlot", []byte(pl.shred))
+				require.NoError(t, p.Poll(context.Background()))
+				if tc.wantShred != nil {
+					require.Equal(t, tc.wantShred[i], p.ShredInsertSlot(), "ShredInsertSlot after poll %d", i+1)
+				}
+			}
+			require.Equal(t, tc.want, p.ShredInsertSlot())
+			lag, known := p.FinalizedIndexingLag()
+			require.Equal(t, tc.wantKnown, known, "FinalizedIndexingLag known")
+			if tc.wantKnown {
+				require.Equal(t, tc.wantLag, lag)
+			}
+			require.True(t, p.IsHealthy(), "a frozen watermark is not evidence of a degraded node")
+		})
+	}
+}
+
 // TestSvmStatePoller_HealthToRouting_EdgeTriggered: the health verdict must
 // reach upstream selection exactly on TRANSITIONS. A level-triggered cordon
 // would re-stamp the reason every 400ms tick (spawning a fresh
