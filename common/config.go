@@ -944,6 +944,15 @@ type FailoverConfig struct {
 	// Defaults to true when omitted (no-op if no upstream is tagged
 	// `tier:fallback`); set to false to disable per-request fallback escape.
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
+
+	// EmptyTriesNextFallback: once a request escalated to the fallback
+	// tier, an empty answer from one fallback (an empty set, e.g. eth_getLogs [])
+	// does not end it: the next fallback is asked, and the empty answer is
+	// returned only when every fallback gave it. A provider that load-balances
+	// over pruned nodes answers old eth_getLogs with [] now and then.
+	// Each further fallback asked costs one request, so it is off by default.
+	// Takes effect only with onDefaultsExhausted. DEFAULT: false.
+	EmptyTriesNextFallback *bool `yaml:"emptyTriesNextFallback,omitempty" json:"emptyTriesNextFallback,omitempty"`
 }
 
 // Enabled reports whether per-request fallback-tier escape is active.
