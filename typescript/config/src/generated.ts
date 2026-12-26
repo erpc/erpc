@@ -3049,11 +3049,6 @@ export interface IntegritySettings {
   misbehaviorsDestination?: MisbehaviorsDestinationConfig;
 }
 /**
- * DefaultIntegrityFollowInterval is the follow tap's pace when its config
- * sets none.
- */
-export const DefaultIntegrityFollowInterval = any /* time.Second */;
-/**
  * IntegrityFollowConfig configures the integrity follow tap.
  */
 export interface IntegrityFollowConfig {
