@@ -1593,6 +1593,68 @@ func TestGetVendorSpecificErrorIfAny_RespondingUpstreamAndNilSafety(t *testing.T
 	})
 }
 
+func TestExtractJsonRpcError_ZkGasLimitExceeded(t *testing.T) {
+	t.Parallel()
+
+	extract := func(method string, status int, code int, msg string) error {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":[],"id":1}`, method)))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: status, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(code, msg, ""))
+		return ExtractJsonRpcError(r, nr, jr, nil)
+	}
+
+	for _, method := range []string{"eth_call", "eth_estimateGas", "eth_simulateV1", "eth_sendRawTransaction"} {
+		t.Run(method+" is an execution exception that fails over", func(t *testing.T) {
+			t.Parallel()
+			err := extract(method, 200, -32603, "Revm error: zk gas limit exceeded")
+			if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+				t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+			}
+			if common.IsCapacityIssue(err) {
+				t.Fatalf("must not be a capacity issue: %v", err)
+			}
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("another upstream may not meter calls, expected failover: %v", err)
+			}
+			if common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("the refusing upstream must not be asked again: %v", err)
+			}
+			var jre *common.ErrJsonRpcExceptionInternal
+			if !errors.As(err, &jre) {
+				t.Fatalf("expected ErrJsonRpcExceptionInternal, got %T", err)
+			}
+			if jre.NormalizedCode() != common.JsonRpcErrorTransactionRejected || jre.OriginalCode() != -32603 {
+				t.Fatalf("unexpected codes: normalized=%d original=%d", jre.NormalizedCode(), jre.OriginalCode())
+			}
+			if jre.Message != "Revm error: zk gas limit exceeded" {
+				t.Fatalf("expected the node's message, got %q", jre.Message)
+			}
+		})
+	}
+
+	t.Run("other limit wording and throttling statuses keep their classification", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			status int
+			msg    string
+		}{
+			{200, "daily request limit exceeded"},
+			{200, "gas limit exceeded"},
+			{429, "zk gas limit exceeded"},
+		} {
+			err := extract("eth_call", tc.status, -32603, tc.msg)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded) {
+				t.Fatalf("status %d %q: expected ErrEndpointCapacityExceeded, got %T: %v", tc.status, tc.msg, err, err)
+			}
+		}
+
+		if err := extract("eth_call", 402, -32603, "zk gas limit exceeded"); !common.HasErrorCode(err, common.ErrCodeEndpointBillingIssue) {
+			t.Fatalf("status 402: expected ErrEndpointBillingIssue, got %T: %v", err, err)
+		}
+	})
+}
+
 func TestExtractJsonRpcError_SimulateBlockGasLimitAndBaseFeeCap(t *testing.T) {
 	t.Parallel()
 
