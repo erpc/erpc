@@ -411,7 +411,12 @@ func TestMajorHeadMoveThreshold(t *testing.T) {
 
 		// latest: 2 * 180s = 360s -> 720 blocks (instead of 120 blocks from 60s).
 		assert.Equal(t, int64(720), p.majorHeadMoveThresholdFor("latest"))
-		// finalized: 2 * (300s + 180s) = 960s -> 1920 blocks (allowed above 1024 cap).
+		// finalized, near the head: the poller interval alone paces its polls.
+		p.tracker.SetFinalizedBlockNumber(up, 1_000_014)
+		assert.Equal(t, int64(721), p.majorHeadMoveThresholdFor("finalized"))
+		// finalized, over 15m behind the head: 2 * (300s + 180s) = 960s -> 1920
+		// blocks (allowed above 1024 cap).
+		p.tracker.SetFinalizedBlockNumber(up, 998_000)
 		assert.Equal(t, int64(1920), p.majorHeadMoveThresholdFor("finalized"))
 	})
 
