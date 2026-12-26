@@ -3063,8 +3063,7 @@ export interface IntegrityStateProbeConfig {
  * surface and the named profiles a request may select. It lives at the project
  * level (applies to all networks) and the network level (overrides).
  */
-export interface IntegrityConfig {
-  integritysettings: IntegritySettings;
+export interface IntegrityConfig extends IntegritySettings {
   /**
    * HeaderMode controls whether/how per-request X-ERPC-Integrity headers may
    * adjust integrity: off | profiles | full. Defaults to off.
