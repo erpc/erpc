@@ -289,6 +289,28 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			return execErr
 		}
 
+		// Taiko clients that meter calls (alethia-reth) halt one that needs more
+		// proving work than the zk gas budget with "zk gas limit exceeded". The
+		// node executed the call, so this is not throttling: match before the
+		// "limit exceeded" heuristic, which reported it as -32005 / HTTP 429.
+		// Other clients (taiko-geth) meter only blocks and can answer the same
+		// call, so it still fails over, and no upstream is asked twice.
+		if strings.Contains(ml, "zk gas limit exceeded") && r.StatusCode != 402 && r.StatusCode != 429 {
+			execErr := common.NewErrEndpointExecutionException(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorTransactionRejected,
+					err.Message,
+					nil,
+					details,
+				),
+			)
+			if re, ok := execErr.(common.RetryableError); ok {
+				return re.WithRetryableTowardNetwork(true)
+			}
+			return execErr
+		}
+
 		if r.StatusCode == 402 ||
 			strings.Contains(msg, "reached the free tier") ||
 			strings.Contains(msg, "Monthly capacity limit") ||

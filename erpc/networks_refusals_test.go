@@ -229,6 +229,83 @@ func TestNetwork_EthCall_ProviderGasCap(t *testing.T) {
 	})
 }
 
+// A Taiko node that meters calls refuses one above the zk gas budget with
+// "zk gas limit exceeded". Clients that meter only blocks can still answer it,
+// so the call fails over, but no upstream is asked twice.
+func TestNetwork_EthCall_ZkGasLimitFailsOverOncePerUpstream(t *testing.T) {
+	const refusal = "Revm error: zk gas limit exceeded"
+	requestBytes := []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}`)
+	refuse := map[string]interface{}{"jsonrpc": "2.0", "id": 1, "error": map[string]interface{}{"code": -32603, "message": refusal}}
+	answer := map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": "0x01"}
+
+	for _, tc := range []struct {
+		name      string
+		answering int // index in policy order of the upstream that answers, -1 for none
+	}{
+		{"AnUpstreamThatDoesNotMeterCallsAnswers", 1},
+		{"AsksEachUpstreamOnceWhenAllRefuse", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			upstreamTo := func(id string) *common.UpstreamConfig {
+				return &common.UpstreamConfig{Type: common.UpstreamTypeEvm, Id: id, Endpoint: "http://" + id + ".localhost", Evm: &common.EvmUpstreamConfig{ChainId: 123}}
+			}
+			network := setupSendRawTxNetwork(t, ctx, []*common.UpstreamConfig{upstreamTo("rpc1"), upstreamTo("rpc2")}, &common.NetworkConfig{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					Retry: &common.RetryPolicyConfig{MaxAttempts: 6, Delay: common.Duration(10 * time.Millisecond)},
+				}},
+			})
+
+			ups := network.upstreamsRegistry.GetNetworkUpstreams(ctx, network.networkId)
+			require.Len(t, ups, 2)
+			calls := make([]atomic.Int32, len(ups))
+			for i, u := range ups {
+				host := u.Id() + ".localhost"
+				reply := refuse
+				if i == tc.answering {
+					reply = answer
+				}
+				gock.New("http://" + host).Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						body := util.SafeReadBody(r)
+						if r.URL.Host != host || !strings.Contains(body, `"eth_call"`) || !strings.Contains(body, `"to":"0x0000000000000000000000000000000000000001"`) {
+							return false
+						}
+						calls[i].Add(1)
+						return true
+					}).
+					Reply(200).JSON(reply)
+			}
+
+			resp, err := network.Forward(ctx, common.NewNormalizedRequest(requestBytes))
+			if tc.answering >= 0 {
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				jrr, err := resp.JsonRpcResponse(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, `"0x01"`, jrr.GetResultString())
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), refusal, "the caller must see the node's reason")
+				assert.False(t, common.IsCapacityIssue(err), "the refusal is not throttling")
+			}
+			for i := range calls {
+				assert.LessOrEqual(t, calls[i].Load(), int32(1), "%s is asked at most once", ups[i].Id())
+				if tc.answering < 0 || i == tc.answering {
+					assert.Equal(t, int32(1), calls[i].Load(), "%s is asked", ups[i].Id())
+				}
+			}
+		})
+	}
+}
+
 // An eth_simulateV1 with no block to simulate is refused with "empty input"
 // by every node: the caller gets that reason after one attempt, not after the
 // failsafe has asked every upstream again and again.
