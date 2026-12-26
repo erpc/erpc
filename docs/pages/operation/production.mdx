@@ -118,7 +118,7 @@ points the agent at this page's machine-readable reference so it can do the work
 
 **Server timeouts.** Three fields govern the full request lifecycle: `server.maxTimeout` (default `150s`) is a custom `TimeoutHandler` wrapping the entire HTTP handler chain — it is mandatory and validation rejects `0`. `server.readTimeout` (default `30s`) covers header and body read; `server.writeTimeout` (default `120s`) covers response write. These are Go `http.Server` fields. A `maxTimeout` hit returns JSON-RPC `-32603` with HTTP 200 for POST requests. Integer YAML values are interpreted as **milliseconds** — `maxTimeout: 150` means 150 ms, not 150 s; always use the string form.
 
-**Graceful drain (healthcheck probes).** On SIGTERM the shutdown sequence is: (1) `draining` flag flips immediately — healthcheck returns HTTP 503 and client WebSocket connections are closed with `1001` once their in-flight requests answer; (2) process sleeps `server.waitBeforeShutdown` (default `10s`) to let load-balancer drain the endpoint; (3) `http.Server.Shutdown` starts with a hardcoded 30 s budget; (4) after `appCtx` is done, `Init` sleeps `server.waitAfterShutdown` (default `10s`) before process exit. For Kubernetes with Cilium/Envoy, set both waits to `30s`. `terminationGracePeriodSeconds` must exceed `waitBeforeShutdown + waitAfterShutdown + expected drain time` or the process receives SIGKILL mid-drain. Sources: <SourceLink file="erpc/http_server.go" lines="78-83" />, <SourceLink file="erpc/http_server.go" lines="209-221" />, <SourceLink file="erpc/init.go" lines="277-279" />
+**Graceful drain (healthcheck probes).** On SIGTERM, `/healthcheck` returns HTTP 503. WebSockets close with code `1001` after in-flight requests finish or `server.waitBeforeShutdown` expires. During that wait (default `10s`), HTTP still accepts requests and a quiet network can resume polling. When the wait ends, eRPC stops shared-port gRPC streams and gives HTTP up to 30s to drain. Only then does `Init` cancel the core context and start `server.waitAfterShutdown` (default `10s`). Allow time for the tracer to export the last spans. For Kubernetes with Cilium/Envoy, set both waits to `30s`. `terminationGracePeriodSeconds` must exceed `waitBeforeShutdown + waitAfterShutdown + expected drain time` or the process receives SIGKILL mid-drain. Sources: <SourceLink file="erpc/http_server.go" lines="87-92" />, <SourceLink file="erpc/http_server.go" lines="270-304" />, <SourceLink file="erpc/init.go" lines="280-292" />
 
 **Trusted-IP forwarding.** When eRPC runs behind a load-balancer, `server.trustedIPForwarders` defaults to loopback only (`["127.0.0.1/8", "::1/128"]`). IP-based rate limits and `network` auth strategies apply to the proxy IP unless you add the LB CIDR to the forwarders list and name the forwarding header in `server.trustedIPHeaders`. The resolver walks headers in preference order, strips trailing trusted proxies from the XFF list right-to-left, and picks the nearest untrusted hop.
 
@@ -162,8 +162,8 @@ Fields relevant to production hardening. All under `server.` or `metrics.` unles
 - `http.Server.IdleTimeout` = 300 s — <SourceLink file="erpc/http_server.go" lines="185" />
 - `MaxHeaderBytes` = 1 MiB — <SourceLink file="erpc/http_server.go" lines="186" />
 - Graceful shutdown budget = 30 s — <SourceLink file="erpc/http_server.go" lines="1642" />
-- Metrics shutdown budget = 5 s — <SourceLink file="erpc/init.go" lines="289" />
-- Metrics server binds `metrics.hostV4:<port>` (IPv6 only with `listenV6: true`), the same way the main server honours `server.httpHostV4` — <SourceLink file="erpc/init.go" lines="199-240" />
+- Metrics shutdown budget = 5 s — <SourceLink file="erpc/init.go" lines="302" />
+- Metrics server binds `metrics.hostV4:<port>` (IPv6 only with `listenV6: true`), the same way the main server honours `server.httpHostV4` — <SourceLink file="erpc/init.go" lines="211-252" />
 
 ### Worked examples
 
@@ -387,11 +387,11 @@ metrics: {
 ### Request/response behavior
 
 - On `SIGTERM`, healthcheck returns HTTP 503 plain-text `"shutting down"` immediately, before any drain wait. [<SourceLink file="erpc/http_server.go" lines="78-83" />]
-- `waitBeforeShutdown` elapses before `http.Server.Shutdown` starts; `waitAfterShutdown` elapses after `appCtx` is done, before `os.Exit`. [<SourceLink file="erpc/http_server.go" lines="209-221" />, <SourceLink file="erpc/init.go" lines="277-279" />]
+- `waitBeforeShutdown` elapses before `http.Server.Shutdown` starts. `waitAfterShutdown` begins after the HTTP drain and core cancellation. [<SourceLink file="erpc/http_server.go" lines="290-304" />, <SourceLink file="erpc/init.go" lines="280-292" />]
 - A `maxTimeout` hit returns JSON-RPC `-32603` `"http request handling timeout"` with HTTP 200 for POST, 504 for non-POST — not a Go deadline cancellation. [<SourceLink file="erpc/http_timeout.go" lines="107-122" />]
 - `server.responseHeaders` env expansion runs once at `NewHttpServer` construction time, not per-request. Empty-after-expansion values are silently dropped. [<SourceLink file="erpc/http_server.go" lines="135-148" />]
-- The metrics server binds `metrics.hostV4:<port>`; IPv6 is opt-in via `listenV6`. Set `hostV4: 127.0.0.1` to keep `/metrics` on loopback. [<SourceLink file="erpc/init.go" lines="199-240" />]
-- `metrics.errorLabelMode: compact` is applied at `erpc.Init`; any series created before `Init` carry `verbose` labels until they expire. [<SourceLink file="erpc/init.go" lines="193-195" />]
+- The metrics server binds `metrics.hostV4:<port>`; IPv6 is opt-in via `listenV6`. Set `hostV4: 127.0.0.1` to keep `/metrics` on loopback. [<SourceLink file="erpc/init.go" lines="211-252" />]
+- `metrics.errorLabelMode: compact` is applied at `erpc.Init`; any series created before `Init` carry `verbose` labels until they expire. [<SourceLink file="erpc/init.go" lines="205-207" />]
 - Idle-series sweep evicts stale `upstream_request_duration_seconds` and `rate_limits_total` Prometheus series every ~5 minutes with a 30-minute idle window. [<SourceLink file="health/tracker.go" lines="557-563" />, <SourceLink file="health/tracker.go" lines="598-631" />]
 
 ### Best practices
@@ -409,7 +409,7 @@ metrics: {
 1. **`maxTimeout: 0` (or bare `0`) fails validation** — `"server.maxTimeout is required"`. Integer YAML values are milliseconds: `maxTimeout: 150` = 150 ms. Always use string form `"150s"`. Source: <SourceLink file="common/validation.go" lines="90-92" />, <SourceLink file="common/duration.go" lines="8-32" />
 2. **`GOMEMLIMIT` is absent from all bundled manifests.** With a 3 Gi kube limit and default GC, heap can approach the limit before GC fires. Set `GOMEMLIMIT=2700MiB` as a container env var. Source: <SourceLink file="kube/erpc.yml" lines="33-36" />
 3. **`terminationGracePeriodSeconds` must exceed `waitBeforeShutdown + waitAfterShutdown + drain time`.** With both set to 30 s, use `terminationGracePeriodSeconds: 90` minimum. Kubernetes SIGKILL fires when this expires, cutting in-flight requests.
-4. **`metrics.hostV4: 127.0.0.1` binds loopback only (upgrade note for IPv6 scrapers).** Releases through 0.4.0 ignored `hostV4`/`hostV6` and bound a dual-stack wildcard (`:<port>`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default; IPv6-only Prometheus scrapers should set `metrics.listenV6: true` (leaving IPv4 off unless `listenV4: true` is also set). Source: <SourceLink file="erpc/init.go" lines="199-240" />
+4. **`metrics.hostV4: 127.0.0.1` binds loopback only (upgrade note for IPv6 scrapers).** Releases through 0.4.0 ignored `hostV4`/`hostV6` and bound a dual-stack wildcard (`:<port>`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default; IPv6-only Prometheus scrapers should set `metrics.listenV6: true` (leaving IPv4 off unless `listenV4: true` is also set). Source: <SourceLink file="erpc/init.go" lines="211-252" />
 5. **`server.responseHeaders` with an env var that is unset at startup silently omits the header.** No warning is emitted. If `X-ERPC-Region: ${REGION}` is configured and that env var is absent in a new region, the header disappears with no observable error. Source: <SourceLink file="erpc/http_server.go" lines="135-148" />
 6. **`metrics.errorLabelMode: verbose` can create unbounded Prometheus cardinality.** Full error messages include block numbers and IP addresses. Existing `compact` series and new `verbose` series co-exist until the verbose ones expire. Source: <SourceLink file="common/errors.go" lines="17-66" />
 7. **The monitoring container (Prometheus + Grafana combined) is not production-suitable.** It runs both processes under `tail -f /dev/null`; if either crashes neither restarts. Use separate Prometheus and Grafana deployments in production. Source: `monitoring/Dockerfile`
@@ -461,7 +461,7 @@ If you serve [`eth_subscribe`](/operation/websocket) traffic, a few additional n
 
 - [`erpc/http_server.go:L78-L83`](https://github.com/erpc/erpc/blob/main/erpc/http_server.go#L78-L83) — drain flag set on SIGTERM; healthcheck returns 503
 - [`erpc/http_server.go:L209-L221`](https://github.com/erpc/erpc/blob/main/erpc/http_server.go#L209-L221) — `waitBeforeShutdown` sleep + `Shutdown` call with 30 s budget
-- [`erpc/init.go:L277-L279`](https://github.com/erpc/erpc/blob/main/erpc/init.go#L277-L279) — `waitAfterShutdown` sleep before process exit
+- [`erpc/init.go:L290-L292`](https://github.com/erpc/erpc/blob/main/erpc/init.go#L290-L292) — `waitAfterShutdown` sleep before process exit
 - [`erpc/http_timeout.go:L36-L143`](https://github.com/erpc/erpc/blob/main/erpc/http_timeout.go#L36-L143) — custom `TimeoutHandler` (timeout/cancel bodies, buffered response, panic propagation)
 - [`erpc/init.go`](https://github.com/erpc/erpc/blob/main/erpc/init.go) — metrics HTTP server construction; the Prometheus handler over `telemetry.Gatherer` on configured `hostV4`/`hostV6`:`<port>`; 5 s shutdown
 - [`common/defaults.go:L902-L970`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L902-L970) — `ServerConfig.SetDefaults`: maxTimeout, readTimeout, writeTimeout, waitBeforeShutdown, waitAfterShutdown, includeErrorDetails, executionHeaders, trustedIPForwarders, trustedIPHeaders

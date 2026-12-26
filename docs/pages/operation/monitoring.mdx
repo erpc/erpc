@@ -166,7 +166,7 @@ All fields under `metrics.` in the YAML root config. Struct: <SourceLink file="c
 |---|---|---|---|
 | `metrics.enabled` | `*bool` | `true` in production; `nil` (disabled) under `go test` | Whether to start the `/metrics` HTTP server. When false or nil, no server starts; metrics still accumulate in-process. Source: <SourceLink file="common/defaults.go" lines="987-989" /> |
 | `metrics.port` | `*int` | `4001` | TCP port for the metrics HTTP server. Required when `enabled=true`; `erpc.Init` aborts if nil. Default `4001` = main HTTP port (4000) + 1. Source: <SourceLink file="common/defaults.go" lines="1004-1006" /> |
-| `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host for the metrics server, honoured the same way `server.httpHostV4` is. Set `127.0.0.1` to keep `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="199-240" /> |
+| `metrics.hostV4` | `*string` | `"0.0.0.0"` | IPv4 bind host for the metrics server, honoured the same way `server.httpHostV4` is. Set `127.0.0.1` to keep `/metrics` on loopback. Source: <SourceLink file="erpc/init.go" lines="211-252" /> |
 | `metrics.listenV4` | `*bool` | `true` (unless `listenV6` is `true`) | Enables the IPv4 metrics listener. Left unset when `listenV6: true` is configured alone so IPv6-only configs do not silently expose IPv4. Validation requires `hostV4` when true. |
 | `metrics.hostV6` | `*string` | `"[::]"` | IPv6 bind host; brackets are optional (`"::1"` and `"[::1]"` are the same). Source: <SourceLink file="common/defaults.go" lines="995-1003" /> |
 | `metrics.listenV6` | `*bool` | `nil` (OFF) | IPv6 must be opted in, as with `server.listenV6`. Validation requires `hostV6` when true and rejects `enabled: true` when neither listener is enabled. |
@@ -182,10 +182,10 @@ All fields under `metrics.` in the YAML root config. Struct: <SourceLink file="c
 | `metrics.histogramDropLabels`, `metrics.histogramLabelOverrides`, `metrics.counterDropLabels`, `metrics.counterLabelOverrides` | `[]string` / `map[string][]string` | `nil` | **Deprecated** — replaced by `customizations`. Still honored: each is desugared onto the same rule engine (the `*DropLabels` pair as kind-scoped `*` label drops, the `*Overrides` pair as exact-subject keeps). An equally broad `customizations` entry outranks them. Source: <SourceLink file="common/config.go" lines="2928-2944" /> |
 
 **Hardcoded server constants (not configurable):**
-- Handler: the Prometheus handler registered as root, over a gatherer wrapped by `telemetry.Gatherer`; every URL path returns full metrics output — <SourceLink file="erpc/init.go" lines="243-251" />
+- Handler: the Prometheus handler registered as root, over a gatherer wrapped by `telemetry.Gatherer`; every URL path returns full metrics output — <SourceLink file="erpc/init.go" lines="255-263" />
 - Protocol: plain HTTP only — no TLS, no auth, no gzip
 - `ReadHeaderTimeout`: 10 seconds
-- Graceful shutdown budget: 5 seconds — <SourceLink file="erpc/init.go" lines="289" />
+- Graceful shutdown budget: 5 seconds — <SourceLink file="erpc/init.go" lines="302" />
 
 **Histogram bucket constants** — only `DefaultHistogramBuckets` are configurable via `metrics.histogramBuckets`. The rest are compiled in, but any of them can be overridden per family with `customizations[].buckets`:
 
@@ -478,7 +478,7 @@ Ingestion lag (`maxShredInsertSlot − processedSlot`) has **no gauge** — it i
 
 ### Edge cases & gotchas
 
-1. **`hostV4`/`hostV6` used to be ignored (upgrade note for IPv6 scrapers).** Through 0.4.0 the metrics server bound a dual-stack wildcard (`":<port>"`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default: set `metrics.hostV4: 127.0.0.1` to bind loopback only, and if your Prometheus scraper uses IPv6, set `metrics.listenV6: true` (configuring `listenV6: true` without `listenV4` binds IPv6 only). (<SourceLink file="erpc/init.go" lines="199-240" />)
+1. **`hostV4`/`hostV6` used to be ignored (upgrade note for IPv6 scrapers).** Through 0.4.0 the metrics server bound a dual-stack wildcard (`":<port>"`). Metrics now bind IPv4 (`listenV4: true`, `hostV4: 0.0.0.0`) by default: set `metrics.hostV4: 127.0.0.1` to bind loopback only, and if your Prometheus scraper uses IPv6, set `metrics.listenV6: true` (configuring `listenV6: true` without `listenV4` binds IPv6 only). (<SourceLink file="erpc/init.go" lines="211-252" />)
 
 2. **`metrics.enabled` defaults to `nil` (disabled) under `go test`.** Integration tests that start a full `erpc.Init` will NOT spin up a metrics server unless they set `Enabled: true` explicitly. (<SourceLink file="common/defaults.go" lines="987-989" />)
 
@@ -537,11 +537,11 @@ Ingestion lag (`maxShredInsertSlot − processedSlot`) has **no gauge** — it i
 29. **There is no metric for SVM shred-insert (ingestion) lag.** It gates cordoning and appears in the cordon WARN log (`shredInsertSlotLag`), but no gauge exposes it. Monitor `erpc_upstream_cordoned` and read the `reason` label instead.
 
 **Metrics server log lines** (useful when diagnosing startup failures):
-- `"starting metrics server on %s"` — Info, <SourceLink file="erpc/init.go" lines="217" />
-- `"error starting metrics server on %s: %s"` — Error, <SourceLink file="erpc/init.go" lines="255" />
-- `"shutting down metrics server..."` — Info, <SourceLink file="erpc/init.go" lines="288" />
-- `"metrics server forced to shutdown: %s"` — Error, <SourceLink file="erpc/init.go" lines="292" />
-- `"metrics server stopped"` — Info, <SourceLink file="erpc/init.go" lines="294" />
+- `"starting metrics server on %s"` — Info, <SourceLink file="erpc/init.go" lines="229" />
+- `"error starting metrics server on %s: %s"` — Error, <SourceLink file="erpc/init.go" lines="267" />
+- `"shutting down metrics server..."` — Info, <SourceLink file="erpc/init.go" lines="301" />
+- `"metrics server forced to shutdown: %s"` — Error, <SourceLink file="erpc/init.go" lines="305" />
+- `"metrics server stopped"` — Info, <SourceLink file="erpc/init.go" lines="307" />
 - `"failed to apply metrics configuration; no metric families are registered"` — Error, a malformed `metrics.customizations` entry; nothing was registered, <SourceLink file="erpc/init.go" lines="63-69" />
 - `"failed to apply metrics configuration; falling back to default histogram buckets"` — Warn, an unparseable `metrics.histogramBuckets`; every family is still registered, <SourceLink file="erpc/init.go" lines="63-69" />
 
