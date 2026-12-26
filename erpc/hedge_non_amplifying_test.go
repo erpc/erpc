@@ -1842,3 +1842,319 @@ func TestNetwork_LogsProbe_DeprioritizeTags(t *testing.T) {
 		assert.NotContains(t, ids, "b-expensive", "filtered hedge leg must never probe excluded tier:expensive peer")
 	})
 }
+
+func TestLogsEmptyGateTrustTags(t *testing.T) {
+	setup := func(t *testing.T, ctx context.Context, u1Block, u2Block, u3Block int64, trustTags string) (*Network, []common.Upstream) {
+		t.Helper()
+		// Start fixtures at block 100 so the poller does not pin a zero-bloom mock
+		// header at block 101 before intake observes hdr101 (non-zero bloom).
+		tip, ups := setupServedTipNetworkEvery(t, ctx, []servedTipFixture{
+			{id: "u1", chainID: 123, latestBlock: 100, tags: []string{"logs:atomic-with-head"}},
+			{id: "u2", chainID: 123, latestBlock: 100},
+			{id: "u3", chainID: 123, latestBlock: 100},
+		}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorumMajority}, headRefreshInterval, nil)
+		sampleBlockTime(t, tip)
+		tip.PinUpstreamOrderForTest("u1", "u2", "u3")
+
+		hash101 := tipHash("b", 101)
+		hdr101 := fakeHeader(101, hash101, tipHash("a", 100), 1_700_000_101)
+		hdr101["logsBloom"] = "0x" + strings.Repeat("ff", 256)
+		raw101, err := json.Marshal(hdr101)
+		require.NoError(t, err)
+		sh101, err := evm.ParseSourceHeader(raw101)
+		require.NoError(t, err)
+
+		ct := tip.laneTracker("")
+		require.NotNil(t, ct)
+		targetByID := map[string]int64{"u1": u1Block, "u2": u2Block, "u3": u3Block}
+		for _, u := range ups {
+			if targetByID[u.Id()] >= 101 {
+				require.Eventually(t, func() bool {
+					tip.intake.Observe(evm.Observation{Upstream: u.Id(), Header: sh101, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+					evm.SyncTrackersForTest(tip.appCtx, tip)
+					_, held := ct.HeaderByHash(hash101)
+					return held && tip.holdsBlock(u, 101)
+				}, 2*time.Second, 10*time.Millisecond)
+			}
+		}
+
+		tip.cfg.Integrity = &common.IntegrityConfig{
+			IntegritySettings: common.IntegritySettings{
+				Checks: map[string]*common.IntegrityCheckConfig{
+					"getLogsEmptyGate": {
+						Enabled: util.BoolPtr(true),
+						Params:  map[string]string{"trustTags": trustTags},
+					},
+				},
+			},
+		}
+		out := make([]common.Upstream, len(ups))
+		for i, u := range ups {
+			out[i] = u
+		}
+		return tip, out
+	}
+
+	t.Run("trusts explicit empty [] from tagged upstream holding block without probing peers", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls, u3Calls atomic.Int64
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		for _, pair := range []struct {
+			host  string
+			count *atomic.Int64
+		}{{"u2.localhost", &u2Calls}, {"u3.localhost", &u3Calls}} {
+			p := pair
+			gockWhole("http://"+p.host, func(req *gock.Request) {
+				req.Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != p.host || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+							return false
+						}
+						p.count.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+			})
+		}
+
+		tip, _ := setup(t, ctx, 101, 101, 101, "logs:atomic-with-head")
+		beforeTrusted := promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "trusted"))
+		beforeAgreed := promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "maybe_agreed"))
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		jrr, err := resp.JsonRpcResponse(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "[]", jrr.GetResultString())
+		assert.Equal(t, "u1", resp.UpstreamId())
+		assert.Equal(t, int64(1), u1Calls.Load())
+		assert.Equal(t, int64(0), u2Calls.Load(), "trusted upstream holding block must not probe peer u2")
+		assert.Equal(t, int64(0), u3Calls.Load(), "trusted upstream holding block must not probe peer u3")
+		assert.Equal(t, beforeTrusted+1, promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "trusted")))
+		assert.Equal(t, beforeAgreed, promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "maybe_agreed")))
+	})
+
+	t.Run("does not trust tagged upstream whose verified head lags queried block", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u2Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x65","logIndex":"0x0"}]}`))
+		})
+
+		tip, ups := setup(t, ctx, 100, 101, 101, "logs:atomic-with-head")
+		var u1, u2 common.Upstream
+		for _, u := range ups {
+			switch u.Id() {
+			case "u1":
+				u1 = u
+			case "u2":
+				u2 = u
+			}
+		}
+		require.NotNil(t, u1)
+		require.NotNil(t, u2)
+		// Allow u1 (at head 100) to answer block 101 directly so logsGate judges u1's [] when !holdsBlock(u1, 101).
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		req.SetNetwork(tip)
+		req.SetUpstreams(ups)
+		toBlock, maybe := tip.logsGate(ctx, req, u1, false, true)
+		assert.True(t, maybe, "tagged upstream whose head is below block 101 must NOT be trusted")
+		assert.Equal(t, int64(101), toBlock)
+		assert.False(t, tip.holdsBlock(u1, 101))
+		assert.True(t, tip.holdsBlock(u2, 101))
+		_ = u1Calls
+		_ = u2Calls
+	})
+
+	t.Run("does not trust literal JSON null from tagged upstream holding block", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls atomic.Int64
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+		})
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u2Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x65","logIndex":"0x0"}]}`))
+		})
+
+		tip, _ := setup(t, ctx, 101, 101, 101, "logs:atomic-with-head")
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx), "literal JSON null from tagged upstream must not be trusted as empty []")
+		assert.Equal(t, "u2", resp.UpstreamId())
+		assert.Equal(t, int64(1), u1Calls.Load())
+		assert.Equal(t, int64(1), u2Calls.Load())
+	})
+
+	t.Run("still runs logsProbe on untagged failover peer returning empty []", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var u1Calls, u2Calls, u3Calls atomic.Int64
+		// Tagged primary u1 errors out so failover lands on untagged peer u2.
+		gockWhole("http://u1.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u1.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u1Calls.Add(1)
+					return true
+				}).
+				Reply(500).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"temporary error"}}`))
+		})
+		// Untagged failover peer u2 returns false empty [].
+		gockWhole("http://u2.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u2.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u2Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		})
+		// Peer u3 holds the real log and settles maybe_found.
+		gockWhole("http://u3.localhost", func(req *gock.Request) {
+			req.Post("").Persist().
+				Filter(func(r *http.Request) bool {
+					if r.URL.Host != "u3.localhost" || !strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`) {
+						return false
+					}
+					u3Calls.Add(1)
+					return true
+				}).
+				Reply(200).
+				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x65","logIndex":"0x0"}]}`))
+		})
+
+		tip, _ := setup(t, ctx, 101, 101, 101, "logs:atomic-with-head")
+		beforeFound := promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "maybe_found"))
+
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x65","toBlock":"0x65"}]}`))
+		resp, err := tip.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+
+		assert.Equal(t, common.ResultPresent, resp.ResultPresence(ctx), "untagged failover peer must still run logsProbe and recover real logs")
+		assert.Equal(t, "u3", resp.UpstreamId())
+		assert.GreaterOrEqual(t, u1Calls.Load(), int64(1))
+		assert.Equal(t, int64(1), u2Calls.Load())
+		assert.Equal(t, int64(1), u3Calls.Load())
+		assert.Equal(t, beforeFound+1, promUtil.ToFloat64(telemetry.CounterHandle(telemetry.MetricLogsEmptyGateTotal, tip.projectId, tip.Label(), "maybe_found")))
+	})
+
+	t.Run("does not trust unknown blockHash because block is head+1 and not held", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		unknownHash := tipHash("e", 102)
+		for _, host := range []string{"u1.localhost", "u2.localhost", "u3.localhost"} {
+			h := host
+			gockWhole("http://"+h, func(req *gock.Request) {
+				req.Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						return r.URL.Host == h && strings.Contains(util.SafeReadBody(r), `"eth_getBlockByHash"`)
+					}).
+					Reply(200).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+			})
+		}
+
+		tip, ups := setup(t, ctx, 101, 101, 101, "logs:atomic-with-head")
+		var u1 common.Upstream
+		for _, u := range ups {
+			if u.Id() == "u1" {
+				u1 = u
+			}
+		}
+		require.NotNil(t, u1)
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"blockHash":"` + unknownHash + `"}]}`))
+		req.SetNetwork(tip)
+		req.SetUpstreams(ups)
+		toBlock, maybe := tip.logsGate(ctx, req, u1, false, true)
+		assert.True(t, maybe, "unknown blockHash resolves to head+1 which u1 does not hold, so trustTags must not accept []")
+		assert.Equal(t, int64(102), toBlock)
+		assert.False(t, tip.holdsBlock(u1, 102))
+	})
+}

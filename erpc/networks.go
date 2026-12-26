@@ -1743,7 +1743,10 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // (ChainTracker.LogsMayExistAt, which looks a hash no tracker holds up
 // once, from u); a bloom proves it once receipts proved the network's
 // blooms, and a verdict that trust decides starts the tracker's trust
-// check in the background; or when req may select no other upstream (counted
+// check in the background; when u returned an explicit empty `[]` (trustEmpty),
+// holds block (holdsBlock), and matches integrity.checks.getLogsEmptyGate.params.trustTags
+// (counted trusted): backends whose log index commits atomically with head
+// advancement cannot lag their own head; or when req may select no other upstream (counted
 // maybe_alone): one routed upstream, or a UseUpstream pin, a client's or
 // an eth_getLogs split piece's, that matches only u. A split's merged
 // answer is judged at its parent, which has no pin. Else it may hold one,
@@ -1753,7 +1756,7 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // and a network without a tracker or pins pass as before, unjudged; so
 // does every answer while req's integrity leaves the check off
 // (evm.LogsGateOn): no verdict, no lookup, no trust check, no probe.
-func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, suppressHedge bool) (block int64, maybe bool) {
+func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, suppressHedge bool, trustEmpty bool) (block int64, maybe bool) {
 	if !evm.LogsGateOn(n, req) {
 		return 0, false
 	}
@@ -1790,6 +1793,9 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 		return 0, false
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
+		return 0, false
+	case trustEmpty && n.holdsBlock(u, block) && common.UpstreamMatchesAnyTag(u, evm.LogsGateTrustTags(n, req)):
+		n.countLogsGate("trusted")
 		return 0, false
 	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
@@ -4521,7 +4527,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 					if acceptEmpty && isGateableLogsEmpty && method == "eth_getLogs" {
 						suppressHedge := len(hedgeSkipTags) == 0 && !failsafeExecutor.runsConsensus(effectiveReq)
-						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u, suppressHedge); maybe {
+						trustEmpty := presence == common.ResultEmptySet
+						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u, suppressHedge, trustEmpty); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(loopCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4763,7 +4770,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, len(hedgeSkipTags) == 0); maybe {
+						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, len(hedgeSkipTags) == 0, false); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4819,7 +4826,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, false); maybe {
+						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, false, false); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
