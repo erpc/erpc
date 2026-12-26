@@ -4761,15 +4761,117 @@ func init() {
 // the network verifies, neither a hash mismatch nor an unencodable copy is
 // trusted. A chain whose profile turns transactionsRootRecompute off may leave
 // system transactions out of the root, so it proves nothing there. It never
-// fetches.
+// fetches: a block no pin holds is proven only once ProveEmptyBlock read its
+// header for req.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
-	if req == nil || req.Network() == nil {
+	t, ref, ok := emptyBlockTarget(req)
+	if !ok {
 		return false
+	}
+	if req.ExecState().EmptyBlockProven() {
+		return true
+	}
+	h := t.pinnedAt(ref)
+	if h == nil {
+		return false
+	}
+	if proof, _ := t.headerProof(h); proof == "verified" {
+		vh := h.verifiedCopy.Load()
+		return vh != nil && vh.saysEmpty()
+	}
+	return h.saysEmpty() && !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(req.Network())
+}
+
+// ProveEmptyBlock reads the header of req's block, once per request, when an
+// upstream answered req with an empty block collection and no pin holds the
+// block: one header read then settles what asking every other upstream would.
+// The header proves the block empty as a pinned one does (HasVerifiedEmptyBlock),
+// by a hash that recomputes. It reads nothing on a network where no header
+// verified yet, whose headers prove nothing, nor by number above the finalized
+// height, where the block may still change. The read skips the scheduler's
+// slots, which are the trackers' own: each client request makes at most one.
+func ProveEmptyBlock(ctx context.Context, req *common.NormalizedRequest) {
+	t, ref, ok := emptyBlockTarget(req)
+	if !ok || t.fetch.sweep == nil || !t.headersVerified().Load() || t.pinnedAt(ref) != nil {
+		return
+	}
+	method, blockRef := "eth_getBlockByHash", ref.hashHex
+	if !ref.byHash {
+		if ref.number > t.finalizedHead() {
+			return
+		}
+		method, blockRef = "eth_getBlockByNumber", fmt.Sprintf("0x%x", ref.number)
+	}
+	req.ExecState().ProveEmptyBlockOnce(func() bool {
+		h, err := t.readHeader(ctx, method, blockRef)
+		t.emitAux(auxKindHeader, method, "finalized", err == nil)
+		if err != nil {
+			return false
+		}
+		h.verify(t.chainID())
+		return h.verified.Load() && h.saysEmpty()
+	})
+}
+
+// readHeader reads one header by a sweep of its own, outside the scheduler.
+func (t *ChainTracker) readHeader(ctx context.Context, method, blockRef string) (*chainHeader, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	spec := t.headerSpec(classFill, method, blockRef, "", true)
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + spec.method + `","params":` + spec.params + `}`))
+	req.SetAgentName(common.AgentNameChainTracker)
+	req.SetDirectives(spec.directives())
+	var h *chainHeader
+	resp, err := t.fetch.sweep(ctx, req, "", func(resp *common.NormalizedResponse) error {
+		jrr, err := resp.JsonRpcResponse(ctx)
+		if err != nil {
+			return err
+		}
+		if jrr == nil || jrr.Error != nil {
+			return errFetchUndecoded
+		}
+		v, err := spec.decode(bytes.Clone(jrr.GetResultBytes()), nil)
+		if err != nil {
+			return err
+		}
+		h, _ = v.(*chainHeader)
+		return nil
+	})
+	if resp != nil {
+		resp.Release()
+	}
+	if err == nil && h == nil {
+		err = errFetchUndecoded
+	}
+	return h, err
+}
+
+// blockTarget is the concrete block a request names, by hash or by number.
+type blockTarget struct {
+	byHash  bool
+	hash    [32]byte
+	hashHex string
+	number  int64
+}
+
+// pinnedAt is the header pinned at ref, nil when none is.
+func (t *ChainTracker) pinnedAt(ref blockTarget) *chainHeader {
+	if ref.byHash {
+		return t.state.Load().pinByHash(ref.hash)
+	}
+	return t.state.Load().pinAt(uint64(ref.number))
+}
+
+// emptyBlockTarget is the concrete block req names and the tracker of its
+// upstream group; false for a tag, and where headers prove no block empty.
+func emptyBlockTarget(req *common.NormalizedRequest) (t *ChainTracker, target blockTarget, ok bool) {
+	if req == nil || req.Network() == nil {
+		return nil, target, false
 	}
 	ctx := context.Background()
 	jrq, err := req.JsonRpcRequest(ctx)
 	if err != nil || jrq == nil {
-		return false
+		return nil, target, false
 	}
 	jrq.RLockWithTrace(ctx)
 	method := jrq.Method
@@ -4779,32 +4881,27 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	}
 	jrq.RUnlock()
 	if original, ok := req.EvmBlockRef().(string); ok && original != "" && original != "*" && (original[0] < '0' || original[0] > '9') {
-		return false
+		return nil, target, false
 	}
 	digits, ok := trimHexPrefix(ref)
 	if !ok || len(ref) < 3 {
-		return false
+		return nil, target, false
 	}
 	byHashOnly := strings.EqualFold(method, "debug_traceBlockByHash")
-	var (
-		useHash  bool
-		wantHash [32]byte
-		number   int64
-	)
 	if len(digits) == 64 {
-		if !decodeHex32(ref, &wantHash) {
-			return false
+		if !decodeHex32(ref, &target.hash) {
+			return nil, target, false
 		}
-		useHash = true
+		target.byHash, target.hashHex = true, hexHash(target.hash)
 	} else {
 		if byHashOnly {
 			// A by-hash request must supply a full 32-byte block hash; never
 			// reinterpret a short hex quantity as a block height.
-			return false
+			return nil, target, false
 		}
-		number, err = common.HexToInt64(ref)
-		if err != nil || number < 0 {
-			return false
+		target.number, err = common.HexToInt64(ref)
+		if err != nil || target.number < 0 {
+			return nil, target, false
 		}
 	}
 	n := req.Network()
@@ -4816,24 +4913,11 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 			groupKey, _ = gn.EvmUpstreamGroupForSelector(ctx, dirs.UseUpstream)
 		}
 	}
-	t := lookupChainTracker(n, groupKey)
-	if t == nil {
-		return false
+	t = lookupChainTracker(n, groupKey)
+	if t == nil || t.fetch.bloom.prof().emptyOff {
+		return nil, target, false
 	}
-	var h *chainHeader
-	if useHash {
-		h = t.state.Load().pinByHash(wantHash)
-	} else {
-		h = t.state.Load().pinAt(uint64(number))
-	}
-	if h == nil || t.fetch.bloom.prof().emptyOff {
-		return false
-	}
-	if proof, _ := t.headerProof(h); proof == "verified" {
-		vh := h.verifiedCopy.Load()
-		return vh != nil && vh.saysEmpty()
-	}
-	return h.saysEmpty() && !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(n)
+	return t, target, true
 }
 
 // --- registry: one tracker per (network, group) ---

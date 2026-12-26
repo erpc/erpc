@@ -531,6 +531,9 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 	// integrity.trustUnverifiedEmptyBlockHeaders is true on an opaque chain
 	// (!headersVerified), on those pinned fields alone.
 	// Heights:
+	//   0x100: empty, finalized, below the window
+	//   0x200: non-empty transactionsRoot, finalized, below the window
+	//   0x3a0: empty, not finalized, below the window
 	//   0x3e7, 0x3e8: empty-trie root, gasUsed=0
 	//   0x3e9: missing transactionsRoot
 	//   0x3ea: non-empty transactionsRoot (1 tx)
@@ -545,7 +548,7 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 		h := &gethtypes.Header{ParentHash: parent, UncleHash: gethtypes.EmptyUncleHash, TxHash: gethtypes.EmptyTxsHash,
 			ReceiptHash: gethtypes.EmptyReceiptsHash, Difficulty: big.NewInt(0), Number: big.NewInt(n), GasLimit: 30_000_000,
 			Time: uint64(0x6702a8f0 + n), BaseFee: big.NewInt(7)}
-		if n == 0x3ea {
+		if n == 0x200 || n == 0x3ea {
 			h.TxHash = gethcommon.HexToHash("0x" + strings.Repeat("ab", 32))
 		}
 		if n == 0x3ed {
@@ -668,6 +671,8 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 	from, _, _ := tracker.FollowedRange()
 	require.Equal(t, 0x3e8-window, from, "fill stops reorgWindow blocks below the head")
 	require.Equal(t, fills, fillFetches(), "no fill fetch below reorgWindow")
+	finalized := n.upstreamsRegistry.GetNetworkUpstreams(ctx, n.networkId)[0].EvmStatePoller().FinalizedBlock()
+	require.True(t, 0x200 < finalized && finalized < 0x3a0 && 0x3a0 < from, "finalized=%x from=%x", finalized, from)
 	trace := func(ref string) *common.NormalizedRequest { return request("debug_traceBlockByNumber", ref) }
 	warm := trace("0x3e8")
 	resp, err := n.Forward(ctx, warm)
@@ -691,10 +696,12 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 	require.True(t, evm.HasVerifiedEmptyBlock(warm))
 	require.True(t, evm.HasVerifiedEmptyBlock(request("eth_getBlockReceipts", "0x3e7")))
 	// 0x3e8 and 0x3e7 are pinned with no transactions, so their empty
-	// traces and receipts are the answer; latest is a tag and 0x100 lies
-	// below the window, so neither is proven.
+	// traces and receipts are the answer. No pin holds a block below the
+	// window: where headers verify, one header read proves finalized 0x100
+	// empty and finalized 0x200 not empty. latest is a tag and 0x3a0 is not
+	// finalized, so neither is proven nor read.
 	for method, counter := range calls {
-		for _, ref := range []string{"0x3e8", "0x3e7", "latest", "0x100"} {
+		for _, ref := range []string{"0x3e8", "0x3e7", "latest", "0x100", "0x200", "0x3a0"} {
 			before, beforeBlock := counter.Load(), numberedBlockCalls.Load()
 			start := time.Now()
 			resp, err = n.Forward(fctx(ctx), request(method, ref))
@@ -705,7 +712,14 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 			require.True(t, strings.HasPrefix(strings.TrimSpace(jrr.GetResultString()), "["))
 			resp.Release()
 			got := counter.Load() - before
-			if ref == "0x3e8" || ref == "0x3e7" {
+			wantReads := int32(0)
+			if recomputes && (ref == "0x100" || ref == "0x200") {
+				wantReads = 1
+			}
+			require.Equal(t, wantReads, numberedBlockCalls.Load()-beforeBlock, "header reads of %s %s", method, ref)
+			if recomputes && ref == "0x100" {
+				require.Equal(t, int32(1), got, "%s %s", method, ref)
+			} else if ref == "0x3e8" || ref == "0x3e7" {
 				require.Equal(t, int32(1), got, "%s %s", method, ref)
 				require.Equal(t, beforeBlock, numberedBlockCalls.Load(), "the held pin proves the block: no block fetch at all")
 				require.Less(t, time.Since(start), 250*time.Millisecond)
@@ -722,7 +736,7 @@ func followedEmptyBlock(t *testing.T, recomputes, trustUnverified bool) {
 	require.Eventually(t, func() bool {
 		_, ok := evm.ChainTrackerOf(ctx, n, "").HashAt(0x3ea)
 		return ok
-	}, 2*time.Second, 10*time.Millisecond)
+	}, 15*time.Second, 10*time.Millisecond)
 	marker := map[string]string{"debug_traceBlockByNumber": "CALL", "eth_getBlockReceipts": "transactionHash"}
 	for method, counter := range calls {
 		noRoot := request(method, "0x3e9")

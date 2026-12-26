@@ -4491,6 +4491,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - Otherwise non-present results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull(loopCtx) && !isMalformedBroadcastAck {
 					isNonPresent := presence != common.ResultPresent
+					if presence == common.ResultEmptySet && !finalEmpty && n.cfg.Failover.Enabled() &&
+						common.IsEmptyBlockProvableMethod(method) && !failsafeExecutor.runsConsensus(effectiveReq) &&
+						!failsafeExecutor.acceptsResult(loopCtx, method, r) &&
+						slices.ContainsFunc(n.AllUpstreams(), func(u *upstream.Upstream) bool { return effectiveReq.Untried(u) }) {
+						// One header read in place of asking the upstreams left.
+						evm.ProveEmptyBlock(loopCtx, effectiveReq)
+					}
 					acceptEmpty := !isNonPresent || finalEmpty ||
 						(!failsafeExecutor.runsConsensus(effectiveReq) &&
 							((!refusal.AboveFirm() && failsafeExecutor.acceptsResult(loopCtx, method, r)) ||
