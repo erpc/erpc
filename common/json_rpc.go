@@ -2277,6 +2277,15 @@ func TranslateToJsonRpcException(err error) error {
 			nil,
 		)
 	}
+	if HasErrorCode(err, ErrCodeGetLogsExceededMaxAllowedBatchRange) {
+		return NewErrJsonRpcExceptionInternal(
+			0,
+			JsonRpcErrorEvmLargeRange,
+			"getLogs requests of one batch exceeded max allowed total range; send fewer or narrower getLogs per batch",
+			err,
+			nil,
+		)
+	}
 	if HasErrorCode(err, ErrCodeGetLogsExceededMaxAllowedRange, ErrCodeGetLogsExceededMaxAllowedAddresses, ErrCodeGetLogsExceededMaxAllowedTopics, ErrCodeGetLogsExceededMaxAllowedResponseSize) {
 		return NewErrJsonRpcExceptionInternal(
 			0,

@@ -525,6 +525,7 @@ One chain tracker per network follows the canonical chain from source headers an
 |---|---|---|---|
 | `erpc_network_evm_get_logs_split_success_total` | counter | project, network, user, agent_name | A split `eth_getLogs` sub-request succeeded. |
 | `erpc_network_evm_get_logs_split_failure_total` | counter | project, network, user, agent_name | A split `eth_getLogs` sub-request failed. |
+| `erpc_network_split_slot_wait_seconds` | histogram | project, network, method, outcome | Seconds a split `eth_getLogs` or `trace_filter` sub-request waited for a network split slot (`getLogsSplitNetworkConcurrency`). `outcome="cancelled"`: the request's context ended first, such as its timeout. |
 | `erpc_network_evm_get_logs_forced_splits_total` | counter | project, network, dimension, user, agent_name | `eth_getLogs` forcibly split. `dimension` ∈ `"block_range"`, `"addresses"`, `"topics0"` (topics[0] OR-array only). |
 | `erpc_network_evm_trace_filter_split_success_total` | counter | project, network, method, user, agent_name | Split `trace_filter`/`arbtrace_filter` sub-request succeeded. |
 | `erpc_network_evm_trace_filter_split_failure_total` | counter | project, network, method, user, agent_name | Split `trace_filter`/`arbtrace_filter` sub-request failed. |

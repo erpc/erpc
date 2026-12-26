@@ -2485,6 +2485,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			if n.Evm.GetLogsSplitConcurrency == 0 && defaults.Evm.GetLogsSplitConcurrency != 0 {
 				n.Evm.GetLogsSplitConcurrency = defaults.Evm.GetLogsSplitConcurrency
 			}
+			if n.Evm.GetLogsSplitNetworkConcurrency == 0 && defaults.Evm.GetLogsSplitNetworkConcurrency != 0 {
+				n.Evm.GetLogsSplitNetworkConcurrency = defaults.Evm.GetLogsSplitNetworkConcurrency
+			}
+			if n.Evm.GetLogsMaxAllowedBatchRange == 0 && defaults.Evm.GetLogsMaxAllowedBatchRange != 0 {
+				n.Evm.GetLogsMaxAllowedBatchRange = defaults.Evm.GetLogsMaxAllowedBatchRange
+			}
 			if n.Evm.GetLogsMaxResponseBytes == 0 && defaults.Evm.GetLogsMaxResponseBytes != 0 {
 				n.Evm.GetLogsMaxResponseBytes = defaults.Evm.GetLogsMaxResponseBytes
 			}

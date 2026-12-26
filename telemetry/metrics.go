@@ -830,6 +830,16 @@ var (
 		Help:      "Total number of failed split eth_getLogs sub-requests (network-scoped).",
 	}, []string{"project", "network", "user", "agent_name"})
 
+	// Time a split sub-request waited for a slot of its network's split cap
+	// (getLogsSplitNetworkConcurrency). outcome "cancelled" counts waits that
+	// ended with the request's context, such as its timeout, before a slot.
+	MetricNetworkSplitSlotWaitSeconds = DefineLabeledHistogram(prometheus.HistogramOpts{
+		Namespace: "erpc",
+		Name:      "network_split_slot_wait_seconds",
+		Help:      "Seconds a split sub-request waited for a network split slot.",
+		Buckets:   []float64{0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
+	}, []string{"project", "network", "method", "outcome"})
+
 	MetricNetworkEvmGetLogsForcedSplits = DefineLabeledCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "network_evm_get_logs_forced_splits_total",
