@@ -832,6 +832,14 @@ export interface PostgreSQLConnectorConfig {
    * the schema and the replica receives it via storage replication.
    */
   skipSchemaSetup?: boolean;
+  /**
+   * MaxConnLifetime / MaxConnIdleTime bound how long a pooled connection is kept.
+   * Set them below the limits of any connection pooler in front of Postgres
+   * (e.g. PgBouncer server_lifetime / client_idle_timeout), otherwise the pool
+   * keeps connections the pooler has already closed. Defaults: 5h and 30m.
+   */
+  maxConnLifetime?: Duration;
+  maxConnIdleTime?: Duration;
 }
 export interface AwsAuthConfig {
   mode: 'file' | 'env' | 'secret'; // "file", "env", "secret"

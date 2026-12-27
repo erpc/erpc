@@ -722,6 +722,12 @@ type PostgreSQLConnectorConfig struct {
 	// 25006) and is not write-forwarded, so the writer-region connector owns
 	// the schema and the replica receives it via storage replication.
 	SkipSchemaSetup bool `yaml:"skipSchemaSetup,omitempty" json:"skipSchemaSetup"`
+	// MaxConnLifetime / MaxConnIdleTime bound how long a pooled connection is kept.
+	// Set them below the limits of any connection pooler in front of Postgres
+	// (e.g. PgBouncer server_lifetime / client_idle_timeout), otherwise the pool
+	// keeps connections the pooler has already closed. Defaults: 5h and 30m.
+	MaxConnLifetime Duration `yaml:"maxConnLifetime,omitempty" json:"maxConnLifetime" tstype:"Duration"`
+	MaxConnIdleTime Duration `yaml:"maxConnIdleTime,omitempty" json:"maxConnIdleTime" tstype:"Duration"`
 }
 
 func (p *PostgreSQLConnectorConfig) MarshalJSON() ([]byte, error) {
@@ -733,6 +739,8 @@ func (p *PostgreSQLConnectorConfig) MarshalJSON() ([]byte, error) {
 		"initTimeout":     p.InitTimeout.String(),
 		"getTimeout":      p.GetTimeout.String(),
 		"setTimeout":      p.SetTimeout.String(),
+		"maxConnLifetime": p.MaxConnLifetime.String(),
+		"maxConnIdleTime": p.MaxConnIdleTime.String(),
 		"iamAuth":         p.IAMAuth,
 		"skipSchemaSetup": p.SkipSchemaSetup,
 	})
@@ -747,6 +755,8 @@ func (p *PostgreSQLConnectorConfig) MarshalYAML() (interface{}, error) {
 		"initTimeout":     p.InitTimeout.String(),
 		"getTimeout":      p.GetTimeout.String(),
 		"setTimeout":      p.SetTimeout.String(),
+		"maxConnLifetime": p.MaxConnLifetime.String(),
+		"maxConnIdleTime": p.MaxConnIdleTime.String(),
 		"iamAuth":         p.IAMAuth,
 		"skipSchemaSetup": p.SkipSchemaSetup,
 	}, nil
