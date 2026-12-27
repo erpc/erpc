@@ -19,11 +19,29 @@ func TestSolidrpcVendor(t *testing.T) {
 	logger := zerolog.Nop()
 
 	t.Run("supports catalog networks", func(t *testing.T) {
-		require.Len(t, solidrpcChainIDs, 87)
+		require.Len(t, solidrpcChainIDs, 84)
 		for chainID := range solidrpcChainIDs {
 			supported, err := vendor.SupportsNetwork(ctx, &logger, common.VendorSettings{}, "evm:"+strconv.FormatInt(chainID, 10))
 			require.NoError(t, err)
 			assert.True(t, supported, chainID)
+			configs, err := vendor.GenerateConfigs(ctx, &logger, &common.UpstreamConfig{
+				Evm: &common.EvmUpstreamConfig{ChainId: chainID},
+			}, common.VendorSettings{"apiKey": "ak_test_key"})
+			require.NoError(t, err)
+			require.Len(t, configs, 1)
+			assert.Equal(t, "https://rpc.solidrpc.io/ak_test_key/evm/"+strconv.FormatInt(chainID, 10), configs[0].Endpoint)
+		}
+	})
+
+	t.Run("rejects chains removed from the catalog", func(t *testing.T) {
+		for _, chainID := range []int64{300, 7000, 685689} {
+			supported, err := vendor.SupportsNetwork(ctx, &logger, common.VendorSettings{}, "evm:"+strconv.FormatInt(chainID, 10))
+			require.NoError(t, err)
+			assert.False(t, supported, chainID)
+			_, err = vendor.GenerateConfigs(ctx, &logger, &common.UpstreamConfig{
+				Evm: &common.EvmUpstreamConfig{ChainId: chainID},
+			}, common.VendorSettings{"apiKey": "ak_test_key"})
+			assert.ErrorContains(t, err, "unsupported network")
 		}
 	})
 
