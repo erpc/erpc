@@ -249,7 +249,7 @@ func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
 	// 1. Client WITHOUT a client certificate must be rejected by server mTLS.
 	noCertClient := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS13},
 		},
 		Timeout: time.Second,
 	}
@@ -259,15 +259,33 @@ func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
 	}
 	require.Error(t, errNoCert, "client without a trusted client certificate must be rejected by mTLS")
 
-	// 2. Client WITH a trusted CA-signed peer certificate succeeds (with zero bearer token).
+	// 2. Client capped at TLS 1.2 must be rejected even with a valid client certificate.
 	peerCert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	require.NoError(t, err)
-	mtlsClient := &http.Client{
+	tls12Client := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				RootCAs:      caPool,
 				Certificates: []tls.Certificate{peerCert},
 				MinVersion:   tls.VersionTLS12,
+				MaxVersion:   tls.VersionTLS12,
+			},
+		},
+		Timeout: time.Second,
+	}
+	respTLS12, errTLS12 := tls12Client.Get("https://" + addr + "/mesh/v1/info")
+	if errTLS12 == nil {
+		_ = respTLS12.Body.Close()
+	}
+	require.Error(t, errTLS12, "client limited to TLS 1.2 must be rejected when mesh defaults to TLS 1.3")
+
+	// 3. Client WITH a trusted CA-signed peer certificate over TLS 1.3 succeeds (with zero bearer token).
+	mtlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      caPool,
+				Certificates: []tls.Certificate{peerCert},
+				MinVersion:   tls.VersionTLS13,
 			},
 		},
 		Timeout: time.Second,
@@ -276,6 +294,8 @@ func TestMesh_NativeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
 	require.NoError(t, errOK)
 	defer respOK.Body.Close()
 	require.Equal(t, http.StatusOK, respOK.StatusCode)
+	require.NotNil(t, respOK.TLS)
+	require.Equal(t, uint16(tls.VersionTLS13), respOK.TLS.Version)
 }
 
 func TestMesh_NewFromConfig_RedisWithFailsafePolicy(t *testing.T) {

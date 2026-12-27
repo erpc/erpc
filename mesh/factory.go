@@ -54,7 +54,7 @@ func NewFromConfig(ctx context.Context, logger *zerolog.Logger, cfg *common.Mesh
 				return nil, fmt.Errorf("mesh tls config: %w", terr)
 			}
 			if tc.MinVersion == 0 {
-				tc.MinVersion = tls.VersionTLS12
+				tc.MinVersion = tls.VersionTLS13
 			}
 			tlsSrv = tc.Clone()
 			tlsCli = tc.Clone()
