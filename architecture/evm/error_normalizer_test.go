@@ -864,6 +864,62 @@ func TestExtractJsonRpcError_ExceedsBlockGasLimit(t *testing.T) {
 	}
 }
 
+// TestExtractJsonRpcError_RejectedByChainPolicy verifies that an on-chain
+// compliance/address-filter refusal — -32000 "Transaction rejected by chain
+// policy", returned by Arbitrum Orbit chains running the sequencer compliance
+// filter (nitro's TxFilterErr) — normalizes to a non-retryable
+// ExecutionException. The filter is chain configuration, so every correctly
+// configured upstream refuses the same transaction; left as the server-side
+// default it retry-storms and hedges across every upstream for
+// eth_sendRawTransaction, and providers rate-limit senders that keep
+// resubmitting a filtered transaction. It is non-retryable for
+// eth_sendRawTransaction too, like "invalid chain id" / "exceeds block gas
+// limit".
+func TestExtractJsonRpcError_RejectedByChainPolicy(t *testing.T) {
+	t.Parallel()
+
+	for _, message := range []string{
+		"Transaction rejected by chain policy",
+		"transaction rejected by chain policy",
+	} {
+		for _, method := range []string{"eth_sendRawTransaction", "eth_estimateGas", "eth_call"} {
+			message, method := message, method
+			t.Run(method+"/"+message, func(t *testing.T) {
+				t.Parallel()
+
+				req := common.NewNormalizedRequest([]byte(
+					`{"jsonrpc":"2.0","method":"` + method + `","params":[],"id":1}`))
+				nr := common.NewNormalizedResponse().WithRequest(req)
+
+				r := &http.Response{StatusCode: 200, Header: http.Header{}}
+				jr := common.MustNewJsonRpcResponse(1, nil,
+					common.NewErrJsonRpcExceptionExternal(-32000, message, ""))
+
+				err := ExtractJsonRpcError(r, nr, jr, nil)
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+					t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+				}
+				if common.IsRetryableTowardNetwork(err) {
+					t.Fatalf("a chain-policy rejection must be non-retryable toward network (method=%s)", method)
+				}
+				jre := &common.ErrJsonRpcExceptionInternal{}
+				if !errors.As(err, &jre) {
+					t.Fatalf("expected ErrJsonRpcExceptionInternal in chain, got %T", err)
+				}
+				if got := jre.NormalizedCode(); got != common.JsonRpcErrorTransactionRejected {
+					t.Fatalf("normalized code: got %d, want %d", got, common.JsonRpcErrorTransactionRejected)
+				}
+				if got := jre.Message; got != message {
+					t.Fatalf("node message must reach the caller verbatim: got %q, want %q", got, message)
+				}
+			})
+		}
+	}
+}
+
 // TestExtractJsonRpcError_Underpriced verifies that "underpriced" refusals
 // ("transaction underpriced", "replacement transaction underpriced") normalize
 // to an ExecutionException that stays retryable toward the network for
