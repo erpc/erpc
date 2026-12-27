@@ -251,6 +251,9 @@ func ValidatePattern(pattern string) error {
 				return fmt.Errorf("invalid operand for NOT at position %d", i)
 			}
 		case tokenPattern:
+			if tok.value == "<empty>" {
+				continue
+			}
 			// Validate numeric comparisons
 			if strings.HasPrefix(tok.value, ">=") || strings.HasPrefix(tok.value, "<=") {
 				val := tok.value[2:]
