@@ -673,6 +673,7 @@ var consensusRules = []consensusRule{
 			// Missing-data abstentions without a waiver opt-in remain excluded so
 			// missing×2 + data×2 keeps its established default behavior.
 			return nonEmptyAtBest > 1 || emptyAtBest > 1 || errAtBest > 1 ||
+				(nonEmptyAtBest > 0 && emptyAtBest > 0) ||
 				(emptyAtBest > 0 && errAtBest > 0) ||
 				(nonEmptyAtBest > 0 && nonMissingErrAtBest > 0)
 		},
