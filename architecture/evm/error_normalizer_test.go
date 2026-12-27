@@ -1676,6 +1676,74 @@ func TestExtractJsonRpcError_SimulateBlockGasLimitAndBaseFeeCap(t *testing.T) {
 	})
 }
 
+func TestExtractJsonRpcError_StateReaderCapabilityRefusal(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		code int
+		msg  string
+	}{
+		{
+			name: "plain capability refusal",
+			code: -32000,
+			msg:  "call touches state whose answers this reader does not hold",
+		},
+		{
+			name: "mixed case capability refusal",
+			code: -32603,
+			msg:  "State Whose Answers This Reader Does Not Hold",
+		},
+		{
+			name: "combined with generic missing-data phrase still marks permanent",
+			code: -32000,
+			msg:  "requested data is not available: call touches state whose answers this reader does not hold",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"0x100"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+				t.Fatalf("expected ErrEndpointMissingData, got %T: %v", err, err)
+			}
+			if !common.IsPermanentlyMissingData(err) {
+				t.Fatalf("expected permanent missing data = true, got false (err=%v)", err)
+			}
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("expected retryable toward network for in-sweep failover, got false (err=%v)", err)
+			}
+			var jre *common.ErrJsonRpcExceptionInternal
+			if !errors.As(err, &jre) {
+				t.Fatalf("expected wrapped ErrJsonRpcExceptionInternal, got %v", err)
+			}
+			if jre.OriginalCode() != tc.code || jre.NormalizedCode() != common.JsonRpcErrorMissingData {
+				t.Fatalf("unexpected codes: original=%d normalized=%d", jre.OriginalCode(), jre.NormalizedCode())
+			}
+		})
+	}
+
+	t.Run("HTTP 429 still classifies as capacity exceeded", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 429, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32005, "whose answers this reader does not hold", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if !common.HasErrorCode(err, common.ErrCodeEndpointCapacityExceeded) {
+			t.Fatalf("expected ErrEndpointCapacityExceeded on HTTP 429, got %T: %v", err, err)
+		}
+	})
+}
+
 type stubErrorVendor struct {
 	common.Vendor
 	err error

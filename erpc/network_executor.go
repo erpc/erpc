@@ -584,8 +584,11 @@ func pickHigherRankedResponse(ctx context.Context, req *common.NormalizedRequest
 }
 
 // isRetryableNonMissingPeerErr reports whether err is a transient peer failure
-// (e.g. 503, 429, timeout, transport error) rather than missing data or a
-// deterministic method/skip/cancellation verdict.
+// (e.g. 503, timeout, transport error) that NextUpstream can re-select on a
+// subsequent retry round, rather than missing data or a per-upstream terminal
+// verdict (unsupported/ignored method, pre-dispatch skip, cancellation,
+// client-side exception, or an error not retryable toward the upstream such as
+// a gas-cap/nonce execution exception or capacity/auth/billing rejection).
 func isRetryableNonMissingPeerErr(err error) bool {
 	if err == nil {
 		return false
@@ -595,7 +598,9 @@ func isRetryableNonMissingPeerErr(err error) bool {
 		!common.HasErrorCode(err, common.ErrCodeUpstreamMethodIgnored) &&
 		!common.HasErrorCode(err, common.ErrCodeUpstreamRequestSkipped) &&
 		!common.HasErrorCode(err, common.ErrCodeEndpointRequestCanceled) &&
-		common.IsRetryableTowardNetwork(err)
+		!common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) &&
+		common.IsRetryableTowardNetwork(err) &&
+		common.IsRetryableTowardsUpstream(err)
 }
 
 // classifyExhaustedCauses partitions an ErrUpstreamsExhausted's per-upstream
@@ -669,12 +674,6 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 		if isCorroboratedClientError(req, err) {
 			return ""
 		}
-		if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
-			if common.IsRetryableExecutionException(err) {
-				return "execution_exception_retryable"
-			}
-			return ""
-		}
 		if blockSkipsAllFinal(err) {
 			return ""
 		}
@@ -685,27 +684,35 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 			return "block_unavailable"
 		}
 		if common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted) {
-			// ErrUpstreamsExhausted must be checked before ErrCodeEndpointMissingData:
-			// HasErrorCode walks the cause chain and returns true for exhausted errors
-			// where ANY upstream returned missing-data.
+			// ErrUpstreamsExhausted must be evaluated BEFORE single-cause checks
+			// (ErrCodeEndpointExecutionException, ErrCodeEndpointMissingData):
+			// HasErrorCode and DeepSearch descend into the bundle's children, so
+			// a per-upstream terminal execution exception that only sets
+			// retryableTowardNetwork=true for in-sweep failover (e.g. OutOfGas,
+			// gas exceeds provider limit, -38026) would otherwise trigger
+			// post-sweep network retries even though that peer cannot be
+			// re-selected.
 			//
 			// Partition the per-upstream causes cleanly:
-			//  1. If any non-missing-data peer had a retryable failure (e.g. 503,
-			//     timeout), retry immediately as "retryable_error" — never let
-			//     another peer's missing-data verdict suppress retrying a failed peer.
+			//  1. If any non-missing-data peer suffered a transient failure that
+			//     NextUpstream can actually re-select (e.g. 503, timeout), retry
+			//     immediately as "retryable_error" — never let another peer's
+			//     missing-data verdict suppress retrying a failed peer.
 			//  2. If no peer had a retryable failure and at least one returned
 			//     missing-data, apply the missing-data catch-up rule (skip finalized
 			//     unless SVM -32014 indexing-in-progress; skip permanent missing-data;
 			//     enforce RetryEmpty and dataUnavailableCapReached).
-			//  3. If no peer returned missing-data, fall through to
-			//     IsRetryableTowardNetwork below.
+			//  3. If no peer had a retryable failure and none returned missing-data
+			//     (e.g. all upstreams returned per-upstream terminal verdicts such
+			//     as OutOfGas, -38026, unsupported, or client-side exceptions), no
+			//     upstream can be re-selected — stop retrying.
 			var ue *common.ErrUpstreamsExhausted
 			if errors.As(err, &ue) {
 				hasRetryablePeerErr, hasMissing, allMissingPermanent := classifyExhaustedCauses(ue)
+				if hasRetryablePeerErr {
+					return "retryable_error"
+				}
 				if hasMissing {
-					if hasRetryablePeerErr {
-						return "retryable_error"
-					}
 					indexingInProgress := req != nil && req.Network() != nil &&
 						req.Network().Architecture() == common.ArchitectureSvm &&
 						svm.IsBlockStatusNotAvailableYet(err)
@@ -725,9 +732,16 @@ func (e *networkExecutor) shouldRetryWithReason(ctx context.Context, req *common
 					}
 					return "missing_data"
 				}
+				return ""
 			}
 		}
-		if !common.HasErrorCode(err, common.ErrCodeUpstreamsExhausted) && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+		if common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+			if common.IsRetryableExecutionException(err) {
+				return "execution_exception_retryable"
+			}
+			return ""
+		}
+		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
 			// A permanently-absent slot (skipped/authoritative) will not appear
 			// on a wait-and-retry — surface it now.
 			if common.IsPermanentlyMissingData(err) {

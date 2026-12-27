@@ -1231,3 +1231,312 @@ func TestNetworkForward_ClientSideExceptionCorroborationStopsAmplification(t *te
 		assert.Less(t, elapsed, 400*time.Millisecond)
 	})
 }
+
+func TestNetworkExecutor_ShouldRetry_MixedMissingDataAndTerminalExecutionError(t *testing.T) {
+	ctx := context.Background()
+	e := &networkExecutor{
+		cfg: &common.NetworkFailsafeConfig{
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts:            5,
+				EmptyResultMaxAttempts: 2,
+				EmptyResultDelay:       common.Duration(500 * time.Millisecond),
+			},
+		},
+		method:                       "*",
+		dynamicBlockUnavailableDelay: func() time.Duration { return 500 * time.Millisecond },
+	}
+
+	makeOutOfGas := func() error {
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(
+				-32603,
+				common.JsonRpcErrorCallException,
+				"Failed to call: InvalidTransaction(BasicOutOfGas(30000000))",
+				nil,
+				nil,
+			),
+		)
+		return execErr.(common.RetryableError).WithRetryableTowardNetwork(true)
+	}
+	makeClientLimit38026 := func() error {
+		execErr := common.NewErrEndpointExecutionException(
+			common.NewErrJsonRpcExceptionInternal(-38026, -38026, "simulation gas limit exceeded", nil, nil),
+		)
+		base := execErr.(common.StandardError).Base()
+		base.WithRetryableTowardNetwork(true)
+		base.WithRetryableTowardUpstream(false)
+		return execErr
+	}
+	makeServer503 := func() error {
+		return common.NewErrEndpointServerSideException(
+			common.NewErrJsonRpcExceptionInternal(0, common.JsonRpcErrorServerSideException, "upstream 503", nil, nil),
+			nil, 503,
+		)
+	}
+	makeReq := func(finality common.DataFinalityState, retryEmpty *bool) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"0x100"]}`))
+		req.SetNetwork(&fakeEvmFinalityNetwork{finality: finality})
+		if retryEmpty != nil {
+			req.SetDirectives(&common.RequestDirectives{RetryEmpty: *retryEmpty})
+		}
+		return req
+	}
+	boolPtr := func(b bool) *bool { return &b }
+
+	nonPermMissing := common.NewErrEndpointMissingData(errors.New("missing trie node"), nil)
+	permMissing := permMissingData("call touches state whose answers this reader does not hold")
+
+	t.Run("finalized non-permanent missing data plus OutOfGas does not retry", func(t *testing.T) {
+		exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(nonPermMissing, makeOutOfGas()))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(true)), nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(false)), nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, nil), nil, exhausted, 0))
+	})
+
+	t.Run("permanent missing data plus OutOfGas never retries regardless of finality or RetryEmpty", func(t *testing.T) {
+		exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(permMissing, makeOutOfGas(), makeClientLimit38026()))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(true)), nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateUnfinalized, boolPtr(true)), nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateUnfinalized, boolPtr(false)), nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateUnfinalized, nil), nil, exhausted, 0))
+	})
+
+	t.Run("unfinalized non-permanent missing data plus OutOfGas honors RetryEmpty and missing_data cap", func(t *testing.T) {
+		exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(nonPermMissing, makeOutOfGas()))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateUnfinalized, boolPtr(false)), nil, exhausted, 0),
+			"RetryEmpty=false must not retry mixed MissingData + OutOfGas")
+		reqRetryEmpty := makeReq(common.DataFinalityStateUnfinalized, boolPtr(true))
+		assert.Equal(t, "missing_data", e.shouldRetryWithReason(ctx, reqRetryEmpty, nil, exhausted, 0),
+			"when RetryEmpty=true on unfinalized transient missing data, must use missing_data catch-up rather than execution_exception_retryable")
+		assert.Equal(t, 500*time.Millisecond, e.computeDelay(ctx, reqRetryEmpty, nil, exhausted, 0),
+			"must use block-time catch-up delay rather than immediate retry backoff")
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, reqRetryEmpty, nil, exhausted, 1),
+			"must respect EmptyResultMaxAttempts cap")
+	})
+
+	t.Run("exhausted terminal execution errors alone do not retry", func(t *testing.T) {
+		exhausted := common.NewErrUpstreamsExhaustedWithCause(errors.Join(makeOutOfGas(), makeClientLimit38026()))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, nil, nil, exhausted, 0))
+		assert.Equal(t, "", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateUnfinalized, boolPtr(true)), nil, exhausted, 0))
+	})
+
+	t.Run("transient 503 peer alongside OutOfGas or permanent MissingData still retries", func(t *testing.T) {
+		exhaustedWithOutOfGas := common.NewErrUpstreamsExhaustedWithCause(errors.Join(makeOutOfGas(), makeServer503()))
+		assert.Equal(t, "retryable_error", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(false)), nil, exhaustedWithOutOfGas, 0))
+
+		exhaustedAllThree := common.NewErrUpstreamsExhaustedWithCause(errors.Join(permMissing, makeOutOfGas(), makeServer503()))
+		assert.Equal(t, "retryable_error", e.shouldRetryWithReason(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(false)), nil, exhaustedAllThree, 0))
+		assert.Equal(t, time.Duration(0), e.computeDelay(ctx, makeReq(common.DataFinalityStateFinalized, boolPtr(false)), nil, exhaustedAllThree, 0))
+	})
+
+	t.Run("single-upstream retryable execution exception still retries for consensus slot rotation", func(t *testing.T) {
+		assert.Equal(t, "execution_exception_retryable", e.shouldRetryWithReason(ctx, nil, nil, makeOutOfGas(), 0))
+	})
+}
+
+func TestNetworkForward_MixedMissingDataAndOutOfGas_NoPostSweepRetryStorm(t *testing.T) {
+	runMixedSweep := func(
+		t *testing.T,
+		blockParam string,
+		readerErrMsg string,
+		retryEmpty bool,
+		withHedge bool,
+	) (readerCalls, gasCap1Calls, gasCap2Calls int64, retries, hedges int, elapsed time.Duration, err error) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var rCalls, g1Calls, g2Calls atomic.Int64
+		readerSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				rCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32000, Message: readerErrMsg}
+			}
+			return "0x0", nil
+		})
+		gasCap1Srv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				g1Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32603, Message: "Failed to call: InvalidTransaction(BasicOutOfGas(30000000))"}
+			}
+			return "0x0", nil
+		})
+		gasCap2Srv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				g2Calls.Add(1)
+				return nil, &jsonRpcErr{Code: -32603, Message: "Failed to call: InvalidTransaction(BasicOutOfGas(30000000))"}
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-reader", Type: common.UpstreamTypeEvm, Endpoint: readerSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-gascap-1", Type: common.UpstreamTypeEvm, Endpoint: gasCap1Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "c-gascap-2", Type: common.UpstreamTypeEvm, Endpoint: gasCap2Srv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		fsCfg := &common.FailsafeConfig{
+			MatchMethod: "eth_call",
+			Retry: &common.RetryPolicyConfig{
+				MaxAttempts: 5,
+				Delay:       common.Duration(50 * time.Millisecond),
+			},
+		}
+		if withHedge {
+			fsCfg.Hedge = &common.HedgePolicyConfig{
+				MaxCount:          1,
+				Delay:             common.NewStaticDuration(500 * time.Millisecond),
+				StopOnFastFailure: true,
+			}
+		}
+
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, []*common.FailsafeConfig{fsCfg})
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"` + blockParam + `"]}`))
+		req.SetNetwork(network)
+		req.SetDirectives(&common.RequestDirectives{RetryEmpty: retryEmpty})
+
+		start := time.Now()
+		_, err = network.Forward(ctx, req)
+		elapsed = time.Since(start)
+		snap := req.ExecState().Snapshot()
+		return rCalls.Load(), g1Calls.Load(), g2Calls.Load(), snap.Retries, snap.Hedges, elapsed, err
+	}
+
+	t.Run("permanent reader refusal plus OutOfGas on finalized eth_call sweeps once with zero retries and zero hedges", func(t *testing.T) {
+		rCalls, g1Calls, g2Calls, retries, hedges, elapsed, err := runMixedSweep(
+			t, "0x100", "call touches state whose answers this reader does not hold", true, true,
+		)
+		require.Error(t, err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeFailsafeRetryExceeded), "must not wrap in retry-exceeded: %v", err)
+		assert.Equal(t, int64(1), rCalls, "reader upstream must be called once")
+		assert.Equal(t, int64(1), g1Calls, "gas-capped upstream 1 must be called once")
+		assert.Equal(t, int64(1), g2Calls, "gas-capped upstream 2 must be called once")
+		assert.Equal(t, 0, retries, "must perform 0 post-sweep network retries")
+		assert.Equal(t, 0, hedges, "must fire 0 speculative hedges")
+		assert.Less(t, elapsed, 400*time.Millisecond, "must finish without waiting for hedge or retry backoff")
+	})
+
+	t.Run("permanent reader refusal plus OutOfGas on unfinalized eth_call sweeps once with zero retries and zero hedges", func(t *testing.T) {
+		rCalls, g1Calls, g2Calls, retries, hedges, elapsed, err := runMixedSweep(
+			t, "0x4f0", "call touches state whose answers this reader does not hold", true, true,
+		)
+		require.Error(t, err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeFailsafeRetryExceeded), "must not wrap in retry-exceeded: %v", err)
+		assert.Equal(t, int64(1), rCalls, "reader upstream must be called once")
+		assert.Equal(t, int64(1), g1Calls, "gas-capped upstream 1 must be called once")
+		assert.Equal(t, int64(1), g2Calls, "gas-capped upstream 2 must be called once")
+		assert.Equal(t, 0, retries, "must perform 0 post-sweep network retries")
+		assert.Equal(t, 0, hedges, "must fire 0 speculative hedges")
+		assert.Less(t, elapsed, 400*time.Millisecond)
+	})
+
+	t.Run("non-permanent missing data plus OutOfGas on finalized eth_call sweeps once with zero retries", func(t *testing.T) {
+		rCalls, g1Calls, g2Calls, retries, _, _, err := runMixedSweep(
+			t, "0x100", "missing trie node", true, false,
+		)
+		require.Error(t, err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeFailsafeRetryExceeded), "must not wrap in retry-exceeded: %v", err)
+		assert.Equal(t, int64(1), rCalls, "reader upstream must be called once")
+		assert.Equal(t, int64(1), g1Calls, "gas-capped upstream 1 must be called once")
+		assert.Equal(t, int64(1), g2Calls, "gas-capped upstream 2 must be called once")
+		assert.Equal(t, 0, retries, "must perform 0 post-sweep network retries")
+	})
+
+	t.Run("non-permanent missing data plus OutOfGas on unfinalized eth_call with RetryEmpty=false sweeps once with zero retries", func(t *testing.T) {
+		rCalls, g1Calls, g2Calls, retries, _, _, err := runMixedSweep(
+			t, "0x4f0", "missing trie node", false, false,
+		)
+		require.Error(t, err)
+		assert.False(t, common.HasErrorCode(err, common.ErrCodeFailsafeRetryExceeded), "must not wrap in retry-exceeded: %v", err)
+		assert.Equal(t, int64(1), rCalls, "reader upstream must be called once")
+		assert.Equal(t, int64(1), g1Calls, "gas-capped upstream 1 must be called once")
+		assert.Equal(t, int64(1), g2Calls, "gas-capped upstream 2 must be called once")
+		assert.Equal(t, 0, retries, "must perform 0 post-sweep network retries")
+	})
+
+	t.Run("permanent reader refusal still fails over in-sweep to a healthy peer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var readerCalls, okCalls atomic.Int64
+		readerSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				readerCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32000, Message: "call touches state whose answers this reader does not hold"}
+			}
+			return "0x0", nil
+		})
+		okSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				okCalls.Add(1)
+				return "0xdeadbeef", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-reader", Type: common.UpstreamTypeEvm, Endpoint: readerSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-fullnode", Type: common.UpstreamTypeEvm, Endpoint: okSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 3, Delay: common.Duration(20 * time.Millisecond)},
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"0x100"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0xdeadbeef"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), readerCalls.Load())
+		assert.Equal(t, int64(1), okCalls.Load())
+	})
+
+	t.Run("transient 503 peer recovers on retry while OutOfGas peer stays permanently gated", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var gasCapCalls, transientCalls atomic.Int64
+		gasCapSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				gasCapCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32603, Message: "Failed to call: InvalidTransaction(BasicOutOfGas(30000000))"}
+			}
+			return "0x0", nil
+		})
+		transientSrv, _ := startFakeEvmServerWithHeads(t, "0x500", "0x400", func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+			if method == "eth_call" {
+				if transientCalls.Add(1) == 1 {
+					return nil, &jsonRpcErr{Code: -32000, Message: "temporary backend unavailable", HTTPStatus: http.StatusServiceUnavailable}
+				}
+				return "0x0001", nil
+			}
+			return "0x0", nil
+		})
+
+		upCfgs := []*common.UpstreamConfig{
+			{Id: "a-gascap", Type: common.UpstreamTypeEvm, Endpoint: gasCapSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+			{Id: "b-transient", Type: common.UpstreamTypeEvm, Endpoint: transientSrv.URL, Evm: &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)}},
+		}
+		netFailsafe := []*common.FailsafeConfig{{
+			MatchMethod: "eth_call",
+			Retry:       &common.RetryPolicyConfig{MaxAttempts: 3, Delay: common.Duration(20 * time.Millisecond)},
+		}}
+		network := newEvmRoutingTestNetwork(t, ctx, upCfgs, netFailsafe)
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x1234"},"0x100"]}`))
+		req.SetNetwork(network)
+		resp, err := network.Forward(ctx, req)
+		require.NoError(t, err)
+		defer resp.Release()
+		jrr, err := resp.JsonRpcResponse()
+		require.NoError(t, err)
+		assert.Equal(t, `"0x0001"`, jrr.GetResultString())
+		assert.Equal(t, int64(1), gasCapCalls.Load(), "gas-capped peer must stay gated after sweep 1")
+		assert.Equal(t, int64(2), transientCalls.Load(), "503 peer must be retried and succeed")
+	})
+}
