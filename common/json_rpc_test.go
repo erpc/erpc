@@ -992,6 +992,147 @@ func TestTranslateToJsonRpcException_GetLogsExceededMaxAllowedResponseSize(t *te
 	require.EqualValues(t, JsonRpcErrorEvmLargeRange, clientWireCode(t, TranslateToJsonRpcException(err)))
 }
 
+// When a lagging upstream reports missing data (or block unavailable) while an
+// upstream that holds the block evaluates the request and rejects it as an
+// invalid-params / execution error, the request-level verdict must win over
+// missing data regardless of upstream-id sort order or how many peers lagged.
+func TestTranslateToJsonRpcException_EvaluatedVerdictBeatsMissingData(t *testing.T) {
+	clientErr := func(retryableFlag *bool) error {
+		e := NewErrEndpointClientSideException(
+			NewErrJsonRpcExceptionInternal(-32602, JsonRpcErrorInvalidArgument, "Invalid params", nil, map[string]interface{}{
+				"data": "invalid string length at line 1 column 14",
+			}),
+		)
+		if retryableFlag != nil {
+			return e.WithRetryableTowardNetwork(*retryableFlag)
+		}
+		return e
+	}
+	executionErr := func() error {
+		return NewErrEndpointExecutionException(
+			NewErrJsonRpcExceptionInternal(3, JsonRpcErrorEvmReverted, "execution reverted", nil, nil),
+		)
+	}
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("1:1 tie with missing-data sorting first by upstream id returns client error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ce   error
+		}{
+			{"default retryable -32602", clientErr(nil)},
+			{"terminal -32602", clientErr(boolPtr(false))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				causes := map[string]error{
+					"aaa-lagging":  missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+					"zzz-caughtup": tc.ce,
+				}
+				for range 50 {
+					exhausted := newExhausted(t, []string{"aaa-lagging", "zzz-caughtup"}, causes)
+					require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+					wrapped := NewErrFailsafeRetryExceeded(ScopeNetwork, exhausted, nil)
+					require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(wrapped)))
+				}
+			})
+		}
+	})
+
+	t.Run("2:1 missing-data majority still yields to non-compat client error", func(t *testing.T) {
+		causes := map[string]error{
+			"aaa-lagging-1": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"bbb-lagging-2": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-caughtup":  clientErr(nil),
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging-1", "bbb-lagging-2", "zzz-caughtup"}, causes)
+			require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+			wrapped := NewErrFailsafeRetryExceeded(ScopeNetwork, exhausted, nil)
+			require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(wrapped)))
+		}
+	})
+
+	t.Run("block-unavailable yields to non-compat client error", func(t *testing.T) {
+		causes := map[string]error{
+			"aaa-pruned":   NewErrUpstreamBlockUnavailable("aaa-pruned", 100, 1000, 999),
+			"zzz-caughtup": clientErr(nil),
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-pruned", "zzz-caughtup"}, causes)
+			require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+
+	t.Run("explicitly-retryable compat client error does not override missing data", func(t *testing.T) {
+		causes := map[string]error{
+			"aaa-lagging": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-compat":  clientErr(boolPtr(true)),
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging", "zzz-compat"}, causes)
+			require.EqualValues(t, JsonRpcErrorMissingData, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+
+	t.Run("ErrUpstreamRequest-wrapped causes match production shape", func(t *testing.T) {
+		wrapUpstreamReq := func(inner error) error {
+			return NewErrUpstreamRequest(inner, nil, "evm:123", "eth_getBalance", 0, 1, 0, 0)
+		}
+		causes := map[string]error{
+			"aaa-lagging":  wrapUpstreamReq(missingDataCause(t, int(JsonRpcErrorMissingData), true, false)),
+			"zzz-caughtup": wrapUpstreamReq(clientErr(nil)),
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging", "zzz-caughtup"}, causes)
+			require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+			wrapped := NewErrFailsafeRetryExceeded(ScopeNetwork, exhausted, nil)
+			require.EqualValues(t, JsonRpcErrorInvalidArgument, clientWireCode(t, TranslateToJsonRpcException(wrapped)))
+		}
+	})
+
+	t.Run("execution exception beats missing data regardless of upstream id", func(t *testing.T) {
+		causes := map[string]error{
+			"aaa-lagging-1": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"bbb-lagging-2": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-caughtup":  executionErr(),
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging-1", "bbb-lagging-2", "zzz-caughtup"}, causes)
+			require.EqualValues(t, JsonRpcErrorEvmReverted, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+
+	t.Run("explicitly-retryable execution exception does not override missing data", func(t *testing.T) {
+		retryableExec := NewErrEndpointExecutionException(
+			NewErrJsonRpcExceptionInternal(-32000, JsonRpcErrorCallException, "nonce too high", nil, nil),
+		).(RetryableError).WithRetryableTowardNetwork(true)
+		causes := map[string]error{
+			"aaa-lagging": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-stale":   retryableExec,
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging", "zzz-stale"}, causes)
+			require.EqualValues(t, JsonRpcErrorMissingData, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+
+	t.Run("nested multi-error containing client/execution error does not hijack missing data", func(t *testing.T) {
+		nestedFanOut := NewErrEndpointServerSideException(
+			errors.Join(serverSideCause(t, -32603), clientErr(nil), executionErr()),
+			nil, 500,
+		)
+		causes := map[string]error{
+			"aaa-lagging-1": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"bbb-lagging-2": missingDataCause(t, int(JsonRpcErrorMissingData), true, false),
+			"zzz-fanout":    nestedFanOut,
+		}
+		for range 50 {
+			exhausted := newExhausted(t, []string{"aaa-lagging-1", "bbb-lagging-2", "zzz-fanout"}, causes)
+			require.EqualValues(t, JsonRpcErrorMissingData, clientWireCode(t, TranslateToJsonRpcException(exhausted)))
+		}
+	})
+}
+
 // TestJsonRpcRequest_UnmarshalID_NumericPrecision pins the contract that a
 // numeric request id is either preserved exactly as an int64, carried, or
 // rejected — it must never be silently truncated/clamped into a different

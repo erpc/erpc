@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/util"
+	"github.com/h2non/gock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -517,4 +521,98 @@ func TestDetermineResponseStatusCode_MissingDataVerdictNotOverriddenByRetryable4
 		require.True(t, isBillableItem(context.Background(), resp),
 			"execution revert must remain billable even when a sibling non-retryable 429 sets HTTP 429")
 	})
+}
+
+// Reproduces a malformed eth_getBalance request across a mixed fleet where a
+// lagging upstream (whose id sorts first alphabetically) answers
+// `-32602 "Unknown block number"` (classified as ErrEndpointMissingData) while
+// a caught-up upstream evaluates the request and answers `-32602 "Invalid
+// params"` with a non-Geth wording that remains retryable toward the network.
+// After retries exhaust into ErrUpstreamsExhausted, the client must see -32602
+// rather than -32014.
+func TestHttpServer_MixedMissingDataAndInvalidParamsSurfacesInvalidParams(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	gock.New("http://rpc1.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+		}).
+		Persist().
+		Reply(200).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error": map[string]interface{}{
+				"code":    -32602,
+				"message": "Unknown block number",
+			},
+		})
+
+	gock.New("http://rpc2.localhost").
+		Post("").
+		Filter(func(r *http.Request) bool {
+			return strings.Contains(util.SafeReadBody(r), "eth_getBalance")
+		}).
+		Persist().
+		Reply(200).
+		JSON(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"error": map[string]interface{}{
+				"code":    -32602,
+				"message": "Invalid params",
+				"data":    "invalid string length at line 1 column 14",
+			},
+		})
+
+	cfg := &common.Config{
+		Server: &common.ServerConfig{
+			MaxTimeout: common.Duration(10 * time.Second).Ptr(),
+		},
+		Projects: []*common.ProjectConfig{{
+			Id: "test_project",
+			Networks: []*common.NetworkConfig{{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts: 2,
+						Delay:       common.Duration(5 * time.Millisecond),
+					},
+				}},
+			}},
+			Upstreams: []*common.UpstreamConfig{
+				{
+					Id:       "aaa-lagging",
+					Endpoint: "http://rpc1.localhost",
+					Type:     common.UpstreamTypeEvm,
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				},
+				{
+					Id:       "zzz-caughtup",
+					Endpoint: "http://rpc2.localhost",
+					Type:     common.UpstreamTypeEvm,
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				},
+			},
+		}},
+	}
+
+	sendRequest, _, _, shutdown, _ := createServerTestFixtures(cfg, t)
+	defer shutdown()
+
+	statusCode, _, body := sendRequest(
+		`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x3078313233","latest"]}`, nil, nil)
+	assert.Equal(t, http.StatusOK, statusCode)
+
+	var respObject map[string]interface{}
+	require.NoError(t, sonic.UnmarshalString(body, &respObject))
+	errObj, ok := respObject["error"].(map[string]interface{})
+	require.True(t, ok, "response must carry a JSON-RPC error: %s", body)
+	assert.Equal(t, float64(common.JsonRpcErrorInvalidArgument), errObj["code"], "client must see -32602, not -32014: %s", body)
+	assert.Equal(t, "Invalid params", errObj["message"])
+	assert.Equal(t, "invalid string length at line 1 column 14", errObj["data"])
 }
