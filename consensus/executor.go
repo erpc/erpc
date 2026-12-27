@@ -272,6 +272,9 @@ func (e *executor) executeConsensus(
 
 	responseChan := make(chan *execResult, maxToSpawn)
 	pace := newRoundPace(maxToSpawn)
+	// Seat only the eagerly-spawned initial wave so lazyParticipants reserves
+	// never block AwaitRound before they are woken.
+	seats := common.NewRoundSeats(initialWave)
 	// Per-slot cancellable child contexts let us cancel losers explicitly.
 	// Each slot inherits the shared cancellableCtx (which is cancelled
 	// when the analyzer signals a winner / fire-and-forget exits / etc.)
@@ -290,6 +293,9 @@ func (e *executor) executeConsensus(
 		// the X-ERPC-Upstreams trace, and erpc_upstream_selection_total.
 		slotCtx = common.WithConsensusSlot(slotCtx)
 		slotCtx = common.WithSlotPace(slotCtx, pace.slots[idx])
+		if idx < len(seats) {
+			slotCtx = common.WithSlotSeat(slotCtx, seats[idx])
+		}
 		slotCtx, attemptCancels[idx] = context.WithCancel(slotCtx)
 		go e.executeParticipant(slotCtx, lg, labels, in, originalReq, idx, responseChan, pace)
 	}
@@ -1270,6 +1276,9 @@ func (e *executor) executeParticipant(
 			responseChan <- &execResult{Err: errPanicInConsensus}
 		}
 	}()
+	// A slot that ends without committing an attempt is seated too, so no
+	// sibling waits on it (common.SlotSeat).
+	defer common.SlotSeatOf(ctx).Take()
 
 	// Check for cancellation before execution
 	if ctx.Err() != nil {
