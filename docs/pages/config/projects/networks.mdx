@@ -289,6 +289,8 @@ https://docs.erpc.cloud/config/projects/networks.llms.txt`}
 | `getLogsMaxAllowedTopics` | `int64` | `0` = unlimited | Enforced only when &gt; 0. |
 | `getLogsSplitOnError` | `*bool` | `true` (<SourceLink file="common/defaults.go" lines="2095-2097" />) | Retry by bisecting range on "too many results" errors. |
 | `getLogsSplitConcurrency` | `int` | `10` (<SourceLink file="common/defaults.go" lines="2098-2100" />) | Parallelism cap for split sub-requests. |
+| `getLogsSplitNetworkConcurrency` | `int` | `0` = 2 × `getLogsSplitConcurrency` | Cap on split sub-requests in flight across all requests on this network, per eRPC instance. Waiting sub-requests take free slots in turns: user by user, then client batch by client batch. |
+| `getLogsMaxAllowedBatchRange` | `int64` | `0` = unlimited | Cap on the blocks that the `eth_getLogs` requests of one client JSON-RPC batch span together. A request that would pass it fails alone with HTTP 413 (`ErrGetLogsExceededMaxAllowedBatchRange`, JSON-RPC `-32012`); the rest of the batch runs. |
 | `traceFilterSplitOnError` | `*bool` | `nil` = **off** (deliberate opt-in, <SourceLink file="common/defaults.go" lines="2102-2104" />) | Opt-in bisecting for `trace_filter`/`arbtrace_filter`. |
 | `traceFilterSplitConcurrency` | `int` | `10` (<SourceLink file="common/defaults.go" lines="2105-2107" />) | Parallelism cap for trace-filter splits. |
 | `idempotentTransactionBroadcast` | `*bool` | `nil` = **enabled** (<SourceLink file="architecture/evm/eth_sendRawTransaction.go" lines="27-36" />) | "Already known"/"nonce too low"-verified errors become success-with-tx-hash, making retry/hedge safe for `eth_sendRawTransaction`. |

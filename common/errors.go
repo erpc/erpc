@@ -3119,6 +3119,7 @@ func IsClientError(err error) bool {
 		ErrCodeJsonRpcRequestInvalidId,
 		ErrCodeInvalidRequest,
 		ErrCodeGetLogsExceededMaxAllowedRange,
+		ErrCodeGetLogsExceededMaxAllowedBatchRange,
 		ErrCodeGetLogsExceededMaxAllowedAddresses,
 		ErrCodeGetLogsExceededMaxAllowedTopics,
 		ErrCodeGetLogsExceededMaxAllowedResponseSize,
@@ -3366,6 +3367,27 @@ var NewErrGetLogsExceededMaxAllowedRange = func(requestRange int64, maxAllowedRa
 }
 
 func (e *ErrGetLogsExceededMaxAllowedRange) ErrorStatusCode() int {
+	return http.StatusRequestEntityTooLarge
+}
+
+type ErrGetLogsExceededMaxAllowedBatchRange struct{ BaseError }
+
+const ErrCodeGetLogsExceededMaxAllowedBatchRange ErrorCode = "ErrGetLogsExceededMaxAllowedBatchRange"
+
+var NewErrGetLogsExceededMaxAllowedBatchRange = func(batchRange int64, maxAllowedBatchRange int64) error {
+	return &ErrGetLogsExceededMaxAllowedBatchRange{
+		BaseError{
+			Code:    ErrCodeGetLogsExceededMaxAllowedBatchRange,
+			Message: "getLogs requests of one batch exceeded max allowed total range",
+			Details: map[string]interface{}{
+				"batchRange":           batchRange,
+				"maxAllowedBatchRange": maxAllowedBatchRange,
+			},
+		},
+	}
+}
+
+func (e *ErrGetLogsExceededMaxAllowedBatchRange) ErrorStatusCode() int {
 	return http.StatusRequestEntityTooLarge
 }
 

@@ -547,6 +547,66 @@ func TestHttpServer_RequestEnvelope(t *testing.T) {
 		})
 	})
 
+	// getLogsMaxAllowedBatchRange bounds the blocks that the eth_getLogs
+	// requests of one batch span together: requests past it fail alone with
+	// -32012, the rest of the batch runs, and the next batch starts afresh.
+	t.Run("ClientBatchGetLogsRange", func(t *testing.T) {
+		util.ResetGock()
+		t.Cleanup(util.ResetGock)
+		util.SetupMocksForEvmStatePoller()
+		var calls atomic.Int64
+		gock.New("http://rpc1.localhost").
+			Post("/").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				return strings.Contains(util.SafeReadBody(r), `"eth_getLogs"`)
+			}).
+			Reply(200).
+			Map(func(res *http.Response) *http.Response { calls.Add(1); return res }).
+			JSON(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "result": []interface{}{}})
+
+		cfg := clientBatchCapTestConfig()
+		cfg.Projects[0].Networks[0].Evm.GetLogsMaxAllowedBatchRange = 2500
+		_, _, baseURL, shutdown, _ := createServerTestFixtures(cfg, t)
+		defer shutdown()
+		time.Sleep(1500 * time.Millisecond)
+		url := baseURL + "/test_project/evm/123"
+
+		// Three requests of 1,000 blocks each: 2,000 fit in 2,500, a third does not.
+		items := make([]string, 3)
+		for i := range items {
+			items[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getLogs","params":[{"fromBlock":"0x%x","toBlock":"0x%x"}]}`, i+1, i*1000+1, i*1000+1000)
+		}
+		batch := "[" + strings.Join(items, ",") + "]"
+
+		for round := 1; round <= 2; round++ {
+			statusCode, respBody := postBody(t, url, batch, nil)
+			assert.Equal(t, http.StatusOK, statusCode, "body: %s", respBody)
+			var results []map[string]interface{}
+			require.NoError(t, common.SonicCfg.Unmarshal([]byte(respBody), &results), "body: %s", respBody)
+			require.Len(t, results, 3)
+			served, refused := 0, 0
+			for _, item := range results {
+				if errObj, ok := item["error"].(map[string]interface{}); ok {
+					refused++
+					assert.EqualValues(t, common.JsonRpcErrorEvmLargeRange, errObj["code"], "body: %s", respBody)
+					assert.Contains(t, respBody, "ErrGetLogsExceededMaxAllowedBatchRange")
+					continue
+				}
+				served++
+				assert.Equal(t, []interface{}{}, item["result"], "body: %s", respBody)
+			}
+			assert.Equal(t, 2, served, "round %d body: %s", round, respBody)
+			assert.Equal(t, 1, refused, "round %d body: %s", round, respBody)
+			assert.EqualValues(t, 2*round, calls.Load(), "a refused request must reach no upstream")
+		}
+
+		// A lone request is not a batch: only the per-request range applies.
+		statusCode, respBody := postBody(t, url, `{"jsonrpc":"2.0","id":9,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0xbb8"}]}`, nil)
+		assert.Equal(t, http.StatusOK, statusCode, "body: %s", respBody)
+		assert.Contains(t, respBody, `"result":[]`)
+	})
+
 	// maxRequestBodySize bounds the body eRPC reads, after gzip
 	// decompression: past it the request gets 413 and runs nothing.
 	t.Run("RequestBodyCap", func(t *testing.T) {

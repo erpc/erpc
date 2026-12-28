@@ -389,10 +389,34 @@ func projectPreForward_eth_getLogs(ctx context.Context, n common.Network, nq *co
 	}
 	// Derived sub-requests (splits, eth_query shims) are checked by their parent;
 	// keep them exempt here exactly as networkPreForward_eth_getLogs does.
-	if resolved && limitErr != nil && nq.ParentRequestId() == nil && !nq.IsCompositeRequest() {
-		return true, nil, limitErr
+	if resolved && nq.ParentRequestId() == nil && !nq.IsCompositeRequest() {
+		if limitErr != nil {
+			return true, nil, limitErr
+		}
+		if err := admitClientBatchGetLogsRange(n, nq, toBlock-fromBlock+1); err != nil {
+			return true, nil, err
+		}
 	}
 	return false, nil, nil
+}
+
+// admitClientBatchGetLogsRange holds the eth_getLogs requests of one client
+// batch to getLogsMaxAllowedBatchRange blocks in total on n, so one HTTP
+// request cannot carry more range work than the network allows a batch.
+func admitClientBatchGetLogsRange(n common.Network, nq *common.NormalizedRequest, blocks int64) error {
+	batch := nq.ClientBatch()
+	if batch == nil {
+		return nil
+	}
+	ncfg := n.Config()
+	if ncfg == nil || ncfg.Evm == nil || ncfg.Evm.GetLogsMaxAllowedBatchRange <= 0 {
+		return nil
+	}
+	maxBlocks := ncfg.Evm.GetLogsMaxAllowedBatchRange
+	if total, ok := batch.AdmitGetLogsRange(n.Id(), blocks, maxBlocks); !ok {
+		return common.NewErrGetLogsExceededMaxAllowedBatchRange(total, maxBlocks)
+	}
+	return nil
 }
 
 // networkPreForward_eth_getLogs performs network-level validation, and splits
@@ -1030,9 +1054,13 @@ func executeGetLogsSubRequestsWithBulkhead(ctx context.Context, n common.Network
 		concurrency = cfg.Evm.GetLogsSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
-	var netSem chan struct{}
+	var gate *splitGate
 	if useNetBulkhead {
-		netSem = getNetworkSplitSemaphore(n, "eth_getLogs", concurrency)
+		networkCap := 0
+		if cfg := n.Config(); cfg != nil && cfg.Evm != nil {
+			networkCap = cfg.Evm.GetLogsSplitNetworkConcurrency
+		}
+		gate = getNetworkSplitGate(n, "eth_getLogs", networkSplitConcurrency(concurrency, networkCap))
 	}
 
 	// Bound the MERGED response, not the pieces. Splitting exists to get past an
@@ -1052,7 +1080,7 @@ func executeGetLogsSubRequestsWithBulkhead(ctx context.Context, n common.Network
 	defer cancelSubRequests()
 
 	for idx, sr := range subRequests {
-		slotCtx, releaseSlot, slotErr := acquireSplitSlot(subCtx, semaphore, netSem)
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(subCtx, semaphore, gate, r)
 		if slotErr != nil {
 			mu.Lock()
 			errs = append(errs, slotErr)

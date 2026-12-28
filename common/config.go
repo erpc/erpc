@@ -1633,16 +1633,22 @@ type EvmUpstreamConfig struct {
 	// time × dynamicBlockTimeDebounceMultiplier).
 	StatePollerDebounce Duration `yaml:"statePollerDebounce,omitempty" json:"statePollerDebounce" tstype:"Duration"`
 	// FinalizedPollerDebounce sets a minimum spacing (floor) between finalized
-	// block polls for this upstream. Precedence depends on the path:
+	// block polls for this upstream, for chains whose finality takes minutes. The
+	// floor is min(finalizedPollerDebounce, a third of the chain time from the
+	// upstream's finalized block to the network head), so a stored finalized block
+	// is polled again once it is half as old as the chain's own finality delay: a
+	// fast-finality chain stays fresh under any value. While the head or the
+	// finalized block is unknown there is no floor. Precedence depends on the
+	// path:
 	//   - Periodic polls (PollFinalizedBlockNumber): max(regular finalized debounce,
-	//     finalizedPollerDebounce, head backoff while benched and idle), so a longer
+	//     floor, head backoff while benched and idle), so a longer
 	//     statePollerDebounce, finalizedDebounceDepthMultiplier-derived debounce, or
 	//     head backoff still wins.
 	//   - On-demand finalized refreshes (RefreshFinalized with maxAge <= 0):
-	//     max(pollCadence, finalizedPollerDebounce).
+	//     max(pollCadence, floor).
 	//   - Step-round finalized refreshes (RefreshFinalized with positive maxAge):
-	//     max(caller maxAge, finalizedPollerDebounce); depth-derived debounce and
-	//     head backoff are not applied on demand refreshes.
+	//     max(caller maxAge, floor); depth-derived debounce and head backoff are
+	//     not applied on demand refreshes.
 	// When 0 (default), finalized polls keep their existing behavior on every path.
 	FinalizedPollerDebounce Duration `yaml:"finalizedPollerDebounce,omitempty" json:"finalizedPollerDebounce" tstype:"Duration"`
 	// StrictStatePollerInterval enforces StatePollerInterval as a hard budget
@@ -3597,6 +3603,18 @@ type EvmNetworkConfig struct {
 	GetLogsMaxAllowedTopics    int64                    `yaml:"getLogsMaxAllowedTopics,omitempty" json:"getLogsMaxAllowedTopics"`
 	GetLogsSplitOnError        *bool                    `yaml:"getLogsSplitOnError,omitempty" json:"getLogsSplitOnError"`
 	GetLogsSplitConcurrency    int                      `yaml:"getLogsSplitConcurrency,omitempty" json:"getLogsSplitConcurrency"`
+	// GetLogsSplitNetworkConcurrency caps the eth_getLogs split sub-requests in
+	// flight across all requests on this network on one eRPC instance. Waiting
+	// sub-requests take free slots in turns: user by user, then client batch by
+	// client batch, so one caller's backlog cannot starve another caller.
+	// Zero uses twice GetLogsSplitConcurrency.
+	GetLogsSplitNetworkConcurrency int `yaml:"getLogsSplitNetworkConcurrency,omitempty" json:"getLogsSplitNetworkConcurrency"`
+	// GetLogsMaxAllowedBatchRange caps the blocks that the eth_getLogs requests
+	// of one client JSON-RPC batch may span together on this network. A request
+	// that would take its batch past the cap fails with
+	// ErrGetLogsExceededMaxAllowedBatchRange (HTTP 413) before the cache read;
+	// the batch's other requests still run. Zero (the default) sets no cap.
+	GetLogsMaxAllowedBatchRange int64 `yaml:"getLogsMaxAllowedBatchRange,omitempty" json:"getLogsMaxAllowedBatchRange"`
 	// GetLogsMaxResponseBytes caps the total size of a MERGED eth_getLogs response —
 	// the sum of every sub-response a split assembles, not the size of any one piece.
 	// Splitting exists to get past an upstream's per-request limits, so once a request
