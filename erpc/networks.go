@@ -4359,7 +4359,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					} else {
 						verdict = refusal.Miss(leg)
 					}
-					if emptyAnswer && evm.AnswersAtOnce(effectiveReq) && (refusal.Held || refusal.Rule == common.HeadThin) {
+					if emptyAnswer && presence == common.ResultAbsent &&
+						(evm.AnswersAtOnce(effectiveReq) || strings.EqualFold(method, "eth_getBlockReceipts")) &&
+						(refusal.Held || refusal.Rule == common.HeadThin) {
 						// A block we announced or pin exists: a node's
 						// null for it is that node's missing data, never
 						// the request's answer (spec §6.4 head promise).
@@ -4940,8 +4942,20 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			return nil, translatedErr
 		}
 
+		// Do not resurrect an unaccepted non-present LastValidResponse (null or
+		// unproven []) when execution ended due to cancellation or timeout:
+		// failover/corroboration was interrupted before exhausting upstreams, so
+		// returning HTTP 200 null would poison multiplexer followers and break
+		// head/tap promises. Preserve genuine exhaustion LVR fallback (e.g.
+		// pending tx or unanimous empty).
+		execCanceledOrTimedOut := ctx.Err() != nil ||
+			errors.Is(execErr, context.Canceled) ||
+			errors.Is(execErr, context.DeadlineExceeded) ||
+			errors.Is(execErr, common.ErrDynamicTimeoutExceeded) ||
+			common.HasErrorCode(translatedErr, common.ErrCodeFailsafeTimeoutExceeded, common.ErrCodeNetworkRequestTimeout)
+
 		lvr := req.LastValidResponse()
-		if lvr != nil && !lvr.IsObjectNull() {
+		if lvr != nil && !lvr.IsObjectNull() && (!execCanceledOrTimedOut || lvr.ResultPresence() == common.ResultPresent) {
 			// A valid response is a json-rpc response without "error" object.
 			// This mechanism is needed in these two scenarios:
 			//
@@ -4961,6 +4975,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		} else {
 			if mlx != nil {
 				n.closeMultiplexer(ctx, mlx, nil, translatedErr)
+			}
+			if lvr != nil {
+				req.ClearLastValidResponse()
 			}
 			n.countRefusal(ctx, req, nil, translatedErr, sent)
 			return nil, translatedErr
