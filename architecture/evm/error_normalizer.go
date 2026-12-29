@@ -74,6 +74,17 @@ func nullRoundEpoch(code common.JsonRpcErrorNumber, err *common.ErrJsonRpcExcept
 // reth prints a revert as Debug text in the message and sends no "data" field.
 var rethRevertError = regexp.MustCompile(`RevertError \{ output: (?:Some\((0x[0-9a-fA-F]*)\)|None) \}`)
 
+// isBlockGasLimitMismatch reports whether msg is a deterministic rejection of a
+// caller-supplied block gas limit that does not match the chain's expected
+// block gas limit (e.g. eth_simulateV1 blockOverrides.gasLimit mismatch).
+func isBlockGasLimitMismatch(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "block gas limit") && strings.Contains(low, "does not match expected")
+}
+
 func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *common.JsonRpcResponse, upstream common.Upstream) error {
 	if (jr != nil && jr.Error != nil) || r.StatusCode > 299 {
 		var details map[string]interface{} = make(map[string]interface{})
@@ -83,18 +94,34 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		var err *common.ErrJsonRpcExceptionExternal
 		if jr != nil && jr.Error != nil {
 			err = jr.Error
-			// -38015 (BlockGasLimitExceededError, execution-apis eth_simulateV1):
-			// the simulated block's transactions exceed the simulated block gas limit.
-			// Match before vendor and capacity checks because reth's wording
-			// ("Block gas limit exceeded by the block's transactions") contains
-			// "limit exceeded", which otherwise misclassifies as -32005 / HTTP 429,
-			// while geth's "block gas limit reached" falls to retried server fallback.
-			// Every upstream computes the same block gas limit: not retried.
-			if err.Code == -38015 && r.StatusCode != 402 && r.StatusCode != 429 {
+			// Deterministic eth_simulateV1 validation errors:
+			// - -38015 (BlockGasLimitExceededError): simulated block's transactions exceed
+			//   the simulated block gas limit. Match before vendor and capacity checks
+			//   because reth's wording ("Block gas limit exceeded by the block's
+			//   transactions") contains "limit exceeded", which otherwise misclassifies
+			//   as -32005 / HTTP 429, while geth's "block gas limit reached" falls to
+			//   retried server fallback.
+			// - -38020 (BlockNumberInvalidError) and -38021 (BlockTimestampInvalidError):
+			//   execution-apis eth_simulateV1 block ordering rejections.
+			// - "block gas limit <N> does not match expected <M>" (surfaced as -32603 on
+			//   chains with a fixed block gas limit when blockOverrides.gasLimit mismatches).
+			// -38026 (ClientLimitExceededError) is deliberately excluded so per-node
+			// simulation caps continue failing over to other upstreams.
+			if r.StatusCode != 402 && r.StatusCode != 429 && r.StatusCode < 500 &&
+				(err.Code == -38015 || err.Code == -38020 || err.Code == -38021 || isBlockGasLimitMismatch(err.Message)) {
+				if err.Data != nil {
+					if s, ok := err.Data.(string); !ok || s != "" {
+						details["data"] = err.Data
+					}
+				}
+				wireCode := common.JsonRpcErrorNumber(err.Code)
+				if err.Code == 0 {
+					wireCode = common.JsonRpcErrorCallException
+				}
 				return common.NewErrEndpointExecutionException(
 					common.NewErrJsonRpcExceptionInternal(
 						err.Code,
-						common.JsonRpcErrorNumber(err.Code),
+						wireCode,
 						err.Message,
 						nil,
 						details,
