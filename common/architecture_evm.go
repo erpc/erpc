@@ -452,3 +452,84 @@ func omittedRangeBound(jrq *JsonRpcRequest, ref []interface{}) bool {
 	_, isObject := parent.(map[string]interface{})
 	return isObject
 }
+
+// EvmWireBlockTag returns the canonical lowercase EVM block tag ("latest",
+// "finalized", "safe", "pending", "earliest") present in the request's
+// effective wire parameters (after tag interpolation and any per-attempt
+// WithWireParams override). It returns "" when the wire parameters name only
+// concrete block numbers or hashes, carry no block selector, or mix two
+// distinct tags (where a refusal cannot be attributed to one tag).
+func EvmWireBlockTag(ctx context.Context, req *NormalizedRequest) string {
+	if req == nil {
+		return ""
+	}
+	return evmWireBlockTag(ctx, req, req.Network())
+}
+
+// EvmWireBlockTagDefault is EvmWireBlockTag resolved against built-in default
+// method definitions without consulting req.Network().Config().
+func EvmWireBlockTagDefault(ctx context.Context, req *NormalizedRequest) string {
+	return evmWireBlockTag(ctx, req, nil)
+}
+
+func evmWireBlockTag(ctx context.Context, req *NormalizedRequest, network Network) string {
+	if req == nil {
+		return ""
+	}
+	method, err := req.Method()
+	if err != nil || method == "" {
+		return ""
+	}
+	mc := ResolveMethodConfig(method, network)
+	if mc == nil || mc.Finalized || mc.Realtime || len(mc.ReqRefs) == 0 {
+		return ""
+	}
+	if len(mc.ReqRefs) == 1 && len(mc.ReqRefs[0]) == 1 && mc.ReqRefs[0][0] == "*" {
+		return ""
+	}
+	jrq, err := req.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return ""
+	}
+	jrq.RLock()
+	params := WireParams(ctx, req, jrq.Params)
+	var tag string
+	for _, ref := range mc.ReqRefs {
+		val, perr := peekParamsByPath(params, ref...)
+		if perr != nil {
+			continue
+		}
+		blockRef, bn, perr := ParseEvmBlockParam(val)
+		if perr != nil || bn > 0 || blockRef == "" {
+			continue
+		}
+		t := canonicalEvmBlockTag(blockRef)
+		if t == "" {
+			continue
+		}
+		if tag != "" && tag != t {
+			jrq.RUnlock()
+			return ""
+		}
+		tag = t
+	}
+	jrq.RUnlock()
+	return tag
+}
+
+func canonicalEvmBlockTag(ref string) string {
+	switch strings.ToLower(strings.TrimSpace(ref)) {
+	case "latest":
+		return "latest"
+	case "finalized":
+		return "finalized"
+	case "safe":
+		return "safe"
+	case "pending":
+		return "pending"
+	case "earliest":
+		return "earliest"
+	default:
+		return ""
+	}
+}

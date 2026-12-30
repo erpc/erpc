@@ -2285,6 +2285,18 @@ func (e *ErrEndpointUnsupported) ErrorStatusCode() int {
 	return http.StatusNotAcceptable
 }
 
+// IsServerUnsupportedError reports whether err is an endpoint-unsupported
+// refusal returned by a remote endpoint (JSON-RPC -32601 or gRPC/BDS
+// UNIMPLEMENTED / UNSUPPORTED_BLOCK_TAG / UNSUPPORTED_METHOD), rather than a
+// local client-side refusal for unmappable request parameters or encodings.
+func IsServerUnsupportedError(err error) bool {
+	if !HasErrorCode(err, ErrCodeEndpointUnsupported) {
+		return false
+	}
+	var jre *ErrJsonRpcExceptionInternal
+	return errors.As(err, &jre)
+}
+
 type ErrEndpointClientSideException struct{ BaseError }
 
 const ErrCodeEndpointClientSideException = "ErrEndpointClientSideException"

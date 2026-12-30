@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	bdsevm "github.com/blockchain-data-standards/manifesto/evm"
 	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
@@ -22,6 +24,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newEvmRoutingTestNetwork(
@@ -1102,4 +1107,257 @@ func TestEvmRoutingMemory_GetLogsLearnedMaxRange_PreservesMixedFinalityConsensus
 		assert.Equal(t, int64(0), dNet.LearnedGetLogsMaxRange("b-behind-fin"),
 			"consensus-configured networks must not record learned caps from range-limit rejections")
 	})
+}
+
+type fakeBdsBlockServer struct {
+	bdsevm.UnimplementedRPCQueryServiceServer
+	chainID        uint64
+	supportSafe    atomic.Bool
+	safeCalls      atomic.Int64
+	pendingCalls   atomic.Int64
+	latestCalls    atomic.Int64
+	numericCalls   atomic.Int64
+	finalizedCalls atomic.Int64
+}
+
+func (s *fakeBdsBlockServer) ChainId(context.Context, *bdsevm.ChainIdRequest) (*bdsevm.ChainIdResponse, error) {
+	return &bdsevm.ChainIdResponse{ChainId: s.chainID}, nil
+}
+
+func (s *fakeBdsBlockServer) GetBlockByNumber(_ context.Context, req *bdsevm.GetBlockByNumberRequest) (*bdsevm.GetBlockResponse, error) {
+	tag := req.GetBlockNumber()
+	switch tag {
+	case "safe":
+		s.safeCalls.Add(1)
+		if !s.supportSafe.Load() {
+			return nil, status.Error(codes.Unimplemented, "block tag 'safe' not supported")
+		}
+		return &bdsevm.GetBlockResponse{Block: &bdsevm.BlockHeader{Number: 100, Hash: make([]byte, 32)}}, nil
+	case "pending":
+		s.pendingCalls.Add(1)
+		return nil, status.Error(codes.Unimplemented, "block tag 'pending' not supported")
+	case "finalized":
+		s.finalizedCalls.Add(1)
+		return nil, status.Error(codes.Unimplemented, "block tag 'finalized' not supported")
+	case "latest":
+		s.latestCalls.Add(1)
+		return &bdsevm.GetBlockResponse{Block: &bdsevm.BlockHeader{Number: 120, Hash: make([]byte, 32)}}, nil
+	default:
+		s.numericCalls.Add(1)
+		return &bdsevm.GetBlockResponse{Block: &bdsevm.BlockHeader{Number: 16, Hash: make([]byte, 32)}}, nil
+	}
+}
+
+func TestEvmRoutingMemory_UnsupportedBlockTagBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origOff := unsupportedTagOffFor
+	unsupportedTagOffFor = 50 * time.Millisecond
+	t.Cleanup(func() { unsupportedTagOffFor = origOff })
+
+	// Start a gRPC BDS upstream configured with allowMethods: ["eth_getBlockByNumber"]
+	// that supports numeric blocks and "latest" but returns UNIMPLEMENTED on "safe"/"pending"/"finalized".
+	bdsSrv := &fakeBdsBlockServer{chainID: 8453}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcSrv := grpc.NewServer()
+	bdsevm.RegisterRPCQueryServiceServer(grpcSrv, bdsSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	var fallbackSafeCalls, fallbackPendingCalls atomic.Int64
+	var fallbackRejectPending atomic.Bool
+	fallbackSrv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getBlockByNumber" && len(params) >= 1 {
+			p0 := strings.Trim(string(params[0]), `"`)
+			switch p0 {
+			case "safe":
+				fallbackSafeCalls.Add(1)
+				return map[string]any{"number": "0x64", "hash": "0x" + strings.Repeat("aa", 32)}, nil
+			case "pending":
+				fallbackPendingCalls.Add(1)
+				if fallbackRejectPending.Load() {
+					return nil, &jsonRpcErr{Code: -32601, Message: "block tag 'pending' not supported"}
+				}
+				return map[string]any{"number": "0x79", "hash": "0x" + strings.Repeat("bb", 32)}, nil
+			}
+			return map[string]any{"number": "0x78", "hash": "0x" + strings.Repeat("cc", 32)}, nil
+		}
+		return "0x1", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:            "a-bds",
+			Type:          common.UpstreamTypeEvm,
+			Endpoint:      "grpc://" + lis.Addr().String(),
+			IgnoreMethods: []string{"*"},
+			AllowMethods:  []string{"eth_getBlockByNumber"},
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+			},
+		},
+		{
+			Id:       "b-fallback",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: fallbackSrv.URL,
+			Evm: &common.EvmUpstreamConfig{
+				ChainId:             8453,
+				StatePollerInterval: common.Duration(time.Hour),
+			},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+
+	sendBlock := func(tag, useUpstream string) (*common.NormalizedResponse, error) {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["%s",false]}`, tag)))
+		if useUpstream != "" {
+			req.SetDirectives(&common.RequestDirectives{UseUpstream: useUpstream})
+		}
+		req.SetNetwork(network)
+		return network.Forward(ctx, req)
+	}
+
+	// 1. First "safe" request hits a-bds once (UNIMPLEMENTED), fails over to b-fallback,
+	// and synchronously latches per-(upstream, method, tag) backoff.
+	resp, err := sendBlock("safe", "")
+	require.NoError(t, err)
+	assert.Equal(t, "b-fallback", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, int64(1), bdsSrv.safeCalls.Load())
+	assert.Equal(t, int64(1), fallbackSafeCalls.Load())
+
+	// 2. Subsequent "safe" requests skip a-bds completely (0 additional BDS calls)
+	// despite allowMethods listing eth_getBlockByNumber and autoIgnoreUnsupportedMethods off.
+	for i := 0; i < 5; i++ {
+		resp, err = sendBlock("safe", "")
+		require.NoError(t, err)
+		assert.Equal(t, "b-fallback", resp.UpstreamId())
+		resp.Release()
+	}
+	assert.Equal(t, int64(1), bdsSrv.safeCalls.Load(), "backed-off BDS upstream must receive 0 repeat safe calls")
+	assert.Equal(t, int64(6), fallbackSafeCalls.Load())
+
+	// 3. Concrete numeric block reads still route to a-bds normally.
+	numBefore := bdsSrv.numericCalls.Load()
+	resp, err = sendBlock("0x10", "")
+	require.NoError(t, err)
+	assert.Equal(t, "a-bds", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, numBefore+1, bdsSrv.numericCalls.Load(), "numeric eth_getBlockByNumber must stay on a-bds")
+
+	// 4. Explicit UseUpstream pin still reaches a-bds even while backed off.
+	resp, err = sendBlock("safe", "a-bds")
+	require.Error(t, err)
+	if resp != nil {
+		resp.Release()
+	}
+	assert.Equal(t, int64(2), bdsSrv.safeCalls.Load(), "explicit UseUpstream pin is never dropped")
+
+	// 5. Fail-open when EVERY upstream returns ErrEndpointUnsupported for a tag.
+	fallbackRejectPending.Store(true)
+	resp, err = sendBlock("pending", "")
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointUnsupported), "got %v", err)
+	if resp != nil {
+		resp.Release()
+	}
+	// Second call when both upstreams are backed off must still fail open and surface
+	// ErrEndpointUnsupported rather than ErrNoUpstreamsFound.
+	resp, err = sendBlock("pending", "")
+	require.Error(t, err)
+	assert.True(t, common.HasErrorCode(err, common.ErrCodeEndpointUnsupported), "got %v", err)
+	if resp != nil {
+		resp.Release()
+	}
+
+	// 6. After TTL expiry, if a-bds adds support for "safe", the re-probe succeeds and clears backoff.
+	time.Sleep(unsupportedTagOffFor + 15*time.Millisecond)
+	bdsSrv.supportSafe.Store(true)
+	resp, err = sendBlock("safe", "")
+	require.NoError(t, err)
+	assert.Equal(t, "a-bds", resp.UpstreamId())
+	resp.Release()
+	assert.False(t, network.unsupportedTagOff.isOff("a-bds", "eth_getBlockByNumber", "safe", time.Now()))
+}
+
+func TestEvmRoutingMemory_TaggedUnsupportedDoesNotIgnoreWholeMethod(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origOff := unsupportedTagOffFor
+	unsupportedTagOffFor = time.Minute
+	t.Cleanup(func() { unsupportedTagOffFor = origOff })
+
+	var u1SafeCalls, u1NumCalls atomic.Int64
+	u1Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getBlockByNumber" && len(params) >= 1 {
+			p0 := strings.Trim(string(params[0]), `"`)
+			if p0 == "safe" {
+				u1SafeCalls.Add(1)
+				return nil, &jsonRpcErr{Code: -32601, Message: "block tag 'safe' not supported"}
+			}
+			u1NumCalls.Add(1)
+			return map[string]any{"number": p0, "hash": "0x" + strings.Repeat("11", 32)}, nil
+		}
+		return "0x1", nil
+	})
+	u2Srv, _ := startFakeEvmServer(t, func(method string, params []json.RawMessage) (any, *jsonRpcErr) {
+		if method == "eth_getBlockByNumber" {
+			return map[string]any{"number": "0x64", "hash": "0x" + strings.Repeat("22", 32)}, nil
+		}
+		return "0x1", nil
+	})
+
+	upCfgs := []*common.UpstreamConfig{
+		{
+			Id:                           "a-http",
+			Type:                         common.UpstreamTypeEvm,
+			Endpoint:                     u1Srv.URL,
+			AutoIgnoreUnsupportedMethods: util.BoolPtr(true),
+			Evm:                          &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+		{
+			Id:       "b-http",
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: u2Srv.URL,
+			Evm:      &common.EvmUpstreamConfig{ChainId: 8453, StatePollerInterval: common.Duration(time.Hour)},
+		},
+	}
+
+	network := newEvmRoutingTestNetwork(t, ctx, upCfgs, nil)
+
+	// "safe" rejection backs off ("a-http", "eth_getBlockByNumber", "safe") without
+	// calling IgnoreMethod("eth_getBlockByNumber").
+	safeReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["safe",false]}`))
+	safeReq.SetNetwork(network)
+	resp, err := network.Forward(ctx, safeReq)
+	require.NoError(t, err)
+	assert.Equal(t, "b-http", resp.UpstreamId())
+	resp.Release()
+	assert.Equal(t, int64(1), u1SafeCalls.Load())
+
+	// Second "safe" skips a-http.
+	safeReq2 := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["safe",false]}`))
+	safeReq2.SetNetwork(network)
+	resp2, err := network.Forward(ctx, safeReq2)
+	require.NoError(t, err)
+	assert.Equal(t, "b-http", resp2.UpstreamId())
+	resp2.Release()
+	assert.Equal(t, int64(1), u1SafeCalls.Load())
+
+	// Concrete numeric block still routes to a-http (whole method was NOT auto-ignored).
+	time.Sleep(20 * time.Millisecond)
+	numBefore := u1NumCalls.Load()
+	numReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x10",false]}`))
+	numReq.SetNetwork(network)
+	resp3, err := network.Forward(ctx, numReq)
+	require.NoError(t, err)
+	assert.Equal(t, "a-http", resp3.UpstreamId())
+	resp3.Release()
+	assert.Equal(t, numBefore+1, u1NumCalls.Load(), "numeric reads must stay on a-http after tagged refusal")
 }

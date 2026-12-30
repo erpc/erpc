@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blockchain-data-standards/manifesto/evm"
@@ -24,6 +25,17 @@ import (
 )
 
 const GrpcDriverName = "grpc"
+
+// grpcUnsupportedTagTTL bounds how long GrpcConnector remembers a server-returned
+// ErrEndpointUnsupported for a (networkId, method, blockTag) tuple before
+// re-probing. Variable so tests run fast.
+var grpcUnsupportedTagTTL = 10 * time.Minute
+
+type grpcUnsupportedTagKey struct {
+	networkId string
+	method    string
+	tag       string
+}
 
 // GrpcConnector implements a read-through connector backed by BDS gRPC servers.
 // It is read-only: Set/Delete/List/Lock/Watch/Publish are no-ops or unsupported.
@@ -48,6 +60,9 @@ type GrpcConnector struct {
 	finalizedByNetwork map[string]uint64
 	// latest block per network, number and timestamp in lockstep (see recordLatest)
 	latestByNetwork map[string]latestBlock
+	// cached (networkId, method, blockTag) server-unsupported refusals
+	hasUnsupportedTags atomic.Bool
+	unsupportedTags    map[grpcUnsupportedTagKey]time.Time
 	// headers to apply to all clients
 	headers map[string]string
 	// flattened key/value metadata pairs attached only on cache Get() calls
@@ -124,6 +139,7 @@ func NewGrpcConnector(
 		earliestByNetwork:  make(map[string]uint64),
 		finalizedByNetwork: make(map[string]uint64),
 		latestByNetwork:    make(map[string]latestBlock),
+		unsupportedTags:    make(map[grpcUnsupportedTagKey]time.Time),
 		headers:            map[string]string{},
 		initializer:        util.NewInitializer(ctx, &lg, nil),
 		getTimeout:         cfg.GetTimeout.Duration(),
@@ -306,12 +322,54 @@ func (g *GrpcConnector) RefreshLatestBlock(ctx context.Context, networkId string
 		return nil, time.Time{}
 	}
 	sent := time.Now()
-	block, num, ts, ok := g.fetchTaggedBlock(ctx, cli, "latest")
+	block, num, ts, ok := g.fetchTaggedBlock(ctx, networkId, cli, "latest")
 	if !ok {
 		return nil, time.Time{}
 	}
 	g.recordLatest(networkId, num, ts)
 	return block, sent
+}
+
+func (g *GrpcConnector) isTagUnsupported(networkId, method, tag string, now time.Time) bool {
+	if tag == "" || !g.hasUnsupportedTags.Load() {
+		return false
+	}
+	g.mu.RLock()
+	until, ok := g.unsupportedTags[grpcUnsupportedTagKey{networkId: networkId, method: method, tag: tag}]
+	g.mu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func (g *GrpcConnector) noteTagUnsupported(networkId, method, tag string, now time.Time) {
+	if networkId == "" || method == "" || tag == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.unsupportedTags == nil {
+		g.unsupportedTags = make(map[grpcUnsupportedTagKey]time.Time, 8)
+	}
+	g.unsupportedTags[grpcUnsupportedTagKey{networkId: networkId, method: method, tag: tag}] = now.Add(grpcUnsupportedTagTTL)
+	g.hasUnsupportedTags.Store(true)
+	g.mu.Unlock()
+}
+
+func (g *GrpcConnector) noteTagSupported(networkId, method, tag string) {
+	if tag == "" || !g.hasUnsupportedTags.Load() {
+		return
+	}
+	k := grpcUnsupportedTagKey{networkId: networkId, method: method, tag: tag}
+	g.mu.RLock()
+	_, ok := g.unsupportedTags[k]
+	g.mu.RUnlock()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	delete(g.unsupportedTags, k)
+	if len(g.unsupportedTags) == 0 {
+		g.hasUnsupportedTags.Store(false)
+	}
+	g.mu.Unlock()
 }
 
 // CacheServer is the host:port of the server networkId's client dials, "" before one serves it.
@@ -405,7 +463,7 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 	// eth_blockNumber result shape (a quoted hex string). Freshness is enforced
 	// by the cache layer's realtime gate via the connector's reported head.
 	if method == "eth_blockNumber" {
-		_, num, _, ok := g.fetchTaggedBlock(callCtx, cli, "latest")
+		_, num, _, ok := g.fetchTaggedBlock(callCtx, networkId, cli, "latest")
 		if !ok {
 			span.SetAttributes(attribute.String("grpc.skip_reason", "latest_block_unavailable"))
 			return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
@@ -414,10 +472,25 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 		return []byte(fmt.Sprintf("\"0x%x\"", num)), nil
 	}
 
+	wireTag := ""
+	if strings.HasPrefix(networkId, "evm:") {
+		wireTag = common.EvmWireBlockTagDefault(callCtx, req)
+	}
+	if wireTag != "" && g.isTagUnsupported(networkId, method, wireTag, time.Now()) {
+		span.SetAttributes(
+			attribute.String("grpc.skip_reason", "unsupported_block_tag"),
+			attribute.String("grpc.block_tag", wireTag),
+		)
+		return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
+	}
+
 	resp, err := cli.SendRequest(callCtx, req)
 	if err != nil || resp == nil {
 		if err != nil {
 			span.SetAttributes(attribute.String("grpc.send_error", common.ErrorSummary(err)))
+			if wireTag != "" && common.IsServerUnsupportedError(err) {
+				g.noteTagUnsupported(networkId, method, wireTag, time.Now())
+			}
 		} else {
 			span.SetAttributes(attribute.String("grpc.send_result", "nil_response"))
 		}
@@ -429,6 +502,9 @@ func (g *GrpcConnector) Get(ctx context.Context, index, partitionKey, rangeKey s
 			return nil, common.NewErrRecordNotFound(partitionKey, rangeKey, GrpcDriverName)
 		}
 		return nil, err
+	}
+	if wireTag != "" {
+		g.noteTagSupported(networkId, method, wireTag)
 	}
 	jrr, err := resp.JsonRpcResponse(callCtx)
 	if err != nil || jrr == nil {
@@ -494,7 +570,7 @@ func (g *GrpcConnector) pollBlockHeadsOnce(ctx context.Context) {
 		// with every other metric; fall back to the raw networkId when no alias is
 		// configured. Internal map keys stay keyed by networkId.
 		lbl := common.NetworkAlias(nid)
-		if _, num, ts, ok := g.fetchTaggedBlock(ctx, cli, "earliest"); ok {
+		if _, num, ts, ok := g.fetchTaggedBlock(ctx, nid, cli, "earliest"); ok {
 			g.mu.Lock()
 			g.earliestByNetwork[nid] = num
 			g.mu.Unlock()
@@ -504,11 +580,11 @@ func (g *GrpcConnector) pollBlockHeadsOnce(ctx context.Context) {
 			}
 		}
 
-		if _, num, ts, ok := g.fetchTaggedBlock(ctx, cli, "latest"); ok {
+		if _, num, ts, ok := g.fetchTaggedBlock(ctx, nid, cli, "latest"); ok {
 			g.recordLatest(nid, num, ts)
 		}
 
-		if _, num, ts, ok := g.fetchTaggedBlock(ctx, cli, "finalized"); ok {
+		if _, num, ts, ok := g.fetchTaggedBlock(ctx, nid, cli, "finalized"); ok {
 			g.mu.Lock()
 			g.finalizedByNetwork[nid] = num
 			g.mu.Unlock()
@@ -525,13 +601,20 @@ func (g *GrpcConnector) pollBlockHeadsOnce(ctx context.Context) {
 // unix timestamp (seconds). ok is false when the call fails or the result has no
 // parsable block number; timestamp is best-effort and may be 0 even when ok is
 // true.
-func (g *GrpcConnector) fetchTaggedBlock(ctx context.Context, cli clients.GrpcBdsClient, tag string) (block []byte, number uint64, timestamp int64, ok bool) {
+func (g *GrpcConnector) fetchTaggedBlock(ctx context.Context, networkId string, cli clients.GrpcBdsClient, tag string) (block []byte, number uint64, timestamp int64, ok bool) {
+	if g.isTagUnsupported(networkId, "eth_getBlockByNumber", tag, time.Now()) {
+		return nil, 0, 0, false
+	}
 	jr := common.NewJsonRpcRequest("eth_getBlockByNumber", []interface{}{tag, false})
 	nrq := common.NewNormalizedRequestFromJsonRpcRequest(jr)
 	resp, err := cli.SendRequest(ctx, nrq)
 	if err != nil || resp == nil {
+		if common.IsServerUnsupportedError(err) {
+			g.noteTagUnsupported(networkId, "eth_getBlockByNumber", tag, time.Now())
+		}
 		return nil, 0, 0, false
 	}
+	g.noteTagSupported(networkId, "eth_getBlockByNumber", tag)
 	jrr, err := resp.JsonRpcResponse(ctx)
 	if err != nil || jrr == nil {
 		return nil, 0, 0, false
