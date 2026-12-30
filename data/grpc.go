@@ -63,6 +63,8 @@ var _ CacheHeadReporter = (*GrpcConnector)(nil)
 var supportedMethods = map[string]struct{}{
 	"eth_getBlockByNumber":      {},
 	"eth_getBlockByHash":        {},
+	"eth_getHeaderByNumber":     {},
+	"eth_getHeaderByHash":       {},
 	"eth_getLogs":               {},
 	"eth_getTransactionByHash":  {},
 	"eth_getTransactionReceipt": {},

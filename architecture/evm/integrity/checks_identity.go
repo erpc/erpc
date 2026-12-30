@@ -64,7 +64,7 @@ func init() {
 	// height, and rejecting that pair would be rejecting valid data.
 	register(&Check{
 		ID: "blockByNumberIdentity", Family: FamilyStructural, Class: Deterministic,
-		Methods: []string{MethodGetBlockByNumber},
+		Methods: []string{MethodGetBlockByNumber, MethodGetHeaderByNumber},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			want, ok := requestedBlockNumber(d)
 			if !ok {
@@ -98,7 +98,7 @@ func init() {
 	// hash, so returning a different one is unambiguously wrong.
 	register(&Check{
 		ID: "blockByHashIdentity", Family: FamilyStructural, Class: Deterministic,
-		Methods: []string{MethodGetBlockByHash},
+		Methods: []string{MethodGetBlockByHash, MethodGetHeaderByHash},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			want := requestedHash(d)
 			if want == "" {

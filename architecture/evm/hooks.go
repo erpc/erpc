@@ -78,7 +78,7 @@ func HandleNetworkPostForward(ctx context.Context, network common.Network, nq *c
 	switch strings.ToLower(method) {
 	case "eth_blocknumber", "erigon_blocknumber":
 		return networkPostForward_eth_blockNumber(ctx, network, nq, nr, re)
-	case "eth_getblockbynumber":
+	case "eth_getblockbynumber", "eth_getheaderbynumber":
 		return networkPostForward_eth_getBlockByNumber(ctx, network, nq, nr, re)
 	case "eth_getlogs":
 		return networkPostForward_eth_getLogs(ctx, network, nq, nr, re)

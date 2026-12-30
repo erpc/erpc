@@ -263,6 +263,39 @@ func (c *GenericGrpcBdsClient) renderBlock(resp *evm.GetBlockResponse) ([]byte, 
 	return result, nil
 }
 
+// headerDroppedFields are block-body and block-level RPC metadata keys emitted
+// by AppendBlockJsonRpc that do not belong in an eth_getHeaderByNumber /
+// eth_getHeaderByHash JSON-RPC header response.
+var headerDroppedFields = []string{"transactions", "uncles", "withdrawals", "size", "totalDifficulty", "transactionCount"}
+
+func (c *GenericGrpcBdsClient) renderHeader(resp *evm.GetBlockResponse) ([]byte, error) {
+	if resp == nil || resp.Block == nil {
+		return []byte("null"), nil
+	}
+	var err error
+	raw := renderResult(func(b []byte) []byte {
+		b, err = evm.AppendBlockJsonRpc(b, resp.Block, nil, nil, nil, c.signatureEncoding())
+		return b
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal result: %w", err)
+	}
+	root, err := sonic.GetFromString(util.B2Str(raw))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse rendered header: %w", err)
+	}
+	for _, key := range headerDroppedFields {
+		if _, err := root.Unset(key); err != nil {
+			return nil, fmt.Errorf("failed to strip header field %s: %w", key, err)
+		}
+	}
+	out, err := root.MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal header result: %w", err)
+	}
+	return out, nil
+}
+
 // grpcResponseMetadataInterceptor captures all response metadata (headers)
 // from gRPC calls and records them as span attributes on detailed traces.
 func grpcResponseMetadataInterceptor() grpc.UnaryClientInterceptor {
@@ -439,6 +472,8 @@ func (c *GenericGrpcBdsClient) SendRequest(ctx context.Context, req *common.Norm
 var bdsHandlers = map[string]func(*GenericGrpcBdsClient, context.Context, *bdsConn, *common.NormalizedRequest, *common.JsonRpcRequest) (*common.NormalizedResponse, error){
 	"eth_getBlockByNumber":      (*GenericGrpcBdsClient).handleGetBlockByNumber,
 	"eth_getBlockByHash":        (*GenericGrpcBdsClient).handleGetBlockByHash,
+	"eth_getHeaderByNumber":     (*GenericGrpcBdsClient).handleGetHeaderByNumber,
+	"eth_getHeaderByHash":       (*GenericGrpcBdsClient).handleGetHeaderByHash,
 	"eth_getLogs":               (*GenericGrpcBdsClient).handleGetLogs,
 	"eth_getTransactionByHash":  (*GenericGrpcBdsClient).handleGetTransactionByHash,
 	"eth_getTransactionReceipt": (*GenericGrpcBdsClient).handleGetTransactionReceipt,
@@ -464,6 +499,22 @@ func GrpcBdsServes(method string) bool {
 }
 
 func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
+	return c.handleGetBlockOrHeaderByNumber(ctx, conn, req, jrReq, "eth_getBlockByNumber", true, c.renderBlock)
+}
+
+func (c *GenericGrpcBdsClient) handleGetHeaderByNumber(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
+	return c.handleGetBlockOrHeaderByNumber(ctx, conn, req, jrReq, "eth_getHeaderByNumber", false, c.renderHeader)
+}
+
+func (c *GenericGrpcBdsClient) handleGetBlockOrHeaderByNumber(
+	ctx context.Context,
+	conn *bdsConn,
+	req *common.NormalizedRequest,
+	jrReq *common.JsonRpcRequest,
+	method string,
+	requireIncludeTx bool,
+	render func(*evm.GetBlockResponse) ([]byte, error),
+) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
 	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
@@ -475,8 +526,12 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
-	if len(params) < 2 {
-		return nil, fmt.Errorf("insufficient params for eth_getBlockByNumber")
+	minParams := 1
+	if requireIncludeTx {
+		minParams = 2
+	}
+	if len(params) < minParams {
+		return nil, fmt.Errorf("insufficient params for %s", method)
 	}
 
 	// Parse the block parameter (could be number, hash, or object with blockHash)
@@ -485,9 +540,13 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 		return nil, fmt.Errorf("failed to parse block parameter: %w", err)
 	}
 
-	includeTransactions, ok := params[1].(bool)
-	if !ok {
-		return nil, fmt.Errorf("invalid includeTransactions parameter")
+	includeTransactions := false
+	if requireIncludeTx {
+		var ok bool
+		includeTransactions, ok = params[1].(bool)
+		if !ok {
+			return nil, fmt.Errorf("invalid includeTransactions parameter")
+		}
 	}
 
 	// If we have a blockHash, use GetBlockByHash instead
@@ -503,7 +562,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 			Str("blockHash", hashHex).
 			Interface("originalParam", params[0]).
 			Bool("includeTransactions", includeTransactions).
-			Msg("calling gRPC GetBlockByHash (from eth_getBlockByNumber with blockHash)")
+			Msgf("calling gRPC GetBlockByHash (from %s with blockHash)", method)
 
 		ctx, grpcHashSpan := common.StartDetailSpan(ctx, "GrpcBdsClient.GetBlockByHash",
 			trace.WithAttributes(
@@ -528,7 +587,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 		if err != nil {
 			return nil, fmt.Errorf("failed to set ID: %w", err)
 		}
-		result, err := c.renderBlock(grpcResp)
+		result, err := render(grpcResp)
 		if err != nil {
 			return nil, err
 		}
@@ -584,7 +643,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-	result, err := c.renderBlock(grpcResp)
+	result, err := render(grpcResp)
 	if err != nil {
 		return nil, err
 	}
@@ -596,6 +655,22 @@ func (c *GenericGrpcBdsClient) handleGetBlockByNumber(ctx context.Context, conn 
 }
 
 func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
+	return c.handleGetBlockOrHeaderByHash(ctx, conn, req, jrReq, "eth_getBlockByHash", true, c.renderBlock)
+}
+
+func (c *GenericGrpcBdsClient) handleGetHeaderByHash(ctx context.Context, conn *bdsConn, req *common.NormalizedRequest, jrReq *common.JsonRpcRequest) (*common.NormalizedResponse, error) {
+	return c.handleGetBlockOrHeaderByHash(ctx, conn, req, jrReq, "eth_getHeaderByHash", false, c.renderHeader)
+}
+
+func (c *GenericGrpcBdsClient) handleGetBlockOrHeaderByHash(
+	ctx context.Context,
+	conn *bdsConn,
+	req *common.NormalizedRequest,
+	jrReq *common.JsonRpcRequest,
+	method string,
+	requireIncludeTx bool,
+	render func(*evm.GetBlockResponse) ([]byte, error),
+) (*common.NormalizedResponse, error) {
 	var params []interface{}
 	jrReq.RLock()
 	paramsBytes, err := sonic.Marshal(common.WireParams(ctx, req, jrReq.Params))
@@ -607,8 +682,12 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 		return nil, fmt.Errorf("failed to parse params: %w", err)
 	}
 
-	if len(params) < 2 {
-		return nil, fmt.Errorf("insufficient params for eth_getBlockByHash")
+	minParams := 1
+	if requireIncludeTx {
+		minParams = 2
+	}
+	if len(params) < minParams {
+		return nil, fmt.Errorf("insufficient params for %s", method)
 	}
 
 	blockHashStr, ok := params[0].(string)
@@ -621,9 +700,12 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 		return nil, fmt.Errorf("failed to parse block hash: %w", err)
 	}
 
-	includeTransactions, ok := params[1].(bool)
-	if !ok {
-		return nil, fmt.Errorf("invalid includeTransactions parameter")
+	includeTransactions := false
+	if requireIncludeTx {
+		includeTransactions, ok = params[1].(bool)
+		if !ok {
+			return nil, fmt.Errorf("invalid includeTransactions parameter")
+		}
 	}
 
 	grpcReq := &evm.GetBlockByHashRequest{
@@ -649,7 +731,7 @@ func (c *GenericGrpcBdsClient) handleGetBlockByHash(ctx context.Context, conn *b
 	if err != nil {
 		return nil, fmt.Errorf("failed to set ID: %w", err)
 	}
-	result, err := c.renderBlock(grpcResp)
+	result, err := render(grpcResp)
 	if err != nil {
 		return nil, err
 	}

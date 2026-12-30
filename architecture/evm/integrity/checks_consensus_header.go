@@ -31,7 +31,7 @@ func init() {
 	// what it guarantees, and a chain with no declaration is not judged.
 	register(&Check{
 		ID: "headerConsensusInvariants", Family: FamilyShape, Class: Deterministic,
-		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash},
+		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			h := d.Header()
 			if h == nil {

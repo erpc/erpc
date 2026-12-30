@@ -59,7 +59,7 @@ func init() {
 	// headerFieldShapes — header hashes are 32 bytes and the logs bloom is 256.
 	register(&Check{
 		ID: "headerFieldShapes", Family: FamilyShape, Class: Deterministic,
-		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash},
+		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			h := d.Header()
 			if h == nil {
