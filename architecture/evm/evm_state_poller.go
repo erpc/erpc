@@ -1649,7 +1649,7 @@ func nodeFailedPoll(err error) bool {
 // shared state's foreground budget it takes. For nonpositive maxAge, the base
 // maxAge is the upstream's pollCadence(); for positive maxAge (e.g. a finality
 // step round), the caller's maxAge is used directly. In both cases the floor
-// is max(maxAge, finalizedPollerDebounce) (depth-derived debounce and head
+// is max(maxAge, finalizedPollFloor) (depth-derived debounce and head
 // backoff apply only to periodic polls). The poll itself runs on the app's
 // context, so a waiter that leaves ends no other waiter's poll. fetched is
 // false when the stored one is fresh, a refresh ended within maxAge, or the
@@ -1662,7 +1662,7 @@ func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Durat
 	if maxAge <= 0 {
 		maxAge = e.pollCadence()
 	}
-	if d := e.finalizedPollerDebounce(); d > maxAge {
+	if d := e.finalizedPollFloor(); d > maxAge {
 		maxAge = d
 	}
 	if !e.finalizedBlockShared.IsStale(maxAge) {
@@ -2100,7 +2100,7 @@ func (e *EvmStatePoller) majorHeadMoveThreshold() int64 {
 // configuredVerifyWindow returns the expected head-advance window for tag:
 // at least chainIdVerifyChainProgress (60s, i.e. 2x the default 30s poller),
 // scaled to 2x the upstream's configured poll period when explicitly slower
-// (and including finalizedPollerDebounce for finalized polls) so slow pollers
+// (and including finalizedPollFloor for finalized polls) so slow pollers
 // do not trigger eth_chainId on every healthy tick.
 func (e *EvmStatePoller) configuredVerifyWindow(tag string) time.Duration {
 	window := chainIdVerifyChainProgress
@@ -2110,7 +2110,7 @@ func (e *EvmStatePoller) configuredVerifyWindow(tag string) time.Duration {
 	}
 	period := max(cfg.Evm.StatePollerInterval.Duration(), cfg.Evm.StatePollerDebounce.Duration())
 	if tag == "finalized" {
-		if d := cfg.Evm.FinalizedPollerDebounce.Duration(); d > 0 {
+		if d := e.finalizedPollFloor(); d > 0 {
 			effective := max(d, cfg.Evm.StatePollerDebounce.Duration())
 			if interval := cfg.Evm.StatePollerInterval.Duration(); interval > 0 {
 				period = max(period, effective+interval)
@@ -2335,16 +2335,14 @@ func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, e
 	return e.finalizedBlockShared.TryUpdateIfStale(ctx, debounce, e.fetchFinalized)
 }
 
-// finalizedPollerDebounce returns the upstream's configured minimum spacing
-// between finalized block polls, or 0 when unset.
-func (e *EvmStatePoller) finalizedPollerDebounce() time.Duration {
-	if e.upstream == nil {
+// finalizedPollFloor is the minimum spacing between this upstream's finalized
+// block polls: finalizedPollerDebounce within the chain's own finality delay
+// (health.Tracker.FinalizedPollFloor).
+func (e *EvmStatePoller) finalizedPollFloor() time.Duration {
+	if e.upstream == nil || e.tracker == nil {
 		return 0
 	}
-	if cfg := e.upstream.Config(); cfg != nil && cfg.Evm != nil {
-		return cfg.Evm.FinalizedPollerDebounce.Duration()
-	}
-	return 0
+	return e.tracker.FinalizedPollFloor(e.upstream)
 }
 
 // finalizedDebounce is the finalized poll's debounce (spec §6.8, #1265):
@@ -2355,7 +2353,7 @@ func (e *EvmStatePoller) finalizedDebounce() time.Duration {
 	cfg := e.cfg
 	e.stateMu.RUnlock()
 	deb := e.resolveDebounce(cfg)
-	d := max(e.resolveFinalizedDebounce(cfg, deb), e.finalizedPollerDebounce())
+	d := max(e.resolveFinalizedDebounce(cfg, deb), e.finalizedPollFloor())
 	benched := e.headBenched()
 	e.headAsk.mu.Lock()
 	idle := benched && e.headAsk.idle > 0

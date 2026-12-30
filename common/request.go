@@ -477,6 +477,9 @@ type NormalizedRequest struct {
 	// Resolved client IP (set by HTTP ingress using trusted forwarders)
 	clientIP atomic.Value
 
+	// The client batch this request came in; nil outside a batch.
+	clientBatch atomic.Pointer[ClientBatch]
+
 	// Per-request execution counters; lazy-init via execStateHolder.
 	execStateHolder execStateHolder
 }
@@ -1296,6 +1299,22 @@ func (r *NormalizedRequest) SetClientIP(ip string) {
 	r.clientIP.Store(ip)
 }
 
+// SetClientBatch records the client batch this request came in.
+func (r *NormalizedRequest) SetClientBatch(b *ClientBatch) {
+	if r == nil {
+		return
+	}
+	r.clientBatch.Store(b)
+}
+
+// ClientBatch returns the client batch this request came in, or nil.
+func (r *NormalizedRequest) ClientBatch() *ClientBatch {
+	if r == nil {
+		return nil
+	}
+	return r.clientBatch.Load()
+}
+
 // ClientIP returns the resolved client IP address or "n/a" if not available
 func (r *NormalizedRequest) ClientIP() string {
 	if r == nil {
@@ -1633,6 +1652,11 @@ func (r *NormalizedRequest) CopyHttpContextFrom(source *NormalizedRequest) {
 	// under per-IP rate-limit rules.
 	if clientIP := source.clientIP.Load(); clientIP != nil {
 		r.clientIP.Store(clientIP)
+	}
+
+	// Sub-requests share their parent's turn in split slots and its batch limits.
+	if b := source.clientBatch.Load(); b != nil {
+		r.clientBatch.Store(b)
 	}
 
 	// Carry the auth strategy stamp so a derived request (e.g. an

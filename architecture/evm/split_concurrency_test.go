@@ -198,6 +198,70 @@ func TestExecuteGetLogsSubRequests_NetworkBulkheadCapsConcurrentRequests(t *test
 	assert.Equal(t, int32(netCap), peak.Load())
 }
 
+// One caller's backlog must not starve another caller: free network slots go
+// user by user, then client batch by client batch.
+func TestExecuteGetLogsSubRequests_NetworkSlotsTakeTurnsByUserThenBatch(t *testing.T) {
+	ctx := context.Background()
+	const netCap = 2
+	const floodRequests, floodPieces = 40, 10
+
+	var floodServed atomic.Int32
+	n := &queryTestNetwork{
+		cfg: &common.NetworkConfig{Evm: &common.EvmNetworkConfig{
+			GetLogsSplitConcurrency:        1,
+			GetLogsSplitNetworkConcurrency: netCap,
+		}},
+		forwardFn: func(_ context.Context, r *common.NormalizedRequest) (*common.NormalizedResponse, error) {
+			time.Sleep(5 * time.Millisecond)
+			if r.ClientBatch() != nil {
+				floodServed.Add(1)
+			}
+			return covLogsResult(`[]`), nil
+		},
+	}
+	pieces := func(k int) []ethGetLogsSubRequest {
+		out := make([]ethGetLogsSubRequest, k)
+		for i := range out {
+			out[i] = ethGetLogsSubRequest{fromBlock: int64(i*100 + 1), toBlock: int64(i*100 + 100)}
+		}
+		return out
+	}
+	request := func(user string, batch *common.ClientBatch) *common.NormalizedRequest {
+		req := createTestRequest(map[string]interface{}{"fromBlock": "0x1", "toBlock": "0x3e8"})
+		req.SetUser(&common.User{Id: user})
+		req.SetClientBatch(batch)
+		return req
+	}
+
+	// One public batch of 40 requests, 10 pieces each, queues 400 pieces on 2 slots.
+	batch := common.NewClientBatch()
+	var flood sync.WaitGroup
+	for range floodRequests {
+		flood.Add(1)
+		go func() {
+			defer flood.Done()
+			_, _, err := executeGetLogsSubRequests(ctx, n, request("public", batch), pieces(floodPieces), "true", "")
+			assert.NoError(t, err)
+		}()
+	}
+	require.Eventually(t, func() bool { return floodServed.Load() >= 2*netCap }, 3*time.Second, time.Millisecond)
+
+	for _, tc := range []struct{ name, user string }{
+		{"another user", "paying"},
+		{"same user, another request", "public"},
+	} {
+		before := floodServed.Load()
+		_, _, err := executeGetLogsSubRequests(ctx, n, request(tc.user, nil), pieces(2), "true", "")
+		require.NoError(t, err, tc.name)
+		// FIFO slots made this caller wait behind about 38 queued flood pieces.
+		assert.LessOrEqual(t, floodServed.Load()-before, int32(3*netCap),
+			"%s: the flood took more than its turns while this caller waited", tc.name)
+	}
+	assert.Less(t, floodServed.Load(), int32(floodRequests*floodPieces), "the flood must still be queued after the other callers finished")
+	flood.Wait()
+	assert.Equal(t, int32(floodRequests*floodPieces), floodServed.Load())
+}
+
 func TestExecuteGetLogsSubRequests_ContextCancellationStopsWaitingForSlot(t *testing.T) {
 	const perReq = 1
 	const netCap = perReq * 2 // 2
