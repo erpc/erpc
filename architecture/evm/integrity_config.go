@@ -119,11 +119,15 @@ func LogsGateDeprioritizeTags(n common.Network, req *common.NormalizedRequest) [
 // LogsGateTrustTags returns the configured comma-separated upstream tag
 // patterns (integrity.checks.getLogsEmptyGate.params.trustTags) whose explicit
 // empty eth_getLogs (`[]`) answers logsGate trusts without firing logsProbe
-// once the upstream's verified head holds the queried block. Intended for
-// backends whose log index commits atomically with block head advancement.
-// Literal JSON null answers and upstreams whose head has not reached the block
-// are never trusted and still run logsProbe. Returns nil when unset or
-// getLogsEmptyGate is disabled.
+// once the upstream's verified head holds the queried block on the current
+// undisputed canonical spine (ChainTracker.HoldsCanonical). Intended only for
+// backends whose log index commits atomically with block head advancement and
+// rejects lagging reads with an error rather than returning empty `[]`.
+// Do NOT tag load-balanced node pools whose replicas can trail the pool's
+// reported head and answer false empty `[]`. Literal JSON null answers,
+// number-only heads without a canonical hash vote, forked/reorged peers,
+// disputed heights, and lagging upstreams are never trusted and still run
+// logsProbe. Returns nil when unset or getLogsEmptyGate is disabled.
 func LogsGateTrustTags(n common.Network, req *common.NormalizedRequest) []string {
 	return logsGateTagParam(n, req, "trustTags")
 }

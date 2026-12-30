@@ -1725,10 +1725,14 @@ func (n *Network) rangeHeld(method string, u common.Upstream, refusal *common.He
 }
 
 // holdsBlock reports whether u's evidence (reachedHead, uncredited)
-// reaches block. headLagToleranceBlocks is no evidence: it lets the gate
-// send u a block above its head, and a node whose log index lacks the block
-// answers eth_getLogs with an empty range (spec §19 P23-band-tol).
+// reaches block and u has not forked below block. headLagToleranceBlocks
+// is no evidence: it lets the gate send u a block above its head, and a
+// node whose log index lacks the block answers eth_getLogs with an empty
+// range (spec §19 P23-band-tol).
 func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
+	if n.forkedBelow(u, block) {
+		return false
+	}
 	head := n.reachedHead(u, 0)
 	return head > 0 && head >= block
 }
@@ -1744,9 +1748,11 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // once, from u); a bloom proves it once receipts proved the network's
 // blooms, and a verdict that trust decides starts the tracker's trust
 // check in the background; when u returned an explicit empty `[]` (trustEmpty),
-// holds block (holdsBlock), and matches integrity.checks.getLogsEmptyGate.params.trustTags
-// (counted trusted): backends whose log index commits atomically with head
-// advancement cannot lag their own head; or when req may select no other upstream (counted
+// holds block (holdsBlock), holds an undisputed canonical hash vote at or above
+// block (ChainTracker.HoldsCanonical), and matches
+// integrity.checks.getLogsEmptyGate.params.trustTags (counted trusted): backends
+// whose log index commits atomically with head advancement cannot lag their own
+// canonical head; or when req may select no other upstream (counted
 // maybe_alone): one routed upstream, or a UseUpstream pin, a client's or
 // an eth_getLogs split piece's, that matches only u. A split's merged
 // answer is judged at its parent, which has no pin. Else it may hold one,
@@ -1794,7 +1800,7 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case trustEmpty && n.holdsBlock(u, block) && common.UpstreamMatchesAnyTag(u, evm.LogsGateTrustTags(n, req)):
+	case trustEmpty && n.holdsBlock(u, block) && t.HoldsCanonical(u.Id(), block, f.BlockHash) && common.UpstreamMatchesAnyTag(u, evm.LogsGateTrustTags(n, req)):
 		n.countLogsGate("trusted")
 		return 0, false
 	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):

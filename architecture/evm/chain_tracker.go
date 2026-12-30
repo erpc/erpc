@@ -2932,6 +2932,10 @@ type pinBacking struct {
 	// need votes (a hash no recompute proves is one upstream's word,
 	// §19 U8 with integrity off); -1 none.
 	served int
+	// canonicalVotes maps each counted hash voter whose live vote lies
+	// directly on the current pinned spine (not on a fork or orphan) to
+	// that pinned block number, for HoldsCanonical.
+	canonicalVotes map[string]uint64
 }
 
 // pinBack is one counted vote: the highest pin it backs and its vendor.
@@ -3017,7 +3021,8 @@ func (b *pinBacking) confirms(n uint64) bool {
 // numbers over the same pins.
 func (b *pinBacking) same(o *pinBacking) bool {
 	return o != nil && b.base() == o.base() && b.need == o.need && b.voters == o.voters && b.vendors == o.vendors &&
-		b.holders == o.holders && b.guarantee == o.guarantee && b.undisputed == o.undisputed && b.served == o.served && slices.Equal(b.backs, o.backs)
+		b.holders == o.holders && b.guarantee == o.guarantee && b.undisputed == o.undisputed && b.served == o.served &&
+		slices.Equal(b.backs, o.backs) && maps.Equal(b.canonicalVotes, o.canonicalVotes)
 }
 
 // backingOf counts the votes backing each pin, pins their headers. A
@@ -3069,6 +3074,12 @@ func (t *ChainTracker) backingOf(pins []*chainHeader) *pinBacking {
 	pinRoot := t.pinRoot()
 	for _, v := range votes {
 		backs(v, false, head)
+		if t.alive(v.n) && t.pinned(v.n) {
+			if b.canonicalVotes == nil {
+				b.canonicalVotes = make(map[string]uint64, len(votes))
+			}
+			b.canonicalVotes[v.who] = v.n.h.number
+		}
 		// A vote in a tree without the pins disputes nothing: that tree
 		// takes the pins only by a re-anchor on more than half the voters
 		// (pick), whose move taps replay as a reorg.
@@ -4166,6 +4177,38 @@ func (t *ChainTracker) LogsMayExistAt(ctx context.Context, f *logfilter.LogsFilt
 		return int64(ch.number), LogsNone
 	}
 	return int64(ch.number), LogsMaybe
+}
+
+// HoldsCanonical reports whether upstreamId's latest counted hash vote lies
+// on the current undisputed canonical spine at or above block. When
+// blockHash is non-empty it also requires that the pinned block at block
+// carries that exact hash. A minority fork, an unverified number-only head,
+// an orphan vote after a reorg, or an actively disputed height returns false.
+func (t *ChainTracker) HoldsCanonical(upstreamId string, block int64, blockHash string) bool {
+	if upstreamId == "" || block <= 0 {
+		return false
+	}
+	s := t.state.Load()
+	if s == nil || s.backing == nil || len(s.pins) == 0 {
+		return false
+	}
+	if uint64(block) > s.head().number {
+		return false
+	}
+	i, at := position(s.pins, uint64(block))
+	if blockHash != "" {
+		key, ok := hashKey(blockHash)
+		if !ok || !at || s.pins[i].hashHex != key {
+			return false
+		}
+	} else if !at {
+		i--
+	}
+	if i < 0 || i >= s.backing.undisputed {
+		return false
+	}
+	voted, ok := s.backing.canonicalVotes[upstreamId]
+	return ok && voted >= uint64(block)
 }
 
 // headerLogsOld reports whether block ch is settled for the logs gate: either

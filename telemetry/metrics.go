@@ -1112,7 +1112,8 @@ var (
 	// misses the filter once receipts proved the network's blooms; served
 	// at once), trusted (the answering upstream returned an explicit empty
 	// `[]`, matches integrity.checks.getLogsEmptyGate.params.trustTags, and
-	// its evidence holds the block; served at once without probing), or, for
+	// holds an undisputed canonical hash vote at or above the block; served
+	// at once without probing), or, for
 	// a range that may hold one, maybe_alone (the request may select no other
 	// upstream, by its routing or its use-upstream selector, a split piece's
 	// pin included: served at once), maybe_agreed (another holder answered it
@@ -1123,7 +1124,7 @@ var (
 	MetricLogsEmptyGateTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "logs_empty_gate_total",
-		Help:      "Total empty eth_getLogs answers the logs gate judged, by verdict: old (the block reached the view head W or more ago; served unjudged), no (headers prove no matching log: an empty block, a zero bloom, or a bloom that misses the filter once receipts proved the network's blooms; served), trusted (the answering upstream returned an explicit empty [], matches integrity.checks.getLogsEmptyGate.params.trustTags, and its evidence holds the block; served without probing), maybe_alone (the request may select no other upstream, by routing or use-upstream selector, split pieces included; served unconfirmed), maybe_agreed (another holder answered empty; served), maybe_found (another holder answered logs; served), maybe_reasked (no holder answered within W; the first upstream asked again and its answer served). maybe_agreed, maybe_found and maybe_reasked asked other holders one at a time, the next on an error, a null or the hedge delay. The gate runs only where integrity enables the getLogsEmptyGate check.",
+		Help:      "Total empty eth_getLogs answers the logs gate judged, by verdict: old (the block reached the view head W or more ago; served unjudged), no (headers prove no matching log: an empty block, a zero bloom, or a bloom that misses the filter once receipts proved the network's blooms; served), trusted (the answering upstream returned an explicit empty [], matches integrity.checks.getLogsEmptyGate.params.trustTags, and holds an undisputed canonical hash vote at or above the block; served without probing), maybe_alone (the request may select no other upstream, by routing or use-upstream selector, split pieces included; served unconfirmed), maybe_agreed (another holder answered empty; served), maybe_found (another holder answered logs; served), maybe_reasked (no holder answered within W; the first upstream asked again and its answer served). maybe_agreed, maybe_found and maybe_reasked asked other holders one at a time, the next on an error, a null or the hedge delay. The gate runs only where integrity enables the getLogsEmptyGate check.",
 	}, []string{"project", "network", "verdict"})
 
 	// MetricHeadAskTotal counts every head Ask (spec §6.8, §17) by the
