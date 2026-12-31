@@ -151,6 +151,8 @@ The escape:
 
 The validation report warns when `onDefaultsExhausted` is explicitly set to `true` but no upstream is tagged `tier:fallback`.
 
+Once a request has escalated, an empty set from the first fallback (e.g. `eth_getLogs` `[]`) is accepted and ends it by default. A non-empty result such as a `0x0` balance is always accepted, and a null already moves on to the next upstream; this setting only changes how an empty set is treated. A provider that load-balances over pruned nodes answers old blocks that way now and then. With `failover.emptyTriesNextFallback: true` (default `false`), an empty answer from one fallback moves on to the next one, and the empty answer is returned only when every fallback gave it. Each further fallback asked is one more request to that provider. <SourceLink file="erpc/networks.go" lines="4497-4499" /> <SourceLink file="erpc/networks.go" lines="4718" />
+
 ## Agent reference
 
 Copy one of these prompts into your AI agent session (Claude Code, Cursor, …) — each one
