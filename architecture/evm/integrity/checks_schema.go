@@ -15,13 +15,13 @@ import (
 func init() {
 	register(&Check{
 		ID: "schemaConformance", Family: FamilyShape, Class: Deterministic,
-		Methods: []string{MethodGetBlockReceipts, MethodGetBlockByNumber, MethodGetBlockByHash},
+		Methods: []string{MethodGetBlockReceipts, MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			var target any
 			switch d.method {
 			case MethodGetBlockReceipts:
 				target = &[]Receipt{}
-			case MethodGetBlockByNumber, MethodGetBlockByHash:
+			case MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash:
 				target = &Header{}
 			default:
 				return nil

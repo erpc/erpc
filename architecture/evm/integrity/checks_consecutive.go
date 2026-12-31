@@ -33,7 +33,7 @@ func init() {
 	// catch, and would reject every block.
 	register(&Check{
 		ID: "baseFeeDerivation", Family: FamilyStructural, Class: Deterministic, History: true,
-		Methods: []string{MethodGetBlockByNumber},
+		Methods: []string{MethodGetBlockByNumber, MethodGetHeaderByNumber},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			h := d.Header()
 			if h == nil || h.Number == "" || h.BaseFeePerGas == "" {
@@ -75,7 +75,7 @@ func init() {
 	// moves BACKWARDS is invalid everywhere.
 	register(&Check{
 		ID: "timestampMonotonicity", Family: FamilyStructural, Class: Deterministic, History: true,
-		Methods: []string{MethodGetBlockByNumber},
+		Methods: []string{MethodGetBlockByNumber, MethodGetHeaderByNumber},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			h := d.Header()
 			if h == nil || h.Number == "" || h.Timestamp == "" {

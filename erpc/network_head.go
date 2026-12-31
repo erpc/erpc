@@ -1610,6 +1610,7 @@ func (n *Network) blockTimeOrCold() time.Duration {
 // names. debug_traceTransaction is not here: its answer names no block.
 var byHashFamily = map[string][]interface{}{
 	"eth_getBlockByHash":        {"number"},
+	"eth_getHeaderByHash":       {"number"},
 	"eth_getTransactionByHash":  {"blockNumber"},
 	"eth_getTransactionReceipt": {"blockNumber"},
 	"trace_transaction":         {0, "blockNumber"},

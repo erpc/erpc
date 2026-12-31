@@ -87,7 +87,7 @@ func init() {
 	// blockHashRecompute — keccak(RLP(header)) must equal the reported hash.
 	register(&Check{
 		ID: "blockHashRecompute", Family: FamilyCommitment, Class: Deterministic,
-		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash},
+		Methods: []string{MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			h := d.Header()
 			if h == nil || h.Hash == "" {

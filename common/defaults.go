@@ -286,6 +286,17 @@ var DefaultWithBlockCacheMethods = map[string]*CacheMethodConfig{
 		// missing-data, which the failsafe retry policy can space out via emptyResultDelay.
 		EnforceBlockAvailability: util.BoolPtr(false),
 	},
+	"eth_getHeaderByHash": {
+		ReqRefs:  FirstParam,
+		RespRefs: NumberOrHashParam,
+	},
+	"eth_getHeaderByNumber": {
+		ReqRefs:  FirstParam,
+		RespRefs: NumberOrHashParam,
+		// Same network-level future-block refusal and enforceNonNullBlock handling
+		// as eth_getBlockByNumber.
+		EnforceBlockAvailability: util.BoolPtr(false),
+	},
 	"eth_getTransactionByBlockHashAndIndex": {
 		ReqRefs:  FirstParam,
 		RespRefs: BlockNumberOrBlockHashParam,

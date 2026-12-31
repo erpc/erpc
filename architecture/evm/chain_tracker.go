@@ -4679,7 +4679,8 @@ func observeBlockView(ctx context.Context, t *ChainTracker, u common.Upstream, r
 }
 
 func isBlockMethod(methodLower string) bool {
-	return methodLower == "eth_getblockbynumber" || methodLower == "eth_getblockbyhash"
+	return methodLower == "eth_getblockbynumber" || methodLower == "eth_getblockbyhash" ||
+		methodLower == "eth_getheaderbynumber" || methodLower == "eth_getheaderbyhash"
 }
 
 // isAnchoredNarrowMethod reports methods whose response carries a single

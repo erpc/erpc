@@ -14,6 +14,8 @@ import (
 const (
 	MethodGetBlockByNumber      = "eth_getblockbynumber"
 	MethodGetBlockByHash        = "eth_getblockbyhash"
+	MethodGetHeaderByNumber     = "eth_getheaderbynumber"
+	MethodGetHeaderByHash       = "eth_getheaderbyhash"
 	MethodGetBlockReceipts      = "eth_getblockreceipts"
 	MethodGetTransactionReceipt = "eth_gettransactionreceipt"
 	MethodGetLogs               = "eth_getlogs"
@@ -193,7 +195,7 @@ func (d *Decoded) Header() *Header {
 	}
 	d.headerDone = true
 	switch d.method {
-	case MethodGetBlockByNumber, MethodGetBlockByHash:
+	case MethodGetBlockByNumber, MethodGetBlockByHash, MethodGetHeaderByNumber, MethodGetHeaderByHash:
 		d.header, _ = DecodeHeader(d.raw)
 	}
 	return d.header

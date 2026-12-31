@@ -1605,7 +1605,7 @@ func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedReques
 	case err != nil && !missingDataErr(err):
 		return
 	}
-	if method == "eth_getBlockByNumber" && n.inHeadRegion(v) && (err != nil || isNullResult(ctx, resp)) {
+	if (method == "eth_getBlockByNumber" || method == "eth_getHeaderByNumber") && n.inHeadRegion(v) && (err != nil || isNullResult(ctx, resp)) {
 		n.countHeadRefusal("served_missing")
 	}
 	switch v.Rule {
@@ -6104,7 +6104,7 @@ func (n *Network) enrichStatePoller(ctx context.Context, method string, req *com
 			}
 		}
 		// TODO Move the logic to evm package as a post-forward hook?
-		if method == "eth_getBlockByNumber" {
+		if method == "eth_getBlockByNumber" || method == "eth_getHeaderByNumber" {
 			// sentTag is the tag the upstream resolved itself; blkTag the
 			// request's own, which normalization keeps when it interpolates
 			// the params to Head's number.
@@ -6536,7 +6536,7 @@ func stablePartition(ups []common.Upstream, last func(common.Upstream) bool) []c
 // holds is set, as holding bn when holds says so (thinHolds), so a fresher
 // poll alone makes no leader.
 func (n *Network) preferTipLeaderForNearTipGetBlock(ups []common.Upstream, method string, bn int64, leader common.Upstream, latest int64, holds func(common.Upstream) bool) []common.Upstream {
-	if method != "eth_getBlockByNumber" || len(ups) < 2 || leader == nil {
+	if (method != "eth_getBlockByNumber" && method != "eth_getHeaderByNumber") || len(ups) < 2 || leader == nil {
 		return ups
 	}
 	tip := evmTipHead(leader)
