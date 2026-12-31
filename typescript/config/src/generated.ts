@@ -2412,6 +2412,22 @@ export interface EvmNetworkConfig {
    */
   shortCircuitFutureBlocks?: boolean;
   /**
+   * ProbeNullReceipts checks, on a null eth_getTransactionReceipt, whether the
+   * transaction is mined: one eth_getTransactionByHash network request per client
+   * request, routed like any other. If it is mined, the receipt exists and the
+   * upstreams answering null don't hold it (pruned, or not indexed yet), so their
+   * nulls become missing data and the request moves on, up to the fallback tier.
+   * The null is still returned when no upstream has the receipt.
+   * The lookup costs what that eth_getTransactionByHash costs a client: one
+   * upstream request when the first upstream asked knows the transaction, every
+   * primary when none does, plus the network's hedge and retry policy for the
+   * method. Clients polling for pending transactions produce many null receipts,
+   * so it is off by default.
+   * It takes effect only with a failover tier and outside consensus.
+   * DEFAULT: false.
+   */
+  probeNullReceipts?: boolean;
+  /**
    * SafeBlockSource is an upstream id/tag selector for standard JSON-RPC
    * requests carrying the `safe` block tag. Matching upstreams define and
    * serve `safe`; empty (without an inherited network default) keeps existing

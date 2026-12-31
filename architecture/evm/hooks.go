@@ -156,6 +156,12 @@ func HandleUpstreamPostForward(ctx context.Context, n common.Network, u common.U
 		}
 	}
 
+	// Method-specific post-forward hooks
+	switch methodLower {
+	case "eth_gettransactionreceipt":
+		return upstreamPostForward_eth_getTransactionReceipt(ctx, n, u, rq, rs, re)
+	}
+
 	return rs, re
 }
 

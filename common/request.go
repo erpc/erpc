@@ -431,6 +431,11 @@ type NormalizedRequest struct {
 	// endpoints, or by exhausting every unique canonical endpoint without
 	// transient peer errors).
 	nullTxSettled atomic.Bool
+	// txMined is a per-request memo of whether the looked-up transaction is
+	// mined: txMinedUnknown until a lookup answered conclusively.
+	// txMinedLookup is the lookup in flight, if any, closed when it ends.
+	txMined       atomic.Int32
+	txMinedLookup atomic.Pointer[chan struct{}]
 
 	lastValidResponse         atomic.Pointer[NormalizedResponse]
 	integrityCaught           atomic.Bool  // an integrity check rejected a response during this request
@@ -2191,6 +2196,55 @@ func (r *NormalizedRequest) MarkNullTxSettled() {
 // a null transaction lookup for this request.
 func (r *NormalizedRequest) NullTxSettled() bool {
 	return r != nil && r.nullTxSettled.Load()
+}
+
+const (
+	txMinedUnknown int32 = iota
+	txMinedYes
+	txMinedNo
+)
+
+// ResolveTxMined reports whether the transaction this request looks up is
+// mined, running lookup at most once at a time for the request. A conclusive
+// answer is kept for the request's lifetime, so its legs, hedges and retries
+// share one lookup. An inconclusive one (conclusive false: an error, a
+// timeout) is not kept: it reads as not mined for the callers that waited on
+// it, and the next caller looks again.
+//
+// lookup runs on its own goroutine and must bound itself; a caller whose ctx
+// ends stops waiting and gets false, while the lookup still records its answer.
+func (r *NormalizedRequest) ResolveTxMined(ctx context.Context, lookup func() (mined, conclusive bool)) bool {
+	if r == nil || lookup == nil {
+		return false
+	}
+	if v := r.txMined.Load(); v != txMinedUnknown {
+		return v == txMinedYes
+	}
+	done := make(chan struct{})
+	if r.txMinedLookup.CompareAndSwap(nil, &done) {
+		go func() {
+			if mined, conclusive := lookup(); conclusive {
+				if mined {
+					r.txMined.Store(txMinedYes)
+				} else {
+					r.txMined.Store(txMinedNo)
+				}
+			}
+			r.txMinedLookup.Store(nil)
+			close(done)
+		}()
+	} else if cur := r.txMinedLookup.Load(); cur != nil {
+		done = *cur
+	} else {
+		// The lookup in flight ended between the two reads.
+		return r.txMined.Load() == txMinedYes
+	}
+	select {
+	case <-done:
+		return r.txMined.Load() == txMinedYes
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // EveryCanonicalUpstreamAnsweredEmpty reports whether every selectable upstream
