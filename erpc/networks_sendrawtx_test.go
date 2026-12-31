@@ -3154,3 +3154,142 @@ func setupSendRawTxNetwork(t *testing.T, ctx context.Context, upstreamConfigs []
 
 	return network
 }
+
+func TestNetwork_SendRawTransaction_BroadcastDeterministicRejectionsNotRetried(t *testing.T) {
+	cases := []struct {
+		name        string
+		code        int
+		message     string
+		wantErrCode common.ErrorCode
+		maxPerUp    int
+	}{
+		{
+			name:        "CapitalizedInsufficientFunds",
+			code:        -32000,
+			message:     "Insufficient funds for gas * price + value",
+			wantErrCode: common.ErrCodeEndpointExecutionException,
+			maxPerUp:    1,
+		},
+		{
+			name:        "InvalidRLP",
+			code:        -32000,
+			message:     "Invalid RLP.",
+			wantErrCode: common.ErrCodeEndpointClientSideException,
+			maxPerUp:    1,
+		},
+		{
+			name:        "TransactionDecodingError",
+			code:        -32602,
+			message:     "Transaction decoding error",
+			wantErrCode: common.ErrCodeEndpointClientSideException,
+			maxPerUp:    1,
+		},
+		{
+			name:        "ReadingTransactionObjectFailed",
+			code:        -32600,
+			message:     "reading transaction object failed - rawTx: 0x00",
+			wantErrCode: common.ErrCodeEndpointClientSideException,
+			maxPerUp:    1,
+		},
+		{
+			name:        "InsufficientFee",
+			code:        -32000,
+			message:     ": insufficient fee",
+			wantErrCode: common.ErrCodeEndpointExecutionException,
+			maxPerUp:    1,
+		},
+		{
+			name:        "InvalidGasPrice",
+			code:        -32000,
+			message:     "invalid gas price. It must be set to value greater than or equal to baseFee",
+			wantErrCode: common.ErrCodeEndpointExecutionException,
+			maxPerUp:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			var rpc1Calls, rpc2Calls atomic.Int32
+			for _, pair := range []struct {
+				host  string
+				count *atomic.Int32
+			}{
+				{"http://rpc1.localhost", &rpc1Calls},
+				{"http://rpc2.localhost", &rpc2Calls},
+			} {
+				counter := pair.count
+				gock.New(pair.host).
+					Post("").
+					Filter(func(r *http.Request) bool {
+						return strings.Contains(util.SafeReadBody(r), "eth_sendRawTransaction")
+					}).
+					Persist().
+					Reply(200).
+					Map(func(r *http.Response) *http.Response {
+						counter.Add(1)
+						return r
+					}).
+					JSON(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"error": map[string]interface{}{
+							"code":    tc.code,
+							"message": tc.message,
+						},
+					})
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			upstreamConfigs := []*common.UpstreamConfig{
+				{
+					Type:     common.UpstreamTypeEvm,
+					Id:       "rpc1",
+					Endpoint: "http://rpc1.localhost",
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				},
+				{
+					Type:     common.UpstreamTypeEvm,
+					Id:       "rpc2",
+					Endpoint: "http://rpc2.localhost",
+					Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+				},
+			}
+			networkConfig := &common.NetworkConfig{
+				Architecture: common.ArchitectureEvm,
+				Evm:          &common.EvmNetworkConfig{ChainId: 123},
+				Failsafe: []*common.FailsafeConfig{{
+					MatchMethod: "eth_sendRawTransaction",
+					Consensus: &common.ConsensusPolicyConfig{
+						MaxParticipants:         2,
+						AgreementThreshold:      1,
+						FireAndForget:           true,
+						DisputeBehavior:         common.ConsensusDisputeBehaviorReturnError,
+						LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
+					},
+					Retry: &common.RetryPolicyConfig{
+						MaxAttempts: 6,
+						Delay:       common.Duration(5 * time.Millisecond),
+					},
+				}},
+			}
+
+			network := setupSendRawTxNetwork(t, ctx, upstreamConfigs, networkConfig)
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["` + sampleSignedTx + `"]}`))
+			_, err := network.Forward(ctx, req)
+
+			require.Error(t, err)
+			assert.False(t, common.HasErrorCode(err, common.ErrCodeEndpointServerSideException),
+				"must not classify as server-side exception: %v", err)
+			assert.True(t, common.HasErrorCode(err, tc.wantErrCode),
+				"expected %s, got: %v", tc.wantErrCode, err)
+			assert.LessOrEqual(t, int(rpc1Calls.Load()), tc.maxPerUp, "rpc1 must not be retried")
+			assert.LessOrEqual(t, int(rpc2Calls.Load()), tc.maxPerUp, "rpc2 must not be retried")
+		})
+	}
+}
