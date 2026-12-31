@@ -944,6 +944,17 @@ type FailoverConfig struct {
 	// Defaults to true when omitted (no-op if no upstream is tagged
 	// `tier:fallback`); set to false to disable per-request fallback escape.
 	OnDefaultsExhausted *bool `yaml:"onDefaultsExhausted,omitempty" json:"onDefaultsExhausted"`
+
+	// OnDemandFallbackHeads holds the `newHeads` subscription of every
+	// `onDemand` `tier:fallback` WebSocket upstream (never an `always` one)
+	// while a primary source leads (it streamed heads for 60s without a
+	// break), as topic admission holds their pending-transaction topics; it
+	// subscribes again once no primary streams. Saves a provider that bills
+	// each notification its stream while the primaries are healthy; the
+	// fallback's head then comes from its polls, so the confirmed head is
+	// corroborated by the primaries alone. Refused with
+	// onDefaultsExhausted: false.
+	OnDemandFallbackHeads *bool `yaml:"onDemandFallbackHeads,omitempty" json:"onDemandFallbackHeads"`
 }
 
 // Enabled reports whether per-request fallback-tier escape is active.
@@ -953,6 +964,24 @@ func (f *FailoverConfig) Enabled() bool {
 		return true
 	}
 	return *f.OnDefaultsExhausted
+}
+
+// FallbackHeadsOnDemand reports whether fallback-tier newHeads are held
+// while a primary source leads (OnDemandFallbackHeads). Off when unset.
+func (f *FailoverConfig) FallbackHeadsOnDemand() bool {
+	if f == nil || f.OnDemandFallbackHeads == nil {
+		return false
+	}
+	return *f.OnDemandFallbackHeads && f.Enabled()
+}
+
+// Validate refuses onDemandFallbackHeads with onDefaultsExhausted: false:
+// the hold rides on fallback-tier admission, which that turns off.
+func (f *FailoverConfig) Validate(path string) error {
+	if f != nil && f.OnDemandFallbackHeads != nil && *f.OnDemandFallbackHeads && !f.Enabled() {
+		return fmt.Errorf("%s.onDemandFallbackHeads cannot be combined with %s.onDefaultsExhausted: false", path, path)
+	}
+	return nil
 }
 
 // UnmarshalYAML provides backward compatibility for old single failsafe object format
