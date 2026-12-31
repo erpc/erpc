@@ -17,6 +17,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/telemetry"
+	"github.com/erpc/erpc/test/chainsim"
 	"github.com/erpc/erpc/util"
 	"github.com/h2non/gock"
 	"github.com/rs/zerolog/log"
@@ -180,6 +181,68 @@ func TestInit_InvalidHttpPort(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for Init to return an error")
 	}
+}
+
+func TestInit_QuietNetworkWakesDuringHttpDrain(t *testing.T) {
+	mainMutex.Lock()
+	defer mainMutex.Unlock()
+
+	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: time.Second, Seed: 7, History: 20, Halted: true})
+	defer chain.Close()
+	up, err := chain.AddVendor("http-a", "vendor-a", false)
+	require.NoError(t, err)
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := probe.Addr().(*net.TCPAddr).Port
+	require.NoError(t, probe.Close())
+
+	cfg := h2cTestConfig()
+	cfg.Projects[0].Upstreams[0] = sourceUpstream(up.ID, up.URL(), "")
+	cfg.Server.HttpPortV4 = &port
+	cfg.Server.WaitBeforeShutdown = common.Duration(3 * time.Second).Ptr()
+	cfg.Server.WaitAfterShutdown = common.Duration(0).Ptr()
+	cfg.HealthCheck = &common.HealthCheckConfig{Mode: common.HealthCheckModeVerbose}
+	require.NoError(t, cfg.SetDefaults(nil))
+	cfg.Metrics = nil // Leave counter registration to TestInit_CounterDropLabels_EndToEnd.
+
+	ctx, sigterm := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Init(ctx, cfg, log.Logger) }()
+	defer func() {
+		sigterm()
+		require.NoError(t, <-done)
+	}()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 5 * time.Second}
+	waitHealth := func(status int, want string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			res, err := client.Get(base + "/healthcheck")
+			if err != nil {
+				return false
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			return err == nil && res.StatusCode == status && strings.Contains(string(body), want)
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	// Observe the bootstrap head without waking the network with an RPC.
+	waitHealth(http.StatusOK, fmt.Sprintf(`"latestBlock":%d`, chain.Tip().Number))
+	sigterm()
+	waitHealth(http.StatusServiceUnavailable, "shutting down")
+	chain.Burst(1, 0)
+
+	start := time.Now()
+	res, err := client.Post(base+"/main/evm/123", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`))
+	require.NoError(t, err)
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
+	require.JSONEq(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":"0x%x"}`, chain.Tip().Number), string(body))
+	require.Less(t, time.Since(start), 2*time.Second)
 }
 
 // After SIGTERM, Init must not return (main exits right after it) while the

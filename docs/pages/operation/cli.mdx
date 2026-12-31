@@ -99,11 +99,11 @@ Reference: https://docs.erpc.cloud/operation/cli.llms.txt`}
 5. Init EVM JSON-RPC cache if configured (failures are warnings, not fatal).
 6. Init shared-state registry if configured (same warn-on-fail pattern).
 7. Build `ERPC` core: tracing, rate limiters, proxy pool, shared-state fallback, vendors registry, projects registry.
-8. Call `erpcInstance.Bootstrap(appCtx)` — eager network bootstrap in background goroutines.
+8. Call `erpcInstance.Bootstrap(coreCtx)` — eager network bootstrap in background goroutines.
 9. Start HTTP server goroutine.
 10. Optionally start a standalone gRPC server if gRPC is enabled and does not share the HTTP v4 port.
 11. Start Prometheus metrics server.
-12. Block on `<-appCtx.Done()`, then sleep `server.waitAfterShutdown` before returning.
+12. Wait for `appCtx` cancellation and the HTTP drain. Cancel `coreCtx` before the `server.waitAfterShutdown` pause.
 
 **Config file search order.** When `--config` and a positional argument are both absent
 and `--require-config` is not set, `getConfig` probes (`cmd/erpc/main.go:L279-L293`):
@@ -152,15 +152,16 @@ to fill in the effective `selectionPolicy` per network as the engine would deriv
 then marshals to YAML (default) or JSON. Useful for verifying what a TypeScript config
 actually produces. Log output is also suppressed.
 
-**Graceful shutdown.** On SIGINT/SIGTERM: `signal.NotifyContext` cancels `appCtx`.
-The HTTP server's goroutine wakes, disables keep-alives, sleeps `server.waitBeforeShutdown`
-(default 10 s — gives Kubernetes time to mark the pod NotReady), then calls
-`srv.Shutdown(30 s budget)`, which GOAWAYs HTTP/2 (including h2c) connections and waits
-for in-flight requests. The metrics server shuts down with a 5 s budget. The OTel tracer
-provider shuts down in a goroutine with a 5 s budget. `erpc.Init` blocks on
-`<-appCtx.Done()`, then waits for the HTTP drain to finish, then sleeps
-`server.waitAfterShutdown` (default 10 s) before returning, so the process lives up to
-`waitBeforeShutdown + 30 s + waitAfterShutdown` after the signal.
+**Graceful shutdown.** SIGINT or SIGTERM cancels `appCtx`. If the signal interrupts
+core startup, `Init` returns without opening listeners or waiting for a drain.
+Once eRPC is serving, readiness fails immediately and HTTP disables keep-alives.
+HTTP still accepts requests during `server.waitBeforeShutdown` (default 10 s).
+Then eRPC ends shared-port gRPC streams and gives HTTP up to 30 s to drain.
+The core keeps polling and serving requests until that drain ends.
+
+`Init` then cancels `coreCtx`, flushes integrity exporters and waits
+`server.waitAfterShutdown` (default 10 s). Tracer shutdown runs independently.
+Consensus exporters and the metrics server each have a 5 s shutdown budget after the wait.
 
 **pprof.** A `//go:build pprof` file registers standard `net/http/pprof` routes and
 starts a listener at `0.0.0.0:<port>` (default `6060`; override with `ERPC_PPROF_PORT`).
@@ -353,7 +354,7 @@ cardinality bounded:
 **4. Graceful shutdown for Kubernetes rolling deploys.** Both Kubernetes and PaaS
 production deployments use 30s for both shutdown windows. `waitBeforeShutdown` gives
 Kubernetes time to update endpoints before the server starts refusing connections;
-`waitAfterShutdown` lets in-flight requests drain. `INSTANCE_ID` via the downward API
+`waitAfterShutdown` gives exporters time to flush after HTTP drains. `INSTANCE_ID` via the downward API
 prevents `UpdatedBy` collisions across pods in shared-state writes:
 
 <ConfigTabs
@@ -530,7 +531,7 @@ the bootstrap interacts with the process environment.
     `metrics.enabled: true` explicitly. [<SourceLink file="common/defaults.go" lines="750-752" />]
 18. **gRPC shares the HTTP handler when both addresses resolve to the same port.** No
     separate `grpcServer.Start` goroutine runs. [<SourceLink file="erpc/init.go" lines="125" />]
-19. **Eager network bootstrap runs on `appCtx`; novel chains trigger the lazy path.**
+19. **Eager network bootstrap runs on `coreCtx`; novel chains trigger the lazy path.**
     Novel chain IDs arriving before bootstrap finishes block the request until init
     completes or the request context times out.
     [<SourceLink file="erpc/networks_registry.go" lines="195-212" />]
