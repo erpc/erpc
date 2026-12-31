@@ -143,7 +143,13 @@ type SvmStatePoller struct {
 	// (probeNoSignal polls move it neither way). healthy flips false at
 	// deadPollsBeforeUnhealthy, true on the first live poll. Guarded by pollMu.
 	consecutiveDeadPolls int
-	pollMu               sync.Mutex
+	// lastShredSlot is the last raw getMaxShredInsertSlot answer and
+	// shredMovedAtFinalized this upstream's FinalizedSlot() at the poll where
+	// that answer last changed (0 = not anchored yet). Together they tell a
+	// frozen watermark from a lagging one (see Poll). Guarded by pollMu.
+	lastShredSlot         int64
+	shredMovedAtFinalized int64
+	pollMu                sync.Mutex
 
 	// skipProcessed gates the getSlot(processed) probe
 	// (svm.skipProcessedSlotProbe, default false = poll): true skips the
@@ -561,9 +567,42 @@ func (e *SvmStatePoller) Poll(ctx context.Context) error {
 	// prevents skewed traffic-vs-shred comparisons from false-cordoning healthy
 	// upstreams or zeroing finalizedIndexingLag.
 	if shredSlot > 0 {
-		e.shredInsertSlot.Store(shredSlot)
-		if polledFinalized > 0 {
-			if fin := e.FinalizedSlot(); fin > 0 {
+		// A watermark that stopped moving while finality kept going bounds
+		// nothing: the node holds every slot it finalized. On a Firedancer-based
+		// client the answer has been seen to sit thousands of slots below the
+		// finalized slot for minutes, then jump to the tip and freeze again.
+		// Read as the indexed frontier, its lag grows with finality and pins
+		// getSlot(finalized) at the frozen value.
+		//
+		// A lagging indexer can also repeat an answer across polls (a slot that
+		// runs past the poll interval, a bursty commit), and there the growing
+		// lag is the right answer. The two are told apart by how far finality
+		// has moved since the answer last changed: only past
+		// finalizedIndexingLagFallback, the margin getSlot(finalized) already
+		// keeps for an indexer it knows nothing about, is the watermark read as
+		// unknown, as for a node without the method. The anchor is
+		// max(watermark, finalized when it last moved), so the switch never
+		// moves a single upstream's served slot backwards. An indexer whose
+		// real lag exceeds the margin and that also stops for longer than it
+		// is read as unknown too: sampling cannot tell it from a frozen one.
+		fin := e.FinalizedSlot()
+		repeated := shredSlot == e.lastShredSlot
+		if !repeated {
+			e.lastShredSlot = shredSlot
+			e.shredMovedAtFinalized = fin
+		} else if e.shredMovedAtFinalized == 0 {
+			// Anchor as soon as finalized is known, so a cold finalized probe
+			// never makes the first repeat look frozen.
+			e.shredMovedAtFinalized = fin
+		}
+		frozen := repeated && e.shredMovedAtFinalized > 0 &&
+			fin-max(shredSlot, e.shredMovedAtFinalized) > finalizedIndexingLagFallback
+		if frozen {
+			e.shredInsertSlot.Store(0)
+			e.finalizedIndexingLagKnown.Store(false)
+		} else {
+			e.shredInsertSlot.Store(shredSlot)
+			if polledFinalized > 0 && fin > 0 {
 				var idxLag int64
 				if fin > shredSlot {
 					idxLag = fin - shredSlot

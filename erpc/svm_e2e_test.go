@@ -968,6 +968,162 @@ func TestSvm_GetSlot_FinalizedIndexingLag_BlockFetchable(t *testing.T) {
 		"getBlock on the clamped slot must succeed")
 }
 
+// mockSvmShredWatermark answers getMaxShredInsertSlot on host with shred and
+// counts the calls, so a test can wait for a number of completed polls. It must
+// be registered before the util.SetupMocksForSvmStatePoller* mocks, which it
+// shadows for that method.
+func mockSvmShredWatermark(host string, shred int64) *atomic.Int32 {
+	var calls atomic.Int32
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), `"method":"getMaxShredInsertSlot"`) {
+				return false
+			}
+			calls.Add(1)
+			return true
+		}).
+		Reply(200).
+		BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, shred))
+	return &calls
+}
+
+// mockSvmGetBlockMustNotLeak fails the test if getBlock reaches host for slot.
+func mockSvmGetBlockMustNotLeak(t *testing.T, host string, slot int64) {
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			if r.URL.Host != host {
+				return false
+			}
+			body := util.SafeReadBody(r)
+			if strings.Contains(body, `"method":"getBlock"`) && strings.Contains(body, fmt.Sprintf("%d", slot)) {
+				t.Errorf("getBlock reached the upstream for slot %d, which getSlot(finalized) must not serve", slot)
+				return true
+			}
+			return false
+		}).
+		Reply(200).
+		BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":"Block not available for slot %d"}}`, slot))
+}
+
+// TestSvm_GetSlot_FinalizedIndexingLag_RepeatedWatermarkKeepsClamp: a lagging
+// indexer (getMaxShredInsertSlot 50 slots below finalized) whose answer repeats
+// across polls, while finality moves less than finalizedIndexingLagFallback past
+// it, is still a frontier: getSlot(finalized) stays at finalizedTip - 50 and
+// getBlock on it succeeds, instead of dropping to the 32-slot fallback.
+func TestSvm_GetSlot_FinalizedIndexingLag_RepeatedWatermarkKeepsClamp(t *testing.T) {
+	const (
+		host          = "svm-repeatshred-rpc1.localhost"
+		finalizedSlot = int64(10064)
+		shredSlot     = int64(10014) // lag 50
+	)
+
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	shredCalls := mockSvmShredWatermark(host, shredSlot)
+	gock.New("http://" + host).
+		Post("").
+		Persist().
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return r.URL.Host == host && strings.Contains(body, `"method":"getBlock"`) && strings.Contains(body, `10014`)
+		}).
+		Reply(200).
+		BodyString(`{"jsonrpc":"2.0","id":1,"result":{"blockhash":"safe-block-10014","parentSlot":10013}}`)
+	mockSvmGetBlockMustNotLeak(t, host, finalizedSlot)
+	mockSvmGetBlockMustNotLeak(t, host, finalizedSlot-32)
+	util.SetupMocksForSvmStatePollerWithShred(host, 10100, finalizedSlot, shredSlot)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	net, _ := setupTestSvmNetworkFinalized(t, ctx, []*common.UpstreamConfig{
+		svmUpstreamConfig("rpc1", host),
+	})
+
+	// A third getMaxShredInsertSlot call means the second poll has finished
+	// (Poll is serialised), so the watermark has repeated at least once.
+	require.Eventually(t, func() bool { return shredCalls.Load() >= 3 },
+		10*time.Second, 20*time.Millisecond, "state poller must poll at least twice")
+
+	slotResp, err := svmProjectForward(ctx, net, common.NewNormalizedRequest(
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`)))
+	require.NoError(t, err)
+	slotJrr, err := slotResp.JsonRpcResponse()
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("%d", shredSlot), string(slotJrr.GetResultBytes()),
+		"a repeated lagging watermark must keep its lag, not fall back to finalizedTip - 32")
+
+	blockResp, err := svmProjectForward(ctx, net, common.NewNormalizedRequest(
+		[]byte(`{"jsonrpc":"2.0","id":2,"method":"getBlock","params":[10014,{"commitment":"finalized","encoding":"jsonParsed","maxSupportedTransactionVersion":0}]}`)))
+	require.NoError(t, err)
+	blockJrr, err := blockResp.JsonRpcResponse()
+	require.NoError(t, err)
+	assert.Contains(t, string(blockJrr.GetResultBytes()), "safe-block-10014")
+}
+
+// TestSvm_GetSlot_FinalizedFrozenShredWatermark_NotACap: an upstream whose
+// getMaxShredInsertSlot answer stays put far below its finalized slot (seen on a
+// Firedancer-based client) must not pin getSlot(finalized) at that value. Once
+// finality has moved more than finalizedIndexingLagFallback past where the
+// watermark last moved (10000 -> 10064 here), the watermark reads as unknown and
+// the served slot falls back to finalizedTip - finalizedIndexingLagFallback, as
+// for a provider without the method.
+func TestSvm_GetSlot_FinalizedFrozenShredWatermark_NotACap(t *testing.T) {
+	const (
+		host          = "svm-frozenshred-rpc1.localhost"
+		firstFinal    = int64(10000)
+		finalizedSlot = int64(10064)
+		frozenShred   = int64(5000)
+	)
+
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	// One-shot finalized answer for the first poll, registered before every
+	// other mock so it is matched first; the persistent 10064 serves the rest.
+	gock.New("http://" + host).
+		Post("").
+		Times(1).
+		Filter(func(r *http.Request) bool {
+			body := util.SafeReadBody(r)
+			return r.URL.Host == host && strings.Contains(body, `"method":"getSlot"`) && strings.Contains(body, `finalized`)
+		}).
+		Reply(200).
+		BodyString(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":%d}`, firstFinal))
+	shredCalls := mockSvmShredWatermark(host, frozenShred)
+	util.SetupMocksForSvmStatePollerWithShred(host, 10100, finalizedSlot, frozenShred)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	net, upsReg := setupTestSvmNetworkFinalized(t, ctx, []*common.UpstreamConfig{
+		svmUpstreamConfig("rpc1", host),
+	})
+
+	var poller common.SvmStatePoller
+	for _, u := range upsReg.GetNetworkUpstreams(ctx, util.SvmNetworkId("", "mainnet-beta")) {
+		if sp := u.SvmStatePoller(); sp != nil && !sp.IsObjectNull() {
+			poller = sp
+		}
+	}
+	require.NotNil(t, poller)
+	require.Eventually(t, func() bool { return shredCalls.Load() >= 3 },
+		10*time.Second, 20*time.Millisecond, "state poller must poll at least twice")
+	require.Equal(t, finalizedSlot, poller.FinalizedSlot())
+	require.Zero(t, poller.ShredInsertSlot(), "a frozen watermark must read as unknown")
+
+	slotResp, err := svmProjectForward(ctx, net, common.NewNormalizedRequest(
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}`)))
+	require.NoError(t, err)
+	slotJrr, err := slotResp.JsonRpcResponse()
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("%d", finalizedSlot-32), string(slotJrr.GetResultBytes()),
+		"getSlot(finalized) must fall back to finalizedTip - 32, not stay at the frozen watermark %d", frozenShred)
+}
+
 // TestSvm_GetBlock_UnpinnedCommitment_SkewedRoots_ServedByLeadingUpstream is the
 // end-to-end proof for both halves of the availability-guard fix, on the
 // deployment shape that carries the traffic: no svm.commitment, and a client
