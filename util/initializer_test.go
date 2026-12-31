@@ -1296,9 +1296,8 @@ func TestBootstrapTask_SupersededAttemptCannotFinishNextAttempt(t *testing.T) {
 	}
 }
 
-// A failed attempt sets its terminal state before storing its error, so Wait
-// can observe the state while lastErr still holds the attempt-start nil. It
-// must still report a failure.
+// A retry can clear lastErr after Wait read a failed state, so Wait can
+// observe the state with no error. It must still report a failure.
 func TestBootstrapTask_WaitTerminalFailureWithoutErrorIsError(t *testing.T) {
 	for _, st := range []TaskState{TaskFailed, TaskTimedOut, TaskFatal} {
 		bt := NewBootstrapTask("t", nil)
@@ -1457,4 +1456,126 @@ func TestInitializer_FatalTaskDoesNotRestartAutoRetryLoop(t *testing.T) {
 		assert.False(t, init.autoRetryActive.Load(), "auto-retry loop must not restart for an already-fatal task")
 	}
 	assert.Equal(t, int32(1), runs.Load())
+}
+
+// runningAttemptWithBlockingCancel starts an attempt of a new task in init
+// whose cancellation blocks until release closes. cancelling closes once the
+// attempt is being cancelled.
+func runningAttemptWithBlockingCancel(t *testing.T, init *Initializer, name string) (task *BootstrapTask, cancelling, release chan struct{}) {
+	t.Helper()
+	task = NewBootstrapTask(name, nil)
+	_, started := task.startAttempt(TaskPending)
+	require.True(t, started)
+	task.createNewDoneChannel()
+	cancelling = make(chan struct{})
+	release = make(chan struct{})
+	task.ctxCancel.Store(context.CancelFunc(func() {
+		close(cancelling)
+		<-release
+	}))
+	init.tasks.Store(task.Name, task)
+	return task, cancelling, release
+}
+
+// MarkTaskAsFailed cancels the running attempt. A waiter woken by that
+// cancellation must already see the supplied error.
+func TestInitializer_MarkTaskAsFailedPublishesErrorBeforeCancelling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	init := setupInitializer(t, ctx, &InitializerConfig{TaskTimeout: time.Minute})
+	task, cancelling, release := runningAttemptWithBlockingCancel(t, init, "marked")
+	defer close(release)
+
+	want := errors.New("critical connection failure")
+	go init.MarkTaskAsFailed(task.Name, want)
+	select {
+	case <-cancelling:
+	case <-ctx.Done():
+		t.Fatal("MarkTaskAsFailed did not cancel the running attempt")
+	}
+
+	require.ErrorIs(t, task.Wait(ctx), want)
+	require.ErrorIs(t, init.Errors(), want)
+}
+
+// The reaper times out an overdue attempt. Its timeout must be published
+// before the attempt is cancelled, so the cancelled attempt's own result
+// cannot replace it.
+func TestInitializer_ReapPublishesTimeoutBeforeCancelling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	init := setupInitializer(t, ctx, &InitializerConfig{TaskTimeout: time.Second})
+	task, cancelling, release := runningAttemptWithBlockingCancel(t, init, "overdue")
+	defer close(release)
+	task.lastAttempt.Store(time.Now().Add(-2 * time.Second))
+
+	go init.reapOverdueRunningTasks()
+	select {
+	case <-cancelling:
+	case <-ctx.Done():
+		t.Fatal("the reaper did not cancel the overdue attempt")
+	}
+
+	require.Equal(t, TaskTimedOut, TaskState(task.state.Load()))
+	require.ErrorIs(t, task.Wait(ctx), context.DeadlineExceeded)
+}
+
+// A retry must not start while MarkTaskAsFailed is still cancelling the
+// attempt: it would clear the supplied error and run beside the old attempt.
+func TestInitializer_MarkTaskAsFailedCancelsBeforeRetryStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	init := setupInitializer(t, ctx, &InitializerConfig{TaskTimeout: time.Minute})
+	task, cancelling, release := runningAttemptWithBlockingCancel(t, init, "retried")
+
+	go init.MarkTaskAsFailed(task.Name, errors.New("critical connection failure"))
+	select {
+	case <-cancelling:
+	case <-ctx.Done():
+		t.Fatal("MarkTaskAsFailed did not cancel the running attempt")
+	}
+
+	retryStarted := make(chan struct{})
+	go func() {
+		task.startAttempt(TaskFailed)
+		close(retryStarted)
+	}()
+	select {
+	case <-retryStarted:
+		t.Error("a retry started before the failed attempt was cancelled")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-retryStarted:
+	case <-ctx.Done():
+		t.Fatal("the retry never started")
+	}
+}
+
+// An attempt marked failed before its cancel function is recorded has nothing
+// to cancel yet, so it must not run its task at all.
+func TestInitializer_AttemptFailedBeforeItRunsDoesNotRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	init := setupInitializer(t, ctx, &InitializerConfig{TaskTimeout: time.Minute})
+	ran := false
+	task := NewBootstrapTask("failed-early", func(context.Context) error {
+		ran = true
+		return nil
+	})
+	attemptID, ok := task.startAttempt(TaskPending)
+	require.True(t, ok)
+	doneCh := task.createNewDoneChannel()
+	init.tasks.Store(task.Name, task)
+
+	want := errors.New("critical connection failure")
+	init.MarkTaskAsFailed(task.Name, want)
+	var started sync.WaitGroup
+	started.Add(1)
+	init.runAttempt(task, doneCh, attemptID, &started)
+	started.Wait()
+
+	require.False(t, ran, "the failed attempt ran its task")
+	require.ErrorIs(t, task.Wait(ctx), want)
 }

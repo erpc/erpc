@@ -56,6 +56,7 @@ type BootstrapTask struct {
 	attempts     atomic.Int32
 	// attemptMu makes "claim Running + bump attempts" and "check attempt id +
 	// leave Running" atomic, so a superseded attempt cannot finish the next one.
+	// Every write of state holds it.
 	attemptMu sync.Mutex
 }
 
@@ -111,9 +112,8 @@ func (t *BootstrapTask) Wait(ctx context.Context) error {
 				return lastErr.err
 			}
 			if state != TaskSucceeded {
-				// The terminal state is set before its error is stored, so a
-				// failure can be observed with no error yet. Never report it
-				// as success.
+				// A retry can start, clearing the error, between the state
+				// read and the error read. Never report that as success.
 				return fmt.Errorf("task %s %s without a recorded error", t.Name, state)
 			}
 			return nil
@@ -156,6 +156,7 @@ func (t *BootstrapTask) startAttempt(from TaskState) (int32, bool) {
 	if !t.state.CompareAndSwap(int32(from), int32(TaskRunning)) {
 		return 0, false
 	}
+	t.lastErr.Store(wrappedError{err: nil})
 	t.lastAttempt.Store(time.Now())
 	return t.attempts.Add(1), true
 }
@@ -174,6 +175,18 @@ func (t *BootstrapTask) finishAttempt(attemptID int32, terminal TaskState, err e
 	}
 	// #nosec G115 - We know TaskState is small enough that int->int32 won't overflow
 	return t.state.CompareAndSwap(int32(TaskRunning), int32(terminal))
+}
+
+// setCancel records how to cancel attempt attemptID. It returns false when the
+// attempt has already ended, so it must not run.
+func (t *BootstrapTask) setCancel(attemptID int32, cancel context.CancelFunc) bool {
+	t.attemptMu.Lock()
+	defer t.attemptMu.Unlock()
+	if t.attempts.Load() != attemptID || TaskState(t.state.Load()) != TaskRunning {
+		return false
+	}
+	t.ctxCancel.Store(cancel)
+	return true
 }
 
 type InitializerConfig struct {
@@ -489,8 +502,6 @@ func (i *Initializer) attemptRemainingTasks(respectBackoff bool) []*BootstrapTas
 			}
 			// Attempt to swap from [Pending|Failed|Timeout] -> Running
 			if attemptID, ok := t.startAttempt(state); ok {
-				t.lastErr.Store(wrappedError{err: nil})
-
 				// Create a fresh done channel to signal this attempt's completion
 				doneCh := t.createNewDoneChannel()
 				tasksToRun = append(tasksToRun, t)
@@ -532,7 +543,11 @@ func (i *Initializer) runAttempt(bt *BootstrapTask, doneCh chan struct{}, attemp
 	}
 
 	tctx, cancel := context.WithTimeout(i.appCtx, i.conf.TaskTimeout)
-	bt.ctxCancel.Store(cancel)
+	if !bt.setCancel(attemptID, cancel) {
+		cancel()
+		started.Done()
+		return
+	}
 	started.Done()
 	err := bt.Fn(tctx)
 	if err == nil {
@@ -658,30 +673,28 @@ func (i *Initializer) reapOverdueRunningTasks() {
 	now := time.Now()
 	i.tasks.Range(func(_, value interface{}) bool {
 		t := value.(*BootstrapTask)
-		if TaskState(t.state.Load()) != TaskRunning {
-			return true
-		}
-		lastAttempt, _ := t.lastAttempt.Load().(time.Time)
-		if lastAttempt.IsZero() || now.Sub(lastAttempt) < i.conf.TaskTimeout {
-			return true
-		}
-		if cancel, ok := t.ctxCancel.Load().(context.CancelFunc); ok && cancel != nil {
-			cancel()
-		}
 		t.attemptMu.Lock()
-		if TaskState(t.state.Load()) == TaskRunning {
+		lastAttempt, _ := t.lastAttempt.Load().(time.Time)
+		overdue := TaskState(t.state.Load()) == TaskRunning &&
+			!lastAttempt.IsZero() && now.Sub(lastAttempt) >= i.conf.TaskTimeout
+		if overdue {
 			t.lastErr.Store(wrappedError{err: context.DeadlineExceeded})
 			t.lastFinished.Store(now)
-			if t.state.CompareAndSwap(int32(TaskRunning), int32(TaskTimedOut)) {
-				t.attemptMu.Unlock()
-				i.logger.Warn().
-					Str("task", t.Name).
-					Dur("runningFor", now.Sub(lastAttempt)).
-					Msg("initialization task timed out while still running; reaped for retry")
-				return true
+			t.state.Store(int32(TaskTimedOut))
+			// Cancelled after the timeout is published, so the attempt's own
+			// result cannot replace it, and under attemptMu, so no retry
+			// starts before the attempt is cancelled.
+			if cancel, ok := t.ctxCancel.Load().(context.CancelFunc); ok && cancel != nil {
+				cancel()
 			}
 		}
 		t.attemptMu.Unlock()
+		if overdue {
+			i.logger.Warn().
+				Str("task", t.Name).
+				Dur("runningFor", now.Sub(lastAttempt)).
+				Msg("initialization task timed out while still running; reaped for retry")
+		}
 		return true
 	})
 }
@@ -715,12 +728,14 @@ func (i *Initializer) MarkTaskAsFailed(name string, err error) {
 			t.lastErr.Store(wrappedError{err: err})
 			t.lastFinished.Store(time.Now())
 			previousState := TaskState(t.state.Swap(int32(TaskFailed)))
-			t.attemptMu.Unlock()
+			// Cancelled under attemptMu, so no retry starts before this
+			// attempt is cancelled.
 			if previousState == TaskRunning {
 				if ctxCancel, ok := t.ctxCancel.Load().(context.CancelFunc); ok && ctxCancel != nil {
 					ctxCancel()
 				}
 			}
+			t.attemptMu.Unlock()
 			return false
 		}
 		return true
