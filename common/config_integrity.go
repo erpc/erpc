@@ -156,7 +156,7 @@ func (c *IntegrityFollowConfig) IsEnabled() bool {
 // surface and the named profiles a request may select. It lives at the project
 // level (applies to all networks) and the network level (overrides).
 type IntegrityConfig struct {
-	IntegritySettings `yaml:",inline" json:",inline"`
+	IntegritySettings `yaml:",inline" json:",inline" tstype:",extends"`
 	// HeaderMode controls whether/how per-request X-ERPC-Integrity headers may
 	// adjust integrity: off | profiles | full. Defaults to off.
 	HeaderMode string `yaml:"headerMode,omitempty" json:"headerMode,omitempty"`
