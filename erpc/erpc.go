@@ -150,6 +150,7 @@ func NewERPC(
 	if err != nil {
 		return nil, err
 	}
+	projectRegistry.SetLogClientIP(cfg.Server != nil && cfg.Server.LogClientIP != nil && *cfg.Server.LogClientIP)
 
 	if peerMesh != nil || (cfg != nil && cfg.Mesh != nil) {
 		projectRegistry.AttachPeerMesh(peerMesh, cfg.Mesh)
