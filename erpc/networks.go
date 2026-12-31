@@ -2820,42 +2820,46 @@ func (n *Network) svmFinalizedRefreshWindow() time.Duration {
 	return health.FreshnessWindow(svm.DefaultPollInterval)
 }
 
-// SvmHighestLatestSlot returns the strict all-voter majority latest slot
-// across SVM upstreams. Used by CorroboratedHead and the processed getSlot
-// floor, where a quorum of voters is required.
+// SvmHighestLatestSlot returns the served latest slot across SVM upstreams:
+// common.PickServedTip at svm.servedTip.quorum. The default, a strict
+// all-voter majority, keeps a single fast/rogue upstream from inflating the
+// served tip. Used by CorroboratedHead (only at the majority quorum) and the
+// processed getSlot floor.
 func (n *Network) SvmHighestLatestSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestLatestSlot")
 	defer span.End()
-	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, false), common.ServedTipQuorumMajority).Tip
+	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, false), n.svmServedTipQuorum()).Tip
 	span.SetAttributes(attribute.Int64("highest_latest_slot", tip))
 	return tip
 }
 
-// SvmHighestFinalizedSlot returns the strict all-voter majority finalized slot
-// across SVM upstreams. Used by networkPostForward_getSlot, IsSlotProvenRooted,
-// and the slot-lag consensus filter — mirroring EVM's strict PickServedTip
-// majority quorum.
+// SvmHighestFinalizedSlot is the finalized-slot counterpart, at the same
+// quorum (strict all-voter majority by default, mirroring EVM's PickServedTip).
+// Used by networkPostForward_getSlot and IsSlotProvenRooted (the
+// maxFinalizedSlotLag filter uses svm.ReferenceFinalizedSlot instead).
+// Rejection gates want SvmHighestFinalizedSlotMax instead.
 func (n *Network) SvmHighestFinalizedSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestFinalizedSlot")
 	defer span.End()
-	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, true), common.ServedTipQuorumMajority).Tip
+	tip := common.PickServedTip(n.gatherSvmTipInputs(ctx, true), n.svmServedTipQuorum()).Tip
 	span.SetAttributes(attribute.Int64("highest_finalized_slot", tip))
 	return tip
 }
 
 // SvmRefreshFinalized wakes enough stale SVM peers on demand (mirroring EVM's
 // refreshFinalized / pollFinalized stepRound) to corroborate observedSlot under
-// the strict all-voter majority. Called when a live getSlot(finalized) answer
-// exceeds SvmHighestFinalizedSlot:
+// the served-tip quorum (svm.servedTip.quorum, strict majority by default).
+// Called when a live getSlot(finalized) answer exceeds SvmHighestFinalizedSlot:
 //   - Freshly polled peers (observed within FreshnessWindow(400ms) = 2s) are
 //     not re-polled, so short-debounce pools pay zero extra RPCs and a lone
 //     rogue upstream cannot trigger polling or inflate the tip.
 //   - Under a long statePollerDebounce (e.g. 1h) where idle backups hold stale
 //     startup snapshots, only the minimum number of peers needed to reach
-//     strict majority are polled (fastest RTT first, bounded by W, single-flight
+//     the quorum are polled (fastest RTT first, bounded by W, single-flight
 //     deduped per poller via CounterInt64.UpdateIfStale). Honest peers advance
-//     the corroborated majority; if a rogue upstream claims a bogus slot, the
-//     refreshed backups still cap it at the true majority.
+//     the served tip; if a rogue upstream claims a bogus slot, the refreshed
+//     backups still cap it at the quorum's tip (at quorum 1 nothing caps it,
+//     and no peer is polled).
 func (n *Network) SvmRefreshFinalized(ctx context.Context, observedSlot int64) {
 	if observedSlot <= 0 {
 		return
@@ -2900,7 +2904,7 @@ func (n *Network) SvmRefreshFinalized(ctx context.Context, observedSlot int64) {
 	if total <= 1 || len(below) == 0 {
 		return
 	}
-	lacks := common.ServedTipQuorumMajority.Of(total) - already
+	lacks := n.svmServedTipQuorum().Of(total) - already
 	if lacks <= 0 {
 		return
 	}
@@ -2947,6 +2951,15 @@ func (n *Network) SvmRefreshFinalized(ctx context.Context, observedSlot int64) {
 		}()
 	}
 	wg.Wait()
+}
+
+// svmServedTipQuorum is the quorum for the SVM served-tip ballots:
+// networks[*].svm.servedTip.quorum, majority when unset.
+func (n *Network) svmServedTipQuorum() common.ServedTipQuorum {
+	if n.cfg == nil {
+		return common.ServedTipQuorumMajority
+	}
+	return n.cfg.Svm.ServedTipQuorum()
 }
 
 // SvmHighestFinalizedSlotMax returns the MAX finalized root across SVM
@@ -3020,8 +3033,9 @@ func (n *Network) SvmEnforceBlockAvailability() bool {
 // uses MAX, not the majority (median) tip. This mirrors how EVM's
 // tryShortCircuitFutureBlock uses the max head across upstreams (not PickServedTip.Tip):
 // "never null out a block the most-ahead upstream actually has."
-// SvmHighestLatestSlot / SvmHighestFinalizedSlot remain median-based because
-// they advertise the chain head to clients — a different, conservative goal.
+// SvmHighestLatestSlot / SvmHighestFinalizedSlot remain quorum-based (majority
+// by default) because they advertise the chain head to clients — a different,
+// conservative goal.
 func (n *Network) SvmHighestIndexedSlot(ctx context.Context) int64 {
 	_, span := common.StartDetailSpan(ctx, "Network.SvmHighestIndexedSlot")
 	defer span.End()

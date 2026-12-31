@@ -845,16 +845,17 @@ func toInt64(v interface{}) (int64, bool) {
 // shape of every SDK call — forwarded into the dead band below.
 //
 // finalizedMax is the MAX finalized root across upstreams
-// (SvmHighestFinalizedSlotMax), never the majority tip. This is a REJECTION
+// (SvmHighestFinalizedSlotMax), never the served tip. This is a REJECTION
 // gate: its only job is to avoid short-circuiting a slot that SOME upstream can
-// serve, so the most-advanced upstream sets the bound. The majority tip
+// serve, so the most-advanced upstream sets the bound. The served tip
 // (SvmHighestFinalizedSlot) exists for the opposite purpose — advertising a
 // head to clients, where a lone rogue upstream must not inflate what we
 // promise. Using it here would null out blocks the leading upstream has already
 // rooted, exactly the failure SvmHighestIndexedSlot's MAX was chosen to avoid.
-// The two are consistent in the safe direction: we advertise no more than
-// min(finalizedMajority, indexedTip) and serve up to min(finalizedMax,
-// indexedTip), so every advertised slot is inside the served bound.
+// The two are consistent in the safe direction: we advertise the served
+// finalized tip minus the indexing lag and serve up to min(finalizedMax,
+// indexedTip), so every advertised slot is inside the served bound at every
+// quorum.
 //
 // Collapsing both cases to indexedTip (the historical behaviour) left a ~60-slot
 // band — finalized tip up to maxShredInsertSlot — in which finalized-commitment
@@ -1066,7 +1067,7 @@ func beyondPoolTip(ctx context.Context, n common.Network, slot uint64, commitmen
 	// band is where ~71% of getBlock requests died: forwarded by this guard,
 	// then rejected by every upstream.
 	//
-	// MAX, not the majority tip: see the rejection-gate rationale on the
+	// MAX, not the served tip: see the rejection-gate rationale on the
 	// getBlock guard. A zero value means UNKNOWN, never a literal bound —
 	// treating it as one would collapse the bound to 0 and gate every request.
 	tip := indexedTip
@@ -1324,14 +1325,15 @@ func networkPostForward_getSlot(ctx context.Context, network common.Network, nq 
 	// shred observation exists (cold poller or getMaxShredInsertSlot unsupported)
 	// fall back to finalizedTip - 32.
 	//
-	// finalizedTip here is the strict all-voter majority SvmHighestFinalizedSlot,
-	// matching EVM's PickServedTip majority contract: a lone rogue upstream must
-	// not inflate what we advertise. Under a long statePollerDebounce (e.g. 1h)
+	// finalizedTip here is SvmHighestFinalizedSlot, the served tip at
+	// svm.servedTip.quorum (strict all-voter majority by default, matching EVM's
+	// PickServedTip, so a lone rogue upstream cannot inflate what we advertise).
+	// Under a long statePollerDebounce (e.g. 1h)
 	// where idle backups still hold a stale startup snapshot, a fresh live answer
 	// above finalizedTip triggers SvmRefreshFinalized (mirroring EVM's
 	// refreshFinalized / pollFinalized stepRound) to poll only the minimum number
-	// of stale peers needed to corroborate the new finalized slot under strict
-	// majority. Every advertised slot stays at or below the getBlock guard's
+	// of stale peers needed to corroborate the new finalized slot under that
+	// quorum. Every advertised slot stays at or below the getBlock guard's
 	// pool-max bound.
 	const finalizedIndexingLagFallback = 32
 
