@@ -237,6 +237,21 @@ func (e *JsonRpcErrorExtractor) Extract(
 		return nil
 	}
 
+	// Classify provider method-unavailability messages ("<method> is not
+	// available on ...") as ErrEndpointUnsupported even when returned under a
+	// non--32601 code such as -32600 or -32000 (on non-429/non-5xx HTTP).
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 && code != svmCodeMethodNotFound {
+		reqMethod := ""
+		if nr != nil && nr.Request() != nil {
+			reqMethod, _ = nr.Request().Method()
+		}
+		if common.IsMethodNotAvailableMessage(reqMethod, msg) {
+			return common.NewErrEndpointUnsupported(
+				common.NewErrJsonRpcExceptionInternal(code, wireCode(common.JsonRpcErrorUnsupportedException), msg, nil, details),
+			)
+		}
+	}
+
 	switch code {
 	// --- Unsupported method ---------------------------------------------------
 	case svmCodeMethodNotFound:

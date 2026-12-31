@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -29,6 +30,18 @@ func HandleProjectPreForward(ctx context.Context, network common.Network, nq *co
 
 	if handled, resp, err := projectPreForward_localAnswer(ctx, network, nq, method); handled {
 		return true, resp, err
+	}
+
+	if common.IsCanonicalSvmMethod(method) && (network == nil || !hasStaticResponse(ctx, network, nq, method)) {
+		return true, nil, common.NewErrEndpointUnsupported(
+			common.NewErrJsonRpcExceptionInternal(
+				0,
+				common.JsonRpcErrorUnsupportedException,
+				fmt.Sprintf("The method %s does not exist/is not available", method),
+				nil,
+				nil,
+			),
+		)
 	}
 
 	switch strings.ToLower(method) {
