@@ -1701,6 +1701,70 @@ func TestExtractJsonRpcError_SimulateBlockGasLimitAndBaseFeeCap(t *testing.T) {
 			t.Fatalf("expected retryable toward network on eth_sendRawTransaction, got %v", err)
 		}
 	})
+
+	t.Run("eth_simulateV1 -38020, -38021, and -32603 block gas limit mismatch are non-retryable execution exceptions preserving code", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			code int
+			msg  string
+		}{
+			{
+				name: "-38020 block number invalid",
+				code: -38020,
+				msg:  "block numbers must be in order: 100 <= 100",
+			},
+			{
+				name: "-38021 block timestamp invalid",
+				code: -38021,
+				msg:  "block timestamps must be in order: 1700000000 <= 1700000000",
+			},
+			{
+				name: "-32603 block gas limit mismatch",
+				code: -32603,
+				msg:  "block gas limit 50000000 does not match expected 60000000",
+			},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_simulateV1","params":[],"id":1}`))
+				nr := common.NewNormalizedResponse().WithRequest(req)
+				r := &http.Response{StatusCode: 200, Header: http.Header{}}
+				jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.msg, ""))
+
+				err := ExtractJsonRpcError(r, nr, jr, nil)
+				if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+					t.Fatalf("expected ErrEndpointExecutionException, got %T: %v", err, err)
+				}
+				if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+					t.Fatalf("expected non-retryable, got %v", err)
+				}
+				var jre *common.ErrJsonRpcExceptionInternal
+				if !errors.As(err, &jre) || jre.NormalizedCode() != common.JsonRpcErrorNumber(tc.code) || jre.OriginalCode() != tc.code {
+					t.Fatalf("expected preserved code %d, got %#v", tc.code, jre)
+				}
+				if jre.Message != tc.msg {
+					t.Fatalf("expected preserved message %q, got %q", tc.msg, jre.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("eth_simulateV1 deterministic codes still retry on HTTP 429 and 5xx", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{429, 502, 503} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_simulateV1","params":[],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: status, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32603, "block gas limit 50000000 does not match expected 60000000", ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("HTTP %d must remain retryable toward network, got %T: %v", status, err, err)
+			}
+		}
+	})
 }
 
 type stubErrorVendor struct {

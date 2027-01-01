@@ -270,6 +270,79 @@ func TestNetwork_SimulateV1_EmptyInputIsNotRetried(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load(), "one attempt, then the call fails")
 }
 
+// Deterministic eth_simulateV1 validation errors (-38020 block number invalid,
+// -38021 block timestamp invalid, and -32603 block gas limit mismatch) must
+// fail fast after a single upstream attempt instead of amplifying across
+// configured retries and upstreams.
+func TestNetwork_SimulateV1_DeterministicValidationErrorsNotRetried(t *testing.T) {
+	cases := []struct {
+		name string
+		code int
+		msg  string
+	}{
+		{
+			name: "block gas limit mismatch -32603",
+			code: -32603,
+			msg:  "block gas limit 50000000 does not match expected 60000000",
+		},
+		{
+			name: "block number invalid -38020",
+			code: -38020,
+			msg:  "block numbers must be in order: 100 <= 100",
+		},
+		{
+			name: "block timestamp invalid -38021",
+			code: -38021,
+			msg:  "block timestamps must be in order: 1700000000 <= 1700000000",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			var calls atomic.Int32
+			for _, host := range []string{"rpc1.localhost", "rpc2.localhost"} {
+				host := host
+				gock.New("http://" + host).Post("").Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != host || !strings.Contains(util.SafeReadBody(r), `"eth_simulateV1"`) {
+							return false
+						}
+						calls.Add(1)
+						return true
+					}).
+					Reply(200).
+					JSON(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"error":   map[string]interface{}{"code": tc.code, "message": tc.msg},
+					})
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			network := setupSendRawTxTestNetworkWithRetry(t, ctx, &common.RetryPolicyConfig{
+				MaxAttempts: 6,
+				Delay:       common.Duration(10 * time.Millisecond),
+			})
+
+			_, err := network.Forward(ctx, common.NewNormalizedRequest([]byte(
+				`{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"blockOverrides":{"gasLimit":"0x2faf080"}}]},"latest"]}`)))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.msg, "the caller must see the node's reason")
+			assert.Equal(t, int32(1), calls.Load(), "one attempt, no retry amplification")
+
+			var jre *common.ErrJsonRpcExceptionInternal
+			require.ErrorAs(t, err, &jre)
+			assert.Equal(t, common.JsonRpcErrorNumber(tc.code), jre.NormalizedCode())
+			assert.Equal(t, tc.code, jre.OriginalCode())
+		})
+	}
+}
+
 // eth_simulateV1 uses the same per-upstream gas caps as eth_call for
 // best-effort routing and hedge waiting (using the larger of aggregate
 // explicit calls[].gas and blockOverrides.gasLimit as a routing hint, with
