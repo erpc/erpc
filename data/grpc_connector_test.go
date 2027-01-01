@@ -29,14 +29,34 @@ import (
 // does: each tag maps to a fixed block (number, timestamp).
 type bdsTestServer struct {
 	evm.UnimplementedRPCQueryServiceServer
-	chainID     uint64
-	chainErr    error
-	blocks      map[string][2]uint64
-	coldBlocks  map[string]bool
-	calls       atomic.Int64
-	mdMu        sync.Mutex
-	lastMD      metadata.MD
-	lastChainMD metadata.MD
+	chainID           uint64
+	chainErr          error
+	blocks            map[string][2]uint64
+	coldBlocks        map[string]bool
+	unimplementedTags map[string]bool
+	unimplMu          sync.RWMutex
+	calls             atomic.Int64
+	tagCalls          sync.Map // block param -> *atomic.Int64
+	mdMu              sync.Mutex
+	lastMD            metadata.MD
+	lastChainMD       metadata.MD
+}
+
+func (s *bdsTestServer) tagCallCount(tag string) int64 {
+	v, ok := s.tagCalls.Load(tag)
+	if !ok {
+		return 0
+	}
+	return v.(*atomic.Int64).Load()
+}
+
+func (s *bdsTestServer) setUnimplementedTag(tag string, unimpl bool) {
+	s.unimplMu.Lock()
+	if s.unimplementedTags == nil {
+		s.unimplementedTags = make(map[string]bool)
+	}
+	s.unimplementedTags[tag] = unimpl
+	s.unimplMu.Unlock()
 }
 
 func (s *bdsTestServer) recordMD(ctx context.Context) {
@@ -67,8 +87,17 @@ func (s *bdsTestServer) ChainId(ctx context.Context, _ *evm.ChainIdRequest) (*ev
 
 func (s *bdsTestServer) GetBlockByNumber(ctx context.Context, req *evm.GetBlockByNumberRequest) (*evm.GetBlockResponse, error) {
 	s.calls.Add(1)
+	bn := req.GetBlockNumber()
+	c, _ := s.tagCalls.LoadOrStore(bn, &atomic.Int64{})
+	c.(*atomic.Int64).Add(1)
 	s.recordMD(ctx)
-	if s.coldBlocks[req.GetBlockNumber()] {
+	s.unimplMu.RLock()
+	unimpl := s.unimplementedTags[bn]
+	s.unimplMu.RUnlock()
+	if unimpl {
+		return nil, status.Errorf(codes.Unimplemented, "block tag '%s' not supported", bn)
+	}
+	if s.coldBlocks[bn] {
 		md, _ := metadata.FromIncomingContext(ctx)
 		for _, v := range md.Get("x-read-tier") {
 			if v == "memory-only" {
@@ -474,4 +503,78 @@ func TestGrpcConnector_GetHeaders_AttachedOnlyOnGetsAndMapsMissingDataToMiss(t *
 	_, err = gcPinned.Get(context.Background(), ConnectorMainIndex, "evm:1:20", "rk", makeReq("0x14"))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"any"}, srv.snapshotMD().Get("x-read-tier"))
+}
+
+func TestGrpcConnector_UnsupportedBlockTagBackoff(t *testing.T) {
+	origTTL := grpcUnsupportedTagTTL
+	grpcUnsupportedTagTTL = 50 * time.Millisecond
+	t.Cleanup(func() { grpcUnsupportedTagTTL = origTTL })
+
+	srv := &bdsTestServer{
+		chainID: 1,
+		blocks: map[string][2]uint64{
+			"earliest": {10, 100},
+			"latest":   {500, 5_000},
+			"safe":     {450, 4_500},
+			"0x14":     {20, 2_000},
+		},
+		unimplementedTags: map[string]bool{
+			"safe":      true,
+			"finalized": true,
+		},
+	}
+	gc := newTestGrpcConnector(t, &common.GrpcConnectorConfig{Servers: []string{startBdsTestServer(t, srv)}})
+	ctx := context.Background()
+
+	makeBlockReq := func(param string) *common.NormalizedRequest {
+		req := common.NewNormalizedRequest([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["%s",false]}`, param,
+		)))
+		req.SetNetwork(fakeBlockNumberNetwork{})
+		return req
+	}
+
+	// 1. First Get("safe") hits gRPC once (UNIMPLEMENTED) and caches refusal as miss.
+	_, err := gc.Get(ctx, ConnectorMainIndex, "evm:1:safe", "rk", makeBlockReq("safe"))
+	require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "got %v", err)
+	assert.Equal(t, int64(1), srv.tagCallCount("safe"))
+
+	// 2. Subsequent Get("safe") calls skip gRPC completely (0 round trips).
+	for range 5 {
+		_, err = gc.Get(ctx, ConnectorMainIndex, "evm:1:safe", "rk", makeBlockReq("safe"))
+		require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "got %v", err)
+	}
+	assert.Equal(t, int64(1), srv.tagCallCount("safe"), "cached unsupported tag must skip gRPC round trips")
+
+	// 3. Concrete numeric block and supported "latest" still read through normally.
+	got, err := gc.Get(ctx, ConnectorMainIndex, "evm:1:20", "rk", makeBlockReq("0x14"))
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"number":"0x14"`)
+	got, err = gc.Get(ctx, ConnectorMainIndex, "evm:1:latest", "rk", makeBlockReq("latest"))
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"number":"0x1f4"`)
+
+	// 4. Head poller caches UNIMPLEMENTED on "finalized" and skips it on the next poll
+	// while still refreshing "earliest" and "latest".
+	gc.pollBlockHeadsOnce(ctx)
+	gc.pollBlockHeadsOnce(ctx)
+	assert.Equal(t, int64(1), srv.tagCallCount("finalized"), "poller must not re-dial unsupported finalized within TTL")
+	assert.Equal(t, int64(2), srv.tagCallCount("earliest"))
+
+	// 5. Client-side unmappable params (short address on eth_getBalance with "latest")
+	// must NOT poison the server-unsupported cache for (evm:1, eth_getBalance, "latest").
+	badBal := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xaa","latest"]}`))
+	badBal.SetNetwork(fakeBlockNumberNetwork{})
+	_, err = gc.Get(ctx, ConnectorMainIndex, "evm:1:latest", "rk", badBal)
+	require.True(t, common.HasErrorCode(err, common.ErrCodeRecordNotFound), "got %v", err)
+	assert.False(t, gc.isTagUnsupported("evm:1", "eth_getBalance", "latest", time.Now()),
+		"local unmappable params must not poison unsupported tag cache")
+
+	// 6. After TTL expiry, if the server adds "safe" support, Get re-probes, succeeds, and clears refusal.
+	time.Sleep(grpcUnsupportedTagTTL + 15*time.Millisecond)
+	srv.setUnimplementedTag("safe", false)
+	got, err = gc.Get(ctx, ConnectorMainIndex, "evm:1:safe", "rk", makeBlockReq("safe"))
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"number":"0x1c2"`)
+	assert.False(t, gc.isTagUnsupported("evm:1", "eth_getBlockByNumber", "safe", time.Now()))
 }

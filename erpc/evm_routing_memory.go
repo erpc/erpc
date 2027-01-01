@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -34,6 +35,7 @@ var (
 	missingBlockHashTTL  = 60 * time.Second
 	pendingTagOffFor     = 10 * time.Minute
 	pendingStreakWindow  = 1 * time.Minute
+	unsupportedTagOffFor = 10 * time.Minute
 	getLogsRangeLimitTTL = 10 * time.Minute
 )
 
@@ -198,6 +200,75 @@ func (p *pendingTagBackoff) noteMissing(upstreamId, method string, now time.Time
 	}
 	p.mu.Unlock()
 	return latched
+}
+
+// unsupportedTagBackoff tracks per-(upstream, method, blockTag) capability
+// refusals (server-returned ErrEndpointUnsupported on a literal wire block tag
+// such as "safe", "pending", "finalized", "latest", or "earliest"). Backing off
+// at (upstream, method, tag) granularity avoids repeating doomed calls against
+// upstreams whose allowMethods lists the method (or without auto-ignore) while
+// keeping concrete numeric block reads on the same upstream eligible. Zero
+// value is ready for use.
+type unsupportedTagBackoff struct {
+	active atomic.Bool
+	mu     sync.RWMutex
+	off    map[unsupportedTagKey]time.Time
+}
+
+type unsupportedTagKey struct {
+	upstreamId string
+	method     string
+	tag        string
+}
+
+func (u *unsupportedTagBackoff) hasEntries() bool {
+	return u.active.Load()
+}
+
+func (u *unsupportedTagBackoff) isOff(upstreamId, method, tag string, now time.Time) bool {
+	if tag == "" || !u.active.Load() {
+		return false
+	}
+	u.mu.RLock()
+	until, ok := u.off[unsupportedTagKey{upstreamId: upstreamId, method: method, tag: tag}]
+	u.mu.RUnlock()
+	return ok && now.Before(until)
+}
+
+func (u *unsupportedTagBackoff) noteUnsupported(upstreamId, method, tag string, now time.Time) (newlyLatched bool) {
+	if upstreamId == "" || method == "" || tag == "" {
+		return false
+	}
+	k := unsupportedTagKey{upstreamId: upstreamId, method: method, tag: tag}
+	u.mu.Lock()
+	if u.off == nil {
+		u.off = make(map[unsupportedTagKey]time.Time, 8)
+	}
+	prev, existed := u.off[k]
+	newlyLatched = !existed || !now.Before(prev)
+	u.off[k] = now.Add(unsupportedTagOffFor)
+	u.active.Store(true)
+	u.mu.Unlock()
+	return newlyLatched
+}
+
+func (u *unsupportedTagBackoff) noteSuccess(upstreamId, method, tag string) {
+	if tag == "" || !u.active.Load() {
+		return
+	}
+	k := unsupportedTagKey{upstreamId: upstreamId, method: method, tag: tag}
+	u.mu.RLock()
+	_, ok := u.off[k]
+	u.mu.RUnlock()
+	if !ok {
+		return
+	}
+	u.mu.Lock()
+	delete(u.off, k)
+	if len(u.off) == 0 {
+		u.active.Store(false)
+	}
+	u.mu.Unlock()
 }
 
 // parseBlockHash32 parses a 66-char "0x..." hex block hash into a 32-byte
@@ -387,6 +458,45 @@ func (n *Network) filterPendingSupported(ctx context.Context, req *common.Normal
 	var kept []common.Upstream
 	for i, u := range ups {
 		if n.pendingTagOff.isOff(u.Id(), method, now) {
+			if kept == nil {
+				kept = make([]common.Upstream, i, len(ups))
+				copy(kept, ups[:i])
+			}
+			continue
+		}
+		if kept != nil {
+			kept = append(kept, u)
+		}
+	}
+	if kept == nil || len(kept) == 0 {
+		return ups
+	}
+	return kept
+}
+
+// filterUnsupportedTag drops upstreams backed off for (method, wireTag) after a
+// server-returned ErrEndpointUnsupported, failing open when every candidate is
+// backed off or when the caller pinned UseUpstream.
+func (n *Network) filterUnsupportedTag(ctx context.Context, req *common.NormalizedRequest, method string, tagReads bool, ups []common.Upstream) []common.Upstream {
+	if n.cfg == nil || n.cfg.Architecture != common.ArchitectureEvm || len(ups) <= 1 || !n.unsupportedTagOff.hasEntries() {
+		return ups
+	}
+	if d := req.Directives(); d != nil && d.UseUpstream != "" {
+		return ups
+	}
+	wireTag := ""
+	if tagReads {
+		wireTag = "latest"
+	} else {
+		wireTag = common.EvmWireBlockTag(ctx, req)
+	}
+	if wireTag == "" {
+		return ups
+	}
+	now := time.Now()
+	var kept []common.Upstream
+	for i, u := range ups {
+		if n.unsupportedTagOff.isOff(u.Id(), method, wireTag, now) {
 			if kept == nil {
 				kept = make([]common.Upstream, i, len(ups))
 				copy(kept, ups[:i])

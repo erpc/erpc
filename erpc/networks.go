@@ -165,9 +165,10 @@ type Network struct {
 	// repeatedly return missing-data on "pending" requests; getLogsMaxRange
 	// remembers per-upstream eth_getLogs block-range limits learned from
 	// deterministic range-limit rejections.
-	blockHashes     blockHashIndex
-	pendingTagOff   pendingTagBackoff
-	getLogsMaxRange getLogsRangeMemory
+	blockHashes       blockHashIndex
+	pendingTagOff     pendingTagBackoff
+	unsupportedTagOff unsupportedTagBackoff
+	getLogsMaxRange   getLogsRangeMemory
 
 	// chainTracker is the network-wide tracker; intake feeds it from the
 	// sources, which the reconciler sets; taps read it and are the demand.
@@ -3980,16 +3981,41 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		resp, err = n.doForward(ctx, u, req, false, isHedgeAttempt)
 
 		if err != nil && !common.IsNull(err) {
-			// If upstream complains that the method is not supported let's dynamically add it ignoreMethods config
 			if common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
-				go u.IgnoreMethod(method)
+				wireTag := ""
+				if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
+					wireTag = common.EvmWireBlockTag(execSpanCtx, req)
+				}
+				if wireTag != "" {
+					// A tagged request refusal only proves (method, tag) is
+					// unsupported on this upstream — keep concrete numeric
+					// block reads eligible instead of ignoring the whole method.
+					if common.IsServerUnsupportedError(err) && n.unsupportedTagOff.noteUnsupported(u.Id(), method, wireTag, time.Now()) && n.logger != nil {
+						n.logger.Debug().
+							Str("network", n.Label()).
+							Str("upstream", u.Id()).
+							Str("method", method).
+							Str("tag", wireTag).
+							Dur("for", unsupportedTagOffFor).
+							Msg("unsupported block tag backoff: skipping upstream for method and tag")
+					}
+				} else {
+					// If upstream complains that the method is not supported let's dynamically add it ignoreMethods config
+					go u.IgnoreMethod(method)
+				}
 			}
 
 			lg.Debug().Object("response", resp).Err(err).Msgf("finished forwarding request to upstream with error")
 			return nil, err
 		}
 
-		lg.Debug().Object("response", resp).Msgf("finished forwarding request to upstream with success")
+		if resp != nil && !resp.IsObjectNull(ctx) && n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm && n.unsupportedTagOff.hasEntries() {
+			if wireTag := common.EvmWireBlockTag(execSpanCtx, req); wireTag != "" {
+				n.unsupportedTagOff.noteSuccess(u.Id(), method, wireTag)
+			}
+		}
+
+		lg.Debug().Object("response", resp).Err(err).Msgf("finished forwarding request to upstream with success")
 
 		return resp, err
 	}
@@ -6042,7 +6068,8 @@ func (n *Network) prepareCandidates(
 		}
 	}
 
-	return n.filterPendingSupported(ctx, req, method, upsList)
+	upsList = n.filterPendingSupported(ctx, req, method, upsList)
+	return n.filterUnsupportedTag(ctx, req, method, tagReads, upsList)
 }
 
 func (n *Network) shouldHandleMethod(req *common.NormalizedRequest, method string, upsList []common.Upstream) error {

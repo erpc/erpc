@@ -1750,9 +1750,16 @@ func (r *JsonRpcRequest) PeekByPath(path ...interface{}) (interface{}, error) {
 	if r == nil || len(r.Params) == 0 {
 		return nil, fmt.Errorf("cannot peek path on empty params")
 	}
+	return peekParamsByPath(r.Params, path...)
+}
+
+func peekParamsByPath(params []interface{}, path ...interface{}) (interface{}, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("cannot peek path on empty params")
+	}
 
 	// Start with params array as current value
-	var current interface{} = r.Params
+	var current interface{} = params
 
 	// Traverse through path elements
 	for _, p := range path {
