@@ -710,6 +710,8 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		if strings.Contains(ml, "existing transaction had higher priority") ||
 			strings.Contains(ml, "newer transaction had higher priority") ||
 			strings.Contains(ml, "transaction fee too low") ||
+			strings.Contains(ml, "insufficient fee") ||
+			strings.Contains(ml, "invalid gas price") ||
 			strings.Contains(ml, "underpriced") ||
 			strings.EqualFold(strings.TrimSpace(err.Message), "rejected") {
 			execErr := common.NewErrEndpointExecutionException(
@@ -744,9 +746,9 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 
 		// Monad reports the same condition as "reserve balance violation" from
 		// eth_call and eth_fillTransaction (it replaced "insufficient balance").
-		if strings.Contains(msg, "insufficient funds") ||
-			strings.Contains(msg, "insufficient balance") ||
-			strings.Contains(msg, "reserve balance violation") {
+		if strings.Contains(ml, "insufficient funds") ||
+			strings.Contains(ml, "insufficient balance") ||
+			strings.Contains(ml, "reserve balance violation") {
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),
@@ -789,16 +791,17 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		//----------------------------------------------------------------
 
 		if code == common.JsonRpcErrorTransactionRejected ||
-			strings.Contains(msg, "out of gas") ||
-			strings.Contains(msg, "gas too low") ||
-			strings.Contains(msg, "gas required exceeds allowance") ||
+			strings.Contains(ml, "out of gas") ||
+			strings.Contains(ml, "gas too low") ||
+			strings.Contains(ml, "gas limit too low") ||
+			strings.Contains(ml, "gas required exceeds allowance") ||
 			strings.Contains(ml, "less than block base fee") ||
-			strings.Contains(msg, "IntrinsicGas") ||
+			strings.Contains(ml, "intrinsicgas") ||
 			// go-ethereum's --rpc.txfeecap: "tx fee (X ether) exceeds the
 			// configured cap (Y ether)". Node configuration, so another
 			// upstream may accept the broadcast; as a server-side exception
 			// one send asked every upstream again on each retry (24 calls).
-			strings.Contains(msg, "exceeds the configured cap") {
+			strings.Contains(ml, "exceeds the configured cap") {
 
 			execErr := common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
@@ -1061,17 +1064,33 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		}
 
 		//----------------------------------------------------------------
-		// "Malformed transaction" errors (invalid RLP encoding, truncated data, etc.)
-		// These indicate the raw transaction bytes are invalid - not retryable
+		// "Malformed transaction" errors (invalid RLP encoding, truncated data,
+		// decoding failures, invalid transaction signatures).
+		// These indicate the raw transaction bytes are invalid - not retryable.
 		//----------------------------------------------------------------
 
-		if strings.Contains(ml, "typed transaction too short") ||
+		isSendRawTx := false
+		if nr != nil && nr.Request() != nil {
+			if m, _ := nr.Request().Method(); strings.EqualFold(m, "eth_sendRawTransaction") {
+				isSendRawTx = true
+			}
+		}
+
+		if r.StatusCode != 401 && r.StatusCode != 403 && (strings.Contains(ml, "typed transaction too short") ||
 			strings.Contains(ml, "transaction too short") ||
 			strings.Contains(ml, "rlp: expected input list") ||
 			strings.Contains(ml, "rlp: input string too short") ||
 			strings.Contains(ml, "rlp: value size exceeds") ||
+			strings.Contains(ml, "invalid rlp") ||
+			strings.Contains(ml, "transaction decoding error") ||
+			strings.Contains(ml, "failed to decode signed transaction") ||
+			strings.Contains(ml, "failed to decode transaction") ||
+			strings.Contains(ml, "reading transaction object failed") ||
+			strings.Contains(ml, "couldn't get address from rawtx") ||
+			strings.Contains(ml, "transaction signature is invalid") ||
+			(isSendRawTx && strings.Contains(ml, "invalid signature")) ||
 			strings.Contains(ml, "invalid transaction") ||
-			strings.Contains(ml, "transaction type not supported") {
+			strings.Contains(ml, "transaction type not supported")) {
 			return common.NewErrEndpointClientSideException(
 				common.NewErrJsonRpcExceptionInternal(
 					int(code),

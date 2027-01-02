@@ -1718,3 +1718,120 @@ type stubErrorUpstream struct {
 }
 
 func (u *stubErrorUpstream) Vendor() common.Vendor { return u.vendor }
+
+func TestExtractJsonRpcError_SendRawTxCaseInsensitiveAndMalformed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("case-insensitive insufficient funds/balance stays terminal on sendRawTransaction", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"Insufficient funds for gas * price + value",
+			"Insufficient balance",
+			"Reserve balance violation",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+				t.Fatalf("msg=%q: expected ErrEndpointExecutionException, got %T: %v", msg, err, err)
+			}
+			if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("msg=%q: expected non-retryable, got %v", msg, err)
+			}
+		}
+	})
+
+	t.Run("case-insensitive gas limits and node-local fee rejections normalize as execution exceptions", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			code    int
+			message string
+		}{
+			{-32000, "Out of gas"},
+			{-32000, "Gas too low"},
+			{-32000, "Gas limit too low"},
+			{-32000, "Intrinsic gas too low"},
+			{-32000, "Gas required exceeds allowance (0)"},
+			{-32000, "Tx fee (10.0 ether) exceeds the configured cap (1.0 ether)"},
+			{-32000, ": insufficient fee"},
+			{-32000, "invalid gas price. It must be set to value greater than or equal to baseFee"},
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) {
+				t.Fatalf("msg=%q: expected ErrEndpointExecutionException, got %T: %v", tc.message, err, err)
+			}
+			if common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("msg=%q: expected non-retryable toward same upstream, got %v", tc.message, err)
+			}
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("msg=%q: expected retryable toward other upstreams on eth_sendRawTransaction, got %v", tc.message, err)
+			}
+		}
+	})
+
+	t.Run("deterministic malformed raw transaction and decoding rejections are terminal client-side", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			code    int
+			message string
+		}{
+			{-32000, "Invalid RLP."},
+			{-32602, "Transaction decoding error"},
+			{-32602, "failed to decode signed transaction"},
+			{-32602, "failed to decode transaction"},
+			{-32600, "reading transaction object failed - rawTx: 0x00"},
+			{-32600, "couldn't get address from rawTx: error getting from"},
+			{-32000, "Transaction signature is invalid"},
+			{-32000, "invalid signature"},
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x00"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(tc.code, tc.message, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+				t.Fatalf("msg=%q: expected ErrEndpointClientSideException, got %T: %v", tc.message, err, err)
+			}
+			if common.IsRetryableTowardNetwork(err) || common.IsRetryableTowardsUpstream(err) {
+				t.Fatalf("msg=%q: expected terminal non-retryable, got %v", tc.message, err)
+			}
+		}
+	})
+
+	t.Run("HTTP 401/403 invalid signature stays ErrEndpointUnauthorized", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{401, 403} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x00"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: status, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, "Invalid signature", ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointUnauthorized) {
+				t.Fatalf("status=%d: expected ErrEndpointUnauthorized, got %T: %v", status, err, err)
+			}
+		}
+	})
+
+	t.Run("non-sendRawTransaction bare invalid signature does not classify as malformed tx", func(t *testing.T) {
+		t.Parallel()
+		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"eth_call","params":[],"id":1}`))
+		nr := common.NewNormalizedResponse().WithRequest(req)
+		r := &http.Response{StatusCode: 200, Header: http.Header{}}
+		jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, "invalid signature", ""))
+
+		err := ExtractJsonRpcError(r, nr, jr, nil)
+		if common.HasErrorCode(err, common.ErrCodeEndpointClientSideException) {
+			t.Fatalf("expected eth_call bare invalid signature not to match sendRawTransaction client-side rule, got %v", err)
+		}
+	})
+}
