@@ -1718,3 +1718,49 @@ type stubErrorUpstream struct {
 }
 
 func (u *stubErrorUpstream) Vendor() common.Vendor { return u.vendor }
+
+func TestExtractJsonRpcError_TxShorthandNotFoundMissingData(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tx shorthand not found classifies as ErrEndpointMissingData", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"GetTxByEthHash 0x8e0fca29ef7f8896b7031856916f0e36e444eb03f6387dbda0b3f6e5dd2cc7ec: ethereum tx not found",
+			"tx not found",
+			"Tx 0x1234 not found",
+			"tx does not exist",
+			"requested tx not available",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceTransaction","params":["0x8e0fca29ef7f8896b7031856916f0e36e444eb03f6387dbda0b3f6e5dd2cc7ec"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if !common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+				t.Fatalf("msg=%q: expected ErrEndpointMissingData, got %T: %v", msg, err, err)
+			}
+			if !common.IsRetryableTowardNetwork(err) {
+				t.Fatalf("msg=%q: expected retryable toward other upstreams, got %v", msg, err)
+			}
+		}
+	})
+
+	t.Run("non-tx or disabled messages do not misclassify as missing data", func(t *testing.T) {
+		t.Parallel()
+		for _, msg := range []string{
+			"tx pool is disabled",
+			"context not found",
+		} {
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","method":"debug_traceTransaction","params":["0x1234"],"id":1}`))
+			nr := common.NewNormalizedResponse().WithRequest(req)
+			r := &http.Response{StatusCode: 200, Header: http.Header{}}
+			jr := common.MustNewJsonRpcResponse(1, nil, common.NewErrJsonRpcExceptionExternal(-32000, msg, ""))
+
+			err := ExtractJsonRpcError(r, nr, jr, nil)
+			if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
+				t.Fatalf("msg=%q: did not expect ErrEndpointMissingData, got %T: %v", msg, err, err)
+			}
+		}
+	})
+}
