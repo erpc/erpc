@@ -279,6 +279,7 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 5 | status 429, "Too many requests", "rate limit", "has exceeded", "limit exceeded", "queue size exceeded", etc. | `ErrEndpointCapacityExceeded` | −32005 | no | yes |
 | 6 | Block-tag unsupported ("pending block is not available", "safe block not found", "finalized is not a supported", etc.) | `ErrEndpointClientSideException` | −32600 | yes | yes (deliberately retryable) |
 | 7 | Missing-data patterns ("missing trie node", "unknown block", "header not found", "transaction not found", "no historical rpc", etc.) | `ErrEndpointMissingData` | −32014 | yes | yes |
+| 7a | State-reader capability refusal ("whose answers this reader does not hold") | `ErrEndpointMissingData` (`permanentMissingData`) | −32014 | no | yes (in-sweep only) |
 | 7b | "gas exhausted during precompiled contract execution" (HyperEVM node without HyperCore state for the requested block), any method except `eth_sendRawTransaction` — **must precede rule 14** | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 8 | "execution timeout" | `ErrEndpointServerSideException` | −32015 | yes | yes |
 | 9 | Reverts: "reverted", "VM execution error", "VM Exception", "intrinsic gas too high", reth `RevertError { output: Some(0x…) \| None }` (−32603, no `data`; the `0x…` bytes become `data`) | `ErrEndpointExecutionException` | 3 | no | no (yes for `eth_sendRawTransaction`) |

@@ -380,6 +380,28 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		// "Known missing data" errors
 		//----------------------------------------------------------------
 
+		// Deterministic state-reader capability refusal: the reader explicitly
+		// reports that it does not hold answers for the requested state subset.
+		// Mark as permanent missing-data so the sweep still fails over once to
+		// remaining upstreams, while never retrying this upstream or triggering
+		// post-sweep catch-up retries.
+		if strings.Contains(ml, "whose answers this reader does not hold") {
+			md := common.NewErrEndpointMissingData(
+				common.NewErrJsonRpcExceptionInternal(
+					int(code),
+					common.JsonRpcErrorMissingData,
+					err.Message,
+					nil,
+					details,
+				),
+				upstream,
+			)
+			if me, ok := md.(*common.ErrEndpointMissingData); ok {
+				me.WithPermanentMissingData(true)
+			}
+			return md
+		}
+
 		if IsMissingDataError(err) {
 			return common.NewErrEndpointMissingData(
 				common.NewErrJsonRpcExceptionInternal(
