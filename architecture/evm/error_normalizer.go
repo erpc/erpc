@@ -940,6 +940,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 				strings.Contains(msg, "Block") ||
 				strings.Contains(msg, "transaction") ||
 				strings.Contains(msg, "Transaction") ||
+				(!strings.Contains(ml, "disabled") && (strings.HasPrefix(ml, "tx ") || strings.Contains(ml, " tx "))) ||
 				strings.Contains(msg, "state") ||
 				strings.Contains(msg, "State") {
 				return common.NewErrEndpointMissingData(
