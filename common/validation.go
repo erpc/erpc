@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -73,6 +74,58 @@ func (c *Config) Validate() error {
 			if err := pool.Validate(); err != nil {
 				return err
 			}
+		}
+	}
+	if c.Shared != nil {
+		if err := c.Shared.Validate(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SharedConfig) Validate(c *Config) error {
+	if s == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Auth)) {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("shared.auth entry name must not be empty")
+		}
+		authCfg := s.Auth[name]
+		if authCfg == nil {
+			return fmt.Errorf("shared.auth['%s'] must not be empty", name)
+		}
+		if err := authCfg.Validate(); err != nil {
+			return fmt.Errorf("shared.auth['%s']: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.NetworkDefaults)) {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("shared.networkDefaults entry name must not be empty")
+		}
+		ndCfg := s.NetworkDefaults[name]
+		if ndCfg == nil {
+			return fmt.Errorf("shared.networkDefaults['%s'] must not be empty", name)
+		}
+		if err := ndCfg.Validate(); err != nil {
+			return fmt.Errorf("shared.networkDefaults['%s']: %w", name, err)
+		}
+		for i, fs := range ndCfg.Failsafe {
+			if fs == nil {
+				continue
+			}
+			if err := fs.Validate(); err != nil {
+				return fmt.Errorf("shared.networkDefaults['%s'].failsafe[%d]: %w", name, i, err)
+			}
+		}
+		if ndCfg.SelectionPolicy != nil {
+			if err := ndCfg.SelectionPolicy.Validate(); err != nil {
+				return fmt.Errorf("shared.networkDefaults['%s'].selectionPolicy: %w", name, err)
+			}
+		}
+		if ndCfg.RateLimitBudget != "" && c != nil && !c.HasRateLimiterBudget(ndCfg.RateLimitBudget) {
+			return fmt.Errorf("shared.networkDefaults['%s'].rateLimitBudget '%s' does not exist in config.rateLimiters", name, ndCfg.RateLimitBudget)
 		}
 	}
 	return nil
@@ -922,6 +975,12 @@ func (p *MemoryConnectorConfig) Validate() error {
 func (p *ProjectConfig) Validate(c *Config) error {
 	if p.Id == "" {
 		return fmt.Errorf("project id is required")
+	}
+	if p.AuthRef != "" {
+		return fmt.Errorf("project '%s': unresolved authRef '%s' (call ResolveSharedRefs or SetDefaults before Validate)", p.Id, p.AuthRef)
+	}
+	if p.NetworkDefaultsRef != "" {
+		return fmt.Errorf("project '%s': unresolved networkDefaultsRef '%s' (call ResolveSharedRefs or SetDefaults before Validate)", p.Id, p.NetworkDefaultsRef)
 	}
 	if len(p.Providers) > 0 {
 		existingIds := make(map[string]bool)

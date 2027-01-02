@@ -352,11 +352,20 @@ export interface Config {
   admin?: AdminConfig;
   database?: DatabaseConfig;
   mesh?: MeshConfig;
+  shared?: SharedConfig;
   projects?: (ProjectConfig | undefined)[];
   rateLimiters?: RateLimiterConfig;
   metrics?: MetricsConfig;
   proxyPools?: (ProxyPoolConfig | undefined)[];
   tracing?: TracingConfig;
+}
+/**
+ * SharedConfig defines top-level named configuration profiles that projects
+ * can reference by name via projects[].authRef and projects[].networkDefaultsRef.
+ */
+export interface SharedConfig {
+  auth?: { [key: string]: AuthConfig | undefined};
+  networkDefaults?: { [key: string]: NetworkDefaults | undefined};
 }
 export interface ServerConfig {
   listenV4?: boolean;
@@ -891,11 +900,13 @@ export interface PostgreSQLIAMAuthConfig {
 export interface ProjectConfig {
   id: string;
   auth?: AuthConfig;
+  authRef?: string;
   cors?: CORSConfig;
   providers?: (ProviderConfig | undefined)[];
   upstreamDefaults?: UpstreamConfig;
   upstreams?: (UpstreamConfig | undefined)[];
   networkDefaults?: NetworkDefaults;
+  networkDefaultsRef?: string;
   networks?: (NetworkConfig | undefined)[];
   rateLimitBudget?: string;
   /**

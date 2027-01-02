@@ -1,0 +1,417 @@
+---
+title: Shared profiles
+description: Define auth and networkDefaults once at the config root and reference them by name from any number of projects.
+---
+
+import { LLMsTxtLink, AISection, ConfigTabs, SourceLink, PromptExample } from "../../components";
+
+<LLMsTxtLink />
+
+# Shared profiles
+
+When one eRPC deployment serves dozens of projects, repeating the same authentication
+strategies and network failsafe defaults inside every project bloats your config and makes
+fleet-wide updates error-prone. Define named profiles once under top-level `shared:` and
+reference them by name from each project — every referenced project receives its own
+independent copy at load time, with inline overrides still working wherever a project needs
+something custom.
+
+## Quick taste
+
+Define a shared auth profile and network-defaults profile once, then reference them from
+multiple projects:
+
+<ConfigTabs
+  path="shared"
+  focusYaml="1-19,22-24,29-31"
+  focusTs="1-16,19-21,25-27"
+  yaml={`# define reusable profiles once at the config root
+shared:
+  auth:
+    standard:
+      strategies:
+        - type: secret
+          secret:
+            id: backend
+            value: \${API_SECRET}
+  networkDefaults:
+    evm-standard:
+      failsafe:
+        - matchMethod: "*"
+          timeout:
+            duration: 15s
+          retry:
+            maxAttempts: 3
+            delay: 100ms
+
+projects:
+  - id: eth-mainnet
+    # reference shared profiles by name instead of repeating them
+    authRef: standard
+    networkDefaultsRef: evm-standard
+    networks:
+      - architecture: evm
+        evm: { chainId: 1 }
+  - id: arb-mainnet
+    # another project reusing the exact same profiles
+    authRef: standard
+    networkDefaultsRef: evm-standard
+    networks:
+      - architecture: evm
+        evm: { chainId: 42161 }`}
+  ts={`// define reusable profiles once at the config root
+shared: {
+  auth: {
+    standard: {
+      strategies: [{
+        type: "secret",
+        secret: { id: "backend", value: process.env.API_SECRET },
+      }],
+    },
+  },
+  networkDefaults: {
+    "evm-standard": {
+      failsafe: [{
+        matchMethod: "*",
+        timeout: { duration: "15s" },
+        retry: { maxAttempts: 3, delay: "100ms" },
+      }],
+    },
+  },
+},
+projects: [
+  {
+    id: "eth-mainnet",
+    // reference shared profiles by name instead of repeating them
+    authRef: "standard",
+    networkDefaultsRef: "evm-standard",
+    networks: [{ architecture: "evm", evm: { chainId: 1 } }],
+  },
+  {
+    id: "arb-mainnet",
+    // another project reusing the exact same profiles
+    authRef: "standard",
+    networkDefaultsRef: "evm-standard",
+    networks: [{ architecture: "evm", evm: { chainId: 42161 } }],
+  },
+]`}
+/>
+
+## Agent reference
+
+Copy one of these prompts into your AI agent session (Claude Code, Cursor, …) — each one
+points the agent at this page's machine-readable reference so it can do the work correctly:
+
+<PromptExample
+	n={1}
+	title="deduplicate repeated auth and networkDefaults across projects"
+	defaultOpen
+	prompt={`My eRPC config repeats the same auth strategies and networkDefaults failsafe
+blocks across many projects. Refactor my eRPC config to move the repeated blocks under
+top-level shared.auth and shared.networkDefaults, and replace the project copies with
+authRef and networkDefaultsRef while keeping any project-specific inline configs intact.
+Read the full reference first: https://docs.erpc.cloud/config/shared.llms.txt`}
+/>
+
+<PromptExample
+	n={2}
+	title="add a second shared networkDefaults profile for a subset of projects"
+	prompt={`Create a separate shared.networkDefaults profile in my eRPC config for
+high-throughput archive projects with tighter timeouts and a higher maxClientBatchSize,
+and switch those projects to reference it via networkDefaultsRef without changing the
+remaining projects. Reference: https://docs.erpc.cloud/config/shared.llms.txt`}
+/>
+
+<PromptExample
+	n={3}
+	title="troubleshoot shared profile startup validation errors"
+	prompt={`My eRPC startup failed with an error about authRef, networkDefaultsRef, or
+an entry under shared. Inspect my eRPC config against the shared-profile resolution and
+validation rules (mutual exclusion, unknown refs, unused invalid entries) and fix the
+mismatch. Reference: https://docs.erpc.cloud/config/shared.llms.txt`}
+/>
+
+<AISection
+	title="Shared profiles — full agent reference"
+	hint="Complete schema, load-time resolution order, cloning guarantees, edge cases, and source links."
+>
+
+### How it works
+
+Top-level `shared:` is a named registry modeled after `rateLimiters.budgets` and
+`proxyPools`. It holds two maps:
+
+- `shared.auth.<name>` — full `AuthConfig` blocks (`strategies: [...]`).
+- `shared.networkDefaults.<name>` — full `NetworkDefaults` blocks (`failsafe`,
+  `selectionPolicy`, `directiveDefaults`, `evm`, `svm`, `rateLimitBudget`, `multiplexing`,
+  `cacheKeySuffix`, `failover`, `maxClientBatchSize`).
+
+Projects opt in by setting `projects[].authRef` and/or `projects[].networkDefaultsRef` to
+the matching profile name. Resolution happens in `Config.ResolveSharedRefs()` inside
+`LoadConfig` **before** `LegacyTranslateFn`, `SetDefaults`, and `Validate` (and again
+idempotently at the top of `Config.SetDefaults` for callers that construct `*common.Config`
+in Go without calling `LoadConfig`).
+
+For each project referencing a profile:
+
+1. Mutual exclusion is enforced: setting both `auth` and `authRef` (or both
+   `networkDefaults` and `networkDefaultsRef`) on the same project fails startup.
+2. The profile name is looked up in `shared.auth` or `shared.networkDefaults`. Unknown,
+   blank, or empty/nil entries fail startup immediately.
+3. The referenced struct is **deep-cloned** (`deepClone`) into `project.Auth` /
+   `project.NetworkDefaults`, and the `*Ref` field is cleared to `""`.
+4. Project-level `SetDefaults` then applies `project.NetworkDefaults` to every network
+   (including per-network overrides) and defaults `project.Auth` identically to an inline
+   block.
+5. After project resolution, `SharedConfig.SetDefaults()` and `SharedConfig.Validate(c)`
+   default and validate **every** entry in `shared.auth` and `shared.networkDefaults`,
+   including entries not yet referenced by any project.
+
+Because resolution produces independent deep copies and clears the `*Ref` fields, a config
+using `shared:` has exact runtime parity with the equivalent expanded inline config, and
+dumped configs (`dump-config`) remain valid to reload.
+
+### Config schema
+
+Structs live at <SourceLink file="common/config.go" lines="41-80" /> (`Config`,
+`SharedConfig`) and <SourceLink file="common/config.go" lines="829-840" />
+(`ProjectConfig`). Defaults are applied at <SourceLink file="common/defaults.go" lines="50-53" />
+and <SourceLink file="common/defaults.go" lines="195-218" />; validation runs at
+<SourceLink file="common/validation.go" lines="79-132" /> and
+<SourceLink file="common/validation.go" lines="975-984" />.
+
+| Dotted path | Type | Default | Behavior / interactions |
+|---|---|---|---|
+| `shared` | `*SharedConfig` | `nil` (disabled) | Optional top-level registry of named reusable profiles. Omitted when nil on serialization. Source: <SourceLink file="common/config.go" lines="49" /> |
+| `shared.auth` | `map[string]*AuthConfig` | `nil` | Map of profile name → full `AuthConfig` (same schema as `projects[].auth`). Keys must be non-empty/non-blank and values must be non-nil valid `AuthConfig` blocks. Source: <SourceLink file="common/config.go" lines="77-80" />, <SourceLink file="common/validation.go" lines="91-102" /> |
+| `shared.networkDefaults` | `map[string]*NetworkDefaults` | `nil` | Map of profile name → full `NetworkDefaults` (same schema as `projects[].networkDefaults`, including legacy single-object `failsafe:` back-compat). Keys must be non-empty/non-blank and values must be non-nil valid `NetworkDefaults` blocks. Source: <SourceLink file="common/config.go" lines="77-80" />, <SourceLink file="common/validation.go" lines="103-130" /> |
+| `projects[].authRef` | `string` | `""` (none) | Names a profile in `shared.auth`. Mutually exclusive with `projects[].auth`. Resolved into an independent deep clone of `shared.auth[name]` before `SetDefaults` and cleared after resolution. Source: <SourceLink file="common/config.go" lines="832" />, <SourceLink file="common/shared_refs.go" lines="33-53" /> |
+| `projects[].networkDefaultsRef` | `string` | `""` (none) | Names a profile in `shared.networkDefaults`. Mutually exclusive with `projects[].networkDefaults`. Resolved into an independent deep clone of `shared.networkDefaults[name]` before `SetDefaults` and cleared after resolution. Source: <SourceLink file="common/config.go" lines="838" />, <SourceLink file="common/shared_refs.go" lines="55-75" /> |
+
+**Out of scope (not supported):** shared `upstreamDefaults`, shared `upstreams[]`,
+cross-project deep-merge `projectDefaults`, and combining `authRef` + inline `auth` (or
+`networkDefaultsRef` + inline `networkDefaults`) on the same project.
+
+### Worked examples
+
+#### 1. Multi-project fleet sharing one auth profile and two networkDefaults profiles
+
+```yaml
+rateLimiters:
+  budgets:
+    - id: standard-tier
+      rules:
+        - method: "*"
+          maxCount: 200
+          period: 1s
+
+shared:
+  auth:
+    jwt-standard:
+      strategies:
+        - name: service-jwt
+          type: jwt
+          rateLimitBudget: standard-tier
+          jwt:
+            allowedIssuers:
+              - https://auth.example.com
+            allowedAudiences:
+              - rpc-gateway
+            allowedAlgorithms:
+              - RS256
+            verificationJwksUrl: https://auth.example.com/.well-known/jwks.json
+  networkDefaults:
+    evm-standard:
+      rateLimitBudget: standard-tier
+      maxClientBatchSize: 50
+      evm:
+        getLogsMaxAllowedRange: 10000
+      failsafe:
+        - matchMethod: "*"
+          timeout:
+            duration: 15s
+          retry:
+            maxAttempts: 3
+            delay: 100ms
+    svm-standard:
+      rateLimitBudget: standard-tier
+      maxClientBatchSize: 25
+      svm:
+        commitment: confirmed
+      failsafe:
+        - matchMethod: "*"
+          timeout:
+            duration: 15s
+          retry:
+            maxAttempts: 2
+            delay: 100ms
+
+projects:
+  - id: eth-mainnet
+    authRef: jwt-standard
+    networkDefaultsRef: evm-standard
+    networks:
+      - architecture: evm
+        evm:
+          chainId: 1
+          # per-network overrides still layer on top of the referenced profile
+          getLogsMaxAllowedRange: 2000
+    upstreams:
+      - id: eth-primary
+        endpoint: https://eth-rpc.example.com
+
+  - id: sol-mainnet
+    authRef: jwt-standard
+    networkDefaultsRef: svm-standard
+    networks:
+      - architecture: svm
+        svm:
+          cluster: mainnet-beta
+    upstreams:
+      - id: sol-primary
+        type: svm
+        endpoint: https://sol-rpc.example.com
+        svm:
+          cluster: mainnet-beta
+
+  - id: internal-admin-reader
+    # mix freely: reuse shared networkDefaults with a custom inline auth block
+    auth:
+      strategies:
+        - type: secret
+          secret:
+            id: internal-ops
+            value: ${OPS_SECRET}
+    networkDefaultsRef: evm-standard
+    networks:
+      - architecture: evm
+        evm:
+          chainId: 10
+    upstreams:
+      - id: op-primary
+        endpoint: https://op-rpc.example.com
+```
+
+#### 2. TypeScript config with a shared selectionPolicy closure
+
+```ts
+import { createConfig } from "@erpc-cloud/config";
+
+export default createConfig({
+  shared: {
+    auth: {
+      default: {
+        strategies: [
+          {
+            type: "secret",
+            secret: { id: "backend", value: process.env.API_SECRET ?? "" },
+          },
+        ],
+      },
+    },
+    networkDefaults: {
+      "evm-fast": {
+        maxClientBatchSize: 50,
+        selectionPolicy: {
+          evalInterval: "15s",
+          evalFunc: (upstreams) => upstreams.removeCordoned().sortByScore(PREFER_FASTEST),
+        },
+      },
+    },
+  },
+  projects: [
+    {
+      id: "eth-mainnet",
+      authRef: "default",
+      networkDefaultsRef: "evm-fast",
+      networks: [{ architecture: "evm", evm: { chainId: 1 } }],
+      upstreams: [{ id: "u1", endpoint: "https://eth.example.com" }],
+    },
+    {
+      id: "base-mainnet",
+      authRef: "default",
+      networkDefaultsRef: "evm-fast",
+      networks: [{ architecture: "evm", evm: { chainId: 8453 } }],
+      upstreams: [{ id: "u2", endpoint: "https://base.example.com" }],
+    },
+  ],
+});
+```
+
+### Request/response behavior
+
+Shared profile resolution is strictly a **config-load-time** operation — there is zero
+request-path overhead or behavioral difference compared to repeating the same `auth` and
+`networkDefaults` inline on each project. Each project still instantiates its own
+`AuthRegistry`, networks, and failsafe executors at startup.
+
+### Best practices
+
+- Name profiles by role or chain class (`evm-standard`, `svm-standard`, `public-jwt`)
+  rather than by a single project ID so reuse stays obvious as projects grow.
+- Use per-network overrides inside `projects[].networks[]` when only one chain in a
+  project differs from the shared `networkDefaults` profile (for example a narrower
+  `getLogsMaxAllowedRange`).
+- Keep `shared.auth` secret values in environment variables (`${API_SECRET}`); `LoadConfig`
+  expands environment variables across the full YAML document before decoding.
+
+### Edge cases & gotchas
+
+1. **Mutual exclusion is strict — no merging with inline blocks.** Setting both `auth` and
+   `authRef` (or `networkDefaults` and `networkDefaultsRef`) on a project fails startup
+   with `auth and authRef cannot both be set` /
+   `networkDefaults and networkDefaultsRef cannot both be set`. Pick one per project;
+   use per-network fields under `projects[].networks[]` for chain-specific tweaks.
+   Source: <SourceLink file="common/shared_refs.go" lines="33-36" />,
+   <SourceLink file="common/shared_refs.go" lines="55-58" />
+2. **Unused shared entries are still validated.** Even if no project references
+   `shared.auth.staging` or `shared.networkDefaults.draft`, `Config.Validate()` validates
+   every entry under `shared:` (empty key names, nil values, invalid auth strategies,
+   negative `maxClientBatchSize`, invalid `failsafe` / `selectionPolicy`, or unknown
+   `rateLimitBudget`). Delete or fix unused profiles instead of leaving broken stubs.
+   Source: <SourceLink file="common/validation.go" lines="87-132" />
+3. **Deep-clone preserves secrets and explicit-false flags.** Cloning uses reflection
+   rather than JSON/YAML round-tripping, so `SecretStrategyConfig.Value` is preserved
+   verbatim (not turned into `"REDACTED"`), while startup logs and `dump-config` still
+   redact secrets via the struct marshalers. Unexported explicit-false tracking flags
+   (`consensus.fireAndForget`, `consensus.lazyParticipants`, `hedge.skipOnRetry`,
+   `hedge.stopOnFastFailure`) also survive cloning verbatim.
+   Source: <SourceLink file="common/shared_refs.go" lines="91-159" />,
+   <SourceLink file="common/shared_refs_test.go" lines="297-337" />
+4. **Ref fields are cleared after resolution.** Once `ResolveSharedRefs()` populates
+   `project.Auth` and `project.NetworkDefaults`, it clears `project.AuthRef` and
+   `project.NetworkDefaultsRef`. This makes resolution idempotent and ensures `dump-config`
+   output can be reloaded without triggering mutual-exclusion errors.
+   Source: <SourceLink file="common/shared_refs.go" lines="51-52" />,
+   <SourceLink file="common/shared_refs.go" lines="73-74" />
+5. **Calling `Validate()` directly without `SetDefaults()` rejects unresolved refs.**
+   Programmatic callers building `*common.Config` in Go must call `cfg.ResolveSharedRefs()`
+   or `cfg.SetDefaults(opts)` before `cfg.Validate()`, otherwise `ProjectConfig.Validate`
+   returns `unresolved authRef` / `unresolved networkDefaultsRef`.
+   Source: <SourceLink file="common/validation.go" lines="979-984" />
+6. **Admin and healthcheck auth are not part of v1.** Only `projects[].authRef` and
+   `projects[].networkDefaultsRef` resolve against `shared:`; `admin.auth` and
+   `healthCheck.auth` remain inline.
+
+### Observability
+
+Shared profile resolution introduces no new Prometheus metrics or log labels — resolved
+projects emit the exact same metrics as inline-configured projects. Startup logs redact
+`SecretStrategyConfig.Value` in both `shared.auth` and each resolved `projects[].auth`.
+
+### Source code entry points
+
+- Schema structs (`Config.Shared`, `SharedConfig`, `ProjectConfig.AuthRef`, `ProjectConfig.NetworkDefaultsRef`): <SourceLink file="common/config.go" lines="41-80" />, <SourceLink file="common/config.go" lines="829-840" />
+- Ref resolution and deep cloning (`ResolveSharedRefs`, `deepClone`): <SourceLink file="common/shared_refs.go" lines="19-159" />
+- Defaulting hook (`Config.SetDefaults`, `SharedConfig.SetDefaults`): <SourceLink file="common/defaults.go" lines="50-53" />, <SourceLink file="common/defaults.go" lines="195-218" />
+- Validation (`SharedConfig.Validate`, `ProjectConfig.Validate` guard): <SourceLink file="common/validation.go" lines="79-132" />, <SourceLink file="common/validation.go" lines="975-984" />
+- Unit & end-to-end tests: <SourceLink file="common/shared_refs_test.go" />, <SourceLink file="erpc/shared_refs_test.go" />
+
+### Related pages
+
+- [Projects](/config/projects)
+- [Authentication](/config/auth)
+- [Failsafe](/config/failsafe)
+- [Rate limiters](/config/rate-limiters)
+
+</AISection>

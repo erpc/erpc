@@ -46,6 +46,7 @@ type Config struct {
 	Admin        *AdminConfig       `yaml:"admin,omitempty" json:"admin"`
 	Database     *DatabaseConfig    `yaml:"database,omitempty" json:"database"`
 	Mesh         *MeshConfig        `yaml:"mesh,omitempty" json:"mesh,omitempty"`
+	Shared       *SharedConfig      `yaml:"shared,omitempty" json:"shared,omitempty"`
 	Projects     []*ProjectConfig   `yaml:"projects,omitempty" json:"projects"`
 	RateLimiters *RateLimiterConfig `yaml:"rateLimiters,omitempty" json:"rateLimiters"`
 	Metrics      *MetricsConfig     `yaml:"metrics,omitempty" json:"metrics"`
@@ -69,6 +70,13 @@ type Config struct {
 	//
 	// Never serialized; opaque to YAML/JSON.
 	UserScript *sobek.Program `yaml:"-" json:"-"`
+}
+
+// SharedConfig defines top-level named configuration profiles that projects
+// can reference by name via projects[].authRef and projects[].networkDefaultsRef.
+type SharedConfig struct {
+	Auth            map[string]*AuthConfig      `yaml:"auth,omitempty" json:"auth,omitempty"`
+	NetworkDefaults map[string]*NetworkDefaults `yaml:"networkDefaults,omitempty" json:"networkDefaults,omitempty"`
 }
 
 // LegacyTranslateFn is the post-decode migration hook invoked by
@@ -110,6 +118,10 @@ func LoadConfig(fs afero.Fs, filename string, opts *DefaultOptions) (*Config, er
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if err := cfg.ResolveSharedRefs(); err != nil {
+		return nil, err
 	}
 
 	if LegacyTranslateFn != nil {
@@ -815,15 +827,17 @@ type PostgreSQLIAMAuthConfig struct {
 }
 
 type ProjectConfig struct {
-	Id               string            `yaml:"id" json:"id"`
-	Auth             *AuthConfig       `yaml:"auth,omitempty" json:"auth"`
-	CORS             *CORSConfig       `yaml:"cors,omitempty" json:"cors"`
-	Providers        []*ProviderConfig `yaml:"providers,omitempty" json:"providers"`
-	UpstreamDefaults *UpstreamConfig   `yaml:"upstreamDefaults,omitempty" json:"upstreamDefaults"`
-	Upstreams        []*UpstreamConfig `yaml:"upstreams,omitempty" json:"upstreams"`
-	NetworkDefaults  *NetworkDefaults  `yaml:"networkDefaults,omitempty" json:"networkDefaults"`
-	Networks         []*NetworkConfig  `yaml:"networks,omitempty" json:"networks"`
-	RateLimitBudget  string            `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
+	Id                 string            `yaml:"id" json:"id"`
+	Auth               *AuthConfig       `yaml:"auth,omitempty" json:"auth"`
+	AuthRef            string            `yaml:"authRef,omitempty" json:"authRef,omitempty"`
+	CORS               *CORSConfig       `yaml:"cors,omitempty" json:"cors"`
+	Providers          []*ProviderConfig `yaml:"providers,omitempty" json:"providers"`
+	UpstreamDefaults   *UpstreamConfig   `yaml:"upstreamDefaults,omitempty" json:"upstreamDefaults"`
+	Upstreams          []*UpstreamConfig `yaml:"upstreams,omitempty" json:"upstreams"`
+	NetworkDefaults    *NetworkDefaults  `yaml:"networkDefaults,omitempty" json:"networkDefaults"`
+	NetworkDefaultsRef string            `yaml:"networkDefaultsRef,omitempty" json:"networkDefaultsRef,omitempty"`
+	Networks           []*NetworkConfig  `yaml:"networks,omitempty" json:"networks"`
+	RateLimitBudget    string            `yaml:"rateLimitBudget,omitempty" json:"rateLimitBudget"`
 	// Configure user agent tracking at the project level
 	UserAgentMode UserAgentTrackingMode `yaml:"userAgentMode,omitempty" json:"userAgentMode"`
 	// TrustUserIdHeader makes erpc read the caller's user identity from

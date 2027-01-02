@@ -305,11 +305,24 @@ export interface Config {
     admin?: AdminConfig;
     database?: DatabaseConfig;
     mesh?: MeshConfig;
+    shared?: SharedConfig;
     projects?: (ProjectConfig | undefined)[];
     rateLimiters?: RateLimiterConfig;
     metrics?: MetricsConfig;
     proxyPools?: (ProxyPoolConfig | undefined)[];
     tracing?: TracingConfig;
+}
+/**
+ * SharedConfig defines top-level named configuration profiles that projects
+ * can reference by name via projects[].authRef and projects[].networkDefaultsRef.
+ */
+export interface SharedConfig {
+    auth?: {
+        [key: string]: AuthConfig | undefined;
+    };
+    networkDefaults?: {
+        [key: string]: NetworkDefaults | undefined;
+    };
 }
 export interface ServerConfig {
     listenV4?: boolean;
@@ -854,11 +867,13 @@ export interface PostgreSQLIAMAuthConfig {
 export interface ProjectConfig {
     id: string;
     auth?: AuthConfig;
+    authRef?: string;
     cors?: CORSConfig;
     providers?: (ProviderConfig | undefined)[];
     upstreamDefaults?: UpstreamConfig;
     upstreams?: (UpstreamConfig | undefined)[];
     networkDefaults?: NetworkDefaults;
+    networkDefaultsRef?: string;
     networks?: (NetworkConfig | undefined)[];
     rateLimitBudget?: string;
     /**
@@ -2263,6 +2278,22 @@ export interface EvmNetworkConfig {
     getLogsMaxAllowedTopics?: number;
     getLogsSplitOnError?: boolean;
     getLogsSplitConcurrency?: number;
+    /**
+     * GetLogsSplitNetworkConcurrency caps the eth_getLogs split sub-requests in
+     * flight across all requests on this network on one eRPC instance. Waiting
+     * sub-requests take free slots in turns: user by user, then client batch by
+     * client batch, so one caller's backlog cannot starve another caller.
+     * Zero uses twice GetLogsSplitConcurrency.
+     */
+    getLogsSplitNetworkConcurrency?: number;
+    /**
+     * GetLogsMaxAllowedBatchRange caps the blocks that the eth_getLogs requests
+     * of one client JSON-RPC batch may span together on this network. A request
+     * that would take its batch past the cap fails with
+     * ErrGetLogsExceededMaxAllowedBatchRange (HTTP 413) before the cache read;
+     * the batch's other requests still run. Zero (the default) sets no cap.
+     */
+    getLogsMaxAllowedBatchRange?: number;
     /**
      * GetLogsMaxResponseBytes caps the total size of a MERGED eth_getLogs response —
      * the sum of every sub-response a split assembles, not the size of any one piece.

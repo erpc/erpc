@@ -8,6 +8,9 @@ module.exports = {
 	projects: {
 		title: "Projects",
 	},
+	shared: {
+		title: "Shared profiles",
+	},
 	failsafe: {
 		title: "Failsafe",
 	},

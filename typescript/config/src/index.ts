@@ -107,7 +107,9 @@ export {
 } from "./constants";
 export type {
   Config,
+  SharedConfig,
   ProjectConfig,
+  NetworkDefaults,
   HealthCheckConfig,
   // Provider related
   ProviderConfig,
@@ -148,6 +150,7 @@ export type {
   AwsAuthConfig,
   PostgreSQLConnectorConfig,
   // Auth related
+  AuthConfig,
   AuthStrategyConfig,
   SecretStrategyConfig,
   JwtStrategyConfig,
