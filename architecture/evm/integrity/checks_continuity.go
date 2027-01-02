@@ -30,7 +30,7 @@ func init() {
 	// connect to the one we saw before.
 	register(&Check{
 		ID: "parentHashLinkage", Family: FamilyContinuity, Class: ReorgSensitive, History: true,
-		Methods: []string{MethodGetBlockByNumber},
+		Methods: []string{MethodGetBlockByNumber, MethodGetHeaderByNumber},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			hist := historyFrom(ctx)
 			if hist == nil {
@@ -78,7 +78,7 @@ func init() {
 	// previously observed for it (a finalized block is immutable).
 	register(&Check{
 		ID: "hashStability", Family: FamilyContinuity, Class: ReorgSensitive, History: true,
-		Methods: []string{MethodGetBlockByNumber},
+		Methods: []string{MethodGetBlockByNumber, MethodGetHeaderByNumber},
 		Run: func(ctx context.Context, d *Decoded, cfg CheckConfig) *Violation {
 			hist := historyFrom(ctx)
 			if hist == nil {

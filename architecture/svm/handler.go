@@ -2,6 +2,7 @@ package svm
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/erpc/erpc/common"
@@ -27,6 +28,17 @@ func (h *SvmArchitectureHandler) HandleProjectPreForward(ctx context.Context, ne
 	}
 	if handled, resp, perr := projectPreForward_ping(method); handled {
 		return handled, resp, perr
+	}
+	if common.IsEvmNamespaceMethod(method) && !hasSvmStaticResponse(ctx, network, req, method) {
+		return true, nil, common.NewErrEndpointUnsupported(
+			common.NewErrJsonRpcExceptionInternal(
+				0,
+				common.JsonRpcErrorUnsupportedException,
+				fmt.Sprintf("The method %s does not exist/is not available", method),
+				nil,
+				nil,
+			),
+		)
 	}
 	if handled, resp, perr := projectPreForward_u64Params(ctx, req, method); handled {
 		return handled, resp, perr
@@ -140,6 +152,24 @@ func (h *SvmArchitectureHandler) HandleUpstreamPostForward(ctx context.Context, 
 		return upstreamPostForward_historySweep(ctx, upstream, req, resp)
 	}
 	return resp, err
+}
+
+func hasSvmStaticResponse(ctx context.Context, n common.Network, r *common.NormalizedRequest, method string) bool {
+	if n == nil {
+		return false
+	}
+	cfg := n.Config()
+	if cfg == nil || len(cfg.StaticResponses) == 0 {
+		return false
+	}
+	jrq, err := r.JsonRpcRequest(ctx)
+	if err != nil || jrq == nil {
+		return false
+	}
+	jrq.RLock()
+	params := jrq.Params
+	jrq.RUnlock()
+	return common.FindStaticResponseMatch(cfg.StaticResponses, method, params) != nil
 }
 
 func (h *SvmArchitectureHandler) NewJsonRpcErrorExtractor() common.JsonRpcErrorExtractor {

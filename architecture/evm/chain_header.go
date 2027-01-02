@@ -484,10 +484,50 @@ var blockBody = []string{"transactions", "uncles", "withdrawals"}
 
 var newHeadsDropped = append(slices.Clone(blockBody), "size")
 
+var rpcHeaderDropped = append(slices.Clone(blockBody), "size", "totalDifficulty", "transactionCount")
+
+// rpcHeaderEncodingKey caches the rendered eth_getHeaderByNumber /
+// eth_getHeaderByHash JSON payload per held chainHeader.
+var rpcHeaderEncodingKey = NewHeaderEncoding("rpc_header", RPCHeaderPayload)
+
 // NewHeadsPayload is the eth_subscribe newHeads payload of a block: its JSON
 // without transactions, uncles, withdrawals and size, other fields in order.
 func NewHeadsPayload(block json.RawMessage) (json.RawMessage, error) {
 	return withoutFields(block, newHeadsDropped)
+}
+
+// RPCHeaderPayload is the eth_getHeaderByNumber / eth_getHeaderByHash JSON
+// payload of a block: its JSON without block body and RPC block metadata
+// fields (transactions, uncles, withdrawals, size, totalDifficulty,
+// transactionCount), other fields in order.
+func RPCHeaderPayload(block json.RawMessage) (json.RawMessage, error) {
+	return withoutFields(block, rpcHeaderDropped)
+}
+
+// isCompleteForRPC reports whether h carries the core consensus header roots
+// expected in a full JSON-RPC header response, preventing synthetic or partial
+// headers from answering eth_getHeaderBy* reads.
+func (h *chainHeader) isCompleteForRPC() bool {
+	return h != nil && len(h.raw) > 0 && h.parsed != nil &&
+		h.parsed.StateRoot != "" &&
+		h.parsed.ReceiptsRoot != "" &&
+		h.parsed.TransactionsRoot != ""
+}
+
+// rpcHeaderJSON returns the cached eth_getHeaderBy* JSON payload for h.
+func (h *chainHeader) rpcHeaderJSON() (json.RawMessage, error) {
+	if !h.isCompleteForRPC() {
+		return nil, nil
+	}
+	x, ok := h.encodings.Load(rpcHeaderEncodingKey)
+	if !ok {
+		x, _ = h.encodings.LoadOrStore(rpcHeaderEncodingKey, &headerEncoded[json.RawMessage]{})
+	}
+	enc := x.(*headerEncoded[json.RawMessage])
+	enc.once.Do(func() {
+		enc.v, enc.err = RPCHeaderPayload(h.raw)
+	})
+	return enc.v, enc.err
 }
 
 // headerOf is a block's JSON without its body (blockBody), other fields in

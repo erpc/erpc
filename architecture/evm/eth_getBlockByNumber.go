@@ -18,6 +18,7 @@ import (
 // one block by number or tag.
 var blockByTagFamily = map[string]struct{}{
 	"eth_getblockbynumber":                    {},
+	"eth_getheaderbynumber":                   {},
 	"eth_getblockreceipts":                    {},
 	"eth_getblocktransactioncountbynumber":    {},
 	"eth_gettransactionbyblocknumberandindex": {},
@@ -50,7 +51,7 @@ func OffViewBlock(ctx context.Context, req *common.NormalizedRequest, resp *comm
 	if head == nil || head.Latest <= 0 || head.LatestHash == ([32]byte{}) || resp == nil || resp.IsObjectNull(ctx) {
 		return indexer.Cursor{}, false
 	}
-	if method, _ := req.Method(); method != "eth_getBlockByNumber" {
+	if method, _ := req.Method(); method != "eth_getBlockByNumber" && method != "eth_getHeaderByNumber" {
 		return indexer.Cursor{}, false
 	}
 	jrr, err := resp.JsonRpcResponse(ctx)

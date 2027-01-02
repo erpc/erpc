@@ -650,6 +650,12 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 		// We no longer need the top-level body; drop reference early to free its backing array
 		body = nil
 
+		// The requests of one batch share split slot turns and batch limits.
+		var clientBatch *common.ClientBatch
+		if isBatch {
+			clientBatch = common.NewClientBatch()
+		}
+
 		for i, reqBody := range requests {
 			wg.Add(1)
 			go func(index int, rawReq json.RawMessage, headers http.Header, queryArgs map[string][]string) {
@@ -672,6 +678,7 @@ func (s *HttpServer) createRequestHandler() http.Handler {
 
 				nq := common.NewNormalizedRequest(rawReq)
 				nq.ForwardHeaders = make(http.Header)
+				nq.SetClientBatch(clientBatch)
 
 				// Help GC: drop reference to the rawReq slice copy in the parent slice as soon as possible
 				rawReq = nil

@@ -99,6 +99,68 @@ func (t *ChainTracker) storePeerReceipts(r *heldReceipts) {
 	}})
 }
 
+// resolveHeldHeader locates a complete held header in memory by block number
+// (requiring a canonical pin) or by 32-byte block hash (requiring a canonical
+// pin only when requireCanonical is true).
+func (t *ChainTracker) resolveHeldHeader(ref string, byHash, requireCanonical bool) *chainHeader {
+	if t == nil || ref == "" {
+		return nil
+	}
+	var hash [32]byte
+	if byHash {
+		if len(ref) != 66 || (!strings.HasPrefix(ref, "0x") && !strings.HasPrefix(ref, "0X")) {
+			return nil
+		}
+		if !decodeHex32(ref, &hash) {
+			return nil
+		}
+	} else {
+		bn, err := common.HexToInt64(ref)
+		if err != nil || bn < 0 {
+			return nil
+		}
+		c, pinned := t.View().PinAt(uint64(bn))
+		if !pinned {
+			return nil
+		}
+		hash = c.Hash
+	}
+
+	h := t.heldHeader(hash)
+	if !h.isCompleteForRPC() {
+		return nil
+	}
+	if byHash && requireCanonical {
+		pin, pinned := t.View().PinAt(h.number)
+		if !pinned || pin.Hash != hash {
+			return nil
+		}
+	}
+	return h
+}
+
+// HasHeldHeader reports whether ref matches a complete held header in memory
+// without encoding its JSON payload. Used by observeOnly shadow mode for
+// zero-encoding coverage measurement.
+func (t *ChainTracker) HasHeldHeader(ref string, byHash, requireCanonical bool) bool {
+	return t.resolveHeldHeader(ref, byHash, requireCanonical) != nil
+}
+
+// HeldHeader answers eth_getHeaderByNumber and eth_getHeaderByHash from a
+// complete locally held chainHeader in memory. A miss always returns
+// (nil, "", false) — it never synthesizes null.
+func (t *ChainTracker) HeldHeader(ref string, byHash, requireCanonical bool) (json.RawMessage, string, bool) {
+	h := t.resolveHeldHeader(ref, byHash, requireCanonical)
+	if h == nil {
+		return nil, "", false
+	}
+	raw, err := h.rpcHeaderJSON()
+	if err != nil || len(raw) == 0 {
+		return nil, "", false
+	}
+	return raw, "local", true
+}
+
 // HeldBlockReceipts answers eth_getBlockReceipts for a concrete block number
 // (hex string) or 32-byte block hash from locally held full upstream receipts
 // or an empty-block proof. When requireCanonical is true on a hash lookup, the

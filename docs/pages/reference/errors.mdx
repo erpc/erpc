@@ -295,7 +295,7 @@ Entry point: <SourceLink file="architecture/evm/error_normalizer.go" lines="20" 
 | 14c | "exceeds block gas limit" (the transaction's gas limit is above the block gas limit) | `ErrEndpointExecutionException` | −32003 | no | **no**, including `eth_sendRawTransaction` |
 | 14d | "gas exceeds provider limit" (Monad), revm "…OutOfGas(N)" such as "InvalidTransaction(BasicOutOfGas(30000000))": the node's own gas budget | `ErrEndpointExecutionException` | −32000 | no | yes, every method — another upstream may allow more gas |
 | 14e | "zk gas limit exceeded" (Taiko: the call needs more proving work than the zk gas budget; non-402/429; checked before the capacity heuristics) | `ErrEndpointExecutionException` | −32003 | no | yes, every method — a client that meters only blocks may answer |
-| 15a | "not found"/"not available" AND ("Method"\|"module") | `ErrEndpointUnsupported` | −32601 | no | yes |
+| 15a | "not found"/"not available"/"is disabled"/"does not exist" AND (code == −32601 OR message starts with `<reqMethod> is not available/supported/disabled/does not exist` OR contains "Method"\|"module") | `ErrEndpointUnsupported` | −32601 | no | yes |
 | 15b | same outer AND ("header"\|"block"\|"transaction"\|"state") | `ErrEndpointMissingData` | −32014 | yes | yes |
 | 15c | same outer, neither 15a nor 15b | `ErrEndpointClientSideException` | −32600 | yes | yes |
 | 16 | status 415/405, code −32601/−32004/−32001, "Unsupported method", "not supported", "method is not whitelisted" — **must follow "not found" rules** | `ErrEndpointUnsupported` | −32601 | no | yes |

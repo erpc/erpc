@@ -491,7 +491,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 		concurrency = cfg.Evm.TraceFilterSplitConcurrency
 	}
 	semaphore := make(chan struct{}, concurrency)
-	netSem := getNetworkSplitSemaphore(n, "trace_filter", concurrency)
+	gate := getNetworkSplitGate(n, "trace_filter", networkSplitConcurrency(concurrency, 0))
 
 	recordFailure := func(method string, err error) {
 		telemetry.CounterHandle(telemetry.MetricNetworkEvmTraceFilterSplitFailure,
@@ -505,7 +505,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 	}
 
 	for idx, sr := range subRequests {
-		slotCtx, releaseSlot, slotErr := acquireSplitSlot(ctx, semaphore, netSem)
+		slotCtx, releaseSlot, slotErr := acquireSplitSlot(ctx, semaphore, gate, r)
 		if slotErr != nil {
 			mu.Lock()
 			recordFailure(sr.method, slotErr)

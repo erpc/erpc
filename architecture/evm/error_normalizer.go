@@ -928,7 +928,24 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 			strings.Contains(msg, "is disabled") ||
 			strings.Contains(msg, "is not available") {
 
-			if strings.Contains(msg, "Method") || strings.Contains(msg, "method") ||
+			reqMethod := ""
+			if nr != nil && nr.Request() != nil {
+				reqMethod, _ = nr.Request().Method()
+			}
+			// Explicit JSON-RPC -32601 (Method not found) and messages that
+			// directly name the requested method as unavailable ("<method> is
+			// not available on ...") must classify as ErrEndpointUnsupported
+			// BEFORE the missing-data substring checks below, otherwise method
+			// names containing "Block", "Header", "Transaction", or "State"
+			// (e.g. getLatestBlockhash, eth_getHeaderByNumber,
+			// eth_getBlockReceipts, eth_getTransactionBySenderAndNonce) get
+			// misclassified as ErrEndpointMissingData. Genuine missing-data
+			// messages ("requested data is not available", "fromBlock ... is
+			// not available", "Block status not available") and bare "not found"
+			// replies without -32601 continue to fall through below.
+			if code == common.JsonRpcErrorUnsupportedException ||
+				(r.StatusCode < 500 && common.IsMethodNotAvailableMessage(reqMethod, err.Message)) ||
+				strings.Contains(msg, "Method") || strings.Contains(msg, "method") ||
 				strings.Contains(msg, "Module") || strings.Contains(msg, "module") {
 				return common.NewErrEndpointUnsupported(
 					common.NewErrJsonRpcExceptionInternal(
@@ -1762,6 +1779,7 @@ func isBareHashBlockNumberRejection(ml string) bool {
 		strings.Contains(ml, "leading zero") ||
 		strings.Contains(ml, "blocknumber") ||
 		strings.Contains(ml, "block number") ||
+		strings.Contains(ml, "block tag") ||
 		strings.Contains(ml, "invalid number") ||
 		strings.Contains(ml, "invalid block") ||
 		strings.Contains(ml, "unknown block") ||

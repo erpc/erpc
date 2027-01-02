@@ -457,6 +457,15 @@ func TestFinalizationLagPersistsAcrossResets(t *testing.T) {
 	assert.Equal(t, int64(0), metrics2Updated.FinalizationLag.Load(), "upstream2 should now be caught up in finalization")
 }
 
+// feedHead brings the network of peers to head, one block every blockSecs.
+func feedHead(tr *Tracker, head, blockSecs int64, peers ...common.Upstream) {
+	for i := int64(3); i >= 0; i-- {
+		for _, p := range peers {
+			tr.SetLatestBlockNumber(p, head-i, 1_600_000_000+(head-i)*blockSecs)
+		}
+	}
+}
+
 func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
 	start := time.Unix(1700000000, 0)
@@ -472,7 +481,9 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 		FinalizedPollerDebounce: common.Duration(5 * time.Minute),
 	}
 
-	// All three report finalized 1000 at t=0.
+	// All three report finalized 1000 at t=0, over 3h behind the head: the whole
+	// debounce applies.
+	feedHead(tracker, 2000, 12, upsFastA, upsFastB)
 	tracker.SetFinalizedBlockNumber(upsFastA, 1000)
 	tracker.SetFinalizedBlockNumber(upsFastB, 1000)
 	tracker.SetFinalizedBlockNumber(upsSlow, 1000)
@@ -495,6 +506,35 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 		tracker.GetUpstreamMethodMetrics(upsSlow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
 		"once past finalizedPollerDebounce, missing reports count as finalization lag")
 
+	t.Run("no credit past a fast chain's own finality delay", func(t *testing.T) {
+		tr := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+		var dt time.Duration
+		tr.SetClockForTest(func() time.Time { return start.Add(dt) })
+
+		a := common.NewFakeUpstream("fast-fin-a")
+		b := common.NewFakeUpstream("fast-fin-b")
+		slow := common.NewFakeUpstream("fast-fin-slow")
+		slow.Config().Evm = &common.EvmUpstreamConfig{
+			ChainId:                 123,
+			StatePollerInterval:     common.Duration(10 * time.Second),
+			FinalizedPollerDebounce: common.Duration(5 * time.Minute),
+		}
+
+		feedHead(tr, 1002, 1, a, b)
+		tr.SetFinalizedBlockNumber(a, 1000)
+		tr.SetFinalizedBlockNumber(b, 1000)
+		tr.SetFinalizedBlockNumber(slow, 1000)
+
+		// 2m on, finality is still 2s behind the head and slow has not reported.
+		dt = 2 * time.Minute
+		feedHead(tr, 1122, 1, a, b)
+		tr.SetFinalizedBlockNumber(a, 1120)
+		tr.SetFinalizedBlockNumber(b, 1120)
+		assert.Equal(t, int64(120),
+			tr.GetUpstreamMethodMetrics(slow, "*", common.DataFinalityStateAll).FinalizationLag.Load(),
+			"a 5m debounce does not hide a voter that stopped on a fast-finality chain")
+	})
+
 	// Non-multiple and equal debounce/interval cases: because the periodic ticker
 	// runs independently of when the last attempt completed (or of an off-phase
 	// demand refresh), credit must cover finalizedPollerDebounce + statePollerInterval.
@@ -512,6 +552,7 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 			FinalizedPollerDebounce: common.Duration(30 * time.Second),
 		}
 
+		feedHead(tr, 2000, 12, a, b)
 		tr.SetFinalizedBlockNumber(a, 1000)
 		tr.SetFinalizedBlockNumber(b, 1000)
 		tr.SetFinalizedBlockNumber(slow, 1000)
@@ -547,6 +588,7 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 			FinalizedPollerDebounce: common.Duration(45 * time.Second),
 		}
 
+		feedHead(tr, 2000, 12, a, b)
 		tr.SetFinalizedBlockNumber(a, 1000)
 		tr.SetFinalizedBlockNumber(b, 1000)
 		tr.SetFinalizedBlockNumber(slow, 1000)
@@ -583,6 +625,7 @@ func TestFinalizedPollerDebounceCreditsFinalizationLag(t *testing.T) {
 			FinalizedPollerDebounce: common.Duration(10 * time.Second),
 		}
 
+		feedHead(tr, 2000, 12, a, b)
 		tr.SetFinalizedBlockNumber(a, 1000)
 		tr.SetFinalizedBlockNumber(b, 1000)
 		tr.SetFinalizedBlockNumber(slow, 1000)
@@ -2403,6 +2446,6 @@ func TestHeadReportCreditCoversPollJitterGraceAndStillFlagsSilentUpstream(t *tes
 	// non-polled lag semantics stay unchanged; finalized axis shares the same grace.
 	noInterval := common.NewFakeUpstream("no-interval")
 	assert.Equal(t, time.Duration(0), headReportCreditPeriod(noInterval, 0))
-	assert.Equal(t, time.Duration(0), finalizedPollPeriod(noInterval, 0))
-	assert.Equal(t, 12*time.Second, finalizedPollPeriod(slow, 0))
+	assert.Equal(t, time.Duration(0), finalizedPollPeriod(noInterval, &NetworkMetadata{}, &NetworkMetadata{}))
+	assert.Equal(t, 12*time.Second, finalizedPollPeriod(slow, &NetworkMetadata{}, &NetworkMetadata{}))
 }

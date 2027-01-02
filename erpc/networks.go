@@ -1605,7 +1605,7 @@ func (n *Network) countRefusal(ctx context.Context, req *common.NormalizedReques
 	case err != nil && !missingDataErr(err):
 		return
 	}
-	if method == "eth_getBlockByNumber" && n.inHeadRegion(v) && (err != nil || isNullResult(ctx, resp)) {
+	if (method == "eth_getBlockByNumber" || method == "eth_getHeaderByNumber") && n.inHeadRegion(v) && (err != nil || isNullResult(ctx, resp)) {
 		n.countHeadRefusal("served_missing")
 	}
 	switch v.Rule {
@@ -1725,10 +1725,14 @@ func (n *Network) rangeHeld(method string, u common.Upstream, refusal *common.He
 }
 
 // holdsBlock reports whether u's evidence (reachedHead, uncredited)
-// reaches block. headLagToleranceBlocks is no evidence: it lets the gate
-// send u a block above its head, and a node whose log index lacks the block
-// answers eth_getLogs with an empty range (spec §19 P23-band-tol).
+// reaches block and u has not forked below block. headLagToleranceBlocks
+// is no evidence: it lets the gate send u a block above its head, and a
+// node whose log index lacks the block answers eth_getLogs with an empty
+// range (spec §19 P23-band-tol).
 func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
+	if n.forkedBelow(u, block) {
+		return false
+	}
 	head := n.reachedHead(u, 0)
 	return head > 0 && head >= block
 }
@@ -1743,7 +1747,12 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // (ChainTracker.LogsMayExistAt, which looks a hash no tracker holds up
 // once, from u); a bloom proves it once receipts proved the network's
 // blooms, and a verdict that trust decides starts the tracker's trust
-// check in the background; or when req may select no other upstream (counted
+// check in the background; when u returned an explicit empty `[]` (trustEmpty),
+// holds block (holdsBlock), holds an undisputed canonical hash vote at or above
+// block (ChainTracker.HoldsCanonical), and matches
+// integrity.checks.getLogsEmptyGate.params.trustTags (counted trusted): backends
+// whose log index commits atomically with head advancement cannot lag their own
+// canonical head; or when req may select no other upstream (counted
 // maybe_alone): one routed upstream, or a UseUpstream pin, a client's or
 // an eth_getLogs split piece's, that matches only u. A split's merged
 // answer is judged at its parent, which has no pin. Else it may hold one,
@@ -1753,7 +1762,7 @@ func (n *Network) holdsBlock(u common.Upstream, block int64) bool {
 // and a network without a tracker or pins pass as before, unjudged; so
 // does every answer while req's integrity leaves the check off
 // (evm.LogsGateOn): no verdict, no lookup, no trust check, no probe.
-func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, suppressHedge bool) (block int64, maybe bool) {
+func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, suppressHedge bool, trustEmpty bool) (block int64, maybe bool) {
 	if !evm.LogsGateOn(n, req) {
 		return 0, false
 	}
@@ -1790,6 +1799,9 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 		return 0, false
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
+		return 0, false
+	case trustEmpty && n.holdsBlock(u, block) && t.HoldsCanonical(u.Id(), block, f.BlockHash) && common.UpstreamMatchesAnyTag(u, evm.LogsGateTrustTags(n, req)):
+		n.countLogsGate("trusted")
 		return 0, false
 	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
@@ -4521,7 +4533,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 					if acceptEmpty && isGateableLogsEmpty && method == "eth_getLogs" {
 						suppressHedge := len(hedgeSkipTags) == 0 && !failsafeExecutor.runsConsensus(effectiveReq)
-						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u, suppressHedge); maybe {
+						trustEmpty := presence == common.ResultEmptySet
+						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u, suppressHedge, trustEmpty); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(loopCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4763,7 +4776,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, len(hedgeSkipTags) == 0); maybe {
+						if toBlock, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, len(hedgeSkipTags) == 0, false); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -4819,7 +4832,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			if !failsafeExecutor.runsConsensus(effectiveReq) && method == "eth_getLogs" && bestResp.ResultPresence(execSpanCtx) == common.ResultAbsent {
 				if jrr, jerr := bestResp.JsonRpcResponse(execSpanCtx); jerr == nil && jrr != nil && jrr.IsNullResult() {
 					if bestUps := bestResp.Upstream(); bestUps != nil {
-						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, false); maybe {
+						if _, maybe := n.logsGate(execSpanCtx, effectiveReq, bestUps, false, false); maybe {
 							effectiveReq.ClearLastValidResponseIf(bestResp)
 							if lv := effectiveReq.LastValidResponse(); lv != nil && lv.ResultPresence(execSpanCtx) == common.ResultAbsent {
 								effectiveReq.ClearLastValidResponseIf(lv)
@@ -6104,7 +6117,7 @@ func (n *Network) enrichStatePoller(ctx context.Context, method string, req *com
 			}
 		}
 		// TODO Move the logic to evm package as a post-forward hook?
-		if method == "eth_getBlockByNumber" {
+		if method == "eth_getBlockByNumber" || method == "eth_getHeaderByNumber" {
 			// sentTag is the tag the upstream resolved itself; blkTag the
 			// request's own, which normalization keeps when it interpolates
 			// the params to Head's number.
@@ -6536,7 +6549,7 @@ func stablePartition(ups []common.Upstream, last func(common.Upstream) bool) []c
 // holds is set, as holding bn when holds says so (thinHolds), so a fresher
 // poll alone makes no leader.
 func (n *Network) preferTipLeaderForNearTipGetBlock(ups []common.Upstream, method string, bn int64, leader common.Upstream, latest int64, holds func(common.Upstream) bool) []common.Upstream {
-	if method != "eth_getBlockByNumber" || len(ups) < 2 || leader == nil {
+	if (method != "eth_getBlockByNumber" && method != "eth_getHeaderByNumber") || len(ups) < 2 || leader == nil {
 		return ups
 	}
 	tip := evmTipHead(leader)

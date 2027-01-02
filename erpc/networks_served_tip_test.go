@@ -2118,8 +2118,9 @@ func TestServedTip_FinalizedRefreshPassesOverTaglessVoters(t *testing.T) {
 }
 
 // A voter with finalizedPollerDebounce set is skipped by both regular finalized
-// refreshes and step rounds while its last finalized report is within that window,
-// letting un-debounced voters carry quorum without polling the debounced upstream.
+// refreshes and step rounds while its last finalized report is within that window
+// and finality runs far behind the head, letting un-debounced voters carry quorum
+// without polling the debounced upstream.
 func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -2164,10 +2165,11 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 	}
 
 	network, ups := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
-		{id: "fin-0-slow", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
-		{id: "fin-a", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
-		{id: "fin-b", chainID: 123, latestBlock: 10_000, debounce: time.Millisecond},
+		{id: "fin-0-slow", chainID: 123, latestBlock: 11_000, debounce: time.Millisecond, finalizedDebounce: 30 * time.Second},
+		{id: "fin-a", chainID: 123, latestBlock: 11_000, debounce: time.Millisecond},
+		{id: "fin-b", chainID: 123, latestBlock: 11_000, debounce: time.Millisecond},
 	}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
+	sampleBlockTime(t, network)
 
 	// Seed fin-0-slow first so its FinalizedReportAt is oldest (first in byAge),
 	// and seed its measured finalized RTT strictly faster than fin-b's so it is
@@ -2200,6 +2202,81 @@ func TestServedTip_FinalizedRefreshRespectsFinalizedPollerDebounce(t *testing.T)
 		"debounced voter is not polled within finalizedPollerDebounce even when first in byAge and stepRound (polls %v → %v)", before, now)
 	assert.True(t, now["fin-a"] > before["fin-a"] && now["fin-b"] > before["fin-b"],
 		"same round moves past fin-0-slow to poll both un-debounced voters (polls %v → %v)", before, now)
+}
+
+// With every voter under a 5m finalizedPollerDebounce, finalized-tag reads
+// follow a chain that finalizes seconds behind its head, also before its block
+// time is learned; a chain that finalizes many minutes behind its head keeps the
+// whole debounce and sends no poll.
+func TestServedTip_FinalizedPollerDebounceFollowsFinalityDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		latest         int64
+		knownBlockTime bool
+		served         int64
+	}{
+		{name: "finality seconds behind the head", latest: 10_000, knownBlockTime: true, served: 9_999},
+		{name: "finality seconds behind the head, block time unknown", latest: 10_000, served: 9_999},
+		{name: "finality minutes behind the head", latest: 11_000, knownBlockTime: true, served: 9_998},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var moved atomic.Bool
+			var pollsAfterMove atomic.Int32
+			for _, id := range []string{"paid-a", "paid-b"} {
+				finalizedMock := func(when bool, reply string) {
+					gockWhole("http://"+id+".localhost", func(req *gock.Request) {
+						req.Post("").
+							Persist().
+							Filter(func(r *http.Request) bool {
+								if r.URL.Host != id+".localhost" || moved.Load() != when || !strings.Contains(util.SafeReadBody(r), `"finalized"`) {
+									return false
+								}
+								if when {
+									pollsAfterMove.Add(1)
+								}
+								return true
+							}).
+							Reply(200).
+							JSON([]byte(reply))
+					})
+				}
+				finalizedMock(false, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270e","timestamp":"0x6702a8e0"}}`)
+				finalizedMock(true, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x270f","timestamp":"0x6702a8e1"}}`)
+			}
+
+			network, ups := setupServedTipNetworkWith(t, ctx, []servedTipFixture{
+				{id: "paid-a", chainID: 123, latestBlock: tc.latest, debounce: time.Millisecond, finalizedDebounce: 5 * time.Minute},
+				{id: "paid-b", chainID: 123, latestBlock: tc.latest, debounce: time.Millisecond, finalizedDebounce: 5 * time.Minute},
+			}, &common.EvmServedTipConfig{Quorum: common.ServedTipQuorum(2)})
+			if tc.knownBlockTime {
+				sampleBlockTime(t, network)
+			}
+			setServedTipFinalized(t, ups[0], 9_998)
+			setServedTipFinalized(t, ups[1], 9_998)
+
+			read := func() int64 {
+				r := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}`))
+				r.SetNetwork(network)
+				return network.EvmHead(ctx, r).Finalized
+			}
+			moved.Store(true)
+			if tc.served == 9_998 {
+				assert.Never(t, func() bool { return read() != tc.served }, 1500*time.Millisecond, 20*time.Millisecond,
+					"served finalized waits for the debounce")
+				assert.Zero(t, pollsAfterMove.Load(), "no finalized poll within the debounce")
+				return
+			}
+			assert.Eventually(t, func() bool { return read() == tc.served }, 5*time.Second, 20*time.Millisecond,
+				"served finalized follows the chain, not the debounce")
+		})
+	}
 }
 
 func TestServedTip_FinalizedReadAfterQuietSpellWaitsForRefresh(t *testing.T) {

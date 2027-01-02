@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/erpc/erpc/architecture/evm/integrity"
@@ -29,6 +30,18 @@ func HandleProjectPreForward(ctx context.Context, network common.Network, nq *co
 
 	if handled, resp, err := projectPreForward_localAnswer(ctx, network, nq, method); handled {
 		return true, resp, err
+	}
+
+	if common.IsCanonicalSvmMethod(method) && (network == nil || !hasStaticResponse(ctx, network, nq, method)) {
+		return true, nil, common.NewErrEndpointUnsupported(
+			common.NewErrJsonRpcExceptionInternal(
+				0,
+				common.JsonRpcErrorUnsupportedException,
+				fmt.Sprintf("The method %s does not exist/is not available", method),
+				nil,
+				nil,
+			),
+		)
 	}
 
 	switch strings.ToLower(method) {
@@ -78,7 +91,7 @@ func HandleNetworkPostForward(ctx context.Context, network common.Network, nq *c
 	switch strings.ToLower(method) {
 	case "eth_blocknumber", "erigon_blocknumber":
 		return networkPostForward_eth_blockNumber(ctx, network, nq, nr, re)
-	case "eth_getblockbynumber":
+	case "eth_getblockbynumber", "eth_getheaderbynumber":
 		return networkPostForward_eth_getBlockByNumber(ctx, network, nq, nr, re)
 	case "eth_getlogs":
 		return networkPostForward_eth_getLogs(ctx, network, nq, nr, re)

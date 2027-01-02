@@ -55,7 +55,7 @@ func HeadRefusalOf(ctx context.Context, rq *common.NormalizedRequest) *common.He
 // on 3614c258, and 36 s on a 12 s chain timed clients out.
 func AnswersAtOnce(rq *common.NormalizedRequest) bool {
 	method, _ := rq.Method()
-	return strings.EqualFold(method, "eth_getBlockByNumber")
+	return strings.EqualFold(method, "eth_getBlockByNumber") || strings.EqualFold(method, "eth_getHeaderByNumber")
 }
 
 // NullTxLookup reports whether rq looks a transaction up by its hash/signature

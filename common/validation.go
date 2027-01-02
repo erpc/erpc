@@ -2533,8 +2533,8 @@ func (s *IntegritySettings) validate() error {
 		}
 		if id == "getLogsEmptyGate" && oc != nil && len(oc.Params) > 0 {
 			for k, v := range oc.Params {
-				if k != "deprioritizeTags" {
-					return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.%s is not a known param; supported params: deprioritizeTags", k)
+				if k != "deprioritizeTags" && k != "trustTags" {
+					return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.%s is not a known param; supported params: deprioritizeTags, trustTags", k)
 				}
 				raw := strings.TrimSpace(v)
 				if raw == "" {
@@ -2543,7 +2543,7 @@ func (s *IntegritySettings) validate() error {
 				for _, tok := range strings.Split(raw, ",") {
 					tag := strings.TrimSpace(tok)
 					if tag == "" || strings.ContainsAny(tag, " \t\r\n") {
-						return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.deprioritizeTags '%s' is invalid; must be a comma-separated list of non-empty tags without internal whitespace", v)
+						return fmt.Errorf("integrity.checks.getLogsEmptyGate.params.%s '%s' is invalid; must be a comma-separated list of non-empty tags without internal whitespace", k, v)
 					}
 				}
 			}

@@ -166,10 +166,12 @@ var methodKinds = map[string]methodKind{
 	"arbtrace_transaction": mkStrictNonEmptyArray,
 
 	// Single-block lookups
-	"eth_getblockbynumber": mkBlockLookup | mkPointObject,
-	"eth_getblockbyhash":   mkBlockLookup | mkPointObject,
-	"getblock":             mkBlockLookup | mkPointObject,
-	"getconfirmedblock":    mkBlockLookup | mkPointObject,
+	"eth_getblockbynumber":  mkBlockLookup | mkPointObject,
+	"eth_getblockbyhash":    mkBlockLookup | mkPointObject,
+	"eth_getheaderbynumber": mkBlockLookup | mkPointObject,
+	"eth_getheaderbyhash":   mkBlockLookup | mkPointObject,
+	"getblock":              mkBlockLookup | mkPointObject,
+	"getconfirmedblock":     mkBlockLookup | mkPointObject,
 
 	// Other point-object lookups
 	"debug_tracetransaction": mkPointObject,

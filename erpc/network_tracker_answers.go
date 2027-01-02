@@ -80,10 +80,11 @@ func (n *Network) allowsPeerReceiptsPull() bool {
 		(n.meshCfg == nil || n.meshCfg.Pipelines == nil || n.meshCfg.Pipelines.ChainTracker.IsEnabled())
 }
 
-// tryTrackerHeldAnswer attempts to answer eth_getBlockReceipts and
-// eth_getTransactionReceipt from locally held ChainTracker memory, and
-// tip-window eth_getLogs from local memory or a bounded <=5ms verified peer
-// mesh pull before hitting external caches or upstreams.
+// tryTrackerHeldAnswer attempts to answer eth_getHeaderByNumber,
+// eth_getHeaderByHash, eth_getBlockReceipts, and eth_getTransactionReceipt
+// from locally held ChainTracker memory, and tip-window eth_getLogs from local
+// memory or a bounded <=5ms verified peer mesh pull before hitting external
+// caches or upstreams.
 //
 // Guards:
 //   - Skips if SkipCacheRead directive is set (caller asked for fresh upstream).
@@ -104,7 +105,8 @@ func (n *Network) tryTrackerHeldAnswer(
 		return nil, false
 	}
 	m := strings.ToLower(method)
-	if m != "eth_getblockreceipts" && m != "eth_gettransactionreceipt" && m != "eth_getlogs" {
+	if m != "eth_getblockreceipts" && m != "eth_gettransactionreceipt" && m != "eth_getlogs" &&
+		m != "eth_getheaderbynumber" && m != "eth_getheaderbyhash" {
 		return nil, false
 	}
 
@@ -144,6 +146,29 @@ func (n *Network) tryTrackerHeldAnswer(
 	var hit bool
 
 	switch m {
+	case "eth_getheaderbynumber":
+		ref, byHash, requireCanonical := extractHeaderByNumberRef(params[0])
+		if ref != "" {
+			if n.isTrackerHeldAnswersObserveOnly() {
+				if t.HasHeldHeader(ref, byHash, requireCanonical) {
+					telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, "shadow_local").Inc()
+					lg.Debug().Str("method", m).Str("source", "shadow_local").Msg("shadow hit in chain tracker memory (observeOnly)")
+				}
+				return nil, false
+			}
+			raw, source, hit = t.HeldHeader(ref, byHash, requireCanonical)
+		}
+	case "eth_getheaderbyhash":
+		if blockHash, ok := params[0].(string); ok && logfilter.IsHexBytes(blockHash, 32) {
+			if n.isTrackerHeldAnswersObserveOnly() {
+				if t.HasHeldHeader(blockHash, true, false) {
+					telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, "shadow_local").Inc()
+					lg.Debug().Str("method", m).Str("source", "shadow_local").Msg("shadow hit in chain tracker memory (observeOnly)")
+				}
+				return nil, false
+			}
+			raw, source, hit = t.HeldHeader(blockHash, true, false)
+		}
 	case "eth_getblockreceipts":
 		ref, requireCanonical := extractBlockReceiptsRef(params[0])
 		if ref != "" {
@@ -234,6 +259,57 @@ func (n *Network) tryTrackerHeldAnswer(
 	telemetry.CounterHandle(telemetry.MetricTrackerHeldAnswerTotal, n.projectId, n.Label(), m, source).Inc()
 	lg.Debug().Str("method", m).Str("source", source).Msg("response served from chain tracker memory")
 	return resp, true
+}
+
+func extractHeaderByNumberRef(p any) (ref string, byHash bool, requireCanonical bool) {
+	switch v := p.(type) {
+	case string:
+		if logfilter.IsHexBytes(v, 32) {
+			return v, true, false
+		}
+		if logfilter.IsHexQuantity(v) {
+			return v, false, false
+		}
+		return "", false, false
+	case map[string]any:
+		for k := range v {
+			switch k {
+			case "blockHash", "blockNumber", "requireCanonical":
+			default:
+				return "", false, false
+			}
+		}
+		var rc bool
+		if rcVal, hasRC := v["requireCanonical"]; hasRC && rcVal != nil {
+			b, ok := rcVal.(bool)
+			if !ok {
+				return "", false, false
+			}
+			rc = b
+		}
+		bhVal, hasHash := v["blockHash"]
+		bnVal, hasNum := v["blockNumber"]
+		hasHash = hasHash && bhVal != nil
+		hasNum = hasNum && bnVal != nil
+		if hasHash && hasNum {
+			return "", false, false
+		}
+		if hasHash {
+			bh, ok := bhVal.(string)
+			if !ok || !logfilter.IsHexBytes(bh, 32) {
+				return "", false, false
+			}
+			return bh, true, rc
+		}
+		if hasNum {
+			bn, ok := bnVal.(string)
+			if !ok || !logfilter.IsHexQuantity(bn) {
+				return "", false, false
+			}
+			return bn, false, false
+		}
+	}
+	return "", false, false
 }
 
 func extractBlockReceiptsRef(p any) (ref string, requireCanonical bool) {

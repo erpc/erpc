@@ -286,6 +286,17 @@ var DefaultWithBlockCacheMethods = map[string]*CacheMethodConfig{
 		// missing-data, which the failsafe retry policy can space out via emptyResultDelay.
 		EnforceBlockAvailability: util.BoolPtr(false),
 	},
+	"eth_getHeaderByHash": {
+		ReqRefs:  FirstParam,
+		RespRefs: NumberOrHashParam,
+	},
+	"eth_getHeaderByNumber": {
+		ReqRefs:  FirstParam,
+		RespRefs: NumberOrHashParam,
+		// Same network-level future-block refusal and enforceNonNullBlock handling
+		// as eth_getBlockByNumber.
+		EnforceBlockAvailability: util.BoolPtr(false),
+	},
 	"eth_getTransactionByBlockHashAndIndex": {
 		ReqRefs:  FirstParam,
 		RespRefs: BlockNumberOrBlockHashParam,
@@ -2484,6 +2495,12 @@ func (n *NetworkConfig) SetDefaults(upstreams []*UpstreamConfig, defaults *Netwo
 			}
 			if n.Evm.GetLogsSplitConcurrency == 0 && defaults.Evm.GetLogsSplitConcurrency != 0 {
 				n.Evm.GetLogsSplitConcurrency = defaults.Evm.GetLogsSplitConcurrency
+			}
+			if n.Evm.GetLogsSplitNetworkConcurrency == 0 && defaults.Evm.GetLogsSplitNetworkConcurrency != 0 {
+				n.Evm.GetLogsSplitNetworkConcurrency = defaults.Evm.GetLogsSplitNetworkConcurrency
+			}
+			if n.Evm.GetLogsMaxAllowedBatchRange == 0 && defaults.Evm.GetLogsMaxAllowedBatchRange != 0 {
+				n.Evm.GetLogsMaxAllowedBatchRange = defaults.Evm.GetLogsMaxAllowedBatchRange
 			}
 			if n.Evm.GetLogsMaxResponseBytes == 0 && defaults.Evm.GetLogsMaxResponseBytes != 0 {
 				n.Evm.GetLogsMaxResponseBytes = defaults.Evm.GetLogsMaxResponseBytes
